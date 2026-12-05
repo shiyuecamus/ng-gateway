@@ -1,6 +1,7 @@
 //! Enumeration semantics follow original ordinal/label values, not SCL-local IDs or first overrides.
 
 use ng_proto_iec61850::{
+    engineering::Model,
     nsd::{
         instance::EnumerationRelationship,
         set::{Limits as SetLimits, NamespaceSet},
@@ -102,10 +103,7 @@ fn original(conflict: bool) -> Result<Document, Error> {
 }
 
 /// Arbitrary local IDs and declared subsets are instantiated by the actual SCL compiler.
-fn declaration(
-    id: &str,
-    values: &str,
-) -> Result<ng_proto_iec61850::engineering::Model, Box<dyn StdError>> {
+fn declaration(id: &str, values: &str) -> Result<Model, Box<dyn StdError>> {
     let xml = format!(
         r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="enum-source"/><IED name="IED"><AccessPoint name="AP"><Server><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="Health" type="Ens"/></LNodeType><DOType id="Ens" cdc="ENS"><DA name="stVal" fc="ST" bType="Enum" type="{id}"/></DOType><EnumType id="{id}">{values}</EnumType></DataTypeTemplates></SCL>"#
     );

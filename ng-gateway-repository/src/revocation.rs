@@ -1,16 +1,25 @@
 //! Complete CRL transactions on the original installed SQLite pool.
 
+use crate::writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit};
+use async_trait::async_trait;
 use chrono::Utc;
-use ng_gateway_sdk::revocation::{CrlGeneration, CrlNumber};
+use ng_gateway_domain::error::storage::WriterError;
+use ng_gateway_runtime::admission::ByteLease;
+use ng_gateway_sdk::revocation::{Context, CrlGeneration, CrlNumber};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, Statement,
     TransactionTrait,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, mem, sync::Arc};
 
 /// One precise rejection remains distinct from a database/commit fault.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Writer(#[from] WriterError),
+    /// The original request cancelled while its transaction was still queued.
+    #[error("revocation admission cancelled before execution")]
+    Cancelled,
     /// SQLite or persisted-state failure requires the host to fence its admission cache.
     #[error("revocation storage failed: {0}")]
     Storage(#[from] DbErr),
@@ -34,11 +43,12 @@ pub enum Error {
 /// The original boot catalog handle for loading and committing the durable revocation floor.
 pub struct RevocationStore {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl RevocationStore {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 
     /// Load a bounded startup snapshot, preserving expired generations as historical floors.
@@ -72,16 +82,37 @@ impl RevocationStore {
     }
 
     /// Validate and persist a complete batch in one transaction before the caller publishes it.
-    pub async fn admit(&self, generations: &[CrlGeneration], maximum: usize) -> Result<(), Error> {
-        let transaction = self.db.begin().await?;
-        if let Err(cause) =
-            Self::admit_in(&transaction, generations, maximum, Utc::now().timestamp()).await
-        {
-            transaction.rollback().await?;
-            return Err(cause);
+    pub async fn admit(
+        &self,
+        generations: Vec<CrlGeneration>,
+        maximum: usize,
+        context: Context,
+    ) -> Result<Vec<CrlGeneration>, Error> {
+        if generations.is_empty() || generations.len() > 256 {
+            return Err(Error::Invalid);
         }
-        transaction.commit().await?;
-        Ok(())
+        let bytes = generations
+            .capacity()
+            .checked_mul(mem::size_of::<CrlGeneration>())
+            .ok_or(Error::Capacity)?;
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Control,
+                    bytes,
+                    work: generations.len(),
+                    deadline: Some(context.deadline),
+                },
+                || {
+                    Ok(StoreGenerations {
+                        generations,
+                        maximum,
+                        context,
+                        _credit: self.writer.retain_input(bytes)?,
+                    })
+                },
+            )
+            .await
     }
 
     // Validate all candidates before the first row is updated in this transaction.
@@ -162,4 +193,32 @@ fn digest(value: &str) -> Result<[u8; 32], Error> {
     let mut bytes = [0; 32];
     hex::decode_to_slice(value, &mut bytes).map_err(|_| Error::Invalid)?;
     Ok(bytes)
+}
+
+struct StoreGenerations {
+    generations: Vec<CrlGeneration>,
+    maximum: usize,
+    context: Context,
+    _credit: ByteLease,
+}
+
+#[async_trait]
+impl WriteCommand for StoreGenerations {
+    type Output = Vec<CrlGeneration>;
+    type Error = Error;
+    async fn execute(
+        self,
+        db: &DatabaseConnection,
+        commit: WriteCommit,
+    ) -> Result<Self::Output, Error> {
+        if self.context.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let tx = db.begin().await?;
+        let result =
+            RevocationStore::admit_in(&tx, &self.generations, self.maximum, Utc::now().timestamp())
+                .await;
+        commit.conclude(tx, result).await?;
+        Ok(self.generations)
+    }
 }

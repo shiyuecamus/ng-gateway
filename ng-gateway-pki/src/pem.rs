@@ -1,7 +1,11 @@
 //! Strict, allocation-free PEM framing with caller-owned decode buffers.
 
-use core::{error::Error as StdError, fmt};
-use pem_rfc7468::Decoder;
+use core::{
+    error::Error as StdError,
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    iter::FusedIterator,
+};
+use pem_rfc7468::{Decoder, Error as PemRfc7468Error};
 use zeroize::Zeroize;
 
 /// Exact supported material labels; no unrecognized block can be skipped.
@@ -120,8 +124,8 @@ pub enum Error {
     OutputLength,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Error {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(match self {
             Self::Empty => "PEM material is empty",
             Self::InputLimit => "PEM input exceeds admission",
@@ -230,8 +234,8 @@ impl<'a> Document<'a> {
     }
 }
 
-impl fmt::Debug for Document<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Document<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("Document")
             .field("blocks", &self.count)
@@ -267,8 +271,8 @@ impl Block<'_> {
         Ok(output)
     }
 }
-impl fmt::Debug for Block<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Block<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("Block")
             .field("kind", &self.kind)
@@ -305,7 +309,7 @@ impl<'a> Iterator for Blocks<'a> {
         }
     }
 }
-impl core::iter::FusedIterator for Blocks<'_> {}
+impl FusedIterator for Blocks<'_> {}
 
 fn trim_start(input: &[u8]) -> &[u8] {
     let offset = input
@@ -349,7 +353,7 @@ fn next_block(input: &[u8]) -> Result<(Block<'_>, &[u8]), Error> {
             let end = input.len() - tail.len();
             // Wrapping and delimiter positions are public formatting, not key bytes.
             let decoder = Decoder::new_detect_wrap(&input[..end]).map_err(|error| match error {
-                pem_rfc7468::Error::Base64(_) => Error::Decode,
+                PemRfc7468Error::Base64(_) => Error::Decode,
                 _ => Error::Framing,
             })?;
             if decoder.remaining_len() == 0 {

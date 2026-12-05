@@ -1,40 +1,61 @@
 //! Immutable MMS-only mTLS material, complete validation and live security obligations.
 
+#[cfg(target_os = "macos")]
+use nix::unistd;
 mod revocation;
 mod signature;
 
-use crate::config::{config_error, TlsConfig, TlsFile, TlsVersion};
-use base64::Engine;
-use ng_gateway_pki::pem::{Document, Kind, Limits, Role};
+use crate::{
+    config::{config_error, TlsConfig, TlsFile, TlsVersion, Transport},
+    model::MmsChannel,
+};
+use base64::{engine::general_purpose, Engine};
+use ng_gateway_pki::pem::{Block, Document, Kind, Limits, Role};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     error::{DriverError, DriverResult},
+    revocation::{Authority, Context as RevocationContext, CrlGeneration},
+    southward::{
+        preparation::{Context, Prepared as PreparationPrepared, Resources},
+        RuntimeChannel,
+    },
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use nix::fcntl::OFlag;
 use rustls::{
     client::{ResolvesClientCert, Resumption, WebPkiServerVerifier},
+    crypto::aws_lc_rs::{self, sign},
     pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName},
     sign::{CertifiedKey, SigningKey, SingleCertAndKey},
-    ClientConfig, RootCertStore, SignatureScheme,
+    version as rustls_version, ClientConfig, RootCertStore, SignatureScheme,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
     future::Future,
+    iter,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncReadExt, sync::Mutex, task::JoinHandle};
+#[cfg(target_os = "macos")]
+use std::{
+    fs::{self, Metadata},
+    os::unix::fs::MetadataExt,
+};
+use tokio::{
+    fs::OpenOptions,
+    io::AsyncReadExt,
+    sync::Mutex,
+    task::{self as tokio_task, JoinHandle},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 use x509_parser::{
     parse_x509_certificate, prelude::FromDer, revocation_list::CertificateRevocationList,
@@ -59,7 +80,7 @@ pub(super) struct Prepared {
     /// Public leaf only; a private key can never enter a capability response.
     pub(super) public_certificate: CertificateDer<'static>,
     /// Authenticated complete issuer/scope facts, compared against the host's durable floor.
-    pub(super) generations: Vec<ng_gateway_sdk::revocation::CrlGeneration>,
+    pub(super) generations: Vec<CrlGeneration>,
     /// At most one complete file sweep; cancellation never detaches its IO completion.
     checks: Mutex<Work<()>>,
     /// Connector shutdown seals further material operations before joining them.
@@ -69,9 +90,9 @@ pub(super) struct Prepared {
 /// Construction performs no IO; the connector retains bootstrap across lost callers.
 pub(super) struct Material {
     /// Host reservation follows the compiled material through connector retirement.
-    _reservation: Option<ng_gateway_sdk::southward::preparation::Prepared>,
+    _reservation: Option<PreparationPrepared>,
     /// The actual host journals authenticated knowledge before any network association.
-    authority: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+    authority: Arc<dyn Authority>,
     /// Complete immutable policy and per-operation byte/count/absolute-time budgets.
     policy: TlsConfig,
     /// One bootstrap task and its terminal, reusable result.
@@ -136,11 +157,11 @@ impl<T: Clone + Send + 'static> Work<T> {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => {
+            _ = time::sleep_until(deadline.into()) => {
                 self.result = Some(Err("TLS material operation exceeded its original deadline".into()));
                 return Err(config_error("TLS material operation exceeded its original deadline"));
             }
-            _ = tokio::time::sleep_until(caller_deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(caller_deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             result = task => result,
         };
         self.task = None;
@@ -159,7 +180,7 @@ impl<T: Clone + Send + 'static> Work<T> {
     /// A timed-out shutdown retains this exact handle; another call may finish its join.
     async fn shutdown(&mut self, timeout: Duration) -> DriverResult<()> {
         if let Some(task) = &mut self.task {
-            let result = tokio::time::timeout(timeout, task).await.map_err(|_| {
+            let result = time::timeout(timeout, task).await.map_err(|_| {
                 DriverError::ShutdownIncomplete {
                     reason: "MMS TLS material IO has not confirmed completion".into(),
                 }
@@ -178,10 +199,7 @@ impl<T: Clone + Send + 'static> Work<T> {
 impl Material {
     /// Pure construction prevents a cancelled factory from orphaning filesystem tasks.
     #[cfg(test)]
-    pub(super) fn new(
-        policy: &TlsConfig,
-        authority: Arc<dyn ng_gateway_sdk::revocation::Authority>,
-    ) -> Self {
+    pub(super) fn new(policy: &TlsConfig, authority: Arc<dyn Authority>) -> Self {
         Self {
             _reservation: None,
             authority,
@@ -193,9 +211,9 @@ impl Material {
 
     /// Production construction requires the exact compiled resources admitted by the host.
     pub(super) fn from_prepared(
-        value: ng_gateway_sdk::southward::preparation::Prepared,
-        channel: &crate::model::MmsChannel,
-        authority: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        value: PreparationPrepared,
+        channel: &MmsChannel,
+        authority: Arc<dyn Authority>,
     ) -> DriverResult<Self> {
         if !value.resources().accepts(channel) {
             return Err(config_error(
@@ -219,7 +237,7 @@ impl Material {
     }
 
     /// Borrow the installed authority for this actual runtime association.
-    pub(super) fn revocations(&self) -> &Arc<dyn ng_gateway_sdk::revocation::Authority> {
+    pub(super) fn revocations(&self) -> &Arc<dyn Authority> {
         &self.authority
     }
     /// Inspect the compiled public generation without publishing revocation knowledge.
@@ -231,7 +249,7 @@ impl Material {
         let mut work = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             work = self.bootstrap.lock() => work,
         };
         if self.stopping.load(Ordering::Acquire) {
@@ -289,7 +307,7 @@ pub(super) struct Security {
     /// Actual authenticated peer validity, never a configured or inferred hostname assertion.
     validity: Validity,
     /// Durable admission is supplied by the installed runtime, after compilation.
-    authority: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+    authority: Arc<dyn Authority>,
 }
 
 /// One handshake's actual client-certificate selection; another attempt cannot satisfy it.
@@ -426,19 +444,16 @@ fn current_seconds() -> DriverResult<i64> {
 }
 
 #[async_trait::async_trait]
-impl ng_gateway_sdk::southward::preparation::Resources for Prepared {
+impl Resources for Prepared {
     fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
-    fn accepts(&self, channel: &dyn ng_gateway_sdk::southward::RuntimeChannel) -> bool {
-        channel.downcast_ref::<crate::model::MmsChannel>().is_some_and(|channel| {
-            matches!(&channel.config.transport, crate::config::Transport::Tls { security, .. } if security.as_ref() == &self.policy)
+    fn accepts(&self, channel: &dyn RuntimeChannel) -> bool {
+        channel.downcast_ref::<MmsChannel>().is_some_and(|channel| {
+            matches!(&channel.config.transport, Transport::Tls { security, .. } if security.as_ref() == &self.policy)
         })
     }
-    async fn verify(
-        &self,
-        context: ng_gateway_sdk::southward::preparation::Context,
-    ) -> DriverResult<()> {
+    async fn verify(&self, context: Context) -> DriverResult<()> {
         context.check()?;
         if !self.accepts(context.channel.as_ref()) {
             return Err(config_error(
@@ -459,7 +474,7 @@ impl Prepared {
     /// Encode only the public, original identity and immutable realm fingerprints.
     pub(super) fn identity(&self) -> Identity<'_> {
         Identity::Tls {
-            client_certificate_der_base64: base64::engine::general_purpose::STANDARD
+            client_certificate_der_base64: general_purpose::STANDARD
                 .encode(self.public_certificate.as_ref()),
             client_certificate_sha256: hex::encode(Sha256::digest(
                 self.public_certificate.as_ref(),
@@ -502,7 +517,7 @@ impl Prepared {
     /// Read every exact file under one byte/count allowance, then build strict mutual TLS.
     pub(super) async fn load(
         policy: &TlsConfig,
-        authority: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        authority: Arc<dyn Authority>,
         caller_deadline: Instant,
     ) -> DriverResult<Arc<Self>> {
         check_deadline(caller_deadline)?;
@@ -515,8 +530,8 @@ impl Prepared {
         let mut inputs = Vec::new();
         // Input count is bounded by policy validation; the host reserves the complete
         // encoded/DER/compiler envelope before polling this native future.
-        for (source, private) in std::iter::once((&policy.client_certificate, false))
-            .chain(std::iter::once((&policy.private_key, true)))
+        for (source, private) in iter::once((&policy.client_certificate, false))
+            .chain(iter::once((&policy.private_key, true)))
             .chain(policy.trust_anchors.iter().map(|source| (source, false)))
             .chain(
                 policy
@@ -533,7 +548,7 @@ impl Prepared {
         let policy = policy.clone();
         // ASN.1 parsing and signature verification never occupy an async worker. The
         // preparation owner keeps count/bytes and joins this exact blocking task.
-        tokio::task::spawn_blocking(move || {
+        tokio_task::spawn_blocking(move || {
             Self::compile(&policy, inputs, authority, deadline, retained_bytes)
         })
         .await
@@ -544,7 +559,7 @@ impl Prepared {
     fn compile(
         policy: &TlsConfig,
         inputs: Vec<Zeroizing<Vec<u8>>>,
-        authority: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        authority: Arc<dyn Authority>,
         deadline: Instant,
         retained_bytes: usize,
     ) -> DriverResult<Arc<Self>> {
@@ -658,9 +673,7 @@ impl Prepared {
                 reject_revoked_local_chain(&chain, &parsed, &issuers, deadline)?;
                 if generations
                     .iter()
-                    .any(|previous: &ng_gateway_sdk::revocation::CrlGeneration| {
-                        previous.scope == generation.scope
-                    })
+                    .any(|previous: &CrlGeneration| previous.scope == generation.scope)
                 {
                     return Err(config_error("complete CRL policy repeats an issuer scope"));
                 }
@@ -676,7 +689,7 @@ impl Prepared {
                 "TLS requires nonempty complete revocation material",
             ));
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let verifier =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
                 .with_crls(crls)
@@ -687,8 +700,8 @@ impl Prepared {
             .versions
             .iter()
             .map(|version| match version {
-                TlsVersion::Tls12 => &rustls::version::TLS12,
-                TlsVersion::Tls13 => &rustls::version::TLS13,
+                TlsVersion::Tls12 => &rustls_version::TLS12,
+                TlsVersion::Tls13 => &rustls_version::TLS13,
             })
             .collect::<Vec<_>>();
         let certified = CertifiedKey::new(chain, key);
@@ -725,8 +738,8 @@ impl Prepared {
     /// Recheck exact originals and permissions; changed material requires a new topology revision.
     async fn check_files(&self) -> DriverResult<()> {
         let mut bytes = 0usize;
-        for (source, private) in std::iter::once((&self.policy.client_certificate, false))
-            .chain(std::iter::once((&self.policy.private_key, true)))
+        for (source, private) in iter::once((&self.policy.client_certificate, false))
+            .chain(iter::once((&self.policy.private_key, true)))
             .chain(
                 self.policy
                     .trust_anchors
@@ -755,7 +768,7 @@ impl Prepared {
     pub(super) fn peer(
         self: &Arc<Self>,
         chain: &[CertificateDer<'_>],
-        authority: &Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        authority: &Arc<dyn Authority>,
     ) -> DriverResult<Arc<Security>> {
         if chain.is_empty() || chain.len() > self.policy.limits.max_certificates {
             return Err(config_error(
@@ -790,7 +803,7 @@ impl Security {
         let mut work = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             work = self.prepared.checks.lock() => work,
         };
         if self.prepared.stopping.load(Ordering::Acquire) {
@@ -805,7 +818,7 @@ impl Security {
                 authority
                     .admit(
                         prepared.generations.clone(),
-                        ng_gateway_sdk::revocation::Context {
+                        RevocationContext {
                             deadline,
                             cancel: CancellationToken::new(),
                         },
@@ -823,8 +836,8 @@ impl Security {
     }
 
     /// Maximum interval before an out-of-band material change is fenced by its owner.
-    pub(super) fn check_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.prepared.policy.material_check_interval_ms)
+    pub(super) fn check_interval(&self) -> Duration {
+        Duration::from_millis(self.prepared.policy.material_check_interval_ms)
     }
 
     /// Each material operation is independently bounded without expanding a caller deadline.
@@ -846,7 +859,7 @@ async fn read(
             "MMS TLS private-file ACL admission is unavailable on this platform",
         ));
     }
-    let mut options = tokio::fs::OpenOptions::new();
+    let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     options.custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW).bits());
@@ -920,18 +933,18 @@ async fn read(
 /// The protected directory prevents another principal from substituting a path during ACL
 /// admission. Its original file identity must match the already-open regular descriptor.
 #[cfg(target_os = "macos")]
-async fn private_acl(source: &TlsFile, opened: &std::fs::Metadata) -> DriverResult<()> {
+async fn private_acl(source: &TlsFile, opened: &Metadata) -> DriverResult<()> {
     let path = source.path.clone();
     let identity = (opened.dev(), opened.ino());
     // One bounded ACL adapter per sequential material task. The complete material owner
     // retains this join through cancellation; native ACL count is capped by Darwin itself.
-    tokio::task::spawn_blocking(move || {
+    tokio_task::spawn_blocking(move || {
         let parent = path
             .parent()
             .ok_or_else(|| config_error("TLS key private directory is absent"))?;
-        let directory = std::fs::symlink_metadata(parent)
+        let directory = fs::symlink_metadata(parent)
             .map_err(|_| config_error("TLS key private directory cannot be inspected"))?;
-        let owner = nix::unistd::geteuid().as_raw();
+        let owner = unistd::geteuid().as_raw();
         if !directory.is_dir()
             || directory.uid() != owner
             || directory.permissions().mode() & 0o077 != 0
@@ -943,7 +956,7 @@ async fn private_acl(source: &TlsFile, opened: &std::fs::Metadata) -> DriverResu
                 "MMS TLS key requires an owned private directory without extended ACLs",
             ));
         }
-        let metadata = std::fs::symlink_metadata(&path)
+        let metadata = fs::symlink_metadata(&path)
             .map_err(|_| config_error("TLS private file identity cannot be inspected"))?;
         if !metadata.is_file()
             || (metadata.dev(), metadata.ino()) != identity
@@ -973,7 +986,7 @@ fn pem_limits(policy: &TlsConfig, blocks: usize) -> Limits {
     }
 }
 
-fn decode_public(block: ng_gateway_pki::pem::Block<'_>) -> DriverResult<Vec<u8>> {
+fn decode_public(block: Block<'_>) -> DriverResult<Vec<u8>> {
     let mut output = Vec::new();
     output
         .try_reserve_exact(block.decoded_len())
@@ -1044,7 +1057,7 @@ fn compile_signing_key(input: &[u8], policy: &TlsConfig) -> DriverResult<Arc<dyn
         Kind::Sec1PrivateKey => PrivateKeyDer::Sec1(output.as_slice().into()),
         _ => return Err(config_error("TLS private key role is invalid")),
     };
-    rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+    sign::any_supported_type(&key)
         .map_err(|_| config_error("TLS private key is not supported by the explicit provider"))
 }
 

@@ -3,6 +3,7 @@
 
 use super::super::{super::role::RoleReads, UserProfileReads};
 use crate::ingress::owner::{Origin, Owner};
+use actix_web::rt::{System, SystemRunner};
 use ng_gateway_domain::{
     lifecycle::ApplicationReadiness, settings::Sqlite, web::input::RequestInput,
 };
@@ -15,43 +16,48 @@ use ng_gateway_runtime::{
 };
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{sqlx, DatabaseConnection};
-use std::{io, sync::Arc, time::Instant};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    sync::Arc,
+    time::Instant,
+};
 use tempfile::TempDir;
+use tokio::runtime::{Builder, Runtime};
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 tokio::task_local! { static TEST_EXECUTION: RuntimeContext; }
 
 pub(super) struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 impl OwnedSystem {
     pub(super) fn new() -> Self {
         let original = ByteBudget::try_new(64 * 1024 * 1024).expect("user/role test domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("user/role test runtime")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("user/role test runtime")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
-    pub(super) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub(super) fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
-pub(super) fn web_owner() -> io::Result<Shared<Owner>> {
+pub(super) fn web_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
         Owner::new(execution.clone(), process.into(), 16, 2)
     })
 }
-pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
+pub(super) fn receiving(owner: &Shared<Owner>) -> StdResult<RequestInput<()>> {
     let origin = Owner::arrive(owner, Instant::now())?;
     let business = Origin::business(&origin)?;
     let original = business.allocation_budget().clone();
@@ -111,6 +117,7 @@ impl ApplicationReadiness for Ready {
 
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
+    pub(super) seed_db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     pub(super) roles: Arc<RoleReads>,
     pub(super) profiles: Arc<UserProfileReads>,
@@ -131,13 +138,13 @@ impl Fixture {
             path: file
                 .to_str()
                 .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
+                    IoError::new(
+                        StdErrorKind::InvalidInput,
                         "temporary SQLite path must be UTF-8",
                     )
                 })?
                 .into(),
-            max_connections: 1,
+            max_read_connections: 1,
             max_value_bytes: 8 * 1024 * 1024,
             max_result_rows: 4096,
             max_result_bytes: 8 * 1024 * 1024,
@@ -145,7 +152,9 @@ impl Fixture {
             ..Sqlite::default()
         };
         let (repository, db) =
-            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+            InstalledSqlite::open_with_reader_pool(&config, native_budget, [0x41; 32].into())
+                .await?;
+        let seed_db = InstalledSqlite::fixture_connection(&config).await?;
         let roles = Arc::new(RoleReads::new(repository.role_reader(), readiness.clone()));
         let profiles = Arc::new(UserProfileReads::new(
             repository.user_profile_reader(),
@@ -167,6 +176,7 @@ impl Fixture {
         drop(row);
         assert_eq!(rows.used_bytes(), baseline);
         Ok(Self {
+            seed_db,
             db,
             rows,
             roles,
@@ -179,14 +189,14 @@ impl Fixture {
         sqlx::query("INSERT INTO main.user(id,username,password,nickname,avatar,phone,email,status,additional_info,created_at,updated_at) VALUES(?,?,'not-an-authentication-fixture',?,'/fixture/avatar','fixture-phone',?,?,?,?,?)")
             .bind(row.id).bind(row.username).bind(format!("nickname-{}-界",row.id)).bind(row.email).bind(row.status)
             .bind(row.additional).bind(row.created).bind("2026-10-31 02:03:04")
-            .execute(self.db.get_sqlite_connection_pool()).await?;
+            .execute(self.seed_db.get_sqlite_connection_pool()).await?;
         Ok(())
     }
     pub(super) async fn seed_role(&self, row: RoleSeed<'_>) -> TestResult {
         sqlx::query("INSERT INTO main.role(id,name,code,sort,type,status,additional_info,created_at,updated_at) VALUES(?,?,?,7,?,?,?,?,?)")
             .bind(row.id).bind(row.name).bind(row.code).bind(row.kind).bind(row.status).bind(row.additional)
             .bind(row.created).bind("2026-10-31 02:03:04")
-            .execute(self.db.get_sqlite_connection_pool()).await?;
+            .execute(self.seed_db.get_sqlite_connection_pool()).await?;
         Ok(())
     }
     pub(super) async fn relation(
@@ -205,7 +215,7 @@ impl Fixture {
         .bind(to_id)
         .bind(to_type)
         .bind(kind)
-        .execute(self.db.get_sqlite_connection_pool())
+        .execute(self.seed_db.get_sqlite_connection_pool())
         .await?;
         Ok(())
     }
@@ -262,6 +272,7 @@ impl Fixture {
         Ok(())
     }
     pub(super) async fn close(self) -> TestResult {
+        self.seed_db.clone().close().await?;
         let Self {
             _directory,
             rows,

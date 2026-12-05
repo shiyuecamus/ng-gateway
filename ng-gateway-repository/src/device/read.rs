@@ -1,6 +1,5 @@
 //! DeviceInfo snapshots; native rows and owned SQL parameters stay in Repository.
-use crate::persistence::integer_enum::Status as StoredStatus;
-use futures_util::StreamExt;
+use crate::persistence::{integer_enum::Status as StoredStatus, read_snapshot::ReadSnapshot};
 use ng_gateway_domain::{
     domain::{
         common::{SortOrder, SortParams},
@@ -22,11 +21,14 @@ use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
-        Arguments, Either, Executor, Row, Sqlite, Type, ValueRef,
+        Arguments, Row, Sqlite, Type, ValueRef,
     },
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use serde_json::{Error as JsonError, Value};
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
+use std::mem;
 
 const COLUMNS: &str = "id,channel_id,device_name,device_type,status,driver_config";
 
@@ -48,13 +50,13 @@ impl From<DbErr> for ReadError {
         Self::Storage(StorageError::database(error))
     }
 }
-fn database(error: sqlx::Error) -> ReadError {
+fn database(error: SqlxError) -> ReadError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
-fn acquire(error: sqlx::Error) -> ReadError {
+fn acquire(error: SqlxError) -> ReadError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()
@@ -72,9 +74,9 @@ fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, ReadE
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked(column).map_err(database)
@@ -102,10 +104,7 @@ struct DevicePrefix<'a> {
 }
 impl<'a> DevicePrefix<'a> {
     /// Resolve original required-field NULL errors in declaration order after JSON.
-    fn finish(
-        self,
-        driver_config: Option<serde_json::Value>,
-    ) -> Result<DeviceFields<'a>, ReadError> {
+    fn finish(self, driver_config: Option<Value>) -> Result<DeviceFields<'a>, ReadError> {
         fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
             value.ok_or_else(|| DbErr::from(TryGetError::Null(format!("{column:?}"))).into())
         }
@@ -139,12 +138,10 @@ impl<'a> DeviceRow<'a> {
         if raw.is_null() {
             return Ok(None);
         }
-        if !<sqlx::types::Json<serde_json::Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
-            return Err(database(sqlx::Error::ColumnDecode {
+        if !<Json<Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
+            return Err(database(SqlxError::ColumnDecode {
                 index: format!("{:?}", "driver_config"),
-                source: sqlx::error::mismatched_types::<Sqlite, Option<serde_json::Value>>(
-                    &raw.type_info(),
-                ),
+                source: sqlx_error::mismatched_types::<Sqlite, Option<Value>>(&raw.type_info()),
             }));
         }
         row.try_get_unchecked("driver_config")
@@ -152,9 +149,9 @@ impl<'a> DeviceRow<'a> {
             .map_err(database)
     }
     /// Retain native full-slice serde diagnostics at the original SQL column.
-    fn json_error(error: serde_json::Error) -> StorageError {
+    fn json_error(error: JsonError) -> StorageError {
         StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
-            sqlx::Error::ColumnDecode {
+            SqlxError::ColumnDecode {
                 index: format!("{:?}", "driver_config"),
                 source: Box::new(error),
             }
@@ -193,54 +190,56 @@ impl DeviceSnapshot {
                 filter.push_str(clause);
             }
         }
-        let total: i64 = {
-            let mut connection = db
-                .get_sqlite_connection_pool()
-                .acquire()
-                .await
-                .map_err(acquire)?;
-            sqlx::query_with::<Sqlite, _>(
-                sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM device{filter}")),
-                Self::arguments(
-                    params.device_name.as_deref(),
-                    params.device_type.as_deref(),
-                    params.channel_id,
-                    params.status,
-                    receiving.budget(),
-                )?,
-            )
-            .fetch_one(&mut *connection)
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
             .await
-            .map_err(database)?
-            .try_get(0)
-            .map_err(database)?
-        };
-        let total =
-            u64::try_from(total).map_err(|_| DbErr::Type("negative device count".into()))?;
-        let order = Self::order(&params.sort, "device_name", "id ASC");
-        let mut arguments = Self::arguments(
-            params.device_name.as_deref(),
-            params.device_type.as_deref(),
-            params.channel_id,
-            params.status,
-            receiving.budget(),
-        )?;
-        arguments
-            .add(i64::from(page_size))
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        arguments
-            .add(window.offset())
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        let mut rows = Buffer::default();
-        Self::read_rows(
-            &db,
-            receiving.budget(),
-            format!("SELECT {COLUMNS} FROM device{filter} ORDER BY {order} LIMIT ? OFFSET ?"),
-            arguments,
-            &mut rows,
-        )
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total: i64 = {
+                sqlx::query_with::<Sqlite, _>(
+                    sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM device{filter}")),
+                    Self::arguments(
+                        params.device_name.as_deref(),
+                        params.device_type.as_deref(),
+                        params.channel_id,
+                        params.status,
+                        receiving.budget(),
+                    )?,
+                )
+                .fetch_one(&mut *snapshot.connection)
+                .await
+                .map_err(database)?
+                .try_get(0)
+                .map_err(database)?
+            };
+            let total =
+                u64::try_from(total).map_err(|_| DbErr::Type("negative device count".into()))?;
+            let order = Self::order(&params.sort, "device_name", "id ASC");
+            let mut arguments = Self::arguments(
+                params.device_name.as_deref(),
+                params.device_type.as_deref(),
+                params.channel_id,
+                params.status,
+                receiving.budget(),
+            )?;
+            arguments
+                .add(i64::from(page_size))
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            arguments
+                .add(window.offset())
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            let rows = Self::select_rows(
+                snapshot,
+                receiving.budget(),
+                format!("SELECT {COLUMNS} FROM device{filter} ORDER BY {order} LIMIT ? OFFSET ?"),
+                arguments,
+            )
+            .await?;
+            Ok((total, rows))
+        })
         .await?;
         Ok(Self {
             rows,
@@ -263,7 +262,7 @@ impl DeviceSnapshot {
         let mut rows = Buffer::default();
         let sql = format!(
             "SELECT {COLUMNS} FROM device WHERE channel_id = ? ORDER BY {}",
-            Self::order(&sort, "deviceName", "device_name ASC, id ASC")
+            Self::order(&sort, "device_name", "device_name ASC, id ASC")
         );
         Self::read_rows(
             &db,
@@ -357,36 +356,21 @@ impl DeviceSnapshot {
             value.push('%');
             arguments
                 .add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         for id in [channel_id, status].into_iter().flatten() {
             owner
-                .grow(std::mem::size_of::<i32>())
+                .grow(mem::size_of::<i32>())
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(id)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(arguments)
     }
-    fn push(
-        rows: &mut Buffer<QueryResult>,
-        original: &ByteBudget,
-        row: QueryResult,
-    ) -> Result<(), ReadError> {
-        if rows.len() == rows.capacity() {
-            let next = rows
-                .capacity()
-                .checked_mul(2)
-                .ok_or(ReadError::Capacity)?
-                .max(4);
-            rows.try_grow_capacity(original, next)
-                .map_err(|_| ReadError::Capacity)?;
-        }
-        rows.try_push_with(|| row).map_err(|_| ReadError::Capacity)
-    }
+
     async fn read_rows(
         db: &DatabaseConnection,
         original: &ByteBudget,
@@ -394,42 +378,34 @@ impl DeviceSnapshot {
         arguments: SqliteArguments,
         rows: &mut Buffer<QueryResult>,
     ) -> Result<(), ReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        *rows = ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: String,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, ReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if let Err(error) = Self::push(rows, original, row.into()) {
-                            first_error = Some(error);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "device snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(())
+                || ReadError::Capacity,
+                database,
+                "device snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 

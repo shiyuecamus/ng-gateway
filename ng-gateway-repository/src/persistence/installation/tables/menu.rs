@@ -438,7 +438,7 @@ impl SeedableTrait for MenuSeed {
     type ActiveModel = ActiveModel;
     type Entity = MenuEntity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(self.clone().into_active_model())
     }
 

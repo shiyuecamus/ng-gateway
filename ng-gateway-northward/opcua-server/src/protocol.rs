@@ -54,7 +54,7 @@ use opcua_types::{
 };
 use std::{
     collections::HashSet,
-    fmt::{self, Write},
+    fmt::{Display, Formatter, Result as FmtResult, Write},
 };
 use url::Url;
 
@@ -176,8 +176,8 @@ pub fn data_type_label(data_type: DataType) -> &'static str {
 /// Borrowed escaping streams directly into pre-admitted native identifier backing.
 struct EscapedSegment<'a>(&'a str);
 
-impl fmt::Display for EscapedSegment<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for EscapedSegment<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         for ch in self.0.chars() {
             formatter.write_char(if ch == NODE_ID_PATH_SEPARATOR {
                 NODE_ID_PATH_SEPARATOR_ESCAPED
@@ -220,8 +220,8 @@ pub(crate) struct BrowsePath<'a> {
     /// Configured point-key segment.
     pub point_key: &'a str,
 }
-impl fmt::Display for BrowsePath<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for BrowsePath<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         write!(
             formatter,
             "/Objects/NG-Gateway/{}/{}/{}",
@@ -380,6 +380,7 @@ pub fn validate_advertised_endpoints(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_runtime::admission::ByteBudget;
 
     fn meta(channel: &str, device: &str, key: &str) -> PointMeta {
         PointMeta {
@@ -465,12 +466,9 @@ mod tests {
     #[test]
     fn node_id_path_separators() {
         let budget = {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
-                root.checked_add(4096).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+                .expect("test budget admission")
         };
         let id = make_node_id(2, &meta("ch", "dev", "key"), DecodeScope::new(&budget))
             .expect("canonical identity");
@@ -481,12 +479,9 @@ mod tests {
     fn node_id_keeps_unicode() {
         let m = meta("通道一", "1号温湿度计", "湿度");
         let budget = {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
-                root.checked_add(4096).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+                .expect("test budget admission")
         };
         let node_id = make_node_id(2, &m, DecodeScope::new(&budget)).expect("canonical identity");
         assert_eq!(node_id.namespace, 2);
@@ -497,12 +492,9 @@ mod tests {
     fn node_id_escapes_slashes() {
         let m = meta("ch/1", "dev", "key");
         let budget = {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
-                root.checked_add(4096).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+                .expect("test budget admission")
         };
         let node_id = make_node_id(2, &m, DecodeScope::new(&budget)).expect("canonical identity");
         assert_eq!(node_id.to_string(), "ns=2;s=ch／1/dev/key");

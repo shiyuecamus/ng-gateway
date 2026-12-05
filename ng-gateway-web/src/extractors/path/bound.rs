@@ -5,7 +5,7 @@
 //! earlier router-owned storage. The pinned proof is in proof.json.
 
 use actix_web::HttpRequest;
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 
 const FIELDS: &[&str] = &["id", "entity"];
 
@@ -13,18 +13,18 @@ const FIELDS: &[&str] = &["id", "entity"];
 // enter deserialize_struct -> deserialize_map, never a scalar/tuple fallback.
 const STATIC_ERRORS: &[&str] = &["unexpected item", "Unexpected"];
 
-fn add(left: usize, right: usize) -> io::Result<usize> {
+fn add(left: usize, right: usize) -> StdResult<usize> {
     left.checked_add(right)
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
 }
 
-fn multiply(value: usize, factor: usize) -> io::Result<usize> {
+fn multiply(value: usize, factor: usize) -> StdResult<usize> {
     value
         .checked_mul(factor)
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
 }
 
-fn decimal_length(value: usize) -> io::Result<usize> {
+fn decimal_length(value: usize) -> StdResult<usize> {
     add(
         value.checked_ilog10().map_or(0, |digits| digits as usize),
         1,
@@ -33,14 +33,14 @@ fn decimal_length(value: usize) -> io::Result<usize> {
 
 // Rust 1.99.1 str::Debug adds two quotes. An escaped Unicode scalar occupies
 // at most 6/7/8/10 bytes for an original 1/2/3/4 UTF-8 bytes respectively.
-fn debug_length(bytes: usize) -> io::Result<usize> {
+fn debug_length(bytes: usize) -> StdResult<usize> {
     add(multiply(bytes, 6)?, 2)
 }
 
 // For the concrete format strings below, literal pieces are a subset of the
 // completed output. fmt::Arguments starts with capacity <= 2*length; later
 // String growth is max(2*old_capacity, required, 8).
-fn formatted_capacity(length: usize) -> io::Result<usize> {
+fn formatted_capacity(length: usize) -> StdResult<usize> {
     if length == 0 {
         Ok(0)
     } else {
@@ -52,7 +52,7 @@ fn formatted_capacity(length: usize) -> io::Result<usize> {
 // During into_boxed_str, the old capacity and new length-sized payload may
 // coexist. The same bound covers either operation, rather than adding two
 // non-overlapping replacement peaks.
-fn formatted_peak(length: usize) -> io::Result<usize> {
+fn formatted_peak(length: usize) -> StdResult<usize> {
     add(length, formatted_capacity(length)?)
 }
 
@@ -62,7 +62,7 @@ fn formatted_peak(length: usize) -> io::Result<usize> {
 // specialization makes the second copy exactly length-sized; using its larger
 // general format/shrink bound is conservative and also covers format_args!
 // missing/duplicate-field errors, which have no first owned message.
-fn native_error_peak(length: usize) -> io::Result<usize> {
+fn native_error_peak(length: usize) -> StdResult<usize> {
     add(formatted_capacity(length)?, formatted_peak(length)?)
 }
 
@@ -73,7 +73,7 @@ fn native_error_peak(length: usize) -> io::Result<usize> {
 // For invalid UTF-8, D <= N, U <= 3N and String capacity <= max(6N, 8).
 // Its replacement peak is <= U + max(6N, 8). N + that peak also bounds the
 // valid-UTF-8 copy and a plain borrowed segment's final serde String copy.
-fn segment_text_peak(bytes: usize) -> io::Result<usize> {
+fn segment_text_peak(bytes: usize) -> StdResult<usize> {
     if bytes == 0 {
         return Ok(0);
     }
@@ -82,7 +82,7 @@ fn segment_text_peak(bytes: usize) -> io::Result<usize> {
     add(bytes, add(decoded_limit, string_capacity)?)
 }
 
-fn error_length(longest_segment: usize, segment_count: usize) -> io::Result<usize> {
+fn error_length(longest_segment: usize, segment_count: usize) -> StdResult<usize> {
     // The diagnostic uses self.value from match_info, not the lossy decoded
     // numeric String and not a freshly parsed raw URI.
     let mut largest = add(
@@ -130,7 +130,7 @@ fn error_length(longest_segment: usize, segment_count: usize) -> io::Result<usiz
 /// On failure retain the full peak with the original native Error. Its current
 /// default status is 404; an output adapter must preserve that status and text.
 /// This bound neither changes PathConfig behavior nor covers a custom handler.
-pub(super) fn text_peak(request: &HttpRequest) -> io::Result<usize> {
+pub(super) fn text_peak(request: &HttpRequest) -> StdResult<usize> {
     let mut retained_and_working = 0usize;
     let mut longest_segment = 0usize;
     let mut segment_count = 0usize;
@@ -144,7 +144,7 @@ pub(super) fn text_peak(request: &HttpRequest) -> io::Result<usize> {
 }
 
 /// Bound the pinned uuid1.28 human-readable parser without copying its input.
-fn uuid_error_length() -> io::Result<usize> {
+fn uuid_error_length() -> StdResult<usize> {
     let digits = usize::MAX.ilog10() as usize + 1;
     let error = [
         add("invalid character: found `` at ".len() + 4, digits)?,
@@ -161,14 +161,14 @@ fn uuid_error_length() -> io::Result<usize> {
     ]
     .into_iter()
     .max()
-    .ok_or(io::ErrorKind::InvalidInput)?;
+    .ok_or(StdErrorKind::InvalidInput)?;
     add("UUID parsing failed: ".len(), error)
 }
 
 /// Preserve the exact old DTO threshold; extend only scalar UUID's diagnostic term.
 /// Native deserialize_str still enforces exactly one capture, uses the original
 /// Quoter, accepts nil, and returns the original default404 on native errors.
-pub(super) fn uuid_text_peak(request: &HttpRequest) -> io::Result<usize> {
+pub(super) fn uuid_text_peak(request: &HttpRequest) -> StdResult<usize> {
     let original = text_peak(request)?;
     let mut longest_segment = 0usize;
     let mut segment_count = 0usize;

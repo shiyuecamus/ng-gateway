@@ -1,6 +1,11 @@
+use crate::{
+    layout::Order,
+    planner::{Function, Input, Limits},
+    value_codec,
+};
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
-    error::DriverError,
+    error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
@@ -8,9 +13,15 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use ng_gateway_southward_transport::tcp::Endpoint;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio_serial::{
+    DataBits as TokioSerialDataBits, Parity as TokioSerialParity, StopBits as TokioSerialStopBits,
+};
 
 /// Modbus channel
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,9 +81,8 @@ pub struct ModbusChannelConfig {
 
 impl ModbusChannelConfig {
     /// Validate original PDU and explicit native planning budgets before any connection I/O.
-    pub fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
-        if self.max_pending_operations == 0
-            || self.max_pending_operations > tokio::sync::Semaphore::MAX_PERMITS
+    pub fn validate(&self) -> DriverResult<()> {
+        if self.max_pending_operations == 0 || self.max_pending_operations > Semaphore::MAX_PERMITS
         {
             return Err(DriverError::ConfigurationError(
                 "invalid Modbus pending operation capacity".into(),
@@ -80,7 +90,7 @@ impl ModbusChannelConfig {
         }
         if self.max_pending_bytes < 260
             || self.max_pending_bytes > u32::MAX as usize
-            || self.max_pending_bytes > tokio::sync::Semaphore::MAX_PERMITS
+            || self.max_pending_bytes > Semaphore::MAX_PERMITS
         {
             return Err(DriverError::ConfigurationError(
                 "invalid Modbus pending native byte capacity".into(),
@@ -122,10 +132,9 @@ impl ModbusChannelConfig {
             _ => {}
         }
         if let ModbusConnection::Tcp { host, port } = &self.connection {
-            ng_gateway_southward_transport::tcp::Endpoint::try_from((host.as_str(), *port))
-                .map_err(DriverError::from)?;
+            Endpoint::try_from((host.as_str(), *port)).map_err(DriverError::from)?;
         }
-        crate::planner::Limits {
+        Limits {
             registers: self.max_batch_registers,
             bits: self.max_batch_bits,
             register_gap: self.max_gap_registers,
@@ -330,9 +339,9 @@ impl RuntimePoint for ModbusPoint {
 
 impl ModbusPoint {
     /// Admit the full configured field and access mode before native planning or I/O.
-    pub(crate) fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
-        let function = crate::planner::Function::try_from(self.function_code)?;
-        crate::planner::Input {
+    pub(crate) fn validate(&self) -> DriverResult<()> {
+        let function = Function::try_from(self.function_code)?;
+        Input {
             function,
             address: self.address,
             quantity: self.quantity,
@@ -340,19 +349,19 @@ impl ModbusPoint {
         .end()
         .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         match function {
-            crate::planner::Function::Coils | crate::planner::Function::DiscreteInputs => {
+            Function::Coils | Function::DiscreteInputs => {
                 if self.quantity != 1 || self.data_type != DataType::Boolean {
                     return Err(DriverError::ConfigurationError(
                         "Modbus scalar bit point requires Boolean quantity=1".into(),
                     ));
                 }
             }
-            _ => crate::value_codec::validate(self.data_type, self.quantity)?,
+            _ => value_codec::validate(self.data_type, self.quantity)?,
         }
         if matches!(self.access_mode, AccessMode::Write | AccessMode::ReadWrite)
             && matches!(
                 function,
-                crate::planner::Function::DiscreteInputs | crate::planner::Function::InputRegisters
+                Function::DiscreteInputs | Function::InputRegisters
             )
         {
             return Err(DriverError::ConfigurationError(
@@ -360,7 +369,7 @@ impl ModbusPoint {
             ));
         }
         if matches!(self.access_mode, AccessMode::Write | AccessMode::ReadWrite)
-            && function == crate::planner::Function::HoldingRegisters
+            && function == Function::HoldingRegisters
             && self.quantity > 123
         {
             return Err(DriverError::ConfigurationError(
@@ -392,7 +401,7 @@ pub struct ModbusParameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -419,7 +428,7 @@ impl RuntimeParameter for ModbusParameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
 
@@ -438,7 +447,7 @@ impl RuntimeParameter for ModbusParameter {
 
 impl ModbusParameter {
     /// Admit an entire action parameter without changing its declared quantity or function.
-    pub(crate) fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
+    pub(crate) fn validate(&self) -> DriverResult<()> {
         let maximum = match self.function_code {
             ModbusFunctionCode::WriteSingleCoil | ModbusFunctionCode::WriteSingleRegister => 1,
             ModbusFunctionCode::WriteMultipleCoils => 1968,
@@ -467,7 +476,7 @@ impl ModbusParameter {
                 ));
             }
         } else {
-            crate::value_codec::validate(self.data_type, self.quantity)?;
+            value_codec::validate(self.data_type, self.quantity)?;
         }
         Ok(())
     }
@@ -537,24 +546,24 @@ pub enum DataBits {
     Eight = 8,
 }
 
-impl From<DataBits> for tokio_serial::DataBits {
+impl From<DataBits> for TokioSerialDataBits {
     fn from(data_bits: DataBits) -> Self {
         match data_bits {
-            DataBits::Five => tokio_serial::DataBits::Five,
-            DataBits::Six => tokio_serial::DataBits::Six,
-            DataBits::Seven => tokio_serial::DataBits::Seven,
-            DataBits::Eight => tokio_serial::DataBits::Eight,
+            DataBits::Five => TokioSerialDataBits::Five,
+            DataBits::Six => TokioSerialDataBits::Six,
+            DataBits::Seven => TokioSerialDataBits::Seven,
+            DataBits::Eight => TokioSerialDataBits::Eight,
         }
     }
 }
 
-impl From<&DataBits> for tokio_serial::DataBits {
+impl From<&DataBits> for TokioSerialDataBits {
     fn from(data_bits: &DataBits) -> Self {
         match data_bits {
-            DataBits::Five => tokio_serial::DataBits::Five,
-            DataBits::Six => tokio_serial::DataBits::Six,
-            DataBits::Seven => tokio_serial::DataBits::Seven,
-            DataBits::Eight => tokio_serial::DataBits::Eight,
+            DataBits::Five => TokioSerialDataBits::Five,
+            DataBits::Six => TokioSerialDataBits::Six,
+            DataBits::Seven => TokioSerialDataBits::Seven,
+            DataBits::Eight => TokioSerialDataBits::Eight,
         }
     }
 }
@@ -567,20 +576,20 @@ pub enum StopBits {
     Two = 2,
 }
 
-impl From<StopBits> for tokio_serial::StopBits {
+impl From<StopBits> for TokioSerialStopBits {
     fn from(stop_bits: StopBits) -> Self {
         match stop_bits {
-            StopBits::One => tokio_serial::StopBits::One,
-            StopBits::Two => tokio_serial::StopBits::Two,
+            StopBits::One => TokioSerialStopBits::One,
+            StopBits::Two => TokioSerialStopBits::Two,
         }
     }
 }
 
-impl From<&StopBits> for tokio_serial::StopBits {
+impl From<&StopBits> for TokioSerialStopBits {
     fn from(stop_bits: &StopBits) -> Self {
         match stop_bits {
-            StopBits::One => tokio_serial::StopBits::One,
-            StopBits::Two => tokio_serial::StopBits::Two,
+            StopBits::One => TokioSerialStopBits::One,
+            StopBits::Two => TokioSerialStopBits::Two,
         }
     }
 }
@@ -594,22 +603,22 @@ pub enum Parity {
     Even = 2,
 }
 
-impl From<Parity> for tokio_serial::Parity {
+impl From<Parity> for TokioSerialParity {
     fn from(parity: Parity) -> Self {
         match parity {
-            Parity::None => tokio_serial::Parity::None,
-            Parity::Odd => tokio_serial::Parity::Odd,
-            Parity::Even => tokio_serial::Parity::Even,
+            Parity::None => TokioSerialParity::None,
+            Parity::Odd => TokioSerialParity::Odd,
+            Parity::Even => TokioSerialParity::Even,
         }
     }
 }
 
-impl From<&Parity> for tokio_serial::Parity {
+impl From<&Parity> for TokioSerialParity {
     fn from(parity: &Parity) -> Self {
         match parity {
-            Parity::None => tokio_serial::Parity::None,
-            Parity::Odd => tokio_serial::Parity::Odd,
-            Parity::Even => tokio_serial::Parity::Even,
+            Parity::None => TokioSerialParity::None,
+            Parity::Odd => TokioSerialParity::Odd,
+            Parity::Even => TokioSerialParity::Even,
         }
     }
 }
@@ -676,7 +685,7 @@ impl TryFrom<u8> for ModbusFunctionCode {
     }
 }
 
-impl TryFrom<ModbusFunctionCode> for crate::planner::Function {
+impl TryFrom<ModbusFunctionCode> for Function {
     type Error = DriverError;
     fn try_from(value: ModbusFunctionCode) -> Result<Self, Self::Error> {
         match value {
@@ -691,7 +700,7 @@ impl TryFrom<ModbusFunctionCode> for crate::planner::Function {
     }
 }
 
-impl From<Endianness> for crate::layout::Order {
+impl From<Endianness> for Order {
     fn from(value: Endianness) -> Self {
         match value {
             Endianness::BigEndian => Self::Big,

@@ -5,22 +5,26 @@ use crate::{
     executor::PulsarExecutor,
     ingress::{CoreIngress, IngressOutcome},
 };
+use bytes::Bytes;
 use futures_util::StreamExt;
-use ng_gateway_northward_codec::downlink::{
-    AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy,
+use ng_gateway_northward_codec::{
+    downlink::{AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy},
+    mapping::control::MappingControl,
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::BackingOwner};
 use ng_gateway_sdk::{
+    cancellation::Cancellation,
     error::{NorthwardError, NorthwardResult},
     northward::event_ingress::NorthwardEventSender,
     retry::{RetryController, RetryDecision},
 };
+use tokio::time;
 
 use pulsar::{
     consumer::ExactConsumerBuild, error::ConsumerError, Consumer, ConsumerMessageLimits,
-    ConsumerOptions, Pulsar, SubType,
+    ConsumerOptions, Error as PulsarError, Pulsar, SubType,
 };
-use std::{fmt::Write, sync::Arc};
+use std::{fmt::Write, io::ErrorKind as StdErrorKind, mem, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -34,7 +38,7 @@ const SUBSCRIPTION_NAME_COPIES: usize = 12;
 struct ResolvedTopics {
     bindings: Vec<TopicBinding>,
     /// Declared after real data; original capacity survives native config/message aliases.
-    owner: bytes::Bytes,
+    owner: Bytes,
 }
 impl ResolvedTopics {
     async fn new(
@@ -52,27 +56,26 @@ impl ResolvedTopics {
                 message: "subscription count/name limit exceeded".into(),
             });
         }
-        let plan_bytes = logical
-            .len()
-            .checked_mul(std::mem::size_of::<u32>())
-            .ok_or(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
-            })?;
+        let plan_bytes = logical.len().checked_mul(mem::size_of::<u32>()).ok_or(
+            NorthwardError::MemoryAdmission {
+                kind: StdErrorKind::OutOfMemory,
+            },
+        )?;
         let plan_capacity =
             original
                 .reserve(plan_bytes)
                 .ok_or(NorthwardError::MemoryAdmission {
-                    kind: std::io::ErrorKind::OutOfMemory,
+                    kind: StdErrorKind::OutOfMemory,
                 })?;
         let mut partitions = Vec::new();
         partitions.try_reserve_exact(logical.len()).map_err(|_| {
             NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             }
         })?;
         if partitions.capacity() != logical.len() {
             return Err(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             });
         }
         let mut count = 0usize;
@@ -110,26 +113,26 @@ impl ResolvedTopics {
             .checked_mul(SUBSCRIPTION_NAME_COPIES)
             .and_then(|bytes| {
                 count
-                    .checked_mul(std::mem::size_of::<TopicBinding>())
+                    .checked_mul(mem::size_of::<TopicBinding>())
                     .and_then(|descriptors| bytes.checked_add(descriptors))
             })
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let capacity = original
             .reserve(capacity_bytes)
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let mut bindings = Vec::new();
         bindings
             .try_reserve_exact(count)
             .map_err(|_| NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         if bindings.capacity() != count {
             return Err(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             });
         }
         for (logical_index, (&physical_count, topic)) in partitions.iter().zip(logical).enumerate()
@@ -145,11 +148,11 @@ impl ResolvedTopics {
                 physical
                     .try_reserve_exact(size)
                     .map_err(|_| NorthwardError::MemoryAdmission {
-                        kind: std::io::ErrorKind::OutOfMemory,
+                        kind: StdErrorKind::OutOfMemory,
                     })?;
                 if physical.capacity() != size {
                     return Err(NorthwardError::MemoryAdmission {
-                        kind: std::io::ErrorKind::OutOfMemory,
+                        kind: StdErrorKind::OutOfMemory,
                     });
                 }
                 physical.push_str(topic);
@@ -177,10 +180,7 @@ impl ResolvedTopics {
         }
         drop(partitions);
         drop(plan_capacity);
-        let owner = bytes::Bytes::from_owner(ng_gateway_runtime::allocation::BackingOwner::new(
-            [0u8],
-            capacity,
-        ));
+        let owner = Bytes::from_owner(BackingOwner::new([0u8], capacity));
         Ok(Self { bindings, owner })
     }
     fn names(&self) -> impl Iterator<Item = &str> {
@@ -316,7 +316,7 @@ impl DownlinkSubscription {
                 .build::<Vec<u8>, _>(builder)
                 .await
                 .map_err(|error| match error {
-                    pulsar::Error::Consumer(
+                    PulsarError::Consumer(
                         ConsumerError::UnconfirmedAssociation { .. }
                         | ConsumerError::BuildRetirementLost,
                     ) => NorthwardError::ShutdownIncomplete {
@@ -364,7 +364,7 @@ impl DownlinkSubscription {
                     Err(error @ NorthwardError::ShutdownIncomplete { .. }) => return Err(error),
                     Err(error) => match retry.on_failure() {
                         RetryDecision::RetryAfter(delay) => {
-                            tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(delay) => {} }
+                            tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = time::sleep(delay) => {} }
                             continue;
                         }
                         RetryDecision::Exhausted => return Err(error),
@@ -385,7 +385,7 @@ impl DownlinkSubscription {
                     warn!(app_id=self.app_id, error=%reason, "Pulsar downlink failed");
                     match retry.on_failure() {
                         RetryDecision::RetryAfter(delay) => {
-                            tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(delay) => {} }
+                            tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = time::sleep(delay) => {} }
                         }
                         RetryDecision::Exhausted => {
                             return Err(NorthwardError::RuntimeError { reason })
@@ -426,8 +426,8 @@ impl DownlinkSubscription {
                             md.properties.iter().any(|entry| entry.key == key && entry.value == value)
                         },
                     };
-                    let control = ng_gateway_northward_codec::mapping::control::MappingControl::for_attempt(
-                        ng_gateway_sdk::cancellation::Cancellation::from(cancel),
+                    let control = MappingControl::for_attempt(
+                        Cancellation::from(cancel),
                     );
                     let (forwarded, last_error) = match policy.decode(&meta, &msg.payload.data, &control) {
                         Ok(Some(event)) => match ingress.forward(event).await {
@@ -477,7 +477,7 @@ impl DownlinkSubscription {
                                         tokio::select! {
                         biased;
                                             _ = cancel.cancelled() => break,
-                                            _ = tokio::time::sleep(self.limits.negative_ack_redelivery_delay) => {}
+                                            _ = time::sleep(self.limits.negative_ack_redelivery_delay) => {}
                                         }
                                         tokio::select! {
                         biased;

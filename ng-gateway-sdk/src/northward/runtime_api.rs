@@ -12,7 +12,7 @@ use crate::{
     southward::{RuntimeDelta, RuntimePoint},
 };
 
-use std::{io, sync::Arc};
+use std::{io::Result as StdResult, ops::Deref, sync::Arc};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 /// A change requiring a read of this application's currently authorized scope.
@@ -122,7 +122,7 @@ impl PointChanges {
 fn point_ids(
     original: &ByteBudget,
     points: &[Arc<dyn RuntimePoint>],
-) -> io::Result<Option<Shared<[i32]>>> {
+) -> StdResult<Option<Shared<[i32]>>> {
     if points.is_empty() {
         return Ok(None);
     }
@@ -173,7 +173,7 @@ pub enum PointList {
     Native(Buffer<PointSnapshot>),
 }
 
-impl std::ops::Deref for PointList {
+impl Deref for PointList {
     type Target = [PointSnapshot];
 
     fn deref(&self) -> &Self::Target {

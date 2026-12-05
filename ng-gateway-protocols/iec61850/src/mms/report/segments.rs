@@ -4,8 +4,14 @@
 //! guard. This module does not publish values or decide a GI baseline: a newer
 //! change report may interleave an older GI and must win per member later.
 
-use super::{binding, Limits as ReportLimits, Report, ReportedOptions};
-use crate::{error::ProtocolError, mms::owner::UnconfirmedFrame};
+use super::{Limits as ReportLimits, Report, ReportedOptions};
+use crate::{
+    error::ProtocolError,
+    mms::{
+        owner::UnconfirmedFrame,
+        report::binding::{Binding, Issue},
+    },
+};
 use bytes::Bytes;
 use std::{mem::size_of, sync::Arc};
 
@@ -31,7 +37,7 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalidation {
     WrongAssociation,
-    Binding(binding::Issue),
+    Binding(Issue),
     Expired,
     MissingFirstSegment,
     SegmentGap,
@@ -112,7 +118,7 @@ pub enum Outcome<'owner, 'wire> {
 
 pub struct Assembler {
     association: u64,
-    binding: Arc<binding::Binding>,
+    binding: Arc<Binding>,
     report_limits: ReportLimits,
     limits: Limits,
     pending: Vec<Pending>,
@@ -127,7 +133,7 @@ pub struct Assembler {
 impl Assembler {
     pub fn new(
         association: u64,
-        binding: Arc<binding::Binding>,
+        binding: Arc<Binding>,
         report_limits: ReportLimits,
         limits: Limits,
         now_ms: u64,

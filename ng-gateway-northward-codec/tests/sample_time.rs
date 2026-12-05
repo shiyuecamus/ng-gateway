@@ -7,6 +7,7 @@ use ng_gateway_models::{
 };
 use ng_gateway_northward_codec::{
     codec::{encode_uplink, NorthwardUplinkFormat},
+    mapping::control::MappingControl,
     payload::{build_context, PayloadBuffer, UplinkEventKind},
 };
 use ng_gateway_sdk::{
@@ -124,7 +125,7 @@ fn kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock(
         UplinkEventKind::Telemetry,
         &data,
         &runtime,
-        ng_gateway_northward_codec::mapping::control::MappingControl::default(),
+        MappingControl::default(),
     )
     .ok_or("missing context")?;
     assert_eq!(

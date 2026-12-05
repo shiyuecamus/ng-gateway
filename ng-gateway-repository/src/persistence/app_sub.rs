@@ -1,6 +1,7 @@
 //! SQLite rows and typed JSON for northward subscriptions.
 
 use super::app;
+use crate::persistence::app::Entity as AppEntity;
 use ng_gateway_domain::domain::app_sub::AppSubInfo;
 use sea_orm::{entity::prelude::*, FromJsonQueryResult};
 use serde::{Deserialize, Serialize};
@@ -32,13 +33,13 @@ pub enum Relation {
     App,
 }
 
-impl Related<app::Entity> for Entity {
+impl Related<AppEntity> for Entity {
     fn to() -> RelationDef {
         Relation::App.def()
     }
 }
 
-impl Related<Entity> for app::Entity {
+impl Related<Entity> for AppEntity {
     fn to() -> RelationDef {
         Relation::App.def().rev()
     }

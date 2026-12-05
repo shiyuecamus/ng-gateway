@@ -1,7 +1,7 @@
 //! Native byte parsing and original-domain lifetime only; no control execution.
 
 use super::*;
-use std::error::Error;
+use std::{error::Error, iter, str};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -31,7 +31,7 @@ fn native_slice_matches_values_errors_and_unchanged_text_entry() -> TestResult {
     for depth in [126, 127, 128, 129] {
         let mut input = vec![b'['; depth];
         input.extend_from_slice(b"null");
-        input.extend(std::iter::repeat_n(b']', depth));
+        input.extend(iter::repeat_n(b']', depth));
         cases.push(input);
     }
     for input in cases {
@@ -46,7 +46,7 @@ fn native_slice_matches_values_errors_and_unchanged_text_entry() -> TestResult {
             (Ok(expected), Ok(actual)) => {
                 assert_eq!(*actual, expected);
                 assert_eq!(receiving.bytes(), 0);
-                if let Ok(text) = std::str::from_utf8(&input) {
+                if let Ok(text) = str::from_utf8(&input) {
                     let prior = parse(&receiving, text)?;
                     assert_eq!(*prior, *actual);
                     assert_eq!(prior.retained().bytes(), actual.retained().bytes());
@@ -60,7 +60,7 @@ fn native_slice_matches_values_errors_and_unchanged_text_entry() -> TestResult {
                 assert_eq!(actual.column(), expected.column());
                 assert_eq!(actual.to_string(), expected.to_string());
                 assert!(receiving.bytes() > 0);
-                if let Ok(text) = std::str::from_utf8(&input) {
+                if let Ok(text) = str::from_utf8(&input) {
                     let expected_text = serde_json::from_str::<Value>(text)
                         .err()
                         .ok_or("text oracle unexpectedly succeeded")?;

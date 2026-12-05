@@ -3,13 +3,13 @@
 use ng_gateway_domain::enums::{
     common::{
         AccessMode as DomainAccessMode, CollectionType as DomainCollectionType,
-        DataPointType as DomainDataPointType, DataType as DomainDataType, OsArch as DomainOsArch,
-        OsType as DomainOsType, ReportType as DomainReportType, SourceType as DomainSourceType,
-        Status as DomainStatus,
+        DataPointType as DomainDataPointType, OsArch as DomainOsArch, OsType as DomainOsType,
+        ReportType as DomainReportType, SourceType as DomainSourceType, Status as DomainStatus,
     },
     menu::MenuType as DomainMenuType,
     role::RoleType as DomainRoleType,
 };
+use ng_gateway_models::value::data_type::DataType as ModelDataType;
 use sea_orm::{DeriveActiveEnum, EnumIter};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
@@ -62,7 +62,7 @@ stored_integer! {
 
 stored_integer! {
     #[derive(Copy)]
-    DataType as DomainDataType {
+    DataType as ModelDataType {
         Boolean = 0,
         Int8 = 1,
         UInt8 = 2,

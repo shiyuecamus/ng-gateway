@@ -28,7 +28,7 @@ use std::{
 use tokio::{
     runtime::Handle,
     sync::Mutex,
-    time::{timeout_at, Instant},
+    time::{self, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -205,7 +205,7 @@ async fn schedule_pruning(
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_millis(cfg.snapshot_gc_interval_ms().max(200))) => {
+            _ = time::sleep(Duration::from_millis(cfg.snapshot_gc_interval_ms().max(200))) => {
                 let workers = cfg.snapshot_gc_workers().clamp(1, SNAPSHOT_GC_MAX_WORKERS);
                 let limit = cfg.max_devices_per_snapshot_tick().max(1);
                 let mut ids: Vec<i32> = snapshots.iter().map(|entry| *entry.key()).collect();

@@ -16,7 +16,7 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::allocation::Buffer;
 use std::{
     collections::{BTreeMap, HashSet},
-    io,
+    io::ErrorKind as StdErrorKind,
     net::IpAddr,
 };
 
@@ -65,9 +65,7 @@ impl<'a> InterfaceRows<'a> {
     ) -> NGResult<()> {
         self.receiving.check().map_err(NGError::network_admission)?;
         if self.index.contains_key(&interface.index) {
-            return Err(NGError::network_admission(
-                io::ErrorKind::InvalidData.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::InvalidData.into()));
         }
         if should_skip_interface(interface.name) {
             self.index.insert(interface.index, None);
@@ -127,24 +125,20 @@ impl<'a> InterfaceRows<'a> {
         let position = self
             .index
             .get(&address.index)
-            .ok_or_else(|| NGError::network_admission(io::ErrorKind::InvalidData.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::InvalidData.into()))?;
         let Some(position) = *position else {
             return Ok(());
         };
         let row = self
             .rows
             .get_mut(position)
-            .ok_or_else(|| NGError::network_admission(io::ErrorKind::InvalidData.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::InvalidData.into()))?;
         match address.ip {
             IpAddr::V4(ip) => {
                 let prefix = match address.netmask {
                     Some(IpAddr::V4(mask)) => u32::from(mask).count_ones() as u8,
                     None => 24,
-                    _ => {
-                        return Err(NGError::network_admission(
-                            io::ErrorKind::InvalidData.into(),
-                        ))
-                    }
+                    _ => return Err(NGError::network_admission(StdErrorKind::InvalidData.into())),
                 };
                 reserve_entry(self.receiving, &mut row.ipv4)?;
                 row.ipv4
@@ -158,11 +152,7 @@ impl<'a> InterfaceRows<'a> {
                 let prefix = match address.netmask {
                     Some(IpAddr::V6(mask)) => u128::from(mask).count_ones() as u8,
                     None => 64,
-                    _ => {
-                        return Err(NGError::network_admission(
-                            io::ErrorKind::InvalidData.into(),
-                        ))
-                    }
+                    _ => return Err(NGError::network_admission(StdErrorKind::InvalidData.into())),
                 };
                 reserve_entry(self.receiving, &mut row.ipv6)?;
                 row.ipv6
@@ -233,7 +223,7 @@ fn reserve_entry<T>(receiving: &RequestInput<()>, values: &mut Buffer<T>) -> NGR
         let next = values
             .capacity()
             .checked_mul(2)
-            .ok_or_else(|| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?
             .max(4);
         values
             .try_grow_capacity(receiving.origin().allocation_budget(), next)

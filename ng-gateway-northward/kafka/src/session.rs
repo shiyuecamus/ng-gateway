@@ -10,6 +10,7 @@ use super::{
     handle::KafkaHandle,
     producer::ProducerOwner,
 };
+use crate::config::{KafkaSaslConfig, KafkaTlsConfig};
 use async_trait::async_trait;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -201,7 +202,7 @@ pub(super) fn build_client_config_base(app_id: i32, conn: &KafkaConnectionConfig
     cfg
 }
 
-fn apply_tls_config(cfg: &mut ClientConfig, tls: &crate::config::KafkaTlsConfig) {
+fn apply_tls_config(cfg: &mut ClientConfig, tls: &KafkaTlsConfig) {
     if let Some(v) = tls.ca_location.as_deref() {
         cfg.set("ssl.ca.location", v);
     }
@@ -219,7 +220,7 @@ fn apply_tls_config(cfg: &mut ClientConfig, tls: &crate::config::KafkaTlsConfig)
     }
 }
 
-fn apply_sasl_config(cfg: &mut ClientConfig, sasl: &crate::config::KafkaSaslConfig) {
+fn apply_sasl_config(cfg: &mut ClientConfig, sasl: &KafkaSaslConfig) {
     let mechanism = match sasl.mechanism {
         KafkaSaslMechanism::Plain => "PLAIN",
         KafkaSaslMechanism::ScramSha256 => "SCRAM-SHA-256",

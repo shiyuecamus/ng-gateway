@@ -21,14 +21,15 @@ use opcua_client::{
     SubscriptionActivity, UARequest,
 };
 use opcua_types::{
-    admission::shared::SharedDecoded, ReadValueId, StatusCode, TimestampsToReturn, VariableId,
-    Variant,
+    admission::shared::SharedDecoded, constants, ReadValueId, StatusCode, TimestampsToReturn,
+    VariableId, Variant,
 };
 use std::{sync::Arc, time::Instant};
 use tracing::Instrument;
 
 mod loop_status;
 use loop_status::{LoopPublisher, LoopStatus};
+use tokio::time;
 
 /// Retire only this exact attempt after the actual stream/future has stopped.
 struct LoopOwner {
@@ -169,7 +170,7 @@ impl Session for OpcUaSession {
             load_namespace_map(&self.session, deadline).await?;
             let snapshot = self.handle.resolve_session_nodes(&self.session)?;
             let capacity = probe_capacity(&self.session, deadline).await;
-            let mut effective = opcua_types::constants::MAX_ARRAY_LENGTH.max(1);
+            let mut effective = constants::MAX_ARRAY_LENGTH.max(1);
             if let Some(limit) = capacity.read.max_nodes_per_read {
                 effective = effective.min(limit as usize);
             }
@@ -199,7 +200,7 @@ impl Session for OpcUaSession {
         tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => Err(DriverError::SessionError(
+            _ = time::sleep_until(deadline.into()) => Err(DriverError::SessionError(
                 "OPC UA initialization deadline expired".into(),
             )),
             result = initialized => result,

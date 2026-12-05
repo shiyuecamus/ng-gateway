@@ -36,6 +36,7 @@
 use crate::{
     admission::{future::AdmittedFuture, task::TaskSet, ByteBudget},
     allocation::{Buffer, PreparedShared, Shared},
+    capability::{Context as CapabilityContext, Definition, Reply},
     collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     delivery::{DeliveryRequest, DeliveryTicket},
@@ -43,23 +44,34 @@ use crate::{
     ffi::runtime::LibraryBinding,
     northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
     southward::{
-        model::SouthwardInitContext, CollectItem, Driver, DriverFactory, RuntimeAction,
-        RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        concurrency::CollectorConcurrencyProfile,
+        model::{ActionModel, ChannelModel, DeviceModel, PointModel, SouthwardInitContext},
+        preparation::{Context, Resources},
+        CollectItem, CollectionGroupKey, Driver, DriverFactory, RuntimeAction, RuntimeChannel,
+        RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
+    supervision::state::ConnectionState,
 };
+use bytes::Bytes;
+use mpsc::{error::TrySendError, Receiver, Sender as MpscSender};
+use oneshot::{Receiver as OneshotReceiver, Sender};
+use serde_json::Value;
+use uuid::Uuid;
 
 use ng_gateway_models::{
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::NGValue,
 };
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, watch::Receiver as WatchReceiver, Mutex as SyncMutex, Semaphore},
     task::JoinHandle,
+    time,
 };
 use tokio_util::{context::TokioContext, sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{info_span, warn, Instrument};
@@ -99,9 +111,9 @@ impl RuntimeAwareDriverFactory {
         binding: LibraryBinding,
         mailbox_capacity: usize,
         make: impl FnOnce() -> F,
-    ) -> io::Result<Shared<dyn DriverFactory>> {
+    ) -> StdResult<Shared<dyn DriverFactory>> {
         if mailbox_capacity == 0 || mailbox_capacity > Semaphore::MAX_PERMITS {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let original = binding.budget();
         let rt_handle = binding.handle().clone();
@@ -109,7 +121,7 @@ impl RuntimeAwareDriverFactory {
         // Result remains inside this actual allocation; projection never moves its value.
         let prepared = Shared::try_new(original, || {
             let inner = Shared::try_new(original, make)?.map(|value| value as &dyn DriverFactory);
-            Ok::<Self, io::Error>(Self {
+            Ok::<Self, IoError>(Self {
                 inner,
                 mailbox_capacity,
                 rt_handle,
@@ -120,14 +132,14 @@ impl RuntimeAwareDriverFactory {
             result
                 .as_ref()
                 .map(|factory| factory as &dyn DriverFactory)
-                .map_err(|error| io::Error::from(error.kind()))
+                .map_err(|error| IoError::from(error.kind()))
         })
     }
 }
 
 #[async_trait::async_trait]
 impl DriverFactory for RuntimeAwareDriverFactory {
-    fn capabilities(&self) -> &'static [crate::capability::Definition] {
+    fn capabilities(&self) -> &'static [Definition] {
         self.inner.capabilities()
     }
     fn preparation_bytes(&self, channel: &dyn RuntimeChannel) -> DriverResult<usize> {
@@ -135,22 +147,22 @@ impl DriverFactory for RuntimeAwareDriverFactory {
     }
     async fn prepare_configuration(
         &self,
-        context: crate::southward::preparation::Context,
-    ) -> DriverResult<Option<Arc<dyn crate::southward::preparation::Resources>>> {
+        context: Context,
+    ) -> DriverResult<Option<Arc<dyn Resources>>> {
         let handle = self.rt_handle.clone();
         // The host owns this future; never spawn an abort-on-drop IO owner here.
         TokioContext::new(self.inner.prepare_configuration(context), handle).await
     }
     async fn verify_configuration(
         &self,
-        resources: Arc<dyn crate::southward::preparation::Resources>,
-        context: crate::southward::preparation::Context,
+        resources: Arc<dyn Resources>,
+        context: Context,
     ) -> DriverResult<()> {
         let handle = self.rt_handle.clone();
         TokioContext::new(self.inner.verify_configuration(resources, context), handle).await
     }
     async fn create_driver(&self, ctx: SouthwardInitContext) -> DriverResult<Shared<dyn Driver>> {
-        if !crate::admission::ByteBudget::is_same_domain(&ctx.allocation_budget, &self.original) {
+        if !ByteBudget::is_same_domain(&ctx.allocation_budget, &self.original) {
             return Err(DriverError::InvalidStateError(
                 "driver construction used a foreign allocation domain".into(),
             ));
@@ -175,7 +187,7 @@ impl DriverFactory for RuntimeAwareDriverFactory {
         let join = AdmittedFuture::new(&self.original, || {
             async move { inner.create_driver(ctx).await }.instrument(span)
         })
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
         .map(|future| handle.spawn(future))
         .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
         let abortable = AbortOnDropHandle::new(join);
@@ -208,38 +220,27 @@ impl DriverFactory for RuntimeAwareDriverFactory {
                 self.original.clone(),
             ))
             .map_err(|error| {
-                crate::error::DriverError::ExecutionError(format!(
-                    "driver output initialization failed: {error}"
-                ))
+                DriverError::ExecutionError(format!("driver output initialization failed: {error}"))
             })?
             .map(|driver| driver as &dyn Driver))
     }
 
     fn convert_runtime_channel(
         &self,
-        channel: crate::southward::model::ChannelModel,
+        channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
         self.inner.convert_runtime_channel(channel)
     }
 
-    fn convert_runtime_device(
-        &self,
-        device: crate::southward::model::DeviceModel,
-    ) -> DriverResult<Arc<dyn RuntimeDevice>> {
+    fn convert_runtime_device(&self, device: DeviceModel) -> DriverResult<Arc<dyn RuntimeDevice>> {
         self.inner.convert_runtime_device(device)
     }
 
-    fn convert_runtime_point(
-        &self,
-        point: crate::southward::model::PointModel,
-    ) -> DriverResult<Arc<dyn RuntimePoint>> {
+    fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
         self.inner.convert_runtime_point(point)
     }
 
-    fn convert_runtime_action(
-        &self,
-        action: crate::southward::model::ActionModel,
-    ) -> DriverResult<Arc<dyn RuntimeAction>> {
+    fn convert_runtime_action(&self, action: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
         self.inner.convert_runtime_action(action)
     }
 }
@@ -249,21 +250,21 @@ enum DriverCall {
     Collect {
         items: Arc<[CollectItem]>,
         context: CollectionContext,
-        reply: oneshot::Sender<DriverResult<CollectionOutcome>>,
+        reply: Sender<DriverResult<CollectionOutcome>>,
     },
     Execute {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
         context: ControlContext,
-        reply: oneshot::Sender<DriverResult<ControlOutcome>>,
+        reply: Sender<DriverResult<ControlOutcome>>,
     },
     Write {
         device: Arc<dyn RuntimeDevice>,
         point: Arc<dyn RuntimePoint>,
         value: NGValue,
         context: ControlContext,
-        reply: oneshot::Sender<DriverResult<ControlOutcome>>,
+        reply: Sender<DriverResult<ControlOutcome>>,
     },
 }
 
@@ -272,13 +273,13 @@ enum DriverCall {
 /// This isolates the `cdylib` driver execution on the `cdylib` runtime and
 /// keeps host calls lightweight.
 struct RuntimeAwareDriver {
-    worker: tokio::sync::Mutex<DriverShutdown>,
+    worker: SyncMutex<DriverShutdown>,
     inner: Shared<dyn Driver>,
-    tx: mpsc::Sender<DriverCall>,
+    tx: MpscSender<DriverCall>,
     cancel_token: CancellationToken,
     channel_id: i32,
     collect_sem: Arc<Semaphore>,
-    rx: Mutex<Option<mpsc::Receiver<DriverCall>>>,
+    rx: Mutex<Option<Receiver<DriverCall>>>,
     rt_handle: Handle,
     /// The real factory's original process domain, never a request-local substitute.
     original: ByteBudget,
@@ -301,7 +302,7 @@ impl RuntimeAwareDriver {
         // Bounded actor mailbox. Backpressure is applied at the API boundary.
         let (tx, rx) = mpsc::channel(mailbox_capacity);
         Self {
-            worker: tokio::sync::Mutex::new(DriverShutdown::default()),
+            worker: SyncMutex::new(DriverShutdown::default()),
             inner,
             tx,
             cancel_token: CancellationToken::new(),
@@ -313,7 +314,7 @@ impl RuntimeAwareDriver {
         }
     }
 
-    fn take_rx(&self) -> DriverResult<mpsc::Receiver<DriverCall>> {
+    fn take_rx(&self) -> DriverResult<Receiver<DriverCall>> {
         let mut guard = self.rx.lock().map_err(|_| {
             DriverError::ExecutionError("Driver runtime mutex poisoned".to_string())
         })?;
@@ -328,7 +329,7 @@ impl RuntimeAwareDriver {
         &self,
         context: &ControlContext,
         call: DriverCall,
-        result: oneshot::Receiver<DriverResult<ControlOutcome>>,
+        result: OneshotReceiver<DriverResult<ControlOutcome>>,
     ) -> DriverResult<ControlOutcome> {
         let handle = self.rt_handle.clone();
         // Host polling does not enter the statically linked plugin Tokio context.
@@ -339,10 +340,10 @@ impl RuntimeAwareDriver {
             biased;
             _ = self.cancel_token.cancelled() => return Err(DriverError::Unreachable("Driver is stopping".into())),
             _ = context.cancellation().cancelled() => return Err(DriverError::InvalidStateError("Control was cancelled before admission".into())),
-            result = tokio::time::timeout_at(context.deadline().into(), self.tx.send(call)) => result,
+            result = time::timeout_at(context.deadline().into(), self.tx.send(call)) => result,
         };
         admission
-            .map_err(|_| DriverError::Timeout(std::time::Duration::ZERO))?
+            .map_err(|_| DriverError::Timeout(Duration::ZERO))?
             .map_err(|_| DriverError::Unreachable("Driver mailbox closed".into()))?;
         // Admission has transferred ownership. The original deadline controls
         // sending, not collection of already observed completion evidence.
@@ -358,9 +359,9 @@ impl Driver for RuntimeAwareDriver {
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> DriverResult<crate::capability::Reply> {
+        request: Bytes,
+        context: CapabilityContext,
+    ) -> DriverResult<Reply> {
         let handle = self.rt_handle.clone();
         TokioContext::new(
             self.inner
@@ -395,12 +396,12 @@ impl Driver for RuntimeAwareDriver {
                     "collection registry admission refused: {error}"
                 ))
             })?;
-        let mut controls = TaskSet::<DriverResult<uuid::Uuid>>::new(&self.original, max_inflight)
+        let mut controls = TaskSet::<DriverResult<Uuid>>::new(&self.original, max_inflight)
             .map_err(|error| {
-            DriverError::ExecutionError(format!("control registry admission refused: {error}"))
-        })?;
+                DriverError::ExecutionError(format!("control registry admission refused: {error}"))
+            })?;
         let mut control_cancellations = Buffer::try_new(&self.original, max_inflight, |_| {
-            None::<(uuid::Uuid, CancellationToken)>
+            None::<(Uuid, CancellationToken)>
         })
         .map_err(|error| {
             DriverError::ExecutionError(format!("control metadata admission refused: {error}"))
@@ -542,7 +543,7 @@ impl Driver for RuntimeAwareDriver {
                 let stopped = inner.stop().await;
                 match control_owner_failure { Some(reason) => Err(DriverError::ShutdownIncomplete {reason}), None => stopped }
             }.instrument(actor_span)
-        }).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory)).map(|future| handle.spawn(future)).map_err(|error| DriverError::ExecutionError(format!("driver actor admission refused: {error}")))?;
+        }).ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory)).map(|future| handle.spawn(future)).map_err(|error| DriverError::ExecutionError(format!("driver actor admission refused: {error}")))?;
         shutdown.task = Some(worker);
         drop(shutdown);
         rx_res
@@ -559,7 +560,7 @@ impl Driver for RuntimeAwareDriver {
                 let inner = self.inner.clone();
                 shutdown.task = Some(
                     AdmittedFuture::new(&self.original, || async move { inner.stop().await })
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+                        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
                         .map(|future| handle.spawn(future))
                         .map_err(|error| DriverError::ShutdownIncomplete {
                             reason: format!("driver stop task admission refused: {error}"),
@@ -611,16 +612,11 @@ impl Driver for RuntimeAwareDriver {
         .await
     }
 
-    fn collection_group_key(
-        &self,
-        device: &dyn RuntimeDevice,
-    ) -> Option<crate::southward::CollectionGroupKey> {
+    fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
         self.inner.collection_group_key(device)
     }
 
-    fn collector_concurrency_profile(
-        &self,
-    ) -> crate::southward::concurrency::CollectorConcurrencyProfile {
+    fn collector_concurrency_profile(&self) -> CollectorConcurrencyProfile {
         self.inner.collector_concurrency_profile()
     }
 
@@ -660,9 +656,7 @@ impl Driver for RuntimeAwareDriver {
         self.dispatch_control(&context, call, result).await
     }
 
-    fn subscribe_connection_state(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Arc<crate::supervision::state::ConnectionState>> {
+    fn subscribe_connection_state(&self) -> WatchReceiver<Arc<ConnectionState>> {
         self.inner.subscribe_connection_state()
     }
 }
@@ -689,9 +683,9 @@ impl RuntimeAwarePluginFactory {
         binding: LibraryBinding,
         channel_capacity: usize,
         make: impl FnOnce() -> F,
-    ) -> io::Result<Shared<dyn PluginFactory>> {
+    ) -> StdResult<Shared<dyn PluginFactory>> {
         if channel_capacity == 0 || channel_capacity > Semaphore::MAX_PERMITS {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let original = binding.budget();
         let rt_handle = binding.handle().clone();
@@ -699,7 +693,7 @@ impl RuntimeAwarePluginFactory {
         // Result remains inside this actual allocation; projection never moves its value.
         let prepared = Shared::try_new(original, || {
             let inner = Shared::try_new(original, make)?.map(|value| value as &dyn PluginFactory);
-            Ok::<Self, io::Error>(Self {
+            Ok::<Self, IoError>(Self {
                 inner,
                 channel_capacity,
                 rt_handle,
@@ -710,14 +704,14 @@ impl RuntimeAwarePluginFactory {
             result
                 .as_ref()
                 .map(|factory| factory as &dyn PluginFactory)
-                .map_err(|error| io::Error::from(error.kind()))
+                .map_err(|error| IoError::from(error.kind()))
         })
     }
 }
 
 #[async_trait::async_trait]
 impl PluginFactory for RuntimeAwarePluginFactory {
-    fn capabilities(&self) -> &'static [crate::capability::Definition] {
+    fn capabilities(&self) -> &'static [Definition] {
         self.inner.capabilities()
     }
 
@@ -725,7 +719,7 @@ impl PluginFactory for RuntimeAwarePluginFactory {
         &self,
         ctx: NorthwardInitContext,
     ) -> NorthwardResult<Shared<dyn Plugin>> {
-        if !crate::admission::ByteBudget::is_same_domain(&ctx.allocation_budget, &self.original) {
+        if !ByteBudget::is_same_domain(&ctx.allocation_budget, &self.original) {
             return Err(NorthwardError::RuntimeError {
                 reason: "plugin construction used a foreign allocation domain".into(),
             });
@@ -749,7 +743,7 @@ impl PluginFactory for RuntimeAwarePluginFactory {
         let join = AdmittedFuture::new(&self.original, || {
             async move { inner.create_plugin(ctx).await }.instrument(span)
         })
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
         .map(|future| handle.spawn(future))
         .map_err(|error| NorthwardError::RuntimeError {
             reason: error.to_string(),
@@ -785,18 +779,15 @@ impl PluginFactory for RuntimeAwarePluginFactory {
                 rx: Mutex::new(Some(rx)),
                 rt_handle: self.rt_handle.clone(),
                 original: self.original.clone(),
-                actor_shutdown: tokio::sync::Mutex::new(PluginShutdown::default()),
+                actor_shutdown: SyncMutex::new(PluginShutdown::default()),
             })
-            .map_err(|error| crate::error::NorthwardError::RuntimeError {
+            .map_err(|error| NorthwardError::RuntimeError {
                 reason: format!("plugin output initialization failed: {error}"),
             })?
             .map(|plugin| plugin as &dyn Plugin))
     }
 
-    fn convert_plugin_config(
-        &self,
-        config: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+    fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
         self.inner.convert_plugin_config(config)
     }
 
@@ -811,7 +802,7 @@ impl PluginFactory for RuntimeAwarePluginFactory {
 
 struct PluginDelivery {
     request: DeliveryRequest,
-    reply: oneshot::Sender<NorthwardResult<DeliveryTicket>>,
+    reply: Sender<NorthwardResult<DeliveryTicket>>,
 }
 
 /// Cancellation-safe ownership of the native actor and its terminal stop result.
@@ -828,13 +819,13 @@ mod plugin_tests;
 struct RuntimeAwarePlugin {
     inner: Shared<dyn Plugin>,
     app_id: i32,
-    tx: mpsc::Sender<PluginDelivery>,
+    tx: MpscSender<PluginDelivery>,
     cancel_token: CancellationToken,
-    rx: Mutex<Option<mpsc::Receiver<PluginDelivery>>>,
+    rx: Mutex<Option<Receiver<PluginDelivery>>>,
     rt_handle: Handle,
     /// Retain original execution/reply ownership through the actual actor lifetime.
     original: ByteBudget,
-    actor_shutdown: tokio::sync::Mutex<PluginShutdown>,
+    actor_shutdown: SyncMutex<PluginShutdown>,
 }
 
 #[async_trait::async_trait]
@@ -874,7 +865,7 @@ impl Plugin for RuntimeAwarePlugin {
                             let deadline = message.request.deadline;
                             let result = tokio::select! {
                                 _ = cancel_token.cancelled() => Err(NorthwardError::NotConnected),
-                                result = tokio::time::timeout_at(deadline.into(), inner.submit_delivery(message.request)) => result
+                                result = time::timeout_at(deadline.into(), inner.submit_delivery(message.request)) => result
                                     .unwrap_or(Err(NorthwardError::Timeout { timeout_ms: 0, operation: "delivery admission".into() })),
                             };
                             drop(message.reply.send(result));
@@ -885,7 +876,7 @@ impl Plugin for RuntimeAwarePlugin {
                 while let Ok(message) = rx.try_recv() { drop(message.reply.send(Err(NorthwardError::NotConnected))); }
                 inner.stop().await
             }.instrument(actor_span)
-        }).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory)).map(|future| handle.spawn(future)).map_err(|error| NorthwardError::RuntimeError { reason: format!("plugin actor task admission refused: {error}") })?;
+        }).ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory)).map(|future| handle.spawn(future)).map_err(|error| NorthwardError::RuntimeError { reason: format!("plugin actor task admission refused: {error}") })?;
         shutdown.join = Some(actor_join);
         drop(shutdown);
         rx_res.await.map_err(|_| NorthwardError::RuntimeError {
@@ -902,10 +893,10 @@ impl Plugin for RuntimeAwarePlugin {
                 self.tx
                     .try_send(PluginDelivery { request, reply })
                     .map_err(|error| match error {
-                        mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
-                        mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+                        TrySendError::Full(_) => NorthwardError::QueueFull,
+                        TrySendError::Closed(_) => NorthwardError::NotConnected,
                     })?;
-                tokio::time::timeout_at(deadline.into(), result)
+                time::timeout_at(deadline.into(), result)
                     .await
                     .map_err(|_| NorthwardError::Timeout {
                         timeout_ms: 0,
@@ -918,18 +909,16 @@ impl Plugin for RuntimeAwarePlugin {
         .await
     }
 
-    fn subscribe_connection_state(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Arc<crate::supervision::state::ConnectionState>> {
+    fn subscribe_connection_state(&self) -> WatchReceiver<Arc<ConnectionState>> {
         self.inner.subscribe_connection_state()
     }
 
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> NorthwardResult<crate::capability::Reply> {
+        request: Bytes,
+        context: CapabilityContext,
+    ) -> NorthwardResult<Reply> {
         let handle = self.rt_handle.clone();
         TokioContext::new(
             async {
@@ -958,7 +947,7 @@ impl Plugin for RuntimeAwarePlugin {
                     let inner = self.inner.clone();
                     shutdown.join = Some(
                         AdmittedFuture::new(&self.original, || async move { inner.stop().await })
-                            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+                            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
                             .map(|future| task_handle.spawn(future))
                             .map_err(|error| NorthwardError::ShutdownIncomplete {
                                 reason: format!("plugin stop task admission refused: {error}"),
@@ -966,11 +955,13 @@ impl Plugin for RuntimeAwarePlugin {
                     );
                 }
                 if let Some(join) = shutdown.join.as_mut() {
-                    let completed = tokio::time::timeout(std::time::Duration::from_secs(10), join)
-                        .await
-                        .map_err(|_| NorthwardError::ShutdownIncomplete {
-                            reason: "plugin actor shutdown still pending after 10 seconds".into(),
-                        })?;
+                    let completed =
+                        time::timeout(Duration::from_secs(10), join)
+                            .await
+                            .map_err(|_| NorthwardError::ShutdownIncomplete {
+                                reason: "plugin actor shutdown still pending after 10 seconds"
+                                    .into(),
+                            })?;
                     let result = match completed {
                         Ok(result) => result.map_err(|error| error.to_string()),
                         Err(error) => Err(format!("plugin actor shutdown failed: {error}")),

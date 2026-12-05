@@ -16,14 +16,16 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use ng_proto_mc::device::Address;
 
 use std::{
     error::Error,
+    io::Error as IoError,
     str::FromStr,
     sync::atomic::AtomicUsize,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -60,7 +62,7 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
     let mut owners = Vec::new();
     let mut peers = Vec::new();
     for _ in 0..2 {
-        let (transport, mut peer) = tokio::io::duplex(256);
+        let (transport, mut peer) = io::duplex(256);
         let (session, task) = Connection::with_stream(Arc::clone(&native_config), transport)?;
         owners.push(task.spawn());
         assert!(session.wait_for_active().await);
@@ -75,7 +77,7 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
                 peer.write_all(&[0xd0, 0, 0, 0xff, 0xff, 3, 0, 4, 0, 0, 0, 0x34, 0x12])
                     .await?;
             }
-            Ok::<_, std::io::Error>(())
+            Ok::<_, IoError>(())
         }));
     }
     handle.attach_pool(Arc::new(McSessionPool::new(
@@ -104,7 +106,7 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
             transform: Transform::default(),
             address: McAddress {
                 raw: "D100".into(),
-                logical: Some(ng_proto_mc::device::Address::from_str("D100")?),
+                logical: Some(Address::from_str("D100")?),
             },
             string_len_bytes: None,
         }));

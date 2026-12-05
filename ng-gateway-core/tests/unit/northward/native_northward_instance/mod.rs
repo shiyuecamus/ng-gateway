@@ -2,6 +2,7 @@
 
 use super::{database, limits, startup, HostExtensionStoreHub, TestResult};
 use crate::{
+    auth::tests::Fixture,
     lifecycle::StartPolicy,
     northward::{
         actor::AppIo, bus::NorthwardEventsBus, loader::NorthwardLoader,
@@ -15,7 +16,10 @@ use crate::{
 };
 use chrono::DateTime;
 use dashmap::DashMap;
-use ng_gateway_common::metrics::{channel::bounded, NGMetricsHub};
+use ng_gateway_common::{
+    log::control::LogControlRuntime,
+    metrics::{channel::bounded, NGMetricsHub},
+};
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     core::metrics::AppActorState,
@@ -25,7 +29,8 @@ use ng_gateway_domain::{
         plugin::NewPlugin,
     },
     enums::common::{SourceType, Status},
-    settings::{ExtensionStoreSettings, Northward, Southward},
+    lifecycle::installation::RuntimePaths,
+    settings::{ExtensionStoreSettings, LoggingControl, Northward, Southward},
 };
 use ng_gateway_models::{sample::PointSample, value::NGValue};
 use ng_gateway_native::{
@@ -44,6 +49,7 @@ use ng_gateway_repository::app_ext::AppExtensionStore;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryReceipt, DeliveryRequest},
+    engineering,
     ffi::{
         abi::{
             NgOperationKey, NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_NORTHWARD_INSTANCE,
@@ -58,15 +64,25 @@ use ng_gateway_sdk::{
         NorthwardData, NorthwardIngress,
     },
     retry::RetryPolicy,
+    revocation,
     supervision::observer::{NorthwardObserverLabels, ObserverFactory},
 };
+use ng_gateway_test_support::native_logging;
 use std::{
-    num::{NonZeroU32, NonZeroU64},
+    env, fs,
+    num::NonZeroU64,
     path::{Path, PathBuf},
+    str,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::mpsc::Receiver, time::timeout};
+use tokio::{
+    fs as tokio_fs,
+    runtime::Handle,
+    sync::mpsc::{self, Receiver},
+    task,
+    time::{self, timeout, Instant as TimeInstant},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -80,7 +96,12 @@ fn operation(id: u64) -> NgOperationKey {
 async fn mapped_factory(
     path: &Path,
     original: &ByteBudget,
-) -> TestResult<(NativeFactory, HostBudgetProvider, String)> {
+) -> TestResult<(
+    NativeFactory,
+    HostBudgetProvider,
+    String,
+    Arc<NativeImageRegistry>,
+)> {
     let size = path.metadata()?.len();
     let images = NativeImageRegistry::process(
         NativeImageLimits {
@@ -90,29 +111,47 @@ async fn mapped_factory(
             max_concurrent_loads: 1,
         },
         original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let mapped = images.with_image(path, None, Ok).await?;
     let checksum = mapped.checksum().to_owned();
     let expected = ExpectedImage::try_from((mapped.checksum(), i64::try_from(mapped.size())?))?;
     let budget = original.clone();
+    let owner = Arc::clone(&images);
     let (factory, provider) = images
         .with_image(path, Some(expected), move |image| {
             let provider = HostBudgetProvider::new(&budget)
                 .map_err(|error| NativeImageError::Resource(error.kind()))?;
-            let factory = NativeFactory::create(
-                image,
+            let mut factory = None;
+            owner.initialize(
+                &image,
                 PluginKind::Northward,
                 SourceType::BuiltIn,
-                &provider,
-                NonZeroU32::MIN,
-                false,
-            )
-            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                1,
+                |grant, _| {
+                    let callbacks = grant.log_callbacks()?;
+                    // SAFETY: This fixture retains the original verified image and a static sink.
+                    unsafe { native_logging::install_counting_sink(callbacks.set_log_sink) }
+                        .map_err(|status| {
+                            NativeImageError::Initialization(format!(
+                                "test log sink rejected by original image: {status}"
+                            ))
+                        })?;
+                    factory = Some(
+                        NativeFactory::create(grant, &provider, false)
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?,
+                    );
+                    Ok(())
+                },
+            )?;
+            let factory = factory.ok_or_else(|| {
+                NativeImageError::Owner("fixture reused an already issued factory".into())
+            })?;
             Ok((factory, provider))
         })
         .await?;
-    Ok((factory, provider, checksum))
+    Ok((factory, provider, checksum, images))
 }
 
 struct InstalledServices {
@@ -137,20 +176,20 @@ async fn installed(
         Arc::new(DashMap::new()),
         Arc::clone(&metrics),
         Arc::new(Southward::default()),
-        Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        Arc::new(ng_gateway_sdk::engineering::Unavailable),
-        original.clone(),
-        tokio::runtime::Handle::current(),
+        Arc::new(revocation::Unavailable),
+        Arc::new(engineering::Unavailable),
+        original.clone().into(),
+        Handle::current(),
     )?);
     let router = Arc::new(SubscriptionRouter::new(original.clone()));
-    let budget = ng_gateway_native::budget::HostBudgetProvider::retained_sdk(original)?;
+    let budget = HostBudgetProvider::retained_sdk(original)?;
     let scoped = Arc::new(CoreNorthwardRuntimeApi::new(
         southward, router, app_id, budget,
     ));
     let metadata_scope = Arc::clone(&scoped);
     let io = AppIo::new(&metrics, app_id, 71, QueuePolicy::default())?;
     let events_limit = Northward::default();
-    let (events, pending) = tokio::sync::mpsc::channel(2);
+    let (events, pending) = mpsc::channel(2);
     let services = NorthwardServices {
         app_id,
         extension: ExtensionStoreProvider::new(
@@ -191,19 +230,19 @@ async fn installed(
 #[ignore = "requires the exact candidate's ThingsBoard cdylib and independent loopback peer"]
 async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestResult {
     let path = PathBuf::from(
-        std::env::var_os("NG_PHASE01_THINGSBOARD_IMAGE")
+        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE")
             .ok_or("missing the actual separately built ThingsBoard image")?,
     );
-    let port: u16 = std::env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
+    let port: u16 = env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
     let peer_observed = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MQTT_PUBLISH_SEEN").ok_or("missing peer observation path")?,
+        env::var_os("NG_PHASE01_MQTT_PUBLISH_SEEN").ok_or("missing peer observation path")?,
     );
     let peer_release = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MQTT_RELEASE_PUBACK").ok_or("missing peer release path")?,
+        env::var_os("NG_PHASE01_MQTT_RELEASE_PUBACK").ok_or("missing peer release path")?,
     );
-    let tight_store = std::env::var_os("NG_PHASE01_MQTT_TIGHT_STORE").is_some();
+    let tight_store = env::var_os("NG_PHASE01_MQTT_TIGHT_STORE").is_some();
     let original = ByteBudget::try_new(128 * 1024 * 1024)?;
-    let (factory, provider, checksum) = mapped_factory(&path, &original).await?;
+    let (factory, provider, checksum, images) = mapped_factory(&path, &original).await?;
     let config = serde_json::json!({
         "connection": {"mode": "token", "host": "127.0.0.1", "port": port, "access_token": "fixture-only"},
         "communication": {"qos": 1}
@@ -393,18 +432,18 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
                     println!("OBSERVED_NATIVE_STORAGE_REFUSAL\t{checksum}\t{:?}\t{requested}\t{limit}", refusal.reason);
                     return Ok(());
                 }
-                let detail = early.detail.as_deref().and_then(|value| std::str::from_utf8(value).ok());
+                let detail = early.detail.as_deref().and_then(|value| str::from_utf8(value).ok());
                 return Err(format!("native wait completed before PUBLISH: {early:?}, {detail:?}, state={:?}", io.conn_state.latest.load()).into());
             }
             observed = timeout(Duration::from_secs(5), async {
                 while !peer_observed.is_file() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    time::sleep(Duration::from_millis(5)).await;
                 }
             }) => observed.map_err(|_| format!("peer never observed PUBLISH: {:?}", io.conn_state.latest.load()))?,
         }
         assert!(!tight_store, "the tight store should refuse its real persistent checkpoint");
         assert!(timeout(Duration::from_millis(150), waiting.outcome()).await.is_err());
-        std::fs::write(&peer_release, b"release\n")?;
+        fs::write(&peer_release, b"release\n")?;
         let delivered = timeout(Duration::from_secs(5), waiting.outcome()).await?;
         assert_eq!(delivered.status, NG_STATUS_OK, "{delivered:?}");
         assert_eq!(delivered.confirmation, Some(DeliveryReceipt {
@@ -440,9 +479,11 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
     assert_eq!(repeated.status, NG_STATUS_OK, "{repeated:?}");
     drop(repeat);
     drop(instance);
-    timeout(Duration::from_secs(10), async {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    images.retire_log_producers(deadline.into()).await?;
+    time::timeout_at(deadline.into(), async {
         while !provider.drained() {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -458,19 +499,15 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
 async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown() -> TestResult
 {
     let image = PathBuf::from(
-        std::env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
+        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
     );
-    let port: u16 = std::env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
-    let seen = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MQTT_PUBLISH_SEEN").ok_or("missing peer signal")?,
-    );
+    let port: u16 = env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
+    let seen =
+        PathBuf::from(env::var_os("NG_PHASE01_MQTT_PUBLISH_SEEN").ok_or("missing peer signal")?);
     let release = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MQTT_RELEASE_PUBACK")
-            .ok_or("missing acknowledgement signal")?,
+        env::var_os("NG_PHASE01_MQTT_RELEASE_PUBACK").ok_or("missing acknowledgement signal")?,
     );
-    let fixture =
-        crate::auth::tests::Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?)
-            .await?;
+    let fixture = Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?).await?;
     let original = &fixture.original_runtime;
     let file_size = image.metadata()?.len();
     let images = NativeImageRegistry::process(
@@ -481,7 +518,8 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
             max_concurrent_loads: 1,
         },
         original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let probe = images.probe_plugin(&image, SourceType::BuiltIn).await?;
     let checksum = probe.checksum.clone();
@@ -505,7 +543,12 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
         })
         .await?;
     let plugins = Arc::new(DashMap::new());
-    let loader = NorthwardLoader::new(Arc::clone(&plugins), images, Handle::current());
+    let loader = NorthwardLoader::new(
+        Arc::clone(&plugins),
+        images,
+        Handle::current(),
+        LogControlRuntime::new(LoggingControl::default().into()),
+    );
     let artifact = fixture
         .repository()
         .plugin_artifacts()
@@ -525,10 +568,10 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
         Arc::new(DashMap::new()),
         Arc::clone(&metrics),
         Arc::new(Southward::default()),
-        Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        Arc::new(ng_gateway_sdk::engineering::Unavailable),
-        original.clone(),
-        tokio::runtime::Handle::current(),
+        Arc::new(revocation::Unavailable),
+        Arc::new(engineering::Unavailable),
+        original.clone().into(),
+        Handle::current(),
     )?);
     let manager = NGNorthwardManager::new(
         plugins,
@@ -603,18 +646,14 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
                 observation_revision: 0,
             })
             .collect();
-        assert!(
-            actor
-                .send_snapshot(SnapshotDispatch {
-                    data: Arc::new(NorthwardData::Telemetry(TelemetryData::new(
-                        11,
-                        "abi-meter",
-                        samples
-                    ))),
-                    revisions,
-                })
-                .await?
-        );
+        assert!(actor.send_snapshot(&SnapshotDispatch {
+            data: Arc::new(NorthwardData::Telemetry(TelemetryData::new(
+                11,
+                "abi-meter",
+                samples
+            ))),
+            revisions,
+        })?);
         let pending = timeout(Duration::from_secs(6), async {
             loop {
                 if seen.is_file() {
@@ -622,7 +661,7 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
                         return snapshot;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -639,13 +678,13 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
                         return snapshot;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         };
         assert!(pending.progress.has_pending_work);
         assert_eq!(pending.progress.completions.broker_acknowledged.0, 0);
         assert!(timeout(Duration::from_millis(150), terminal).await.is_err());
-        tokio::fs::write(&release, b"release\n").await?;
+        tokio_fs::write(&release, b"release\n").await?;
         let confirmed = timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(snapshot) = actor.queue_quota_snapshot() {
@@ -653,7 +692,7 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
                         return snapshot;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
@@ -666,9 +705,11 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
     manager.stop_and_remove_app(activation.id).await?;
     assert!(manager.get_app(activation.id).is_none());
     assert_eq!(actor.state(), AppActorState::Stopped);
-    actor.stop().await?;
+    actor.stop(None).await?;
     drop(actor);
-    manager.shutdown().await?;
+    manager
+        .shutdown(TimeInstant::now() + Duration::from_secs(2))
+        .await?;
     fixture.service.stop().await?;
     delivery?;
     println!("OBSERVED_CORE_THINGSBOARD_C_ABI\t{checksum}\t{}\t1\tregistered-persisted-image-and-app\tzero-before-puback\tone-after-puback\tjoined-stop-and-repeated-stop", activation.id);

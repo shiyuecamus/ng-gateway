@@ -1,11 +1,14 @@
 //! Typed application retirement evidence; original causes and owners are retained.
 
 use crate::error::NGError;
+use ng_gateway_models::lifecycle::StartupStage;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use std::{
     error::Error,
-    fmt, io,
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::Result as StdResult,
     sync::{Arc, OnceLock},
+    time::Instant as TimeInstant,
 };
 use thiserror::Error;
 use tokio::time::Instant;
@@ -39,21 +42,27 @@ pub enum ShutdownComponent {
     GatewayRevocations,
     /// Gateway northward retirement.
     GatewayNorthward,
+    /// Verified per-image log flush tasks and their host callbacks.
+    GatewayNativeLogs,
 
     /// HTTP listeners, requests, UI preparation and WebSocket tasks.
     Web,
     /// Field protocol, control and northward owners.
     Gateway,
+    /// Dedicated CPU workers and their accepted callbacks.
+    Cpu,
     /// The durable database pool and its journal.
     Database,
     /// Southward host log ingress task retirement.
     DriverLogIngress,
     /// Northward host log ingress task retirement.
     PluginLogIngress,
+    /// The host file writer and all of its retained descriptors.
+    LogFileWriter,
 }
 
-impl fmt::Display for ShutdownComponent {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ShutdownComponent {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(match self {
             Self::Logging => "logging cleanup",
             Self::GatewayCapabilities => "gateway capabilities",
@@ -68,12 +77,15 @@ impl fmt::Display for ShutdownComponent {
             Self::GatewaySouthward => "gateway southward",
             Self::GatewayRevocations => "gateway revocations",
             Self::GatewayNorthward => "gateway northward",
+            Self::GatewayNativeLogs => "native image log producers",
 
             Self::Web => "web",
+            Self::Cpu => "CPU workers",
             Self::Gateway => "gateway",
             Self::Database => "database",
             Self::DriverLogIngress => "driver log ingress",
             Self::PluginLogIngress => "plugin log ingress",
+            Self::LogFileWriter => "host file log writer",
         })
     }
 }
@@ -118,24 +130,30 @@ pub struct ShutdownFailure {
     pub driver_log_ingress: Option<ShutdownStageFailure>,
     /// Retained northward log ingress task retirement evidence.
     pub plugin_log_ingress: Option<ShutdownStageFailure>,
+    /// Completed file writes and the real OS worker join.
+    pub file_writer: Option<ShutdownStageFailure>,
     /// Listener/request/UI/stream retirement evidence.
     pub web: Option<ShutdownStageFailure>,
     /// Native/control/collection/northward retirement evidence.
     pub gateway: Option<ShutdownStageFailure>,
+    /// Dedicated CPU thread retirement evidence.
+    pub cpu: Option<ShutdownStageFailure>,
     /// Durable pool retirement evidence, when both users had already retired.
     pub database: Option<ShutdownStageFailure>,
 }
 
-impl fmt::Display for ShutdownFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ShutdownFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let mut separated = false;
         for failure in [
             &self.web,
             &self.gateway,
+            &self.cpu,
             &self.database,
             &self.logging,
             &self.driver_log_ingress,
             &self.plugin_log_ingress,
+            &self.file_writer,
         ]
         .into_iter()
         .flatten()
@@ -143,7 +161,7 @@ impl fmt::Display for ShutdownFailure {
             if separated {
                 output.write_str("; ")?;
             }
-            fmt::Display::fmt(failure, output)?;
+            Display::fmt(failure, output)?;
             separated = true;
         }
         if !separated {
@@ -158,10 +176,12 @@ impl Error for ShutdownFailure {
         [
             &self.web,
             &self.gateway,
+            &self.cpu,
             &self.database,
             &self.logging,
             &self.driver_log_ingress,
             &self.plugin_log_ingress,
+            &self.file_writer,
         ]
         .into_iter()
         .flatten()
@@ -180,7 +200,7 @@ pub struct ApplicationShutdownFailure {
 
 impl ApplicationShutdownFailure {
     /// Reserve the complete aggregate before any supervised service can start.
-    pub fn new(original: &ByteBudget) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget) -> StdResult<Self> {
         Ok(Self {
             evidence: Shared::try_new(original, OnceLock::new)?,
         })
@@ -198,10 +218,10 @@ impl ApplicationShutdownFailure {
     }
 }
 
-impl fmt::Display for ApplicationShutdownFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ApplicationShutdownFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         match self.evidence() {
-            Some(failure) => fmt::Display::fmt(failure, output),
+            Some(failure) => Display::fmt(failure, output),
             None => output.write_str("Application retirement remains unpublished"),
         }
     }
@@ -232,6 +252,12 @@ pub enum ProcessStateError {
     /// No retained supervisor can confirm startup.
     #[error("Invalid state error: Process supervisor is absent")]
     SupervisorAbsent,
+    /// The constructor or its rollback still owns resources at the original deadline.
+    #[error("Startup retirement is unconfirmed at {stage:?} by {deadline:?}")]
+    StartupRetirementUnconfirmed {
+        stage: StartupStage,
+        deadline: TimeInstant,
+    },
     /// The actual supervisor exited without publishing startup evidence.
     #[error("Invalid state error: Process supervisor exited without startup evidence")]
     StartupEvidenceAbsent,
@@ -244,46 +270,6 @@ pub enum ProcessStateError {
     /// Equal numeric limits cannot substitute for the original admission owner.
     #[error("Invalid state error: Process startup requires the runtime's original configured admission owner")]
     AdmissionOwnerMismatch,
-}
-
-/// A real initialization stage whose original error must remain inspectable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum StartupStage {
-    /// Logging output and its retained cleanup worker.
-    Logging,
-    /// SQLite pool and boot initialization.
-    Database,
-    /// Host cache provider.
-    Cache,
-    /// Immutable permission authority construction.
-    Permissions,
-    /// Constructed gateway owners before activation.
-    GatewayPrepare,
-    /// Gateway topology, collection and background activation.
-    GatewayStart,
-    /// Prepared HTTP/UI owner construction.
-    WebPrepare,
-    /// UI preparation and listener activation.
-    WebStart,
-    /// The process lifecycle supervisor itself.
-    Supervisor,
-}
-
-impl fmt::Display for StartupStage {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output.write_str(match self {
-            Self::Logging => "logging",
-            Self::Database => "database",
-            Self::Cache => "cache",
-            Self::Permissions => "permissions",
-            Self::GatewayPrepare => "gateway preparation",
-            Self::GatewayStart => "gateway activation",
-            Self::WebPrepare => "web preparation",
-            Self::WebStart => "web activation",
-            Self::Supervisor => "process supervisor",
-        })
-    }
 }
 
 /// The original start witness was revoked; no replacement attempt is implied.
@@ -299,7 +285,7 @@ pub enum StartupInterrupted {
     #[error("original process startup deadline exceeded")]
     Deadline {
         /// Original absolute deadline; subsequent waits never replace it.
-        deadline: std::time::Instant,
+        deadline: TimeInstant,
     },
 }
 
@@ -316,8 +302,8 @@ pub struct StartupFailure {
     pub cleanup: Option<NGError>,
 }
 
-impl fmt::Display for StartupFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for StartupFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         write!(output, "{} startup failed: {}", self.stage, self.primary)?;
         if let Some(error) = &self.retirement {
             write!(output, "; initialization retirement failed: {error}")?;
@@ -352,7 +338,7 @@ struct ProcessFailureCause {
 
 impl ProcessFailure {
     /// Admit the complete terminal slot before constructing any process worker.
-    pub fn new(original: &ByteBudget) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget) -> StdResult<Self> {
         Ok(Self {
             cause: Shared::try_new(original, OnceLock::new)?,
         })
@@ -380,10 +366,10 @@ impl ProcessFailure {
     }
 }
 
-impl fmt::Display for ProcessFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ProcessFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         match self.source() {
-            Some(failure) => fmt::Display::fmt(failure, output),
+            Some(failure) => Display::fmt(failure, output),
             None => output.write_str("Process failure remains unpublished"),
         }
     }
@@ -407,16 +393,16 @@ impl Error for ProcessFailure {
 #[derive(Debug)]
 pub struct GatewayShutdownFailure {
     /// Stable stage ordering is the gateway's real shutdown dependency order.
-    pub failures: [Option<Arc<ShutdownStageFailure>>; 12],
+    pub failures: [Option<Arc<ShutdownStageFailure>>; 13],
 }
-impl fmt::Display for GatewayShutdownFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for GatewayShutdownFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let mut separated = false;
         for error in self.failures.iter().flatten() {
             if separated {
                 output.write_str("; ")?;
             }
-            fmt::Display::fmt(error.as_ref(), output)?;
+            Display::fmt(error.as_ref(), output)?;
             separated = true;
         }
         Ok(())

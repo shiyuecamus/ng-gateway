@@ -2,6 +2,7 @@
 
 use super::invalid;
 use crate::types::{EthernetIpDevice, EthernetIpPoint};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::CollectionContext,
@@ -172,14 +173,10 @@ impl<'a> Plan<'a> {
                 .map_err(|error| invalid(&error.to_string()))?,
             text: self.points[self.groups[index].aliases.clone()]
                 .iter()
-                .any(|point| {
-                    point.wire_data_type() == ng_gateway_models::value::data_type::DataType::String
-                }),
+                .any(|point| point.wire_data_type() == DataType::String),
             binary: self.points[self.groups[index].aliases.clone()]
                 .iter()
-                .any(|point| {
-                    point.wire_data_type() == ng_gateway_models::value::data_type::DataType::Binary
-                }),
+                .any(|point| point.wire_data_type() == DataType::Binary),
         })
     }
 

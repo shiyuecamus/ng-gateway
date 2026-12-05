@@ -14,6 +14,7 @@
 //! SystemConfiguration's `SCNetworkConfigurationOverride` API requires
 //! entitlements that a non-bundled binary typically does not have.
 
+use env::consts;
 mod data;
 mod snapshot;
 
@@ -27,7 +28,10 @@ use self::{
 };
 use super::settings_data::SavedConnections;
 use crate::network::{
-    platform::{self, PlatformNetworkManager},
+    platform::{
+        self, command_batch, interface_commands::InterfaceCommands, settings_data,
+        PlatformNetworkManager,
+    },
     receiving::NetworkFields,
 };
 use async_trait::async_trait;
@@ -42,17 +46,25 @@ use ng_gateway_domain::{
     error::{network::NetworkError, NGError, NGResult},
     web::input::RequestInput,
 };
-use ng_gateway_runtime::allocation::{Buffer, Shared};
+use ng_gateway_runtime::{
+    admission::ByteLease,
+    allocation::{BackingOwner, Buffer, Shared},
+};
 use objc2::rc::Retained;
 use objc2_core_wlan::{
     CWChannelBand, CWConfiguration, CWNetwork, CWNetworkProfile, CWSecurity, CWWiFiClient,
 };
 use objc2_foundation::{NSArray, NSData, NSOrderedSet, NSSet, NSString};
 use std::{
+    alloc::Layout,
     cmp::Reverse,
     collections::{BTreeMap, HashSet},
     env,
+    fmt::Arguments,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    mem,
     net::IpAddr,
+    ptr,
     time::{Duration, Instant},
 };
 use system_configuration::{
@@ -67,7 +79,7 @@ use system_configuration::{
     preferences::SCPreferences,
     sys::network_configuration::{SCNetworkServiceGetEnabled, SCNetworkServiceGetName},
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, time};
 use tracing::info;
 
 /// macOS network manager backed by CoreWLAN + SystemConfiguration.
@@ -150,7 +162,7 @@ impl MacosNetworkManager {
                 if matches!(record, Record::Interface(_)) {
                     count
                         .checked_add(1)
-                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+                        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
                 } else {
                     Ok(count)
                 }
@@ -388,7 +400,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
             Ok(NetworkCapabilities {
                 platform: PlatformSupport::Partial,
                 os: received_text(receiving, "macos")?,
-                arch: received_text(receiving, env::consts::ARCH)?,
+                arch: received_text(receiving, consts::ARCH)?,
                 network_manager_available: false,
                 network_manager_version: None,
                 can_configure_interfaces: true,
@@ -414,10 +426,9 @@ impl PlatformNetworkManager for MacosNetworkManager {
         context: &RequestInput<()>,
     ) -> NGResult<()> {
         let service_name = self.resolve_service_name(name, context).await?;
-        let commands =
-            super::interface_commands::InterfaceCommands::macos(context, &service_name, ip_config)
-                .map_err(NGError::network_admission)?;
-        super::command_batch::run("networksetup", commands).await
+        let commands = InterfaceCommands::macos(context, &service_name, ip_config)
+            .map_err(NGError::network_admission)?;
+        command_batch::run("networksetup", commands).await
     }
 
     async fn scan_wifi(
@@ -509,15 +520,12 @@ impl PlatformNetworkManager for MacosNetworkManager {
             let native_name = unsafe { iface.interfaceName() };
             let resolved_name = request
                 .derive(|| {
-                    let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                        request.origin().allocation_budget().clone(),
-                    );
+                    let mut credit = ByteLease::new(request.origin().allocation_budget().clone());
                     let value = match native_name {
-                        Some(ref value) => super::settings_data::formatted(
-                            &mut credit,
-                            format_args!("{}", **value),
-                        )?,
-                        None => super::settings_data::text(&mut credit, "en0")?,
+                        Some(ref value) => {
+                            settings_data::formatted(&mut credit, format_args!("{}", **value))?
+                        }
+                        None => settings_data::text(&mut credit, "en0")?,
                     };
                     Ok((value, credit))
                 })
@@ -540,11 +548,9 @@ impl PlatformNetworkManager for MacosNetworkManager {
             }
             .map_err(|e| NetworkError::WifiError(format!("Scan for target SSID failed: {e}")))?;
 
-            let mut networks = ng_gateway_runtime::allocation::Buffer::try_with_capacity(
-                request.origin().allocation_budget(),
-                scan_set.len(),
-            )
-            .map_err(NGError::network_admission)?;
+            let mut networks =
+                Buffer::try_with_capacity(request.origin().allocation_budget(), scan_set.len())
+                    .map_err(NGError::network_admission)?;
             // Official NSSet::to_vec uses the same iterator/order; admit visible Rust records first.
             for network in scan_set.iter() {
                 networks
@@ -564,16 +570,14 @@ impl PlatformNetworkManager for MacosNetworkManager {
             if let Some(target_bssid) = bssid {
                 for network in networks.iter() {
                     if let Some(native_bssid) = unsafe { network.bssid() } {
-                        let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                            request.origin().allocation_budget().clone(),
-                        );
-                        let value = super::settings_data::formatted(
+                        let mut credit =
+                            ByteLease::new(request.origin().allocation_budget().clone());
+                        let value = settings_data::formatted(
                             &mut credit,
                             format_args!("{}", *native_bssid),
                         )
                         .map_err(NGError::network_admission)?;
-                        let value =
-                            ng_gateway_runtime::allocation::BackingOwner::new(value, credit);
+                        let value = BackingOwner::new(value, credit);
                         if value.eq_ignore_ascii_case(target_bssid) {
                             target = Some(network);
                             break;
@@ -612,14 +616,14 @@ impl PlatformNetworkManager for MacosNetworkManager {
                 ))
                 .into());
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            time::sleep(Duration::from_millis(500)).await;
         };
 
         // Phase 3: Apply static IP if requested.
         if let Some(ref ip_config) = request.ip_config {
             self.configure_interface(&connect_iface_name, ip_config, &request.context())
                 .await?;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            time::sleep(Duration::from_millis(500)).await;
             status = self
                 .wifi_sta_status(Some(&connect_iface_name), request.context())
                 .await?;
@@ -789,13 +793,9 @@ impl PlatformNetworkManager for MacosNetworkManager {
             })?;
             let name = request
                 .derive(|| {
-                    let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                        request.origin().allocation_budget().clone(),
-                    );
-                    let value = super::settings_data::formatted(
-                        &mut credit,
-                        format_args!("{}", *native_name),
-                    )?;
+                    let mut credit = ByteLease::new(request.origin().allocation_budget().clone());
+                    let value =
+                        settings_data::formatted(&mut credit, format_args!("{}", *native_name))?;
                     Ok((value, credit))
                 })
                 .map_err(NGError::network_admission)?
@@ -804,13 +804,9 @@ impl PlatformNetworkManager for MacosNetworkManager {
             Ok(name)
         })
         .await?;
-        let commands = super::interface_commands::InterfaceCommands::forget(
-            &request.context(),
-            &iface,
-            &request.uuid,
-        )
-        .map_err(NGError::network_admission)?;
-        super::command_batch::run("networksetup", commands).await?;
+        let commands = InterfaceCommands::forget(&request.context(), &iface, &request.uuid)
+            .map_err(NGError::network_admission)?;
+        command_batch::run("networksetup", commands).await?;
         info!(ssid = %request.uuid, "Wi-Fi network forgotten via CoreWLAN");
         Ok(())
     }
@@ -996,7 +992,7 @@ fn convert_cw_network(
         .transpose()?
         .unwrap_or_default();
     let rssi = unsafe { net.rssiValue() } as i32;
-    let signal_quality = crate::network::platform::rssi_to_quality(rssi);
+    let signal_quality = platform::rssi_to_quality(rssi);
 
     let (channel, band, frequency) = if let Some(ch) = unsafe { net.wlanChannel() } {
         let num = unsafe { ch.channelNumber() } as u32;
@@ -1149,7 +1145,7 @@ fn service_map(
                     .transpose()?;
                 if !map.contains_key(&bsd) {
                     receiving
-                        .reserve(std::mem::size_of::<(String, MacosServiceInfo)>())
+                        .reserve(mem::size_of::<(String, MacosServiceInfo)>())
                         .map_err(NGError::network_admission)?;
                 }
                 map.insert(
@@ -1265,7 +1261,7 @@ fn read_sc_ip_state(receiving: &RequestInput<()>) -> NGResult<BTreeMap<String, S
 
         if !result.contains_key(&bsd_name) {
             receiving
-                .reserve(std::mem::size_of::<(String, ScIpState)>())
+                .reserve(mem::size_of::<(String, ScIpState)>())
                 .map_err(NGError::network_admission)?;
         }
         result.insert(bsd_name, state);
@@ -1286,7 +1282,7 @@ async fn networksetup_service_map(
         .origin()
         .output_owner()
         .map_err(NGError::network_admission)?;
-    let result = super::command_batch::read_child(
+    let result = command_batch::read_child(
         receiving,
         &owner,
         "networksetup",
@@ -1297,7 +1293,7 @@ async fn networksetup_service_map(
     let Some(output) = optional_native(result)? else {
         return Ok(map);
     };
-    let stdout = super::command_batch::lossy_text(receiving, output.as_ref())?;
+    let stdout = command_batch::lossy_text(receiving, output.as_ref())?;
     let mut current_service: Option<String> = None;
     for line in stdout.lines() {
         let line = line.trim();
@@ -1324,7 +1320,7 @@ async fn networksetup_service_map(
                 if let Some(ref svc) = current_service {
                     if !map.contains_key(device_str) {
                         receiving
-                            .reserve(std::mem::size_of::<(String, MacosServiceInfo)>())
+                            .reserve(mem::size_of::<(String, MacosServiceInfo)>())
                             .map_err(NGError::network_admission)?;
                     }
                     map.insert(
@@ -1384,7 +1380,7 @@ fn copy_cf_string_array(
         return Ok(Vec::new());
     };
     let count = usize::try_from(array.len())
-        .map_err(|_| NGError::network_admission(std::io::ErrorKind::InvalidData.into()))?;
+        .map_err(|_| NGError::network_admission(StdErrorKind::InvalidData.into()))?;
     let mut values = Buffer::try_with_capacity(receiving.origin().allocation_budget(), count)
         .map_err(NGError::network_admission)?;
     for value in array.iter() {
@@ -1558,18 +1554,16 @@ fn received_cf_text(receiving: &RequestInput<()>, value: &CFString) -> NGResult<
             kCFStringEncodingUTF8,
             0,
             0,
-            std::ptr::null_mut(),
+            ptr::null_mut(),
             0,
             &mut required,
         )
     };
     if converted != range.length || required < 0 {
-        return Err(NGError::network_admission(
-            std::io::ErrorKind::InvalidData.into(),
-        ));
+        return Err(NGError::network_admission(StdErrorKind::InvalidData.into()));
     }
     let length = usize::try_from(required)
-        .map_err(|_| NGError::network_admission(std::io::ErrorKind::InvalidData.into()))?;
+        .map_err(|_| NGError::network_admission(StdErrorKind::InvalidData.into()))?;
     let mut bytes = Buffer::try_new(receiving.origin().allocation_budget(), length, |_| 0)
         .map_err(NGError::network_admission)?;
     let mut used = 0;
@@ -1588,16 +1582,14 @@ fn received_cf_text(receiving: &RequestInput<()>, value: &CFString) -> NGResult<
         )
     };
     if converted != range.length || used != required {
-        return Err(NGError::network_admission(
-            std::io::ErrorKind::InvalidData.into(),
-        ));
+        return Err(NGError::network_admission(StdErrorKind::InvalidData.into()));
     }
     receiving.check().map_err(NGError::network_admission)?;
     let bytes = bytes
         .transfer(receiving.storage_credit())
         .map_err(NGError::network_admission)?;
     String::from_utf8(bytes)
-        .map_err(|_| NGError::network_admission(std::io::ErrorKind::InvalidData.into()))
+        .map_err(|_| NGError::network_admission(StdErrorKind::InvalidData.into()))
 }
 
 /// NSString and CFString share Apple's public toll-free bridge; retain through the direct copy.
@@ -1631,8 +1623,8 @@ fn received_wifi_names(receiving: &RequestInput<()>) -> NGResult<HashSet<String>
     let Some(names) = wifi_interface_names() else {
         return Ok(HashSet::new());
     };
-    let bytes = std::alloc::Layout::array::<String>(names.len())
-        .map_err(|_| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?
+    let bytes = Layout::array::<String>(names.len())
+        .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?
         .size();
     receiving
         .reserve(bytes)
@@ -1640,7 +1632,7 @@ fn received_wifi_names(receiving: &RequestInput<()>) -> NGResult<HashSet<String>
     let mut result = HashSet::new();
     result
         .try_reserve(names.len())
-        .map_err(|_| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+        .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
     for name in names.iter() {
         result.insert(received_ns_text(receiving, &name)?);
     }
@@ -1651,10 +1643,8 @@ fn received_wifi_names(receiving: &RequestInput<()>) -> NGResult<HashSet<String>
 fn received_text(receiving: &RequestInput<()>, value: &str) -> NGResult<String> {
     receiving
         .derive(|| {
-            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                receiving.origin().allocation_budget().clone(),
-            );
-            let value = super::settings_data::text(&mut credit, value)?;
+            let mut credit = ByteLease::new(receiving.origin().allocation_budget().clone());
+            let value = settings_data::text(&mut credit, value)?;
             Ok((value, credit))
         })
         .map(|value| value.into_parts().value)
@@ -1662,16 +1652,11 @@ fn received_text(receiving: &RequestInput<()>, value: &str) -> NGResult<String> 
 }
 
 /// Format native text directly into already admitted destination storage.
-fn received_formatted(
-    receiving: &RequestInput<()>,
-    value: std::fmt::Arguments<'_>,
-) -> NGResult<String> {
+fn received_formatted(receiving: &RequestInput<()>, value: Arguments<'_>) -> NGResult<String> {
     receiving
         .derive(|| {
-            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                receiving.origin().allocation_budget().clone(),
-            );
-            let value = super::settings_data::formatted(&mut credit, value)?;
+            let mut credit = ByteLease::new(receiving.origin().allocation_budget().clone());
+            let value = settings_data::formatted(&mut credit, value)?;
             Ok((value, credit))
         })
         .map(|value| value.into_parts().value)
@@ -1700,10 +1685,9 @@ async fn interface_output(receiving: &RequestInput<()>, name: &str) -> NGResult<
         .origin()
         .output_owner()
         .map_err(NGError::network_admission)?;
-    let result =
-        super::command_batch::read_child(receiving, &owner, "ifconfig", &[name], &[]).await;
+    let result = command_batch::read_child(receiving, &owner, "ifconfig", &[name], &[]).await;
     optional_native(result)?
-        .map(|bytes| super::command_batch::lossy_text(receiving, bytes.as_ref()))
+        .map(|bytes| command_batch::lossy_text(receiving, bytes.as_ref()))
         .transpose()
 }
 

@@ -3,7 +3,7 @@ use super::RenderContext;
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use std::{
     collections::HashMap,
-    fmt::{self, Write},
+    fmt::{self, Display, Formatter, Result as FmtResult, Write},
 };
 
 /// Exact wire-text value; integer formatting needs no temporary String to measure.
@@ -30,9 +30,9 @@ impl PropertyValue<'_> {
         }
     }
 }
-impl fmt::Display for PropertyValue<'_> {
+impl Display for PropertyValue<'_> {
     /// Preserve the original text and integer wire representation without escaping.
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, out: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Text(value) => out.write_str(value),
             Self::Integer(value) => write!(out, "{value}"),
@@ -47,8 +47,8 @@ struct Text {
     /// Validated byte length, never extended by fmt::Write.
     limit: usize,
 }
-impl fmt::Write for Text {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+impl Write for Text {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         if self
             .value
             .len()
@@ -129,7 +129,8 @@ impl RenderContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payload::UplinkEventKind;
+    use crate::{mapping::control::MappingControl, payload::UplinkEventKind};
+    use ::chrono::DateTime;
     use std::{error::Error, sync::Arc};
 
     /// Keep fixed fields, optional empty values and negative timestamps byte-exact.
@@ -137,12 +138,12 @@ mod tests {
     fn exact_metadata_budget_keeps_original_fields_and_optional_values(
     ) -> Result<(), Box<dyn Error>> {
         let context = RenderContext {
-            control: crate::mapping::control::MappingControl::default(),
+            control: MappingControl::default(),
             app_id: i32::MIN,
             app_name: Arc::from("界&app"),
             plugin_type: Arc::from("pulsar"),
             event_kind: UplinkEventKind::Telemetry,
-            ts: chrono::DateTime::from_timestamp_millis(-1).ok_or("timestamp")?,
+            ts: DateTime::from_timestamp_millis(-1).ok_or("timestamp")?,
             device_id: -9,
             device_name: "device",
             device_type: Some(""),
@@ -175,12 +176,12 @@ mod tests {
     {
         let huge = "界".repeat(65536);
         let mut context = RenderContext {
-            control: crate::mapping::control::MappingControl::default(),
+            control: MappingControl::default(),
             app_id: 1,
             app_name: Arc::from("app"),
             plugin_type: Arc::from("pulsar"),
             event_kind: UplinkEventKind::Telemetry,
-            ts: chrono::DateTime::UNIX_EPOCH,
+            ts: DateTime::UNIX_EPOCH,
             device_id: 0,
             device_name: "device",
             device_type: Some(&huge),

@@ -4,7 +4,10 @@ mod native_text_failure;
 mod path;
 pub(crate) mod query;
 
-use crate::ingress::{decode::Decode, RequestJson};
+use crate::{
+    extractors::{path::Parameters, query::Parameters as QueryParameters},
+    ingress::{decode::Decode, RequestJson},
+};
 use actix_web::{dev::Payload, error::ErrorBadRequest, Error, FromRequest, HttpRequest};
 use futures_util::{future::Map, FutureExt};
 use ng_gateway_domain::web::input::RequestInput;
@@ -12,19 +15,19 @@ use std::{
     future::{ready, Ready},
     ops::Deref,
 };
-use validator::{Validate, ValidationErrors};
+use validator::{Validate, ValidationErrors, ValidationErrorsKind};
 
 /// Validation diagnostics contain field paths and codes, never input values or params.
 fn validation_failure(errors: ValidationErrors) -> Error {
     let mut fields = Vec::new();
     for (field, kind) in errors.errors() {
         let code = match kind {
-            validator::ValidationErrorsKind::Field(values) => values
+            ValidationErrorsKind::Field(values) => values
                 .first()
                 .map(|error| error.code.as_ref())
                 .unwrap_or("invalid"),
-            validator::ValidationErrorsKind::Struct(_) => "invalid_nested_object",
-            validator::ValidationErrorsKind::List(_) => "invalid_list_item",
+            ValidationErrorsKind::Struct(_) => "invalid_nested_object",
+            ValidationErrorsKind::List(_) => "invalid_list_item",
         };
         fields.push(format!("{field}:{code}"));
     }
@@ -86,7 +89,7 @@ impl<T> Deref for ValidatedPath<T> {
     }
 }
 
-impl<T: path::Parameters + 'static> FromRequest for ValidatedPath<T> {
+impl<T: Parameters + 'static> FromRequest for ValidatedPath<T> {
     type Error = Error;
     type Future = Ready<Result<Self, Error>>;
 
@@ -112,7 +115,7 @@ impl<T> Deref for ValidatedQuery<T> {
     }
 }
 
-impl<T: query::Parameters + 'static> FromRequest for ValidatedQuery<T> {
+impl<T: QueryParameters + 'static> FromRequest for ValidatedQuery<T> {
     type Error = Error;
     type Future = Ready<Result<Self, Error>>;
 

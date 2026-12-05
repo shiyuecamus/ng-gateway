@@ -1,5 +1,11 @@
 //! One retained Web TLS identity owner, independent of transport request handlers.
 
+use crate::tls::{
+    crypto::{Compiled, ManagedState},
+    store::RecordId,
+};
+use ng_gateway_pki::pem::Error as PemError;
+use rcgen::Error as RcgenError;
 mod crypto;
 mod quota;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -16,40 +22,48 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     cancellation::Cancellation,
+    execution::ProcessMemory,
 };
 use quota::{IdentityObservation, TlsCounters, TlsQuota};
 use rustls::{
+    crypto::aws_lc_rs,
     pki_types::SubjectPublicKeyInfoDer,
     server::{ClientHello, ResolvesServerCert},
     sign::{CertifiedKey, Signer, SigningKey},
-    ServerConfig, SignatureAlgorithm, SignatureScheme,
+    version, Error as RustlsError, ServerConfig, SignatureAlgorithm, SignatureScheme,
 };
 use std::{
     alloc::Layout,
-    fmt, io,
-    sync::{Arc, Mutex as StdMutex},
+    fmt::{Debug, Formatter, Result as FmtResult},
+    future::Future,
+    io::Error as IoError,
+    mem,
+    pin::Pin,
+    result::Result as GenericResult,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::{
     sync::{Mutex, Notify},
-    task::JoinHandle,
+    task::{self as tokio_task, JoinHandle},
+    time,
 };
 use tracing::warn;
 
-pub(super) type Result<T> = std::result::Result<T, Error>;
+pub(super) type Result<T> = GenericResult<T, Error>;
 #[derive(Debug, Error)]
 pub(super) enum Error {
     #[error("TLS identity IO failed: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] IoError),
     #[error("TLS material rejected: {0}")]
-    Material(#[from] ng_gateway_pki::pem::Error),
+    Material(#[from] PemError),
     #[error("TLS original complete PEM exceeds encoded byte admission")]
     PemEncodedLimit,
     #[error("TLS native configuration failed: {0}")]
-    Rustls(#[from] rustls::Error),
+    Rustls(#[from] RustlsError),
     #[error("TLS certificate generation failed: {0}")]
-    Rcgen(#[from] rcgen::Error),
+    Rcgen(#[from] RcgenError),
     #[error("TLS identity state rejected: {0}")]
     Invalid(&'static str),
     #[error("another owner holds this identity store")]
@@ -67,10 +81,7 @@ pub(super) enum Error {
     #[error("TLS real worker failed: {0}")]
     Worker(String),
     #[error("TLS identity commit durability is uncertain: {id:?}: {source}")]
-    CommitUncertain {
-        id: store::RecordId,
-        source: Box<Error>,
-    },
+    CommitUncertain { id: RecordId, source: Box<Error> },
 }
 
 #[derive(Clone)]
@@ -102,8 +113,8 @@ struct AdmittedKey {
     inner: Arc<dyn SigningKey>,
     account: Arc<Accounting>,
 }
-impl fmt::Debug for AdmittedKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for AdmittedKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("AdmittedKey").finish_non_exhaustive()
     }
 }
@@ -136,15 +147,15 @@ struct AdmittedSigner {
     account: Arc<Accounting>,
     _lease: ByteLease,
 }
-impl fmt::Debug for AdmittedSigner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for AdmittedSigner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("AdmittedSigner").finish_non_exhaustive()
     }
 }
 impl Signer for AdmittedSigner {
-    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
+    fn sign(&self, message: &[u8]) -> GenericResult<Vec<u8>, RustlsError> {
         if self.account.stop.is_cancelled() || self.account.process.is_cancelled() {
-            return Err(rustls::Error::General("TLS identity owner retired".into()));
+            return Err(RustlsError::General("TLS identity owner retired".into()));
         }
         self.inner.sign(message)
     }
@@ -159,7 +170,7 @@ struct Active {
 }
 impl Active {
     fn new(
-        mut compiled: crypto::Compiled,
+        mut compiled: Compiled,
         lease: ByteLease,
         stop: Cancellation,
         process: Cancellation,
@@ -185,8 +196,8 @@ impl Active {
 struct Resolver {
     active: ArcSwap<Active>,
 }
-impl fmt::Debug for Resolver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Resolver {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("Resolver").finish_non_exhaustive()
     }
 }
@@ -202,6 +213,11 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
+type NativeCheckpoint = dyn Fn() -> Result<()> + Send + Sync;
+type RenewalWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+type RenewalCheckpoint =
+    dyn Fn(Instant, &Result<Option<Compiled>>) -> Result<Option<RenewalWait>> + Send + Sync;
+
 struct Control {
     policy: WebTls,
     startup: StartupContext,
@@ -210,17 +226,15 @@ struct Control {
     retained: ByteBudget,
     work_limits: TlsWorkLimits,
     quota: Arc<TlsQuota>,
-    ready: StdMutex<Option<std::result::Result<Arc<ServerConfig>, Arc<Error>>>>,
+    ready: StdMutex<Option<GenericResult<Arc<ServerConfig>, Arc<Error>>>>,
     changed: Notify,
     _lease: ByteLease,
-    #[cfg(test)]
-    native_gate: StdMutex<Option<Arc<owner_tests::NativeGate>>>,
-    #[cfg(test)]
-    renewal_pause: StdMutex<Option<owner_tests::RenewalPause>>,
+    before_native: OnceLock<Arc<NativeCheckpoint>>,
+    after_renewal: StdMutex<Option<Arc<RenewalCheckpoint>>>,
 }
 struct Task {
-    handle: Option<JoinHandle<std::result::Result<(), Arc<Error>>>>,
-    terminal: Option<std::result::Result<(), Arc<Error>>>,
+    handle: Option<JoinHandle<GenericResult<(), Arc<Error>>>>,
+    terminal: Option<GenericResult<(), Arc<Error>>>,
 }
 
 /// The component owns the real supervisor and every admitted blocking child through retirement.
@@ -232,24 +246,25 @@ impl TlsOwner {
     pub(crate) fn new(
         policy: &WebTls,
         startup: &StartupContext,
-    ) -> std::result::Result<Option<Self>, Arc<Error>> {
+        memory: &ProcessMemory,
+    ) -> GenericResult<Option<Self>, Arc<Error>> {
         let (limits, mode) = match policy {
             WebTls::Disabled => return Ok(None),
             WebTls::Provided(p) => (p.work_limits, WebTlsQuotaMode::Provided),
             WebTls::Managed(p) => (p.work_limits, WebTlsQuotaMode::Managed),
         };
-        let mut policy_bytes = std::mem::size_of::<WebTls>();
+        let mut policy_bytes = mem::size_of::<WebTls>();
         match policy {
             WebTls::Provided(p) => {
                 policy_bytes = policy_bytes
-                    .saturating_add(p.certificate.len())
-                    .saturating_add(p.private_key.len());
+                    .saturating_add(p.certificate.as_os_str().len())
+                    .saturating_add(p.private_key.as_os_str().len());
             }
             WebTls::Managed(p) => {
                 policy_bytes = policy_bytes
-                    .saturating_add(p.store.len())
-                    .saturating_add(p.dns_names.capacity() * std::mem::size_of::<String>())
-                    .saturating_add(p.ip_addresses.capacity() * std::mem::size_of::<String>());
+                    .saturating_add(p.store.as_os_str().len())
+                    .saturating_add(p.dns_names.capacity() * mem::size_of::<String>())
+                    .saturating_add(p.ip_addresses.capacity() * mem::size_of::<String>());
                 for name in p.dns_names.iter().chain(&p.ip_addresses) {
                     policy_bytes = policy_bytes.saturating_add(name.len());
                 }
@@ -269,13 +284,16 @@ impl TlsOwner {
             .and_then(|n| n.checked_add(observation_bytes))
             .and_then(|n| n.checked_add(counters_bytes))
             .ok_or_else(|| Arc::new(Error::Capacity))?;
-        let work = ByteBudget::try_new(work_limit).map_err(|_| Arc::new(Error::Capacity))?;
+        let work = memory
+            .category(work_limit)
+            .map_err(|_| Arc::new(Error::Capacity))?;
         let lease = work
             .reserve(descriptor)
             .ok_or_else(|| Arc::new(Error::Capacity))?;
         let stop =
             Cancellation::scope(None, work.clone()).map_err(|_| Arc::new(Error::Capacity))?;
-        let retained = ByteBudget::try_new(limits.max_retained_bytes)
+        let retained = memory
+            .total_category(limits.max_retained_bytes)
             .map_err(|_| Arc::new(Error::Capacity))?;
         let observation = work
             .reserve(observation_bytes)
@@ -303,10 +321,8 @@ impl TlsOwner {
             ready: StdMutex::new(None),
             changed: Notify::new(),
             _lease: lease,
-            #[cfg(test)]
-            native_gate: StdMutex::new(None),
-            #[cfg(test)]
-            renewal_pause: StdMutex::new(None),
+            before_native: OnceLock::new(),
+            after_renewal: StdMutex::new(None),
         };
         Ok(Some(Self {
             control: Arc::new(control),
@@ -320,7 +336,7 @@ impl TlsOwner {
         Arc::clone(&self.control.quota) as Arc<dyn WebTlsQuotaSource>
     }
 
-    pub(crate) async fn prepare(&self) -> std::result::Result<Arc<ServerConfig>, Arc<Error>> {
+    pub(crate) async fn prepare(&self) -> GenericResult<Arc<ServerConfig>, Arc<Error>> {
         self.control
             .context(self.control.startup.deadline)
             .check()
@@ -350,7 +366,7 @@ impl TlsOwner {
             tokio::select! {biased;
                 _=self.control.startup.cancellation.cancelled()=>return Err(Arc::new(Error::Cancelled)),
                 _=self.control.stop.cancelled()=>return Err(Arc::new(Error::Cancelled)),
-                _=tokio::time::sleep_until(self.control.startup.deadline.into())=>return Err(Arc::new(Error::Deadline)),
+                _=time::sleep_until(self.control.startup.deadline.into())=>return Err(Arc::new(Error::Deadline)),
                 _=changed=>{},
             }
         }
@@ -358,7 +374,7 @@ impl TlsOwner {
     pub(crate) fn cancel_stop(&self) {
         self.control.stop.cancel();
     }
-    pub(crate) async fn stop(&self) -> std::result::Result<(), Arc<Error>> {
+    pub(crate) async fn stop(&self) -> GenericResult<(), Arc<Error>> {
         self.cancel_stop();
         let mut task = self.task.lock().await;
         if let Some(result) = &task.terminal {
@@ -376,7 +392,7 @@ impl TlsOwner {
         result
     }
 }
-fn shared_bytes<T>() -> std::result::Result<usize, Arc<Error>> {
+fn shared_bytes<T>() -> GenericResult<usize, Arc<Error>> {
     Ok(Layout::new::<[usize; 2]>()
         .extend(Layout::new::<T>())
         .map_err(|_| Arc::new(Error::Capacity))?
@@ -400,8 +416,8 @@ impl Control {
     }
     fn publish_ready(
         &self,
-        result: std::result::Result<Arc<ServerConfig>, Arc<Error>>,
-    ) -> std::result::Result<(), Arc<Error>> {
+        result: GenericResult<Arc<ServerConfig>, Arc<Error>>,
+    ) -> GenericResult<(), Arc<Error>> {
         let mut ready = self
             .ready
             .lock()
@@ -411,7 +427,7 @@ impl Control {
         self.changed.notify_waiters();
         Ok(())
     }
-    async fn run(self: Arc<Self>) -> std::result::Result<(), Arc<Error>> {
+    async fn run(self: Arc<Self>) -> GenericResult<(), Arc<Error>> {
         let result = self.run_owned().await;
         if let Err(error) = &result {
             self.quota.counters.record_material_failure(error);
@@ -421,7 +437,7 @@ impl Control {
         }
         result
     }
-    async fn run_owned(&self) -> std::result::Result<(), Arc<Error>> {
+    async fn run_owned(&self) -> GenericResult<(), Arc<Error>> {
         let work = self
             .quota
             .counters
@@ -441,23 +457,17 @@ impl Control {
         };
         let policy = self.policy.clone();
         let ctx = self.context(deadline);
-        #[cfg(test)]
-        let gate = self
-            .native_gate
-            .lock()
-            .map_err(|_| Arc::new(Error::Invalid("TLS test gate state")))?
-            .clone();
-        let initialized = tokio::task::spawn_blocking(move || -> Result<_> {
+        let checkpoint = self.before_native.get().map(Arc::clone);
+        let initialized = tokio_task::spawn_blocking(move || -> Result<_> {
             let _work = work;
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                gate.wait()?;
+            if let Some(checkpoint) = checkpoint {
+                checkpoint()?;
             }
             ctx.check()?;
             let (state, compiled) = match policy {
                 WebTls::Provided(p) => Ok((None, crypto::provided(&p, &ctx)?)),
                 WebTls::Managed(p) => {
-                    let (state, compiled) = crypto::ManagedState::open(&p, &ctx)?;
+                    let (state, compiled) = ManagedState::open(&p, &ctx)?;
                     Ok((Some(state), compiled))
                 }
                 WebTls::Disabled => Err(Error::Invalid("disabled TLS owner activated")),
@@ -479,10 +489,10 @@ impl Control {
                 Arc::clone(&self.quota.counters),
             )),
         });
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let config = Arc::new(
             ServerConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+                .with_protocol_versions(&[&version::TLS13, &version::TLS12])
                 .map_err(|e| Arc::new(Error::Rustls(e)))?
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>),
@@ -498,7 +508,7 @@ impl Control {
                 _ => None,
             };
             if let Some(p) = policy {
-                tokio::select! {biased;_=self.stop.cancelled()=>break,_=self.startup.cancellation.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(p.check_interval_ms))=>{}}
+                tokio::select! {biased;_=self.stop.cancelled()=>break,_=self.startup.cancellation.cancelled()=>break,_=time::sleep(Duration::from_millis(p.check_interval_ms))=>{}}
                 let Some(state) = managed.take() else {
                     return Err(Arc::new(Error::Invalid(
                         "managed worker lost its store owner",
@@ -528,7 +538,7 @@ impl Control {
                     .checked_add(Duration::from_millis(p.operation_timeout_ms))
                     .ok_or_else(|| Arc::new(Error::Deadline))?;
                 let ctx = self.context(deadline);
-                let result = tokio::task::spawn_blocking(move || {
+                let result = tokio_task::spawn_blocking(move || {
                     let _work = work;
                     let (state, result) = state.renew(&p, &ctx);
                     (state, result, retained)
@@ -537,27 +547,24 @@ impl Control {
                 .map_err(|error| Arc::new(Error::Worker(error.to_string())))?;
                 let (state, result, retained) = result;
                 let state = managed.insert(state);
-                #[cfg(test)]
-                {
-                    let outcome = owner_tests::RenewalOutcome::from(&result);
-                    let pause = {
-                        let mut slot = self
-                            .renewal_pause
-                            .lock()
-                            .map_err(|_| Arc::new(Error::Invalid("test renewal pause")))?;
-                        if slot.as_ref().is_some_and(|pause| {
-                            !pause.candidate_only
-                                || outcome == owner_tests::RenewalOutcome::Candidate
-                        }) {
-                            slot.take()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(pause) = pause {
-                        let _ = pause.reached.send((deadline, outcome));
-                        let _ = tokio::time::timeout(Duration::from_secs(8), pause.resume).await;
+                let pause = {
+                    let mut observer = self
+                        .after_renewal
+                        .lock()
+                        .map_err(|_| Arc::new(Error::Invalid("TLS renewal checkpoint")))?;
+                    let pause = observer
+                        .as_ref()
+                        .map(|callback| callback(deadline, &result))
+                        .transpose()
+                        .map_err(Arc::new)?
+                        .flatten();
+                    if pause.is_some() {
+                        observer.take();
                     }
+                    pause
+                };
+                if let Some(pause) = pause {
+                    pause.await;
                 }
                 match result {
                     Ok(Some(compiled)) => {

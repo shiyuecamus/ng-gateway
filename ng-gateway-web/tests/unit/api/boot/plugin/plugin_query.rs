@@ -4,10 +4,10 @@
 use super::fixture::{web_owner, OwnedSystem, TestResult};
 use crate::{
     extractors::ValidatedQuery,
-    ingress::{owner::Owner, RequestArrival},
+    ingress::{self, owner::Owner, RequestArrival},
     response::{
         error::{output_failure, WebError},
-        handler::RetainResponse,
+        handler::{self, RetainResponse},
     },
 };
 use actix_web::{
@@ -18,6 +18,7 @@ use actix_web::{
     test, web, App, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder,
 };
 use bytes::Bytes;
+use header::HeaderValue;
 use ng_gateway_contracts::management::plugin::PluginPageRequest;
 use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_runtime::{
@@ -27,14 +28,19 @@ use ng_gateway_runtime::{
     },
     allocation::{Buffer, Shared},
 };
-use std::{fmt, io, io::Write as _};
+use std::{
+    fmt::Debug,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write as _},
+};
+use test::TestRequest;
+use web::Query;
 
 /// Debug exposes all typed fields without adding a production response schema.
 struct DebugReply<T>(T);
-impl<T: fmt::Debug> Responder for DebugReply<T> {
+impl<T: Debug> Responder for DebugReply<T> {
     type Body = BoxBody;
     fn respond_to(self, _: &HttpRequest) -> HttpResponse {
-        let render = || -> io::Result<HttpResponse> {
+        let render = || -> StdResult<HttpResponse> {
             let owner = Output::current()?;
             let mut bytes = OutputBuffer::new(owner.clone())?;
             write!(&mut bytes, "{:?}", self.0)?;
@@ -42,7 +48,7 @@ impl<T: fmt::Debug> Responder for DebugReply<T> {
             let mut response = HttpResponse::with_body(StatusCode::OK, body);
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/plain; charset=utf-8"),
+                HeaderValue::from_static("text/plain; charset=utf-8"),
             );
             response.head_mut().output_owner = Some(owner);
             Ok(response)
@@ -56,7 +62,7 @@ impl<T: fmt::Debug> Responder for DebugReply<T> {
 
 fn bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
     body.try_into_bytes()
-        .map_err(|_| io::Error::other("expected complete query reply bytes").into())
+        .map_err(|_| IoError::other("expected complete query reply bytes").into())
 }
 fn outcome<B: MessageBody>(response: HttpResponse<B>) -> TestResult<(StatusCode, String, Bytes)> {
     let status = response.status();
@@ -70,7 +76,7 @@ fn outcome<B: MessageBody>(response: HttpResponse<B>) -> TestResult<(StatusCode,
 }
 
 /// Parse the strict root through native Actix without the receiving adapter.
-async fn native_route(query: web::Query<PluginPageRequest>) -> DebugReply<PluginPageRequest> {
+async fn native_route(query: Query<PluginPageRequest>) -> DebugReply<PluginPageRequest> {
     DebugReply(query.into_inner())
 }
 async fn admitted_route(
@@ -87,20 +93,17 @@ async fn plugin_query_keeps_native_strict_parsing_and_diagnostics() -> TestResul
     let native = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route("/", web::get().to(native_route)),
     )
     .await;
     let admitted = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
-            .route(
-                "/",
-                web::get().to(crate::response::handler::RetainedHandler(admitted_route)),
-            ),
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
+            .route("/", web::get().to(handler::RetainedHandler(admitted_route))),
     )
     .await;
     for (raw, status) in [
@@ -122,11 +125,11 @@ async fn plugin_query_keeps_native_strict_parsing_and_diagnostics() -> TestResul
         ("page=4294967295&page_size=4294967295", StatusCode::OK),
     ] {
         let uri = format!("/?{raw}");
-        let expected = test::call_service(&native, test::TestRequest::get().uri(&uri).to_request())
+        let expected = test::call_service(&native, TestRequest::get().uri(&uri).to_request())
             .await.into_parts().1;
         let expected = outcome(expected)?;
         assert_eq!(expected.0, status, "native fixture {raw}");
-        let observed = test::call_service(&admitted, test::TestRequest::get().uri(&uri).to_request())
+        let observed = test::call_service(&admitted, TestRequest::get().uri(&uri).to_request())
             .await.into_parts().1;
         assert_eq!(outcome(observed)?, expected, "native Plugin query outcome changed: {raw}");
     }
@@ -143,16 +146,14 @@ async fn received_request(owner: &Shared<Owner>, raw: &str) -> TestResult<HttpRe
     let app = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
     )
     .await;
     let response = test::call_service(
         &app,
-        test::TestRequest::get()
-            .uri(&format!("/?{raw}"))
-            .to_request(),
+        TestRequest::get().uri(&format!("/?{raw}")).to_request(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -167,11 +168,11 @@ async fn extract(request: &HttpRequest) -> Result<RequestInput<PluginPageRequest
         .await
         .map(ValidatedQuery::into_inner)
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -213,7 +214,7 @@ async fn plugin_query_owned_strings_refuse_recover_and_retain_final_body_alias()
     .try_fold(0usize, |total, value| {
         total
             .checked_add(value.map_or(0, String::capacity))
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
     })?;
     assert_eq!(input.storage_credit().bytes(), retained);
     assert!(retained < raw.len());

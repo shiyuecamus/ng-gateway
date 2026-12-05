@@ -1,5 +1,6 @@
 //! Real binary, HTTP, WebSocket, protected identity files and persistent SQLite.
 //! This runs with the ordinary workspace test gate; no mock gateway or field device is used.
+use tungstenite::Error as TungsteniteError;
 #[path = "authentication_streams/alarm_history.rs"]
 mod alarm_history;
 #[path = "authentication_streams/app_deletion.rs"]
@@ -13,35 +14,41 @@ mod app_queue_enabled;
 mod control_bindings;
 #[path = "authentication_streams/entity_duplicates.rs"]
 mod entity_duplicates;
+#[cfg(unix)]
+#[path = "authentication_streams/process_lifecycle.rs"]
+mod process_lifecycle;
 #[path = "authentication_streams/quota_journal.rs"]
 mod quota_journal;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{SinkExt, StreamExt};
-use ng_gateway_domain::{
-    domain::driver::NewDriver,
-    enums::common::{OsArch, OsType, SourceType},
-    settings::{RuntimeSettings, Sqlite},
+use ng_gateway_app::application::deadline::Expired;
+use ng_gateway_sdk::{
+    ffi::abi::NG_PLUGIN_SOUTHWARD,
+    sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
+    ui_schema::{DriverSchemas, Field, Node, UiDataType},
 };
-use ng_gateway_repository::installation::SqliteRepository;
-use ng_gateway_runtime::{
-    admission::{ByteBudget, ByteLease, DataLease},
-    allocation::Shared,
-};
-use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION};
-use reqwest::{Client, Method, StatusCode};
+use ng_gateway_test_support::identity::IdentityFixture;
+use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{json, Value};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
+    env::{self as std_env, consts},
     error::Error,
-    fs::File,
+    fs::{self, File, Permissions},
+    iter,
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{self, Instant},
+};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{self, client::IntoClientRequest, http::HeaderValue, Message},
@@ -59,7 +66,7 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
         .directory
         .path()
         .join("data/ng-gateway.db.identity/bootstrap-admin.json");
-    let credential: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let credential: Value = serde_json::from_slice(&fs::read(path)?)?;
     let prior = field(&credential, "password")?;
     let next = "Identity wire test credential 321";
     let nonce = Uuid::new_v4();
@@ -68,7 +75,7 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
             Method::POST,
             "/auth/login",
             None,
-            Some(json!({"request_id": nonce})),
+            Some(json!({"requestId": nonce, "username":"system_admin", "password":prior})),
         )
         .await?;
     assert_eq!(invalid, StatusCode::BAD_REQUEST);
@@ -90,9 +97,28 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
         Some("no-store")
     );
     let initial = initial.json::<Value>().await?;
-    assert_eq!(initial["data"]["mustChangePassword"], true);
-    assert!(initial["data"]["exp"].as_i64().is_some());
+    assert_eq!(initial["data"]["must_change_password"], true);
     let token = field(&initial["data"], "token")?;
+    let payload = token
+        .split('.')
+        .nth(1)
+        .ok_or("issued token omitted its payload")?;
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload)?)?;
+    for name in ["exp", "nbf", "iat", "access_token_expire"] {
+        assert_eq!(
+            claims[name].as_i64(),
+            Some(field(&initial["data"], name)?.parse::<i64>()?)
+        );
+    }
+    let invalid = gateway
+        .request(
+            Method::PUT,
+            "/auth/password",
+            Some(token),
+            Some(json!({"oldPassword":prior,"newPassword":next})),
+        )
+        .await?;
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
     assert_eq!(
         gateway
             .ok(
@@ -113,8 +139,14 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
     );
 
     let account = gateway.login("system_admin", next, Uuid::new_v4()).await?;
-    assert_eq!(account["mustChangePassword"], false);
+    assert_eq!(account["must_change_password"], false);
     let token = field(&account, "token")?;
+    let profile = gateway
+        .ok(Method::GET, "/user/userinfo", token, None)
+        .await?;
+    assert_eq!(profile["must_change_password"], false);
+    assert!(profile["roles"].is_array() && profile.get("additional_info").is_some());
+    assert!(profile.get("mustChangePassword").is_none() && profile.get("createdAt").is_none());
     let invalid = gateway
         .request(
             Method::POST,
@@ -143,10 +175,8 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
     let ticket = ticket.json::<Value>().await?;
     let ticket = &ticket["data"];
     assert_eq!(field(ticket, "protocol")?, "ng-gateway-boot");
-    assert!(field(ticket, "ticketProtocol")?.starts_with("ng-ticket."));
-    assert!(ticket["expiresInMs"]
-        .as_u64()
-        .is_some_and(|duration| duration > 0));
+    assert!(field(ticket, "ticket_protocol")?.starts_with("ng-ticket."));
+    assert!(field(ticket, "expires_in_ms")?.parse::<u64>()? > 0);
     assert!(ticket.get("token").is_none());
     gateway.stop().await?;
     gateway.completed = true;
@@ -169,11 +199,11 @@ impl GatewayProcess {
     ) -> TestResult<Self> {
         let directory = TempDir::new()?;
         #[cfg(unix)]
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let config = directory.path().join("gateway.toml");
-        std::fs::write(
+        fs::write(
             &config,
             format!(
                 r#"
@@ -213,6 +243,27 @@ allowed_ws_origins = ["http://console.example"]
         Ok(gateway)
     }
     async fn spawn(&mut self) -> TestResult {
+        if !self
+            .directory
+            .path()
+            .join("data/ng-gateway.db")
+            .try_exists()?
+        {
+            let status = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"))
+                .current_dir(self.directory.path())
+                .env_clear()
+                .arg("--init-empty")
+                .arg("--config")
+                .arg(&self.config)
+                .output()?;
+            if !status.status.success() {
+                return Err(format!(
+                    "fixture installation failed: {}",
+                    String::from_utf8_lossy(&status.stderr)
+                )
+                .into());
+            }
+        }
         let log = File::create(self.directory.path().join("gateway.log"))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"));
         command
@@ -221,13 +272,13 @@ allowed_ws_origins = ["http://console.example"]
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         // Test fixtures never inherit deployment paths, listener addresses or credentials.
-        for (name, _) in std::env::vars_os() {
+        for (name, _) in std_env::vars_os() {
             if name.to_string_lossy().starts_with("NG_") {
                 command.env_remove(name);
             }
         }
-        if let Some(validator) = std::env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH") {
-            if !std::path::Path::new(&validator).is_absolute() {
+        if let Some(validator) = std_env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH") {
+            if !Path::new(&validator).is_absolute() {
                 return Err("engineering qualification requires an absolute validator path".into());
             }
             command.env("NG__GENERAL__ENGINEERING__VALIDATOR_PATH", validator);
@@ -235,12 +286,26 @@ allowed_ws_origins = ["http://console.example"]
         // Per-fixture read-only tools never change the user's process environment.
         let tools = self.directory.path().join("native-tools");
         if tools.is_dir() {
-            let original = std::env::var_os("PATH").unwrap_or_default();
-            let paths = std::iter::once(tools).chain(std::env::split_paths(&original));
-            command.env("PATH", std::env::join_paths(paths)?);
+            let original = std_env::var_os("PATH").unwrap_or_default();
+            let paths = iter::once(tools).chain(std_env::split_paths(&original));
+            command.env("PATH", std_env::join_paths(paths)?);
+        }
+        // Only the test-owned Unix endpoint can receive supervisor notifications.
+        command
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("WATCHDOG_USEC")
+            .env_remove("WATCHDOG_PID");
+        #[cfg(unix)]
+        {
+            let socket = self.directory.path().join("notify.socket");
+            if socket.exists() {
+                command
+                    .env("NOTIFY_SOCKET", socket)
+                    .env("WATCHDOG_USEC", "3000000");
+            }
         }
         self.child = Some(command.spawn()?);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(30);
         for _ in 0..400 {
             if self
                 .child
@@ -255,19 +320,21 @@ allowed_ws_origins = ["http://console.example"]
                 )
                 .into());
             }
-            if let Ok(response) = tokio::time::timeout_at(
+            if let Ok(response) = time::timeout_at(
                 deadline,
-                self.client.get(format!("{}/health", self.origin)).send(),
+                self.client
+                    .get(format!("{}/health/ready", self.origin))
+                    .send(),
             )
             .await?
             {
                 if response.status() == StatusCode::OK
-                    && tokio::time::timeout_at(deadline, response.text()).await?? == "OK"
+                    && time::timeout_at(deadline, response.text()).await?? == "OK"
                 {
                     return Ok(());
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            time::sleep(Duration::from_millis(25)).await;
         }
         Err("gateway startup deadline exceeded".into())
     }
@@ -295,7 +362,7 @@ allowed_ws_origins = ["http://console.example"]
                 self.child = None;
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            time::sleep(Duration::from_millis(25)).await;
         }
         Err("gateway did not confirm owned shutdown".into())
     }
@@ -324,7 +391,7 @@ allowed_ws_origins = ["http://console.example"]
         path: &str,
         token: Option<&str>,
         body: Option<Value>,
-    ) -> TestResult<reqwest::Response> {
+    ) -> TestResult<Response> {
         let mut request = self
             .client
             .request(method, format!("{}/api{path}", self.origin))
@@ -355,7 +422,7 @@ allowed_ws_origins = ["http://console.example"]
                 Method::POST,
                 "/auth/login",
                 None,
-                Some(json!({"username":username,"password":password,"requestId":id})),
+                Some(json!({"username":username,"password":password,"request_id":id})),
             )
             .await?;
         assert_eq!(status, StatusCode::OK, "login did not succeed");
@@ -375,21 +442,21 @@ allowed_ws_origins = ["http://console.example"]
         ticket: &Value,
         endpoint: &str,
         origin: &str,
-    ) -> Result<Socket, tungstenite::Error> {
+    ) -> Result<Socket, TungsteniteError> {
         let mut request = format!("{}/api/ws/{endpoint}", self.origin.replace("http:", "ws:"))
             .into_client_request()?;
         request.headers_mut().insert(
             "Origin",
-            HeaderValue::from_str(origin).map_err(|_| tungstenite::Error::AttackAttempt)?,
+            HeaderValue::from_str(origin).map_err(|_| TungsteniteError::AttackAttempt)?,
         );
         request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
             HeaderValue::from_str(&format!(
                 "{},{}",
                 ticket["protocol"].as_str().unwrap_or_default(),
-                ticket["ticketProtocol"].as_str().unwrap_or_default()
+                ticket["ticket_protocol"].as_str().unwrap_or_default()
             ))
-            .map_err(|_| tungstenite::Error::AttackAttempt)?,
+            .map_err(|_| TungsteniteError::AttackAttempt)?,
         );
         let (socket, response) = connect_async(request).await?;
         assert_eq!(
@@ -406,10 +473,10 @@ allowed_ws_origins = ["http://console.example"]
             .directory
             .path()
             .join("data/ng-gateway.db.identity/bootstrap-admin.json");
-        let credential: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let credential: Value = serde_json::from_slice(&fs::read(&path)?)?;
         let password = field(&credential, "password")?;
         let login = self.login("system_admin", password, Uuid::new_v4()).await?;
-        assert_eq!(login["mustChangePassword"], true);
+        assert_eq!(login["must_change_password"], true);
         let token = field(&login, "token")?;
         assert_eq!(
             self.request(Method::GET, "/channel/list", Some(token), None)
@@ -428,7 +495,7 @@ allowed_ws_origins = ["http://console.example"]
             .0,
             StatusCode::FORBIDDEN
         );
-        self.ok(Method::PUT,"/auth/password",token,Some(json!({"oldPassword":password,"newPassword":"Independent acceptance credential 123"}))).await?;
+        self.ok(Method::PUT,"/auth/password",token,Some(json!({"old_password":password,"new_password":"Independent acceptance credential 123"}))).await?;
         assert!(
             !path.exists(),
             "the obsolete one-time credential file must be removed"
@@ -446,7 +513,7 @@ allowed_ws_origins = ["http://console.example"]
                 Uuid::new_v4(),
             )
             .await?;
-        assert_eq!(login["mustChangePassword"], false);
+        assert_eq!(login["must_change_password"], false);
         Ok(field(&login, "token")?.into())
     }
 }
@@ -496,8 +563,8 @@ async fn real_network_parameter_routes_require_current_admin_before_validation()
             "/auth/password",
             field(&initial, "token")?,
             Some(json!({
-                "oldPassword": "Initial network observer credential 123",
-                "newPassword": "Current network observer credential 456"
+                "old_password": "Initial network observer credential 123",
+                "new_password": "Current network observer credential 456"
             })),
         )
         .await?;
@@ -633,7 +700,7 @@ async fn native_network_readback() -> TestResult {
         .await?;
     assert_eq!(capabilities["platform"], "partial");
     assert_eq!(capabilities["os"], "macos");
-    assert_eq!(capabilities["arch"], std::env::consts::ARCH);
+    assert_eq!(capabilities["arch"], consts::ARCH);
     assert_eq!(capabilities["can_configure_interfaces"], true);
     assert_eq!(capabilities["can_manage_ap"], false);
     assert_eq!(capabilities["network_manager_available"], false);
@@ -821,6 +888,61 @@ async fn real_gateway_user_page_keeps_filtered_identity_and_decimal_count() -> T
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_subscription_resources_are_rejected_before_commit() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let admin = gateway.bootstrap().await?;
+    let missing = 987654;
+    let subscription_path = format!("/northward-sub/{missing}");
+    for (method, path, body, resource) in [
+        (
+            Method::POST,
+            "/northward-sub",
+            Some(json!({"app_id": missing, "all_devices": true, "priority": 2})),
+            "northward app",
+        ),
+        (
+            Method::PUT,
+            "/northward-sub",
+            Some(json!({"id": missing, "priority": 2})),
+            "northward subscription",
+        ),
+        (
+            Method::DELETE,
+            subscription_path.as_str(),
+            None,
+            "northward subscription",
+        ),
+    ] {
+        let (status, body) = gateway.request(method, path, Some(&admin), body).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "Not Found");
+        assert_eq!(body["message"], format!("`{resource} {missing}` not found"));
+    }
+    gateway.stop().await?;
+    gateway.spawn().await?;
+    let login = gateway
+        .login(
+            "system_admin",
+            "Independent acceptance credential 123",
+            Uuid::new_v4(),
+        )
+        .await?;
+    let page = gateway
+        .ok(
+            Method::GET,
+            &format!("/northward-sub/page?app_id={missing}"),
+            field(&login, "token")?,
+            None,
+        )
+        .await?;
+    assert_eq!(page["total"], "0", "orphan subscription survived restart");
+    assert_eq!(page["records"], json!([]));
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters() -> TestResult {
     let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     let path = "/northward-sub/page";
@@ -835,9 +957,10 @@ async fn real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters
         );
     }
     let admin = gateway.bootstrap().await?;
+    let empty_directory = json!({"records": [], "next_after_id": null});
     assert_eq!(
         gateway.ok(Method::GET, tree, &admin, None).await?,
-        json!([])
+        empty_directory
     );
     let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
     assert_eq!(defaults["page"], 1);
@@ -943,7 +1066,7 @@ async fn real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters
             Method::PUT,
             "/auth/password",
             field(&login, "token")?,
-            Some(json!({"oldPassword":first,"newPassword":current})),
+            Some(json!({"old_password":first,"new_password":current})),
         )
         .await?;
     let login = gateway.login(username, current, Uuid::new_v4()).await?;
@@ -967,7 +1090,7 @@ async fn real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters
         .await?;
     assert_eq!(
         gateway.ok(Method::GET, tree, observer, None).await?,
-        json!([])
+        empty_directory
     );
     gateway.stop().await?;
     gateway.completed = true;
@@ -1070,48 +1193,33 @@ async fn real_gateway_device_page_uses_exact_channel_and_numbered_window() -> Te
 async fn real_gateway_artifact_pages_keep_enum_grammar_and_numbered_windows() -> TestResult {
     let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     let admin = gateway.bootstrap().await?;
-    let path = gateway.directory.path().join("data/ng-gateway.db");
-    let sqlite = Sqlite {
-        path: path
-            .to_str()
-            .ok_or("fixture database path is not UTF-8")?
-            .into(),
-        auto_create: false,
-        max_connections: 1,
-        ..Sqlite::default()
+    gateway.stop().await?;
+    let metadata = DriverSchemas {
+        channel: vec![Node::Field(Box::new(Field {
+            path: "revision".into(),
+            label: "Revision".into(),
+            data_type: UiDataType::Integer,
+            default_value: Some(json!(9_007_199_254_740_993_u64)),
+            order: None,
+            ui: None,
+            rules: None,
+            when: None,
+        }))],
+        ..DriverSchemas::default()
     };
-    let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
-    let repository = SqliteRepository::open(&sqlite, budget.clone(), SDK_BUILD_ID.parse()?).await?;
-    let receiving = Shared::try_new(&budget, || DataLease::from(ByteLease::new(budget.clone())))?;
-    let driver = NewDriver {
-        name: "installed driver fixture".into(),
-        description: Some("retained record".into()),
-        driver_type: "fixture_driver_read".into(),
-        source: SourceType::BuiltIn,
-        version: "1.0.0".into(),
-        boot_contract: SDK_BOOT_CONTRACT.into(),
-        sdk_version: SDK_VERSION.into(),
-        os_type: OsType::Linux,
-        os_arch: OsArch::Arm64,
-        size: 16,
-        path: "driver-read-fixture".into(),
-        checksum: "a".repeat(64),
-        metadata: json!({"revision": 9_007_199_254_740_993_u64}),
-    };
-    let inserted = repository
-        .driver_registrations()
-        .register(driver, &receiving)
-        .await?;
-    let driver_id = inserted.id;
-    drop(inserted);
-    repository.close().await?;
-    let detail_route = format!("/driver/detail/{driver_id}");
-    let reference_route = format!("/driver/referenced/{driver_id}");
-    let remove_route = format!("/driver/{driver_id}");
-    for route in ["/driver/list", &detail_route, &reference_route] {
-        let unauthorized = gateway.send_request(Method::GET, route, None, None).await?;
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-    }
+    let fixture = IdentityFixture::compile(
+        NG_PLUGIN_SOUTHWARD,
+        true,
+        SDK_BOOT_CONTRACT,
+        SDK_VERSION,
+        Some(SDK_BUILD_ID),
+        Some(&serde_json::to_string(&metadata)?),
+    )?;
+    let directory = gateway.directory.path().join("drivers/builtin");
+    fs::create_dir_all(&directory)?;
+    let image = directory.join(format!("fixture.{}", consts::DLL_EXTENSION));
+    fs::copy(fixture.path(), image)?;
+    gateway.spawn().await?;
     let drivers = gateway
         .ok(Method::GET, "/driver/list", &admin, None)
         .await?;
@@ -1119,13 +1227,21 @@ async fn real_gateway_artifact_pages_keep_enum_grammar_and_numbered_windows() ->
         .as_array()
         .ok_or("driver list is not an array")?
         .iter()
-        .find(|driver| driver["id"] == driver_id)
-        .ok_or("driver list lost the installed row")?;
+        .find(|value| value["driverType"] == "identity-fixture")
+        .ok_or("startup discovery did not install the builtin driver")?;
+    let driver_id = listed["id"].as_i64().ok_or("invalid installed driver ID")?;
+    let detail_route = format!("/driver/detail/{driver_id}");
+    let reference_route = format!("/driver/referenced/{driver_id}");
+    let remove_route = format!("/driver/{driver_id}");
+    for route in ["/driver/list", &detail_route, &reference_route] {
+        let unauthorized = gateway.send_request(Method::GET, route, None, None).await?;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    }
     let detail = gateway.ok(Method::GET, &detail_route, &admin, None).await?;
     assert_eq!(listed, &detail);
-    assert_eq!(detail["driverType"], "fixture_driver_read");
+    assert_eq!(detail["driverType"], "identity-fixture");
     assert_eq!(
-        detail["metadata"]["revision"].as_u64(),
+        detail["metadata"]["channel"][0]["default_value"].as_u64(),
         Some(9_007_199_254_740_993)
     );
     assert_eq!(
@@ -1345,9 +1461,9 @@ fn field<'a>(value: &'a Value, name: &str) -> TestResult<&'a str> {
         .as_str()
         .ok_or_else(|| format!("missing {name}").into())
 }
-fn http_rejected(result: Result<Socket, tungstenite::Error>, expected: u16) {
+fn http_rejected(result: Result<Socket, TungsteniteError>, expected: u16) {
     assert!(
-        matches!(result,Err(tungstenite::Error::Http(response)) if response.status().as_u16()==expected),
+        matches!(result,Err(TungsteniteError::Http(response)) if response.status().as_u16()==expected),
         "unexpected upgrade result"
     );
 }
@@ -1356,7 +1472,7 @@ async fn send(socket: &mut Socket, value: Value) -> TestResult {
     Ok(())
 }
 async fn batch(socket: &mut Socket) -> TestResult<Value> {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    time::timeout(Duration::from_secs(4), async {
         while let Some(message) = socket.next().await {
             if let Message::Text(text) = message? {
                 let value: Value = serde_json::from_str(&text)?;
@@ -1370,11 +1486,11 @@ async fn batch(socket: &mut Socket) -> TestResult<Value> {
     .await?
 }
 async fn closed(socket: &mut Socket) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    time::timeout(Duration::from_secs(4), async {
         while let Some(message) = socket.next().await {
             match message {
                 Ok(Message::Close(_))
-                | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                | Err(TungsteniteError::ConnectionClosed | TungsteniteError::AlreadyClosed) => {
                     return Ok(())
                 }
                 Err(error) => return Err(error.into()),
@@ -1465,7 +1581,7 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
         json!({"type":"subscribe","requestId":"legacy","scope":"global","intervalMs":200}),
     )
     .await?;
-    let frame = tokio::time::timeout(Duration::from_secs(4), legacy.next())
+    let frame = time::timeout(Duration::from_secs(4), legacy.next())
         .await?
         .ok_or("metrics closed before reporting an input error")??;
     let Message::Text(response) = frame else {
@@ -1642,7 +1758,7 @@ async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() 
     let login = gateway
         .login("viewer", "Initial viewer credential 123", Uuid::new_v4())
         .await?;
-    gateway.ok(Method::PUT,"/auth/password",field(&login,"token")?,Some(json!({"oldPassword":"Initial viewer credential 123","newPassword":"Changed viewer credential 456"}))).await?;
+    gateway.ok(Method::PUT,"/auth/password",field(&login,"token")?,Some(json!({"old_password":"Initial viewer credential 123","new_password":"Changed viewer credential 456"}))).await?;
     let login = gateway
         .login("viewer", "Changed viewer credential 456", Uuid::new_v4())
         .await?;
@@ -1786,7 +1902,7 @@ async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() 
     let login = gateway
         .login("viewer", "Reset viewer credential 789", Uuid::new_v4())
         .await?;
-    assert_eq!(login["mustChangePassword"], true);
+    assert_eq!(login["must_change_password"], true);
     gateway.stop().await?;
     gateway.completed = true;
     Ok(())
@@ -1814,7 +1930,7 @@ async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() 
             )
             .await?;
         send(&mut invalid, request).await?;
-        let response = tokio::time::timeout(Duration::from_secs(4), invalid.next())
+        let response = time::timeout(Duration::from_secs(4), invalid.next())
             .await?
             .ok_or("monitor closed before reporting the input error")??;
         let Message::Text(response) = response else {
@@ -1844,7 +1960,7 @@ async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() 
             &gateway.origin,
         )
         .await?;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    time::sleep(Duration::from_secs(5)).await;
     closed(&mut idle).await?;
     assert_eq!(
         gateway
@@ -1862,11 +1978,11 @@ async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() 
 async fn real_partial_gateway_activation_retires_before_failed_ui_start_returns() -> TestResult {
     let directory = TempDir::new()?;
     #[cfg(unix)]
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let config = directory.path().join("gateway.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             r#"
@@ -1909,7 +2025,7 @@ filesystem_root = {:?}
         .try_wait()?
         .ok_or("partial initialization still owns running process")?;
     assert!(!status.success());
-    let logs = std::fs::read_to_string(gateway.directory.path().join("gateway.log"))?;
+    let logs = fs::read_to_string(gateway.directory.path().join("gateway.log"))?;
     assert!(
         logs.contains("WebStart"),
         "failure did not retain its real initialization stage"
@@ -1921,7 +2037,7 @@ filesystem_root = {:?}
     assert!(!logs.contains("All process service owners activated"));
     assert!(gateway
         .client
-        .get(format!("{}/health", gateway.origin))
+        .get(format!("{}/health/ready", gateway.origin))
         .send()
         .await
         .is_err());
@@ -1935,15 +2051,15 @@ filesystem_root = {:?}
         .directory
         .path()
         .join("data/ng-gateway.db.identity/installation.json");
-    let original_installation = std::fs::read(&marker)?;
+    let original_installation = fs::read(&marker)?;
     assert!(!original_installation.is_empty());
-    std::fs::rename(
+    fs::rename(
         gateway.directory.path().join("gateway.log"),
         gateway.directory.path().join("gateway-failed-ui.log"),
     )?;
-    let configuration = std::fs::read_to_string(&gateway.config)?;
+    let configuration = fs::read_to_string(&gateway.config)?;
     assert_eq!(configuration.matches("enabled = true").count(), 1);
-    std::fs::write(
+    fs::write(
         &gateway.config,
         configuration.replacen("enabled = true", "enabled = false", 1),
     )?;
@@ -1957,7 +2073,7 @@ filesystem_root = {:?}
             (original_database.dev(), original_database.ino())
         );
     }
-    assert_eq!(std::fs::read(marker)?, original_installation);
+    assert_eq!(fs::read(marker)?, original_installation);
     gateway.stop().await?;
     gateway.completed = true;
     Ok(())
@@ -1967,11 +2083,11 @@ filesystem_root = {:?}
 async fn real_original_startup_deadline_never_publishes_ready() -> TestResult {
     let directory = TempDir::new()?;
     #[cfg(unix)]
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let config = directory.path().join("gateway.toml");
-    std::fs::write(
+    fs::write(
         &config,
         format!(
             r#"
@@ -2009,15 +2125,15 @@ enabled = false
         .try_wait()?
         .ok_or("expired initialization did not retire")?;
     assert!(!status.success());
-    let logs = std::fs::read_to_string(gateway.directory.path().join("gateway.log"))?;
+    let logs = fs::read_to_string(gateway.directory.path().join("gateway.log"))?;
     assert!(
-        logs.contains("Deadline"),
-        "original startup deadline was lost"
+        status.code() == Some(Expired::Startup.exit_code()) || logs.contains("Deadline"),
+        "original startup deadline was lost: {status}"
     );
     assert!(!logs.contains("All process service owners activated"));
     assert!(gateway
         .client
-        .get(format!("{}/health", gateway.origin))
+        .get(format!("{}/health/ready", gateway.origin))
         .send()
         .await
         .is_err());
@@ -2093,11 +2209,11 @@ async fn real_json_limits_safe_errors_and_original_slow_body_deadline() -> TestR
         .ok_or("unexpected test origin")?;
     let mut stream = TcpStream::connect(address).await?;
     let head = format!("POST /api/point/write HTTP/1.1\r\nHost: localhost\r\nX-Gateway-Contract: boot\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{");
-    tokio::io::AsyncWriteExt::write_all(&mut stream, head.as_bytes()).await?;
+    AsyncWriteExt::write_all(&mut stream, head.as_bytes()).await?;
     let mut response = Vec::new();
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_secs(3),
-        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut response),
+        AsyncReadExt::read_to_end(&mut stream, &mut response),
     )
     .await??;
     assert!(
@@ -2116,16 +2232,16 @@ async fn real_json_limits_safe_errors_and_original_slow_body_deadline() -> TestR
 async fn real_interface_read_keeps_worker_responsive_and_reaps_pending_child() -> TestResult {
     let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     gateway.stop().await?;
-    let configuration = std::fs::read_to_string(&gateway.config)?;
+    let configuration = fs::read_to_string(&gateway.config)?;
     assert!(configuration.contains("workers = 2"));
-    std::fs::write(
+    fs::write(
         &gateway.config,
         configuration.replace("workers = 2", "workers = 1"),
     )?;
     let tools = gateway.directory.path().join("native-tools");
-    std::fs::create_dir(&tools)?;
+    fs::create_dir(&tools)?;
     let program = tools.join("networksetup");
-    std::fs::write(
+    fs::write(
         &program,
         r#"#!/bin/sh
 fixture=${0%/*}
@@ -2139,7 +2255,7 @@ printf done > "$fixture/ended"
 printf '(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n'
 "#,
     )?;
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&program, Permissions::from_mode(0o700))?;
     gateway.spawn().await?;
     let admin = gateway.bootstrap().await?;
     for stopping in [false, true] {
@@ -2157,17 +2273,17 @@ printf '(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n'
                 .await
         });
         let entered = tools.join("entered");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         let pid = loop {
-            if let Ok(text) = std::fs::read_to_string(&entered) {
+            if let Ok(text) = fs::read_to_string(&entered) {
                 if let Ok(pid) = text.parse::<u32>() {
                     break pid;
                 }
             }
-            if tokio::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err("ordinary native read did not publish its child identity".into());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         };
         if stopping {
             gateway.stop().await?;
@@ -2179,21 +2295,21 @@ printf '(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n'
         } else {
             let health = gateway
                 .client
-                .get(format!("{}/health", gateway.origin))
+                .get(format!("{}/health/ready", gateway.origin))
                 .timeout(Duration::from_secs(2))
                 .send()
                 .await;
             // Release before any assertion so a failed pre-fix diagnostic cannot strand its tool.
-            std::fs::write(tools.join("release"), b"ready")?;
+            fs::write(tools.join("release"), b"ready")?;
             assert_eq!(pending.await??.status(), StatusCode::OK);
             assert_eq!(
                 health?.status(),
                 StatusCode::OK,
                 "the only HTTP worker was blocked"
             );
-            std::fs::remove_file(tools.join("release"))?;
-            std::fs::remove_file(tools.join("entered"))?;
-            std::fs::remove_file(tools.join("ended"))?;
+            fs::remove_file(tools.join("release"))?;
+            fs::remove_file(tools.join("entered"))?;
+            fs::remove_file(tools.join("ended"))?;
         }
         assert!(
             !Command::new("kill")
@@ -2319,7 +2435,7 @@ async fn reject_duplicate_role_codes() -> TestResult {
             "/auth/password",
             field(&login, "token")?,
             Some(json!({
-                "oldPassword": initial_password, "newPassword": password
+                "old_password": initial_password, "new_password": password
             })),
         )
         .await?;

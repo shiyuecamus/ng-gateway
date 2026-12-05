@@ -21,7 +21,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
@@ -51,7 +51,7 @@ impl EngineeringCompilerProvider {
         generation: NonZeroU64,
         originals: Arc<dyn Originals>,
         image: Option<Arc<ResidentImage>>,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let operations = HostBudgetProvider::retained_sdk(original)?;
         let endpoint = Endpoint::new(original, || Installed {
             originals,

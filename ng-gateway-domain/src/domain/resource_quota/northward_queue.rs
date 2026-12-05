@@ -9,6 +9,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Capacity of the physical Tokio mailbox, separate from aggregate work and byte admission.
@@ -18,7 +19,7 @@ pub struct NorthwardEventQueueLimit(pub usize);
 
 impl NorthwardEventQueueLimit {
     /// Maximum native capacity shared with startup and live replacement.
-    pub const MAX: usize = tokio::sync::Semaphore::MAX_PERMITS;
+    pub const MAX: usize = Semaphore::MAX_PERMITS;
 
     /// Validate before constructing the actual Tokio channel.
     pub fn validate(self) -> NGResult<()> {

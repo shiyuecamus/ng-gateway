@@ -5,7 +5,11 @@ use ng_gateway_domain::{
     web::input::{RequestInput, RequestOrigin},
 };
 use ng_gateway_runtime::admission::output::Output;
-use std::{io, time::Instant};
+use ng_gateway_test_support::sqlite;
+use std::{
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    time::Instant,
+};
 
 /// Admit a history read into the fixture's original independent receiving domain.
 #[derive(Debug)]
@@ -27,12 +31,12 @@ impl RequestOrigin for HistoryReadOrigin {
         None
     }
 
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         Ok(())
     }
 
-    fn output_owner(&self) -> io::Result<Output> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
     }
 }
 
@@ -60,19 +64,31 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     let store = fixture.installed.control_operations();
     let first = operation(
         store
-            .register(&request("history-one", "object:one"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("history-one", "object:one"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let second = operation(
         store
-            .register(&request("history-two", "object:two"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("history-two", "object:two"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let mut other_request = request("other-owner", "object:other");
     other_request.principal = "app:43".into();
     let other = operation(
         store
-            .register(&other_request, &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&other_request, &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     store
@@ -104,6 +120,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     let retention = input.into_parts().retention;
     let path = fixture.directory().path().join("control.db");
     db.close().await?;
+    fixture.close().await?;
     let (installed, db) = InstalledSqlite::open_at_with_pool(&path).await?;
     let history = installed.control_history_reader();
     let owner = history.list(search(Some("app:42"), 1), &retention).await?;
@@ -120,6 +137,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     assert_eq!(owner.items[0].operation_id, second.operation_id);
     execute(&db, "VACUUM").await?;
     drop(history);
+    db.close().await?;
     installed.close().await?;
     let (installed, db) = InstalledSqlite::open_at_with_pool(&path).await?;
     let store = installed.control_operations();
@@ -219,7 +237,10 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     let appended = operation(
         store
             .register(
-                &request("history-later", "object:after-first-page"),
+                sqlite::control_registration(
+                    &request("history-later", "object:after-first-page"),
+                    &receiving,
+                )?,
                 &limits(),
                 &receiving,
             )
@@ -263,7 +284,11 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     assert_eq!(pending_next.items[0].operation_id, second.operation_id);
     assert!(pending_next.continuation.is_none());
 
-    InstalledSqlite::initialize_at(&fixture.directory().path().join("control.db")).await?;
+    // Verify the surviving creation key with a third installation owner after retirement.
+    drop(history);
+    db.close().await?;
+    installed.close().await?;
+    let (installed, db) = InstalledSqlite::open_at_with_pool(&path).await?;
     let key = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -297,7 +322,7 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     )
     .await
     .is_err());
-    drop(history);
+    db.close().await?;
     installed.close().await?;
     Ok(())
 }

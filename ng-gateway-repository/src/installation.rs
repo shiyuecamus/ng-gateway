@@ -5,6 +5,7 @@ use crate::{
     app::AppRepository,
     app_ext::AppExtensionStore,
     app_sub::AppSubRepository,
+    artifact_journal::PublicationAuthority,
     branding::SqliteBranding,
     channel_configuration::{read::SqliteChannelActivationReader, SqliteChannelConfiguration},
     configuration_conflicts::SqliteConfigurationConflicts,
@@ -15,22 +16,23 @@ use crate::{
     driver::InstalledDriverCatalog,
     engineering_publication::{EngineeringPublicationStore, SqlitePublicationStore},
     menu::MenuRepository,
-    persistence::channel::Entity as Channel,
     persistence::{
-        app::Entity as App, auth_session::SqliteAuthentication, installation::initialize,
-        resource_quota::SqliteQuotaJournal,
+        app::Entity as App, auth_session::SqliteAuthentication, channel::Entity as Channel,
+        installation::initialize, resource_quota::SqliteQuotaJournal,
     },
     plugin::InstalledPluginCatalog,
+    process_run::RunJournal,
     resource_alarm::SqliteQuotaAlarms,
     revocation::RevocationStore,
     role::SqliteRoleReader,
     topology::SqliteTopologyReader,
     user::SqliteUserProfile,
+    writer::SqliteWriter,
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
     error::{init::InitContextError, storage::StorageError, NGError, NGResult, StorageResult},
-    lifecycle::host_build::HostBuildFingerprint,
+    lifecycle::installation::DatabaseOpen,
     ports::{
         action::ActionReader,
         app::{
@@ -66,14 +68,16 @@ use ng_gateway_domain::{
     },
     settings::Sqlite,
 };
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_storage::SqliteStorage;
+use ng_gateway_runtime::execution::ProcessMemory;
+use ng_gateway_storage::{installation::InstallationLease, SqliteStorage};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use std::sync::Arc;
 
 /// An installed repository retains ownership of its one physical pool.
 pub struct SqliteRepository {
     storage: SqliteStorage,
+    pub(crate) artifact_authority: PublicationAuthority,
+    pub(crate) writer: Arc<SqliteWriter>,
     apps: Arc<AppRepository>,
     plugins: Arc<InstalledPluginCatalog>,
     drivers: Arc<InstalledDriverCatalog>,
@@ -123,6 +127,14 @@ impl ScopedLogTargets for SqliteLogTargets {
 }
 
 impl SqliteRepository {
+    /// Open the installation-bound run journal on this process' writer.
+    pub fn run_journal(&self) -> NGResult<RunJournal> {
+        Ok(RunJournal::new(
+            Arc::clone(&self.writer),
+            self.retain_run_lease()?,
+        ))
+    }
+
     /// App editing and activation use this installation's original pool.
     pub fn app_configuration_store(&self) -> Arc<dyn AppConfigurationStore> {
         Arc::clone(&self.apps) as Arc<dyn AppConfigurationStore>
@@ -137,64 +149,113 @@ impl SqliteRepository {
     #[tracing::instrument(name = "open-sqlite-storage", skip_all)]
     pub async fn open(
         config: &Sqlite,
-        original_runtime: ByteBudget,
-        host_build: HostBuildFingerprint,
+        memory: ProcessMemory,
+        access: DatabaseOpen,
     ) -> NGResult<Self, InitContextError> {
-        Self::install(
-            SqliteStorage::connect(config, original_runtime).await?,
-            host_build,
-        )
-        .await
+        Self::install(SqliteStorage::connect(config, memory, access).await?).await
     }
 
     /// Complete installation and transfer an owned physical pool to its persistence ports.
-    pub async fn install(
-        storage: SqliteStorage,
-        host_build: HostBuildFingerprint,
-    ) -> NGResult<Self, InitContextError> {
-        let storage = storage
+    pub async fn install(storage: SqliteStorage) -> NGResult<Self, InitContextError> {
+        let access = storage.access();
+        let mut storage = storage
             .initialize(async move |connection| {
-                initialize(connection, host_build)
+                initialize(connection, access)
                     .await
                     .map_err(StorageError::database)
                     .map_err(NGError::from)
             })
             .await?;
-        let apps = Arc::new(AppRepository::new(storage.connection().clone()));
-        let plugins = Arc::new(InstalledPluginCatalog::new(storage.connection().clone()));
-        let drivers = Arc::new(InstalledDriverCatalog::new(storage.connection().clone()));
-        let app_extensions = AppExtensionStore::new(storage.connection().clone());
-        let subscriptions = Arc::new(AppSubRepository::new(storage.connection().clone()));
+        let writer = match storage.take_writer() {
+            Some(connection) => SqliteWriter::start(
+                connection,
+                storage.connection().clone(),
+                storage.writer_limits(),
+                storage.runtime_budget(),
+            )
+            .map_err(|cause| InitContextError::Component {
+                stage: "SQLite writer admission",
+                cause: Box::new(cause),
+            })?,
+            None => SqliteWriter::read_only(),
+        };
+        let artifact_authority = PublicationAuthority::from_storage(&storage).map_err(|cause| {
+            InitContextError::Component {
+                stage: "native artifact installation authority",
+                cause: Box::new(cause),
+            }
+        })?;
+        let apps = Arc::new(AppRepository::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
+        let plugins = Arc::new(InstalledPluginCatalog::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+            artifact_authority.clone(),
+        ));
+        let drivers = Arc::new(InstalledDriverCatalog::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+            artifact_authority.clone(),
+        ));
+        let app_extensions =
+            AppExtensionStore::new(storage.connection().clone(), Arc::clone(&writer));
+        let subscriptions = Arc::new(AppSubRepository::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
         let actions = Arc::new(SqliteActionReader::new(storage.connection().clone()));
         let channel_configuration = Arc::new(SqliteChannelConfiguration::new(
             storage.connection().clone(),
+            Arc::clone(&writer),
         ));
         let configuration_conflicts = Arc::new(SqliteConfigurationConflicts::new(
             storage.connection().clone(),
         ));
         let topology = Arc::new(SqliteTopologyReader::new(storage.connection().clone()));
-        let authentication = Arc::new(SqliteAuthentication::new(storage.connection().clone()));
-        let publication_store = Arc::new(SqlitePublicationStore::new(storage.connection().clone()));
-        let branding = Arc::new(SqliteBranding::new(storage.connection().clone()));
+        let authentication = Arc::new(SqliteAuthentication::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
+        let publication_store = Arc::new(SqlitePublicationStore::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
+        let branding = Arc::new(SqliteBranding::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
         let menu = Arc::new(MenuRepository::new(storage.connection().clone()));
         let roles = Arc::new(SqliteRoleReader::new(storage.connection().clone()));
         let user_profiles = Arc::new(SqliteUserProfile::new(storage.connection().clone()));
-        let quota_alarms = Arc::new(SqliteQuotaAlarms::new(storage.connection().clone()));
+        let quota_alarms = Arc::new(SqliteQuotaAlarms::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
         let quota_changes = QuotaChanges::new(Arc::new(SqliteQuotaJournal::new(
             storage.connection().clone(),
+            Arc::clone(&writer),
         )));
-        let control_bindings = Arc::new(SqliteControlBindings::new(storage.connection().clone()));
+        let control_bindings = Arc::new(SqliteControlBindings::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
         let control_history = Arc::new(SqliteControlHistoryReader::new(
             storage.connection().clone(),
         ));
-        let control_recovery = Arc::new(SqliteControlRecovery::new(storage.connection().clone()));
-        let control_operations =
-            Arc::new(SqliteControlOperations::new(storage.connection().clone()));
+        let control_recovery = Arc::new(SqliteControlRecovery::new(Arc::clone(&writer)));
+        let control_operations = Arc::new(SqliteControlOperations::new(
+            storage.connection().clone(),
+            Arc::clone(&writer),
+        ));
         let scoped_log_targets = Arc::new(SqliteLogTargets {
             db: storage.connection().clone(),
         });
         Ok(Self {
+            artifact_authority,
             storage,
+            writer,
             apps,
             plugins,
             drivers,
@@ -228,7 +289,7 @@ impl SqliteRepository {
 
     /// Hand the revocation authority access to the existing installed SQLite pool.
     pub fn revocation_store(&self) -> RevocationStore {
-        RevocationStore::new(self.storage.connection().clone())
+        RevocationStore::new(self.storage.connection().clone(), Arc::clone(&self.writer))
     }
 
     /// Retain the concrete installed alarm owner for the lifecycle sampler.
@@ -451,8 +512,17 @@ impl SqliteRepository {
         Arc::clone(&self.scoped_log_targets)
     }
 
+    /// Transfer a live installation lease to the process that owns this run's final report.
+    pub fn retain_run_lease(&self) -> NGResult<InstallationLease> {
+        self.storage.retain_run_lease()
+    }
+
     /// Gracefully closes all database connections and performs cleanup.
     pub async fn close(&self) -> NGResult<()> {
-        self.storage.close().await
+        let _retired_publications = self.artifact_authority.retire().await;
+        let writer = self.writer.shutdown().await;
+        let storage = self.storage.close().await;
+        writer.map_err(StorageError::database)?;
+        storage
     }
 }

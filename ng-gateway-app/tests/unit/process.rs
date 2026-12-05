@@ -1,18 +1,35 @@
 use super::*;
+use ::uuid::Uuid;
 use ng_gateway_domain::settings::Settings;
+use ng_gateway_models::lifecycle::TaskOwner;
 use ng_gateway_runtime::{
     admission::ByteBudget,
     execution::{RuntimeContext, RuntimeOwner},
 };
-use std::{error::Error, future::pending, io, sync::Arc};
-use tokio::sync::oneshot;
+use std::{
+    env,
+    error::Error,
+    fmt::{Display, Formatter, Result as FmtResult},
+    future::pending,
+    io::ErrorKind as StdErrorKind,
+    ptr,
+    sync::{atomic::AtomicBool, Arc},
+    time::Instant,
+};
+use tokio::{runtime::Builder, sync::oneshot, task, time};
 
 fn process(execution: RuntimeContext) -> NGResult<AppProcess> {
-    let path =
-        std::env::temp_dir().join(format!("ng-startup-absent-{}.toml", uuid::Uuid::new_v4()));
+    let path = env::temp_dir().join(format!("ng-startup-absent-{}.toml", Uuid::new_v4()));
     let settings = Settings::new(path.to_string_lossy().into_owned())?;
-    let context = ServiceState::new(settings, execution.allocation_budget())?;
-    AppProcess::new(context, execution)
+    let deadline = Arc::new(ProcessDeadline::new(&settings.general)?);
+    let context = ServiceState::new(settings, execution.allocation_budget().clone().into())?;
+    let ownership = Arc::new(Semaphore::new(1));
+    AppProcess::new(
+        context,
+        execution,
+        deadline,
+        ProcessClaim::acquire_from(&ownership)?,
+    )
 }
 
 struct Resource(Arc<AtomicBool>);
@@ -33,7 +50,7 @@ fn shared_error(result: NGResult<()>) -> Result<ProcessFailure, Box<dyn Error>> 
 fn cancellation_retains_constructor_until_real_exit_and_preserves_late_error(
 ) -> Result<(), Box<dyn Error>> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -58,7 +75,7 @@ fn cancellation_retains_constructor_until_real_exit_and_preserves_late_error(
                     let _ = entered.send(());
                     released.await.map_err(|_| NGError::ServiceUnavailable)?;
                     owner.set_stage(StartupStage::WebStart);
-                    Err(NGError::IoError(io::ErrorKind::BrokenPipe.into()))
+                    Err(NGError::IoError(StdErrorKind::BrokenPipe.into()))
                 },
                 &mut signal,
             )
@@ -66,7 +83,7 @@ fn cancellation_retains_constructor_until_real_exit_and_preserves_late_error(
     });
     started.await?;
     let original = process.request_stop();
-    tokio::task::yield_now().await;
+    task::yield_now().await;
     assert!(
         !join.is_finished(),
         "revocation abandoned the actual constructor"
@@ -84,7 +101,7 @@ fn cancellation_retains_constructor_until_real_exit_and_preserves_late_error(
         NGError::StartupInterrupted(StartupInterrupted::Cancelled)
     ));
     assert!(
-        matches!(failure.retirement, Some(NGError::IoError(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        matches!(failure.retirement, Some(NGError::IoError(error)) if error.kind() == StdErrorKind::BrokenPipe)
     );
     assert!(dropped.load(Ordering::Acquire));
     assert_eq!(process.request_stop(), original);
@@ -101,20 +118,20 @@ fn cancellation_retains_constructor_until_real_exit_and_preserves_late_error(
 fn original_deadline_remains_primary_after_late_constructor_success() -> Result<(), Box<dyn Error>>
 {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
     owner.runtime().block_on(async move {
     let mut process = process(execution.clone())?;
-    process.start.deadline = std::time::Instant::now() + Duration::from_millis(10);
+    process.start.deadline = Instant::now() + Duration::from_millis(10);
     let original = process.start.deadline;
     process.set_stage(StartupStage::Database);
     let mut signal = pending::<NGResult<()>>();
     let failure = process
         .observe_start(
             async {
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                time::sleep(Duration::from_millis(25)).await;
                 Ok(())
             },
             &mut signal,
@@ -131,7 +148,7 @@ fn original_deadline_remains_primary_after_late_constructor_success() -> Result<
         .stop_deadline
         .get()
         .ok_or("first interruption did not anchor shutdown")?;
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    time::sleep(Duration::from_millis(2)).await;
     assert_eq!(process.request_stop(), stopped);
     Ok(())
     })
@@ -141,24 +158,24 @@ fn original_deadline_remains_primary_after_late_constructor_success() -> Result<
 fn constructor_error_keeps_original_type_without_fabricated_interruption(
 ) -> Result<(), Box<dyn Error>> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
     owner.runtime().block_on(async move {
     let process = process(execution.clone())?;
-    process.set_stage(StartupStage::Cache);
+    process.set_stage(StartupStage::Permissions);
     let mut signal = pending::<NGResult<()>>();
     let failure = process
         .observe_start(
-            async { Err(NGError::IoError(io::ErrorKind::PermissionDenied.into())) },
+            async { Err(NGError::IoError(StdErrorKind::PermissionDenied.into())) },
             &mut signal,
         )
         .await
         .ok_or("failed constructor accepted")?;
-    assert_eq!(failure.stage, StartupStage::Cache);
+    assert_eq!(failure.stage, StartupStage::Permissions);
     assert!(
-        matches!(failure.primary, NGError::IoError(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(failure.primary, NGError::IoError(error) if error.kind() == StdErrorKind::PermissionDenied)
     );
     assert!(failure.retirement.is_none() && failure.cleanup.is_none());
     Ok(())
@@ -169,7 +186,7 @@ fn constructor_error_keeps_original_type_without_fabricated_interruption(
 fn abandoned_initializer_waiter_revokes_but_does_not_remove_owned_task(
 ) -> Result<(), Box<dyn Error>> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -196,7 +213,7 @@ fn abandoned_initializer_waiter_revokes_but_does_not_remove_owned_task(
         assert!(process.start.cancellation.is_cancelled());
         let deadline = process.request_stop();
         assert!(
-            tokio::time::timeout(Duration::from_millis(5), application.wait_for_exit())
+            time::timeout(Duration::from_millis(5), application.wait_for_exit())
                 .await
                 .is_err()
         );
@@ -209,12 +226,17 @@ fn abandoned_initializer_waiter_revokes_but_does_not_remove_owned_task(
         assert_eq!(process.request_stop(), deadline);
         release.send(()).map_err(|_| "retained task disappeared")?;
         let first = application.wait_for_exit().await?;
-        assert_eq!(first.supervisor, supervisor);
-        assert_eq!(first.deadline, deadline.into_std());
+        assert_eq!(process.supervisor.get(), Some(&supervisor));
+        assert_eq!(
+            first.report.supervisor.owner,
+            TaskOwner::Process(process.run_id())
+        );
+        assert_eq!(first.report.deadline, deadline.into_std());
+        let original_supervisor = first.report.supervisor;
         first.into_result()?;
         let repeated = application.stop().await?;
-        assert_eq!(repeated.supervisor, supervisor);
-        assert_eq!(repeated.deadline, deadline.into_std());
+        assert_eq!(repeated.report.supervisor, original_supervisor);
+        assert_eq!(repeated.report.deadline, deadline.into_std());
         repeated.into_result()?;
         assert!(process.worker.lock().await.is_none());
         assert_eq!(process.admission.phase.load(Ordering::Acquire), STOPPED);
@@ -225,7 +247,7 @@ fn abandoned_initializer_waiter_revokes_but_does_not_remove_owned_task(
 #[test]
 fn waiters_share_supervisor_panic() -> Result<(), Box<dyn Error>> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -237,7 +259,7 @@ fn waiters_share_supervisor_panic() -> Result<(), Box<dyn Error>> {
     }));
     let first = shared_error(application.wait_for_exit().await?.into_result())?;
     let second = shared_error(application.wait_for_exit().await?.into_result())?;
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         first.source().ok_or("first failure source was lost")?,
         second.source().ok_or("second failure source was lost")?,
     ));
@@ -254,7 +276,7 @@ fn waiters_share_supervisor_panic() -> Result<(), Box<dyn Error>> {
 #[test]
 fn ready_phase_never_admits_after_original_root_cancellation() -> NGResult<()> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -276,7 +298,7 @@ fn ready_phase_never_admits_after_original_root_cancellation() -> NGResult<()> {
 fn stop_between_ready_and_waiter_retains_real_supervisor_until_retirement(
 ) -> Result<(), Box<dyn Error>> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -297,7 +319,7 @@ fn stop_between_ready_and_waiter_retains_real_supervisor_until_retirement(
             }),
         );
         let mut wait = Box::pin(process.wait_started());
-        assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait)
+        assert!(time::timeout(Duration::from_millis(5), &mut wait)
             .await
             .is_err());
         assert_eq!(process.request_stop(), original);
@@ -322,8 +344,8 @@ struct FailureDrop {
     dropped: Arc<AtomicBool>,
 }
 
-impl std::fmt::Display for FailureDrop {
-    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for FailureDrop {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("retained process cause")
     }
 }
@@ -347,7 +369,7 @@ fn process_failure_slot_refuses_quota_and_retires_after_last_alias() -> Result<(
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("quota setup failed")?;
     assert!(
-        matches!(ProcessFailure::new(&budget), Err(error) if error.kind() == io::ErrorKind::OutOfMemory)
+        matches!(ProcessFailure::new(&budget), Err(error) if error.kind() == StdErrorKind::OutOfMemory)
     );
     assert_eq!(budget.used_bytes(), budget.limit());
     drop(held);
@@ -381,12 +403,12 @@ fn process_failure_publication_preserves_all_original_typed_causes() -> Result<(
     let slot = ProcessFailure::new(&budget)?;
     let first = slot.record_startup(StartupFailure {
         stage: StartupStage::Database,
-        primary: NGError::IoError(io::ErrorKind::BrokenPipe.into()),
-        retirement: Some(NGError::IoError(io::ErrorKind::TimedOut.into())),
-        cleanup: Some(NGError::IoError(io::ErrorKind::PermissionDenied.into())),
+        primary: NGError::IoError(StdErrorKind::BrokenPipe.into()),
+        retirement: Some(NGError::IoError(StdErrorKind::TimedOut.into())),
+        cleanup: Some(NGError::IoError(StdErrorKind::PermissionDenied.into())),
     });
     let repeated = slot.record_retirement(NGError::ServiceUnavailable);
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         first.source().ok_or("original failure source missing")?,
         repeated.source().ok_or("repeated failure source missing")?,
     ));
@@ -396,13 +418,13 @@ fn process_failure_publication_preserves_all_original_typed_causes() -> Result<(
         .ok_or("startup evidence lost its original type")?;
     assert_eq!(original.stage, StartupStage::Database);
     assert!(
-        matches!(&original.primary, NGError::IoError(error) if error.kind() == io::ErrorKind::BrokenPipe)
+        matches!(&original.primary, NGError::IoError(error) if error.kind() == StdErrorKind::BrokenPipe)
     );
     assert!(
-        matches!(&original.retirement, Some(NGError::IoError(error)) if error.kind() == io::ErrorKind::TimedOut)
+        matches!(&original.retirement, Some(NGError::IoError(error)) if error.kind() == StdErrorKind::TimedOut)
     );
     assert!(
-        matches!(&original.cleanup, Some(NGError::IoError(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(&original.cleanup, Some(NGError::IoError(error)) if error.kind() == StdErrorKind::PermissionDenied)
     );
     assert!(original.source().is_some());
     drop((slot, first, repeated));
@@ -417,7 +439,7 @@ fn process_failure_publication_preserves_all_original_typed_causes() -> Result<(
 #[test]
 fn retired_process_failure_survives_process_and_repeated_waits() -> Result<(), Box<dyn Error>> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -427,7 +449,7 @@ fn retired_process_failure_survives_process_and_repeated_waits() -> Result<(), B
     let budget = process.execution.allocation_budget().clone();
     let failure = process
         .failure
-        .record_retirement(NGError::IoError(io::ErrorKind::BrokenPipe.into()));
+        .record_retirement(NGError::IoError(StdErrorKind::BrokenPipe.into()));
     let _ = process.result.set(Err(failure));
     process.admission.phase.store(FAILED, Ordering::Release);
     process.retain_supervisor(&mut *process.worker.lock().await, tokio::spawn(async {}));
@@ -437,12 +459,12 @@ fn retired_process_failure_survives_process_and_repeated_waits() -> Result<(), B
     drop(process);
     drop(application);
     assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         first.source().ok_or("first failure source missing")?,
         second.source().ok_or("second failure source missing")?,
     ));
     assert!(
-        matches!(first.source().and_then(|cause| cause.downcast_ref::<NGError>()), Some(NGError::IoError(error)) if error.kind() == io::ErrorKind::BrokenPipe)
+        matches!(first.source().and_then(|cause| cause.downcast_ref::<NGError>()), Some(NGError::IoError(error)) if error.kind() == StdErrorKind::BrokenPipe)
     );
     drop(first);
     assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
@@ -459,7 +481,7 @@ fn retired_process_failure_survives_process_and_repeated_waits() -> Result<(), B
 #[test]
 fn missing_process_evidence_refuses() -> NGResult<()> {
     let owner = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = owner.context().clone();
@@ -493,22 +515,25 @@ fn missing_process_evidence_refuses() -> NGResult<()> {
 #[test]
 fn single_installed_application() -> NGResult<()> {
     let runtime = RuntimeOwner::build(
-        tokio::runtime::Builder::new_current_thread().enable_all(),
+        Builder::new_current_thread().enable_all(),
         ByteBudget::try_new(64 * 1024 * 1024)?,
     )?;
     let execution = runtime.context().clone();
     runtime.runtime().block_on(async {
-        AppProcess::claim()?;
+        let claim = ProcessClaim::acquire()?;
         let process = process(execution)?.admit()?;
         let application = Application {
             process: process.clone(),
         };
         assert!(matches!(
-            AppProcess::claim(),
+            ProcessClaim::acquire(),
             Err(NGError::ProcessState(
                 ProcessStateError::InitializationClaimed
             ))
         ));
+        drop(claim);
+        let reacquired = ProcessClaim::acquire()?;
+        drop(reacquired);
         assert!(Shared::ptr_eq(&process, &application.process));
         assert!(!process.readiness().is_ready());
         assert!(matches!(

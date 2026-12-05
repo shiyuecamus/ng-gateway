@@ -7,14 +7,21 @@ use super::{
 use crate::{
     action::ActionRepository,
     auth_identity::AuthIdentityRepository,
-    channel_configuration::ChannelConfigurationRepository,
-    configuration_change::{load_channels, ChannelTopology},
+    channel_configuration::{
+        identifiers::{Table, TopologyIds},
+        ChannelConfigurationRepository,
+    },
+    configuration_change::ChannelTopology,
     control_authority::ControlAuthorityRepository,
     device::DeviceRepository,
-    persistence::{channel, device, point},
+    persistence::{
+        channel::Model as ChannelModel, device::Model, driver::Entity, point::Model as PointModel,
+    },
     point::PointRepository,
+    writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use ng_gateway_domain::{
     domain::{
         configuration::ConfigurationView,
@@ -28,21 +35,22 @@ use ng_gateway_domain::{
     enums::common::Status,
     error::{storage::StorageError, NGError, NGResult},
     ports::engineering_publication::{
-        PublicationRefusal, PublicationReview, PublicationRuntime, PublicationSnapshot,
+        PublicationCommitFence, PublicationRefusal, PublicationReview, PublicationRuntime,
+        PublicationSnapshot,
     },
     settings::EngineeringSettings,
 };
 use ng_gateway_sdk::engineering::{declarations::DocumentRole, AssetDigest};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, Set,
-    TransactionTrait,
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    IntoActiveModel, TransactionTrait,
 };
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
+    io::{Error as IoError, Result as StdResult, Write},
 };
 
 struct StoredSnapshot {
@@ -111,30 +119,129 @@ impl EngineeringPublicationStore for SqlitePublicationStore {
 
     async fn commit(
         &self,
-        input: PublicationWrite<'_>,
+        input: PublicationWrite,
         runtime: &mut dyn PublicationRuntime,
     ) -> NGResult<EngineeringPublicationRecord> {
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
-        let (publication, revision) = match commit_in(&transaction, &input, runtime).await {
-            Ok(publication) => publication,
-            Err(error) => {
-                runtime.discard_validation();
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(StorageError::database)?;
-                return Err(error);
+        let fence = runtime.commit_fence();
+        fence.check()?;
+        let read = self.db.begin().await.map_err(StorageError::database)?;
+        AuthIdentityRepository::validate_session(
+            &read,
+            input.authorization.0,
+            input.authorization.1,
+        )
+        .await?;
+        let snapshot = snapshot_in(&read, &input.request, &input.settings, |id| {
+            runtime.driver_identity(id)
+        })
+        .await?;
+        validate_review(&snapshot, &input)?;
+        check_names(&read, &input.request, &input.mapping.page).await?;
+        let (devices, points, _removed) =
+            identities(snapshot.topology.as_ref(), &input.mapping.page)?;
+        let prior = snapshot.topology.as_ref().map(|stage| stage.channel.id);
+        drop(snapshot);
+        read.commit().await.map_err(StorageError::database)?;
+        let mut ids = TopologyIds::reserve_counts(
+            &self.writer,
+            [
+                usize::from(prior.is_none()),
+                devices.iter().filter(|id| id.is_none()).count(),
+                points.iter().filter(|id| id.is_none()).count(),
+                0,
+            ],
+            Some(input.authorization),
+            fence.origin.as_ref().and_then(|origin| origin.deadline()),
+        )
+        .await?;
+        let channel = match prior {
+            Some(id) => id,
+            None => {
+                let id = ids.take(Table::Channel)?;
+                runtime.claim_channel(id)?;
+                id
             }
         };
-        if let Err(error) = runtime.ready_to_commit(revision) {
-            transaction
-                .rollback()
-                .await
-                .map_err(StorageError::database)?;
+        let resolve =
+            |values: Vec<Option<i32>>, ids: &mut TopologyIds, table| -> NGResult<Vec<i32>> {
+                values
+                    .into_iter()
+                    .map(|value| match value {
+                        Some(id) => Ok(id),
+                        None => ids.take(table).map_err(NGError::from),
+                    })
+                    .collect()
+            };
+        let devices = resolve(devices, &mut ids, Table::Device)?;
+        let points = resolve(points, &mut ids, Table::Point)?;
+        let rechecked = runtime.driver_identity(input.request.channel.driver_id)?;
+        if rechecked != input.identity {
+            return Err(conflict(
+                "loaded engineering driver changed during preparation",
+            ));
+        }
+        let topology = input.project(channel, &devices, &points)?;
+        let (digest, bytes, work) = topology.fingerprint(input.settings.max_mapping_bytes)?;
+        let revision = match input.request.target {
+            PublicationTarget::Create => 1,
+            PublicationTarget::Replace { base_revision, .. } => u64::from(base_revision)
+                .checked_add(1)
+                .ok_or_else(|| invalid("configuration revision exhausted"))?,
+        };
+        let prepared = (|| {
+            let validated = runtime.validate(topology.into())?;
+            if validated != channel {
+                return Err(invalid(
+                    "validated channel identity differs from the proposed row",
+                ));
+            }
+            runtime.check_stopping()?;
+            runtime.ready_to_commit(revision)
+        })();
+        if let Err(error) = prepared {
+            runtime.discard_validation();
             return Err(error);
         }
-        transaction.commit().await.map_err(StorageError::database)?;
-        Ok(publication)
+        let queued = WriteAdmission {
+            class: WriteClass::Application,
+            bytes: bytes
+                .max(input.receiving.bytes())
+                .saturating_add(input.request_json.capacity()),
+            work: work.max(1),
+            deadline: fence.origin.as_ref().and_then(|o| o.deadline()),
+        };
+        let result = self
+            .writer
+            .submit(queued, || {
+                Ok(Publish {
+                    input,
+                    plan: PublicationPlan {
+                        channel,
+                        devices,
+                        points,
+                        digest,
+                        revision,
+                    },
+                    fence,
+                })
+            })
+            .await;
+        match result {
+            Ok(Published::Committed(row)) => Ok(row),
+            Ok(Published::Refused(refusal)) => {
+                runtime.discard_validation();
+                runtime.refuse_publication(refusal);
+                Err(NGError::ResourceExhausted(
+                    "durable engineering publication count/bytes".into(),
+                ))
+            }
+            Err(error) => {
+                if error.unconfirmed_write().is_none() {
+                    runtime.discard_validation();
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -225,7 +332,7 @@ async fn snapshot_in<C: ConnectionTrait>(
     )
     .await?;
     // Persisted metadata must still name the factory's actual loaded bytes.
-    let driver = crate::persistence::driver::Entity::find_by_id(request.channel.driver_id)
+    let driver = Entity::find_by_id(request.channel.driver_id)
         .one(db)
         .await
         .map_err(StorageError::database)?
@@ -245,48 +352,43 @@ async fn snapshot_in<C: ConnectionTrait>(
 }
 async fn commit_in(
     transaction: &DatabaseTransaction,
-    proposal: &PublicationWrite<'_>,
-    runtime: &mut dyn PublicationRuntime,
+    proposal: &PublicationWrite,
+    plan: &PublicationPlan,
+    fence: &PublicationCommitFence,
+    refusal_observed: &mut Option<PublicationRefusal>,
 ) -> NGResult<(EngineeringPublicationRecord, u64)> {
     // This first SQL write shares the durable physical-control writer fence.
     let routes = ControlAuthorityRepository::guard_configuration_channels(
         transaction,
-        proposal.old_channels,
-        proposal.receiving,
+        &proposal.old_channels,
+        &proposal.receiving,
     )
     .await
-    .map_err(|error| error.into_received_configuration_error(proposal.receiving))?;
-    let (principal, policy_revision) = proposal
-        .authorization
-        .ok_or_else(|| invalid("engineering publication has no authorization witness"))?;
-    AuthIdentityRepository::guard_authorized_session(transaction, principal, *policy_revision)
-        .await?;
-    let snapshot = snapshot_in(transaction, proposal.request, proposal.settings, |id| {
-        runtime.driver_identity(id)
+    .map_err(|error| error.into_received_configuration_error(&proposal.receiving))?;
+    AuthIdentityRepository::validate_session(
+        transaction,
+        proposal.authorization.0,
+        proposal.authorization.1,
+    )
+    .await?;
+    let snapshot = snapshot_in(transaction, &proposal.request, &proposal.settings, |id| {
+        if id == proposal.request.channel.driver_id {
+            Ok(proposal.identity.clone())
+        } else {
+            Err(conflict("publication driver identity changed"))
+        }
     })
     .await?;
-    if &snapshot.identity != proposal.identity
-        || preview_digest(
-            proposal.request,
-            proposal.mapping,
-            snapshot.topology.as_ref(),
-            &snapshot.identity,
-            proposal.settings.max_mapping_bytes,
-        )? != proposal.preview_digest
-    {
-        return Err(conflict(
-            "engineering preview is stale in the writer transaction",
-        ));
-    }
-    check_names(transaction, proposal.request, proposal.mapping).await?;
-    if assets::get(transaction, proposal.mapping.digest)
+    validate_review(&snapshot, proposal)?;
+    check_names(transaction, &proposal.request, &proposal.mapping.page).await?;
+    if assets::get(transaction, proposal.mapping.page.digest)
         .await?
         .is_none()
     {
         return Err(conflict("durable engineering source is absent"));
     }
     let (retained_devices, retained_points, removed) =
-        identities(snapshot.topology.as_ref(), proposal.mapping)?;
+        identities(snapshot.topology.as_ref(), &proposal.mapping.page)?;
     let removed_devices = removed
         .iter()
         .filter(|entry| entry.kind == "device")
@@ -295,32 +397,28 @@ async fn commit_in(
     ControlAuthorityRepository::remove_routes(
         transaction,
         &removed_devices,
-        proposal.published_by,
+        &proposal.published_by,
         "Device route removed by reviewed engineering publication",
-        proposal.control_capacity,
-        proposal.receiving,
+        &proposal.control_capacity,
+        &proposal.receiving,
     )
     .await
-    .map_err(|error| error.into_received_configuration_error(proposal.receiving))?;
-    let channel_id = if let Some(prior) = snapshot.topology.as_ref() {
-        prior.channel.id
+    .map_err(|error| error.into_received_configuration_error(&proposal.receiving))?;
+    let channel_id = plan.channel;
+    if let Some(prior) = snapshot.topology.as_ref() {
+        if prior.channel.id != channel_id {
+            return Err(conflict("engineering channel reservation changed"));
+        }
     } else {
-        // These provisional report IDs remain private to this transaction and
-        // are replaced by allocated row IDs before strict validation/commit.
-        let provisional = (1..=proposal.mapping.points.len())
-            .map(|index| i32::try_from(index).map_err(|_| invalid("point ordinal overflow")))
-            .collect::<NGResult<Vec<_>>>()?;
-        let mut channel = proposal.channel_row(0, &provisional)?.into_active_model();
-        channel.id = Default::default();
-        let id = channel
+        proposal
+            .channel_row(channel_id, &plan.points)?
+            .into_active_model()
+            .reset_all()
             .insert(transaction)
             .await
-            .map_err(StorageError::database)?
-            .id;
-        runtime.claim_channel(id)?;
-        ChannelConfigurationRepository::insert_initial(transaction, id).await?;
-        id
-    };
+            .map_err(StorageError::database)?;
+        ChannelConfigurationRepository::insert_initial(transaction, channel_id).await?;
+    }
     // Remove only reviewed missing rows. Matching domain/key identities survive revisions.
     for entry in &removed {
         match entry.kind.as_str() {
@@ -337,105 +435,84 @@ async fn commit_in(
     if !removed_devices.is_empty() {
         DeviceRepository::delete_by_ids(removed_devices, transaction).await?;
     }
-    let mut device_ids = Vec::with_capacity(retained_devices.len());
-    for (index, retained_id) in retained_devices.into_iter().enumerate() {
-        let model =
-            proposal
-                .mapping
-                .device_model(index, retained_id.unwrap_or_default(), channel_id)?;
-        let row = device::Model {
-            id: model.id,
-            channel_id: model.channel_id,
-            device_name: model.device_name,
-            device_type: model.device_type,
-            status: Status::from(model.status).into(),
-            driver_config: model.driver_config,
-        };
-        let id = match retained_id {
-            Some(id) => {
-                row.into_active_model()
-                    .reset_all()
-                    .update(transaction)
+    if retained_devices.len() != plan.devices.len() || retained_points.len() != plan.points.len() {
+        return Err(conflict("engineering mapping cardinality changed"));
+    }
+    for (index, retained) in retained_devices.into_iter().enumerate() {
+        let id = plan.devices[index];
+        let row = proposal
+            .device_row(index, id, channel_id)?
+            .into_active_model()
+            .reset_all();
+        match retained {
+            Some(previous) if previous != id => {
+                return Err(conflict("engineering device identity changed"))
+            }
+            Some(_) => {
+                row.update(transaction)
                     .await
                     .map_err(StorageError::database)?;
-                id
             }
             None => {
-                let mut active = row.into_active_model();
-                active.id = Default::default();
-                active
-                    .insert(transaction)
-                    .await
-                    .map_err(StorageError::database)?
-                    .id
-            }
-        };
-        device_ids.push(id);
-    }
-    let mut point_ids = Vec::with_capacity(proposal.mapping.points.len());
-    for (index, mapped) in proposal.mapping.points.iter().enumerate() {
-        let device_id = *device_ids
-            .get(mapped.device_index)
-            .ok_or_else(|| invalid("compiled point device ordinal is absent"))?;
-        let row = point::Model {
-            id: retained_points[index].unwrap_or_default(),
-            device_id,
-            name: mapped.name.clone(),
-            key: mapped.key.clone(),
-            r#type: mapped.r#type.into(),
-            data_type: mapped.data_type.into(),
-            access_mode: mapped.access_mode.into(),
-            unit: mapped.unit.clone(),
-            min_value: None,
-            max_value: None,
-            transform_data_type: None,
-            transform_scale: None,
-            transform_offset: None,
-            transform_negate: false,
-            driver_config: mapped.driver_config.clone(),
-        };
-        let id = match retained_points[index] {
-            Some(id) => {
-                row.into_active_model()
-                    .reset_all()
-                    .update(transaction)
+                row.insert(transaction)
                     .await
                     .map_err(StorageError::database)?;
-                id
+            }
+        }
+    }
+    for (index, retained) in retained_points.into_iter().enumerate() {
+        let id = plan.points[index];
+        let row = proposal
+            .point_row(index, id, &plan.devices)?
+            .into_active_model()
+            .reset_all();
+        match retained {
+            Some(previous) if previous != id => {
+                return Err(conflict("engineering point identity changed"))
+            }
+            Some(_) => {
+                row.update(transaction)
+                    .await
+                    .map_err(StorageError::database)?;
             }
             None => {
-                let mut active = row.into_active_model();
-                active.id = Default::default();
-                active
-                    .insert(transaction)
+                row.insert(transaction)
                     .await
-                    .map_err(StorageError::database)?
-                    .id
+                    .map_err(StorageError::database)?;
             }
-        };
-        point_ids.push(id);
+        }
     }
-    let channel = proposal.channel_row(channel_id, &point_ids)?;
-    let mut active = channel.into_active_model().reset_all();
-    active.id = Set(channel_id);
-    active
-        .update(transaction)
-        .await
-        .map_err(StorageError::database)?;
+    if snapshot.topology.is_some() {
+        proposal
+            .channel_row(channel_id, &plan.points)?
+            .into_active_model()
+            .reset_all()
+            .update(transaction)
+            .await
+            .map_err(StorageError::database)?;
+    }
     ControlAuthorityRepository::invalidate_changed_configuration_routes(
         transaction,
         &routes,
-        proposal.published_by,
-        proposal.control_capacity,
-        proposal.receiving,
+        &proposal.published_by,
+        &proposal.control_capacity,
+        &proposal.receiving,
     )
     .await
-    .map_err(|error| error.into_received_configuration_error(proposal.receiving))?;
-    let staged = load_channels(transaction, &BTreeSet::from([channel_id]))
-        .await?
-        .pop()
-        .ok_or_else(|| invalid("publication has no validated desired topology"))?;
-    let id = runtime.validate(staged.into())?;
+    .map_err(|error| error.into_received_configuration_error(&proposal.receiving))?;
+    if ChannelTopology::stored_fingerprint(
+        transaction,
+        channel_id,
+        proposal.settings.max_mapping_bytes,
+    )
+    .await?
+        != plan.digest
+    {
+        return Err(conflict(
+            "actual engineering topology differs from the validated candidate",
+        ));
+    }
+    let id = channel_id;
     let previous = ChannelConfigurationRepository::get(transaction, id)
         .await?
         .ok_or_else(|| NGError::Error(format!("configuration state missing for channel {id}")))?;
@@ -459,18 +536,18 @@ async fn commit_in(
         channel_id,
         desired_revision: revision.to_string(),
         base_revision: snapshot.configuration.map(|view| view.desired_revision),
-        source_digest: proposal.mapping.digest,
+        source_digest: proposal.mapping.page.digest,
         preview_digest: proposal.preview_digest,
         published_by: proposal.published_by.to_owned(),
-        created_at: chrono::Utc::now(),
+        created_at: Utc::now(),
     };
     let admission = PublicationSql::insert(
         transaction,
         &publication,
-        proposal.request_json,
+        &proposal.request_json,
         proposal.request.acquisition.contract(),
-        &publication_dependencies(proposal.mapping),
-        proposal.publication_limits,
+        &publication_dependencies(&proposal.mapping.page),
+        &proposal.publication_limits,
     )
     .await?;
     let refusal = match admission {
@@ -479,12 +556,17 @@ async fn commit_in(
         PublicationInsert::ByteLimit => Some(PublicationRefusal::Bytes),
     };
     if let Some(refusal) = refusal {
-        runtime.refuse_publication(refusal);
+        *refusal_observed = Some(refusal);
         return Err(NGError::ResourceExhausted(
             "durable engineering publication count/bytes".into(),
         ));
     }
-    runtime.check_stopping()?;
+    fence.check()?;
+    if revision != plan.revision {
+        return Err(conflict(
+            "engineering desired revision changed during validation",
+        ));
+    }
     Ok((publication, revision))
 }
 
@@ -651,27 +733,154 @@ struct HashWriter {
     remaining: usize,
 }
 impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("engineering preview hash exceeds its byte budget"))?;
+            .ok_or_else(|| IoError::other("engineering preview hash exceeds its byte budget"))?;
         self.hash.update(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 
-impl PublicationWrite<'_> {
+struct PublicationPlan {
+    channel: i32,
+    devices: Vec<i32>,
+    points: Vec<i32>,
+    digest: [u8; 32],
+    revision: u64,
+}
+struct Publish {
+    input: PublicationWrite,
+    plan: PublicationPlan,
+    fence: PublicationCommitFence,
+}
+enum Published {
+    Committed(EngineeringPublicationRecord),
+    Refused(PublicationRefusal),
+}
+
+fn validate_review(snapshot: &StoredSnapshot, input: &PublicationWrite) -> NGResult<()> {
+    if snapshot.identity != input.identity
+        || preview_digest(
+            &input.request,
+            &input.mapping.page,
+            snapshot.topology.as_ref(),
+            &snapshot.identity,
+            input.settings.max_mapping_bytes,
+        )? != input.preview_digest
+    {
+        return Err(conflict(
+            "engineering preview is stale in the writer transaction",
+        ));
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl WriteCommand for Publish {
+    type Output = Published;
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Published> {
+        self.fence.check()?;
+        let tx = db.begin().await.map_err(StorageError::database)?;
+        let mut refusal = None;
+        let result = commit_in(&tx, &self.input, &self.plan, &self.fence, &mut refusal).await;
+        match commit.conclude(tx, result).await {
+            Ok((row, _)) => Ok(Published::Committed(row)),
+            Err(error) => match refusal {
+                Some(cause) if error.unconfirmed_write().is_none() => Ok(Published::Refused(cause)),
+                _ => Err(error),
+            },
+        }
+    }
+}
+
+impl PublicationWrite {
+    fn device_row(&self, index: usize, id: i32, channel_id: i32) -> NGResult<Model> {
+        let model = self.mapping.page.device_model(index, id, channel_id)?;
+        Ok(Model {
+            id: model.id,
+            channel_id: model.channel_id,
+            device_name: model.device_name,
+            device_type: model.device_type,
+            status: Status::from(model.status).into(),
+            driver_config: model.driver_config,
+        })
+    }
+    fn point_row(&self, index: usize, id: i32, devices: &[i32]) -> NGResult<PointModel> {
+        let mapped = self
+            .mapping
+            .page
+            .points
+            .get(index)
+            .ok_or_else(|| invalid("engineering point ordinal is absent"))?;
+        let device_id = *devices
+            .get(mapped.device_index)
+            .ok_or_else(|| invalid("compiled point device ordinal is absent"))?;
+        Ok(PointModel {
+            id,
+            device_id,
+            name: mapped.name.clone(),
+            key: mapped.key.clone(),
+            r#type: mapped.r#type.into(),
+            data_type: mapped.data_type.into(),
+            access_mode: mapped.access_mode.into(),
+            unit: mapped.unit.clone(),
+            min_value: None,
+            max_value: None,
+            transform_data_type: None,
+            transform_scale: None,
+            transform_offset: None,
+            transform_negate: false,
+            driver_config: mapped.driver_config.clone(),
+        })
+    }
+    fn project(
+        &self,
+        channel_id: i32,
+        devices: &[i32],
+        points: &[i32],
+    ) -> NGResult<ChannelTopology> {
+        let mut members = devices
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, id)| {
+                self.device_row(index, id, channel_id)
+                    .map(|row| (row, Vec::new(), Vec::new()))
+            })
+            .collect::<NGResult<Vec<_>>>()?;
+        for (index, id) in points.iter().copied().enumerate() {
+            let row = self.point_row(index, id, devices)?;
+            let ordinal = self.mapping.page.points[index].device_index;
+            members
+                .get_mut(ordinal)
+                .ok_or_else(|| invalid("engineering device ordinal is absent"))?
+                .1
+                .push(row);
+        }
+        for (_, rows, _) in &mut members {
+            rows.sort_unstable_by_key(|row| row.id);
+        }
+        members.sort_unstable_by_key(|item| item.0.id);
+        Ok(ChannelTopology {
+            channel: self.channel_row(channel_id, points)?,
+            devices: members,
+        })
+    }
+
     /// Serialize the private row immediately before the original writer stages it.
-    fn channel_row(&self, id: i32, point_ids: &[i32]) -> NGResult<channel::Model> {
+    fn channel_row(&self, id: i32, point_ids: &[i32]) -> NGResult<ChannelModel> {
         let ready = &self.request.channel;
         let (collection_type, driver_config) = self
             .mapping
+            .page
             .driver_config(&ready.connection_config, point_ids)?;
-        Ok(channel::Model {
+        Ok(ChannelModel {
             id,
             driver_id: ready.driver_id,
             name: ready.name.clone(),

@@ -67,7 +67,7 @@ pub fn has_permission(permission: Permission) -> BasePermRule<Box<PermCheckFn>> 
                 )
                 .await
                 .map(|decision| decision.allowed)
-                .map_err(|_| RBACError::Primitive)
+                .map_err(RBACError::from)
         }) as Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>>
     };
     BasePermRule::new(Box::new(check) as Box<PermCheckFn>)

@@ -5,11 +5,11 @@ use crate::types::{DeviceMeta, OpcUaPoint};
 use bytes::Bytes;
 use ng_gateway_models::{
     sample::{Freshness, QualityValidity},
-    value::data_type::DataType,
+    value::{binary::BinaryValue, data_type::DataType},
 };
 use ng_gateway_sdk::{southward::types::AccessMode, transform::Transform};
 use opcua_types::{ByteString, StatusCode, Variant};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Three aliases include both envelope kinds and two independent business devices.
 fn aliases(data_type: DataType) -> DriverResult<(PointSnapshot, Vec<PointMeta>)> {
@@ -63,7 +63,7 @@ fn aliases(data_type: DataType) -> DriverResult<(PointSnapshot, Vec<PointMeta>)>
 /// Measure an actual owned Arc's dynamic layout, independently of the producer's
 /// declared lengths and pre-allocation cost model.
 fn observed_arc_bytes<T: ?Sized>(value: &Arc<T>) -> DriverResult<usize> {
-    Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
+    Layout::new::<[AtomicUsize; 2]>()
         .extend(Layout::for_value(value.as_ref()))
         .map(|(layout, _)| layout.pad_to_align().size())
         .map_err(|_| DriverError::ResourceExhausted {
@@ -225,7 +225,7 @@ fn callback_binary_actual_owner_retires_before_its_staging_lease() -> DriverResu
         retired: Arc::clone(&retired),
     });
     assert!(!retired.load(Ordering::Acquire));
-    let canonical: ng_gateway_models::value::binary::BinaryValue = backing.as_ref().into();
+    let canonical: BinaryValue = backing.as_ref().into();
     drop(backing);
     assert!(retired.load(Ordering::Acquire));
     for envelope in &mut batch.data {

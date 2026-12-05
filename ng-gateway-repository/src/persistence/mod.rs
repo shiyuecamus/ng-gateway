@@ -4,8 +4,9 @@ pub(super) mod app;
 pub(super) mod app_configuration;
 pub(super) mod app_ext;
 pub(super) mod app_sub;
-mod artifact_catalog;
+pub(crate) mod artifact_catalog;
 pub(super) mod auth_session;
+mod auth_write;
 pub(super) mod branding;
 pub(super) mod casbin;
 pub(super) mod configuration_state;
@@ -15,6 +16,7 @@ pub(super) mod installation;
 pub(super) mod integer_enum;
 pub(super) mod menu;
 pub(super) mod plugin;
+pub(super) mod read_snapshot;
 pub(super) mod resource_quota;
 pub(super) mod role;
 

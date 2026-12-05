@@ -2,7 +2,10 @@
 
 use crate::error::Error;
 use bytes::{Buf, BytesMut};
-use ng_proto_cjt188::frame::{Frame, Scan, MAX_FRAME_BYTES};
+use ng_proto_cjt188::{
+    error::Error as ErrorError,
+    frame::{Frame, Scan, MAX_FRAME_BYTES},
+};
 use tokio_util::codec::{Decoder, Encoder};
 
 /// Cumulative discarded-noise work is bounded per original communication.
@@ -35,7 +38,7 @@ impl Decoder for Framing {
             .noise
             .checked_add(discard)
             .filter(|noise| *noise <= self.maximum_noise)
-            .ok_or(ng_proto_cjt188::error::Error::Capacity {
+            .ok_or(ErrorError::Capacity {
                 resource: "original communication noise bytes",
                 limit: self.maximum_noise,
             })?;

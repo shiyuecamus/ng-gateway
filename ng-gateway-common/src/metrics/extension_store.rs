@@ -9,7 +9,7 @@ use ng_gateway_domain::{
 };
 use prometheus::{
     proto::{MetricFamily, MetricType},
-    IntGauge, IntGaugeVec, Opts, Registry,
+    Error as PrometheusError, IntGauge, IntGaugeVec, Opts, Registry,
 };
 use std::{
     sync::Mutex,
@@ -32,7 +32,7 @@ pub(super) struct QuotaAlarmMetrics {
 
 impl QuotaAlarmMetrics {
     pub(super) fn new(registry: &Registry) -> NGResult<Self> {
-        let registered = || -> Result<Self, prometheus::Error> {
+        let registered = || -> Result<Self, PrometheusError> {
             let observed_timestamp = IntGaugeVec::new(
                 Opts::new(
                     "extension_store_alarm_observation_timestamp_seconds",

@@ -2,12 +2,13 @@
 
 use chrono::Utc;
 #[cfg(target_os = "macos")]
-use libc;
+use libc::{self, statfs};
 use ng_gateway_domain::{
     core::metrics::SystemInfoSnapshot,
     domain::resource_quota::{ProcessRssObservation, QuotaAmount},
     error::{NGError, NGResult},
 };
+use parking_lot::Mutex as ParkingLotMutex;
 use prometheus::{Gauge, IntCounter, Registry};
 #[cfg(target_os = "macos")]
 use std::{ffi::CString, mem, sync::Mutex};
@@ -40,7 +41,7 @@ pub(crate) struct SystemMetrics {
     disk_usage_ratio: Gauge,
     process_cpu_usage_ratio: Gauge,
     process_memory_rss_bytes: Gauge,
-    process_rss: parking_lot::Mutex<Option<ProcessRssObservation>>,
+    process_rss: ParkingLotMutex<Option<ProcessRssObservation>>,
     network_bytes_sent_total: IntCounter,
     network_bytes_received_total: IntCounter,
 }
@@ -79,7 +80,7 @@ impl SystemMetrics {
                 "process_memory_rss_bytes",
                 "Gateway process memory RSS in bytes (best-effort).",
             )?,
-            process_rss: parking_lot::Mutex::new(None),
+            process_rss: ParkingLotMutex::new(None),
             network_bytes_sent_total: register_int_counter(
                 registry,
                 "network_bytes_sent_total",
@@ -389,8 +390,8 @@ fn disk_total_used_bytes() -> (u64, u64) {
 #[cfg(target_os = "macos")]
 fn disk_usage_bytes() -> Option<(u64, u64)> {
     let c_path = CString::new("/").ok()?;
-    let mut s: libc::statfs = unsafe { mem::zeroed() };
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut s as *mut libc::statfs) };
+    let mut s: statfs = unsafe { mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut s as *mut statfs) };
     if rc != 0 {
         return None;
     }

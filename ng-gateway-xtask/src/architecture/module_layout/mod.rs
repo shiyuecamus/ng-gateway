@@ -1,5 +1,14 @@
 //! Resolve authored module files from declared Cargo entrypoints.
 
+use crate::architecture::{
+    module_layout::{
+        compiled::Report as CompiledReport,
+        generated::SdkLayout,
+        macros::{DefaultCoverage, Report as MacrosReport},
+        target_guards::InactiveMacro,
+    },
+    use_site_policy::Report as UseSitePolicyReport,
+};
 mod compiled;
 mod generated;
 mod macros;
@@ -11,18 +20,18 @@ use super::{
     semantic_receipt::{standard_library_source, Assembly},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     path::{Path, PathBuf},
     process::Command,
 };
 use syn::{
-    ext::IdentExt, punctuated::Punctuated, spanned::Spanned, Attribute, Expr, Item, Lit, LitStr,
-    Meta, Token,
+    ext::IdentExt, punctuated::Punctuated, spanned::Spanned, Attribute, Expr, Item, ItemMacro,
+    ItemMod, Lit, LitStr, Meta, Token,
 };
 
 const TEST_LAYOUT_ENV: &str = "NG_GATEWAY_P01_TEST_LAYOUT_EVIDENCE";
@@ -47,20 +56,22 @@ pub(super) struct Report {
     pub(super) unreached_sources: Vec<PathBuf>,
     non_module_sources: Vec<NonModuleSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    compiled: Option<compiled::Report>,
+    compiled: Option<CompiledReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    compiled_tests: Option<compiled::Report>,
+    compiled_tests: Option<CompiledReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    compiled_macros: Option<macros::Report>,
+    pub(super) compiled_test_use_sites: Option<UseSitePolicyReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    default_macro_coverage: Option<macros::DefaultCoverage>,
+    compiled_macros: Option<MacrosReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    compiled_test_macros: Option<macros::Report>,
+    default_macro_coverage: Option<DefaultCoverage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    test_macro_coverage: Option<macros::DefaultCoverage>,
-    inactive_macros: Vec<target_guards::InactiveMacro>,
+    compiled_test_macros: Option<MacrosReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    generated_sdk: Option<generated::SdkLayout>,
+    test_macro_coverage: Option<DefaultCoverage>,
+    inactive_macros: Vec<InactiveMacro>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generated_sdk: Option<SdkLayout>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cargo_profiles: Option<BTreeMap<String, CargoProfile>>,
     #[serde(skip)]
@@ -107,12 +118,12 @@ enum NonModuleState {
     Deferred,
 }
 
-fn read_cargo_profiles(root: &Path) -> Result<Option<BTreeMap<String, CargoProfile>>> {
+fn read_cargo_profiles(root: &Path) -> AnyhowResult<Option<BTreeMap<String, CargoProfile>>> {
     let Some(directory) = env::var_os(CARGO_PROFILE_ENV) else {
         return Ok(None);
     };
     let output = Command::new("python3.13")
-        .args(["-B", "ng-gateway-xtask/policy/phase-01/legal_cargo.py"])
+        .args(["-B", "ng-gateway-xtask/verification/legal_cargo.py"])
         .arg(directory)
         .current_dir(root)
         .output()
@@ -141,11 +152,11 @@ fn read_cargo_profiles(root: &Path) -> Result<Option<BTreeMap<String, CargoProfi
 
 impl Report {
     /// Keep Rust scanning intact, then distinguish external source consumers from module roots.
-    pub(super) fn classify_non_module_sources(&mut self, root: &Path) -> Result<()> {
+    pub(super) fn classify_non_module_sources(&mut self, root: &Path) -> AnyhowResult<()> {
         let output = Command::new("python3.13")
             .args([
                 "-B",
-                "ng-gateway-xtask/policy/phase-01/non_module_sources.py",
+                "ng-gateway-xtask/verification/architecture/non_module_sources.py",
             ])
             .current_dir(root)
             .output()
@@ -194,8 +205,9 @@ impl Report {
         &mut self,
         root: &Path,
         workspace: &Workspace,
+        tool_workspace: &Workspace,
         assembly: &mut Assembly,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         self.inactive_macros = target_guards::prove(root, &self.deferred)?;
         self.deferred.retain(|item| {
             item.kind != "macro_items_require_expansion"
@@ -212,9 +224,9 @@ impl Report {
                     || row.line != layout.line
             });
         }
-        self.compiled = compiled::Report::read(root, workspace, assembly, None)?;
-        self.compiled_macros = macros::Report::read(root, workspace, assembly, &self.deferred)?;
-        self.bind_test_layout(root, workspace)?;
+        self.compiled = CompiledReport::read(root, workspace, assembly, None)?;
+        self.compiled_macros = MacrosReport::read(root, workspace, assembly, &self.deferred)?;
+        self.bind_test_layout(root, workspace, tool_workspace)?;
         self.cargo_profiles = read_cargo_profiles(root)?;
         self.findings.extend(
             self.compiled
@@ -236,10 +248,10 @@ impl Report {
                 .map(|report| report.checked_sites(&core));
             self.default_macro_coverage = default_sites
                 .as_ref()
-                .map(|sites| macros::DefaultCoverage::from_sites(&self.deferred, sites));
+                .map(|sites| DefaultCoverage::from_sites(&self.deferred, sites));
             self.test_macro_coverage = test_sites
                 .as_ref()
-                .map(|sites| macros::DefaultCoverage::from_sites(&self.deferred, sites));
+                .map(|sites| DefaultCoverage::from_sites(&self.deferred, sites));
             let mut observed = default_sites.unwrap_or_default();
             for (site, resolved) in test_sites.unwrap_or_default() {
                 observed
@@ -259,14 +271,19 @@ impl Report {
         Ok(())
     }
 
-    fn bind_test_layout(&mut self, root: &Path, workspace: &Workspace) -> Result<()> {
+    fn bind_test_layout(
+        &mut self,
+        root: &Path,
+        workspace: &Workspace,
+        tool_workspace: &Workspace,
+    ) -> AnyhowResult<()> {
         let Some(directory) = env::var_os(TEST_LAYOUT_ENV).map(PathBuf::from) else {
             return Ok(());
         };
         let verification = Command::new("python3.13")
             .args([
                 "-B",
-                "ng-gateway-xtask/policy/phase-01/capture_semantic.py",
+                "ng-gateway-xtask/verification/architecture/capture_semantic.py",
                 "--verify-test-layout",
             ])
             .arg(&directory)
@@ -281,8 +298,15 @@ impl Report {
         let proof: WorkspaceTestLayout = serde_json::from_slice(&verification.stdout)?;
         let mut assembly = Assembly::for_test_layout(root, &directory, proof.features)?;
         self.compiled_tests =
-            compiled::Report::read(root, workspace, &mut assembly, Some(&proof.unit_features))?;
-        self.compiled_test_macros = Some(macros::Report::read_tests(
+            CompiledReport::read(root, workspace, &mut assembly, Some(&proof.unit_features))?;
+        self.compiled_test_use_sites = UseSitePolicyReport::read(
+            root,
+            workspace,
+            tool_workspace,
+            &mut assembly,
+            Some(&proof.unit_features),
+        )?;
+        self.compiled_test_macros = Some(MacrosReport::read_tests(
             root,
             workspace,
             &mut assembly,
@@ -318,11 +342,11 @@ impl Report {
             && self
                 .compiled
                 .as_ref()
-                .is_some_and(compiled::Report::covers_target_roots)
+                .is_some_and(CompiledReport::covers_target_roots)
             && self
                 .compiled_tests
                 .as_ref()
-                .is_some_and(compiled::Report::covers_target_roots)
+                .is_some_and(CompiledReport::covers_target_roots)
             && self.cargo_profiles.is_some()
             && !self.has_open_generated_sources()
             && self.unreached_sources.is_empty()
@@ -336,7 +360,7 @@ impl Report {
     }
 
     /// Present module file ownership separately from the stable rule findings.
-    pub(super) fn write_text(&self, mut output: impl Write) -> io::Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> StdResult<()> {
         if let Some(coverage) = &self.default_macro_coverage {
             coverage.write_text("Default", &mut output)?;
         }
@@ -597,28 +621,28 @@ impl Scanner<'_> {
     }
 
     /// Follow explicit relative paths but never inspect aliased or foreign source files.
-    fn resolve(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+    fn resolve(&self, path: &Path) -> StdResult<Option<PathBuf>> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "module source is not a regular file",
             ));
         }
         let canonical = path.canonicalize()?;
         let relative = canonical.strip_prefix(self.root).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
+            IoError::new(
+                StdErrorKind::InvalidData,
                 "module source is outside the workspace",
             )
         })?;
         if relative.starts_with("third-party") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "module source belongs to third-party",
             ));
         }
@@ -744,7 +768,7 @@ impl Scanner<'_> {
         children
     }
 
-    fn include(&mut self, invocation: &syn::ItemMacro, source: &Path, package: &str) -> Children {
+    fn include(&mut self, invocation: &ItemMacro, source: &Path, package: &str) -> Children {
         let span = invocation.span().start().line;
         if let (Ok(name), Some(directory)) =
             (invocation.mac.parse_body::<LitStr>(), source.parent())
@@ -787,7 +811,7 @@ impl Scanner<'_> {
 
     fn declaration(
         &mut self,
-        module: &syn::ItemMod,
+        module: &ItemMod,
         source: &Path,
         directory: &Path,
         package: &str,

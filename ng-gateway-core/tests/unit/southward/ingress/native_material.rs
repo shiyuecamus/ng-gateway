@@ -4,15 +4,20 @@ use super::{
     installed, operation, ChannelModel, CollectionType, ConnectionPolicy, Fixture,
     InstalledSouthward, ReportType, Status,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::revocation::Revocations;
 use crate::{
     capability::native_response::original_response,
     southward::material_quota::{MaterialQuotaOwner, MaterialWork},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_gateway_domain::domain::revocation::RevocationLimits;
 use ng_gateway_domain::{
     domain::native_artifact::{NativeImageError, NativeImageLimits, PluginKind},
     enums::common::SourceType,
+    lifecycle::installation::RuntimePaths,
     settings::Southward,
 };
 use ng_gateway_models::value::data_type::DataType;
@@ -30,22 +35,36 @@ use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
 };
-use ng_gateway_sdk::ffi::abi::{
-    NG_OBJECT_PREPARED_MATERIAL, NG_STATUS_CONFIGURATION, NG_STATUS_OK,
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_gateway_sdk::engineering::Originals;
+use ng_gateway_sdk::{
+    engineering as ng_gateway_sdk_engineering,
+    ffi::abi::{NG_OBJECT_PREPARED_MATERIAL, NG_STATUS_CONFIGURATION, NG_STATUS_OK},
 };
+use ng_gateway_test_support::native_logging;
 use parking_lot::Mutex;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::Path;
 use std::{
+    env,
     error::Error,
     fs,
-    num::NonZeroU32,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, runtime::Handle, sync::Semaphore, time::timeout};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use tokio::fs as tokio_fs;
+use tokio::{
+    net::TcpListener,
+    runtime::Handle,
+    sync::Semaphore,
+    task,
+    time::{timeout, timeout_at},
+};
 
 async fn material_factory(
     budget: &ByteBudget,
@@ -53,13 +72,13 @@ async fn material_factory(
     (
         NativeFactory,
         HostBudgetProvider,
-        std::sync::Arc<ResidentImage>,
+        Arc<ResidentImage>,
+        Arc<NativeImageRegistry>,
     ),
     Box<dyn Error>,
 > {
-    let path = PathBuf::from(
-        std::env::var_os("NG_PHASE01_IEC61850_IMAGE").ok_or("missing IEC 61850 image")?,
-    );
+    let path =
+        PathBuf::from(env::var_os("NG_PHASE01_IEC61850_IMAGE").ok_or("missing IEC 61850 image")?);
     let size = path.metadata()?.len();
     let registry = NativeImageRegistry::process(
         NativeImageLimits {
@@ -69,40 +88,58 @@ async fn material_factory(
             max_concurrent_loads: 1,
         },
         budget,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let image = registry.with_image(&path, None, Ok).await?;
     let expected = ExpectedImage::try_from((image.checksum(), i64::try_from(size)?))?;
     let original = budget.clone();
+    let owner = Arc::clone(&registry);
     let (factory, provider) = registry
         .with_image(&path, Some(expected), move |image| {
             let provider = HostBudgetProvider::new(&original)
                 .map_err(|error| NativeImageError::Resource(error.kind()))?;
-            let factory = NativeFactory::create(
-                image,
+            let mut factory = None;
+            owner.initialize(
+                &image,
                 PluginKind::Southward,
                 SourceType::BuiltIn,
-                &provider,
-                NonZeroU32::MIN,
-                false,
-            )
-            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                1,
+                |grant, _| {
+                    let callbacks = grant.log_callbacks()?;
+                    // SAFETY: This fixture retains the original verified image and a static sink.
+                    unsafe { native_logging::install_counting_sink(callbacks.set_log_sink) }
+                        .map_err(|status| {
+                            NativeImageError::Initialization(format!(
+                                "test log sink rejected by original image: {status}"
+                            ))
+                        })?;
+                    factory = Some(
+                        NativeFactory::create(grant, &provider, false)
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?,
+                    );
+                    Ok(())
+                },
+            )?;
+            let factory = factory.ok_or_else(|| {
+                NativeImageError::Owner("fixture reused an already issued factory".into())
+            })?;
             Ok((factory, provider))
         })
         .await?;
-    Ok((factory, provider, image))
+    Ok((factory, provider, image, registry))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn exercise_goose_material(
     original: &ByteBudget,
     revocations: RevocationStore,
-    engineering: Arc<dyn ng_gateway_sdk::engineering::Originals>,
+    engineering: Arc<dyn Originals>,
     model: &ChannelModel,
-    supporting: &std::path::Path,
+    supporting: &Path,
     available_models: impl Fn() -> usize,
 ) -> Result<(), Box<dyn Error>> {
-    let (factory, provider, image) = material_factory(original).await?;
+    let (factory, provider, image, registry) = material_factory(original).await?;
     let (channel, wrong_policy) = {
         let mut different = model.clone();
         different.driver_config["sources"][0]["trafficDomain"] = "simulated".into();
@@ -111,16 +148,12 @@ pub(crate) async fn exercise_goose_material(
             converted(&factory, &different)?,
         )
     };
-    let authority = crate::revocation::Revocations::new(
-        revocations,
-        ng_gateway_domain::domain::revocation::RevocationLimits::default(),
-        Handle::current(),
-    )
-    .await?;
+    let authority =
+        Revocations::new(revocations, RevocationLimits::default(), Handle::current()).await?;
     let revocation = RevocationProvider::new(
         original,
         Handle::current(),
-        Arc::<crate::revocation::Revocations>::clone(&authority),
+        Arc::<Revocations>::clone(&authority),
     )?;
     let revocation = Shared::try_new(original, || revocation)?;
     let quota = Arc::new(MaterialQuotaOwner::new((&Southward::default()).into())?);
@@ -220,14 +253,14 @@ pub(crate) async fn exercise_goose_material(
         }
     };
     assert_eq!(verify(5).await?, NG_STATUS_OK);
-    let bytes = tokio::fs::read(supporting).await?;
+    let bytes = tokio_fs::read(supporting).await?;
     let mut changed = bytes.clone();
     *changed
         .first_mut()
         .ok_or("missing supporting file content")? ^= 1;
-    tokio::fs::write(supporting, &changed).await?;
+    tokio_fs::write(supporting, &changed).await?;
     let refused = verify(6).await;
-    tokio::fs::write(supporting, bytes).await?;
+    tokio_fs::write(supporting, bytes).await?;
     assert_eq!(refused?, NG_STATUS_CONFIGURATION);
     assert_eq!(verify(7).await?, NG_STATUS_OK);
     let last = material.clone();
@@ -240,9 +273,11 @@ pub(crate) async fn exercise_goose_material(
     );
     assert!(available_models() < before);
     drop(last);
-    timeout(Duration::from_secs(3), async {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    registry.retire_log_producers(deadline.into()).await?;
+    timeout_at(deadline.into(), async {
         while !provider.drained() || quota.snapshot(true).bytes.used != initial.bytes.used {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -264,7 +299,7 @@ pub(crate) async fn exercise_goose_material(
 async fn actual_iec61850_preparation_quote_preserves_original_tls_policy(
 ) -> Result<(), Box<dyn Error>> {
     let budget = ByteBudget::try_new(128 * 1024 * 1024)?;
-    let (factory, provider, image) = material_factory(&budget).await?;
+    let (factory, provider, image, registry) = material_factory(&budget).await?;
     let directory = tempfile::tempdir()?;
     let reference = |name: &str| -> Value {
         json!({"path": directory.path().join(name), "sha256": "a".repeat(64)})
@@ -307,9 +342,11 @@ async fn actual_iec61850_preparation_quote_preserves_original_tls_policy(
     assert!(directory.path().read_dir()?.next().is_none());
     factory.retire()?;
     drop((tcp, smaller, larger));
-    timeout(Duration::from_secs(3), async {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    registry.retire_log_producers(deadline.into()).await?;
+    timeout_at(deadline.into(), async {
         while !provider.drained() {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -327,7 +364,7 @@ async fn actual_iec61850_preparation_quote_preserves_original_tls_policy(
 async fn actual_iec61850_prepared_material_survives_same_image_installation(
 ) -> Result<(), Box<dyn Error>> {
     let directory = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing the signed fixture root")?,
+        env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing the signed fixture root")?,
     )
     .canonicalize()?;
     let policy: Value = serde_json::from_slice(&fs::read(directory.join("policy.json"))?)?;
@@ -342,7 +379,7 @@ async fn actual_iec61850_prepared_material_survives_same_image_installation(
     }
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     let original = &fixture.manager.allocation_budget;
-    let (factory, provider, image) = material_factory(original).await?;
+    let (factory, provider, image, registry) = material_factory(original).await?;
     let InstalledSouthward {
         services,
         authority,
@@ -367,7 +404,7 @@ async fn actual_iec61850_prepared_material_survives_same_image_installation(
     let material_services = |work| -> Result<MaterialServices, Box<dyn Error>> {
         Ok(MaterialServices {
             revocations: revocations.clone(),
-            engineering: Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            engineering: Arc::new(ng_gateway_sdk_engineering::Unavailable),
             host_runtime: Handle::current(),
             deadline: Instant::now() + Duration::from_secs(8),
             work_owner: Arc::new(MaterialQuotaOwner::reserve_work(quota, work)?),
@@ -536,9 +573,11 @@ async fn actual_iec61850_prepared_material_survives_same_image_installation(
     assert_eq!(outcome.status, NG_STATUS_OK, "{outcome:?}");
     drop(stop);
     drop(instance);
-    timeout(Duration::from_secs(3), async {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    registry.retire_log_producers(deadline.into()).await?;
+    timeout_at(deadline.into(), async {
         while !provider.drained() || quota.snapshot(true).bytes.used != initial.bytes.used {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;

@@ -1,6 +1,7 @@
 //! PointInfo's three actual SQLite/read/response shapes, with original macro and ORM oracles.
 //! Raw PointModel, controls, writes, import/export and global route/RBAC are not qualified here.
 
+use test::TestRequest;
 #[path = "../baseline.rs"]
 mod baseline;
 #[path = "../owned_system.rs"]
@@ -14,9 +15,10 @@ use crate::{
 use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
 use bytes::Bytes;
 use fixture::{receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult};
-use ng_gateway_contracts::management::point::{PointPageRecord, PointPageRequest, PointPageView};
+use ng_gateway_contracts::management::point::{
+    PointDetailView, PointListView, PointPageRequest, PointPageView,
+};
 use ng_gateway_domain::{
-    domain::point::PointInfo,
     enums::common::EntityType,
     ports::topology::{PointRead, PointRows, TopologyReadError},
     web::input::RequestInput,
@@ -29,7 +31,11 @@ use ng_gateway_test_support::sqlite::{database_cause, sqlite_row_limit};
 use sea_orm::{sqlx, DbErr};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{io, mem::discriminant};
+use sqlx::sqlite::SqliteResultLimitError;
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::discriminant,
+};
 
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
@@ -77,12 +83,16 @@ async fn page(
     .await
 }
 
-async fn list(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Reply<Vec<PointInfo>>> {
+async fn list(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Reply<PointListView>> {
     let input = receiving(owner).map_err(input_error)?;
     receive(fixture, PointRead::List, input, receiver::receive_list).await
 }
 
-async fn detail(fixture: &Fixture, id: i32, owner: &Shared<Owner>) -> WebResult<Reply<PointInfo>> {
+async fn detail(
+    fixture: &Fixture,
+    id: i32,
+    owner: &Shared<Owner>,
+) -> WebResult<Reply<PointDetailView>> {
     let input = receiving(owner).map_err(input_error)?;
     receive(
         fixture,
@@ -97,49 +107,45 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("point response omitted data").into()),
-        Err(error) => Err(io::Error::other(format!("unexpected receiving error: {error}")).into()),
+            .ok_or_else(|| IoError::other("point response omitted data").into()),
+        Err(error) => Err(IoError::other(format!("unexpected receiving error: {error}")).into()),
     }
 }
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid point projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid point projection was accepted").into()),
     }
 }
 fn database_error<T>(reply: &Reply<T>) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        other => Err(io::Error::other(format!("wrong database error category: {other}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        other => Err(IoError::other(format!("wrong database error category: {other}")).into()),
     }
 }
 fn outer_error<T>(result: WebResult<T>) -> TestResult<WebError> {
     match result {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid request succeeded").into()),
+        Ok(_) => Err(IoError::other("invalid request succeeded").into()),
     }
 }
 fn wire<T: Serialize>(reply: Reply<T>, expected: StatusCode) -> TestResult<Bytes> {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), expected);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("point body is not owned Bytes").into())
+        .map_err(|_| IoError::other("point body is not owned Bytes").into())
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
-}
-fn ids(values: &[PointInfo]) -> Vec<i32> {
-    values.iter().map(|value| value.id).collect()
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
@@ -176,10 +182,13 @@ async fn all_fifteen_fields_native_json_numbers_and_nullable_scalars_match_origi
         body["data"].as_object().ok_or("point wire object")?.len(),
         15
     );
-    assert_eq!(body["data"]["driverConfig"]["duplicate"], 2);
-    assert_eq!(body["data"]["driverConfig"]["u64"].as_u64(), Some(u64::MAX));
+    assert_eq!(body["data"]["driver_config"]["duplicate"], 2);
     assert_eq!(
-        body["data"]["driverConfig"]["wide"].as_u64(),
+        body["data"]["driver_config"]["u64"].as_u64(),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        body["data"]["driver_config"]["wide"].as_u64(),
         Some(9_007_199_254_740_993)
     );
     let all = list(&fixture, &owner).await?;
@@ -458,7 +467,7 @@ async fn all_filters_like_wildcards_and_exact_keys_match_original_orm() -> TestR
         let query = params(1, 20, &filters)?;
         let expected = baseline::page(&fixture.db, &query).await?;
         let reply = page(&fixture, query, &owner).await?;
-        assert_eq!(page_ids(&data(&reply)?.records), expected_ids);
+        assert_eq!(ids(&data(&reply)?.records), expected_ids);
         assert_eq!(serde_json::to_value(data(&reply)?)?, expected);
         drop(reply);
     }
@@ -516,12 +525,12 @@ async fn sort_whitelist_default_unknown_and_equal_names_preserve_id_tie_order() 
         let query = params(1, 20, &filters)?;
         let expected = baseline::page(&fixture.db, &query).await?;
         let reply = page(&fixture, query, &owner).await?;
-        assert_eq!(page_ids(&data(&reply)?.records), expected_ids);
+        assert_eq!(ids(&data(&reply)?.records), expected_ids);
         assert_eq!(serde_json::to_value(data(&reply)?)?, expected);
         drop(reply);
     }
     let reply = list(&fixture, &owner).await?;
-    assert_eq!(ids(data(&reply)?), vec![10, 20, 30, 40, 50]);
+    assert_eq!(ids(&data(&reply)?.0), vec![10, 20, 30, 40, 50]);
     assert_eq!(
         serde_json::to_value(data(&reply)?)?,
         serde_json::to_value(baseline::list(&fixture.db).await?)?
@@ -543,7 +552,7 @@ async fn page_windows_missing_detail_and_invalid_bounds_do_not_allocate_the_requ
     for (number, expected_ids) in [(1, vec![3, 2]), (2, vec![1]), (3, vec![])] {
         let reply = page(&fixture, params(number, 2, &[])?, &owner).await?;
         let value = data(&reply)?;
-        assert_eq!(page_ids(&value.records), expected_ids);
+        assert_eq!(ids(&value.records), expected_ids);
         assert_eq!(
             (value.total, value.pages, value.page, value.page_size),
             (3, 2, number, 2)
@@ -577,7 +586,7 @@ async fn page_windows_missing_detail_and_invalid_bounds_do_not_allocate_the_requ
         drop(reply);
     }
     let reply = page(&fixture, params(1, 500, &[])?, &owner).await?;
-    assert_eq!(page_ids(&data(&reply)?.records), vec![3, 2, 1]);
+    assert_eq!(ids(&data(&reply)?.records), vec![3, 2, 1]);
     assert_eq!((data(&reply)?.total, data(&reply)?.pages), (3, 1));
     drop(reply);
     fixture.close().await?;
@@ -585,7 +594,7 @@ async fn page_windows_missing_detail_and_invalid_bounds_do_not_allocate_the_requ
     Ok(())
 }
 
-fn page_ids(values: &[PointPageRecord]) -> Vec<i32> {
+fn ids(values: &[PointDetailView]) -> Vec<i32> {
     values.iter().map(|row| row.id).collect()
 }
 
@@ -614,8 +623,8 @@ fn assert_capacity<T>(reply: Reply<T>) -> TestResult {
 }
 enum PointReply {
     Page(Reply<PointPageView>),
-    List(Reply<Vec<PointInfo>>),
-    Detail(Reply<PointInfo>),
+    List(Reply<PointListView>),
+    Detail(Reply<PointDetailView>),
 }
 
 impl Shape {
@@ -669,7 +678,7 @@ async fn three_shapes_refuse_and_recover_row_receive_output_and_keep_last_body_a
             .ok_or("native SQLite row quota was bypassed")?;
         drop(retention);
         assert!(matches!(&refused, TopologyReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
         drop(refused);
         drop(pressure);
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -706,8 +715,8 @@ async fn three_shapes_refuse_and_recover_row_receive_output_and_keep_last_body_a
         let body: Value = serde_json::from_slice(&bytes)?;
         let config = match shape {
             Shape::Page => &body["data"]["records"][0]["driver_config"],
-            Shape::List => &body["data"][0]["driverConfig"],
-            Shape::Detail => &body["data"]["driverConfig"],
+            Shape::List => &body["data"][0]["driver_config"],
+            Shape::Detail => &body["data"]["driver_config"],
         };
         assert_eq!(config["payload"].as_str(), Some(payload.as_str()));
         drop(body);

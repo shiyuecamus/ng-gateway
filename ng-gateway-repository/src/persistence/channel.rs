@@ -8,6 +8,7 @@ use super::{
     },
     policy_error,
 };
+use crate::persistence::{device::Entity as DeviceEntity, driver::Entity as DriverEntity};
 use ng_gateway_domain::{
     domain::channel::{encoded_connection_policy, ChangeChannelStatus, NewChannel},
     enums::common::{CollectionType, ReportType, Status},
@@ -21,6 +22,7 @@ use sea_orm::{
     ActiveValue, IntoActiveValue, Set,
 };
 use serde::Serialize;
+use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
 #[sea_orm(table_name = "channel")]
 pub struct Model {
@@ -39,9 +41,9 @@ pub struct Model {
     /// Status
     pub status: StoredStatus,
     /// Connection policy
-    pub connection_policy: serde_json::Value,
+    pub connection_policy: Value,
     /// Driver configuration
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 impl TryFrom<Model> for ChannelModel {
@@ -110,13 +112,13 @@ pub enum Relation {
     Device,
 }
 
-impl Related<super::device::Entity> for Entity {
+impl Related<DeviceEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Device.def()
     }
 }
 
-impl Related<super::driver::Entity> for Entity {
+impl Related<DriverEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Driver.def()
     }
@@ -133,6 +135,7 @@ impl TryFrom<NewChannel> for ActiveModel {
         Ok(Self {
             name: Set(value.name),
             driver_id: Set(value.driver_id),
+            status: Set(value.status.into()),
             collection_type: Set(value.collection_type.into()),
             period: Set(value.period),
             report_type: Set(value.report_type.into()),

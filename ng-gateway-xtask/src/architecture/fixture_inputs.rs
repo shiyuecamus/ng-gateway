@@ -1,6 +1,6 @@
 //! Keep explicitly registered Rust inputs outside workspace compilation.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +12,7 @@ use syn::{
     parse::Parser,
     punctuated::Punctuated,
     visit::{self, Visit},
-    Expr, ItemMod, Lit, Macro, Meta, Token,
+    Expr, File, ItemMod, Lit, LitStr, Macro, Meta, Token,
 };
 
 /// Git-deliverable Rust syntax inputs selected by an independent fixture runner.
@@ -27,9 +27,9 @@ impl FixtureInputs {
         root: &Path,
         git_rust_sources: &BTreeSet<PathBuf>,
         targets: &BTreeSet<PathBuf>,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let output = Command::new("python3.13")
-            .args(["-B", "ng-gateway-xtask/policy/phase-01/fixture_inputs.py"])
+            .args(["-B", "ng-gateway-xtask/verification/fixture_inputs.py"])
             .current_dir(root)
             .output()
             .context("List actual Git-deliverable fixture inputs")?;
@@ -89,8 +89,8 @@ impl FixtureInputs {
         file: &Path,
         package: &Path,
         crate_entry: bool,
-        syntax: &syn::File,
-    ) -> Result<()> {
+        syntax: &File,
+    ) -> AnyhowResult<()> {
         let parent = file
             .parent()
             .context("Rust input lacks a parent directory")?;
@@ -220,7 +220,7 @@ fn file_argument(argument: &Expr, package: &Path) -> Option<String> {
                 .collect()
         }
         Expr::Macro(value) if value.mac.path.is_ident("env") => {
-            let name = syn::parse2::<syn::LitStr>(value.mac.tokens.clone()).ok()?;
+            let name = syn::parse2::<LitStr>(value.mac.tokens.clone()).ok()?;
             if name.value() == "CARGO_MANIFEST_DIR" {
                 return package.to_str().map(str::to_owned);
             }
@@ -232,10 +232,12 @@ fn file_argument(argument: &Expr, package: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use anyhow::Result as AnyhowResult;
 
     #[test]
-    fn fixture_text_remains_data_and_compiled_imports_are_refused() -> Result<()> {
+    fn fixture_text_remains_data_and_compiled_imports_are_refused() -> AnyhowResult<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let fixture = PathBuf::from("sample.rs");

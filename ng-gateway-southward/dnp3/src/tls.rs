@@ -10,7 +10,10 @@ use ng_gateway_sdk::{
     },
 };
 use rustls_pki_types::ServerName;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fs::Metadata;
 use std::{path::Component, sync::Arc};
+use tokio::task;
 use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -94,7 +97,7 @@ impl Dnp3TlsFile {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn require_private(&self, opened: &fs::Metadata) -> DriverResult<()> {
+    fn require_private(&self, opened: &Metadata) -> DriverResult<()> {
         let parent = self
             .path
             .parent()
@@ -196,7 +199,7 @@ impl PreparedTls {
 
     /// The host preparation worker owns the blocking read and crypto import until they return.
     pub(super) async fn load(context: Context) -> DriverResult<Arc<dyn Resources>> {
-        let resource = tokio::task::spawn_blocking(move || {
+        let resource = task::spawn_blocking(move || {
             let channel = context
                 .channel
                 .downcast_ref::<Dnp3Channel>()
@@ -255,7 +258,7 @@ impl Resources for PreparedTls {
             return Err(invalid("prepared material requires a TLS channel"));
         };
         let security = security.clone();
-        tokio::task::spawn_blocking(move || {
+        task::spawn_blocking(move || {
             security.read(&context)?;
             Ok(())
         })

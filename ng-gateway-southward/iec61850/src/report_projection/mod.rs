@@ -1,5 +1,6 @@
 //! Exact data-set projection; owned staging and output are separate runtime responsibilities.
 
+use report::Report;
 mod material;
 mod output;
 mod staging;
@@ -12,15 +13,19 @@ use crate::{
     mapping::{self, MemberType},
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_models::{sample::SourceQuality, value::NGValue};
+use ng_gateway_models::{
+    sample::SourceQuality,
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
-    error::DriverResult,
+    error::{DriverError, DriverResult},
     ingress::SourceTimestamp,
 };
 
 use ng_proto_iec61850::mms::{
     data::AccessResult,
+    model::Step,
     report::{
         self,
         order::{Decision, Disposition},
@@ -134,12 +139,7 @@ impl ReportProjection {
                 })?;
                 let (path, _) = shape
                     .shape()?
-                    .path(
-                        field
-                            .path
-                            .iter()
-                            .map(ng_proto_iec61850::mms::model::Step::from),
-                    )
+                    .path(field.path.iter().map(Step::from))
                     .map_err(|cause| config_error(cause.to_string()))?;
                 let target = FieldTarget {
                     point_slot,
@@ -171,8 +171,8 @@ impl ReportProjection {
                     return 0u8;
                 }
                 match catalog.points[points[target.point_slot].point_index].data_type {
-                    ng_gateway_models::value::data_type::DataType::String => 1,
-                    ng_gateway_models::value::data_type::DataType::Binary => 2,
+                    DataType::String => 1,
+                    DataType::Binary => 2,
                     _ => 0,
                 }
             };
@@ -242,7 +242,7 @@ impl ReportProjection {
         self.member_shapes.len()
     }
 
-    pub(crate) fn validate_payload(&self, report: &report::Report<'_>) -> DriverResult<()> {
+    pub(crate) fn validate_payload(&self, report: &Report<'_>) -> DriverResult<()> {
         if self.member_shapes.len() != report.member_count {
             return Err(config_error("verified report member type count changed"));
         }
@@ -252,9 +252,10 @@ impl ReportProjection {
                 .get(member.index)
                 .ok_or_else(|| config_error("report member index exceeds verified type count"))?;
             if let AccessResult::Success(value) = &member.value {
-                shape.shape()?.validate(value).map_err(|cause| {
-                    ng_gateway_sdk::error::DriverError::CodecError(cause.to_string())
-                })?;
+                shape
+                    .shape()?
+                    .validate(value)
+                    .map_err(|cause| DriverError::CodecError(cause.to_string()))?;
             }
         }
         Ok(())
@@ -262,7 +263,7 @@ impl ReportProjection {
 
     pub(crate) fn stage(
         &self,
-        reports: &[report::Report<'_>],
+        reports: &[Report<'_>],
         decisions: &[Decision],
         received: DateTime<Utc>,
         staged: &mut StagedFields,

@@ -2,33 +2,41 @@
 
 use crate::{
     action::ActionRepository,
+    channel_configuration::identifiers::TopologyIds,
     configuration_change::ConfigurationMutation,
     device::DeviceRepository,
     persistence::{
-        action, channel, device,
+        action::{
+            self, ActiveModel as ActionActiveModel, Column as ActionColumn, Entity as ActionEntity,
+        },
+        channel::Entity as ChannelEntity,
+        device::{ActiveModel, Column, Entity},
         integer_enum::{AccessMode, DataPointType, DataType, Status},
-        point,
+        point::{ActiveModel as PointActiveModel, Entity as PointEntity},
     },
     point::PointRepository,
 };
 use ng_gateway_domain::{
     domain::{
-        action::{NewAction, UpdateAction},
+        action::{self as domain_action, NewAction, UpdateAction},
         configuration::ConfigurationChange,
     },
     error::{storage::StorageError, StorageResult},
 };
+use ng_gateway_sdk::sdk;
 use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend,
-    DatabaseConnection, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    RuntimeErr, Statement, TransactionTrait,
+    DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, RuntimeErr, Statement, TransactionTrait,
 };
+use serde_json::Value;
+use std::error::Error as StdError;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn StdError>>;
 
 /// A fresh boot schema exercises the real foreign keys, defaults and JSON conversions.
-async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn std::error::Error>> {
+async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn StdError>> {
     let installed = InstalledSqlite::new().await?;
     let mut options = ConnectOptions::new(installed.url());
     options.max_connections(1);
@@ -41,7 +49,7 @@ async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn std
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
-        [ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(), ng_gateway_sdk::sdk::SDK_VERSION.into(), "a".repeat(64).into()],
+        [sdk::SDK_BOOT_CONTRACT.into(), sdk::SDK_VERSION.into(), "a".repeat(64).into()],
     )).await?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
@@ -51,8 +59,8 @@ async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn std
 }
 
 /// Explicit fixture identity avoids relying on unspecified SQLite RETURNING row order.
-fn device_row(index: i32, base: i32) -> device::ActiveModel {
-    device::ActiveModel {
+fn device_row(index: i32, base: i32) -> ActiveModel {
+    ActiveModel {
         id: Set(base + index),
         channel_id: Set(1),
         device_name: Set(format!("device-{base}-{index}")),
@@ -86,7 +94,7 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
     );
     let points = (0..201)
         .map(|index| {
-            let mut model = point::ActiveModel {
+            let mut model = PointActiveModel {
                 id: Set(2_000 + index),
                 device_id: Set(1_000 + index),
                 name: Set(format!("point-{index}")),
@@ -110,7 +118,7 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
         201
     );
     let actions = (0..201)
-        .map(|index| action::ActiveModel {
+        .map(|index| ActionActiveModel {
             id: Set(3_000 + index),
             device_id: Set(1_000 + index),
             name: Set(format!("action-{index}")),
@@ -124,7 +132,7 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
     );
     transaction.commit().await?;
     for index in 0..201 {
-        let device = device::Entity::find_by_id(1_000 + index)
+        let device = Entity::find_by_id(1_000 + index)
             .one(&db)
             .await?
             .ok_or("missing exact device identity")?;
@@ -133,7 +141,7 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
             device.driver_config,
             Some(serde_json::json!({"index": index}))
         );
-        let point = point::Entity::find_by_id(2_000 + index)
+        let point = PointEntity::find_by_id(2_000 + index)
             .one(&db)
             .await?
             .ok_or("missing exact point identity")?;
@@ -148,7 +156,7 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
             }
         );
         assert_eq!(point.driver_config, serde_json::json!({"index": index}));
-        let action = action::Entity::find_by_id(3_000 + index)
+        let action = ActionEntity::find_by_id(3_000 + index)
             .one(&db)
             .await?
             .ok_or("missing exact action identity")?;
@@ -191,14 +199,14 @@ async fn ignored_row_rejects_the_footprint_and_rolls_back_prior_batches() -> Tes
         }
         error => return Err(format!("wrong mutation failure: {error}").into()),
     }
-    let partial = device::Entity::find()
-        .filter(device::Column::Id.between(10_000, 10_200))
+    let partial = Entity::find()
+        .filter(Column::Id.between(10_000, 10_200))
         .count(&transaction)
         .await?;
     assert!(partial > 0 && partial < 201);
     transaction.rollback().await?;
-    let retained = device::Entity::find()
-        .filter(device::Column::Id.between(10_000, 10_200))
+    let retained = Entity::find()
+        .filter(Column::Id.between(10_000, 10_200))
         .count(&db)
         .await?;
     assert_eq!(retained, 0);
@@ -207,7 +215,7 @@ async fn ignored_row_rejects_the_footprint_and_rolls_back_prior_batches() -> Tes
 
 async fn stored_action_fields(
     db: &impl ConnectionTrait,
-) -> Result<(i32, String, String), Box<dyn std::error::Error>> {
+) -> Result<(i32, String, String), Box<dyn StdError>> {
     let row = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -234,7 +242,7 @@ async fn action_json_survives_transaction() -> TestResult {
     let action = serde_json::from_str::<NewAction>(
         r#"{"deviceId":1000,"name":"fixture","command":"before","inputs":[{"name":"Z","key":"z","dataType":7,"required":true,"defaultValue":"9007199254740993","driverConfig":{"x":1}},{"name":"A","key":"a","dataType":5,"required":false,"defaultValue":null,"minValue":-1.25,"transformNegate":true,"driverConfig":null}]}"#,
     )?;
-    ConfigurationMutation::stage(
+    stage(
         ConfigurationChange::CreateActions(vec![action]),
         &transaction,
     )
@@ -248,7 +256,7 @@ async fn action_json_survives_transaction() -> TestResult {
         r#"{"name":"A","key":"a","dataType":5,"required":false,"defaultValue":null,"maxValue":null,"minValue":-1.25,"transformDataType":null,"transformScale":null,"transformOffset":null,"transformNegate":true,"driverConfig":null}]"#,
     );
     // The original SeaORM wrapper converts through serde_json::Value before binding.
-    let expected = serde_json::from_str::<serde_json::Value>(expected)?.to_string();
+    let expected = serde_json::from_str::<Value>(expected)?.to_string();
     assert_eq!(initial.2, expected);
     transaction.commit().await?;
 
@@ -257,10 +265,10 @@ async fn action_json_survives_transaction() -> TestResult {
         device_id: 1_000,
         name: "fixture".into(),
         command: "after".into(),
-        inputs: ng_gateway_domain::domain::action::Parameters(Vec::new()),
+        inputs: domain_action::Parameters(Vec::new()),
     };
     let transaction = db.begin().await?;
-    ConfigurationMutation::stage(
+    stage(
         ConfigurationChange::UpdateActions(vec![updated.clone()]),
         &transaction,
     )
@@ -273,7 +281,7 @@ async fn action_json_survives_transaction() -> TestResult {
     assert_eq!(stored_action_fields(&db).await?, initial);
 
     let transaction = db.begin().await?;
-    ConfigurationMutation::stage(
+    stage(
         ConfigurationChange::UpdateActions(vec![updated]),
         &transaction,
     )
@@ -287,10 +295,10 @@ async fn action_json_survives_transaction() -> TestResult {
 }
 
 async fn action_ids(db: &impl ConnectionTrait) -> StorageResult<Vec<i32>> {
-    action::Entity::find()
+    ActionEntity::find()
         .select_only()
-        .column(action::Column::Id)
-        .order_by_asc(action::Column::Id)
+        .column(ActionColumn::Id)
+        .order_by_asc(ActionColumn::Id)
         .into_tuple::<i32>()
         .all(db)
         .await
@@ -362,7 +370,7 @@ async fn action_deletes_roll_back() -> TestResult {
             ))
             .await?;
         let target = device_row(0, 1000);
-        let outside = device::ActiveModel {
+        let outside = ActiveModel {
             channel_id: Set(2),
             ..device_row(0, 1001)
         };
@@ -371,7 +379,7 @@ async fn action_deletes_roll_back() -> TestResult {
             2
         );
         let mut actions: Vec<_> = (3000..3000 + case.count)
-            .map(|id| action::ActiveModel {
+            .map(|id| ActionActiveModel {
                 id: Set(id),
                 device_id: Set(1000),
                 name: Set(format!("action-{id}")),
@@ -379,7 +387,7 @@ async fn action_deletes_roll_back() -> TestResult {
                 inputs: Set(action::Parameters(Vec::new())),
             })
             .collect();
-        actions.push(action::ActiveModel {
+        actions.push(ActionActiveModel {
             id: Set(2999),
             device_id: Set(1001),
             name: Set("outside".into()),
@@ -404,8 +412,7 @@ async fn action_deletes_roll_back() -> TestResult {
         assert_eq!(before, (2999..3000 + case.count).collect::<Vec<_>>());
 
         let transaction = db.begin().await?;
-        ConfigurationMutation::stage(ConfigurationChange::DeleteActions(Vec::new()), &transaction)
-            .await?;
+        stage(ConfigurationChange::DeleteActions(Vec::new()), &transaction).await?;
         assert_eq!(action_ids(&transaction).await?, before);
         transaction
             .execute_raw(Statement::from_string(
@@ -413,7 +420,7 @@ async fn action_deletes_roll_back() -> TestResult {
                 case.trigger,
             ))
             .await?;
-        let error = ConfigurationMutation::stage((case.change)(), &transaction)
+        let error = stage((case.change)(), &transaction)
             .await
             .expect_err("the original late SQLite trigger must refuse the action deletion");
         let cause = match (case.uses_returning, database_cause(&error)) {
@@ -436,23 +443,33 @@ async fn action_deletes_roll_back() -> TestResult {
         assert_eq!(action_ids(&transaction).await?, partial);
         transaction.rollback().await?;
         assert_eq!(action_ids(&db).await?, before);
-        assert!(device::Entity::find_by_id(1000).one(&db).await?.is_some());
-        assert!(channel::Entity::find_by_id(1).one(&db).await?.is_some());
+        assert!(Entity::find_by_id(1000).one(&db).await?.is_some());
+        assert!(ChannelEntity::find_by_id(1).one(&db).await?.is_some());
 
         let transaction = db.begin().await?;
-        ConfigurationMutation::stage((case.change)(), &transaction).await?;
+        stage((case.change)(), &transaction).await?;
         transaction.commit().await?;
         assert_eq!(action_ids(&db).await?, [2999]);
         assert_eq!(
-            device::Entity::find_by_id(1000).one(&db).await?.is_some(),
+            Entity::find_by_id(1000).one(&db).await?.is_some(),
             case.keeps_device
         );
         assert_eq!(
-            channel::Entity::find_by_id(1).one(&db).await?.is_some(),
+            ChannelEntity::find_by_id(1).one(&db).await?.is_some(),
             case.keeps_channel
         );
-        assert!(device::Entity::find_by_id(1001).one(&db).await?.is_some());
-        assert!(channel::Entity::find_by_id(2).one(&db).await?.is_some());
+        assert!(Entity::find_by_id(1001).one(&db).await?.is_some());
+        assert!(ChannelEntity::find_by_id(2).one(&db).await?.is_some());
     }
     Ok(())
+}
+
+async fn stage(
+    change: ConfigurationChange,
+    db: &DatabaseTransaction,
+) -> StorageResult<ConfigurationMutation> {
+    let ids = TopologyIds::for_fixture(&change, db)
+        .await
+        .map_err(StorageError::database)?;
+    ConfigurationMutation::stage(change, db, ids).await
 }

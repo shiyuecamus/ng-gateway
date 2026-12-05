@@ -20,9 +20,10 @@ use super::{
     plugin::receiver as plugin_receiver,
 };
 use crate::{
+    api::boot::import::transport::{self, Service},
     capability::{certificate::Owned, ObservationBody},
     extractors::ValidatedPath,
-    ingress::RequestArrival,
+    ingress::{self, RequestArrival},
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
@@ -37,16 +38,19 @@ use actix_web::{
     },
     web, HttpRequest, HttpResponse, Responder,
 };
+use bytes::Bytes;
+use header::HeaderName;
 use ng_gateway_domain::{
     domain::{app::AppInfo, capability::CapabilityTarget, common::PathId, plugin::PluginInfo},
     enums::common::{EntityType, Operation},
-    error::rbac::RBACError,
+    error::{rbac::RBACError, NGError},
     ports::{
         app_read::AppRead,
         capability::{Capabilities, CapabilityResult, Observation, ObservationResponse},
         plugin_read::PluginRead,
     },
     rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
+    settings::TemplateImport,
     web::input::RequestInput,
     PermChecker,
 };
@@ -59,6 +63,7 @@ use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use serde::Serialize;
 use std::sync::Arc;
 use tracing::{info, instrument};
+use web::{Data, ServiceConfig};
 
 mod export;
 
@@ -124,7 +129,7 @@ const OVERVIEW_FIELDS: [&str; 17] = [
 ];
 
 /// Configure OPC UA Server app routes.
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route(
         "/{id}/opcua-server/export-points.xlsx",
         web::get().to(export_points),
@@ -175,7 +180,7 @@ struct PublicCertificateInfo<'a> {
 
 async fn public_certificate_info(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
     request: HttpRequest,
@@ -210,7 +215,7 @@ async fn public_certificate_info(
             sha256_hex: &value.sha256_hex,
             summary: &value.summary,
         }))
-        .map_err(|error| WebError::from(ng_gateway_domain::error::NGError::from(error)))?;
+        .map_err(|error| WebError::from(NGError::from(error)))?;
     let result = ObservationResponse::new(reply, publication).map_err(WebError::from)?;
     ObservationBody::from(result)
         .into_response(HttpResponse::Ok().insert_header((header::CACHE_CONTROL, "no-store")))
@@ -218,7 +223,7 @@ async fn public_certificate_info(
 
 async fn download_public_certificate(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
     request: HttpRequest,
@@ -253,12 +258,9 @@ async fn download_public_certificate(
         HttpResponse::Ok()
             .insert_header((header::CONTENT_TYPE, "application/pkix-cert"))
             .insert_header((header::CACHE_CONTROL, "no-store"))
+            .insert_header((HeaderName::from_static("x-content-type-options"), "nosniff"))
             .insert_header((
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            ))
-            .insert_header((
-                header::HeaderName::from_static("x-certificate-sha256"),
+                HeaderName::from_static("x-certificate-sha256"),
                 certificate.as_ref().sha256_hex.as_str(),
             ))
             .insert_header(build_content_disposition(format!(
@@ -283,7 +285,7 @@ impl CertificateLoad {
         }
         let message = "App is not an OPC UA Server";
         if let Err(error) = app.reserve(message.len()) {
-            return app.map(|_| Err(crate::ingress::input_error(error)));
+            return app.map(|_| Err(ingress::input_error(error)));
         }
         app.map(|_| Err(WebError::BadRequest(message.to_owned())))
     }
@@ -347,7 +349,7 @@ impl ExportMetadata {
             return app.map(|_| Err(WebError::TooManyRequests));
         };
         if let Err(error) = app.reserve(bytes) {
-            return app.map(|_| Err(crate::ingress::input_error(error)));
+            return app.map(|_| Err(ingress::input_error(error)));
         }
         let mut message = String::new();
         if message.try_reserve_exact(bytes).is_err() || message.capacity() != bytes {
@@ -382,11 +384,11 @@ impl ExportMetadata {
 #[instrument(name = "export-opcua-server-points", skip_all, fields(app_id = params.id))]
 async fn export_points(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
     request: HttpRequest,
-    service: web::Data<crate::api::boot::import::transport::Service>,
+    service: Data<Service>,
 ) -> WebResult<HttpResponse> {
     let observation = Observation {
         principal: context.principal.ok_or(WebError::Unauthorized)?,
@@ -464,13 +466,13 @@ async fn export_points(
         .ok_or(WebError::TooManyRequests)?;
     metadata
         .reserve(filename_bytes)
-        .map_err(crate::ingress::input_error)?;
+        .map_err(ingress::input_error)?;
     let content_disposition = build_content_disposition(make_download_filename(&metadata.app_name));
     let input = metadata.map(|metadata| (metadata, raw));
     let bytes = service
         .export_workbook(&arrival, input, |(metadata, raw), policy, check| {
             let mut check = || {
-                check().map_err(crate::api::boot::import::transport::parse_error)?;
+                check().map_err(transport::parse_error)?;
                 raw.publication().check().map_err(WebError::from)
             };
             let snapshot = export::decode(raw.as_ref(), policy, &mut check)?;
@@ -485,10 +487,7 @@ async fn export_points(
             .insert_header((header::CONTENT_TYPE, XLSX_CONTENT_TYPE))
             .insert_header((header::CONTENT_ENCODING, "identity"))
             .insert_header((header::CACHE_CONTROL, "no-store, no-transform"))
-            .insert_header((
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            ))
+            .insert_header((HeaderName::from_static("x-content-type-options"), "nosniff"))
             .insert_header(content_disposition),
     )
 }
@@ -497,7 +496,7 @@ async fn export_points(
 pub(super) fn render_received_export(
     metadata: &ExportMetadata,
     snapshot: &OpcuaServerRuntimeSnapshot,
-    policy: &ng_gateway_domain::settings::TemplateImport,
+    policy: &TemplateImport,
     check: &mut dyn FnMut() -> WebResult<()>,
 ) -> WebResult<Workbook> {
     export::check_cells(metadata, snapshot, policy, check)?;
@@ -527,7 +526,7 @@ async fn observe(
         .await
         .map_err(WebError::from)?;
     invocation
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await
         .map_err(WebError::from)
 }
@@ -786,6 +785,7 @@ mod tests {
     use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
     use chrono::TimeZone;
     use ng_gateway_domain::domain::opcua_server::OpcuaServerExportContext;
+    use ng_gateway_sdk::northward::opcua_server::OpcuaServerCertSummary;
     use std::io::Cursor;
 
     fn render_workbook(context: &OpcuaServerExportContext) -> WebResult<Vec<u8>> {
@@ -913,19 +913,17 @@ mod tests {
     #[test]
     fn overview_certificate_summary() {
         let mut ctx = make_context(vec![sample_node(1)]);
-        ctx.snapshot.cert_summary = Some(
-            ng_gateway_sdk::northward::opcua_server::OpcuaServerCertSummary {
-                thumbprint_hex: "abcdef0123".to_string(),
-                common_name: "NG-Gateway OPC UA Server".to_string(),
-                san_uri: "urn:ng:opcua-server".to_string(),
-                san_hostnames: vec!["gateway.local".to_string()],
-                san_ips: vec!["192.168.1.10".to_string()],
-                not_before: chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
-                not_after: chrono::Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
-                days_to_expiry: 240,
-                health: "healthy".to_string(),
-            },
-        );
+        ctx.snapshot.cert_summary = Some(OpcuaServerCertSummary {
+            thumbprint_hex: "abcdef0123".to_string(),
+            common_name: "NG-Gateway OPC UA Server".to_string(),
+            san_uri: "urn:ng:opcua-server".to_string(),
+            san_hostnames: vec!["gateway.local".to_string()],
+            san_ips: vec!["192.168.1.10".to_string()],
+            not_before: chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            not_after: chrono::Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            days_to_expiry: 240,
+            health: "healthy".to_string(),
+        });
         let bytes = render_workbook(&ctx).unwrap();
         let mut wb = open(bytes);
         let range = wb.worksheet_range("Overview").unwrap();

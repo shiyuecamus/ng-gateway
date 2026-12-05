@@ -25,6 +25,8 @@
 use crate::pki::CertSummary;
 use std::sync::Arc;
 use tokio::sync::watch;
+use uuid::Uuid;
+use watch::{Receiver, Sender};
 
 /// Lightweight, value-typed publication for a live OPC UA server runtime.
 ///
@@ -36,7 +38,7 @@ use tokio::sync::watch;
 #[derive(Debug, Clone)]
 pub struct RuntimePublication {
     /// Actual listener/model identity, copied by value without retaining its runtime.
-    pub incarnation: uuid::Uuid,
+    pub incarnation: Uuid,
     /// Effective namespace index registered into the AddressSpace.
     pub namespace_index: u16,
     /// Operator-configured local TCP bind address.
@@ -48,10 +50,10 @@ pub struct RuntimePublication {
 }
 
 /// Shared sender side; multiple holders may publish (only the latest wins).
-pub type RuntimePublisher = Arc<watch::Sender<Option<RuntimePublication>>>;
+pub type RuntimePublisher = Arc<Sender<Option<RuntimePublication>>>;
 
 /// Cheap-to-clone subscriber side used by the inspector.
-pub type RuntimeSubscriber = watch::Receiver<Option<RuntimePublication>>;
+pub type RuntimeSubscriber = Receiver<Option<RuntimePublication>>;
 
 /// Allocate a publication channel.
 ///
@@ -71,7 +73,7 @@ pub fn channel() -> (RuntimePublisher, RuntimeSubscriber) {
               dropping it immediately clears the publication slot"]
 pub struct RuntimePublicationGuard {
     publisher: RuntimePublisher,
-    incarnation: uuid::Uuid,
+    incarnation: Uuid,
 }
 
 impl RuntimePublicationGuard {
@@ -109,10 +111,11 @@ impl Drop for RuntimePublicationGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::uuid::Uuid;
 
     fn fresh() -> RuntimePublication {
         RuntimePublication {
-            incarnation: uuid::Uuid::new_v4(),
+            incarnation: Uuid::new_v4(),
             namespace_index: 1,
             bind_addr: "0.0.0.0:4840".into(),
             advertised_endpoints: vec!["opc.tcp://localhost:4840/".into()],
@@ -143,7 +146,7 @@ mod tests {
         let g1 = RuntimePublicationGuard::publish(Arc::clone(&publisher), fresh());
 
         let other = RuntimePublication {
-            incarnation: uuid::Uuid::new_v4(),
+            incarnation: Uuid::new_v4(),
             namespace_index: 2,
             bind_addr: "0.0.0.0:4841".into(),
             advertised_endpoints: vec!["opc.tcp://other:4840/".into()],

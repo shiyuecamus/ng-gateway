@@ -7,6 +7,7 @@ use super::{
     fixture::{receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult, VALID_QUEUE_JSON},
 };
 use crate::{
+    api::boot::app::receiver::Received as ReceiverReceived,
     ingress::{input_error, owner::Owner},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
@@ -19,7 +20,11 @@ use ng_gateway_runtime::{
 use ng_gateway_test_support::sqlite::database_cause;
 use sea_orm::DbErr;
 use serde_json::Value;
-use std::{io, mem::discriminant};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::discriminant,
+};
+use test::TestRequest;
 
 type Received = RequestInput<WebResult<AppInfo>>;
 
@@ -27,7 +32,7 @@ async fn receive(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Received
     let input = receiving(owner).map_err(input_error)?;
     let received = fixture
         .read_rows(AppRead::Detail(1), &input, |rows| {
-            receiver::Received::from_snapshot(rows, input.context(), false)
+            ReceiverReceived::from_snapshot(rows, input.context(), false)
         })
         .await
         .map_err(receiver::failure)?
@@ -38,24 +43,23 @@ async fn receive(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Received
 fn error(reply: &Received) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("policy projection unexpectedly succeeded").into()),
+        Ok(_) => Err(IoError::other("policy projection unexpectedly succeeded").into()),
     }
 }
 
 fn database_error(reply: &Received) -> TestResult<&DbErr> {
     match error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        other => Err(io::Error::other(format!("wrong policy error class: {other}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        other => Err(IoError::other(format!("wrong policy error class: {other}")).into()),
     }
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -188,7 +192,7 @@ async fn policy_value_roundtrip_keeps_duplicates_unknown_fields_arrays_and_error
                 let actual = match &*received {
                     Ok(value) => value,
                     Err(error) => {
-                        return Err(io::Error::other(format!("{}: {error}", case.label)).into());
+                        return Err(IoError::other(format!("{}: {error}", case.label)).into());
                     }
                 };
                 assert_eq!(
@@ -211,7 +215,7 @@ async fn policy_value_roundtrip_keeps_duplicates_unknown_fields_arrays_and_error
                         case.label
                     ),
                     Outcome::Success => {
-                        return Err(io::Error::other(format!(
+                        return Err(IoError::other(format!(
                             "{}: unexpected original error {expected}",
                             case.label
                         ))
@@ -272,9 +276,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
             .err()
             .ok_or("original policy unexpectedly accepted a long invalid value")?;
         let DbErr::Json(expected_text) = &expected else {
-            return Err(
-                io::Error::other(format!("wrong original policy error: {expected}")).into(),
-            );
+            return Err(IoError::other(format!("wrong original policy error: {expected}")).into());
         };
         assert!(expected_text.len() > 4096, "{label}");
         assert!(
@@ -288,7 +290,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
         fixture
             .read_rows(AppRead::Detail(1), &input, |rows| -> TestResult {
                 let pressure = occupy(&original)?;
-                let received = receiver::Received::from_snapshot(rows, input.context(), false);
+                let received = ReceiverReceived::from_snapshot(rows, input.context(), false);
                 let refused = receiver::receive_metadata(received);
                 assert!(matches!(&*refused, Err(WebError::TooManyRequests)));
                 drop(refused);
@@ -303,7 +305,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
 
         let received = receive(&fixture, &owner).await?;
         let DbErr::Json(actual_text) = database_error(&received)? else {
-            return Err(io::Error::other("policy error lost the native Json category").into());
+            return Err(IoError::other("policy error lost the native Json category").into());
         };
         assert_eq!(actual_text, expected_text, "{label}");
         // The permanent native text must remain admitted. The transient serde
@@ -316,7 +318,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
         assert!(held > owner_baseline);
         let reply = received.map(|value| value.map(WebResponse::ok));
         assert_eq!(original.used_bytes(), held);
-        let request = test::TestRequest::get()
+        let request = TestRequest::get()
             .uri("/api/northward-app/detail/1")
             .to_http_request();
         let response = reply.retain_response().respond_to(&request);
@@ -324,7 +326,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
         let wire = response
             .into_body()
             .try_into_bytes()
-            .map_err(|_| io::Error::other("policy error omitted its owned body"))?;
+            .map_err(|_| IoError::other("policy error omitted its owned body"))?;
         let value: Value = serde_json::from_slice(&wire)?;
         assert_eq!(value["message"].as_str(), Some(actual_message.as_str()));
         drop(value);

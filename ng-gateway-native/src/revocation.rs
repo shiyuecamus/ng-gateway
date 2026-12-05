@@ -22,7 +22,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     mem::size_of,
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -55,13 +55,13 @@ impl RevocationProvider {
         original: &ByteBudget,
         runtime: Handle,
         authority: Arc<dyn Authority>,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let generation = NEXT_GENERATION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let generation = NonZeroU64::new(generation).ok_or(io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
+        let generation = NonZeroU64::new(generation).ok_or(StdErrorKind::OutOfMemory)?;
         let operations = HostBudgetProvider::retained_sdk(original)?;
         let endpoint = Endpoint::new(original, || Installed {
             generation,

@@ -6,11 +6,16 @@
 //! - Pre-parse output paths to minimize per-message overhead
 //! - Provide a stable input view for mapping expressions (see `build_mapping_input`)
 //!
-use jmespath::{Context, Expression, Variable, DEFAULT_RUNTIME};
+use crate::mapping::control::MappingControl;
+use chrono::Utc;
+use jmespath::{
+    Context, Control, ErrorReason, Expression, JmespathError, Limits, RuntimeError, Variable,
+    DEFAULT_RUNTIME,
+};
 use ng_gateway_plugin_wire::envelope::EnvelopeKind;
-use ng_gateway_sdk::northward::NorthwardData;
+use ng_gateway_sdk::{error::NorthwardError, northward::NorthwardData, sdk};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Error as JsonError, Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
@@ -54,7 +59,7 @@ impl Default for MappingLimits {
         }
     }
 }
-impl From<&MappingLimits> for jmespath::Limits {
+impl From<&MappingLimits> for Limits {
     /// Preserve one explicit profile at the actual native parser/interpreter boundary.
     fn from(limits: &MappingLimits) -> Self {
         Self {
@@ -80,9 +85,7 @@ impl MappingLimits {
         if self.max_rules == 0 {
             return Err(MappingError::Resource("mapping rule count".into()));
         }
-        jmespath::Limits::from(self)
-            .validate("")
-            .map_err(native_error)
+        Limits::from(self).validate("").map_err(native_error)
     }
     /// Validate borrowed configuration before cloning rule strings for compilation.
     pub(crate) fn validate_config(
@@ -162,7 +165,7 @@ pub enum MappingError {
     DeadlineElapsed,
     /// Preserve the original JSON parser failure.
     #[error("mapping input JSON failed: {0}")]
-    InputJson(serde_json::Error),
+    InputJson(JsonError),
     /// Business resource refusal; lossy mappings must never swallow it.
     #[error("mapping resource limit exceeded: {0}")]
     Resource(String),
@@ -201,10 +204,7 @@ struct CompiledRule {
 
 impl CompiledMappedJson {
     /// Compile a mapping spec into an executable mapping.
-    pub fn compile(
-        spec: &MappedJsonSpec,
-        control: &control::MappingControl,
-    ) -> Result<Self, MappingError> {
+    pub fn compile(spec: &MappedJsonSpec, control: &MappingControl) -> Result<Self, MappingError> {
         Self::compile_with_policy(spec, OutPathConflictPolicy::default(), control)
     }
 
@@ -212,7 +212,7 @@ impl CompiledMappedJson {
     pub fn compile_with_policy(
         spec: &MappedJsonSpec,
         conflict_policy: OutPathConflictPolicy,
-        control: &control::MappingControl,
+        control: &MappingControl,
     ) -> Result<Self, MappingError> {
         Self::compile_rules(
             spec.rules
@@ -228,7 +228,7 @@ impl CompiledMappedJson {
     pub(crate) fn compile_config(
         config: &BTreeMap<String, String>,
         limits: &MappingLimits,
-        control: &control::MappingControl,
+        control: &MappingControl,
     ) -> Result<Self, MappingError> {
         Self::compile_rules(
             config
@@ -260,7 +260,7 @@ impl CompiledMappedJson {
         rules: impl ExactSizeIterator<Item = (&'a str, &'a str)> + Clone,
         limits: &MappingLimits,
         conflict_policy: OutPathConflictPolicy,
-        control: &control::MappingControl,
+        control: &MappingControl,
     ) -> Result<Self, MappingError> {
         control.check()?;
         limits.validate()?;
@@ -317,7 +317,7 @@ impl CompiledMappedJson {
                 .compile_bounded(
                     expr,
                     limits.into(),
-                    jmespath::Control {
+                    Control {
                         deadline: control.deadline(),
                         cancelled: Some(&cancelled),
                     },
@@ -325,11 +325,11 @@ impl CompiledMappedJson {
                 .map_err(|error| {
                     if matches!(
                         error.reason,
-                        jmespath::ErrorReason::Runtime(
-                            jmespath::RuntimeError::ResourceLimit(_)
-                                | jmespath::RuntimeError::Allocation
-                                | jmespath::RuntimeError::Cancelled
-                                | jmespath::RuntimeError::DeadlineElapsed
+                        ErrorReason::Runtime(
+                            RuntimeError::ResourceLimit(_)
+                                | RuntimeError::Allocation
+                                | RuntimeError::Cancelled
+                                | RuntimeError::DeadlineElapsed
                         )
                     ) {
                         native_error(error)
@@ -359,11 +359,7 @@ impl CompiledMappedJson {
     ///
     /// This is intended to be used on hot paths. It avoids allocations by reusing compiled
     /// expressions and pre-parsed out_path segments.
-    pub fn apply(
-        &self,
-        input: &Value,
-        control: &control::MappingControl,
-    ) -> Result<Value, MappingError> {
+    pub fn apply(&self, input: &Value, control: &MappingControl) -> Result<Value, MappingError> {
         self.apply_rules(input, false, control)
     }
 
@@ -371,7 +367,7 @@ impl CompiledMappedJson {
     pub fn apply_lossy(
         &self,
         input: &Value,
-        control: &control::MappingControl,
+        control: &MappingControl,
     ) -> Result<Value, MappingError> {
         self.apply_rules(input, true, control)
     }
@@ -381,7 +377,7 @@ impl CompiledMappedJson {
         &self,
         input: &Value,
         lossy: bool,
-        control: &control::MappingControl,
+        control: &MappingControl,
     ) -> Result<Value, MappingError> {
         control.check()?;
         if self.rules.is_empty() {
@@ -392,7 +388,7 @@ impl CompiledMappedJson {
             "",
             &DEFAULT_RUNTIME,
             (&self.limits).into(),
-            jmespath::Control {
+            Control {
                 deadline: control.deadline(),
                 cancelled: Some(&cancelled),
             },
@@ -455,20 +451,14 @@ impl CompiledMappedJson {
 }
 
 /// Preserve native resource/allocation categories without parsing an error string.
-fn native_error(error: jmespath::JmespathError) -> MappingError {
+fn native_error(error: JmespathError) -> MappingError {
     match error.reason {
-        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::ResourceLimit(resource)) => {
+        ErrorReason::Runtime(RuntimeError::ResourceLimit(resource)) => {
             MappingError::Resource(resource.into())
         }
-        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::Cancelled) => {
-            MappingError::Cancelled
-        }
-        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::DeadlineElapsed) => {
-            MappingError::DeadlineElapsed
-        }
-        jmespath::ErrorReason::Runtime(jmespath::RuntimeError::Allocation) => {
-            MappingError::Allocation
-        }
+        ErrorReason::Runtime(RuntimeError::Cancelled) => MappingError::Cancelled,
+        ErrorReason::Runtime(RuntimeError::DeadlineElapsed) => MappingError::DeadlineElapsed,
+        ErrorReason::Runtime(RuntimeError::Allocation) => MappingError::Allocation,
         _ => MappingError::Eval {
             expr: error.expression.clone(),
             error: error.to_string(),
@@ -608,7 +598,7 @@ pub fn build_mapping_input(
     app_name: &str,
     data: &NorthwardData,
     limits: &MappingLimits,
-    control: &control::MappingControl,
+    control: &MappingControl,
 ) -> Result<Value, MappingError> {
     #[derive(Debug, Serialize)]
     struct MappingApp<'a> {
@@ -636,7 +626,7 @@ pub fn build_mapping_input(
     let kind = data.envelope_kind();
     let ts_ms = match data {
         NorthwardData::DeviceConnected(_) | NorthwardData::DeviceDisconnected(_) => {
-            chrono::Utc::now().timestamp_millis()
+            Utc::now().timestamp_millis()
         }
         NorthwardData::Telemetry(t) => t.timestamp.timestamp_millis(),
         NorthwardData::Attributes(a) => a.timestamp.timestamp_millis(),
@@ -669,7 +659,7 @@ pub fn build_mapping_input(
 
     input::from_serializable(
         &MappingInput {
-            boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT,
+            boot_contract: sdk::SDK_BOOT_CONTRACT,
             event_kind: kind,
             ts_ms,
             app: MappingApp {
@@ -689,7 +679,7 @@ pub fn build_mapping_input(
     )
 }
 
-impl From<MappingError> for ng_gateway_sdk::error::NorthwardError {
+impl From<MappingError> for NorthwardError {
     /// Preserve terminal control and controlled allocation categories at the SDK boundary.
     fn from(error: MappingError) -> Self {
         match error {
@@ -709,11 +699,13 @@ impl From<MappingError> for ng_gateway_sdk::error::NorthwardError {
 #[cfg(test)]
 mod tests {
     use super::{CompiledMappedJson, MappedJsonSpec, MappedRule, MappingError, MappingLimits};
+    use crate::mapping::control::MappingControl;
     use serde_json::{json, Value};
+    use std::error::Error as StdError;
 
     #[test]
     fn mapping_preserves_numbers_and_private_looking_objects_across_native_queries(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let input = json!({
             "ids": [i32::MIN, i32::MAX, u64::MAX],
             "numbers": [1, 2.5, 4],
@@ -737,16 +729,13 @@ mod tests {
                 },
             ],
         };
-        let compiled = CompiledMappedJson::compile(
-            &spec,
-            &crate::mapping::control::MappingControl::default(),
-        )?;
-        let result = compiled.apply(&input, &crate::mapping::control::MappingControl::default())?;
+        let compiled = CompiledMappedJson::compile(&spec, &MappingControl::default())?;
+        let result = compiled.apply(&input, &MappingControl::default())?;
         assert_eq!(result["exact"], input);
         assert_eq!(result["selected"], json!(u64::MAX));
         assert_eq!(result["sum"], json!(7.5));
         assert_eq!(
-            compiled.apply_lossy(&input, &crate::mapping::control::MappingControl::default())?,
+            compiled.apply_lossy(&input, &MappingControl::default())?,
             result
         );
         Ok(())
@@ -754,7 +743,7 @@ mod tests {
 
     #[test]
     fn mapping_evaluation_errors_keep_strict_and_explicit_lossy_policies_distinct(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let compiled = CompiledMappedJson::compile(
             &MappedJsonSpec {
                 limits: MappingLimits::default(),
@@ -763,20 +752,14 @@ mod tests {
                     expr: "unknown_function(@)".into(),
                 }],
             },
-            &crate::mapping::control::MappingControl::default(),
+            &MappingControl::default(),
         )?;
         assert!(matches!(
-            compiled.apply(
-                &json!({"value":7}),
-                &crate::mapping::control::MappingControl::default()
-            ),
+            compiled.apply(&json!({"value":7}), &MappingControl::default()),
             Err(MappingError::Eval { .. })
         ));
         assert_eq!(
-            compiled.apply_lossy(
-                &json!({"value":7}),
-                &crate::mapping::control::MappingControl::default()
-            )?,
+            compiled.apply_lossy(&json!({"value":7}), &MappingControl::default())?,
             json!({"result":Value::Null})
         );
         Ok(())
@@ -784,7 +767,7 @@ mod tests {
 
     #[test]
     fn mapping_json_literals_keep_numeric_and_ordinary_object_meaning(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let compiled = CompiledMappedJson::compile(
             &MappedJsonSpec {
                 limits: MappingLimits::default(),
@@ -804,12 +787,9 @@ mod tests {
                     },
                 ],
             },
-            &crate::mapping::control::MappingControl::default(),
+            &MappingControl::default(),
         )?;
-        let result = compiled.apply(
-            &json!({"numbers":[1,2.5,4]}),
-            &crate::mapping::control::MappingControl::default(),
-        )?;
+        let result = compiled.apply(&json!({"numbers":[1,2.5,4]}), &MappingControl::default())?;
         assert_eq!(result["literal"], json!(55.5));
         assert_eq!(result["filtered"], json!(6.5));
         assert_eq!(
@@ -823,12 +803,14 @@ mod tests {
 #[cfg(test)]
 mod resource_boundary_tests {
     use super::*;
+    use crate::mapping::control::MappingControl;
     use serde_json::json;
+    use std::error::Error as StdError;
 
     /// A small expression must not construct a much larger intermediate join String.
     #[test]
     fn mapped_resource_limits_refuse_join_expansion_before_owned_output(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let expression = format!("join('{}', [{}])", "x".repeat(256), ["''"; 512].join(","));
         assert!(expression.len() < 4096);
         let spec: MappedJsonSpec = serde_json::from_value(json!({
@@ -836,16 +818,10 @@ mod resource_boundary_tests {
             "limits": {"maxRules":8,"maxExpressionBytes":4096,"maxDepth":32,
                 "maxValueNodes":2048,"maxValueBytes":1024,"maxWorkUnits":1048576}
         }))?;
-        let mapping = CompiledMappedJson::compile(
-            &spec,
-            &crate::mapping::control::MappingControl::default(),
-        )?;
+        let mapping = CompiledMappedJson::compile(&spec, &MappingControl::default())?;
         assert!(
             mapping
-                .apply(
-                    &json!({}),
-                    &crate::mapping::control::MappingControl::default()
-                )
+                .apply(&json!({}), &MappingControl::default())
                 .is_err(),
             "JMESPath must refuse the 130816-byte intermediate join before copying its output"
         );
@@ -856,25 +832,21 @@ mod resource_boundary_tests {
 #[cfg(test)]
 mod limit_profile_tests {
     use super::*;
+    use crate::mapping::control::MappingControl;
     use serde_json::json;
+    use std::error::Error as StdError;
     /// Resource denials cannot be swallowed by the explicitly lossy mapping mode.
     #[test]
     fn one_rule_set_work_budget_survives_rule_boundaries_and_lossy_mode(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut admitted = None;
         for units in 1..=128 {
             let spec: MappedJsonSpec = serde_json::from_value(
                 json!({"rules":[{"outPath":"first","expr":"value"}],"limits":{"maxWorkUnits":units}}),
             )?;
-            if let Ok(compiled) = CompiledMappedJson::compile(
-                &spec,
-                &crate::mapping::control::MappingControl::default(),
-            ) {
+            if let Ok(compiled) = CompiledMappedJson::compile(&spec, &MappingControl::default()) {
                 if compiled
-                    .apply(
-                        &json!({"value":7}),
-                        &crate::mapping::control::MappingControl::default(),
-                    )
+                    .apply(&json!({"value":7}), &MappingControl::default())
                     .is_ok()
                 {
                     admitted = Some(spec);
@@ -884,36 +856,21 @@ mod limit_profile_tests {
         }
         let mut spec = admitted.ok_or("single rule never admitted")?;
         assert_eq!(
-            CompiledMappedJson::compile(
-                &spec,
-                &crate::mapping::control::MappingControl::default()
-            )?
-            .apply(
-                &json!({"value":7}),
-                &crate::mapping::control::MappingControl::default()
-            )?,
+            CompiledMappedJson::compile(&spec, &MappingControl::default())?
+                .apply(&json!({"value":7}), &MappingControl::default())?,
             json!({"first":7})
         );
         spec.rules.push(MappedRule {
             out_path: "second".into(),
             expr: "value".into(),
         });
-        let compiled = CompiledMappedJson::compile(
-            &spec,
-            &crate::mapping::control::MappingControl::default(),
-        )?;
+        let compiled = CompiledMappedJson::compile(&spec, &MappingControl::default())?;
         assert!(matches!(
-            compiled.apply(
-                &json!({"value":7}),
-                &crate::mapping::control::MappingControl::default()
-            ),
+            compiled.apply(&json!({"value":7}), &MappingControl::default()),
             Err(MappingError::Resource(_))
         ));
         assert!(matches!(
-            compiled.apply_lossy(
-                &json!({"value":7}),
-                &crate::mapping::control::MappingControl::default()
-            ),
+            compiled.apply_lossy(&json!({"value":7}), &MappingControl::default()),
             Err(MappingError::Resource(_))
         ));
         Ok(())
@@ -921,14 +878,14 @@ mod limit_profile_tests {
     /// Public JSON variants and arbitrary-precision numbers stay distinct in the bounded decoder.
     #[test]
     fn bounded_input_preserves_private_looking_objects_and_exact_numbers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let value = json!({"marker":{"$serde_json::private::Number":"ordinary"},"wide":u64::MAX});
         let bytes = serde_json::to_vec(&value)?;
         assert_eq!(
             input::decode(
                 &bytes,
                 &MappingLimits::default(),
-                &crate::mapping::control::MappingControl::default()
+                &MappingControl::default()
             )?,
             value
         );
@@ -937,11 +894,7 @@ mod limit_profile_tests {
             ..MappingLimits::default()
         };
         assert!(matches!(
-            input::decode(
-                br#"{"a":{"b":[1]}}"#,
-                &limits,
-                &crate::mapping::control::MappingControl::default()
-            ),
+            input::decode(br#"{"a":{"b":[1]}}"#, &limits, &MappingControl::default()),
             Err(MappingError::Resource(_))
         ));
         limits = MappingLimits {
@@ -949,18 +902,14 @@ mod limit_profile_tests {
             ..MappingLimits::default()
         };
         assert!(matches!(
-            input::decode(
-                b"[1,2]",
-                &limits,
-                &crate::mapping::control::MappingControl::default()
-            ),
+            input::decode(b"[1,2]", &limits, &MappingControl::default()),
             Err(MappingError::Resource(_))
         ));
         assert!(matches!(
             input::decode(
                 b"[1,",
                 &MappingLimits::default(),
-                &crate::mapping::control::MappingControl::default()
+                &MappingControl::default()
             ),
             Err(MappingError::InputJson(_))
         ));
@@ -968,16 +917,13 @@ mod limit_profile_tests {
     }
     /// Configuration rejects invalid counts/source/depth before rule compilation and cloning.
     #[test]
-    fn explicit_limits_reject_invalid_config_and_keep_old_defaults(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn explicit_limits_reject_invalid_config_and_keep_old_defaults() -> Result<(), Box<dyn StdError>>
+    {
         let old: MappedJsonSpec =
             serde_json::from_value(json!({"rules":[{"outPath":"v","expr":"value"}]}))?;
         assert_eq!(
-            CompiledMappedJson::compile(&old, &crate::mapping::control::MappingControl::default())?
-                .apply(
-                    &json!({"value":7}),
-                    &crate::mapping::control::MappingControl::default()
-                )?,
+            CompiledMappedJson::compile(&old, &MappingControl::default())?
+                .apply(&json!({"value":7}), &MappingControl::default())?,
             json!({"v":7})
         );
         for limits in [
@@ -988,11 +934,7 @@ mod limit_profile_tests {
             let spec: MappedJsonSpec = serde_json::from_value(
                 json!({"rules":[{"outPath":"v","expr":"value"}],"limits":limits}),
             )?;
-            assert!(CompiledMappedJson::compile(
-                &spec,
-                &crate::mapping::control::MappingControl::default()
-            )
-            .is_err());
+            assert!(CompiledMappedJson::compile(&spec, &MappingControl::default()).is_err());
         }
         Ok(())
     }

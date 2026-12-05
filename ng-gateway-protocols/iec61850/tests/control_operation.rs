@@ -1,5 +1,6 @@
 //! Association-scoped control phases replayed with independent MMS reports.
 
+use codec::Limits;
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as BudgetLimits},
     mms::{
@@ -10,10 +11,10 @@ use ng_proto_iec61850::{
             operation::{Effect, Operation, ResultKind, SendPhase, Stage},
             ControlReport, ControlTimestamp, LastApplicationError, Origin,
         },
-        data::{AccessResult, Data},
+        data::{AccessError, AccessResult, Data},
     },
 };
-use std::{borrow::Cow, error::Error};
+use std::{borrow::Cow, error::Error, str as std_str};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -26,7 +27,7 @@ fn vector(name: &str) -> TestResult<Vec<u8>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| -> TestResult<u8> { Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?) })
+        .map(|pair| -> TestResult<u8> { Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?) })
         .collect()
 }
 
@@ -36,7 +37,7 @@ fn layout(index: u8, model: Model) -> TestResult<Layout> {
     let Pdu::Response {
         service: Response::GetVariableAccessAttributes { specification, .. },
         ..
-    } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    } = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("independent control type is not GVA".into());
     };
@@ -49,8 +50,7 @@ fn layout(index: u8, model: Model) -> TestResult<Layout> {
 
 fn report(raw: &[u8]) -> TestResult<ControlReport<'_>> {
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let Pdu::Unconfirmed(information) = codec::decode(raw, codec::Limits::default(), &mut budget)?
-    else {
+    let Pdu::Unconfirmed(information) = codec::decode(raw, Limits::default(), &mut budget)? else {
         return Err("independent control vector is not InformationReport".into());
     };
     control::classify(information)?.ok_or_else(|| "vector is an RCB report".into())
@@ -112,9 +112,7 @@ fn select_with_value_application_error_belongs_to_the_selection_phase() -> TestR
     for (response, effect, stage) in [
         (
             Response::Write {
-                results: vec![WriteResult::Failure(
-                    ng_proto_iec61850::mms::data::AccessError::AccessDenied,
-                )],
+                results: vec![WriteResult::Failure(AccessError::AccessDenied)],
             },
             Effect::ProtocolRejected,
             Stage::Finished(ResultKind::ProtocolRejected),
@@ -295,9 +293,7 @@ fn normal_negative_response_does_not_require_last_application_error() -> TestRes
     let mut attempt = operation(&layout, Some(1), ControlTimestamp::Utc([0; 8]))?;
     sent(&mut attempt, SendPhase::Operate)?;
     let rejected = Response::Write {
-        results: vec![WriteResult::Failure(
-            ng_proto_iec61850::mms::data::AccessError::AccessDenied,
-        )],
+        results: vec![WriteResult::Failure(AccessError::AccessDenied)],
     };
     assert_eq!(attempt.response(&rejected)?, Effect::ProtocolRejected);
     assert_eq!(attempt.operate_diagnosis(), None);
@@ -450,9 +446,7 @@ fn last_application_error_precedes_a_definite_negative_service_response() -> Tes
     );
     assert_eq!(attempt.operate_diagnosis(), Some((3, 10)));
     let rejected = Response::Write {
-        results: vec![WriteResult::Failure(
-            ng_proto_iec61850::mms::data::AccessError::AccessDenied,
-        )],
+        results: vec![WriteResult::Failure(AccessError::AccessDenied)],
     };
     assert_eq!(attempt.response(&rejected)?, Effect::ProtocolRejected);
     assert_eq!(
@@ -545,9 +539,7 @@ fn unissued_and_cancel_rejected_have_distinct_outcomes() -> TestResult {
     selected.request_cancel()?;
     sent(&mut selected, SendPhase::Cancel)?;
     let refused = Response::Write {
-        results: vec![WriteResult::Failure(
-            ng_proto_iec61850::mms::data::AccessError::AccessDenied,
-        )],
+        results: vec![WriteResult::Failure(AccessError::AccessDenied)],
     };
     assert_eq!(selected.response(&refused)?, Effect::CancelRejected);
     assert_eq!(selected.stage(), Stage::Indeterminate);
@@ -593,9 +585,7 @@ fn cancel_last_application_error_stays_with_cancel_and_cannot_prove_release() ->
     for (response, expected) in [
         (
             Response::Write {
-                results: vec![WriteResult::Failure(
-                    ng_proto_iec61850::mms::data::AccessError::TemporarilyUnavailable,
-                )],
+                results: vec![WriteResult::Failure(AccessError::TemporarilyUnavailable)],
             },
             Effect::CancelRejected,
         ),
@@ -640,9 +630,7 @@ fn cancel_diagnostic_after_its_write_response_is_a_mapping_violation() -> TestRe
     for (response, effect, stage) in [
         (
             Response::Write {
-                results: vec![WriteResult::Failure(
-                    ng_proto_iec61850::mms::data::AccessError::TemporarilyUnavailable,
-                )],
+                results: vec![WriteResult::Failure(AccessError::TemporarilyUnavailable)],
             },
             Effect::CancelRejected,
             Stage::Indeterminate,

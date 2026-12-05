@@ -12,6 +12,7 @@ use super::{
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
+    installation::InstallationRoot,
     southward::{
         model::SouthwardInitContext,
         transport::{
@@ -29,6 +30,7 @@ use std::{net::SocketAddr, sync::Arc};
 /// CJ/T 188 connector built from `SouthwardInitContext` (no I/O).
 #[derive(Clone)]
 pub struct Cjt188Connector {
+    installation_root: InstallationRoot,
     channel: Arc<Cjt188Channel>,
     transport_meter: Arc<dyn SouthwardTransportMeter>,
     handle: Arc<Cjt188Handle>,
@@ -53,6 +55,7 @@ impl Cjt188Connector {
                         stop_bits: (*stop_bits).into(),
                         parity: (*parity).into(),
                     },
+                    &self.installation_root,
                     Arc::clone(&self.transport_meter),
                 )
                 .map_err(|e| DriverError::SessionError(e.to_string()))?;
@@ -117,6 +120,7 @@ impl Connector for Cjt188Connector {
         channel.config.validate()?;
         Cjt188Handle::validate_topology(&channel, &ctx.devices, &ctx.points_by_device)?;
         Ok(Self {
+            installation_root: ctx.installation_root,
             channel,
             transport_meter: ctx.transport_meter,
             handle,

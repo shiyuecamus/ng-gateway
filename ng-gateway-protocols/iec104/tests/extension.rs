@@ -1,3 +1,8 @@
+use command::{Error as CommandError, Message as CommandMessage};
+use file::{
+    Encoding as FileEncoding, Error as FileError, Message as FileMessage, Object as FileObject,
+    Value as FileValue,
+};
 use ng_proto_iec104::{
     asdu::{Address, Cause, Identifier, Transmission, TypeId, VariableStructure, IDENTIFIER_BYTES},
     command,
@@ -6,6 +11,10 @@ use ng_proto_iec104::{
     parameter::{self, Qualifier},
     security,
     time::Full,
+};
+use parameter::{Encoding, Error as ParameterError, Message, Object, Value};
+use security::{
+    Encoding as SecurityEncoding, Message as SecurityMessage, Object as SecurityObject,
 };
 use std::error::Error;
 
@@ -23,11 +32,11 @@ fn identity(kind: TypeId, sequence: bool, count: usize) -> Result<Identifier, Bo
     })
 }
 
-fn parameter_cases() -> Vec<(TypeId, parameter::Value, Vec<u8>)> {
+fn parameter_cases() -> Vec<(TypeId, Value, Vec<u8>)> {
     vec![
         (
             TypeId::P_ME_NA_1,
-            parameter::Value::Normalized {
+            Value::Normalized {
                 value: NormalizedValue::from(-16384),
                 qualifier: Qualifier::from(0xc3),
             },
@@ -35,7 +44,7 @@ fn parameter_cases() -> Vec<(TypeId, parameter::Value, Vec<u8>)> {
         ),
         (
             TypeId::P_ME_NB_1,
-            parameter::Value::Scaled {
+            Value::Scaled {
                 value: -12345,
                 qualifier: Qualifier::from(0x84),
             },
@@ -43,13 +52,13 @@ fn parameter_cases() -> Vec<(TypeId, parameter::Value, Vec<u8>)> {
         ),
         (
             TypeId::P_ME_NC_1,
-            parameter::Value::ShortFloat {
+            Value::ShortFloat {
                 bits: (-2.5f32).to_bits(),
                 qualifier: Qualifier::from(0x43),
             },
             vec![0, 0, 0x20, 0xc0, 0x43],
         ),
-        (TypeId::P_AC_NA_1, parameter::Value::Activation(3), vec![3]),
+        (TypeId::P_AC_NA_1, Value::Activation(3), vec![3]),
     ]
 }
 
@@ -60,55 +69,55 @@ fn parameter_native_vectors_and_atomic_denial_preserve_original_domains(
     for (kind, value, bytes) in parameter_cases() {
         for address in [7, 0x010007, 0xffffff] {
             let id = identity(kind, false, 1)?;
-            let object = parameter::Object {
+            let object = Object {
                 address: Address::try_from(address)?,
                 value,
             };
             let mut expected = <[u8; 3]>::from(object.address).to_vec();
             expected.extend(&bytes);
-            let message = parameter::Message::try_from((id, expected.as_slice()))?;
+            let message = Message::try_from((id, expected.as_slice()))?;
             assert_eq!(message.identifier(), id);
             assert_eq!(message.into_iter().collect::<Vec<_>>(), vec![object]);
             let mut output = [0xaa; 256];
-            let used = parameter::Encoding {
+            let used = Encoding {
                 identifier: id,
                 objects: &[object],
             }
             .write(&mut output)?;
             assert_eq!(&output[IDENTIFIER_BYTES..used], expected);
             assert_eq!(output[used], 0xaa);
-            assert!(parameter::Message::try_from((id, &expected[..expected.len() - 1])).is_err());
+            assert!(Message::try_from((id, &expected[..expected.len() - 1])).is_err());
             let mut extra = expected.clone();
             extra.push(0);
-            assert!(parameter::Message::try_from((id, extra.as_slice())).is_err());
+            assert!(Message::try_from((id, extra.as_slice())).is_err());
             let mut small = [0xbb; 5];
             assert!(matches!(
-                parameter::Encoding {
+                Encoding {
                     identifier: id,
                     objects: &[object]
                 }
                 .write(&mut small),
-                Err(parameter::Error::Buffer { .. })
+                Err(ParameterError::Buffer { .. })
             ));
             assert_eq!(small, [0xbb; 5]);
-            let bad = parameter::Object {
+            let bad = Object {
                 address: object.address,
                 value: if kind == TypeId::P_AC_NA_1 {
-                    parameter::Value::Scaled {
+                    Value::Scaled {
                         value: 0,
                         qualifier: Qualifier::from(0),
                     }
                 } else {
-                    parameter::Value::Activation(0)
+                    Value::Activation(0)
                 },
             };
             assert!(matches!(
-                parameter::Encoding {
+                Encoding {
                     identifier: id,
                     objects: &[bad]
                 }
                 .write(&mut output),
-                Err(parameter::Error::Object(_))
+                Err(ParameterError::Object(_))
             ));
             assert_eq!(&output[IDENTIFIER_BYTES..used], expected);
         }
@@ -120,7 +129,7 @@ fn parameter_native_vectors_and_atomic_denial_preserve_original_domains(
     Ok(())
 }
 
-fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
+fn file_cases() -> Vec<(TypeId, FileValue<'static>, Vec<u8>)> {
     let time = Full::from([0xd2, 4, 0xd2, 0x83, 0xa5, 6, 26]);
     let other = Full::from([0xff, 0xff, 63, 31, 0, 0, 255]);
     let length = Length::from([0x56, 0x34, 0x12]);
@@ -134,7 +143,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
     vec![
         (
             TypeId::F_FR_NA_1,
-            file::Value::Ready {
+            FileValue::Ready {
                 file_name,
                 length,
                 qualifier: ReadyQualifier::from(0x83),
@@ -143,7 +152,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_SR_NA_1,
-            file::Value::SectionReady {
+            FileValue::SectionReady {
                 file_name,
                 section,
                 length,
@@ -153,7 +162,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_SC_NA_1,
-            file::Value::CallSelect {
+            FileValue::CallSelect {
                 file_name,
                 section,
                 qualifier: 7,
@@ -162,7 +171,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_LS_NA_1,
-            file::Value::Last {
+            FileValue::Last {
                 file_name,
                 section,
                 qualifier: 4,
@@ -172,7 +181,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_AF_NA_1,
-            file::Value::Acknowledgement {
+            FileValue::Acknowledgement {
                 file_name,
                 section,
                 qualifier: Acknowledgement::from(0x42),
@@ -181,7 +190,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_SG_NA_1,
-            file::Value::Segment {
+            FileValue::Segment {
                 file_name,
                 section,
                 data: &[0, 0x68, 0xff, 1, 0],
@@ -190,7 +199,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_DR_TA_1,
-            file::Value::Directory {
+            FileValue::Directory {
                 file_name,
                 length,
                 status: Status::from(0xe3),
@@ -200,7 +209,7 @@ fn file_cases() -> Vec<(TypeId, file::Value<'static>, Vec<u8>)> {
         ),
         (
             TypeId::F_SC_NB_1,
-            file::Value::QueryLog {
+            FileValue::QueryLog {
                 file_name,
                 range_start: LogBoundary::from(time),
                 range_stop: LogBoundary::from(other),
@@ -216,17 +225,17 @@ fn file_native_vectors_and_output_denials_keep_every_octet() -> Result<(), Box<d
     for (kind, value, bytes) in file_cases() {
         for address in [7, 0x010007, 0xffffff] {
             let id = identity(kind, false, 1)?;
-            let object = file::Object {
+            let object = FileObject {
                 address: Address::try_from(address)?,
                 value,
             };
             let mut expected = <[u8; 3]>::from(object.address).to_vec();
             expected.extend(&bytes);
-            let message = file::Message::try_from((id, expected.as_slice()))?;
+            let message = FileMessage::try_from((id, expected.as_slice()))?;
             assert_eq!(message.identifier(), id);
             assert_eq!(message.into_iter().collect::<Vec<_>>(), vec![object]);
             let mut output = [0xaa; 256];
-            let used = file::Encoding {
+            let used = FileEncoding {
                 identifier: id,
                 objects: &[object],
             }
@@ -234,30 +243,30 @@ fn file_native_vectors_and_output_denials_keep_every_octet() -> Result<(), Box<d
             assert_eq!(&output[IDENTIFIER_BYTES..used], expected);
             assert_eq!(output[used], 0xaa);
             let saved = output;
-            assert!(file::Message::try_from((id, &expected[..expected.len() - 1])).is_err());
+            assert!(FileMessage::try_from((id, &expected[..expected.len() - 1])).is_err());
             let mut extra = expected.clone();
             extra.push(0);
-            assert!(file::Message::try_from((id, extra.as_slice())).is_err());
+            assert!(FileMessage::try_from((id, extra.as_slice())).is_err());
             let mut small = [0xbb; 5];
             assert!(matches!(
-                file::Encoding {
+                FileEncoding {
                     identifier: id,
                     objects: &[object]
                 }
                 .write(&mut small),
-                Err(file::Error::Buffer { .. })
+                Err(FileError::Buffer { .. })
             ));
             assert_eq!(small, [0xbb; 5]);
-            let bad = file::Object {
+            let bad = FileObject {
                 address: object.address,
                 value: if kind == TypeId::F_SC_NB_1 {
-                    file::Value::CallSelect {
+                    FileValue::CallSelect {
                         file_name: 1,
                         section: 1,
                         qualifier: 1,
                     }
                 } else {
-                    file::Value::QueryLog {
+                    FileValue::QueryLog {
                         file_name: 1,
                         range_start: LogBoundary::from(Full::from([0; 7])),
                         range_stop: LogBoundary::from(Full::from([0; 7])),
@@ -265,12 +274,12 @@ fn file_native_vectors_and_output_denials_keep_every_octet() -> Result<(), Box<d
                 },
             };
             assert!(matches!(
-                file::Encoding {
+                FileEncoding {
                     identifier: id,
                     objects: &[bad]
                 }
                 .write(&mut output),
-                Err(file::Error::Object(_))
+                Err(FileError::Object(_))
             ));
             assert_eq!(output, saved);
         }
@@ -283,7 +292,7 @@ fn file_native_vectors_and_output_denials_keep_every_octet() -> Result<(), Box<d
     assert!(!ReadyQualifier::from(0x83).ready());
     assert!(matches!(
         Length::try_from(0x01000000),
-        Err(file::Error::Length(0x01000000))
+        Err(FileError::Length(0x01000000))
     ));
     Ok(())
 }
@@ -295,25 +304,25 @@ fn segment_byte_budget_borrowing_and_unbounded_archive_edges_are_explicit(
     let id = identity(TypeId::F_SG_NA_1, false, 1)?;
     for length in [0, 1, 7, file::MAX_SEGMENT_BYTES] {
         let bytes = (0..length).map(|v| v as u8).collect::<Vec<_>>();
-        let object = file::Object {
+        let object = FileObject {
             address: Address::MAX,
-            value: file::Value::Segment {
+            value: FileValue::Segment {
                 file_name: 0xffff,
                 section: 0xff,
                 data: &bytes,
             },
         };
         let mut output = [0xab; 256];
-        let used = file::Encoding {
+        let used = FileEncoding {
             identifier: id,
             objects: &[object],
         }
         .write(&mut output)?;
-        let decoded = file::Message::try_from((id, &output[6..used]))?
+        let decoded = FileMessage::try_from((id, &output[6..used]))?
             .into_iter()
             .next()
             .ok_or("segment absent")?;
-        let file::Value::Segment { data, .. } = decoded.value else {
+        let FileValue::Segment { data, .. } = decoded.value else {
             return Err("not a segment".into());
         };
         assert_eq!(data, bytes);
@@ -321,16 +330,16 @@ fn segment_byte_budget_borrowing_and_unbounded_archive_edges_are_explicit(
         assert_eq!(output[used], 0xab);
     }
     let oversized = vec![0u8; file::MAX_SEGMENT_BYTES + 1];
-    let object = file::Object {
+    let object = FileObject {
         address: Address::MAX,
-        value: file::Value::Segment {
+        value: FileValue::Segment {
             file_name: 0,
             section: 0,
             data: &oversized,
         },
     };
     let mut output = [0xab; 256];
-    assert!(file::Encoding {
+    assert!(FileEncoding {
         identifier: id,
         objects: &[object]
     }
@@ -340,21 +349,21 @@ fn segment_byte_budget_borrowing_and_unbounded_archive_edges_are_explicit(
     let id = identity(TypeId::F_SC_NB_1, false, 1)?;
     let open = LogBoundary::from(Full::from([0; 7]));
     assert!(open.time().is_none());
-    let object = file::Object {
+    let object = FileObject {
         address: Address::MAX,
-        value: file::Value::QueryLog {
+        value: FileValue::QueryLog {
             file_name: 0xffff,
             range_start: open,
             range_stop: open,
         },
     };
-    let used = file::Encoding {
+    let used = FileEncoding {
         identifier: id,
         objects: &[object],
     }
     .write(&mut output)?;
     assert_eq!(
-        file::Message::try_from((id, &output[6..used]))?
+        FileMessage::try_from((id, &output[6..used]))?
             .into_iter()
             .collect::<Vec<_>>(),
         vec![object]
@@ -370,7 +379,7 @@ fn security_statistics_and_directory_sequences_cross_complete_address_boundaries
     for sequence in [false, true] {
         let id = identity(TypeId::S_IT_TC_1, sequence, 2)?;
         let objects = [Address::from([0xff, 0xff, 0]), Address::from([0, 0, 1])].map(|address| {
-            security::Object {
+            SecurityObject {
                 address,
                 association_id: 0xbeef,
                 counter: CounterReading::from([0xc7, 0xcf, 0xff, 0xff, 0xff]),
@@ -378,39 +387,39 @@ fn security_statistics_and_directory_sequences_cross_complete_address_boundaries
             }
         });
         let mut output = [0xab; 256];
-        let used = security::Encoding {
+        let used = SecurityEncoding {
             identifier: id,
             objects: &objects,
         }
         .write(&mut output)?;
-        let message = security::Message::try_from((id, &output[6..used]))?;
+        let message = SecurityMessage::try_from((id, &output[6..used]))?;
         assert_eq!(message.identifier(), id);
         assert_eq!(message.into_iter().collect::<Vec<_>>(), objects);
-        assert!(security::Message::try_from((id, &output[6..used - 1])).is_err());
-        let value = file::Value::Directory {
+        assert!(SecurityMessage::try_from((id, &output[6..used - 1])).is_err());
+        let value = FileValue::Directory {
             file_name: 0xffff,
             length: Length::from([0xff; 3]),
             status: Status::from(0xe3),
             creation_time: time,
         };
         let objects = [
-            file::Object {
+            FileObject {
                 address: objects[0].address,
                 value,
             },
-            file::Object {
+            FileObject {
                 address: objects[1].address,
                 value,
             },
         ];
         let dir = identity(TypeId::F_DR_TA_1, sequence, 2)?;
-        let used = file::Encoding {
+        let used = FileEncoding {
             identifier: dir,
             objects: &objects,
         }
         .write(&mut output)?;
         assert_eq!(
-            file::Message::try_from((dir, &output[6..used]))?
+            FileMessage::try_from((dir, &output[6..used]))?
                 .into_iter()
                 .collect::<Vec<_>>(),
             objects
@@ -418,13 +427,13 @@ fn security_statistics_and_directory_sequences_cross_complete_address_boundaries
     }
     let id = identity(TypeId::S_IT_TC_1, true, 2)?;
     let objects = [
-        security::Object {
+        SecurityObject {
             address: Address::MAX,
             association_id: 1,
             counter: CounterReading::from([0; 5]),
             time,
         },
-        security::Object {
+        SecurityObject {
             address: Address::from([0, 0, 0]),
             association_id: 1,
             counter: CounterReading::from([0; 5]),
@@ -432,7 +441,7 @@ fn security_statistics_and_directory_sequences_cross_complete_address_boundaries
         },
     ];
     let mut output = [0xab; 256];
-    assert!(security::Encoding {
+    assert!(SecurityEncoding {
         identifier: id,
         objects: &objects
     }
@@ -454,21 +463,21 @@ fn parameter_qualifier_and_float_payloads_survive_all_original_codes() -> Result
         assert_eq!(qpm.in_operation(), qualifier < 128);
         assert_eq!(u8::from(qpm), qualifier);
         for bits in [0x80000000, 0x7fa01234, 0xffcabcde, 0x7f800000, 0xff800000] {
-            let object = parameter::Object {
+            let object = Object {
                 address: Address::MAX,
-                value: parameter::Value::ShortFloat {
+                value: Value::ShortFloat {
                     bits,
                     qualifier: qpm,
                 },
             };
             let mut output = [0xab; 32];
-            let used = parameter::Encoding {
+            let used = Encoding {
                 identifier: id,
                 objects: &[object],
             }
             .write(&mut output)?;
             assert_eq!(
-                parameter::Message::try_from((id, &output[6..used]))?
+                Message::try_from((id, &output[6..used]))?
                     .into_iter()
                     .collect::<Vec<_>>(),
                 vec![object]
@@ -499,26 +508,26 @@ fn file_and_activation_qualifiers_preserve_the_complete_received_octet(
         assert_eq!(status.transfer_active(), octet >= 128);
 
         let wire = [0xff, 0xff, 0xff, octet];
-        let values = parameter::Message::try_from((activation, wire.as_slice()))?
+        let values = Message::try_from((activation, wire.as_slice()))?
             .into_iter()
             .collect::<Vec<_>>();
         assert_eq!(
             values,
-            [parameter::Object {
+            [Object {
                 address: Address::MAX,
-                value: parameter::Value::Activation(octet),
+                value: Value::Activation(octet),
             }]
         );
         let mut reproduced = [0xa5; 16];
-        let length = parameter::Encoding {
+        let length = Encoding {
             identifier: activation,
             objects: &values,
         }
         .write(&mut reproduced)?;
         assert_eq!(&reproduced[IDENTIFIER_BYTES..length], &wire);
         assert!(matches!(
-            command::Message::try_from((activation, wire.as_slice())),
-            Err(command::Error::Type(TypeId::P_AC_NA_1))
+            CommandMessage::try_from((activation, wire.as_slice())),
+            Err(CommandError::Type(TypeId::P_AC_NA_1))
         ));
     }
     Ok(())

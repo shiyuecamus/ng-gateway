@@ -11,4 +11,8 @@
 pub mod admission;
 pub mod allocation;
 pub mod cancellation;
+pub mod cpu;
 pub mod execution;
+pub mod pulse;
+
+pub mod supervision;

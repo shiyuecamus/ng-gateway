@@ -1,7 +1,9 @@
+use crate::error::NGError;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use std::{
     error::Error as StdError,
-    fmt, io,
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     num::{NonZeroI32, NonZeroU32, NonZeroU64},
     sync::OnceLock,
 };
@@ -12,13 +14,13 @@ use thiserror::Error;
 pub enum NetworkAdmissionError {
     /// The original operation's memory or worker budget was exhausted.
     #[error("native network admission capacity exhausted")]
-    Capacity(#[source] io::Error),
+    Capacity(#[source] IoError),
     /// The original absolute deadline expired.
     #[error("native network operation deadline exceeded")]
-    Deadline(#[source] io::Error),
+    Deadline(#[source] IoError),
     /// The original owner or a required operation interface became unavailable.
     #[error("native network operation unavailable")]
-    Unavailable(#[source] io::Error),
+    Unavailable(#[source] IoError),
 }
 
 /// One exact phase of the three-file AP configuration lifecycle.
@@ -53,14 +55,14 @@ pub struct ApFileFault {
     /// The precise failed operation.
     pub stage: ApFileStage,
     /// Non-OS failures remain distinguishable from an absent errno.
-    pub kind: io::ErrorKind,
+    pub kind: StdErrorKind,
     /// Native errno is nonzero and needs no diagnostic String allocation.
     pub code: Option<NonZeroI32>,
 }
 
 impl ApFileFault {
     /// Preserve a native cause without retaining a new heap-allocated wrapper.
-    pub fn new(file: u8, stage: ApFileStage, error: &io::Error) -> Self {
+    pub fn new(file: u8, stage: ApFileStage, error: &IoError) -> Self {
         Self {
             file,
             stage,
@@ -74,13 +76,13 @@ impl ApFileFault {
 #[derive(Debug)]
 pub struct ApChangeEvidence {
     /// Original input, native I/O or service failure; never replaced by rollback failure.
-    pub primary: crate::error::NGError,
+    pub primary: NGError,
     /// Each file may fail restoration independently; all three are attempted when safe.
     pub restore: [Option<ApFileFault>; 3],
     /// Journal/directory retirement may fail even when all file originals were restored.
     pub metadata: Option<ApFileFault>,
     /// The original service could not be reloaded after confirmed file restoration.
-    pub reload: Option<crate::error::NGError>,
+    pub reload: Option<NGError>,
     /// An unretired intent requires explicit recovery and prohibits automatic replay.
     pub recovery_pending: bool,
 }
@@ -94,7 +96,7 @@ pub struct ApChangeFailure {
 
 impl ApChangeFailure {
     /// Refuse before effects if the original process cannot retain complete failure evidence.
-    pub fn reserve(original: &ByteBudget) -> io::Result<Self> {
+    pub fn reserve(original: &ByteBudget) -> StdResult<Self> {
         Ok(Self {
             evidence: Shared::try_new(original, OnceLock::new)?,
         })
@@ -112,8 +114,8 @@ impl ApChangeFailure {
     }
 }
 
-impl fmt::Display for ApChangeFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ApChangeFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         match self.evidence() {
             Some(value) => write!(output, "AP configuration change failed: {}; restore={:?}; metadata={:?}; reload={:?}; recovery_pending={}", value.primary, value.restore, value.metadata, value.reload, value.recovery_pending),
             None => output.write_str("AP configuration change failure remains unpublished"),
@@ -161,12 +163,12 @@ impl ApServiceUnit {
 }
 
 impl TryFrom<&str> for ApServiceUnit {
-    type Error = io::Error;
+    type Error = IoError;
     fn try_from(name: &str) -> Result<Self, Self::Error> {
         Self::ALL
             .into_iter()
             .find(|unit| unit.name() == name)
-            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+            .ok_or_else(|| StdErrorKind::InvalidData.into())
     }
 }
 
@@ -231,7 +233,7 @@ pub enum ApJobResult {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ApServiceReason {
     /// The original authority or its earlier deadline refused progress.
-    Input(io::ErrorKind),
+    Input(StdErrorKind),
     /// The original operation/accepted cleanup deadline elapsed.
     Deadline,
     /// The bus or service failed without inventing an inactive state.
@@ -253,7 +255,7 @@ pub enum ApServiceReason {
     /// A native preexisting job cannot be claimed by a new operation.
     Busy,
     /// Native filesystem failure retains its exact kind and errno separately.
-    Native(io::ErrorKind),
+    Native(StdErrorKind),
     /// The accepted job completed with a known non-success result.
     Job(ApJobResult),
     /// Known job completion does not match the required unit state.
@@ -329,7 +331,7 @@ pub struct ApServiceFailure {
 
 impl ApServiceFailure {
     /// Refuse before effects if complete primary/cleanup evidence cannot be retained.
-    pub fn reserve(original: &ByteBudget) -> io::Result<Self> {
+    pub fn reserve(original: &ByteBudget) -> StdResult<Self> {
         Ok(Self {
             evidence: Shared::try_new(original, OnceLock::new)?,
         })
@@ -347,8 +349,8 @@ impl ApServiceFailure {
     }
 }
 
-impl fmt::Display for ApServiceFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ApServiceFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         match self.evidence() {
             Some(value) => write!(output, "AP service operation failed: {:?}; cleanup={:?}; subscription={:?}; metadata={:?}; accepted={}, pending={}, recovery_pending={}", value.primary, value.cleanup, value.subscription, value.metadata, value.accepted, value.pending, value.recovery_pending),
             None => output.write_str("AP service operation failure remains unpublished"),
@@ -381,7 +383,7 @@ pub enum ProbeReason {
     /// A persisted intent requires explicit recovery rather than automatic replay.
     PendingRecovery,
     /// The original caller was cancelled or otherwise fenced.
-    Interrupted(std::io::ErrorKind),
+    Interrupted(StdErrorKind),
     /// The original business deadline or accepted cleanup deadline expired.
     Deadline,
     /// A native operation failed; its OS error or child exit code is retained separately.
@@ -504,8 +506,8 @@ pub enum NetworkError {
     WifiForgetFailed { ssid: String, reason: String },
 }
 
-impl From<NetworkError> for crate::error::NGError {
+impl From<NetworkError> for NGError {
     fn from(e: NetworkError) -> Self {
-        crate::error::NGError::Error(e.to_string())
+        NGError::Error(e.to_string())
     }
 }

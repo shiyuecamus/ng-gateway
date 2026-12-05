@@ -1,9 +1,12 @@
 //! Received security statistics are facts, not authentication grants or a security state machine.
 use crate::{
-    asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES},
+    asdu::{
+        Address, Elements, Error as AsduError, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES,
+    },
     information::CounterReading,
     time::Full,
 };
+use std::iter::FusedIterator;
 
 /// Security statistic layout admission is distinct from validating credentials or cryptographic messages.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -11,7 +14,7 @@ pub enum Error {
     #[error("IEC104 type {0:?} is not security statistics")]
     Type(TypeId),
     #[error(transparent)]
-    Asdu(#[from] crate::asdu::Error),
+    Asdu(#[from] AsduError),
     #[error("IEC104 output requires {required} bytes but only {available} are available")]
     Buffer { required: usize, available: usize },
 }
@@ -95,7 +98,7 @@ impl Iterator for Objects<'_> {
     }
 }
 impl ExactSizeIterator for Objects<'_> {}
-impl std::iter::FusedIterator for Objects<'_> {}
+impl FusedIterator for Objects<'_> {}
 
 /// Serialize original native statistics after complete identifier, address and capacity admission.
 pub struct Encoding<'a> {

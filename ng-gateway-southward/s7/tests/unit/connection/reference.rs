@@ -1,17 +1,22 @@
 //! Actual driver against a separately built Snap7 server, not a driver roundtrip.
 
 use super::{Connection, ConnectionConfig};
+use crate::control;
+use ng_gateway_sdk::control::ControlOutcome;
 use ng_proto_s7::{address::Address, planner::ReadStatus, scalar::ReturnCode, value::Value};
 use std::{
+    env::{self, VarError},
     error::Error,
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
+    ptr,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time};
 use tokio_util::sync::CancellationToken;
+use tracing::{subscriber, Level};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -20,16 +25,16 @@ struct Peer {
     child: Child,
     port: u16,
     host: IpAddr,
-    stdout: BufReader<std::process::ChildStdout>,
+    stdout: BufReader<ChildStdout>,
     stopped: bool,
 }
 
 impl Peer {
     fn start() -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let executable = std::env::var("NG_S7_REFERENCE_PEER")?;
-        let host = match std::env::var("NG_S7_PEER_HOST") {
+        let executable = env::var("NG_S7_REFERENCE_PEER")?;
+        let host = match env::var("NG_S7_PEER_HOST") {
             Ok(host) => host.parse()?,
-            Err(std::env::VarError::NotPresent) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Err(VarError::NotPresent) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Err(error) => return Err(error.into()),
         };
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -103,8 +108,8 @@ impl Drop for Peer {
 async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection() -> TestResult {
     let diagnostics = tracing_subscriber::fmt()
         .with_test_writer()
-        .with_max_level(tracing::Level::WARN);
-    let _diagnostics = tracing::subscriber::set_default(diagnostics.finish());
+        .with_max_level(Level::WARN);
+    let _diagnostics = subscriber::set_default(diagnostics.finish());
     let mut peer = Peer::start()?;
     let stream = TcpStream::connect((peer.host, peer.port)).await?;
     let config = Arc::new(ConnectionConfig {
@@ -117,7 +122,7 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
     });
     let (session, owner) = Connection::with_stream(config, stream);
     let owner = owner.spawn();
-    let ready = tokio::time::timeout(Duration::from_secs(5), session.wait_for_active()).await?;
+    let ready = time::timeout(Duration::from_secs(5), session.wait_for_active()).await?;
     if !ready {
         return Err("real Snap7 association did not become active".into());
     }
@@ -176,7 +181,7 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
     assert_eq!(aliases.iter().len(), 21);
     assert_eq!(first.item.value, Some(Value::Word(0x1234)));
     assert!(first.received_at.is_some());
-    assert!(aliases.iter().all(|alias| std::ptr::eq(first, alias)));
+    assert!(aliases.iter().all(|alias| ptr::eq(first, alias)));
     let writes = session.prepare_write_addresses_typed(&[
         (&addresses[0], Value::Word(0xabcd)),
         (&addresses[2], Value::Bit(false)),
@@ -189,8 +194,8 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
         )
         .await;
     assert!(matches!(
-        crate::control::outcome(report)?,
-        ng_gateway_sdk::control::ControlOutcome::ServiceAccepted { .. }
+        control::outcome(report)?,
+        ControlOutcome::ServiceAccepted { .. }
     ));
     let readback = session
         .read_addresses_typed(
@@ -211,11 +216,11 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
         )
         .await;
     assert!(matches!(
-        crate::control::outcome(rejected)?,
-        ng_gateway_sdk::control::ControlOutcome::ProtocolRejected { .. }
+        control::outcome(rejected)?,
+        ControlOutcome::ProtocolRejected { .. }
     ));
     session.shutdown().await;
-    tokio::time::timeout(Duration::from_secs(3), owner).await??;
+    time::timeout(Duration::from_secs(3), owner).await??;
     let output = peer.stop()?;
     let final_memory = output
         .lines()

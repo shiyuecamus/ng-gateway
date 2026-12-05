@@ -6,7 +6,7 @@ use ng_proto_iec61850::nsd::{
         RuleSet, Usage, Violation,
     },
     set::{Limits as SetLimits, NamespaceSet},
-    Document, Error, Kind, Limits, Role,
+    Definition, Document, Error, Kind, Limits, Role,
 };
 use std::{env, error::Error as StdError, fs, path::PathBuf};
 
@@ -35,7 +35,7 @@ fn parse_revision(id: &str, body: &str, revision: char) -> Result<Document, Erro
 fn member<'original>(
     doc: &'original Document,
     name: &str,
-) -> Result<ng_proto_iec61850::nsd::Definition<'original>, Box<dyn StdError>> {
+) -> Result<Definition<'original>, Box<dyn StdError>> {
     doc.definition(Kind::LnClass, "GGIO", None)
         .ok_or("missing class")?
         .children()

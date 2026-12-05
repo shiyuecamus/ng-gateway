@@ -7,9 +7,6 @@ license.workspace = true
 publish.workspace = true
 description = "Bounded northward payload encoding, routing, and mapping for Gateway transports"
 
-[features]
-phase01-observation = []
-
 [dependencies]
 chrono.workspace = true
 jmespath = { version = "0.5.0", features = ["sync"] }

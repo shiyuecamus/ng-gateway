@@ -1,8 +1,8 @@
 //! Explicit adapter conversion; protocol time values never read the gateway clock.
 
 use crate::types::TimeInterpretation;
-use anyhow::Result;
-use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+use anyhow::Result as AnyhowResult;
+use chrono::{DateTime, Datelike, FixedOffset, TimeZone, Timelike, Utc};
 use ng_proto_iec104::time::{Error, Fields, Full, Source};
 
 /// Convert an explicitly provided UTC value to the complete CP56 field layout.
@@ -13,7 +13,7 @@ pub struct EncodeTime {
 }
 
 impl EncodeTime {
-    pub fn encode(self) -> Result<Full, Error> {
+    pub fn encode(self) -> AnyhowResult<Full, Error> {
         let input = self;
         input
             .interpretation
@@ -28,8 +28,7 @@ impl EncodeTime {
                 ..
             } => (century, standard_offset_minutes),
         };
-        let zone =
-            chrono::FixedOffset::east_opt(i32::from(offset) * 60).ok_or(Error::Field("offset"))?;
+        let zone = FixedOffset::east_opt(i32::from(offset) * 60).ok_or(Error::Field("offset"))?;
         let time = input.instant.with_timezone(&zone);
         let year = u8::try_from(time.year() - century).map_err(|_| Error::Field("year"))?;
         Full::try_from(Fields {
@@ -76,7 +75,7 @@ pub fn source_instant(
             },
         ),
     };
-    let zone = chrono::FixedOffset::east_opt(i32::from(offset) * 60)?;
+    let zone = FixedOffset::east_opt(i32::from(offset) * 60)?;
     let calendar = zone
         .with_ymd_and_hms(
             century + i32::from(fields.year),
@@ -99,19 +98,20 @@ pub fn source_instant(
 mod tests {
     use super::{source_instant, EncodeTime};
     use crate::types::TimeInterpretation;
-    use chrono::{TimeZone, Utc};
+    use anyhow::Result as AnyhowResult;
+    use chrono::{Duration, TimeZone, Utc};
     use ng_proto_iec104::time::{Error, Full, Source};
 
     /// Raw calendars do not become absolute time until century and seasonal offset are explicit.
     #[test]
     fn explicit_interpretation_preserves_unknown_and_round_trips_exact_source_time(
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         let raw = Full::try_from(&[0xd2, 0x04, 18, 3, 5, 6, 26][..])?;
         let expected = Utc
             .with_ymd_and_hms(2026, 6, 5, 3, 18, 1)
             .single()
             .ok_or_else(|| anyhow::anyhow!("fixture date"))?
-            + chrono::Duration::milliseconds(234);
+            + Duration::milliseconds(234);
         assert_eq!(source_instant(Source::Full(raw), None), None);
         assert_eq!(
             source_instant(
@@ -155,7 +155,7 @@ mod tests {
                     summer_offset_minutes: Some(120)
                 })
             ),
-            Some(expected - chrono::Duration::hours(2))
+            Some(expected - Duration::hours(2))
         );
         let impossible = Full::try_from(&[0, 0, 0, 0, 31, 2, 26][..])?;
         assert_eq!(

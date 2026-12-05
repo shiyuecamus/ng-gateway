@@ -1,8 +1,14 @@
 //! Complete prepared-source publication into one retained native capture generation.
 
-use super::{capture::Opener, group, prepared::Prepared, receiver, runtime::Runtime};
+use super::{capture::Opener, prepared::Prepared, runtime::Runtime};
 use crate::{
-    config::config_error,
+    association,
+    config::{config_error, PathStep},
+    connector,
+    goose::{
+        group::{Context as GroupContext, Input, Sources},
+        receiver::PointBinding,
+    },
     model::{Device, GooseChannel, GoosePoint},
 };
 use ng_gateway_models::{
@@ -24,16 +30,18 @@ use ng_gateway_sdk::{
             SouthwardTransportMeter,
         },
         types::Status,
-        CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        CollectItem, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::{
         protocol::{Connector, RunOutcome, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+use preparation::{Context, Prepared as PreparationPrepared};
 
 use std::{
     collections::{HashMap, HashSet},
+    iter, mem,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -87,7 +95,7 @@ struct Binding {
 /// Sources and their physical opener retain their owners through shutdown and dropped waiters.
 pub struct GooseConnector {
     channel: Arc<GooseChannel>,
-    prepared: preparation::Prepared,
+    prepared: PreparationPrepared,
     bindings: Vec<Vec<Binding>>,
     ingress: Arc<dyn SampleIngress>,
     samples: ByteBudget,
@@ -108,7 +116,7 @@ impl GooseConnector {
             .ok_or_else(|| config_error("GOOSE requires actual host-compiled source resources"))
     }
 
-    fn inputs(&self) -> DriverResult<Vec<group::Input>> {
+    fn inputs(&self) -> DriverResult<Vec<Input>> {
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(self.bindings.len()).map_err(|_| {
             DriverError::ResourceExhausted {
@@ -124,7 +132,7 @@ impl GooseConnector {
                 }
             })?;
             for binding in bindings {
-                points.push(receiver::PointBinding {
+                points.push(PointBinding {
                     device: Arc::clone(&binding.device),
                     point: Arc::clone(&binding.point) as Arc<dyn RuntimePoint>,
                     value: binding.point.config.value.native(),
@@ -142,7 +150,7 @@ impl GooseConnector {
                         .map(|field| field.native()),
                 });
             }
-            inputs.push(group::Input {
+            inputs.push(Input {
                 id: Arc::from(source.id.as_str()),
                 model: self.prepared()?.wire(index)?.into_receiver(
                     source.policy(&self.channel.config.limits),
@@ -161,18 +169,14 @@ impl Connector for GooseConnector {
     type Handle = Handle;
     type Session = GooseSession;
 
-    fn preparation_bytes(
-        channel: &dyn ng_gateway_sdk::southward::RuntimeChannel,
-    ) -> DriverResult<usize> {
+    fn preparation_bytes(channel: &dyn RuntimeChannel) -> DriverResult<usize> {
         let channel = channel
             .downcast_ref::<GooseChannel>()
             .ok_or_else(|| config_error("foreign GOOSE preparation channel"))?;
         channel.config.validate(channel.collection_type)?;
         Prepared::envelope(&channel.config)
     }
-    async fn prepare_configuration(
-        context: preparation::Context,
-    ) -> DriverResult<Option<Arc<dyn Resources>>> {
+    async fn prepare_configuration(context: Context) -> DriverResult<Option<Arc<dyn Resources>>> {
         Prepared::load(context).await.map(Some)
     }
 
@@ -211,13 +215,12 @@ impl Connector for GooseConnector {
                     .ok_or_else(|| config_error("GOOSE point catalog exceeds its policy"))
             })?;
         let descriptors = point_count
-            .checked_mul(2 * std::mem::size_of::<Binding>() + 512)
+            .checked_mul(2 * mem::size_of::<Binding>() + 512)
             .and_then(|bytes| {
-                bytes.checked_add(context.devices.len() * (std::mem::size_of::<Device>() + 256))
+                bytes.checked_add(context.devices.len() * (mem::size_of::<Device>() + 256))
             })
             .and_then(|bytes| {
-                bytes
-                    .checked_add(channel.config.sources.len() * std::mem::size_of::<Vec<Binding>>())
+                bytes.checked_add(channel.config.sources.len() * mem::size_of::<Vec<Binding>>())
             })
             .filter(|bytes| *bytes <= channel.config.limits.max_group_model_bytes)
             .ok_or_else(|| DriverError::ResourceExhausted {
@@ -226,17 +229,15 @@ impl Connector for GooseConnector {
         let mut staging = descriptors;
         for point in context.points_by_device.values().flatten() {
             if let Some(point) = point.downcast_ref::<GoosePoint>() {
-                for field in std::iter::once(&point.config.value)
+                for field in iter::once(&point.config.value)
                     .chain(point.config.quality.as_ref())
                     .chain(point.config.time.as_ref())
                 {
                     staging = staging
-                        .checked_add(
-                            field.path.capacity() * std::mem::size_of::<crate::config::PathStep>(),
-                        )
+                        .checked_add(field.path.capacity() * mem::size_of::<PathStep>())
                         .ok_or_else(|| config_error("GOOSE point selector capacity overflow"))?;
                     for step in &field.path {
-                        if let crate::config::PathStep::Component(name) = step {
+                        if let PathStep::Component(name) = step {
                             staging = staging.checked_add(name.capacity()).ok_or_else(|| {
                                 config_error("GOOSE point selector name overflow")
                             })?;
@@ -349,7 +350,7 @@ impl Connector for GooseConnector {
             _memory: memory,
         };
         // Construction validates complete projection/routing without consulting inactive ingress.
-        group::Sources::validate_models(
+        Sources::validate_models(
             result.inputs()?,
             result.channel.id,
             &result.ethernet,
@@ -369,10 +370,7 @@ impl Connector for GooseConnector {
                 reason: "GOOSE connection cleanup remains retained".into(),
             });
         }
-        let generation = self
-            .ingress
-            .generation()
-            .map_err(crate::association::error)?;
+        let generation = self.ingress.generation().map_err(association::error)?;
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(
                 self.channel.connection_policy.connect_timeout_ms,
@@ -389,9 +387,9 @@ impl Connector for GooseConnector {
                 deadline.into(),
             )
             .await?;
-        let sources = group::Sources::new(
+        let sources = Sources::new(
             inputs,
-            group::Context {
+            GroupContext {
                 channel_id: self.channel.id,
                 generation,
                 clock_origin: capture.clock_origin(),
@@ -440,7 +438,7 @@ impl Connector for GooseConnector {
         })
     }
     fn classify_error(&self, _: FailurePhase, error: &DriverError) -> FailureKind {
-        crate::connector::failure_kind(error)
+        connector::failure_kind(error)
     }
     async fn shutdown(&self) -> DriverResult<()> {
         let mut retiring = self.retiring.lock().await;

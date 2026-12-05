@@ -26,7 +26,7 @@ use rumqttc::{
     AsyncClient, Event, EventLoop, MqttOptions, Packet, PublishOptions, PublishResult, QoS,
     SubscribeFilter,
 };
-use std::sync::Arc;
+use std::{fmt::Display, str, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 /// Declaration order destroys both native roots before framed work capacity.
@@ -182,7 +182,7 @@ impl ProvisionAttempt {
                     if let Event::Incoming(Packet::Publish(message))=event.map_err(poll_error)? {
                         if message.topic!=Topics::device_provision_response() {return Err(NorthwardError::InvalidMessageFormat {reason:"unexpected provision response topic".into()});}
                         if response.is_some() {return Err(NorthwardError::InvalidMessageFormat {reason:"duplicate provision response".into()});}
-                        let topic=std::str::from_utf8(&message.topic).map_err(|_|NorthwardError::InvalidMessageFormat {reason:"invalid provision topic encoding".into()})?;
+                        let topic=str::from_utf8(&message.topic).map_err(|_|NorthwardError::InvalidMessageFormat {reason:"invalid provision topic encoding".into()})?;
                         let context=MessageInput::reserve(&self.original,topic,&message.payload,self.config.communication.max_incoming_packet_bytes)?;
                         let parsed=serde_json::from_slice::<ProvisionResponse>(&message.payload).map_err(|_|NorthwardError::DeserializationError {reason:"invalid provision response JSON".into()})?;
                         response=Some(BackingOwner::new(parsed,context));
@@ -193,7 +193,7 @@ impl ProvisionAttempt {
     }
 }
 
-fn mqtt_error(error: impl std::fmt::Display) -> NorthwardError {
+fn mqtt_error(error: impl Display) -> NorthwardError {
     NorthwardError::MqttError {
         reason: error.to_string(),
     }

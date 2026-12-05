@@ -1,3 +1,6 @@
+use crate::journal::Input;
+use tokio::time;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 #[path = "common/control.rs"]
@@ -9,7 +12,7 @@ use journal::Journal;
 use common::{build_init_context, build_test_topology, init_tracing, CapturingIngress};
 use control::build_test_actions;
 use dnp3::{
-    app::{control::CommandStatus, NullListener},
+    app::{self, control::CommandStatus, NullListener},
     link::{EndpointAddress, LinkErrorMode},
     outstation::{
         database::EventBufferConfig, DefaultControlHandler, OutstationApplication,
@@ -24,6 +27,7 @@ use ng_driver_dnp3::{
 use ng_gateway_models::control::{binding::PhysicalAuthorityId, phase::ControlSendPhase};
 use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlOutcome},
+    ingress::SampleIngress,
     southward::{
         supervised::SupervisedDriver,
         validation::{ActionInputLimits, ActionInputs},
@@ -48,7 +52,7 @@ impl OutstationInformation for Information {}
 
 #[tokio::test]
 async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestResult {
-    let control_input = journal::Input::new().expect("original input/context receiving fixture");
+    let control_input = Input::new().expect("original input/context receiving fixture");
     init_tracing();
     let mut server =
         Server::new_tcp_server(LinkErrorMode::Close, SocketAddr::from(([127, 0, 0, 1], 0)));
@@ -86,21 +90,20 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
         .clone();
     parameter.control_mode = Some(Dnp3ControlMode::DirectOperate);
     direct_action.input_parameters[0] = Arc::new(parameter);
-    let ingress: Arc<dyn ng_gateway_sdk::ingress::SampleIngress> =
-        Arc::new(CapturingIngress::new());
+    let ingress: Arc<dyn SampleIngress> = Arc::new(CapturingIngress::new());
     let (ctx, device, _) = build_init_context(channel, device, points, ingress);
     let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = Dnp3Connector::new(ctx).await?;
     let (supervisor, _) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::none(),
+        Span::none(),
         Some(supervisor_ingress),
     );
     let driver = SupervisedDriver::new(supervisor);
     driver.start().await?;
     let mut connection = driver.subscribe_connection_state();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    time::timeout(Duration::from_secs(10), async {
         while !connection.borrow().phase.is_connected() {
             connection
                 .changed()
@@ -183,10 +186,10 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
     driver.stop().await?;
     drop(outstation);
     drop(server_handle);
-    tokio::time::timeout(Duration::from_secs(5), outstation_task).await??;
+    time::timeout(Duration::from_secs(5), outstation_task).await??;
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), server_task).await??,
-        dnp3::app::Shutdown
+        time::timeout(Duration::from_secs(5), server_task).await??,
+        app::Shutdown
     ));
     Ok(())
 }

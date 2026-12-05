@@ -1,12 +1,13 @@
 //! Host registration of immutable, process-resident southward artifacts.
 
+use crate::native_operation::ComponentBackend;
 use dashmap::{mapref::entry::Entry, DashMap};
+use log_control::LogControlRuntime;
 use ng_gateway_common::log::{control as log_control, driver::create_sink};
 use ng_gateway_domain::{
     domain::{
         driver::DriverArtifactIdentity,
         native_artifact::{DriverProbeInfo, NativeImageError, PluginKind},
-        system_settings::LogLevel,
     },
     enums::common::SourceType,
 };
@@ -17,13 +18,12 @@ use ng_gateway_native::{
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
 };
 use ng_gateway_runtime::allocation::Shared;
-#[cfg(test)]
-use ng_gateway_sdk::southward::DriverFactory;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ffi::abi::NG_STATUS_OK,
+    southward::DriverFactory,
 };
-use std::{num::NonZeroU32, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 use tokio::runtime::Handle;
 
 type SetMaxLevel = unsafe extern "C" fn(u8) -> u32;
@@ -32,14 +32,22 @@ type SetMaxLevel = unsafe extern "C" fn(u8) -> u32;
 pub struct SouthwardRegistration {
     pub(super) factory: RegisteredFactory,
     identity: DriverArtifactIdentity,
+    /// Display name supplied by the same verified image as the factory.
+    pub(super) display_name: String,
     set_max_level: SetMaxLevel,
 }
 
 #[derive(Clone)]
-pub(super) enum RegisteredFactory {
-    Native(Shared<NativeRegistration>),
-    #[cfg(test)]
-    Linked(Shared<dyn DriverFactory>),
+pub(super) struct RegisteredFactory(
+    ComponentBackend<Shared<NativeRegistration>, Shared<dyn DriverFactory>>,
+);
+
+impl RegisteredFactory {
+    pub(super) fn backend(
+        &self,
+    ) -> ComponentBackend<&Shared<NativeRegistration>, &Shared<dyn DriverFactory>> {
+        self.0.as_ref()
+    }
 }
 
 pub(super) struct NativeRegistration {
@@ -63,7 +71,8 @@ impl SouthwardRegistration {
             0
         }
         Arc::new(Self {
-            factory: RegisteredFactory::Linked(factory),
+            factory: RegisteredFactory(ComponentBackend::Fixture(factory)),
+            display_name: "Fixture driver".into(),
             identity,
             set_max_level: fixture_level,
         })
@@ -76,6 +85,7 @@ pub type SouthwardRegistry = Arc<DashMap<i32, Arc<SouthwardRegistration>>>;
 /// Bounded native registration service sharing the host process image owner.
 #[derive(Clone)]
 pub struct SouthwardLoader {
+    logging: Arc<LogControlRuntime>,
     registry: SouthwardRegistry,
     images: Arc<NativeImageRegistry>,
     host_runtime: Handle,
@@ -86,8 +96,10 @@ impl SouthwardLoader {
         registry: SouthwardRegistry,
         images: Arc<NativeImageRegistry>,
         host_runtime: Handle,
+        logging: Arc<LogControlRuntime>,
     ) -> Self {
         Self {
+            logging,
             registry,
             images,
             host_runtime,
@@ -142,6 +154,7 @@ impl SouthwardLoader {
         let registry = Arc::clone(&self.registry);
         let images = Arc::clone(&self.images);
         let host_runtime = self.host_runtime.clone();
+        let logging = Arc::clone(&self.logging);
         self.images
             .with_image(path, Some(expected_image), move |image| {
                 let publication_guard = publication;
@@ -168,23 +181,15 @@ impl SouthwardLoader {
                     ));
                 }
                 let registration = images.initialize(
-                    image.as_ref(),
+                    &image,
                     PluginKind::Southward,
                     source,
                     driver_id,
-                    |mapped, resources| {
-                        let workers = u32::try_from(images.worker_threads().get())
-                            .ok()
-                            .and_then(NonZeroU32::new)
-                            .ok_or_else(|| {
-                                NativeImageError::Initialization(
-                                    "southward worker count is not representable by the native ABI"
-                                        .into(),
-                                )
-                            })?;
-                        let callbacks = mapped.log_callbacks(PluginKind::Southward, source)?;
+                    |grant, resources| {
+                        let callbacks = grant.log_callbacks()?;
                         let set_max_level = callbacks.set_max_level;
                         let context = create_sink(
+                            &logging,
                             driver_id,
                             probe.driver_type.clone(),
                             images.allocation_budget(),
@@ -200,22 +205,12 @@ impl SouthwardLoader {
                         }
                         let budget = HostBudgetProvider::new(images.allocation_budget())
                             .map_err(|error| NativeImageError::Resource(error.kind()))?;
-                        let factory = NativeFactory::create(
-                            Arc::clone(&image),
-                            PluginKind::Southward,
-                            source,
-                            &budget,
-                            workers,
-                            cfg!(debug_assertions),
-                        )
-                        .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                        let factory = NativeFactory::create(grant, &budget, cfg!(debug_assertions))
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
                         let capabilities = factory
                             .capability_manifest()
                             .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
-                        let desired = log_control::global()
-                            .map_or(u8::from(LogLevel::Info), |runtime| {
-                                runtime.overrides().effective_global_level().into()
-                            });
+                        let desired = u8::from(logging.overrides().effective_global_level());
                         if unsafe { set_max_level(desired) } != 0 {
                             return Err(NativeImageError::Initialization(
                                 "driver rejected its initial log level".into(),
@@ -229,8 +224,9 @@ impl SouthwardLoader {
                             })
                             .map_err(|error| NativeImageError::Resource(error.kind()))?;
                         Ok(SouthwardRegistration {
-                            factory: RegisteredFactory::Native(factory),
+                            factory: RegisteredFactory(ComponentBackend::Native(factory)),
                             identity: identity.clone(),
+                            display_name: probe.name.clone(),
                             set_max_level,
                         })
                     },
@@ -255,5 +251,10 @@ impl SouthwardLoader {
 }
 
 fn load_error(error: NativeImageError) -> DriverError {
-    DriverError::LoadError(error.to_string())
+    match error {
+        NativeImageError::RuntimeSlots { .. } => DriverError::ResourceExhausted {
+            resource: error.to_string(),
+        },
+        other => DriverError::LoadError(other.to_string()),
+    }
 }

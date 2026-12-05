@@ -3,6 +3,7 @@ use crate::{
     domain::resource_quota::southward_retained_state::SouthwardRetainedStateQuotaSnapshot,
     error::NGError,
 };
+use ng_gateway_sdk::{error::DriverError, retry::RetryPolicy};
 use serde::{Deserialize, Serialize};
 use tracing::Level as TracingLevel;
 use validator::{Validate, ValidationError};
@@ -531,10 +532,7 @@ pub struct PatchRetryPolicyRequest {
 
 impl PatchRetryPolicyRequest {
     /// Merge and validate the complete runtime policy before changing any setting.
-    pub fn apply_to(
-        &self,
-        mut current: ng_gateway_sdk::retry::RetryPolicy,
-    ) -> Result<ng_gateway_sdk::retry::RetryPolicy, ng_gateway_sdk::error::DriverError> {
+    pub fn apply_to(&self, mut current: RetryPolicy) -> Result<RetryPolicy, DriverError> {
         if let Some(value) = self.max_attempts {
             current.max_attempts = value;
         }
@@ -563,7 +561,7 @@ impl PatchRetryPolicyRequest {
         .flatten()
         .any(|value| i64::try_from(value).is_err())
         {
-            return Err(ng_gateway_sdk::error::DriverError::ConfigurationError(
+            return Err(DriverError::ConfigurationError(
                 "Collector retry durations must fit the persisted TOML integer range".into(),
             ));
         }

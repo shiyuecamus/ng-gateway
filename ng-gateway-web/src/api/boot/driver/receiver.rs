@@ -10,7 +10,7 @@ use ng_gateway_contracts::management::driver::{DriverPageRecord, DriverPageView}
 use ng_gateway_domain::{
     domain::driver::DriverInfo, ports::driver_read::DriverRows, web::input::RequestInput,
 };
-use std::{io, ops::ControlFlow};
+use std::{convert, io::ErrorKind as StdErrorKind, ops::ControlFlow};
 
 fn capacity(_: Failure) -> WebError {
     WebError::TooManyRequests
@@ -37,7 +37,7 @@ fn records<T>(
             ControlFlow::Continue(())
         });
         if domain_error.is_some() {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         Ok((records, scope.into_credit()))
     });
@@ -49,7 +49,7 @@ pub(super) fn receive_list(
     snapshot: &dyn DriverRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<Vec<DriverInfo>>>> {
-    match records(snapshot, &input, std::convert::identity) {
+    match records(snapshot, &input, convert::identity) {
         Ok(rows) => rows.map(|rows| Ok(WebResponse::ok(rows))),
         Err(error) => input.map(|()| Err(error)),
     }
@@ -100,7 +100,7 @@ pub(super) fn receive_detail(
     snapshot: &dyn DriverRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<DriverInfo>>> {
-    match records(snapshot, &input, std::convert::identity) {
+    match records(snapshot, &input, convert::identity) {
         Ok(rows) => rows.map(|mut rows| {
             if rows.len() != 1 {
                 return Err(WebError::InternalError(

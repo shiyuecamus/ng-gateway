@@ -1,6 +1,10 @@
 //! Source preflight uses admitted immutable graphs; profile/runtime authority stays separate.
 
 use super::view::PageBudget;
+use crate::engineering::{
+    capture,
+    namespace::{Input as NamespaceInput, Planner as NamespacePlanner},
+};
 use ng_engineering_iec61850::{Applicability, ApplicabilityInput};
 use ng_gateway_domain::{
     domain::{
@@ -14,40 +18,31 @@ use ng_gateway_domain::{
     error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
+use ng_gateway_sdk::{engineering::CapturedDeclarationProvenance, error::DriverError};
 use ng_proto_iec61850::{
     engineering::{
-        subscription::{Limits, Plan, Selection},
+        comparison::Status,
+        subscription::{Limits, Plan, Relationship, Selection},
         GooseSecurity, MmsScalar, Model,
     },
     error::ProtocolError,
     mms::model::{Limits as TypeLimits, Shape},
+    nsd::Document,
 };
 use std::mem::size_of;
 
 /// One canonical protocol relationship conversion serves selected and complete source types.
-pub(super) struct RelationshipEvidence(
-    pub ng_proto_iec61850::engineering::subscription::Relationship,
-);
+pub(super) struct RelationshipEvidence(pub Relationship);
 
 impl From<RelationshipEvidence> for TypeRelationship {
     fn from(value: RelationshipEvidence) -> Self {
         Self {
             status: match value.0.status {
-                ng_proto_iec61850::engineering::comparison::Status::Agreement => {
-                    ComparisonStatus::Agreement
-                }
-                ng_proto_iec61850::engineering::comparison::Status::Conflict => {
-                    ComparisonStatus::Conflict
-                }
-                ng_proto_iec61850::engineering::comparison::Status::DeclaredOnly => {
-                    ComparisonStatus::DeclaredOnly
-                }
-                ng_proto_iec61850::engineering::comparison::Status::ObservedOnly => {
-                    ComparisonStatus::ObservedOnly
-                }
-                ng_proto_iec61850::engineering::comparison::Status::Unknown => {
-                    ComparisonStatus::Unknown
-                }
+                Status::Agreement => ComparisonStatus::Agreement,
+                Status::Conflict => ComparisonStatus::Conflict,
+                Status::DeclaredOnly => ComparisonStatus::DeclaredOnly,
+                Status::ObservedOnly => ComparisonStatus::ObservedOnly,
+                Status::Unknown => ComparisonStatus::Unknown,
             },
             checked: value.0.checked,
             unknown: value.0.unknown,
@@ -73,7 +68,7 @@ pub(super) struct Input<'a> {
 
 /// An original graph and durable provenance must agree before namespace compilation.
 pub(super) struct NamespaceOriginal<'a> {
-    pub model: &'a ng_proto_iec61850::nsd::Document,
+    pub model: &'a Document,
     pub info: &'a AssetInfo,
 }
 
@@ -166,9 +161,9 @@ impl<'a> Planner<'a> {
             .captured_declarations
             .validate(*channel_id, *configuration_revision)
             .map_err(|_| EngineeringError::Integrity("GOOSE captured declaration identity"))?;
-        if ng_gateway_sdk::engineering::CapturedDeclarationProvenance::try_from(
-            super::capture::DeclarationFacts(&input.captured_declarations),
-        )? != *declarations
+        if CapturedDeclarationProvenance::try_from(capture::DeclarationFacts(
+            &input.captured_declarations,
+        ))? != *declarations
         {
             return Err(EngineeringError::Integrity(
                 "GOOSE captured declaration digest",
@@ -242,21 +237,19 @@ impl<'a> Planner<'a> {
                     checkpoint: &mut || {
                         checkpoint().map_err(|error| {
                             interruption = Some(protocol_error(error));
-                            ng_gateway_sdk::error::DriverError::ServiceUnavailable
+                            DriverError::ServiceUnavailable
                         })
                     },
                 })
                 .map_err(|error| {
-                    interruption.take().unwrap_or_else(|| {
-                        match ng_gateway_sdk::error::DriverError::from(error) {
-                            ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
-                                EngineeringError::Capacity(
-                                    "GOOSE preflight documentary applicability",
-                                )
-                            }
+                    interruption
+                        .take()
+                        .unwrap_or_else(|| match DriverError::from(error) {
+                            DriverError::ResourceExhausted { .. } => EngineeringError::Capacity(
+                                "GOOSE preflight documentary applicability",
+                            ),
                             error => invalid(&error.to_string()),
-                        }
-                    })
+                        })
                 })?;
                 applicability_bytes = applicability.reserved_bytes();
                 applicability_work = applicability.work_used();
@@ -304,8 +297,8 @@ impl<'a> Planner<'a> {
         let mut budget = PageBudget::new(self.settings.max_source_bytes);
         budget.charge(documentary_charge)?;
         budget.charge(applicability_bytes)?;
-        let namespaces = super::namespace::Planner::new(self.settings).compile(
-            super::namespace::Input {
+        let namespaces = NamespacePlanner::new(self.settings).compile(
+            NamespaceInput {
                 captured_declarations: &input.captured_declarations,
                 declaration,
                 observation,
@@ -354,11 +347,7 @@ impl<'a> Planner<'a> {
             .enumerate()
         {
             checkpoint().map_err(protocol_error)?;
-            if !matches!(
-                relationship.status,
-                ng_proto_iec61850::engineering::comparison::Status::Agreement
-                    | ng_proto_iec61850::engineering::comparison::Status::Unknown
-            ) {
+            if !matches!(relationship.status, Status::Agreement | Status::Unknown) {
                 return Err(EngineeringError::Integrity(
                     "conflicting or absent compiled source type relationship",
                 ));

@@ -46,6 +46,7 @@
 //! at `WARN` (≤ `warn_days`) or `ERROR` (≤ 3 days, or already expired).
 
 use crate::protocol::EndpointAddr;
+use base64::{display::Base64Display, engine::general_purpose};
 use chrono::{DateTime, Utc};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -56,16 +57,18 @@ use ng_gateway_sdk::{
 use opcua_crypto::{CertificateStore, X509Data, X509};
 use opcua_types::{
     admission::{DecodeScope, Decoded},
-    ApplicationDescription, ApplicationType, LocalizedText, UAString,
+    ApplicationDescription, ApplicationType, EncodingResult, Error as OpcuaTypesError,
+    LocalizedText, StatusCode, UAString,
 };
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    fs,
+    fs::{self, Permissions},
+    io::ErrorKind as StdErrorKind,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
-    str::FromStr,
+    str::{self as std_str, FromStr},
     time::Duration,
 };
 use tokio::time::{interval, MissedTickBehavior};
@@ -133,7 +136,7 @@ pub fn read_public_certificate(
     let der_base64 = scope
         .format(format_args!(
             "{}",
-            base64::display::Base64Display::new(der, &base64::engine::general_purpose::STANDARD,)
+            Base64Display::new(der, &general_purpose::STANDARD,)
         ))
         .map_err(certificate_read_error)?;
     let mut digest_text = [0u8; 64];
@@ -143,7 +146,7 @@ pub fn read_public_certificate(
         }
     })?;
     let digest_text =
-        std::str::from_utf8(&digest_text).map_err(|error| NorthwardError::RuntimeError {
+        std_str::from_utf8(&digest_text).map_err(|error| NorthwardError::RuntimeError {
             reason: error.to_string(),
         })?;
     let sha256_hex = scope
@@ -160,12 +163,13 @@ pub fn read_public_certificate(
 }
 
 /// Resource failure remains distinct from invalid or unavailable public material.
-fn certificate_read_error(error: opcua_types::Error) -> NorthwardError {
+fn certificate_read_error(error: OpcuaTypesError) -> NorthwardError {
     match error.status() {
-        opcua_types::StatusCode::BadEncodingLimitsExceeded
-        | opcua_types::StatusCode::BadOutOfMemory => NorthwardError::ResourceExhausted {
-            resource: "OPC UA public certificate work".into(),
-        },
+        StatusCode::BadEncodingLimitsExceeded | StatusCode::BadOutOfMemory => {
+            NorthwardError::ResourceExhausted {
+                resource: "OPC UA public certificate work".into(),
+            }
+        }
         _ => NorthwardError::ConfigurationError {
             message: format!("server certificate cannot be read: {error}"),
         },
@@ -280,7 +284,7 @@ impl CertSummary {
         &self,
         scope: &DecodeScope,
         warn_days: u32,
-    ) -> opcua_types::EncodingResult<OpcuaServerCertSummary> {
+    ) -> EncodingResult<OpcuaServerCertSummary> {
         let mut san_hostnames = scope.vector::<String>(self.san_hostnames.len())?;
         for name in &self.san_hostnames {
             san_hostnames.push(scope.format(format_args!("{name}"))?);
@@ -459,7 +463,7 @@ pub fn reconcile(
 
     if !cert_path.exists() && !pkey_path.exists() {
         return match fs::symlink_metadata(&intent_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 Ok(ReconcileDecision::GenerateFirst)
             }
             Ok(_) => Err(NorthwardError::ConfigurationError {
@@ -607,7 +611,7 @@ fn generate_and_persist(
 
     #[cfg(unix)]
     {
-        fs::set_permissions(&pkey_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        fs::set_permissions(&pkey_path, Permissions::from_mode(0o600)).map_err(|error| {
             NorthwardError::ConfigurationError {
                 message: format!("cannot restrict OPC UA private key: {error}"),
             }
@@ -739,10 +743,11 @@ pub fn prepare_for_runtime(
             DecodeScope::new(budget),
         )
         .map_err(|error| match error.status() {
-            opcua_types::StatusCode::BadEncodingLimitsExceeded
-            | opcua_types::StatusCode::BadOutOfMemory => NorthwardError::ResourceExhausted {
-                resource: "OPC UA server private-key work".into(),
-            },
+            StatusCode::BadEncodingLimitsExceeded | StatusCode::BadOutOfMemory => {
+                NorthwardError::ResourceExhausted {
+                    resource: "OPC UA server private-key work".into(),
+                }
+            }
             _ => NorthwardError::ConfigurationError {
                 message: format!("server private key cannot be read: {error}"),
             },
@@ -786,7 +791,7 @@ fn protect_private_directory(path: &Path) -> NorthwardResult<()> {
     }
     #[cfg(unix)]
     {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        fs::set_permissions(path, Permissions::from_mode(0o700)).map_err(|error| {
             NorthwardError::ConfigurationError {
                 message: format!("cannot restrict PKI directory {}: {error}", path.display()),
             }
@@ -799,7 +804,7 @@ fn protect_private_directory(path: &Path) -> NorthwardResult<()> {
 pub fn load_cert(pki_dir: &Path, budget: &ByteBudget) -> NorthwardResult<Option<X509>> {
     let path = pki_dir.join(CERT_REL_PATH);
     match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(NorthwardError::ConfigurationError {
                 message: format!("certificate cannot be inspected: {error}"),
@@ -1002,11 +1007,18 @@ fn inspect_and_emit(
 mod tests {
     use super::*;
     use crate::protocol::parse_advertised_endpoint;
+    use ::base64::engine::general_purpose;
+    use ::chrono::Duration;
     use base64::Engine as _;
+    use opcua_types::ContextOwned;
     use std::{
+        env,
+        error::Error as StdError,
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
+    #[cfg(unix)]
+    use std::{fs as std_fs, process::Command};
 
     /// Public DER profile limit exercised through the canonical native store reader.
     const MAX_DER_BYTES: usize = 64 * 1024;
@@ -1015,7 +1027,7 @@ mod tests {
         {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1030,7 +1042,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("ng-opcua-pki-{label}-{nanos}-{seq}"));
+        let p = env::temp_dir().join(format!("ng-opcua-pki-{label}-{nanos}-{seq}"));
         fs::create_dir_all(&p).unwrap();
         p
     }
@@ -1138,7 +1150,7 @@ mod tests {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1156,11 +1168,11 @@ mod tests {
 
     #[test]
     fn on_disk_certificate_rejects_trailing_data_and_oversized_files(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1187,7 +1199,7 @@ mod tests {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1215,7 +1227,7 @@ mod tests {
 
     #[test]
     fn existing_mismatched_key_is_refused_without_rewriting_identity_and_can_recover(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
         let budget = fixture_budget();
@@ -1279,7 +1291,7 @@ mod tests {
 
     #[test]
     fn missing_pair_with_retained_witness_never_generates_a_new_identity(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
         let budget = fixture_budget();
         let intent = CertIntent::new(
@@ -1321,11 +1333,11 @@ mod tests {
 
     #[test]
     fn restart_never_rotates_a_customer_trusted_identity_on_warning_or_partial_disk_state(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1374,11 +1386,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn generated_private_key_and_store_are_owner_only() -> Result<(), Box<dyn std::error::Error>> {
+    fn generated_private_key_and_store_are_owner_only() -> Result<(), Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1414,7 +1426,7 @@ mod tests {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1449,40 +1461,25 @@ mod tests {
     #[test]
     fn expiry_under_one_day_ago_is_already_expired() {
         let now = Utc::now();
+        assert_eq!(days_until_expiry(now - Duration::seconds(1), now), -1);
+        assert_eq!(days_until_expiry(now + Duration::hours(1), now), 0);
         assert_eq!(
-            days_until_expiry(now - chrono::Duration::seconds(1), now),
-            -1
-        );
-        assert_eq!(days_until_expiry(now + chrono::Duration::hours(1), now), 0);
-        assert_eq!(
-            health_at(
-                now + chrono::Duration::hours(1),
-                now + chrono::Duration::days(2),
-                now,
-                30
-            )
-            .1,
+            health_at(now + Duration::hours(1), now + Duration::days(2), now, 30).1,
             "not_yet_valid"
         );
         assert_eq!(
-            health_at(
-                now - chrono::Duration::days(2),
-                now - chrono::Duration::seconds(1),
-                now,
-                30
-            )
-            .1,
+            health_at(now - Duration::days(2), now - Duration::seconds(1), now, 30).1,
             "expired"
         );
     }
 
     #[test]
     fn public_export_matches_active_certificate_and_rejects_disk_replacement(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -1502,7 +1499,7 @@ mod tests {
             &budget,
         )?;
         let exported = read_public_certificate(&dir, &summary, 30, &budget)?;
-        let der = base64::engine::general_purpose::STANDARD.decode(&exported.der_base64)?;
+        let der = general_purpose::STANDARD.decode(&exported.der_base64)?;
         assert_eq!(der, fs::read(dir.join(CERT_REL_PATH))?);
         assert_eq!(
             exported.sha256_hex,
@@ -1518,7 +1515,7 @@ mod tests {
     /// Original-domain refusal and a wrong SHA256 binding preserve the active disk identity.
     #[test]
     fn public_certificate_export_keeps_original_quota_and_exact_active_digest(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = fixture_budget();
         let directory = tempfile::tempdir()?;
         let intent = CertIntent::new(
@@ -1566,7 +1563,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn public_certificate_export_rejects_owned_fifo_without_a_background_reader(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = fixture_budget();
         let directory = tempfile::tempdir()?;
         let intent = CertIntent::new(
@@ -1584,20 +1581,16 @@ mod tests {
         )?;
         let path = directory.path().join(CERT_REL_PATH);
         let retained = directory.path().join("retained.der");
-        std::fs::rename(&path, &retained)?;
-        if !std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()?
-            .success()
-        {
+        std_fs::rename(&path, &retained)?;
+        if !Command::new("mkfifo").arg(&path).status()?.success() {
             return Err("owned public certificate FIFO fixture creation failed".into());
         }
         assert!(matches!(
             read_public_certificate(directory.path(), &active, 30, &budget),
             Err(NorthwardError::ConfigurationError { .. })
         ));
-        std::fs::remove_file(&path)?;
-        std::fs::rename(&retained, &path)?;
+        std_fs::remove_file(&path)?;
+        std_fs::rename(&retained, &path)?;
         let recovered = read_public_certificate(directory.path(), &active, 30, &budget)?;
         assert_eq!(recovered.sha256_hex, hex::encode(active.sha256));
         Ok(())

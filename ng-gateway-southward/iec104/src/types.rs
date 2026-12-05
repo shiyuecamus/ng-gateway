@@ -9,12 +9,14 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use ng_gateway_southward_transport::tcp::Endpoint;
 use ng_proto_iec104::{
     asdu::{Address, TypeId},
     command::{CounterQualifier, Freeze, InterrogationQualifier},
     frame::MIN_INFORMATION_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// IEC 60870-5-104 channel
@@ -143,8 +145,7 @@ impl Iec104ChannelConfig {
     pub(crate) const MAX_INTERROGATION_PARALLELISM: u16 = 64;
 
     pub fn validate(&self) -> DriverResult<()> {
-        ng_gateway_southward_transport::tcp::Endpoint::try_from((self.host.as_str(), self.port))
-            .map_err(DriverError::from)?;
+        Endpoint::try_from((self.host.as_str(), self.port)).map_err(DriverError::from)?;
         InterrogationQualifier::try_from(self.interrogation_qoi)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         let counter = CounterQualifier::try_from(self.counter_group)
@@ -294,12 +295,13 @@ impl DriverConfig for Iec104ChannelConfig {}
 #[cfg(test)]
 mod configuration_tests {
     use super::{Iec104ChannelConfig, TimeInterpretation};
+    use std::error::Error as StdError;
 
     /// Removed qualifiers cannot be silently ignored, and timer magnitudes cannot
     /// overflow a runtime interval after accepting an engineering publication.
     #[test]
     fn interrogation_configuration_has_no_legacy_fields_or_unbounded_timers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for field in ["startupQoi", "startupQcc"] {
             let mut value = serde_json::json!({"host":"127.0.0.1"});
             value[field] = serde_json::json!(5);
@@ -330,7 +332,7 @@ mod configuration_tests {
     /// Applicability is explicit and malformed centuries/offsets cannot normalize into another calendar.
     #[test]
     fn explicit_time_configuration_rejects_invented_centuries_and_offsets(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for value in [
             serde_json::json!({"kind":"unknown"}),
             serde_json::json!({"kind":"utc","century":2000}),
@@ -353,7 +355,7 @@ mod configuration_tests {
 
     #[test]
     fn invalid_ack_windows_and_timers_are_rejected_before_connecting(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let valid: Iec104ChannelConfig = serde_json::from_value(serde_json::json!({
             "host": "127.0.0.1"
         }))?;
@@ -379,7 +381,7 @@ mod configuration_tests {
     /// Automatic interrogation cannot smuggle freeze/reset into a read-only acquisition path.
     #[test]
     fn automatic_interrogation_denies_reserved_targets_and_counter_side_effects(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let valid: Iec104ChannelConfig =
             serde_json::from_value(serde_json::json!({"host":"127.0.0.1"}))?;
         for qoi in [0, 19, 37, 255] {
@@ -485,11 +487,11 @@ pub enum ControlMode {
     SelectBeforeOperate,
 }
 
-impl TryFrom<&serde_json::Value> for ControlMode {
+impl TryFrom<&Value> for ControlMode {
     type Error = DriverError;
 
     /// Reject unknown or wrongly typed configuration without cloning its payload.
-    fn try_from(value: &serde_json::Value) -> Result<Self, Self::Error> {
+    fn try_from(value: &Value) -> Result<Self, Self::Error> {
         match value.as_str() {
             Some("direct") => Ok(Self::Direct),
             Some("selectBeforeOperate") => Ok(Self::SelectBeforeOperate),
@@ -638,7 +640,7 @@ pub struct Iec104Parameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -690,7 +692,7 @@ impl RuntimeParameter for Iec104Parameter {
     fn required(&self) -> bool {
         self.required
     }
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
     fn max_value(&self) -> Option<f64> {

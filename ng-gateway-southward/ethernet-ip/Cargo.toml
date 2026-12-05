@@ -28,7 +28,7 @@ futures = { version = "0.3.34" }
 tracing-subscriber = { version = "0.3.23" }
 
 # Internal crates
-ng-gateway-sdk = "=0.2.0"
+ng-gateway-sdk = "=0.3.0"
 
 [dev-dependencies]
 uuid = { workspace = true }

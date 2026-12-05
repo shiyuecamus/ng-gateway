@@ -6,13 +6,16 @@ use super::{
     fixture::{Fixture, TestResult},
     ControlError, SqliteControlOperations,
 };
+use crate::{control_operation::history::baseline, writer::SqliteWriter};
+use mpsc::Sender;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
 };
 use sea_orm::{sqlx, DbErr, TransactionTrait};
+use sqlx::Error as SqlxError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
@@ -42,7 +45,7 @@ async fn terminal(overrides: &[(&str, &str)]) -> TestResult<Fixture> {
 }
 
 /// This is the actual caller's original data domain, independent of native and row budgets.
-fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -54,11 +57,11 @@ fn quoted(value: &str) -> String {
 }
 
 /// Occupy real bytes rather than mocking the receiving admission result.
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let free = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, free, |_| 0)
 }
 
@@ -103,12 +106,12 @@ async fn by_id_complete_terminal_matches_native_get_and_never_queries_events() -
     let receipt = receiving(&original)?;
     let expected = load(&fixture.db, Uuid::from_u128(9))
         .await?
-        .ok_or_else(|| io::Error::other("native terminal row absent"))?
+        .ok_or_else(|| IoError::other("native terminal row absent"))?
         .operation;
-    let actual = SqliteControlOperations::new(fixture.db.clone())
+    let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
         .read_operation(Uuid::from_u128(9), &receipt)
         .await?
-        .ok_or_else(|| io::Error::other("received terminal row absent"))?;
+        .ok_or_else(|| IoError::other("received terminal row absent"))?;
     assert_eq!(
         serde_json::to_value(&*actual)?,
         serde_json::to_value(&expected)?
@@ -125,10 +128,12 @@ async fn by_id_complete_terminal_matches_native_get_and_never_queries_events() -
     drop(actual);
     drop(expected);
     assert!(load(&fixture.db, Uuid::nil()).await?.is_none());
-    assert!(SqliteControlOperations::new(fixture.db.clone())
-        .read_operation(Uuid::nil(), &receipt)
-        .await?
-        .is_none());
+    assert!(
+        SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
+            .read_operation(Uuid::nil(), &receipt)
+            .await?
+            .is_none()
+    );
     assert_eq!(receipt.bytes(), 0);
     fixture.close().await
 }
@@ -164,14 +169,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         let expected = load(&fixture.db, Uuid::from_u128(9))
             .await
             .err()
-            .ok_or_else(|| {
-                io::Error::other("bad terminal projection accepted by original getter")
-            })?;
-        let actual = SqliteControlOperations::new(fixture.db.clone())
+            .ok_or_else(|| IoError::other("bad terminal projection accepted by original getter"))?;
+        let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .read_operation(Uuid::from_u128(9), &receipt)
             .await
             .err()
-            .ok_or_else(|| io::Error::other("complete reader skipped a bad terminal field"))?;
+            .ok_or_else(|| IoError::other("complete reader skipped a bad terminal field"))?;
         assert_eq!(category(&actual), category(&expected));
         assert_eq!(actual.to_string(), expected.to_string());
         drop(actual);
@@ -193,12 +196,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         let receipt = receiving(&original)?;
         let expected = load(&fixture.db, Uuid::from_u128(9))
             .await?
-            .ok_or_else(|| io::Error::other("native optional-column row absent"))?
+            .ok_or_else(|| IoError::other("native optional-column row absent"))?
             .operation;
-        let actual = SqliteControlOperations::new(fixture.db.clone())
+        let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .read_operation(Uuid::from_u128(9), &receipt)
             .await?
-            .ok_or_else(|| io::Error::other("received optional-column row absent"))?;
+            .ok_or_else(|| IoError::other("received optional-column row absent"))?;
         assert_eq!(
             serde_json::to_value(&*actual)?,
             serde_json::to_value(&expected)?
@@ -212,7 +215,7 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         drop(actual);
         drop(expected);
         let transaction = fixture.db.begin().await?;
-        let expected = super::baseline::history(&transaction, Uuid::from_u128(9)).await?;
+        let expected = baseline::history(&transaction, Uuid::from_u128(9)).await?;
         let actual =
             SqliteControlOperations::history(&transaction, Uuid::from_u128(9), &receipt).await?;
         assert!(expected.is_some() && actual.is_some());
@@ -248,12 +251,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
         let transaction = fixture.db.begin().await?;
-        let expected = super::baseline::history(&transaction, Uuid::from_u128(9))
+        let expected = baseline::history(&transaction, Uuid::from_u128(9))
             .await?
-            .ok_or_else(|| io::Error::other("native history absent"))?;
+            .ok_or_else(|| IoError::other("native history absent"))?;
         let actual = SqliteControlOperations::history(&transaction, Uuid::from_u128(9), &receipt)
             .await?
-            .ok_or_else(|| io::Error::other("received history absent"))?;
+            .ok_or_else(|| IoError::other("received history absent"))?;
         assert_eq!(
             serde_json::to_value(&actual)?,
             serde_json::to_value(&expected)?
@@ -293,12 +296,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
     let expected = load(&fixture.db, Uuid::from_u128(9))
         .await
         .err()
-        .ok_or_else(|| io::Error::other("required native scope accepted"))?;
-    let actual = SqliteControlOperations::new(fixture.db.clone())
+        .ok_or_else(|| IoError::other("required native scope accepted"))?;
+    let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
         .read_operation(Uuid::from_u128(9), &receipt)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("required received scope accepted"))?;
+        .ok_or_else(|| IoError::other("required received scope accepted"))?;
     assert_eq!(category(&actual), "query");
     assert_eq!(actual.to_string(), expected.to_string());
     drop(actual);
@@ -309,14 +312,14 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
     fixture.omit_event_columns(&["reason"]).await?;
     let receipt = receiving(&original)?;
     let transaction = fixture.db.begin().await?;
-    let expected = super::baseline::history(&transaction, Uuid::from_u128(9))
+    let expected = baseline::history(&transaction, Uuid::from_u128(9))
         .await
         .err()
-        .ok_or_else(|| io::Error::other("required native event reason accepted"))?;
+        .ok_or_else(|| IoError::other("required native event reason accepted"))?;
     let actual = SqliteControlOperations::history(&transaction, Uuid::from_u128(9), &receipt)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("required received event reason accepted"))?;
+        .ok_or_else(|| IoError::other("required received event reason accepted"))?;
     assert_eq!(category(&actual), "query");
     assert_eq!(actual.to_string(), expected.to_string());
     drop(actual);
@@ -338,7 +341,7 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     let stable = original.used_bytes();
     let rows = occupy(&fixture.rows)?;
     assert!(matches!(
-        SqliteControlOperations::new(fixture.db.clone())
+        SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .read_operation(Uuid::from_u128(9), &receipt)
             .await,
         Err(ControlError::Database(_))
@@ -346,17 +349,17 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     drop(rows);
     let pressure = occupy(&original)?;
     assert!(matches!(
-        SqliteControlOperations::new(fixture.db.clone())
+        SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .read_operation(Uuid::from_u128(9), &receipt)
             .await,
         Err(ControlError::ReceivingCapacity)
     ));
     drop(pressure);
     for _ in 0..3 {
-        let result = SqliteControlOperations::new(fixture.db.clone())
+        let result = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .read_operation(Uuid::from_u128(9), &receipt)
             .await?
-            .ok_or_else(|| io::Error::other("poll result absent"))?;
+            .ok_or_else(|| IoError::other("poll result absent"))?;
         assert!(result.retained().bytes() >= 128 * 1024);
         assert_eq!(receipt.bytes(), 0);
         drop(result);
@@ -366,10 +369,10 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
             "poll result credit must retire before another read"
         );
     }
-    let result = SqliteControlOperations::new(fixture.db.clone())
+    let result = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
         .read_operation(Uuid::from_u128(9), &receipt)
         .await?
-        .ok_or_else(|| io::Error::other("result absent after refusal recovery"))?;
+        .ok_or_else(|| IoError::other("result absent after refusal recovery"))?;
     drop(receipt);
     fixture.close().await?;
     let owned = Shared::try_new(&original, || result)?;
@@ -390,11 +393,11 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     ])
     .await?;
     let receipt = receiving(&original)?;
-    let error = SqliteControlOperations::new(fixture.db.clone())
+    let error = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
         .read_operation(Uuid::from_u128(9), &receipt)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("bad trailing limit unexpectedly accepted"))?;
+        .ok_or_else(|| IoError::other("bad trailing limit unexpectedly accepted"))?;
     assert_eq!(category(&error), "input");
     assert!(receipt.bytes() < 64 * 1024);
     drop(error);
@@ -405,7 +408,7 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
 }
 
 /// Dropping the sender releases the actual native callback on every exit path.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -457,7 +460,7 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
     let database = fixture.db.clone();
     let submitted = receiving.clone();
     let mut waiter = tokio::spawn(async move {
-        SqliteControlOperations::new(database.clone())
+        SqliteControlOperations::new(database.clone(), SqliteWriter::read_only())
             .read_operation(id, &submitted)
             .await
     });
@@ -495,7 +498,7 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
             .await?;
         let mut handle = connection.lock_handle().await?;
         handle.remove_progress_handler();
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), SqlxError>(())
     })
     .await;
     let after_reset = original.used_bytes();
@@ -503,8 +506,8 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "production by-ID operation read did not reach its native progress gate",
         )
     })?;
@@ -514,8 +517,8 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
     );
     if let Some(result) = callback_retired {
         result.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "native by-ID operation read gate did not retire",
             )
         })?;
@@ -523,8 +526,8 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
     if let Some(result) = late_join {
         result
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
+                IoError::new(
+                    StdErrorKind::TimedOut,
                     "by-ID operation read waiter did not drain after native gate release",
                 )
             })?
@@ -532,14 +535,14 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
             .ok_or("aborted by-ID operation read waiter unexpectedly completed")?;
     }
     reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "by-ID operation read native reset barrier did not finish",
         )
     })??;
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "by-ID operation read pool/native scope did not close and join",
         )
     })??;

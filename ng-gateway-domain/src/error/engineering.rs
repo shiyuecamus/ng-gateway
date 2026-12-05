@@ -1,9 +1,10 @@
 //! Engineering ingestion failures, separate from live protocol connectivity.
 
+use crate::error::NGError;
 use ng_gateway_error::engineering::DeclarationError;
-use std::{error::Error as StdError, io};
+use std::{error::Error as StdError, io::Error as IoError};
 
-impl From<DeclarationError> for crate::error::NGError {
+impl From<DeclarationError> for NGError {
     /// Adapt declaration failures at the host engineering boundary.
     fn from(value: DeclarationError) -> Self {
         match value {
@@ -66,7 +67,7 @@ pub enum EngineeringError {
         operation: &'static str,
         /// Original operating-system error.
         #[source]
-        source: io::Error,
+        source: IoError,
     },
     /// An owned task failed; no successful partial result can be returned.
     #[error("engineering task failed: {0}")]
@@ -93,7 +94,7 @@ impl EngineeringError {
     }
 
     /// Attach a stable operation name to an I/O failure.
-    pub fn io(operation: &'static str, source: io::Error) -> Self {
+    pub fn io(operation: &'static str, source: IoError) -> Self {
         Self::Io { operation, source }
     }
 }

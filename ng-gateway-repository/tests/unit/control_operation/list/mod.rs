@@ -5,7 +5,10 @@ use super::{
 };
 use chrono::NaiveDate;
 use sqlx::Row;
-use std::io;
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    mem,
+};
 
 #[path = "../list_baseline.rs"]
 mod baseline;
@@ -368,10 +371,7 @@ async fn list_keeps_native_field_errors_and_input_bearing_diagnostics_until_last
             .err()
             .ok_or("receiver accepted invalid projected field")?;
         assert_eq!(actual.to_string(), expected.to_string());
-        assert_eq!(
-            std::mem::discriminant(&actual),
-            std::mem::discriminant(&expected)
-        );
+        assert_eq!(mem::discriminant(&actual), mem::discriminant(&expected));
         drop(actual);
         drop(expected);
         drop(receiving);
@@ -428,7 +428,7 @@ async fn list_refuses_before_allocating_recovers_and_keeps_success_after_pool_cl
     })?;
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
     let refused = SqliteControlOperations::list(&fixture.db, search_fixture(25), &receiving).await;
     assert!(matches!(refused, Err(ControlError::ReceivingCapacity)));
     assert_eq!(receiving.bytes(), 0);
@@ -449,10 +449,10 @@ async fn list_refuses_before_allocating_recovers_and_keeps_success_after_pool_cl
         .limit()
         .checked_sub(original.used_bytes())
         .and_then(|n| n.checked_sub(size_of::<ControlHistoryRow>() + 1))
-        .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
     let pressure = original
         .reserve(available)
-        .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
     let refused = PageReceiving::receive(rows, &search, &receiving);
     assert!(matches!(refused, Err(ControlError::ReceivingCapacity)));
     assert_eq!(receiving.bytes(), 0);

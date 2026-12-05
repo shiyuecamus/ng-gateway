@@ -2,6 +2,7 @@
 //! The export case exercises only the PluginInfo leaf and real blocking ownership;
 //! app/capability snapshot, workbook/output staging, Session, and raw models remain separate.
 
+use test::TestRequest;
 #[path = "../owned_system.rs"]
 mod fixture;
 #[path = "../plugin_query.rs"]
@@ -44,16 +45,18 @@ use sea_orm::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use sqlx::sqlite::SqliteResultLimitError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     mem::discriminant,
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
         Arc,
     },
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time};
 
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
@@ -165,56 +168,55 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("response omitted data").into()),
-        Err(error) => Err(io::Error::other(format!("unexpected receiving error: {error}")).into()),
+            .ok_or_else(|| IoError::other("response omitted data").into()),
+        Err(error) => Err(IoError::other(format!("unexpected receiving error: {error}")).into()),
     }
 }
 
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid persisted projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid persisted projection was accepted").into()),
     }
 }
 
 fn database_error<T>(reply: &Reply<T>) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        other => Err(io::Error::other(format!("database error category changed: {other}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        other => Err(IoError::other(format!("database error category changed: {other}")).into()),
     }
 }
 
 fn outer_error<T>(result: WebResult<T>) -> TestResult<WebError> {
     match result {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid request unexpectedly succeeded").into()),
+        Ok(_) => Err(IoError::other("invalid request unexpectedly succeeded").into()),
     }
 }
 
 fn render<T: Serialize>(reply: Reply<T>, path: &str) -> TestResult<Bytes> {
-    let request = test::TestRequest::get().uri(path).to_http_request();
+    let request = TestRequest::get().uri(path).to_http_request();
     let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("plugin reply did not expose its owned Bytes body").into())
+        .map_err(|_| IoError::other("plugin reply did not expose its owned Bytes body").into())
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
 fn accepted<T>(input: RequestInput<WebResult<T>>) -> TestResult<RequestInput<T>> {
     match input.transpose() {
         Ok(value) => Ok(value),
-        Err(error) => Err(io::Error::other(format!("receiver fixture failed: {}", *error)).into()),
+        Err(error) => Err(IoError::other(format!("receiver fixture failed: {}", *error)).into()),
     }
 }
 
@@ -222,7 +224,7 @@ fn refuse_output<T: Serialize>(reply: Reply<T>, original: &ByteBudget) -> TestRe
     let pressure = occupy(original)?;
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(response);
     drop(pressure);
@@ -333,7 +335,7 @@ async fn projected_null_and_database_error_precedence_matches_the_original_deriv
     assert_eq!(database_error(&reply)?.to_string(), expected.to_string());
     assert!(reply.storage_credit().bytes() >= bad_time.len());
     let expected_message = inner_error(&reply)?.to_string();
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/api/plugin/detail/1")
         .to_http_request();
     let response = reply.retain_response().respond_to(&request);
@@ -341,7 +343,7 @@ async fn projected_null_and_database_error_precedence_matches_the_original_deriv
     let bytes = response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("datetime error omitted its owned body"))?;
+        .map_err(|_| IoError::other("datetime error omitted its owned body"))?;
     let wire: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(wire["message"].as_str(), Some(expected_message.as_str()));
     drop(wire);
@@ -414,7 +416,7 @@ async fn page_and_list_preserve_id_order_all_filters_and_wildcards() -> TestResu
         sqlx::query("UPDATE plugin SET size=? WHERE id=?")
             .bind(size)
             .bind(id)
-            .execute(fixture.db.get_sqlite_connection_pool())
+            .execute(fixture.seed_db.get_sqlite_connection_pool())
             .await?;
     }
     let edges = page(&fixture, params(1, 2, &[])?, &owner).await?;
@@ -537,7 +539,7 @@ async fn missing_detail_and_invalid_paging_stay_distinct_from_valid_huge_empty_p
         let reply: Reply<PluginPageView> = input.map(|()| Err(error));
         let response = reply
             .retain_response()
-            .respond_to(&test::TestRequest::get().to_http_request());
+            .respond_to(&TestRequest::get().to_http_request());
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             response
@@ -549,7 +551,7 @@ async fn missing_detail_and_invalid_paging_stay_distinct_from_valid_huge_empty_p
         let bytes = response
             .into_body()
             .try_into_bytes()
-            .map_err(|_| io::Error::other("paging error body missing"))?;
+            .map_err(|_| IoError::other("paging error body missing"))?;
         let value: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(value["error"], "Unprocessable Entity");
     }
@@ -619,7 +621,7 @@ async fn real_row_and_receiving_refusals_recover_and_all_shapes_keep_the_final_w
             .ok_or("native SQLite row data ignored its real quota")?;
         assert!(
             matches!(&refused, PluginReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))),
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))),
             "wrong native row refusal: {refused}"
         );
         drop(refused);
@@ -748,7 +750,7 @@ async fn real_row_and_receiving_refusals_recover_and_all_shapes_keep_the_final_w
 }
 
 /// Release the actual blocking thread on success and every unwinding path.
-struct Release(Option<std::sync::mpsc::Sender<()>>);
+struct Release(Option<Sender<()>>);
 impl Release {
     fn finish(mut self) -> TestResult {
         self.0
@@ -818,7 +820,7 @@ async fn export_leaf_full_decode_moves_strings_and_real_worker_survives_waiter_l
                 database_cause(error).ok_or("projection lost its native database cause")?
             }
             Err(error) => {
-                return Err(io::Error::other(format!("wrong complete leaf error: {error}")).into())
+                return Err(IoError::other(format!("wrong complete leaf error: {error}")).into())
             }
             Ok(_) => return Err("export leaf skipped full PluginInfo decode".into()),
         };
@@ -844,7 +846,7 @@ async fn export_leaf_full_decode_moves_strings_and_real_worker_survives_waiter_l
         let mut scope = Scope::new(received.origin().allocation_budget());
         let name = scope
             .string::<Failure>("fixture-app")
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .map_err(|_| IoError::from(StdErrorKind::OutOfMemory))?;
         Ok((name, scope.into_credit()))
     })?;
     let plugin = accepted(ExportMetadata::receive(app_name, received))?;
@@ -859,7 +861,7 @@ async fn export_leaf_full_decode_moves_strings_and_real_worker_survives_waiter_l
     let finished = Arc::clone(&completed);
     let original = budget.clone();
     let (entered, entering) = oneshot::channel();
-    let (release, releasing) = std::sync::mpsc::channel();
+    let (release, releasing) = mpsc::channel();
     let release = Release(Some(release));
     let waiter = tokio::spawn(async move {
         arrival
@@ -887,7 +889,7 @@ async fn export_leaf_full_decode_moves_strings_and_real_worker_survives_waiter_l
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), entering).await??;
+    time::timeout(Duration::from_secs(5), entering).await??;
     waiter.abort();
     assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
     assert!(!completed.load(Ordering::Acquire));
@@ -897,7 +899,7 @@ async fn export_leaf_full_decode_moves_strings_and_real_worker_survives_waiter_l
     assert!(!owner.is_retired());
     drop(stopped);
     release.finish()?;
-    tokio::time::timeout(Duration::from_secs(5), owner.stop()).await??;
+    time::timeout(Duration::from_secs(5), owner.stop()).await??;
     assert!(completed.load(Ordering::Acquire));
     assert!(owner.is_retired());
     drop(owner);

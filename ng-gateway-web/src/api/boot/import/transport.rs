@@ -1,11 +1,15 @@
 //! Original-arrival upload bounds and actual HTTP/native work retirement.
 
-use super::transport_quota::{Refusal, TransportQuota};
+use super::{
+    retained::{error_bytes, WorkbookResult},
+    transport_quota::{Refusal, TransportQuota},
+};
 use crate::{
     ingress::{input_error, RequestArrival},
     response::{error::WebError, WebResult},
 };
 use actix_multipart::Multipart;
+use chrono::Utc;
 use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::{
@@ -23,7 +27,10 @@ use ng_gateway_domain::{
     settings::TemplateImport,
     web::input::RequestInput,
 };
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::BackingOwner,
+};
 use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{
@@ -31,13 +38,22 @@ use ng_gateway_sdk::{
         TemplateMetadata,
     },
 };
+use rust_xlsxwriter::Workbook;
 use serde_json::Value;
 use std::{
-    io::{self, Cursor, Seek, SeekFrom, Write},
+    array,
+    io::{
+        Cursor, Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Seek, SeekFrom,
+        Write,
+    },
+    mem,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Only the actual host or an explicitly isolated real service constructs this binding.
@@ -51,7 +67,7 @@ pub(crate) struct Service {
 
 /// The file and its original receiving credit travel into the accepted job together.
 pub(crate) struct Upload {
-    bytes: Vec<u8>,
+    bytes: BackingOwner<Vec<u8>, ByteLease>,
     slot: OwnedSemaphorePermit,
     deadline: Instant,
 }
@@ -110,9 +126,13 @@ impl Service {
     ) -> WebResult<RequestInput<Upload>> {
         let slot = self.admit_job()?;
         let deadline = self.deadline(arrival)?;
-        let context = arrival.fixed(())?;
-        let original = context.origin().allocation_budget().clone();
         let read = async {
+            arrival
+                .origin
+                .bind_business_deadline(deadline)
+                .map_err(input_error)?;
+            let context = arrival.fixed(())?;
+            let original = context.origin().allocation_budget().clone();
             context.check().map_err(input_error)?;
             let mut field = multipart
                 .next()
@@ -148,7 +168,7 @@ impl Service {
                         return Err(WebError::TooManyRequests);
                     }
                     replacement.extend_from_slice(&bytes);
-                    drop(std::mem::replace(&mut bytes, replacement));
+                    drop(mem::replace(&mut bytes, replacement));
                     backing = replacement_credit;
                 }
                 bytes.extend_from_slice(&chunk);
@@ -165,22 +185,16 @@ impl Service {
                 return Err(WebError::BadRequest("Empty template file".into()));
             }
             let file_bytes = bytes.len();
-            let admitted = context
-                .derive(|| {
-                    Ok((
-                        Upload {
-                            bytes,
-                            slot,
-                            deadline,
-                        },
-                        backing,
-                    ))
-                })
-                .map_err(input_error)?;
+            context.check().map_err(input_error)?;
+            let admitted = context.map(|()| Upload {
+                bytes: BackingOwner::new(bytes, backing),
+                slot,
+                deadline,
+            });
             self.quota.observe_upload(file_bytes);
             Ok(admitted)
         };
-        match tokio::time::timeout_at(deadline.into(), read).await {
+        match time::timeout_at(deadline.into(), read).await {
             Ok(Err(WebError::RequestTimeout)) | Err(_) => {
                 self.quota.refuse(Refusal::Deadline);
                 Err(WebError::RequestTimeout)
@@ -191,7 +205,7 @@ impl Service {
 
     /// Accepted work remains in the existing registry through the actual blocking join.
     /// Cancelling only the HTTP waiter signals the callback and never drops its native slot.
-    pub(crate) async fn prepare<T, F>(
+    pub(in crate::api::boot) async fn prepare<T, F>(
         &self,
         arrival: &RequestArrival,
         input: RequestInput<Upload>,
@@ -201,7 +215,7 @@ impl Service {
         make: F,
     ) -> RequestInput<WebResult<T>>
     where
-        T: Send + 'static,
+        T: WorkbookResult + Send + 'static,
         F: FnOnce(
                 ParsedDriverTemplate,
                 &TemplateReadLimits,
@@ -327,7 +341,7 @@ impl Service {
                 &I,
                 &TemplateImport,
                 &mut dyn FnMut() -> Result<(), DriverError>,
-            ) -> WebResult<rust_xlsxwriter::Workbook>
+            ) -> WebResult<Workbook>
             + Send
             + 'static,
     {
@@ -380,20 +394,27 @@ impl Service {
     ) -> RequestInput<WebResult<T>>
     where
         I: Send + 'static,
-        T: Send + 'static,
+        T: WorkbookResult + Send + 'static,
         F: FnOnce(I, &mut dyn FnMut() -> Result<(), DriverError>) -> WebResult<T> + Send + 'static,
     {
         let context = input.context();
-        if let Err(error) = context.reserve(self.policy.capacity_bytes) {
-            if error.kind() == io::ErrorKind::OutOfMemory {
-                self.quota.refuse(Refusal::Reservation);
-            }
+        if let Err(error) = context.check() {
             let error = input_error(error);
             if matches!(error, WebError::RequestTimeout) {
                 self.quota.refuse(Refusal::Deadline);
             }
             return input.map(|_| Err(error));
         }
+        let Some(mut workspace) = context
+            .origin()
+            .allocation_budget()
+            .reserve(self.policy.capacity_bytes)
+        else {
+            self.quota.refuse(Refusal::Reservation);
+            return input.map(|_| Err(WebError::TooManyRequests));
+        };
+        let work_limit = self.policy.limits.max_validation_work;
+        let quota = Arc::clone(&self.quota);
         let duration = Duration::from_millis(self.policy.timeout_ms);
         let cancel = CancellationToken::new();
         let _observer = cancel.clone().drop_guard();
@@ -410,18 +431,29 @@ impl Service {
                         if cancel.is_cancelled() {
                             return Err(DriverError::ServiceUnavailable);
                         }
-                        check_context
-                            .check()
-                            .map_err(|_| DriverError::ServiceUnavailable)
+                        check_context.check().map_err(|error| match error.kind() {
+                            StdErrorKind::TimedOut => DriverError::Timeout(duration),
+                            _ => DriverError::ServiceUnavailable,
+                        })
                     };
                     check().map_err(parse_error)?;
-                    let value = make(value, &mut check);
+                    let outcome = make(value, &mut check);
                     check().map_err(parse_error)?;
-                    value
+                    // Conversion has retired every temporary owner. Keep only the
+                    // returned graph charged through the join and the recipient.
+                    let retained = match &outcome {
+                        Ok(value) => value.retained_bytes(work_limit),
+                        Err(error) => Some(error_bytes(error, workspace.bytes())),
+                    };
+                    if retained.is_none_or(|bytes| !workspace.shrink_to(bytes)) {
+                        quota.refuse(Refusal::WorkbookResources);
+                        return Err(WebError::PayloadTooLarge);
+                    }
+                    Ok(BackingOwner::new(outcome, workspace))
                 })
                 .await
         });
-        let response = match tokio::time::timeout_at(deadline.into(), result).await {
+        let response = match time::timeout_at(deadline.into(), result).await {
             Ok(result) => {
                 if Instant::now() >= deadline {
                     result.map(|_| Err(WebError::RequestTimeout))
@@ -431,11 +463,14 @@ impl Service {
             }
             Err(_) => context.map(|()| Err(WebError::RequestTimeout)),
         };
+        let receiving = response.storage_credit().clone();
         response.map(|outcome| {
-            if matches!(outcome, Err(WebError::RequestTimeout)) {
+            let published =
+                outcome.and_then(|output| output.transfer(&receiving).map_err(input_error)?);
+            if matches!(published, Err(WebError::RequestTimeout)) {
                 self.quota.refuse(Refusal::Deadline);
             }
-            outcome
+            published
         })
     }
 }
@@ -445,7 +480,7 @@ impl WebTemplateQuotaSource for Service {
         WebTemplateTransportQuotaSnapshot {
             owner_id: self.quota.id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting: self.quota.accepting.load(Ordering::Acquire),
             jobs: self
                 .quota
@@ -471,9 +506,9 @@ impl WebTemplateQuotaSource for Service {
         WebTemplateWorkbookQuotaSnapshot {
             owner_id: self.quota.id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting: self.quota.accepting.load(Ordering::Acquire),
-            limits: std::array::from_fn(|index| {
+            limits: array::from_fn(|index| {
                 let key = WebTemplateWorkbookQuotaKey::ALL[index];
                 InstalledWorkbookLimit {
                     key,
@@ -502,7 +537,7 @@ struct TemplateOutput {
 }
 
 impl Write for TemplateOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let end = self
             .cursor
             .position()
@@ -510,8 +545,8 @@ impl Write for TemplateOutput {
             .and_then(|n| usize::try_from(n).ok());
         let Some(end) = end.filter(|end| *end <= self.maximum) else {
             self.refused = Some(OutputRejection::Limit);
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
+            return Err(IoError::new(
+                StdErrorKind::FileTooLarge,
                 "template output bytes",
             ));
         };
@@ -519,16 +554,16 @@ impl Write for TemplateOutput {
         self.cursor
             .get_mut()
             .try_reserve_exact(end.saturating_sub(length))
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
         self.cursor.write(bytes)
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 
 impl Seek for TemplateOutput {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+    fn seek(&mut self, position: SeekFrom) -> StdResult<u64> {
         let desired = match position {
             SeekFrom::Start(value) => i128::from(value),
             SeekFrom::Current(delta) => i128::from(self.cursor.position()) + i128::from(delta),
@@ -540,8 +575,8 @@ impl Seek for TemplateOutput {
             } else {
                 OutputRejection::Limit
             });
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(IoError::new(
+                StdErrorKind::InvalidInput,
                 "template output seek",
             ));
         }
@@ -584,7 +619,7 @@ fn schema_data_bytes(
     check: &mut dyn FnMut() -> Result<(), DriverError>,
 ) -> WebResult<usize> {
     check().map_err(parse_error)?;
-    let mut bytes = std::mem::size_of::<Value>();
+    let mut bytes = mem::size_of::<Value>();
     match value {
         Value::String(value) => {
             bytes = bytes
@@ -607,7 +642,7 @@ fn schema_data_bytes(
             for (key, value) in values {
                 bytes = bytes
                     .checked_add(key.capacity())
-                    .and_then(|n| n.checked_add(std::mem::size_of::<String>()))
+                    .and_then(|n| n.checked_add(mem::size_of::<String>()))
                     .ok_or(WebError::TooManyRequests)?;
                 bytes = bytes
                     .checked_add(schema_data_bytes(value, check)?)

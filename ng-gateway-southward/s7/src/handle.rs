@@ -12,16 +12,20 @@ use super::{
     types::{S7Action, S7Channel, S7Device, S7Parameter, S7Point},
     value_codec::S7Codec,
 };
+use crate::control;
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use ng_gateway_models::{
-    control::phase::ControlSendPhase,
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+    },
     sample::PointSample,
     value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
-    collection::output::CollectionOutput,
-    control::{ControlContext, ControlOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
         supervised::SouthwardHandle, types::AccessMode, validation::downcast_parameters,
@@ -31,7 +35,7 @@ use ng_gateway_sdk::{
 };
 use ng_proto_s7::scalar::ScalarType;
 use std::sync::Arc;
-use tokio::time::timeout;
+use tokio::time::{timeout, Duration};
 use tracing::instrument;
 
 /// S7 data-plane handle published when the protocol session is Ready.
@@ -79,10 +83,10 @@ impl S7Handle {
 impl SouthwardHandle for S7Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
-        crate::control::resolve(authority_id, request)
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        control::resolve(authority_id, request)
     }
 
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
@@ -95,8 +99,8 @@ impl SouthwardHandle for S7Handle {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let mut output = CollectionOutput::new(
             &context,
             items
@@ -156,7 +160,7 @@ impl SouthwardHandle for S7Handle {
                 // `read_timeout` could exceed the collection interval by N×.
                 // Outer deadline = 3× read_timeout (min 5 s) to cap the total duration when
                 // AMQ-bounded waves cause `ceil(N / AMQ) × read_timeout` latency.
-                let collect_timeout = tokio::time::Duration::from_millis(
+                let collect_timeout = Duration::from_millis(
                     self.inner
                         .connection_policy
                         .read_timeout_ms
@@ -225,7 +229,7 @@ impl SouthwardHandle for S7Handle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Action {
+            ControlBindingRequest::Action {
                 device: device.as_ref(),
                 action: action.as_ref(),
                 parameters: &parameters,
@@ -260,7 +264,7 @@ impl SouthwardHandle for S7Handle {
             .prepare_write_addresses_typed(&items)
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
         context.before_send(ControlSendPhase::Action).await?;
-        crate::control::outcome(
+        control::outcome(
             session
                 .send_prepared_writes(writes, context.deadline(), context.cancellation().clone())
                 .await,
@@ -285,7 +289,7 @@ impl SouthwardHandle for S7Handle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Point {
+            ControlBindingRequest::Point {
                 device: device.as_ref(),
                 point: point.as_ref(),
                 value,
@@ -315,7 +319,7 @@ impl SouthwardHandle for S7Handle {
         context
             .before_send(ControlSendPhase::ParameterWrite)
             .await?;
-        crate::control::outcome(
+        control::outcome(
             session
                 .send_prepared_writes(writes, context.deadline(), context.cancellation().clone())
                 .await,

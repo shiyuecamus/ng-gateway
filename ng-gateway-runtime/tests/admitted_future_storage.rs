@@ -1,11 +1,12 @@
 //! Allocation instrumentation is confined to this disposable fixture process.
 
-use ng_gateway_runtime::admission::{future::AdmittedFuture, ByteBudget};
+use ng_gateway_runtime::admission::{future::AdmittedFuture, ByteBudget, ByteBudgetState};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    future::{ready, Future},
-    io,
+    error::Error as StdError,
+    future::{ready, Future, Ready},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     marker::PhantomPinned,
     pin::Pin,
     ptr,
@@ -20,8 +21,7 @@ thread_local! {
     static REFUSE: Cell<bool> = const { Cell::new(false) };
 }
 /// Original domain borrowed only while its fixture budget owner remains alive.
-static ORIGINAL: AtomicPtr<ng_gateway_runtime::admission::ByteBudgetState> =
-    AtomicPtr::new(ptr::null_mut());
+static ORIGINAL: AtomicPtr<ByteBudgetState> = AtomicPtr::new(ptr::null_mut());
 /// Address of the allocation whose physical free is observed.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Actual allocation calls during observed construction.
@@ -126,7 +126,7 @@ fn begin(budget: &ByteBudget) {
     );
     assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
     ORIGINAL.store(
-        std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
+        ptr::from_ref::<ByteBudgetState>(
             budget
                 .local_state()
                 .expect("allocation observation requires a local budget"),
@@ -169,7 +169,7 @@ fn verify_free(budget: &ByteBudget, case: &str, bytes: usize) {
 }
 
 /// Observe the actual adopted root, its budget identity and its last physical owner.
-fn root_refusal_identity_and_last_free() -> io::Result<()> {
+fn root_refusal_identity_and_last_free() -> StdResult<()> {
     let _reset = ProbeReset;
     let root = ByteBudget::control_bytes()?;
     ATTEMPTS.store(0, Ordering::Relaxed);
@@ -177,14 +177,14 @@ fn root_refusal_identity_and_last_free() -> io::Result<()> {
     let zero = ByteBudget::try_new(0);
     let short = ByteBudget::try_new(root - 1);
     OBSERVE.with(|flag| flag.set(false));
-    assert!(matches!(zero, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
-    assert!(matches!(short, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+    assert!(matches!(zero, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
+    assert!(matches!(short, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
     assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 0);
     REFUSE.with(|flag| flag.set(true));
     OBSERVE.with(|flag| flag.set(true));
     let refused = ByteBudget::try_new(root);
     OBSERVE.with(|flag| flag.set(false));
-    assert!(matches!(refused, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+    assert!(matches!(refused, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
     assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 1);
     assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
     ATTEMPTS.store(0, Ordering::Relaxed);
@@ -210,7 +210,7 @@ fn root_refusal_identity_and_last_free() -> io::Result<()> {
     OBSERVE.with(|flag| flag.set(false));
     assert!(budget.is_same_domain(&alias));
     assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 1);
-    let lease = budget.reserve(64).ok_or(io::ErrorKind::OutOfMemory)?;
+    let lease = budget.reserve(64).ok_or(StdErrorKind::OutOfMemory)?;
     let called = Cell::new(false);
     let denied = AdmittedFuture::new(&budget, || {
         called.set(true);
@@ -282,7 +282,7 @@ impl Drop for ZeroBody {
 }
 
 /// Exercise physical NULL, completion, cancellation, ZST and original quota recovery.
-fn run_physical_cases() -> Result<(), Box<dyn std::error::Error>> {
+fn run_physical_cases() -> Result<(), Box<dyn StdError>> {
     let root = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(root + 4096)?;
     let _reset = ProbeReset;
@@ -307,8 +307,8 @@ fn run_physical_cases() -> Result<(), Box<dyn std::error::Error>> {
     let mut ready_future = AdmittedFuture::new(&budget, || ready([73u8; 64]))
         .ok_or("same original quota did not recover")?;
     allocated();
-    let size = Layout::new::<std::future::Ready<[u8; 64]>>().size();
-    assert!(ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+    let size = Layout::new::<Ready<[u8; 64]>>().size();
+    assert!(ByteBudget::is_same_domain(
         ready_future.allocation_budget(),
         &budget
     ));
@@ -379,12 +379,17 @@ fn run_physical_cases() -> Result<(), Box<dyn std::error::Error>> {
 /// Exercise actual public allocation ownership without production test hooks.
 mod tests {
     use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::{
+        error::Error as StdError,
+        future::Ready,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
 
     #[test]
     /// Keep all allocator-observer cases in one test for parallel harness safety.
     fn actual_allocation_refusal_and_retirement_preserve_original_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         root_refusal_identity_and_last_free()?;
         run_physical_cases()?;
         factory_unwind_frees_prepared_frame_before_original_credit();
@@ -393,15 +398,15 @@ mod tests {
     }
 
     /// Additional physical allocations cannot replace the first observed address.
-    fn observer_keeps_first_allocation() -> io::Result<()> {
+    fn observer_keeps_first_allocation() -> StdResult<()> {
         let root = ByteBudget::control_bytes()?;
         let budget = ByteBudget::try_new(root + 4096)?;
         let _reset = ProbeReset;
         begin(&budget);
         let first =
-            AdmittedFuture::new(&budget, || ready([1u8; 64])).ok_or(io::ErrorKind::OutOfMemory)?;
+            AdmittedFuture::new(&budget, || ready([1u8; 64])).ok_or(StdErrorKind::OutOfMemory)?;
         let second =
-            AdmittedFuture::new(&budget, || ready([2u8; 64])).ok_or(io::ErrorKind::OutOfMemory)?;
+            AdmittedFuture::new(&budget, || ready([2u8; 64])).ok_or(StdErrorKind::OutOfMemory)?;
         OBSERVE.with(|flag| flag.set(false));
         assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 2);
         assert_ne!(ACTIVE.load(Ordering::Acquire), 0);
@@ -422,7 +427,7 @@ mod tests {
         let _reset = ProbeReset;
         begin(&budget);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            AdmittedFuture::<[u8; 64]>::new(&budget, || -> std::future::Ready<[u8; 64]> {
+            AdmittedFuture::<[u8; 64]>::new(&budget, || -> Ready<[u8; 64]> {
                 allocated();
                 panic!("factory fixture")
             })
@@ -432,7 +437,7 @@ mod tests {
         verify_free(
             &budget,
             "factory-unwind",
-            Layout::new::<std::future::Ready<[u8; 64]>>().size(),
+            Layout::new::<Ready<[u8; 64]>>().size(),
         );
         ORIGINAL.store(ptr::null_mut(), Ordering::Release);
     }

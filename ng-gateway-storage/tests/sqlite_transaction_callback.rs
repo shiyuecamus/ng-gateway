@@ -2,6 +2,8 @@
 //! Pure SQLite/native ownership regression; no route, Session or external database.
 //! Reuses existing storage runtime/models/SeaORM/Tokio dependencies only.
 
+use crate::record::{ActiveModel, Entity};
+use mpsc::Sender;
 use ng_gateway_domain::web::input::{RequestInput, RequestOrigin};
 use ng_gateway_runtime::{
     admission::{native::NativeJoinScope, output::Output, task::TaskSet, ByteBudget},
@@ -16,9 +18,10 @@ use sea_orm::{
     ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait, RuntimeErr, Set, SqlxSqliteConnector,
     TransactionTrait,
 };
+use sqlx::Error as SqlxError;
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
@@ -46,7 +49,7 @@ mod record {
 }
 
 /// Keep native storage errors in the same SeaORM Query category.
-fn query_error(error: sqlx::Error) -> DbErr {
+fn query_error(error: SqlxError) -> DbErr {
     DbErr::Query(RuntimeErr::SqlxError(error.into()))
 }
 
@@ -89,7 +92,7 @@ async fn original_transaction_sees_orm_and_native_writes_then_rolls_back_or_comm
 {
     let fixture = Fixture::new().await?;
     let transaction = fixture.db.begin().await?;
-    record::ActiveModel {
+    ActiveModel {
         id: Set(1),
         value: Set(vec![1, 2, 3]),
     }
@@ -111,9 +114,9 @@ async fn original_transaction_sees_orm_and_native_writes_then_rolls_back_or_comm
             })
         })
         .await?;
-    let from_orm = record::Entity::find_by_id(2).one(&transaction).await?;
+    let from_orm = Entity::find_by_id(2).one(&transaction).await?;
     transaction.rollback().await?;
-    let after_rollback = record::Entity::find().all(&fixture.db).await?;
+    let after_rollback = Entity::find().all(&fixture.db).await?;
 
     let transaction = fixture.db.begin().await?;
     transaction
@@ -128,7 +131,7 @@ async fn original_transaction_sees_orm_and_native_writes_then_rolls_back_or_comm
         })
         .await?;
     transaction.commit().await?;
-    let after_commit = record::Entity::find().all(&fixture.db).await?;
+    let after_commit = Entity::find().all(&fixture.db).await?;
     fixture.close().await?;
     assert_eq!(from_native, vec![1, 2, 3]);
     assert_eq!(from_orm.map(|row| row.value), Some(vec![4, 5]));
@@ -146,7 +149,7 @@ async fn original_savepoint_rollback_and_callback_error_preserve_the_outer_trans
 ) -> TestResult {
     let fixture = Fixture::new().await?;
     let outer = fixture.db.begin().await?;
-    record::ActiveModel {
+    ActiveModel {
         id: Set(1),
         value: Set(vec![0x10]),
     }
@@ -164,9 +167,9 @@ async fn original_savepoint_rollback_and_callback_error_preserve_the_outer_trans
             })
         })
         .await?;
-    let inside = record::Entity::find_by_id(1).one(&inner).await?;
+    let inside = Entity::find_by_id(1).one(&inner).await?;
     inner.rollback().await?;
-    let restored = record::Entity::find_by_id(1).one(&outer).await?;
+    let restored = Entity::find_by_id(1).one(&outer).await?;
 
     let inner = outer.begin().await?;
     let expected = "native callback intentionally failed after its write";
@@ -182,9 +185,9 @@ async fn original_savepoint_rollback_and_callback_error_preserve_the_outer_trans
         })
         .await;
     // Returning Err neither commits nor rolls back the caller's live savepoint.
-    let after_error = record::Entity::find_by_id(1).one(&inner).await?;
+    let after_error = Entity::find_by_id(1).one(&inner).await?;
     inner.rollback().await?;
-    let after_second_rollback = record::Entity::find_by_id(1).one(&outer).await?;
+    let after_second_rollback = Entity::find_by_id(1).one(&outer).await?;
     let inner = outer.begin().await?;
     inner
         .with_sqlite_connection(|connection| {
@@ -198,9 +201,9 @@ async fn original_savepoint_rollback_and_callback_error_preserve_the_outer_trans
         })
         .await?;
     inner.commit().await?;
-    let after_savepoint_commit = record::Entity::find_by_id(1).one(&outer).await?;
+    let after_savepoint_commit = Entity::find_by_id(1).one(&outer).await?;
     outer.commit().await?;
-    let persisted = record::Entity::find_by_id(1).one(&fixture.db).await?;
+    let persisted = Entity::find_by_id(1).one(&fixture.db).await?;
     fixture.close().await?;
     assert_eq!(inside.map(|row| row.value), Some(vec![0x20]));
     assert_eq!(restored.map(|row| row.value), Some(vec![0x10]));
@@ -234,17 +237,17 @@ impl RequestOrigin for Origin {
         None
     }
 
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         Ok(())
     }
 
-    fn output_owner(&self) -> io::Result<Output> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
     }
 }
 
 /// Dropping the sender releases a blocked public SQLite callback on every exit.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 
 impl ReleaseGate {
     fn open(&mut self) {
@@ -258,7 +261,7 @@ impl Drop for ReleaseGate {
     }
 }
 
-fn input(original: &ByteBudget) -> io::Result<RequestInput<Vec<u8>>> {
+fn input(original: &ByteBudget) -> StdResult<RequestInput<Vec<u8>>> {
     let origin = Shared::try_new(original, || Origin {
         original: original.clone(),
         received_at: Instant::now(),
@@ -267,13 +270,13 @@ fn input(original: &ByteBudget) -> io::Result<RequestInput<Vec<u8>>> {
     RequestInput::new(origin, || {
         let credit = original
             .reserve(PAYLOAD_CAPACITY)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(PAYLOAD_CAPACITY)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if bytes.capacity() != PAYLOAD_CAPACITY {
-            return Err(io::Error::other(
+            return Err(IoError::other(
                 "fixture vector capacity differs from its receipt",
             ));
         }
@@ -286,7 +289,7 @@ fn input(original: &ByteBudget) -> io::Result<RequestInput<Vec<u8>>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_callback_task_abort_keeps_arguments_until_native_reset_and_join() -> TestResult {
     let fixture = Fixture::new().await?;
-    record::ActiveModel {
+    ActiveModel {
         id: Set(1),
         value: Set(vec![0]),
     }
@@ -333,11 +336,11 @@ async fn actual_callback_task_abort_keeps_arguments_until_native_reset_and_join(
                 let mut arguments = SqliteArguments::default();
                 arguments
                     .retain_data(context.storage_credit())
-                    .map_err(sqlx::Error::Io)
+                    .map_err(SqlxError::Io)
                     .map_err(query_error)?;
                 arguments
                     .add(bytes)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(query_error)?;
                 drop(context);
                 accepted_transaction
@@ -398,51 +401,40 @@ async fn actual_callback_task_abort_keeps_arguments_until_native_reset_and_join(
             None
         }
     };
-    let after_rollback = timeout(
-        DEADLOCK_GUARD,
-        record::Entity::find_by_id(1).one(&fixture.db),
-    )
-    .await;
+    let after_rollback = timeout(DEADLOCK_GUARD, Entity::find_by_id(1).one(&fixture.db)).await;
     let database_closed = timeout(DEADLOCK_GUARD, fixture.db.close()).await;
     let native_joined = timeout(DEADLOCK_GUARD, fixture.native.shutdown()).await;
     let final_input = original.used_bytes();
 
-    reached_native.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "native UPDATE hook was not reached",
-        )
-    })?;
+    reached_native
+        .map_err(|_| IoError::new(StdErrorKind::TimedOut, "native UPDATE hook was not reached"))?;
     assert!(
         task_cancelled,
         "the accepted callback task must actually be cancelled and joined"
     );
     if let Some(result) = callback_retired {
-        result
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native hook did not retire"))?;
+        result.map_err(|_| IoError::new(StdErrorKind::TimedOut, "native hook did not retire"))?;
     }
-    drained
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "accepted registry did not drain"))?;
+    drained.map_err(|_| IoError::new(StdErrorKind::TimedOut, "accepted registry did not drain"))?;
     registry_closed?;
     let observed_size = after_reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "native reset barrier did not finish",
         )
     })??;
     rollback
-        .ok_or_else(|| io::Error::other("transaction escaped its cancelled callback task"))?
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "rollback did not finish"))??;
+        .ok_or_else(|| IoError::other("transaction escaped its cancelled callback task"))?
+        .map_err(|_| IoError::new(StdErrorKind::TimedOut, "rollback did not finish"))??;
     let restored = after_rollback.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "post-rollback lookup did not finish",
         )
     })??;
-    database_closed
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "pool did not close"))??;
+    database_closed.map_err(|_| IoError::new(StdErrorKind::TimedOut, "pool did not close"))??;
     native_joined
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native scope did not join"))??;
+        .map_err(|_| IoError::new(StdErrorKind::TimedOut, "native scope did not join"))??;
     assert_eq!(calls.load(Ordering::Acquire), 1);
     assert!(
         retained_after_abort >= baseline + PAYLOAD_CAPACITY,

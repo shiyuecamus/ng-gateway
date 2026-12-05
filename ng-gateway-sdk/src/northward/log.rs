@@ -8,22 +8,27 @@
 //! - The sink is **per dynamic library**, not per plugin instance.
 //! - We MUST propagate `app_id` via span inheritance so app-level overrides work reliably.
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use crate::{
+    admission::ByteBudget,
+    ffi::abi::{self, NgLogSink, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
+    log::{capture::Fields, fields, output::Output, InstalledLogSink},
+};
+use chrono::Utc;
+use serde::Serialize;
 use std::{
-    collections::VecDeque,
-    error, fmt,
+    fmt::Debug,
+    io::Result as StdResult,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc, Mutex, Once, OnceLock,
+        atomic::{AtomicU8, Ordering},
+        Arc, Once, OnceLock,
     },
-    time::Duration,
 };
 use tokio::runtime::Handle;
 use tracing::{
     field::{Field, Visit},
     span::{Attributes, Id, Record},
-    Event, Level, Subscriber,
+    subscriber::set_global_default,
+    Event, Level, Metadata, Subscriber,
 };
 use tracing_log::LogTracer;
 use tracing_subscriber::{
@@ -32,61 +37,21 @@ use tracing_subscriber::{
     Layer,
 };
 
-use crate::{
-    ffi::abi::{NgLogSink, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
-    log::{fields, InstalledLogSink},
-};
-
-/// Plugin-side log bridge configuration.
-#[derive(Debug, Clone, Copy)]
-pub struct PluginLogBridgeConfig {
-    /// Max number of queued events before dropping oldest.
-    pub queue_capacity: usize,
-    /// Max bytes per log message (truncate beyond).
-    pub event_max_bytes: usize,
-    /// Max events per flush batch.
-    pub batch_max_events: usize,
-    /// Max bytes per flush batch.
-    pub batch_max_bytes: usize,
-}
-
-impl Default for PluginLogBridgeConfig {
-    fn default() -> Self {
-        Self {
-            queue_capacity: 10_000,
-            event_max_bytes: 8 * 1024,
-            batch_max_events: 256,
-            batch_max_bytes: 256 * 1024,
-        }
-    }
-}
-
 struct PluginLogState {
-    sink: Mutex<Option<InstalledLogSink>>,
     max_level: AtomicU8,
-    cfg: PluginLogBridgeConfig,
-    queue: Mutex<VecDeque<PluginWireEvent>>,
-    notify: tokio::sync::Notify,
-    flush_started: AtomicBool,
+    output: Arc<Output>,
 }
 
 static PLUGIN_LOG_STATE: OnceLock<Arc<PluginLogState>> = OnceLock::new();
 static PLUGIN_SUBSCRIBER_SETUP: Once = Once::new();
 
-fn plugin_state(cfg: PluginLogBridgeConfig) -> Arc<PluginLogState> {
-    PLUGIN_LOG_STATE
-        .get_or_init(|| {
-            Arc::new(PluginLogState {
-                sink: Mutex::new(None),
-                // Default to INFO.
-                max_level: AtomicU8::new(level_to_u8(&Level::INFO)),
-                cfg,
-                queue: Mutex::new(VecDeque::new()),
-                notify: tokio::sync::Notify::new(),
-                flush_started: AtomicBool::new(false),
-            })
+fn plugin_state() -> Arc<PluginLogState> {
+    Arc::clone(PLUGIN_LOG_STATE.get_or_init(|| {
+        Arc::new(PluginLogState {
+            max_level: AtomicU8::new(level_to_u8(&Level::INFO)),
+            output: Arc::new(Output::default()),
         })
-        .clone()
+    }))
 }
 
 /// Set the plugin log sink (host registers this after loading the library).
@@ -98,10 +63,7 @@ pub unsafe fn set_log_sink(raw: NgLogSink) -> u32 {
     let Some(sink) = (unsafe { InstalledLogSink::new(raw) }) else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let st = plugin_state(PluginLogBridgeConfig::default());
-    let mut guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(sink);
-    NG_STATUS_OK
+    plugin_state().output.install(sink)
 }
 
 /// Set the max log level for this plugin library (dynamic).
@@ -109,7 +71,10 @@ pub unsafe fn set_log_sink(raw: NgLogSink) -> u32 {
 /// Level mapping:
 /// - 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
 pub fn set_max_level(level: u8) -> u32 {
-    let st = plugin_state(PluginLogBridgeConfig::default());
+    let st = plugin_state();
+    if !st.output.accepting() {
+        return abi::NG_STATUS_RESOURCE_RETIRED;
+    }
     st.max_level.store(level.min(4), Ordering::Relaxed);
     0
 }
@@ -118,8 +83,8 @@ pub fn set_max_level(level: u8) -> u32 {
 ///
 /// # Important
 /// This function is called by the host loader. It should not block.
-pub fn init_plugin_tracing(handle: Handle, debug: bool) {
-    let st = plugin_state(PluginLogBridgeConfig::default());
+pub fn init_plugin_tracing(handle: Handle, original: ByteBudget, debug: bool) -> StdResult<()> {
+    let st = plugin_state();
 
     let init_level = if debug { Level::DEBUG } else { Level::INFO };
     st.max_level
@@ -132,17 +97,22 @@ pub fn init_plugin_tracing(handle: Handle, debug: bool) {
             st: Arc::clone(&st),
         };
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _ = tracing::subscriber::set_global_default(subscriber);
+        let _ = set_global_default(subscriber);
     });
 
-    // Start the flush task once.
-    if !st.flush_started.swap(true, Ordering::SeqCst) {
-        handle.spawn(plugin_flush_loop(st));
-    }
+    st.output.start(&handle, original)
 }
 
 struct PluginBridgeLayer {
     st: Arc<PluginLogState>,
+}
+
+/// Fence new image events and poll the original flush task through callback return and join.
+pub fn poll_log_retirement() -> u32 {
+    let Some(state) = PLUGIN_LOG_STATE.get() else {
+        return NG_STATUS_OK;
+    };
+    state.output.poll()
 }
 
 /// Span extension: cached `app_id` for host-side filtering.
@@ -167,40 +137,37 @@ impl Visit for AppIdVisitor {
         }
     }
 
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginWireSpan {
-    name: String,
+struct PluginWireSpan<'a> {
+    name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     app_id: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fields: Option<Map<String, Value>>,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginWireEvent {
+struct PluginWireEvent<'a> {
     ts: i64,
-    /// Compact numeric level for zero-allocation encoding.
-    ///
-    /// Mapping: 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
     level_u8: u8,
-    target: String,
-    message: String,
+    target: &'a str,
+    message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fields: Option<Map<String, Value>>,
+    fields: Option<&'a Fields>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    span: Option<PluginWireSpan>,
+    span: Option<PluginWireSpan<'a>>,
 }
 
 impl<S> Layer<S> for PluginBridgeLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        if !self.st.output.accepting() {
+            return false;
+        }
         let max = self.st.max_level.load(Ordering::Relaxed);
         level_to_u8(metadata.level()) <= max
     }
@@ -244,142 +211,38 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        if !self.st.output.accepting() {
+            return;
+        }
         let meta = event.metadata();
         let max = self.st.max_level.load(Ordering::Relaxed);
         if level_to_u8(meta.level()) > max {
             return;
         }
 
-        let mut visitor = JsonVisitor::default();
-        event.record(&mut visitor);
-
-        let message = visitor
-            .fields
-            .remove(fields::MESSAGE)
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let message = truncate_utf8(&message, self.st.cfg.event_max_bytes);
-
+        let Some(mut capture) = self.st.output.capture(meta.fields().len()) else {
+            return;
+        };
+        event.record(&mut capture.fields);
+        capture.fields.order();
         let current_span: Option<SpanRef<'_, S>> = ctx.lookup_current();
         let span = current_span.as_ref().map(|s| {
             let app_id = s.extensions().get::<AppIdExt>().and_then(|e| e.0);
             PluginWireSpan {
-                name: s.metadata().name().to_string(),
+                name: s.metadata().name(),
                 app_id,
-                fields: None,
             }
         });
 
-        let fields = if visitor.fields.is_empty() {
-            None
-        } else {
-            Some(visitor.fields)
-        };
-
         let wire = PluginWireEvent {
-            ts: chrono::Utc::now().timestamp_millis(),
+            ts: Utc::now().timestamp_millis(),
             level_u8: level_to_u8(meta.level()),
-            target: meta.target().to_string(),
-            message,
-            fields,
+            target: meta.target(),
+            message: &capture.fields.message,
+            fields: (!capture.fields.is_empty()).then_some(&capture.fields),
             span,
         };
-
-        let mut q = self.st.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(wire);
-        while q.len() > self.st.cfg.queue_capacity {
-            q.pop_front();
-        }
-        drop(q);
-        self.st.notify.notify_one();
-    }
-}
-
-async fn plugin_flush_loop(st: Arc<PluginLogState>) {
-    loop {
-        tokio::select! {
-            _ = st.notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-
-        let sink = {
-            let guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
-            *guard
-        };
-        let Some(sink) = sink else { continue };
-
-        let mut batch: Vec<PluginWireEvent> = Vec::new();
-        let mut bytes_budget = st.cfg.batch_max_bytes;
-        {
-            let mut q = st.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while batch.len() < st.cfg.batch_max_events {
-                let Some(ev) = q.pop_front() else { break };
-                let approx = ev
-                    .message
-                    .len()
-                    .saturating_add(ev.target.len())
-                    .saturating_add(256);
-                if approx > bytes_budget && !batch.is_empty() {
-                    q.push_front(ev);
-                    break;
-                }
-                bytes_budget = bytes_budget.saturating_sub(approx);
-                batch.push(ev);
-            }
-        }
-
-        if batch.is_empty() {
-            continue;
-        }
-
-        if sink.batches() {
-            let mut buf: Vec<u8> = Vec::with_capacity(st.cfg.batch_max_bytes.min(1024 * 1024));
-            for ev in batch.iter() {
-                let _ = serde_json::to_writer(&mut buf, ev);
-                buf.push(b'\n');
-            }
-            if !buf.is_empty() {
-                sink.emit_batch(&buf);
-            }
-        } else {
-            for ev in batch.iter() {
-                let mut buf: Vec<u8> = Vec::with_capacity(512);
-                let _ = serde_json::to_writer(&mut buf, ev);
-                sink.emit_event(&buf);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct JsonVisitor {
-    fields: Map<String, Value>,
-}
-
-impl Visit for JsonVisitor {
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_error(&mut self, field: &Field, value: &(dyn error::Error + 'static)) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value.to_string()));
-    }
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(format!("{value:?}")));
+        capture.publish(&wire);
     }
 }
 
@@ -395,17 +258,4 @@ fn level_to_u8(level: &Level) -> u8 {
     } else {
         4
     }
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = s[..cut].to_string();
-    out.push('…');
-    out
 }

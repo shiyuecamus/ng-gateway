@@ -2,6 +2,7 @@ use super::{
     UiContentHash, UiManifestDecoder, UiManifestEntry, UiManifestError, UiManifestHeader,
     UiManifestLimits, UiTreeAccumulator, UiTreeId, UiTreeSummary,
 };
+use crate::UiJsonCategory;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -279,7 +280,7 @@ fn schema_identity_path_and_framing_constraints_fail_closed() -> Result<(), Box<
         assert!(matches!(
             stream.entry(&record(&UiManifestEntry { path, ..entry })?),
             Err(UiManifestError::Json {
-                category: super::UiJsonCategory::Data,
+                category: UiJsonCategory::Data,
                 ..
             })
         ));
@@ -289,7 +290,7 @@ fn schema_identity_path_and_framing_constraints_fail_closed() -> Result<(), Box<
     assert!(matches!(
         stream.entry(escaped.as_bytes()),
         Err(UiManifestError::Json {
-            category: super::UiJsonCategory::Data,
+            category: UiJsonCategory::Data,
             ..
         })
     ));

@@ -1,11 +1,11 @@
 //! Require explicit resource ownership for selected compiled execution sites.
 
 use super::{
-    dependency_graph,
     semantic_receipt::{Assembly, Callee, Receipt, Span},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use crate::architecture::dependency_graph::Report as DependencyGraphReport;
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,9 +17,9 @@ use std::{
 
 pub(super) const RULE: &str = "AR008";
 const REPORT_FILE: &str = "resources.json";
-const REGISTRY: &str = "ng-gateway-xtask/policy/phase-01/resource-contracts.json";
-const BASELINE_BEHAVIOR: &str = "ng-gateway-xtask/policy/phase-01/system-baseline-cases.json";
-const CURRENT_BEHAVIOR: &str = "ng-gateway-xtask/policy/phase-01/system-current-cases.json";
+const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/resource-contracts.json";
+const BASELINE_BEHAVIOR: &str = "ng-gateway-xtask/verification/system/system-baseline-cases.json";
+const CURRENT_BEHAVIOR: &str = "ng-gateway-xtask/verification/system/system-current-cases.json";
 const SNAPSHOT_MAILBOX: &str = "southward::snapshot_gc::queue::Mailbox::open";
 const MAILBOX_SOURCE: &str = "ng-gateway-core/src/southward/snapshot_gc/queue.rs";
 const MAILBOX_BACKING: &[&str] = &[
@@ -76,7 +76,7 @@ struct SnapshotMailbox<'a> {
 }
 
 impl<'a> SnapshotMailbox<'a> {
-    fn from_workspace(workspace: &'a Workspace) -> Result<Self> {
+    fn from_workspace(workspace: &'a Workspace) -> AnyhowResult<Self> {
         let mut packages = workspace
             .first_party()
             .filter(|member| member.name == "ng-gateway-core");
@@ -159,9 +159,9 @@ impl Report {
     pub(super) fn read(
         root: &Path,
         workspace: &Workspace,
-        graph: &dependency_graph::Report,
+        graph: &DependencyGraphReport,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(semantic) = Receipt::<Query>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -306,7 +306,7 @@ impl Report {
         Ok(Some(result))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for row in &self.findings {
             writeln!(
                 output,
@@ -330,7 +330,7 @@ fn is_tokio_resource(definition: &str) -> bool {
     bounded_channel || blocking
 }
 
-fn behavior_cases(root: &Path) -> Result<BTreeMap<String, CaseBinding>> {
+fn behavior_cases(root: &Path) -> AnyhowResult<BTreeMap<String, CaseBinding>> {
     let mut selected = BTreeMap::new();
     for (catalog, scope) in [
         (BASELINE_BEHAVIOR, "p00_archived_rust_behavior"),
@@ -391,7 +391,7 @@ impl Descriptor {
         .all(|value| !value.trim().is_empty())
     }
 
-    fn is_current(&self, root: &Path) -> Result<bool> {
+    fn is_current(&self, root: &Path) -> AnyhowResult<bool> {
         for (relative, digest) in &self.source_sha256 {
             ensure!(
                 !relative.is_absolute(),

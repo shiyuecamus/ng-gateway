@@ -1,11 +1,12 @@
 use ng_gateway_models::control::state::ControlOperationState;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement};
+use std::str as std_str;
 
 const TERMINAL_LENGTH: usize = terminal_length();
 const TERMINAL_BYTES: [u8; TERMINAL_LENGTH] = terminal_literals();
 
 /// Fixed literals shared by the SQLite partial indexes and the repository reads.
-pub const TERMINAL_SQL_VALUES: &str = match std::str::from_utf8(&TERMINAL_BYTES) {
+pub const TERMINAL_SQL_VALUES: &str = match std_str::from_utf8(&TERMINAL_BYTES) {
     Ok(literals) => literals,
     Err(_) => panic!("Invalid terminal control state literals"),
 };

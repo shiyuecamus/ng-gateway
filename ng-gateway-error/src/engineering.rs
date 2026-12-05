@@ -1,5 +1,6 @@
 //! Shared error returned when validating or encoding declared engineering evidence.
 
+use serde_json::Error;
 /// Invalid declarations cannot become a source capability or runtime certificate.
 #[derive(Debug, thiserror::Error)]
 pub enum DeclarationError {
@@ -8,5 +9,5 @@ pub enum DeclarationError {
     Invalid(&'static str),
     /// Encoding the complete bounded documentary value failed.
     #[error("IED declaration encoding failed: {0}")]
-    Encoding(#[from] serde_json::Error),
+    Encoding(#[from] Error),
 }

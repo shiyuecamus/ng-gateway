@@ -1,6 +1,7 @@
 //! Original-domain receiving for NetworkManager wire replies and pending settings recovery.
 
-use ng_gateway_domain::error::NGError;
+use de::Error as DeError;
+use ng_gateway_domain::error::{NGError, NGResult};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
@@ -9,16 +10,23 @@ use serde::{
     de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor},
     Deserializer,
 };
-use std::{collections::HashMap, fmt, io, mem, ops::Deref};
+use std::{
+    collections::HashMap,
+    fmt::{Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
+    ops::Deref,
+};
 use zbus::{
+    message::Body,
     wire::{serialized::Data, DynamicDeserialize},
-    DynamicType, OwnedVariant, Signature, Type, Variant,
+    DynamicType, Error as ZbusError, OwnedVariant, Signature, Type, Variant,
 };
 
 #[derive(Debug)]
 pub(super) enum DecodeFailure {
     Capacity,
-    Native(zbus::Error),
+    Native(ZbusError),
 }
 
 /// A complete typed native result keeps all receiving data credit independently of wire storage.
@@ -31,16 +39,13 @@ pub(super) struct NativeReply<T> {
 
 impl<T: Type + DeserializeOwned> NativeReply<T> {
     /// Preserve ordinary native absence while returning original-domain capacity refusal.
-    pub(super) fn receive(
-        original: &ByteBudget,
-        body: &zbus::message::Body,
-    ) -> ng_gateway_domain::error::NGResult<Option<Self>> {
+    pub(super) fn receive(original: &ByteBudget, body: &Body) -> NGResult<Option<Self>> {
         match Self::decode(original, body.data(), body.signature()) {
             Ok(value) => Ok(Some(value)),
             Err(DecodeFailure::Native(_)) => Ok(None),
-            Err(DecodeFailure::Capacity) => Err(NGError::network_admission(
-                io::ErrorKind::OutOfMemory.into(),
-            )),
+            Err(DecodeFailure::Capacity) => {
+                Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()))
+            }
         }
     }
 
@@ -112,7 +117,7 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    fn reserve<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+    fn reserve<E: DeError>(&mut self, bytes: usize) -> Result<(), E> {
         let next = self.used.checked_add(bytes).ok_or_else(|| {
             self.refused = true;
             E::custom("GetSettings capacity overflow")
@@ -131,14 +136,14 @@ impl Scope<'_> {
         self.used = next;
         Ok(())
     }
-    fn text<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+    fn text<E: DeError>(&mut self, bytes: usize) -> Result<(), E> {
         let bytes = bytes.checked_mul(2).ok_or_else(|| {
             self.refused = true;
             E::custom("GetSettings text capacity overflow")
         })?;
         self.reserve(bytes)
     }
-    fn record<E: de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+    fn record<E: DeError>(&mut self, bytes: usize) -> Result<(), E> {
         let bytes = bytes.checked_mul(2).ok_or_else(|| {
             self.refused = true;
             E::custom("GetSettings record capacity overflow")
@@ -193,7 +198,7 @@ macro_rules! scalar {
 
 impl<'de> Visitor<'de> for Count<'_, '_> {
     type Value = ();
-    fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("native GetSettings data")
     }
     scalar!(visit_bool, bool);
@@ -208,16 +213,16 @@ impl<'de> Visitor<'de> for Count<'_, '_> {
     scalar!(visit_f32, f32);
     scalar!(visit_f64, f64);
 
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+    fn visit_str<E: DeError>(self, value: &str) -> Result<(), E> {
         self.0.text(value.len())
     }
-    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<(), E> {
+    fn visit_borrowed_str<E: DeError>(self, value: &'de str) -> Result<(), E> {
         self.visit_str(value)
     }
-    fn visit_string<E: de::Error>(self, value: String) -> Result<(), E> {
+    fn visit_string<E: DeError>(self, value: String) -> Result<(), E> {
         self.visit_str(&value)
     }
-    fn visit_bytes<E: de::Error>(self, value: &[u8]) -> Result<(), E> {
+    fn visit_bytes<E: DeError>(self, value: &[u8]) -> Result<(), E> {
         self.0.text(value.len())?;
         let bytes = value
             .len()
@@ -228,13 +233,13 @@ impl<'de> Visitor<'de> for Count<'_, '_> {
             })?;
         self.0.record(bytes)
     }
-    fn visit_borrowed_bytes<E: de::Error>(self, value: &'de [u8]) -> Result<(), E> {
+    fn visit_borrowed_bytes<E: DeError>(self, value: &'de [u8]) -> Result<(), E> {
         self.visit_bytes(value)
     }
-    fn visit_byte_buf<E: de::Error>(self, value: Vec<u8>) -> Result<(), E> {
+    fn visit_byte_buf<E: DeError>(self, value: Vec<u8>) -> Result<(), E> {
         self.visit_bytes(&value)
     }
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+    fn visit_unit<E: DeError>(self) -> Result<(), E> {
         self.0.record(mem::size_of::<Variant<'static>>())
     }
 
@@ -258,19 +263,16 @@ impl<'de> Visitor<'de> for Count<'_, '_> {
 
 impl SettingsReply {
     /// Keep native optional reads separate from original-domain capacity refusal.
-    pub(super) fn receive(
-        original: &ByteBudget,
-        body: &zbus::message::Body,
-    ) -> ng_gateway_domain::error::NGResult<Option<Self>> {
+    pub(super) fn receive(original: &ByteBudget, body: &Body) -> NGResult<Option<Self>> {
         match Self::decode(original, body.data(), body.signature()) {
             Ok(settings) => Ok(Some(settings)),
             Err(DecodeFailure::Native(error)) => {
                 drop(error);
                 Ok(None)
             }
-            Err(DecodeFailure::Capacity) => Err(NGError::network_admission(
-                io::ErrorKind::OutOfMemory.into(),
-            )),
+            Err(DecodeFailure::Capacity) => {
+                Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()))
+            }
         }
     }
 
@@ -293,7 +295,7 @@ impl SettingsReply {
     /// Retire the observed map while keeping capacity for a fresh read and one boolean update.
     /// Eligible Wi-Fi profiles already contain the connection/type records; a second public-data
     /// capacity admits the missing autoconnect key/value and overlap before any native mutation.
-    pub(super) fn prepare_autoconnect_cleanup(self) -> io::Result<DataLease> {
+    pub(super) fn prepare_autoconnect_cleanup(self) -> StdResult<DataLease> {
         let original = self.data.retained().budget().clone();
         let receiving = DataLease::from(ByteLease::new(original));
         let values = self.data.transfer(&receiving)?;
@@ -301,7 +303,7 @@ impl SettingsReply {
         let extra = receiving
             .bytes()
             .checked_add(self.wire_len)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         receiving.grow(extra)?;
         Ok(receiving)
     }
@@ -310,28 +312,26 @@ impl SettingsReply {
     /// in the same original domain. Refusal never discards the caller's pending recovery record.
     pub(super) fn receive_reserved(
         receiving: Shared<DataLease>,
-        body: &zbus::message::Body,
-    ) -> ng_gateway_domain::error::NGResult<Option<ReservedSettings>> {
+        body: &Body,
+    ) -> NGResult<Option<ReservedSettings>> {
         let mut scope = Scope {
             credit: ByteLease::new(receiving.budget().clone()),
             receiving: Some(&receiving),
             used: 0,
             refused: false,
         };
-        let prepare = (|| -> Result<(), zbus::Error> {
-            scope.reserve::<zbus::Error>(mem::size_of::<
+        let prepare = (|| -> Result<(), ZbusError> {
+            scope.reserve::<ZbusError>(mem::size_of::<
                 HashMap<String, HashMap<String, OwnedVariant>>,
             >())?;
-            scope.reserve::<zbus::Error>(body.len())?;
+            scope.reserve::<ZbusError>(body.len())?;
             <HashMap<String, HashMap<String, OwnedVariant>> as DynamicDeserialize>::deserializer_for_signature(body.signature())?;
             body.data().deserialize_with_seed(Count(&mut scope))?;
             Ok(())
         })();
         if let Err(error) = prepare {
             return if scope.refused {
-                Err(NGError::network_admission(
-                    io::ErrorKind::OutOfMemory.into(),
-                ))
+                Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()))
             } else {
                 drop(error);
                 Ok(None)
@@ -349,8 +349,8 @@ impl SettingsReply {
 
     pub(super) fn modify(
         self,
-        change: impl FnOnce(&mut HashMap<String, HashMap<String, OwnedVariant>>) -> io::Result<()>,
-    ) -> io::Result<Self> {
+        change: impl FnOnce(&mut HashMap<String, HashMap<String, OwnedVariant>>) -> StdResult<()>,
+    ) -> StdResult<Self> {
         let mut result = Ok(());
         let wire_len = self.wire_len;
         let data = self.data.map(|mut values| {
@@ -370,24 +370,24 @@ impl Deref for SettingsReply {
 }
 
 impl ReservedSettings {
-    pub(super) fn set_autoconnect(&mut self, value: bool) -> io::Result<()> {
+    pub(super) fn set_autoconnect(&mut self, value: bool) -> StdResult<()> {
         let section = self
             .values
             .get_mut("connection")
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         if let Some(current) = section.get_mut("autoconnect") {
             *current = OwnedVariant::from(value);
         } else {
             let mut key = String::new();
             key.try_reserve_exact("autoconnect".len())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if key.capacity() != "autoconnect".len() {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             key.push_str("autoconnect");
             section
                 .try_reserve(1)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             section.insert(key, OwnedVariant::from(value));
         }
         Ok(())
@@ -404,18 +404,22 @@ impl Deref for ReservedSettings {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use ::zbus::{Error as ZbusError, Message, OwnedObjectPath};
+    use ng_gateway_domain::error::{network::NetworkAdmissionError, NGError};
+    use serde::Serialize;
+    use std::{error::Error as StdError, fmt::Debug, io::Error as IoError};
     use zbus::wire::{serialized::Context, to_bytes, LE};
 
     /// All three actual capability schemas preserve complete owned values and reject partial quota.
-    fn capability_roundtrip<T>(expected: T) -> Result<(), Box<dyn std::error::Error>>
+    fn capability_roundtrip<T>(expected: T) -> Result<(), Box<dyn StdError>>
     where
-        T: Type + serde::Serialize + DeserializeOwned + fmt::Debug + PartialEq,
+        T: Type + Serialize + DeserializeOwned + Debug + PartialEq,
     {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let baseline = original.used_bytes();
         let data = to_bytes(Context::new(LE, 0), &expected)?;
         let decoded = NativeReply::<T>::decode(&original, &data, T::SIGNATURE)
-            .map_err(|error| io::Error::other(format!("native receive: {error:?}")))?;
+            .map_err(|error| IoError::other(format!("native receive: {error:?}")))?;
         assert_eq!(&*decoded, &expected);
         let retained = original.used_bytes() - baseline;
         assert!(retained > data.len());
@@ -434,7 +438,7 @@ mod native_input_tests {
             drop(pressure);
         }
         let decoded = NativeReply::<T>::decode(&original, &data, T::SIGNATURE)
-            .map_err(|error| io::Error::other(format!("native retry: {error:?}")))?;
+            .map_err(|error| IoError::other(format!("native retry: {error:?}")))?;
         drop(data);
         assert_eq!(&*decoded, &expected);
         drop(decoded);
@@ -445,29 +449,29 @@ mod native_input_tests {
     /// Properties.Get returns the original variant string, including full Unicode text.
     #[test]
     fn capability_version_variant_receives_before_owned_decode_and_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         capability_roundtrip(OwnedVariant::try_from(Variant::from("1.46.0-本地"))?)
     }
 
     /// GetDevices keeps every validated object path, without truncating the native device array.
     #[test]
     fn capability_device_paths_receive_complete_array_and_recover_same_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let paths = (0..31)
             .map(|index| {
-                zbus::OwnedObjectPath::try_from(format!(
+                OwnedObjectPath::try_from(format!(
                     "/org/freedesktop/NetworkManager/Devices/{index}"
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?;
         capability_roundtrip(paths)?;
-        capability_roundtrip(Vec::<zbus::OwnedObjectPath>::new())
+        capability_roundtrip(Vec::<OwnedObjectPath>::new())
     }
 
     /// GetAll retains unknown/nested property values as well as actual DeviceType/Interface fields.
     #[test]
     fn capability_properties_preserve_complete_native_map_and_refusal_is_not_absence(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let nested = HashMap::from([("vendor".to_owned(), OwnedVariant::from(17u64))]);
         capability_roundtrip(HashMap::from([
             ("DeviceType".to_owned(), OwnedVariant::from(2u32)),
@@ -482,27 +486,26 @@ mod native_input_tests {
             ),
         ]))?;
         let original = ByteBudget::try_new(8192)?;
-        let message = zbus::Message::signal("/nm", "org.ng_gateway.Native", "Reply")
+        let message = Message::signal("/nm", "org.ng_gateway.Native", "Reply")
             .build(&OwnedVariant::try_from(Variant::from("1.46.0"))?)?;
         let pressure = original
             .reserve(original.limit() - original.used_bytes())
             .ok_or("reply pressure")?;
         assert!(matches!(
             NativeReply::<OwnedVariant>::receive(&original, &message.body()),
-            Err(ng_gateway_domain::error::NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         drop(pressure);
         assert!(
-            NativeReply::<Vec<zbus::OwnedObjectPath>>::receive(&original, &message.body())?
-                .is_none()
+            NativeReply::<Vec<OwnedObjectPath>>::receive(&original, &message.body())?.is_none()
         );
         assert!(NativeReply::<OwnedVariant>::receive(&original, &message.body())?.is_some());
         Ok(())
     }
 
-    fn settings() -> Result<HashMap<String, HashMap<String, OwnedVariant>>, zbus::Error> {
+    fn settings() -> Result<HashMap<String, HashMap<String, OwnedVariant>>, ZbusError> {
         Ok(HashMap::from([
             (
                 "connection".into(),
@@ -537,7 +540,7 @@ mod native_input_tests {
 
     #[test]
     fn official_wire_result_keeps_all_native_values_and_actual_retained_credit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let before = original.used_bytes();
         let expected = settings()?;
@@ -547,7 +550,7 @@ mod native_input_tests {
             &data,
             <HashMap<String, HashMap<String, OwnedVariant>> as Type>::SIGNATURE,
         )
-        .map_err(|error| io::Error::other(format!("settings receive: {error:?}")))?;
+        .map_err(|error| IoError::other(format!("settings receive: {error:?}")))?;
         assert_eq!(&*decoded, &expected);
         assert!(original.used_bytes() > before);
         drop(data);
@@ -566,13 +569,13 @@ mod native_input_tests {
 
     #[test]
     fn zero_and_partial_quota_refuse_without_publishing_then_recover_same_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let before = original.used_bytes();
         let data = to_bytes(Context::new(LE, 0), &settings()?)?;
         let signature = <HashMap<String, HashMap<String, OwnedVariant>> as Type>::SIGNATURE;
         let full = SettingsReply::decode(&original, &data, signature)
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            .map_err(|error| IoError::other(format!("{error:?}")))?;
         let retained = original.used_bytes() - before;
         drop(full);
         assert_eq!(original.used_bytes(), before);
@@ -589,7 +592,7 @@ mod native_input_tests {
             drop(pressure);
         }
         let received = SettingsReply::decode(&original, &data, signature)
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            .map_err(|error| IoError::other(format!("{error:?}")))?;
         drop(received);
         assert_eq!(original.used_bytes(), before);
         Ok(())
@@ -597,7 +600,7 @@ mod native_input_tests {
 
     #[test]
     fn official_nested_variants_and_empty_containers_preserve_native_result(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let nested = HashMap::from([("field".to_string(), OwnedVariant::from(17u32))]);
         let expected = HashMap::from([(
@@ -620,7 +623,7 @@ mod native_input_tests {
             &data,
             <HashMap<String, HashMap<String, OwnedVariant>> as Type>::SIGNATURE,
         )
-        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        .map_err(|error| IoError::other(format!("{error:?}")))?;
         assert_eq!(&*received, &expected);
         let received = received.modify(|values| {
             values.remove("section");
@@ -632,7 +635,7 @@ mod native_input_tests {
 
     #[test]
     fn malformed_and_signature_errors_remain_native_not_quota_absence(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let before = original.used_bytes();
         let encoded = to_bytes(Context::new(LE, 0), &settings()?)?;
@@ -650,7 +653,7 @@ mod native_input_tests {
                     assert!(!error.to_string().is_empty());
                     failures += 1;
                 }
-                _ => return Err(io::Error::other("settings prefix changed native result").into()),
+                _ => return Err(IoError::other("settings prefix changed native result").into()),
             }
             assert_eq!(original.used_bytes(), before);
         }
@@ -665,12 +668,12 @@ mod native_input_tests {
 
     #[test]
     fn actual_body_optional_receiver_distinguishes_native_absence_from_capacity(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let before = original.used_bytes();
         let expected = settings()?;
-        let message = zbus::Message::signal("/settings", "org.ng_gateway.Settings", "Changed")
-            .build(&expected)?;
+        let message =
+            Message::signal("/settings", "org.ng_gateway.Settings", "Changed").build(&expected)?;
         let body = message.body();
         let received = SettingsReply::receive(&original, &body)?.ok_or("valid settings absent")?;
         assert_eq!(&*received, &expected);
@@ -682,13 +685,13 @@ mod native_input_tests {
             .ok_or("body pressure fixture")?;
         assert!(matches!(
             SettingsReply::receive(&original, &body),
-            Err(ng_gateway_domain::error::NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         drop(pressure);
-        let wrong = zbus::Message::signal("/settings", "org.ng_gateway.Settings", "Changed")
-            .build(&42u32)?;
+        let wrong =
+            Message::signal("/settings", "org.ng_gateway.Settings", "Changed").build(&42u32)?;
         assert!(SettingsReply::receive(&original, &wrong.body())?.is_none());
         let recovered =
             SettingsReply::receive(&original, &body)?.ok_or("settings did not recover")?;

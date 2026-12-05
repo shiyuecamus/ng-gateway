@@ -6,14 +6,16 @@ use crate::{
     cancellation::{Authority, Cancellation, CancellationError},
     ffi::capability_response::{NativeResponse, NativeResponseLease},
 };
+use serde_json::Value;
+use tokio::time;
 
 use bytes::Bytes;
 use ng_gateway_error::capability::CapabilityError;
 use ng_gateway_models::artifact_platform::BinaryOsType;
-use serde::Serialize;
+use serde::{de::IgnoredAny, Serialize};
 use std::{
     future::Future,
-    io::{self, Write},
+    io::{Error as IoError, Result as StdResult, Write},
     ops::Deref,
     sync::Arc,
     time::{Duration, Instant},
@@ -131,7 +133,7 @@ where
             ));
         }
         for schema in [definition.request_schema, definition.response_schema] {
-            if !serde_json::from_str::<serde_json::Value>(schema)
+            if !serde_json::from_str::<Value>(schema)
                 .map_err(|error| {
                     CapabilityError::ConfigurationError(format!(
                         "invalid capability schema: {error}"
@@ -311,7 +313,7 @@ impl Context {
         self.check().map_err(E::from)?;
         tokio::select! { biased;
             _ = self.cancel.cancelled() => Err(E::from(CapabilityError::ServiceUnavailable)),
-            _ = tokio::time::sleep_until(self.deadline.into()) => Err(E::from(CapabilityError::Timeout(Duration::ZERO))),
+            _ = time::sleep_until(self.deadline.into()) => Err(E::from(CapabilityError::Timeout(Duration::ZERO))),
             result = future => {
                 if result.is_ok() { self.check().map_err(E::from)?; }
                 result
@@ -329,7 +331,7 @@ impl Context {
         if reply.body.len() > self.response_limit() {
             return Err(exhausted("native capability encoded response bytes"));
         }
-        serde_json::from_slice::<serde::de::IgnoredAny>(&reply.body).map_err(|cause| {
+        serde_json::from_slice::<IgnoredAny>(&reply.body).map_err(|cause| {
             CapabilityError::ExecutionError(format!("invalid native capability JSON: {cause}"))
         })?;
         Ok(reply)
@@ -419,28 +421,28 @@ struct ExactOutput<'a> {
     remaining: usize,
 }
 impl Write for ExactOutput<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("capability serialization changed after counting"))?;
+            .ok_or_else(|| IoError::other("capability serialization changed after counting"))?;
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 impl Write for EncodedLength {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("capability response exceeds admission"))?;
+            .ok_or_else(|| IoError::other("capability response exceeds admission"))?;
         self.used += bytes.len();
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }

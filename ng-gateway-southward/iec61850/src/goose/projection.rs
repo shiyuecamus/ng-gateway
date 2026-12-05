@@ -2,7 +2,7 @@
 
 use super::receiver::{Field, Limits, PointBinding};
 use crate::{
-    config::config_error,
+    config::{config_error, PathStep},
     mapping::{at, scalar, source_quality, source_time, ScalarCodec},
 };
 use chrono::{DateTime, Utc};
@@ -33,6 +33,7 @@ use ng_proto_iec61850::mms::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    iter,
     mem::size_of,
     sync::Arc,
 };
@@ -149,11 +150,11 @@ impl Projection {
                 + binding.point.key().len()
                 + binding.device.device_name().len()
                 + 128;
-            for field in std::iter::once(&binding.value)
+            for field in iter::once(&binding.value)
                 .chain(binding.quality.iter())
                 .chain(binding.time.iter())
             {
-                if field.path.len() > 64 || field.path.iter().any(|step| matches!(step, crate::config::PathStep::Component(name) if name.is_empty() || name.len() > 255)) { return Err(config_error("GOOSE field path exceeds its name/depth policy")); }
+                if field.path.len() > 64 || field.path.iter().any(|step| matches!(step, PathStep::Component(name) if name.is_empty() || name.len() > 255)) { return Err(config_error("GOOSE field path exceeds its name/depth policy")); }
                 bytes = bytes
                     .checked_add(field.path.len() * size_of::<usize>())
                     .ok_or_else(|| resource("GOOSE model byte overflow"))?;

@@ -1,0 +1,474 @@
+{
+  "schema_version": 1,
+  "policy_cases": {
+    "RS007/macro_arguments": {
+      "kind": "cargo",
+      "locked": true
+    },
+    "AR001/graph": {
+      "kind": "cargo"
+    },
+    "AR002/public_surface": {
+      "kind": "cargo"
+    },
+    "AR002/sort_ownership": {
+      "kind": "rust"
+    },
+    "AR003/web_storage_graph": {
+      "kind": "cargo"
+    },
+    "AR004/runtime_fields": {
+      "kind": "cargo"
+    },
+    "AR006/ambient_calls": {
+      "kind": "cargo"
+    },
+    "AR005/accepted": {
+      "kind": "rust"
+    },
+    "AR005/external_paths": {
+      "kind": "cargo"
+    },
+    "AR005/sdk_installation/southward": {
+      "kind": "cargo"
+    },
+    "AR005/sdk_installation/northward": {
+      "kind": "cargo"
+    },
+    "AR005/sdk_installation/budget": {
+      "kind": "cargo"
+    },
+    "AR005/rejected": {
+      "kind": "rust"
+    },
+    "AR007/macro_dependencies": {
+      "kind": "cargo"
+    },
+    "CT004/serde_flow": {
+      "kind": "cargo"
+    },
+    "CT005/error_causes": {
+      "kind": "cargo"
+    },
+    "CT007/directional_schema": {
+      "kind": "cargo",
+      "extra_inputs": [
+        "forged.json",
+        "generate.mjs",
+        "negative.ts",
+        "package.json",
+        "pnpm-lock.yaml",
+        "positive.ts",
+        "request.json"
+      ],
+      "locked": true
+    },
+    "FD001/names": {
+      "kind": "rust"
+    },
+    "FD002/factory_owner": {
+      "kind": "cargo"
+    },
+    "FD003/unary_owner": {
+      "kind": "cargo"
+    },
+    "FD004/multi_owner": {
+      "kind": "cargo"
+    },
+    "FD006/conversion_traits": {
+      "kind": "cargo"
+    },
+    "FD007/persistence_ports": {
+      "kind": "cargo"
+    },
+    "RS001/accepted": {
+      "kind": "rust"
+    },
+    "RS001/rejected": {
+      "kind": "rust"
+    },
+    "RS002/accepted": {
+      "kind": "rust"
+    },
+    "RS002/rejected": {
+      "kind": "rust"
+    },
+    "RS003/source_origins": {
+      "kind": "cargo"
+    },
+    "RS004/accepted": {
+      "kind": "rust"
+    },
+    "RS004/aliases": {
+      "kind": "cargo"
+    },
+    "RS004/rejected": {
+      "kind": "rust"
+    },
+    "RS004/use_sites": {
+      "kind": "cargo",
+      "locked": true
+    },
+    "RS005/method_identity": {
+      "kind": "cargo"
+    },
+    "RS006/accepted": {
+      "kind": "rust"
+    },
+    "RS006/compiler": {
+      "kind": "cargo"
+    },
+    "RS006/declared": {
+      "kind": "cargo"
+    },
+    "RS006/rejected": {
+      "kind": "rust"
+    },
+    "RS007/accepted": {
+      "kind": "rust"
+    },
+    "RS007/kernel_macros": {
+      "kind": "rust"
+    },
+    "RS007/rejected": {
+      "kind": "rust"
+    },
+    "RS008/accepted": {
+      "kind": "rust"
+    },
+    "RS008/rejected": {
+      "kind": "rust"
+    }
+  },
+  "architecture_rule_cases": [
+    {
+      "rules": [
+        "AR005",
+        "RS001",
+        "RS002",
+        "RS004",
+        "RS006",
+        "RS007",
+        "RS008"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/architecture/authored/mod.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR005/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR005/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/AR005/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR005/rejected/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS001/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS001/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS001/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS001/rejected/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS002/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS002/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS002/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS002/rejected/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS004/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS004/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS004/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS004/rejected/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS006/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS006/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS006/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS006/rejected/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS007/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS007/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS007/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS007/rejected/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS008/accepted/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS008/accepted/expected.json",
+        "ng-gateway-xtask/tests/fixtures/policy/RS008/rejected/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/RS008/rejected/expected.json"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "architecture::authored::tests::independent_rule_fixtures_report_exact_positions"
+      }
+    },
+    {
+      "rules": [
+        "AR001"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/architecture/dependency_graph.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR001/graph/expected.json"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "architecture::dependency_graph::tests::renamed_transitive_runtime_edge_follows_feature_and_target"
+      }
+    },
+    {
+      "rules": [
+        "FD001"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/architecture/authored/mod.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/FD001/names/source.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/FD001/names/expected.json"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "architecture::authored::tests::function_names_bind_exact_items"
+      }
+    },
+    {
+      "rules": [
+        "AR009"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/protocol_boundary.rs"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "protocol_boundary::tests::native_adapter_owner_and_real_namespace_imports_pass"
+      }
+    },
+    {
+      "rules": [
+        "AR009"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/protocol_boundary.rs"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "protocol_boundary::tests::legacy_protocol_and_every_visibility_reexport_fail"
+      }
+    },
+    {
+      "rules": [
+        "RS007"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/architecture/authored/native_review.rs"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "architecture::authored::native_review::tests::rejects_stale_native_review"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/src/northward/extension/capacity.rs",
+        "ng-gateway-core/src/northward/extension/mod.rs",
+        "ng-gateway-core/tests/unit/northward/extension/mod.rs",
+        "ng-gateway-domain/src/settings.rs",
+        "ng-gateway-repository/src/app_ext.rs",
+        "ng-gateway-repository/src/writer/mod.rs",
+        "ng-gateway-repository/src/writer/queue.rs",
+        "ng-gateway-repository/tests/unit/writer.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-baseline-cases.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "northward::extension::tests::deadline_expires_queued_work_but_shutdown_retains_started_sql_until_join"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/Cargo.toml",
+        "ng-gateway-core/src/lib.rs",
+        "ng-gateway-core/src/southward/lifecycle.rs",
+        "ng-gateway-core/src/southward/manager.rs",
+        "ng-gateway-core/src/southward/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs",
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-runtime/src/admission/task.rs",
+        "ng-gateway-runtime/src/allocation/mod.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "southward::snapshot_gc::queue::tests::full_fifo_reuses_backing"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/Cargo.toml",
+        "ng-gateway-core/src/lib.rs",
+        "ng-gateway-core/src/southward/lifecycle.rs",
+        "ng-gateway-core/src/southward/manager.rs",
+        "ng-gateway-core/src/southward/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs",
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-runtime/src/admission/task.rs",
+        "ng-gateway-runtime/src/allocation/mod.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "southward::snapshot_gc::queue::tests::fifo_refuses_before_allocation"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/Cargo.toml",
+        "ng-gateway-core/src/lib.rs",
+        "ng-gateway-core/src/southward/lifecycle.rs",
+        "ng-gateway-core/src/southward/manager.rs",
+        "ng-gateway-core/src/southward/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs",
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-runtime/src/admission/task.rs",
+        "ng-gateway-runtime/src/allocation/mod.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "southward::snapshot_gc::queue::tests::dropped_wait_preserves_wake"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/Cargo.toml",
+        "ng-gateway-core/src/lib.rs",
+        "ng-gateway-core/src/southward/lifecycle.rs",
+        "ng-gateway-core/src/southward/manager.rs",
+        "ng-gateway-core/src/southward/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs",
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-runtime/src/admission/task.rs",
+        "ng-gateway-runtime/src/allocation/mod.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "southward::snapshot_gc::lifecycle_tests::partial_admission_retains_worker"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/Cargo.toml",
+        "ng-gateway-core/src/lib.rs",
+        "ng-gateway-core/src/southward/lifecycle.rs",
+        "ng-gateway-core/src/southward/manager.rs",
+        "ng-gateway-core/src/southward/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs",
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-runtime/src/admission/task.rs",
+        "ng-gateway-runtime/src/allocation/mod.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "southward::snapshot_gc::lifecycle_tests::stop_waits_for_prune"
+      }
+    },
+    {
+      "rules": [
+        "AR008"
+      ],
+      "inputs": [
+        "Cargo.lock",
+        "ng-gateway-core/Cargo.toml",
+        "ng-gateway-core/src/lib.rs",
+        "ng-gateway-core/src/southward/lifecycle.rs",
+        "ng-gateway-core/src/southward/manager.rs",
+        "ng-gateway-core/src/southward/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs",
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-runtime/src/admission/task.rs",
+        "ng-gateway-runtime/src/allocation/mod.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/system/system-current-cases.json"
+      ],
+      "case": {
+        "package": "ng-gateway-core",
+        "target": "lib",
+        "source": "ng-gateway-core/src/lib.rs",
+        "case": "southward::snapshot_gc::lifecycle_tests::expired_stop_retains_prune"
+      }
+    },
+    {
+      "rules": [
+        "AR003"
+      ],
+      "inputs": [
+        "ng-gateway-xtask/src/architecture/dependency_graph.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/Cargo.toml",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/helper/Cargo.toml",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/helper/src/lib.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/orm/Cargo.toml",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/orm/src/lib.rs",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/transport/Cargo.toml",
+        "ng-gateway-xtask/tests/fixtures/policy/AR003/web_storage_graph/transport/src/lib.rs"
+      ],
+      "case": {
+        "package": "ng-gateway-xtask",
+        "target": "ng-gateway-xtask",
+        "source": "ng-gateway-xtask/src/main.rs",
+        "case": "architecture::dependency_graph::tests::web_storage_edge"
+      }
+    }
+  ]
+}

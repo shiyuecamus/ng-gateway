@@ -5,9 +5,11 @@ use super::{
     group::Sources,
 };
 use crate::config::config_error;
+use chrono::Utc;
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_iec61850::goose::source::Status;
 use std::time::{Duration, Instant};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 /// The source state and its host memory leases end before the physical capture lease.
@@ -115,7 +117,7 @@ impl Runtime {
             .sources
             .as_mut()
             .ok_or_else(|| config_error("GOOSE sources already closed"))?
-            .retire_generation(chrono::Utc::now());
+            .retire_generation(Utc::now());
         match (result, withdrawal) {
             (result, Ok(())) => result,
             (Ok(()), Err(freshness)) => Err(DriverError::ShutdownIncomplete {
@@ -166,7 +168,7 @@ impl Runtime {
                     .checked_add(self.health_interval)
                     .ok_or_else(|| config_error("GOOSE capture health deadline overflow"))?;
             }
-            sources.advance_due(now, chrono::Utc::now())?;
+            sources.advance_due(now, Utc::now())?;
             if let Some((initialization_deadline, timeout)) = initialization {
                 sources.check_generation()?;
                 capture.check_interface()?;
@@ -174,7 +176,7 @@ impl Runtime {
                 if completed_at >= initialization_deadline {
                     return Err(DriverError::Timeout(timeout));
                 }
-                sources.advance_due(completed_at, chrono::Utc::now())?;
+                sources.advance_due(completed_at, Utc::now())?;
                 if sources.inspect().all(|source| {
                     source.status == Status::Active
                         && source.source_epoch > 0
@@ -228,7 +230,7 @@ impl Runtime {
                     reason: "GOOSE absolute shutdown deadline elapsed with retained source/capture owners".into(),
                 });
             }
-            if let Err(cause) = sources.retire_generation(chrono::Utc::now()) {
+            if let Err(cause) = sources.retire_generation(Utc::now()) {
                 let delay = sources.retirement_retry_interval();
                 if Instant::now() >= deadline {
                     return Err(DriverError::ShutdownIncomplete {
@@ -240,7 +242,7 @@ impl Runtime {
                 let wake = Instant::now()
                     .checked_add(delay)
                     .ok_or_else(|| config_error("GOOSE retirement retry deadline overflow"))?;
-                tokio::time::sleep_until(wake.min(deadline).into()).await;
+                time::sleep_until(wake.min(deadline).into()).await;
                 continue;
             }
             if let Some(capture) = self.capture.take() {

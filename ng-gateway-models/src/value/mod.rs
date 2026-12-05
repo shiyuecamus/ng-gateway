@@ -1,15 +1,17 @@
+use chrono::{DateTime, Utc};
+use serde_json::{Number, Value};
 pub mod binary;
 pub mod data_type;
 pub mod text;
 
 use self::{binary::BinaryValue, data_type::DataType};
-use base64::Engine as _;
+use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
 use serde::{Serialize, Serializer};
 use std::{
     alloc::Layout,
     borrow::Cow,
-    fmt::{self, Display},
+    fmt::{Display, Formatter, Result as FmtResult},
     str::FromStr,
     sync::Arc,
 };
@@ -185,7 +187,7 @@ impl Serialize for NGValue {
 struct HexOctets<'a>(&'a [u8]);
 
 impl Display for HexOctets<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         let (words, remainder) = self.0.as_chunks::<8>();
         for bytes in words {
             let word = u64::from_be_bytes(*bytes);
@@ -267,41 +269,35 @@ impl NGValue {
     ///
     /// This conversion is intended for encoding stage (northbound plugins) and
     /// should not be used on the hot path inside collectors/snapshots.
-    pub fn to_json_value(&self, opts: NGValueJsonOptions) -> serde_json::Value {
+    pub fn to_json_value(&self, opts: NGValueJsonOptions) -> Value {
         match self {
-            NGValue::Boolean(v) => serde_json::Value::Bool(*v),
-            NGValue::Int8(v) => serde_json::Value::Number((*v as i64).into()),
-            NGValue::UInt8(v) => serde_json::Value::Number((*v as u64).into()),
-            NGValue::Int16(v) => serde_json::Value::Number((*v as i64).into()),
-            NGValue::UInt16(v) => serde_json::Value::Number((*v as u64).into()),
-            NGValue::Int32(v) => serde_json::Value::Number((*v as i64).into()),
-            NGValue::UInt32(v) => serde_json::Value::Number((*v as u64).into()),
-            NGValue::Int64(v) => serde_json::Value::String(v.to_string()),
-            NGValue::Int128(v) => serde_json::Value::String(v.to_string()),
-            NGValue::UInt64(v) => serde_json::Value::String(v.to_string()),
-            NGValue::Float32(v) => {
-                serde_json::Number::from_f64(*v as f64).map_or(serde_json::Value::Null, Into::into)
-            }
-            NGValue::Float64(v) => {
-                serde_json::Number::from_f64(*v).map_or(serde_json::Value::Null, Into::into)
-            }
-            NGValue::String(v) => serde_json::Value::String(v.to_string()),
+            NGValue::Boolean(v) => Value::Bool(*v),
+            NGValue::Int8(v) => Value::Number((*v as i64).into()),
+            NGValue::UInt8(v) => Value::Number((*v as u64).into()),
+            NGValue::Int16(v) => Value::Number((*v as i64).into()),
+            NGValue::UInt16(v) => Value::Number((*v as u64).into()),
+            NGValue::Int32(v) => Value::Number((*v as i64).into()),
+            NGValue::UInt32(v) => Value::Number((*v as u64).into()),
+            NGValue::Int64(v) => Value::String(v.to_string()),
+            NGValue::Int128(v) => Value::String(v.to_string()),
+            NGValue::UInt64(v) => Value::String(v.to_string()),
+            NGValue::Float32(v) => Number::from_f64(*v as f64).map_or(Value::Null, Into::into),
+            NGValue::Float64(v) => Number::from_f64(*v).map_or(Value::Null, Into::into),
+            NGValue::String(v) => Value::String(v.to_string()),
             NGValue::Binary(v) => {
                 let s = match opts.binary {
-                    BinaryJsonEncoding::Base64 => {
-                        base64::engine::general_purpose::STANDARD.encode(v.as_ref())
-                    }
+                    BinaryJsonEncoding::Base64 => general_purpose::STANDARD.encode(v.as_ref()),
                     BinaryJsonEncoding::Hex => hex::encode(v.as_ref()),
                 };
-                serde_json::Value::String(s)
+                Value::String(s)
             }
             NGValue::Timestamp(v) => match opts.timestamp {
-                TimestampJsonEncoding::UnixMs => serde_json::Value::Number((*v).into()),
+                TimestampJsonEncoding::UnixMs => Value::Number((*v).into()),
                 TimestampJsonEncoding::Rfc3339Utc => {
                     // Avoid panicking on out-of-range timestamp by falling back to number.
-                    match chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*v) {
-                        Some(dt) => serde_json::Value::String(dt.to_rfc3339()),
-                        None => serde_json::Value::Number((*v).into()),
+                    match DateTime::<Utc>::from_timestamp_millis(*v) {
+                        Some(dt) => Value::String(dt.to_rfc3339()),
+                        None => Value::Number((*v).into()),
                     }
                 }
             },
@@ -323,7 +319,7 @@ impl NGValue {
     /// # Performance
     /// - Intended to be used on the encoding boundary only (not inside core snapshot/update hot loops)
     /// - For true zero-allocation hot paths, drivers should produce `NGValue` directly.
-    pub fn try_from_json_scalar(expected: DataType, v: &serde_json::Value) -> Option<Self> {
+    pub fn try_from_json_scalar(expected: DataType, v: &Value) -> Option<Self> {
         match expected {
             DataType::Boolean => v.as_bool().map(NGValue::Boolean),
             DataType::Int8 => v
@@ -372,7 +368,7 @@ impl NGValue {
                     }
                 } else {
                     // Fallback: base64
-                    base64::engine::general_purpose::STANDARD.decode(st).ok()?
+                    general_purpose::STANDARD.decode(st).ok()?
                 };
                 Some(NGValue::Binary(BinaryValue::from(bytes)))
             }
@@ -384,7 +380,7 @@ impl NGValue {
                     return i64::try_from(u).ok().map(NGValue::Timestamp);
                 }
                 if let Some(s) = v.as_str() {
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
                         return Some(NGValue::Timestamp(dt.timestamp_millis()));
                     }
                 }
@@ -395,7 +391,7 @@ impl NGValue {
 }
 
 /// Decode only an explicitly typed canonical decimal representation, never guess a string's type.
-fn canonical_decimal<T: FromStr + Display>(value: &serde_json::Value) -> Option<T> {
+fn canonical_decimal<T: FromStr + Display>(value: &Value) -> Option<T> {
     let text = value.as_str()?;
     let parsed = text.parse::<T>().ok()?;
     (parsed.to_string() == text).then_some(parsed)
@@ -1237,13 +1233,11 @@ impl TryFrom<&NGValue> for String {
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
             NGValue::String(s) => Ok(s.to_string()),
-            NGValue::Binary(b) => Ok(base64::engine::general_purpose::STANDARD.encode(b.as_ref())),
-            NGValue::Timestamp(ms) => {
-                match chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*ms) {
-                    Some(dt) => Ok(dt.to_rfc3339()),
-                    None => Ok(ms.to_string()),
-                }
-            }
+            NGValue::Binary(b) => Ok(general_purpose::STANDARD.encode(b.as_ref())),
+            NGValue::Timestamp(ms) => match DateTime::<Utc>::from_timestamp_millis(*ms) {
+                Some(dt) => Ok(dt.to_rfc3339()),
+                None => Ok(ms.to_string()),
+            },
             NGValue::Boolean(b) => Ok(b.to_string()),
             NGValue::Int8(n) => Ok(n.to_string()),
             NGValue::UInt8(n) => Ok(n.to_string()),
@@ -1270,15 +1264,11 @@ impl<'a> TryFrom<&'a NGValue> for Cow<'a, str> {
     fn try_from(v: &'a NGValue) -> Result<Self, Self::Error> {
         Ok(match v {
             NGValue::String(s) => Cow::Borrowed(s.as_ref()),
-            NGValue::Binary(b) => {
-                Cow::Owned(base64::engine::general_purpose::STANDARD.encode(b.as_ref()))
-            }
-            NGValue::Timestamp(ms) => {
-                match chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*ms) {
-                    Some(dt) => Cow::Owned(dt.to_rfc3339()),
-                    None => Cow::Owned(ms.to_string()),
-                }
-            }
+            NGValue::Binary(b) => Cow::Owned(general_purpose::STANDARD.encode(b.as_ref())),
+            NGValue::Timestamp(ms) => match DateTime::<Utc>::from_timestamp_millis(*ms) {
+                Some(dt) => Cow::Owned(dt.to_rfc3339()),
+                None => Cow::Owned(ms.to_string()),
+            },
             NGValue::Boolean(b) => Cow::Owned(b.to_string()),
             NGValue::Int8(n) => Cow::Owned(n.to_string()),
             NGValue::UInt8(n) => Cow::Owned(n.to_string()),
@@ -1441,9 +1431,10 @@ impl TryFrom<&NGValue> for i128 {
 #[cfg(test)]
 mod binary_json_tests {
     use super::*;
+    use serde_json::Value;
     use std::{
         error::Error,
-        io::{self, Write},
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     };
 
     struct LimitedWriter {
@@ -1451,14 +1442,14 @@ mod binary_json_tests {
         maximum: usize,
     }
     impl Write for LimitedWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
             if bytes.len() > self.maximum.saturating_sub(self.bytes.len()) {
-                return Err(io::Error::other("canonical JSON byte limit"));
+                return Err(IoError::other("canonical JSON byte limit"));
             }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> StdResult<()> {
             Ok(())
         }
     }
@@ -1478,10 +1469,7 @@ mod binary_json_tests {
                     .collect::<String>();
                 let value = NGValue::Binary(bytes.into());
                 assert_eq!(serde_json::to_string(&value)?, format!("\"{expected}\""));
-                assert_eq!(
-                    serde_json::to_value(&value)?,
-                    serde_json::Value::String(expected)
-                );
+                assert_eq!(serde_json::to_value(&value)?, Value::String(expected));
                 assert_eq!(
                     serde_json::to_value(&value)?,
                     value.to_json_value(NGValueJsonOptions::default())
@@ -1525,34 +1513,35 @@ mod binary_json_tests {
             writes: usize,
         }
         impl Write for Broken {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
                 self.writes += 1;
                 if self.writes >= 2 {
-                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed"));
+                    return Err(IoError::new(StdErrorKind::BrokenPipe, "peer closed"));
                 }
                 Ok(bytes.len())
             }
-            fn flush(&mut self) -> io::Result<()> {
+            fn flush(&mut self) -> StdResult<()> {
                 Ok(())
             }
         }
         let value = NGValue::Binary(vec![0xab; 1025].into());
         let error =
             serde_json::to_writer(Broken { writes: 0 }, &value).expect_err("writer is broken");
-        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::BrokenPipe));
+        assert_eq!(error.io_error_kind(), Some(StdErrorKind::BrokenPipe));
     }
 }
 
 #[cfg(test)]
 mod wide_integer_tests {
     use super::{DataType, NGValue, NGValueJsonOptions};
+    use serde_json::{Error, Value};
     use std::sync::Arc;
 
     #[test]
-    fn int128_extremes_use_exact_json_strings() -> Result<(), serde_json::Error> {
+    fn int128_extremes_use_exact_json_strings() -> Result<(), Error> {
         for number in [i128::MIN, i128::MAX, 0, 9_007_199_254_740_993] {
             let value = NGValue::Int128(number);
-            let json = serde_json::Value::String(number.to_string());
+            let json = Value::String(number.to_string());
             assert_eq!(serde_json::to_value(&value)?, json);
             assert_eq!(value.to_json_value(NGValueJsonOptions::default()), json);
             assert_eq!(
@@ -1569,7 +1558,7 @@ mod wide_integer_tests {
 
     #[test]
     fn wide_integer_json_is_canonical_and_never_accepts_an_untyped_numeric_payload(
-    ) -> Result<(), serde_json::Error> {
+    ) -> Result<(), Error> {
         for value in [
             NGValue::Int64(i64::MIN),
             NGValue::Int64(i64::MAX),

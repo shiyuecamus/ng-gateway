@@ -1,8 +1,13 @@
 //! Local status and receiving ownership with an unavailable installed control store.
 
 use super::{tests::closed_control_store, *};
+use crate::auth::tests::Fixture;
 use ng_gateway_domain::{authentication::Permission, rbac::SYSTEM_ADMIN_ROLE_CODE};
-use std::{error::Error, io, panic::catch_unwind};
+use std::{
+    error::Error,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    panic::catch_unwind,
+};
 
 /// Readiness, cancellation and permit counters retain their original independent meanings.
 #[tokio::test]
@@ -134,7 +139,7 @@ async fn registry_expansion_checks_the_original_backing_before_policy_commit(
     let available = original.limit() - original.used_bytes();
     let pressure = original
         .reserve(available)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let possible = ControlAdmissionQuotaLimits {
         max_pending: initial.max_pending + 1,
         ..initial
@@ -161,7 +166,7 @@ async fn registry_expansion_checks_the_original_backing_before_policy_commit(
 #[tokio::test]
 async fn credential_lease_keeps_the_same_execution_across_online_quota_revisions(
 ) -> Result<(), Box<dyn Error>> {
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = ControlSettings {
         max_pending: 1,
@@ -235,7 +240,7 @@ async fn fault_snapshot_keeps_first_scalar_prefix_and_receiving_owner_through_re
     let source_only = original.used_bytes();
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         ControlFault::new(&original),
         Err(NGError::DataAdmission)
@@ -254,7 +259,7 @@ async fn fault_snapshot_keeps_first_scalar_prefix_and_receiving_owner_through_re
     let first = format!("{}ignored tail", "🙂".repeat(1024));
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(coordinator.fault.snapshot(&receiving)?.is_none());
     // Recording uses its already admitted fixed slot even when no new bytes are available.
     coordinator.fault.record(&first);
@@ -313,7 +318,7 @@ async fn credentials_use_original_credit() -> Result<(), Box<dyn Error>> {
     assert_eq!(receiving.bytes(), 0);
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let mut witnessed = false;
     let refused = coordinator.status_with_credentials(&receiving, || {
         witnessed = true;
@@ -339,7 +344,7 @@ async fn credentials_use_original_credit() -> Result<(), Box<dyn Error>> {
     coordinator.fault.record(first);
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     witnessed = false;
     let refused = coordinator.status_with_credentials(&receiving, || {
         witnessed = true;
@@ -385,7 +390,7 @@ async fn bootstrap_status_copy_refuses_recovers_and_retains_the_last_receipt(
     let alias = receiving.clone();
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         coordinator.status_with_credentials(&receiving, || false),
         Err(NGError::DataAdmission)
@@ -451,7 +456,7 @@ async fn poisoned_fault_snapshot_preserves_fixed_text_and_refuses_without_losing
     let baseline = original.used_bytes();
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         coordinator.status(&receiving),
         Err(NGError::DataAdmission)

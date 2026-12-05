@@ -44,7 +44,6 @@ pub(super) fn gateway_persistence(repository: &Arc<SqliteRepository>) -> Gateway
         driver_registrations: repository.driver_registrations(),
         quota_alarms: repository.quota_alarms(),
         quota_changes: repository.quota_changes(),
-        app_references: repository.app_reference_reader(),
         control_history: repository.control_history(),
     }
 }
@@ -57,6 +56,9 @@ pub(super) fn web_startup(
 ) -> WebStartup {
     WebStartup {
         infrastructure: WebInfrastructure {
+            memory: process.memory().clone(),
+            tasks: process.tasks().clone(),
+            inspection: process.inspection(),
             readiness: process.readiness(),
             startup: process.start.clone(),
             execution: process.execution().clone(),

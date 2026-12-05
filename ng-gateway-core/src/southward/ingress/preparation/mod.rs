@@ -16,10 +16,11 @@ use ng_gateway_models::{
 };
 use ng_gateway_native::collection::ReceivedCollection;
 use ng_gateway_runtime::admission::ByteLease;
-#[cfg(test)]
-use ng_gateway_sdk::collection::CollectionOutcome;
 use ng_gateway_sdk::{
-    collection::{CollectionPoint, PointCollectionResult, PointCollectionStatus},
+    admission::ByteBudget,
+    collection::{
+        CollectionOutcome, CollectionPoint, PointCollectionResult, PointCollectionStatus,
+    },
     ingress::{IngressError, IngressGeneration, IngressWork},
     northward::model::PointMeta,
     southward::types::Status,
@@ -31,7 +32,6 @@ use std::{alloc::Layout, borrow::Cow, mem, sync::Arc};
 pub(super) enum PollingResult<'a> {
     /// Host-owned result validated against the original plan by the native decoder.
     Native(&'a ReceivedCollection),
-    #[cfg(test)]
     Rust(&'a CollectionOutcome),
 }
 
@@ -39,16 +39,13 @@ impl<'a> PollingResult<'a> {
     pub(super) fn coverage(self) -> &'a [PointCollectionResult] {
         match self {
             Self::Native(result) => result.coverage(),
-            #[cfg(test)]
             Self::Rust(result) => result.coverage(),
         }
     }
 
-    #[cfg(feature = "phase01-observation")]
     pub(super) fn point_key_copy_bytes(self) -> u64 {
         match self {
             Self::Native(result) => result.point_key_copy_bytes(),
-            #[cfg(test)]
             Self::Rust(_) => 0,
         }
     }
@@ -87,7 +84,7 @@ enum Staging<'a> {
         /// Original captured producer generation.
         generation: IngressGeneration,
         /// The authoritative gateway byte domain, never a substitute pool.
-        budget: ng_gateway_sdk::admission::ByteBudget,
+        budget: ByteBudget,
     },
 }
 
@@ -201,7 +198,6 @@ impl<'work> PreparedBatches<'work> {
                         false,
                         None,
                     ),
-                    #[cfg(test)]
                     PollingResult::Rust(outcome) => {
                         let data = BatchSource::Rust(outcome.data());
                         (data, missing, false, Some(data))

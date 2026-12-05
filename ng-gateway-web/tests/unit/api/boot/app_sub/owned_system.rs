@@ -1,5 +1,6 @@
 //! Real installed repository and isolated request and SQLite row domains.
 use crate::ingress::owner::{Origin, Owner};
+use actix_web::rt::{System, SystemRunner};
 use ng_gateway_domain::{ports::app_sub::AppSubReader, settings::Sqlite, web::input::RequestInput};
 use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
@@ -15,42 +16,47 @@ use ng_gateway_sdk::{
 };
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{sqlx, DatabaseConnection};
-use std::{io, sync::Arc, time::Instant};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    sync::Arc,
+    time::Instant,
+};
 use tempfile::TempDir;
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+use tokio::runtime::{Builder, Runtime};
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 tokio::task_local! { static TEST_EXECUTION:RuntimeContext; }
 pub(super) struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 impl OwnedSystem {
     pub(super) fn new() -> Self {
         let original =
             ByteBudget::try_new(64 * 1024 * 1024).expect("subscription fixture original domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("subscription fixture runtime")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("subscription fixture runtime")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
-    pub(super) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub(super) fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
-pub(super) fn web_owner() -> io::Result<Shared<Owner>> {
+pub(super) fn web_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
         Owner::new(execution.clone(), process.into(), 8, 2)
     })
 }
-pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
+pub(super) fn receiving(owner: &Shared<Owner>) -> StdResult<RequestInput<()>> {
     let origin = Owner::arrive(owner, Instant::now())?;
     let business = Origin::business(&origin)?;
     let original = business.allocation_budget().clone();
@@ -76,6 +82,7 @@ impl<'a> Seed<'a> {
 }
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
+    pub(super) seed_db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     repository: SqliteRepository,
     _directory: TempDir,
@@ -89,17 +96,20 @@ impl Fixture {
         let config = Sqlite {
             path: path
                 .to_str()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+                .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?
                 .into(),
-            max_connections: 1,
+            max_read_connections: 1,
             max_value_bytes: 8 * 1024 * 1024,
             max_result_rows: 2048,
             max_result_bytes: 8 * 1024 * 1024,
             result_storage_bytes: rows.limit(),
             ..Sqlite::default()
         };
+        InstalledSqlite::initialize_at(&config.database_file()).await?;
+        let seed_db = InstalledSqlite::fixture_connection(&config).await?;
         let (repository, db) =
-            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+            InstalledSqlite::open_with_reader_pool(&config, native_budget, [0x41; 32].into())
+                .await?;
         let pool = db.get_sqlite_connection_pool();
         let initial = pool.acquire().await?;
         // Measure the replacement physical connection in the test's original row domain.
@@ -115,14 +125,15 @@ impl Fixture {
         assert!(rows.used_bytes() > baseline);
         drop(row);
         assert_eq!(rows.used_bytes(), baseline);
-        sqlx::query("INSERT INTO plugin(id,name,plugin_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1001,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/plugin',?,'{}')").bind(SDK_BOOT_CONTRACT).bind(SDK_VERSION).bind("a".repeat(64)).execute(db.get_sqlite_connection_pool()).await?;
+        sqlx::query("INSERT INTO plugin(id,name,plugin_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1001,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/plugin',?,'{}')").bind(SDK_BOOT_CONTRACT).bind(SDK_VERSION).bind("a".repeat(64)).execute(seed_db.get_sqlite_connection_pool()).await?;
         let retry = serde_json::to_string(&RetryPolicy::default())?;
         let queue = serde_json::to_string(&QueuePolicy::default())?;
         for id in [1001_i32, 1002] {
-            sqlx::query("INSERT INTO app(id,plugin_id,name,config,retry_policy,queue_policy,status,desired_revision,applied_revision,configuration_state) VALUES(?,1001,?,'{}',?,?,1,1,1,'disabled')").bind(id).bind(format!("fixture-app-{id}")).bind(&retry).bind(&queue).execute(db.get_sqlite_connection_pool()).await?;
+            sqlx::query("INSERT INTO app(id,plugin_id,name,config,retry_policy,queue_policy,status,desired_revision,applied_revision,configuration_state) VALUES(?,1001,?,'{}',?,?,1,1,1,'disabled')").bind(id).bind(format!("fixture-app-{id}")).bind(&retry).bind(&queue).execute(seed_db.get_sqlite_connection_pool()).await?;
         }
         Ok(Self {
             db,
+            seed_db,
             rows,
             repository,
             _directory: directory,
@@ -140,7 +151,7 @@ impl Fixture {
         .bind(row.all)
         .bind(row.ids)
         .bind(row.priority)
-        .execute(self.db.get_sqlite_connection_pool())
+        .execute(self.seed_db.get_sqlite_connection_pool())
         .await?;
         assert_eq!(inserted.rows_affected(), 1);
         Ok(())

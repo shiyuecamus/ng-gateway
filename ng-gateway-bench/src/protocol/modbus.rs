@@ -11,12 +11,16 @@ use ng_driver_modbus::{
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
-    error::DriverResult,
+    admission::ByteBudget,
+    allocation::{PreparedShared, Shared},
+    error::{DriverError, DriverResult},
+    installation::InstallationRoot,
+    revocation,
     southward::{
         concurrency::CollectorConcurrencyProfile,
         model::{ConnectionPolicy, SouthwardInitContext},
         supervised::SupervisedDriver,
-        transport::noop::NoopSouthwardTransportMeter,
+        transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         Driver, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
@@ -27,7 +31,8 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, env, sync::Arc};
+use tracing::Span;
 
 /// Arguments for `build_modbus_channel_runtime`.
 ///
@@ -179,56 +184,58 @@ pub async fn build_modbus_channel_runtime(
 
     let channel_id = runtime_channel.id();
 
-    let ctx = SouthwardInitContext {
-        allocation_budget: ng_gateway_sdk::admission::ByteBudget::try_new(256 * 1024 * 1024)
-            .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
-        pending_ingress: ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)
-            .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
-        prepared: None,
-        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        ethernet_captures:
-            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-                16,
-                64 * 1024 * 1024,
-            )?,
-        devices: devices.clone(),
-        points_by_device: collect_items
-            .iter()
-            .map(|(d, pts)| (d.id(), pts.to_vec()))
-            .collect(),
-        runtime_channel: runtime_channel as Arc<dyn RuntimeChannel>,
-        ingress,
-        channel_id,
-        transport_meter: Arc::new(NoopSouthwardTransportMeter),
-        observer_factory: Arc::new(NoopObserverFactory),
+    let ctx = {
+        let allocation_budget =
+            ByteBudget::try_new(256 * 1024 * 1024).map_err(|_| DriverError::ServiceUnavailable)?;
+        SouthwardInitContext {
+            installation_root: InstallationRoot::new(
+                &env::current_dir()
+                    .map_err(|err| DriverError::ConfigurationError(err.to_string()))?,
+                &allocation_budget,
+            )
+            .map_err(|err| DriverError::ConfigurationError(err.to_string()))?,
+            allocation_budget,
+            pending_ingress: ByteBudget::try_new(64 * 1024 * 1024)
+                .map_err(|_| DriverError::ServiceUnavailable)?,
+            prepared: None,
+            revocations: Arc::new(revocation::Unavailable),
+            ethernet_captures: EthernetCaptureRegistry::new(16, 64 * 1024 * 1024)?,
+            devices: devices.clone(),
+            points_by_device: collect_items
+                .iter()
+                .map(|(d, pts)| (d.id(), pts.to_vec()))
+                .collect(),
+            runtime_channel: runtime_channel as Arc<dyn RuntimeChannel>,
+            ingress,
+            channel_id,
+            transport_meter: Arc::new(NoopSouthwardTransportMeter),
+            observer_factory: Arc::new(NoopObserverFactory),
+        }
     };
 
-    let output_storage = ng_gateway_sdk::allocation::PreparedShared::<
-        SupervisedDriver<ModbusConnector>,
-    >::try_new(&ctx.allocation_budget)
-    .map_err(|error| {
-        ng_gateway_sdk::error::DriverError::ExecutionError(format!(
-            "benchmark driver output admission refused: {error}"
-        ))
-    })?;
+    let output_storage =
+        PreparedShared::<SupervisedDriver<ModbusConnector>>::try_new(&ctx.allocation_budget)
+            .map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "benchmark driver output admission refused: {error}"
+                ))
+            })?;
     let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <ModbusConnector as Connector>::new(ctx).await?;
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<ModbusConnector> = SupervisedDriver::new_with_concurrency_profile(
         loop_,
         CollectorConcurrencyProfile::concurrent(args.tcp_pool_size as usize),
     );
-    let driver: ng_gateway_sdk::allocation::Shared<dyn Driver> = output_storage
+    let driver: Shared<dyn Driver> = output_storage
         .initialize(driver)
         .map_err(|error| {
-            ng_gateway_sdk::error::DriverError::ExecutionError(format!(
-                "driver output initialization failed: {error}"
-            ))
+            DriverError::ExecutionError(format!("driver output initialization failed: {error}"))
         })?
         .map(|value| value as &dyn Driver);
 

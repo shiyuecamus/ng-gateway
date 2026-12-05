@@ -15,11 +15,13 @@ use crate::{
     error::{NorthwardError, NorthwardResult},
     northward::extension::ExtensionStore,
 };
+use serde_json::Value;
 
 use ng_gateway_plugin_wire::extension::{ExtensionFailure, ExtensionReply, ExtensionRequest};
 use std::{
     collections::HashMap,
     ffi::c_void,
+    io::ErrorKind as StdErrorKind,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -70,7 +72,7 @@ impl NativeExtensionStore {
 
     async fn request(
         &self,
-        request: ExtensionRequest<&str, serde_json::Value, &[&str]>,
+        request: ExtensionRequest<&str, Value, &[&str]>,
     ) -> NorthwardResult<ExtensionReply> {
         let call = self.dispatch(request)?;
         let body = call
@@ -88,10 +90,7 @@ impl NativeExtensionStore {
         Ok(value)
     }
 
-    fn dispatch(
-        &self,
-        request: ExtensionRequest<&str, serde_json::Value, &[&str]>,
-    ) -> NorthwardResult<Call> {
+    fn dispatch(&self, request: ExtensionRequest<&str, Value, &[&str]>) -> NorthwardResult<Call> {
         let key = NgOperationKey {
             id: self
                 .next_operation
@@ -100,7 +99,7 @@ impl NativeExtensionStore {
             generation: self.generation.get(),
         };
         let bytes = wire::json(&self.original, &request).map_err(|error| match error.kind() {
-            std::io::ErrorKind::OutOfMemory => transport_error(NG_STATUS_RESOURCE_LIMIT),
+            StdErrorKind::OutOfMemory => transport_error(NG_STATUS_RESOURCE_LIMIT),
             _ => NorthwardError::SerializationError {
                 reason: error.to_string(),
             },
@@ -126,6 +125,13 @@ impl ExtensionStore for NativeExtensionStore {
     async fn delete(&self, key: &str) -> NorthwardResult<bool> {
         match self.request(ExtensionRequest::Delete { key }).await? {
             ExtensionReply::Bool(value) => Ok(value),
+            _ => Err(transport_error(NG_STATUS_INVALID_BUFFER)),
+        }
+    }
+
+    async fn delete_many(&self, keys: &[&str]) -> NorthwardResult<u64> {
+        match self.request(ExtensionRequest::DeleteMany { keys }).await? {
+            ExtensionReply::Deleted(count) => Ok(count),
             _ => Err(transport_error(NG_STATUS_INVALID_BUFFER)),
         }
     }
@@ -160,7 +166,7 @@ impl ExtensionStore for NativeExtensionStore {
         }
     }
 
-    async fn get_raw(&self, key: &str) -> NorthwardResult<Option<serde_json::Value>> {
+    async fn get_raw(&self, key: &str) -> NorthwardResult<Option<Value>> {
         match self.request(ExtensionRequest::GetRaw { key }).await? {
             ExtensionReply::Missing => Ok(None),
             ExtensionReply::Value(value) => Ok(Some(value)),
@@ -168,7 +174,7 @@ impl ExtensionStore for NativeExtensionStore {
         }
     }
 
-    async fn set_raw(&self, key: &str, value: serde_json::Value) -> NorthwardResult<()> {
+    async fn set_raw(&self, key: &str, value: Value) -> NorthwardResult<()> {
         match self
             .request(ExtensionRequest::SetRaw { key, value })
             .await?
@@ -178,10 +184,7 @@ impl ExtensionStore for NativeExtensionStore {
         }
     }
 
-    async fn get_many_raw(
-        &self,
-        keys: &[&str],
-    ) -> NorthwardResult<HashMap<String, serde_json::Value>> {
+    async fn get_many_raw(&self, keys: &[&str]) -> NorthwardResult<HashMap<String, Value>> {
         match self.request(ExtensionRequest::GetManyRaw { keys }).await? {
             ExtensionReply::Map(values) => Ok(values),
             _ => Err(transport_error(NG_STATUS_INVALID_BUFFER)),

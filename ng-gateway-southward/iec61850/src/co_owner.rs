@@ -2,18 +2,19 @@
 
 use crate::{
     association::{Link, PendingWrite, RequestDeadlines},
-    config::{config_error, selector},
+    config::{config_error, selector, SboClass},
     handle::ControlJob,
     mapping::ScalarCodec,
     model::ControlPoint,
     session::{ParameterPrepareError, VerifiedControl},
 };
+use mms::Pdu;
 use ng_gateway_models::{
     control::{
         binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
         phase::ControlSendPhase,
     },
-    value::NGValue,
+    value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
     control::{ControlContext, ControlOutcome},
@@ -26,7 +27,9 @@ use ng_proto_iec61850::mms::{
         operation::{Effect, Operation, SendPhase, Stage},
         ControlReport, ControlTimestamp, Origin,
     },
+    owner::Ticket,
 };
+use oneshot::Sender;
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -101,7 +104,7 @@ impl<'a> CoIntent<'a> {
             .then_some(next)
     }
 
-    pub(crate) fn timestamp_kind(&self) -> ng_proto_iec61850::mms::control::layout::TimestampKind {
+    pub(crate) fn timestamp_kind(&self) -> TimestampKind {
         self.verified.layout.operate().timestamp()
     }
 
@@ -120,8 +123,7 @@ impl<'a> CoIntent<'a> {
                 self.verified.layout.model(),
                 Model::DirectEnhanced | Model::SelectEnhanced
             ),
-            requires_release: self.point.config.sbo_class
-                == Some(crate::config::SboClass::OperateMany),
+            requires_release: self.point.config.sbo_class == Some(SboClass::OperateMany),
         }
     }
 
@@ -290,7 +292,7 @@ pub(crate) struct CoWork {
     verified: Arc<BTreeMap<i32, VerifiedControl>>,
     value: NGValue,
     context: ControlContext,
-    reply: Option<oneshot::Sender<DriverResult<ControlOutcome>>>,
+    reply: Option<Sender<DriverResult<ControlOutcome>>>,
     payload_quota: Option<OwnedSemaphorePermit>,
     count_quota: Option<OwnedSemaphorePermit>,
     operation: Operation,
@@ -299,7 +301,7 @@ pub(crate) struct CoWork {
     phase: SendPhase,
     pub(crate) progress: Option<Pin<Box<dyn Future<Output = DriverResult<()>> + Send>>>,
     progress_kind: Option<ProgressKind>,
-    pub(crate) ticket: Option<ng_proto_iec61850::mms::owner::Ticket>,
+    pub(crate) ticket: Option<Ticket>,
     phase_started: bool,
     bytes_may_have_left: bool,
     wire_deadline: Option<Instant>,
@@ -408,7 +410,7 @@ impl CoWork {
     }
 
     fn requires_release(&self) -> bool {
-        self.point.config.sbo_class == Some(crate::config::SboClass::OperateMany)
+        self.point.config.sbo_class == Some(SboClass::OperateMany)
     }
 
     pub(crate) fn deadline(&self) -> Instant {
@@ -478,7 +480,7 @@ impl CoWork {
             || (self.late_evidence.is_none()
                 && !recording_termination
                 && (self.context.cancellation().is_cancelled()
-                    || self.reply.as_ref().is_some_and(oneshot::Sender::is_closed)))
+                    || self.reply.as_ref().is_some_and(Sender::is_closed)))
     }
 
     /// Keep the same association and original correlation after the caller expires.
@@ -628,16 +630,16 @@ impl CoWork {
             .map_err(|cause| config_error(cause.to_string()))
     }
 
-    pub(crate) fn response(&mut self, pdu: &mms::Pdu<'_>) -> DriverResult<Option<ControlOutcome>> {
+    pub(crate) fn response(&mut self, pdu: &Pdu<'_>) -> DriverResult<Option<ControlOutcome>> {
         self.ticket = None;
         self.wire_deadline = None;
         self.phase_started = false;
         let effect = match pdu {
-            mms::Pdu::Response { service, .. } => self
+            Pdu::Response { service, .. } => self
                 .operation
                 .response(service)
                 .map_err(|cause| config_error(cause.to_string()))?,
-            mms::Pdu::ConfirmedError { .. } | mms::Pdu::Reject(_) => self
+            Pdu::ConfirmedError { .. } | Pdu::Reject(_) => self
                 .operation
                 .service_rejected()
                 .map_err(|cause| config_error(cause.to_string()))?,
@@ -685,11 +687,8 @@ impl CoWork {
                 self.operation
                     .request_cancel()
                     .map_err(|error| config_error(error.to_string()))?;
-                let prefix = ng_gateway_models::value::text::BoundedText::<4096>::prefix(
-                    format_args!("{cause}"),
-                    1024,
-                )
-                .map_err(|_| DriverError::DataAdmission)?;
+                let prefix = BoundedText::<4096>::prefix(format_args!("{cause}"), 1024)
+                    .map_err(|_| DriverError::DataAdmission)?;
                 let prefix = <&str>::try_from(&prefix).map_err(|_| DriverError::DataAdmission)?;
                 let diagnostic = self
                     .context
@@ -967,8 +966,8 @@ pub(crate) async fn next_progress(works: &mut [CoWork]) -> (usize, DriverResult<
 
 pub(crate) fn resolve_response(
     works: &mut Vec<CoWork>,
-    ticket: ng_proto_iec61850::mms::owner::Ticket,
-    pdu: &mms::Pdu<'_>,
+    ticket: Ticket,
+    pdu: &Pdu<'_>,
 ) -> DriverResult<bool> {
     if let Some(index) = works.iter().position(|work| work.ticket == Some(ticket)) {
         if let Some(outcome) = works[index].response(pdu)? {

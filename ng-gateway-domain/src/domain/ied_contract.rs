@@ -79,6 +79,8 @@ mod tests {
         },
         AssetDigest, CapturedDeclarationProvenance,
     };
+    use std::error::Error as StdError;
+    use uuid::Uuid;
 
     fn declared() -> IedContract {
         let digest = AssetDigest::from([1; 32]);
@@ -108,7 +110,7 @@ mod tests {
 
     #[test]
     fn captured_snapshot_rejects_foreign_revision_and_missing_provenance_shape(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let revision = "3".parse()?;
         let declarations = CapturedDeclarations::Published {
             snapshot: Box::new(CapturedContract {
@@ -131,7 +133,7 @@ mod tests {
         let source = AssetSource::Mms {
             channel_id: 7,
             configuration_revision: revision,
-            capture_id: uuid::Uuid::new_v4(),
+            capture_id: Uuid::new_v4(),
             configuration_epoch: "3".into(),
             association_epoch: "1".into(),
             started_at: now,

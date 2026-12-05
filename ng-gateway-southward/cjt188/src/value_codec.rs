@@ -1,12 +1,13 @@
 //! Exact native-field to SDK projection; unit normalization and explicit timezone stay here.
 
-use crate::types::Cjt188Point;
+use crate::{time, types::Cjt188Point};
+use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     sample::{
         time::SourceTimeStatus, Freshness, PointSample, QualityValidity, RawQuality,
         SampleUpdateKind,
     },
-    value::{data_type::DataType, text::BoundedText, NGValue},
+    value::{binary::BinaryValue, data_type::DataType, text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -15,7 +16,7 @@ use ng_gateway_sdk::{
 };
 use ng_proto_cjt188::{
     record::{Field, FixedUnit, Format, Observation, Value},
-    value::State,
+    value::{State, Unit},
 };
 use std::{alloc::Layout, fmt::Write, mem, sync::Arc};
 
@@ -89,9 +90,7 @@ impl From<PreparedWire<'_>> for NGValue {
         match value {
             PreparedWire::Scalar(value) => value,
             PreparedWire::Text(value) => Self::String(Arc::from(value)),
-            PreparedWire::Binary(value) => {
-                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(&value))
-            }
+            PreparedWire::Binary(value) => Self::Binary(BinaryValue::from(&value)),
         }
     }
 }
@@ -103,7 +102,7 @@ pub struct PreparedSample<'a> {
     /// Native present value, or explicit unavailable/faulty evidence.
     wire: Option<PreparedWire<'a>>,
     /// Original receive time is independent of source-clock evidence.
-    received_at: chrono::DateTime<chrono::Utc>,
+    received_at: DateTime<Utc>,
     /// Original whole-field availability marker.
     availability: Option<(QualityValidity, RawEvidence<'a>)>,
 }
@@ -116,7 +115,7 @@ impl<'a> PreparedSample<'a> {
     pub fn new(
         point: &'a Cjt188Point,
         field: &'a Observation,
-        received_at: chrono::DateTime<chrono::Utc>,
+        received_at: DateTime<Utc>,
         utc_offset_minutes: Option<i16>,
         text: &'a mut BoundedText<{ PreparedSample::MAX_TEXT_BYTES }>,
     ) -> DriverResult<Self> {
@@ -233,7 +232,7 @@ impl<'a> PreparedWire<'a> {
                 let (target_numerator, target_denominator) =
                     if let (Some(unit), Some(target)) = (unit, point.unit.as_deref()) {
                         let target = target
-                            .parse::<ng_proto_cjt188::value::Unit>()
+                            .parse::<Unit>()
                             .map_err(|error| invalid(&error.to_string()))?;
                         if target.dimension() != unit.dimension() {
                             return Err(invalid(
@@ -323,9 +322,7 @@ impl<'a> PreparedWire<'a> {
                         "native calendar requires Timestamp type and explicit timezone",
                     ));
                 }
-                NGValue::Timestamp(
-                    crate::time::project(calendar, utc_offset_minutes)?.timestamp_millis(),
-                )
+                NGValue::Timestamp(time::project(calendar, utc_offset_minutes)?.timestamp_millis())
             }
         };
         Ok(PreparedWire::Scalar(scalar))
@@ -378,7 +375,7 @@ pub fn validate(
     {
         if let Some(unit) = point.unit.as_deref() {
             let unit = unit
-                .parse::<ng_proto_cjt188::value::Unit>()
+                .parse::<Unit>()
                 .map_err(|error| invalid(&error.to_string()))?;
             if unit.dimension() != dimension {
                 return Err(invalid(
@@ -413,6 +410,7 @@ fn fixed_factor(field: Field, target: Option<&str>) -> DriverResult<(u64, u64)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::chrono::Utc;
     use bytes::Bytes;
     use chrono::TimeZone;
     use ng_gateway_sdk::southward::types::{AccessMode, DataPointType};
@@ -448,7 +446,7 @@ mod tests {
         ]);
         let record = Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0x901f))?
             .decode(raw)?;
-        let received = chrono::Utc::now();
+        let received = Utc::now();
         let flow = PreparedSample::new(
             &point("current_flow", DataType::Float64),
             record.field("current_flow").ok_or("no flow")?,
@@ -513,35 +511,23 @@ mod tests {
         flow.transform.transform_scale = Some(2.0);
         let source = record.field("current_flow").ok_or("no flow")?;
         assert_eq!(
-            PreparedSample::new(
-                &flow,
-                source,
-                chrono::Utc::now(),
-                None,
-                &mut BoundedText::default()
-            )
-            .and_then(|projection| projection.materialize(Arc::from(flow.key.as_str())))?
-            .value,
+            PreparedSample::new(&flow, source, Utc::now(), None, &mut BoundedText::default())
+                .and_then(|projection| projection.materialize(Arc::from(flow.key.as_str())))?
+                .value,
             Some(NGValue::Float64(24680.0))
         );
         flow.data_type = DataType::Int64;
         flow.unit = Some("m3".into());
         assert!(
-            PreparedSample::new(
-                &flow,
-                source,
-                chrono::Utc::now(),
-                None,
-                &mut BoundedText::default()
-            )
-            .and_then(|projection| projection.materialize(Arc::from(flow.key.as_str())))
-            .is_err(),
+            PreparedSample::new(&flow, source, Utc::now(), None, &mut BoundedText::default())
+                .and_then(|projection| projection.materialize(Arc::from(flow.key.as_str())))
+                .is_err(),
             "fractional wire values must not round into integers"
         );
         let unavailable = PreparedSample::new(
             &point("settlement_flow", DataType::Float64),
             record.field("settlement_flow").ok_or("no settlement")?,
-            chrono::Utc::now(),
+            Utc::now(),
             None,
             &mut BoundedText::default(),
         )
@@ -572,15 +558,9 @@ mod tests {
         let field = record.field("price_1").ok_or("no price")?;
         let money = point("price_1", DataType::String);
         assert_eq!(
-            PreparedSample::new(
-                &money,
-                field,
-                chrono::Utc::now(),
-                None,
-                &mut BoundedText::default()
-            )
-            .and_then(|projection| projection.materialize(Arc::from(money.key.as_str())))?
-            .value,
+            PreparedSample::new(&money, field, Utc::now(), None, &mut BoundedText::default())
+                .and_then(|projection| projection.materialize(Arc::from(money.key.as_str())))?
+                .value,
             Some(NGValue::String(Arc::from("12.34")))
         );
         assert!(validate(&point("price_1", DataType::Float64), field.field, None).is_err());

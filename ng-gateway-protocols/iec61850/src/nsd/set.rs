@@ -7,7 +7,23 @@ use super::{
     ComponentIdentity, Definition, Dependency, Document, Error, Identity, Kind, NamespaceIdentity,
     Node, Reference,
 };
-use std::{mem::size_of, ops::Range};
+use crate::{
+    engineering::{
+        namespace::{Attribute, Declarations, Resolution},
+        DataNode, NodeKind,
+    },
+    nsd::{
+        instance::{Enumeration, EnumerationMember, EnumerationRelationship},
+        namespace::{Declarations as NamespaceDeclarations, Level, Rules, State, Unknown, Value},
+        NamespaceType,
+    },
+};
+use std::{
+    iter,
+    mem::{self, size_of},
+    ops::Range,
+    ptr,
+};
 
 /// One compiler owns the complete namespace/import/reference work and storage envelope.
 #[derive(Clone, Copy, Debug)]
@@ -403,14 +419,14 @@ impl<'a> NamespaceSet<'a> {
                                 .flat_map(|service| [service.original, service.applicability]),
                         ),
                 )
-                .all(|(original, expected)| std::ptr::eq(original, expected))
+                .all(|(original, expected)| ptr::eq(original, expected))
     }
 
     /// Only the original component borrowed by this set may establish owner authority.
     pub(super) fn owns_component(&self, component: &ComponentIdentity) -> bool {
         self.namespaces
             .iter()
-            .any(|namespace| std::ptr::eq(namespace.component, component))
+            .any(|namespace| ptr::eq(namespace.component, component))
     }
 
     /// Validate pinned imports, explicit service applicability and all recursive references.
@@ -662,7 +678,7 @@ impl<'a> NamespaceSet<'a> {
                     .identity()
                     .data()
                     .and_then(|data| data.purpose);
-                if name.transitional != (purpose == Some(super::NamespaceType::Transitional)) {
+                if name.transitional != (purpose == Some(NamespaceType::Transitional)) {
                     return Err(Error::NamespacePurpose { offset: 0 });
                 }
                 if matched.replace(namespace.component).is_some() {
@@ -681,11 +697,11 @@ impl<'a> NamespaceSet<'a> {
     /// This proves declaration/type ownership only, not member conformance or device runtime support.
     pub fn bind_declaration_namespaces<'declaration>(
         &self,
-        declaration: &crate::engineering::namespace::Declarations<'declaration>,
-        rules: super::namespace::Rules,
+        declaration: &Declarations<'declaration>,
+        rules: Rules,
         limits: Limits,
         checkpoint: &mut dyn FnMut() -> Result<(), Error>,
-    ) -> Result<super::namespace::Declarations<'declaration, 'a>, Error> {
+    ) -> Result<NamespaceDeclarations<'declaration, 'a>, Error> {
         checkpoint()?;
         if limits.max_work == 0
             || limits.max_bytes == 0
@@ -711,17 +727,17 @@ impl<'a> NamespaceSet<'a> {
             work: 0,
             checkpoint,
         };
-        budget.charge(size_of::<super::namespace::Declarations<'declaration, 'a>>())?;
+        budget.charge(size_of::<NamespaceDeclarations<'declaration, 'a>>())?;
         self.bind_declaration_namespaces_with_budget(declaration, rules, &mut budget)
     }
 
     /// All four declaration namespace levels retain the joined caller's cumulative authority.
     pub(super) fn bind_declaration_namespaces_with_budget<'declaration>(
         &self,
-        declaration: &crate::engineering::namespace::Declarations<'declaration>,
-        rules: super::namespace::Rules,
+        declaration: &Declarations<'declaration>,
+        rules: Rules,
         budget: &mut Budget<'_>,
-    ) -> Result<super::namespace::Declarations<'declaration, 'a>, Error> {
+    ) -> Result<NamespaceDeclarations<'declaration, 'a>, Error> {
         let limits = budget.limits;
         budget.spend(declaration.object_depth.saturating_add(1))?;
         if declaration.object_depth == 0 || declaration.object_depth > limits.max_depth {
@@ -730,74 +746,53 @@ impl<'a> NamespaceSet<'a> {
                 limit: limits.max_depth,
             });
         }
-        let ld = self.bind_attribute(
-            &declaration.ld,
-            super::namespace::Level::LogicalDevice,
-            budget,
-        )?;
+        let ld = self.bind_attribute(&declaration.ld, Level::LogicalDevice, budget)?;
         let ln = match (rules, declaration.ln.resolution) {
-            (
-                super::namespace::Rules::Iec71Edition2,
-                crate::engineering::namespace::Resolution::Absent,
-            ) => ld,
-            _ => self.bind_attribute(
-                &declaration.ln,
-                super::namespace::Level::LogicalNode,
-                budget,
-            )?,
+            (Rules::Iec71Edition2, Resolution::Absent) => ld,
+            _ => self.bind_attribute(&declaration.ln, Level::LogicalNode, budget)?,
         };
         let data = match (rules, declaration.data.resolution) {
-            (
-                super::namespace::Rules::Iec71Edition2,
-                crate::engineering::namespace::Resolution::Absent,
-            ) => ln,
-            _ => self.bind_attribute(&declaration.data, super::namespace::Level::Data, budget)?,
+            (Rules::Iec71Edition2, Resolution::Absent) => ln,
+            _ => self.bind_attribute(&declaration.data, Level::Data, budget)?,
         };
-        let mut cdc =
-            self.bind_attribute(&declaration.cdc, super::namespace::Level::Cdc, budget)?;
+        let mut cdc = self.bind_attribute(&declaration.cdc, Level::Cdc, budget)?;
         let logical_node_definition = match (ln, declaration.logical_node.declared_class.as_deref())
         {
-            (super::namespace::State::Matched { component, .. }, Some(name)) => {
+            (State::Matched { component, .. }, Some(name)) => {
                 self.bound_definition(component, Kind::LnClass, name, budget)?
             }
             _ => None,
         };
         let cdc_name = match &declaration.object.kind {
-            crate::engineering::NodeKind::DataObject { cdc, .. } => cdc.as_deref(),
+            NodeKind::DataObject { cdc, .. } => cdc.as_deref(),
             _ => None,
         };
-        let cdc_scope = if matches!(
-            declaration.cdc.resolution,
-            crate::engineering::namespace::Resolution::Absent
-        ) {
+        let cdc_scope = if matches!(declaration.cdc.resolution, Resolution::Absent) {
             data
         } else {
             cdc
         };
         let cdc_definition = match (cdc_scope, cdc_name) {
-            (super::namespace::State::Matched { component, .. }, Some(name)) => {
+            (State::Matched { component, .. }, Some(name)) => {
                 self.bound_definition(component, Kind::Cdc, name, budget)?
             }
             _ => None,
         };
-        if matches!(
-            declaration.cdc.resolution,
-            crate::engineering::namespace::Resolution::Absent
-        ) {
+        if matches!(declaration.cdc.resolution, Resolution::Absent) {
             cdc = match cdc_definition {
-                Some(definition) => super::namespace::State::Definition(definition),
-                None => super::namespace::State::Unknown {
+                Some(definition) => State::Definition(definition),
+                None => State::Unknown {
                     reason: if cdc_name.is_none() {
-                        super::namespace::Unknown::MissingType
+                        Unknown::MissingType
                     } else {
-                        super::namespace::Unknown::MissingDefinition
+                        Unknown::MissingDefinition
                     },
                     value: None,
                 },
             };
         }
         (budget.checkpoint)()?;
-        Ok(super::namespace::Declarations {
+        Ok(NamespaceDeclarations {
             ld,
             ln,
             data,
@@ -818,7 +813,7 @@ impl<'a> NamespaceSet<'a> {
         let mut owner = None;
         for (index, namespace) in self.namespaces.iter().enumerate() {
             budget.spend(1)?;
-            if std::ptr::eq(namespace.component, component) {
+            if ptr::eq(namespace.component, component) {
                 owner = Some(index);
             }
         }
@@ -846,25 +841,17 @@ impl<'a> NamespaceSet<'a> {
     /// Original attribute resolution is never converted from missing/unread into an optional value.
     fn bind_attribute<'declaration>(
         &self,
-        attribute: &crate::engineering::namespace::Attribute<'declaration>,
-        level: super::namespace::Level,
+        attribute: &Attribute<'declaration>,
+        level: Level,
         budget: &mut Budget<'_>,
-    ) -> Result<super::namespace::State<'declaration, 'a>, Error> {
+    ) -> Result<State<'declaration, 'a>, Error> {
         budget.spend(1)?;
         let reason = match attribute.resolution {
-            crate::engineering::namespace::Resolution::Absent => {
-                super::namespace::Unknown::MissingBase
-            }
-            crate::engineering::namespace::Resolution::Unspecified => {
-                super::namespace::Unknown::UnspecifiedValue
-            }
-            crate::engineering::namespace::Resolution::Unobserved => {
-                super::namespace::Unknown::Unobserved
-            }
-            crate::engineering::namespace::Resolution::SettingGroupRequired => {
-                super::namespace::Unknown::SettingGroup
-            }
-            crate::engineering::namespace::Resolution::Unique(declaration) => {
+            Resolution::Absent => Unknown::MissingBase,
+            Resolution::Unspecified => Unknown::UnspecifiedValue,
+            Resolution::Unobserved => Unknown::Unobserved,
+            Resolution::SettingGroupRequired => Unknown::SettingGroup,
+            Resolution::Unique(declaration) => {
                 let origin = attribute.origin.ok_or(Error::Reference {
                     offset: 0,
                     reason: "namespace declaration value has no original owner",
@@ -876,7 +863,7 @@ impl<'a> NamespaceSet<'a> {
                         .saturating_mul(4)
                         .saturating_add(1),
                 )?;
-                let value = super::namespace::Value {
+                let value = Value {
                     declaration,
                     origin,
                     level,
@@ -886,22 +873,20 @@ impl<'a> NamespaceSet<'a> {
                         NamespaceName::try_from(declaration.lexical.as_ref())?,
                         budget,
                     )? {
-                        NamespaceBinding::Matched(component) => {
-                            super::namespace::State::Matched { component, value }
-                        }
-                        NamespaceBinding::UnspecifiedRevision => super::namespace::State::Unknown {
-                            reason: super::namespace::Unknown::UnspecifiedRevision,
+                        NamespaceBinding::Matched(component) => State::Matched { component, value },
+                        NamespaceBinding::UnspecifiedRevision => State::Unknown {
+                            reason: Unknown::UnspecifiedRevision,
                             value: Some(value),
                         },
-                        NamespaceBinding::Missing => super::namespace::State::Unknown {
-                            reason: super::namespace::Unknown::MissingOriginal,
+                        NamespaceBinding::Missing => State::Unknown {
+                            reason: Unknown::MissingOriginal,
                             value: Some(value),
                         },
                     },
                 );
             }
         };
-        Ok(super::namespace::State::Unknown {
+        Ok(State::Unknown {
             reason,
             value: None,
         })
@@ -968,7 +953,7 @@ impl<'a> NamespaceSet<'a> {
         let mut owner = None;
         for index in 0..self.namespaces.len() + self.services.len() {
             budget.spend(1)?;
-            if std::ptr::eq(self.original(index), field.document) {
+            if ptr::eq(self.original(index), field.document) {
                 owner = Some(index);
             }
         }
@@ -1038,7 +1023,7 @@ impl<'a> NamespaceSet<'a> {
             let count = self.namespaces.len() + self.services.len();
             budget.spend(count)?;
             owner = (0..count)
-                .find(|index| std::ptr::eq(self.original(*index), reference.document))
+                .find(|index| ptr::eq(self.original(*index), reference.document))
                 .ok_or(Error::Reference {
                     offset: reference.offset(),
                     reason: "parameter type has no admitted original owner",
@@ -1090,10 +1075,10 @@ impl<'a> NamespaceSet<'a> {
     pub fn assess_enumeration<'declaration>(
         &self,
         original: Definition<'a>,
-        declaration: &'declaration crate::engineering::DataNode,
+        declaration: &'declaration DataNode,
         limits: Limits,
         checkpoint: &mut dyn FnMut() -> Result<(), Error>,
-    ) -> Result<super::instance::Enumeration<'declaration, 'a>, Error> {
+    ) -> Result<Enumeration<'declaration, 'a>, Error> {
         checkpoint()?;
         if limits.max_work == 0
             || limits.max_bytes == 0
@@ -1119,7 +1104,7 @@ impl<'a> NamespaceSet<'a> {
             work: 0,
             checkpoint,
         };
-        budget.charge(size_of::<super::instance::Enumeration<'declaration, 'a>>())?;
+        budget.charge(size_of::<Enumeration<'declaration, 'a>>())?;
         self.assess_enumeration_with_budget(original, declaration, &mut budget)
     }
 
@@ -1127,11 +1112,10 @@ impl<'a> NamespaceSet<'a> {
     pub(super) fn assess_enumeration_with_budget<'declaration>(
         &self,
         original: Definition<'a>,
-        declaration: &'declaration crate::engineering::DataNode,
+        declaration: &'declaration DataNode,
         budget: &mut Budget<'_>,
-    ) -> Result<super::instance::Enumeration<'declaration, 'a>, Error> {
-        let crate::engineering::NodeKind::Enumeration { type_id, values } = &declaration.kind
-        else {
+    ) -> Result<Enumeration<'declaration, 'a>, Error> {
+        let NodeKind::Enumeration { type_id, values } = &declaration.kind else {
             return Err(Error::Reference {
                 offset: original.offset(),
                 reason: "enum assessment needs an actual declared enum",
@@ -1147,7 +1131,7 @@ impl<'a> NamespaceSet<'a> {
         let mut owner = None;
         for (index, namespace) in self.namespaces.iter().enumerate() {
             budget.spend(1)?;
-            if std::ptr::eq(namespace.original, original.document) {
+            if ptr::eq(namespace.original, original.document) {
                 owner = Some(index);
             }
         }
@@ -1227,7 +1211,7 @@ impl<'a> NamespaceSet<'a> {
             conflict |= originals.is_empty() || agreement == Some(false);
             budget.push(
                 &mut members,
-                super::instance::EnumerationMember {
+                EnumerationMember {
                     value,
                     originals,
                     agreement,
@@ -1258,15 +1242,15 @@ impl<'a> NamespaceSet<'a> {
         }
         (budget.checkpoint)()?;
         let relationship = if ambiguous {
-            super::instance::EnumerationRelationship::OriginalAmbiguity
+            EnumerationRelationship::OriginalAmbiguity
         } else if conflict {
-            super::instance::EnumerationRelationship::Conflict
+            EnumerationRelationship::Conflict
         } else if subset {
-            super::instance::EnumerationRelationship::CompatibleSubset
+            EnumerationRelationship::CompatibleSubset
         } else {
-            super::instance::EnumerationRelationship::Equivalent
+            EnumerationRelationship::Equivalent
         };
-        Ok(super::instance::Enumeration {
+        Ok(Enumeration {
             original,
             local_type_id: type_id,
             members,
@@ -1298,7 +1282,7 @@ impl<'a> NamespaceSet<'a> {
         let owner = self
             .namespaces
             .iter()
-            .position(|candidate| std::ptr::eq(candidate.original, definition.document))
+            .position(|candidate| ptr::eq(candidate.original, definition.document))
             .ok_or(Error::Reference {
                 offset: definition.offset(),
                 reason: "lineage definition has no admitted original owner",
@@ -1491,7 +1475,7 @@ impl<'a> NamespaceSet<'a> {
         let mut owner = None;
         for index in 0..self.namespaces.len() + self.services.len() {
             budget.spend(1)?;
-            if std::ptr::eq(self.original(index), member.document) {
+            if ptr::eq(self.original(index), member.document) {
                 owner = Some(index);
             }
         }
@@ -1587,7 +1571,7 @@ impl<'a> NamespaceSet<'a> {
         let mut owner = None;
         for index in 0..self.namespaces.len() + self.services.len() {
             budget.spend(1)?;
-            if std::ptr::eq(self.original(index), container.document) {
+            if ptr::eq(self.original(index), container.document) {
                 owner = Some(index);
             }
         }
@@ -1642,7 +1626,7 @@ impl<'a> NamespaceSet<'a> {
                     let mut found = None;
                     for (index, data) in self.namespaces.iter().enumerate() {
                         budget.spend(1)?;
-                        if std::ptr::eq(data.original, original.document) {
+                        if ptr::eq(data.original, original.document) {
                             found = Some(index);
                         }
                     }
@@ -1963,11 +1947,9 @@ impl<'a> NamespaceSet<'a> {
                 }
             }
             let mut selected = None;
-            for usage in
-                std::iter::successors(binding.applicability.nodes[0].first_child, |index| {
-                    binding.applicability.nodes[*index].next_sibling
-                })
-            {
+            for usage in iter::successors(binding.applicability.nodes[0].first_child, |index| {
+                binding.applicability.nodes[*index].next_sibling
+            }) {
                 let usage = &binding.applicability.nodes[usage];
                 budget.spend(1)?;
                 if usage.kind != Kind::ServiceUsage {
@@ -1981,7 +1963,7 @@ impl<'a> NamespaceSet<'a> {
                     continue;
                 }
                 let mut applicable = false;
-                for target in std::iter::successors(usage.first_child, |index| {
+                for target in iter::successors(usage.first_child, |index| {
                     binding.applicability.nodes[*index].next_sibling
                 }) {
                     let target = &binding.applicability.nodes[target];
@@ -2012,7 +1994,7 @@ impl<'a> NamespaceSet<'a> {
                 });
             }
             budget.charge(binding.service.retained_bytes())?;
-            budget.charge(std::mem::size_of_val(binding.primitives))?;
+            budget.charge(mem::size_of_val(binding.primitives))?;
             for (index, primitive) in binding.primitives.iter().enumerate() {
                 for other in &binding.primitives[..index] {
                     budget.spend(1)?;
@@ -2035,7 +2017,7 @@ impl<'a> NamespaceSet<'a> {
             let mut already_reserved = false;
             for other in &self.services {
                 budget.spend(1)?;
-                already_reserved |= std::ptr::eq(other.applicability, binding.applicability);
+                already_reserved |= ptr::eq(other.applicability, binding.applicability);
             }
             if !already_reserved {
                 budget.charge(binding.applicability.retained_bytes())?;
@@ -2367,7 +2349,7 @@ impl<'a> NamespaceSet<'a> {
                     })?;
                 self.edge(target, &vertices, &mut edges, budget)?;
             }
-            for child in std::iter::successors(node.first_child, |child| {
+            for child in iter::successors(node.first_child, |child| {
                 original.nodes[*child].next_sibling
             }) {
                 let field = &original.nodes[child];
@@ -2427,7 +2409,7 @@ impl<'a> NamespaceSet<'a> {
                         .attribute("sizeAttribute")
                         .or_else(|| field.attribute("maxIndexAttribute"));
                     let mut found = false;
-                    for sibling in std::iter::successors(node.first_child, |sibling| {
+                    for sibling in iter::successors(node.first_child, |sibling| {
                         original.nodes[*sibling].next_sibling
                     }) {
                         budget.spend(1)?;
@@ -2532,12 +2514,11 @@ impl<'a> NamespaceSet<'a> {
             })?;
         let data = self.original(target.namespace);
         let cdc = &data.nodes[target.node];
-        for field in std::iter::successors(node.first_child, |index| {
+        for field in iter::successors(node.first_child, |index| {
             self.original(owner).nodes[*index].next_sibling
         }) {
             let field = &self.original(owner).nodes[field];
-            for other in
-                std::iter::successors(cdc.first_child, |index| data.nodes[*index].next_sibling)
+            for other in iter::successors(cdc.first_child, |index| data.nodes[*index].next_sibling)
             {
                 let other = &data.nodes[other];
                 budget.spend(
@@ -2592,7 +2573,7 @@ impl<'a> NamespaceSet<'a> {
             });
         }
         let mut open = false;
-        for child in std::iter::successors(constructed.first_child, |index| {
+        for child in iter::successors(constructed.first_child, |index| {
             original.nodes[*index].next_sibling
         }) {
             budget.spend(1)?;
@@ -2623,7 +2604,7 @@ impl<'a> NamespaceSet<'a> {
             })?;
         let data = self.original(cdc.namespace);
         let mut control = None;
-        for child in std::iter::successors(data.nodes[cdc.node].first_child, |index| {
+        for child in iter::successors(data.nodes[cdc.node].first_child, |index| {
             data.nodes[*index].next_sibling
         }) {
             budget.spend(1)?;
@@ -2696,7 +2677,7 @@ impl<'a> NamespaceSet<'a> {
                 )?;
                 if let Some(control_type) = node.attribute("underlyingControlType") {
                     let mut control = None;
-                    for child in std::iter::successors(candidate.first_child, |child| {
+                    for child in iter::successors(candidate.first_child, |child| {
                         namespace.nodes[*child].next_sibling
                     }) {
                         budget.spend(1)?;

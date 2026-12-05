@@ -4,18 +4,24 @@ use crate::{
     association::{error, Link, PendingWrite, RequestDeadlines},
     query::Query,
 };
+use mms::Pdu;
+use mpsc::Receiver;
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     capability::{Context, Reply},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
 };
+use oneshot::Sender;
 
 use ng_proto_iec61850::mms::{
     codec as mms,
     owner::{Retirement, Ticket},
 };
-use std::time::{Duration, Instant};
+use std::{
+    mem,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +29,7 @@ pub(crate) struct Job {
     pub query: Query,
     pub context: Context,
     pub generation: IngressGeneration,
-    pub reply: Option<oneshot::Sender<DriverResult<Reply>>>,
+    pub reply: Option<Sender<DriverResult<Reply>>>,
     pub count: OwnedSemaphorePermit,
     pub bytes: OwnedSemaphorePermit,
 }
@@ -36,13 +42,13 @@ impl Job {
         }
     }
     fn abandoned(&self) -> bool {
-        self.context.check().is_err() || self.reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+        self.context.check().is_err() || self.reply.as_ref().is_none_or(Sender::is_closed)
     }
 }
 impl Drop for Job {
     fn drop(&mut self) {
         debug_assert_eq!(self.count.num_permits(), 1);
-        debug_assert!(self.bytes.num_permits() >= std::mem::size_of::<Self>());
+        debug_assert!(self.bytes.num_permits() >= mem::size_of::<Self>());
         self.respond(Err(DriverError::ServiceUnavailable));
     }
 }
@@ -203,7 +209,7 @@ impl Owner {
         }
         Ok(None)
     }
-    pub(crate) fn response(&mut self, ticket: Ticket, pdu: &mms::Pdu<'_>) -> DriverResult<bool> {
+    pub(crate) fn response(&mut self, ticket: Ticket, pdu: &Pdu<'_>) -> DriverResult<bool> {
         let Some(index) = self
             .works
             .iter()
@@ -238,7 +244,7 @@ impl Owner {
         }
     }
 }
-pub(crate) fn close(receiver: &mut mpsc::Receiver<Job>) {
+pub(crate) fn close(receiver: &mut Receiver<Job>) {
     receiver.close();
     while let Ok(mut job) = receiver.try_recv() {
         job.respond(Err(DriverError::ServiceUnavailable));

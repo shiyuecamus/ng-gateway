@@ -3,10 +3,11 @@ use crate::persistence::{
     auth_session::authorization_snapshot_in,
     integer_enum::{RoleType, Status},
     resource_quota::unresolved_in,
-    role, user,
+    role::{ActiveModel as RoleActiveModel, Entity as RoleEntity, Model},
+    user::{ActiveModel, Entity},
 };
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, IdentityMutation},
+    authentication::{AuthenticatedPrincipal, IdentityMutation, SessionProof},
     domain::resource_quota::authorization_policy::AuthorizationPolicyQuotaPatch,
     enums::role::RoleType as DomainRoleType,
     error::auth::AuthError,
@@ -14,11 +15,26 @@ use ng_gateway_domain::{
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait, Statement,
 };
-use uuid::Uuid;
 
 /// Transactional mutations of credentials, typed role membership and declared role grants.
 pub struct AuthIdentityRepository;
 impl AuthIdentityRepository {
+    /// Recheck the captured session and graph revision in the active SQLite write transaction.
+    pub(crate) async fn validate_session(
+        transaction: &DatabaseTransaction,
+        proof: SessionProof,
+        policy_revision: i64,
+    ) -> Result<(), AuthError> {
+        let allowed=transaction.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+            "SELECT 1 AS allowed FROM auth_policy_state p,auth_session s JOIN user u ON u.id=s.user_id JOIN auth_user_state a ON a.user_id=u.id WHERE p.id=1 AND p.revision=? AND s.session_id=? AND s.user_id=? AND s.credential_generation=? AND a.generation=s.credential_generation AND u.status=0 AND a.bootstrap_required=0 AND s.revoked_at IS NULL AND s.expires_at=? AND s.created_at<=unixepoch() AND s.expires_at>unixepoch()",
+            vec![policy_revision.into(),proof.session_id.to_string().into(),proof.user_id.into(),proof.generation.into(),proof.expires_at.into()],
+        )).await.map_err(AuthError::storage)?.is_some();
+        if !allowed {
+            return Err(AuthError::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Revalidate an evaluated immutable policy against this writer's live session.
     /// The caller owns the transaction and already holds SQLite's writer fence.
     pub(crate) async fn guard_authorized_session(
@@ -26,20 +42,17 @@ impl AuthIdentityRepository {
         principal: &AuthenticatedPrincipal,
         policy_revision: i64,
     ) -> Result<(), AuthError> {
-        let id = Uuid::parse_str(&principal.claims.jti).map_err(|_| AuthError::InvalidSession)?;
-        let allowed=transaction.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "SELECT 1 AS allowed FROM auth_policy_state p,auth_session s JOIN user u ON u.id=s.user_id JOIN auth_user_state a ON a.user_id=u.id WHERE p.id=1 AND p.revision=? AND s.session_id=? AND s.user_id=? AND s.credential_generation=? AND a.generation=s.credential_generation AND u.status=0 AND a.bootstrap_required=0 AND s.revoked_at IS NULL AND s.expires_at=? AND s.created_at<=unixepoch() AND s.expires_at>unixepoch()",
-            vec![policy_revision.into(),id.to_string().into(),principal.user_id.into(),principal.credential_generation.into(),principal.claims.exp.into()],
-        )).await.map_err(AuthError::storage)?.is_some();
-        if !allowed {
-            return Err(AuthError::Forbidden);
-        }
-        Ok(())
+        Self::validate_session(
+            transaction,
+            SessionProof::try_from(principal)?,
+            policy_revision,
+        )
+        .await
     }
     /// The host hashes password-bearing fields before passing the bounded mutation here.
     pub(crate) async fn apply_in(
         transaction: &DatabaseTransaction,
-        principal: &AuthenticatedPrincipal,
+        proof: SessionProof,
         revision: i64,
         mutation: IdentityMutation,
         max_policy_entries: usize,
@@ -53,17 +66,17 @@ impl AuthIdentityRepository {
             ))
             .await
             .map_err(AuthError::storage)?;
-        Self::guard_authorized_session(transaction, principal, revision).await?;
+        Self::validate_session(transaction, proof, revision).await?;
         let had_administrator = has_administrator(transaction).await?;
         match mutation {
             IdentityMutation::CreateUser(user) => {
-                user::ActiveModel::from(user)
+                ActiveModel::from(user)
                     .insert(transaction)
                     .await
                     .map_err(AuthError::storage)?;
             }
             IdentityMutation::UpdateUser(user) => {
-                user::ActiveModel::from(user)
+                ActiveModel::from(user)
                     .update(transaction)
                     .await
                     .map_err(AuthError::storage)?;
@@ -72,7 +85,7 @@ impl AuthIdentityRepository {
                 require_user(transaction, id).await?;
                 transaction.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
                     "DELETE FROM relation WHERE (from_type='USER' AND from_id=?) OR (to_type='USER' AND to_id=?)", [id.into(),id.into()])).await.map_err(AuthError::storage)?;
-                user::Entity::delete_by_id(id)
+                Entity::delete_by_id(id)
                     .exec(transaction)
                     .await
                     .map_err(AuthError::storage)?;
@@ -98,7 +111,7 @@ impl AuthIdentityRepository {
             }
             IdentityMutation::SetUserStatus(status) => {
                 require_user(transaction, status.id).await?;
-                user::ActiveModel::from(status)
+                ActiveModel::from(status)
                     .update(transaction)
                     .await
                     .map_err(AuthError::storage)?;
@@ -107,7 +120,7 @@ impl AuthIdentityRepository {
                 if role.r#type != DomainRoleType::Custom {
                     return Err(AuthError::InvalidRequest);
                 }
-                role::ActiveModel::from(role)
+                RoleActiveModel::from(role)
                     .insert(transaction)
                     .await
                     .map_err(AuthError::storage)?;
@@ -125,7 +138,7 @@ impl AuthIdentityRepository {
                     ))
                     .await
                     .map_err(AuthError::storage)?;
-                role::ActiveModel::from(role)
+                RoleActiveModel::from(role)
                     .update(transaction)
                     .await
                     .map_err(AuthError::storage)?;
@@ -142,14 +155,14 @@ impl AuthIdentityRepository {
                     .map_err(AuthError::storage)?;
                 transaction.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
                     "DELETE FROM relation WHERE (from_type='ROLE' AND from_id=?) OR (to_type='ROLE' AND to_id=?)", [id.into(),id.into()])).await.map_err(AuthError::storage)?;
-                role::Entity::delete_by_id(id)
+                RoleEntity::delete_by_id(id)
                     .exec(transaction)
                     .await
                     .map_err(AuthError::storage)?;
             }
             IdentityMutation::SetRoleStatus(status) => {
                 require_custom_role(transaction, status.id).await?;
-                role::ActiveModel::from(status)
+                RoleActiveModel::from(status)
                     .update(transaction)
                     .await
                     .map_err(AuthError::storage)?;
@@ -157,7 +170,7 @@ impl AuthIdentityRepository {
             IdentityMutation::SetUserRoles { user_id, role_ids } => {
                 require_user(transaction, user_id).await?;
                 for id in &role_ids {
-                    let role = role::Entity::find_by_id(*id)
+                    let role = RoleEntity::find_by_id(*id)
                         .one(transaction)
                         .await
                         .map_err(AuthError::storage)?
@@ -225,15 +238,15 @@ impl AuthIdentityRepository {
 }
 
 async fn require_user(db: &DatabaseTransaction, id: i32) -> Result<(), AuthError> {
-    user::Entity::find_by_id(id)
+    Entity::find_by_id(id)
         .one(db)
         .await
         .map_err(AuthError::storage)?
         .ok_or(AuthError::InvalidRequest)?;
     Ok(())
 }
-async fn require_custom_role(db: &DatabaseTransaction, id: i32) -> Result<role::Model, AuthError> {
-    let role = role::Entity::find_by_id(id)
+async fn require_custom_role(db: &DatabaseTransaction, id: i32) -> Result<Model, AuthError> {
+    let role = RoleEntity::find_by_id(id)
         .one(db)
         .await
         .map_err(AuthError::storage)?

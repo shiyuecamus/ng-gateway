@@ -1,9 +1,15 @@
+use tracing::Level;
 #[path = "support/template_metadata.rs"]
 mod template_metadata;
 
-use anyhow::Context;
+use anyhow::{Context, Result as AnyhowResult};
 use clap::Parser;
-use ng_gateway_sdk::ui_schema::{FlattenEntity, TemplateMetadata, UiDataType};
+#[cfg(feature = "opcua")]
+use ng_driver_opcua::node_ref::OpcUaNodeRef;
+use ng_gateway_sdk::{
+    sdk,
+    ui_schema::{DriverEntityTemplate, FlattenEntity, TemplateMetadata, UiDataType},
+};
 use rust_xlsxwriter::{workbook::Workbook, Color, Format, FormatPattern};
 use serde_json::Value as Json;
 use std::{
@@ -162,10 +168,8 @@ impl ScenarioPreset {
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+fn main() -> AnyhowResult<()> {
+    tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
     let cli = Cli::parse();
 
@@ -285,7 +289,7 @@ struct WriteDevicePointsParams<'a> {
     path: &'a Path,
     locale: &'a str,
     driver_type: &'a str,
-    template: &'a ng_gateway_sdk::ui_schema::DriverEntityTemplate,
+    template: &'a DriverEntityTemplate,
     channel_index_1based: u32,
     devices_per_channel: u32,
     points_per_device: u32,
@@ -298,7 +302,7 @@ struct WriteDevicePointsParams<'a> {
 }
 
 /// Write a single device+points workbook (one channel worth of rows).
-fn write_device_points_workbook(params: &WriteDevicePointsParams<'_>) -> anyhow::Result<()> {
+fn write_device_points_workbook(params: &WriteDevicePointsParams<'_>) -> AnyhowResult<()> {
     if let Some(parent) = params.path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create output dir {}", parent.display()))?;
@@ -449,7 +453,7 @@ fn write_device_points_workbook(params: &WriteDevicePointsParams<'_>) -> anyhow:
         &TemplateMetadata {
             driver_type: params.driver_type.to_string(),
             driver_version: None,
-            boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
+            boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
             entity: FlattenEntity::DevicePoints.to_string().to_ascii_lowercase(),
             locale: params.locale.to_string(),
         },
@@ -469,7 +473,7 @@ fn write_device_points_workbook(params: &WriteDevicePointsParams<'_>) -> anyhow:
 }
 
 /// Append the hidden `__meta__` worksheet.
-fn append_meta_sheet(workbook: &mut Workbook, metadata: &TemplateMetadata) -> anyhow::Result<()> {
+fn append_meta_sheet(workbook: &mut Workbook, metadata: &TemplateMetadata) -> AnyhowResult<()> {
     let meta_ws = workbook.add_worksheet();
     let _ = meta_ws.set_hidden(true).set_name("__meta__");
 
@@ -498,7 +502,7 @@ fn append_meta_sheet(workbook: &mut Workbook, metadata: &TemplateMetadata) -> an
 
 /// Resolve an enum label by matching the enum key in template columns.
 fn enum_label_by_key(
-    template: &ng_gateway_sdk::ui_schema::DriverEntityTemplate,
+    template: &DriverEntityTemplate,
     key: &str,
     locale: &str,
     enum_key: Json,
@@ -533,7 +537,7 @@ fn render_node_id(
     channel: u32,
     device: u32,
     point: u32,
-) -> anyhow::Result<String> {
+) -> AnyhowResult<String> {
     let node_i = start_i
         .checked_add(
             point
@@ -555,7 +559,7 @@ fn render_node_id(
     }
     #[cfg(feature = "opcua")]
     {
-        let identity: ng_driver_opcua::node_ref::OpcUaNodeRef = rendered.parse()?;
+        let identity: OpcUaNodeRef = rendered.parse()?;
         Ok(identity.to_string())
     }
     #[cfg(not(feature = "opcua"))]
@@ -564,7 +568,7 @@ fn render_node_id(
     }
 }
 
-fn must_col(map: &HashMap<&str, usize>, key: &str) -> anyhow::Result<usize> {
+fn must_col(map: &HashMap<&str, usize>, key: &str) -> AnyhowResult<usize> {
     map.get(key)
         .copied()
         .with_context(|| format!("missing required column key: {key}"))
@@ -573,9 +577,10 @@ fn must_col(map: &HashMap<&str, usize>, key: &str) -> anyhow::Result<usize> {
 #[cfg(all(test, feature = "opcua"))]
 mod tests {
     use super::*;
+    use anyhow::Result as AnyhowResult;
     #[test]
     fn generated_identity_is_namespace_stable_and_legacy_index_templates_are_rejected(
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         assert_eq!(
             render_node_id(
                 "nsu={namespace_uri};i={node_i}",

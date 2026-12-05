@@ -1,12 +1,15 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use dashmap::DashMap;
+use ng_gateway_common::log::control::LogControlRuntime;
 use ng_gateway_core::{northward::loader::NorthwardLoader, southward::loader::SouthwardLoader};
 use ng_gateway_domain::{
     domain::{
         driver::DriverArtifactIdentity, native_artifact::NativeImageLimits, plugin::PluginArtifact,
     },
     enums::common::SourceType,
+    lifecycle::installation::RuntimePaths,
+    settings::LoggingControl,
 };
 use ng_gateway_native::{
     bin_inspect::inspect_binary, plugin_identity::resident::NativeImageRegistry,
@@ -17,12 +20,13 @@ use ng_gateway_sdk::{
 };
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{error::Error as StdError, fs, sync::Arc};
+use tokio::runtime::Handle;
 
 #[tokio::test]
 async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let host_runtime = tokio::runtime::Handle::current();
+) -> Result<(), Box<dyn StdError>> {
+    let host_runtime = Handle::current();
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: 8,
@@ -31,7 +35,8 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             max_concurrent_loads: 1,
         },
         &native_budget::original(),
-        host_runtime.metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let different_id = if SDK_BUILD_ID.starts_with('0') {
         "1"
@@ -52,13 +57,25 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             "missing native metadata field build_id",
         ),
     ] {
-        let fixture =
-            IdentityFixture::compile(NG_PLUGIN_SOUTHWARD, contract, SDK_VERSION, build_id, None)?;
-        let north_fixture =
-            IdentityFixture::compile(NG_PLUGIN_NORTHWARD, contract, SDK_VERSION, build_id, None)?;
-        let north_bytes = std::fs::read(north_fixture.path())?;
+        let fixture = IdentityFixture::compile(
+            NG_PLUGIN_SOUTHWARD,
+            false,
+            contract,
+            SDK_VERSION,
+            build_id,
+            None,
+        )?;
+        let north_fixture = IdentityFixture::compile(
+            NG_PLUGIN_NORTHWARD,
+            false,
+            contract,
+            SDK_VERSION,
+            build_id,
+            None,
+        )?;
+        let north_bytes = fs::read(north_fixture.path())?;
         let north_platform = inspect_binary(&north_bytes);
-        let bytes = std::fs::read(fixture.path())?;
+        let bytes = fs::read(fixture.path())?;
         let platform = inspect_binary(&bytes);
         let identity = DriverArtifactIdentity {
             checksum: hex::encode(Sha256::digest(&bytes)),
@@ -75,6 +92,7 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             Arc::clone(&south_registry),
             Arc::clone(&images),
             host_runtime.clone(),
+            LogControlRuntime::new(LoggingControl::default().into()),
         );
         let error = south
             .load_driver_library(fixture.path(), 1, SourceType::BuiltIn, &identity)
@@ -87,6 +105,7 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             Arc::clone(&north_registry),
             Arc::clone(&images),
             host_runtime.clone(),
+            LogControlRuntime::new(LoggingControl::default().into()),
         );
         let persisted = PluginArtifact {
             id: 1,

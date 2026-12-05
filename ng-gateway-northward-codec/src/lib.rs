@@ -4,5 +4,6 @@
 pub mod codec;
 pub mod downlink;
 pub mod mapping;
+pub mod observation;
 pub mod payload;
 pub mod template;

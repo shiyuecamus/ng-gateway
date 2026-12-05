@@ -7,7 +7,7 @@ use ng_gateway_domain::{
 };
 use ng_gateway_models::value::NGValue;
 use ng_gateway_runtime::{
-    admission::{ByteLease, DataLease},
+    admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::{
@@ -17,7 +17,11 @@ use ng_gateway_sdk::{
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::{fmt, io, ops::Deref};
+use std::{
+    fmt::Arguments,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    ops::Deref,
+};
 
 /// Only the three original native serializers may enter the funded byte writer.
 pub(super) enum ControlJson<'a> {
@@ -53,36 +57,36 @@ impl ActionInputStorage for ActionStorage<'_> {
         &self,
         decoder: JsonScalar<'_>,
         output: &mut Self::Credit,
-    ) -> io::Result<Option<NGValue>> {
+    ) -> StdResult<Option<NGValue>> {
         receive_scalar(decoder, self.0.budget(), output)
     }
 
-    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
+    fn format(&self, arguments: Arguments<'_>) -> StdResult<String> {
         self.0.format(arguments)
     }
 
-    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText> {
+    fn format_staged(&self, arguments: Arguments<'_>) -> StdResult<Self::StagedText> {
         self.0.budget().format(arguments)
     }
 
-    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()> {
+    fn merge(&self, credit: &mut Self::Credit) -> StdResult<()> {
         self.0.merge(credit)
     }
 }
 
 fn receive_scalar(
     decoder: JsonScalar<'_>,
-    original: &ng_gateway_runtime::admission::ByteBudget,
+    original: &ByteBudget,
     output: &mut ByteLease,
-) -> io::Result<Option<NGValue>> {
+) -> StdResult<Option<NGValue>> {
     if !output.is_admitted_by(original) {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(StdErrorKind::InvalidInput.into());
     }
     decoder.receive_with(
         |peak| {
             original
                 .reserve(peak)
-                .ok_or(io::ErrorKind::OutOfMemory.into())
+                .ok_or(StdErrorKind::OutOfMemory.into())
         },
         |backing, retained| backing.shrink_to(retained) && output.merge(backing),
     )
@@ -99,8 +103,8 @@ impl PointLogical<'_> {
     /// Admit the real decoded point before retaining its wire alias.
     pub(super) fn receive(
         decoder: JsonScalar<'_>,
-        original: &ng_gateway_runtime::admission::ByteBudget,
-    ) -> io::Result<Option<Self>> {
+        original: &ByteBudget,
+    ) -> StdResult<Option<Self>> {
         let mut backing = ByteLease::new(original.clone());
         let value = receive_scalar(decoder, original, &mut backing)?;
         Ok(value.map(|value| Self::Received(BackingOwner::new(value, backing))))

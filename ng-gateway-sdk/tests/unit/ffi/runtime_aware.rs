@@ -2,10 +2,15 @@ use super::{DriverCall, RuntimeAwareDriver};
 use crate::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-    collection::output::CollectionOutput,
+    cancellation::Authority,
+    capability::{Context, Reply, ResponseReservation},
+    collection::{
+        output::CollectionOutput, plan::CollectionPlan, CollectionContext, CollectionIdentity,
+        CollectionOutcome,
+    },
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
-        ControlTarget,
+        ControlTarget, ProtocolCompletion,
     },
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
@@ -15,6 +20,14 @@ use crate::{
     },
     supervision::state::{ConnectionState, Phase},
 };
+use bytes::Bytes;
+use chrono::Utc;
+use mpsc::UnboundedSender;
+use ng_gateway_error::capability::CapabilityError;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use watch::Receiver;
 
 use ng_gateway_models::{
     control::{
@@ -24,6 +37,9 @@ use ng_gateway_models::{
     value::NGValue,
 };
 use std::{
+    error::Error as StdError,
+    io::{Error, ErrorKind as StdErrorKind},
+    iter,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -31,13 +47,19 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    runtime::{Builder, Handle},
-    sync::{mpsc, oneshot, watch, Semaphore},
-    time::timeout,
+    runtime::{Builder, Handle, RuntimeFlavor},
+    sync::{
+        mpsc::{
+            self,
+            error::{TryRecvError, TrySendError},
+        },
+        oneshot, watch, Semaphore,
+    },
+    time::{self, timeout},
 };
 
 struct ControlledDriver {
-    events: mpsc::UnboundedSender<&'static str>,
+    events: UnboundedSender<&'static str>,
     release: Arc<Semaphore>,
     stopped: Arc<AtomicBool>,
     stop_release: Option<Arc<Semaphore>>,
@@ -50,9 +72,9 @@ impl Driver for ControlledDriver {
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> DriverResult<crate::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> DriverResult<Reply> {
         if capability_id != "fixture:identity:boot"
             || serde_json::from_slice::<()>(&request).is_err()
         {
@@ -62,7 +84,7 @@ impl Driver for ControlledDriver {
         }
         let runtime = Handle::try_current()
             .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
-        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
             return Err(DriverError::InvalidStateError(
                 "capability ran outside the native driver runtime".into(),
             ));
@@ -112,8 +134,8 @@ impl Driver for ControlledDriver {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: crate::collection::CollectionContext,
-    ) -> DriverResult<crate::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let output = CollectionOutput::new(
             &context,
             items
@@ -134,7 +156,7 @@ impl Driver for ControlledDriver {
                 Ok(output)
             })
             .await?
-            .finish(chrono::Utc::now())
+            .finish(Utc::now())
     }
     async fn execute_action(
         &self,
@@ -173,14 +195,13 @@ impl Driver for ControlledDriver {
     ) -> DriverResult<ControlOutcome> {
         Err(DriverError::ExecutionError("not part of this test".into()))
     }
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         watch::channel(Arc::new(ConnectionState::now(Phase::Connected, 1))).1
     }
 }
 
 #[test]
-fn read_only_capability_uses_native_runtime_before_driver_start(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn read_only_capability_uses_native_runtime_before_driver_start() -> Result<(), Box<dyn StdError>> {
     let native = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -189,13 +210,11 @@ fn read_only_capability_uses_native_runtime_before_driver_start(
     let (events, received) = mpsc::unbounded_channel();
     let driver = {
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -212,21 +231,17 @@ fn read_only_capability_uses_native_runtime_before_driver_start(
         RuntimeAwareDriver::new(inner, 1, 4, native.handle().clone(), original)
     };
     host.block_on(async {
-        struct Reservation(crate::admission::ByteBudget);
-        impl crate::capability::ResponseReservation for Reservation {
-            fn reserve_response(
-                &self,
-                bytes: usize,
-            ) -> Result<crate::admission::ByteLease, ng_gateway_error::capability::CapabilityError>
-            {
-                self.0.reserve(bytes).ok_or(
-                    ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+        struct Reservation(ByteBudget);
+        impl ResponseReservation for Reservation {
+            fn reserve_response(&self, bytes: usize) -> Result<ByteLease, CapabilityError> {
+                self.0
+                    .reserve(bytes)
+                    .ok_or(CapabilityError::ResourceExhausted {
                         resource: "fixture runtime response backing",
-                    },
-                )
+                    })
             }
 
-            fn allocation_budget(&self) -> &crate::admission::ByteBudget {
+            fn allocation_budget(&self) -> &ByteBudget {
                 &self.0
             }
             fn response_limit(&self) -> usize {
@@ -234,16 +249,15 @@ fn read_only_capability_uses_native_runtime_before_driver_start(
             }
         }
         let budget = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
                 .expect("test budget admission")
         };
-        let authority = crate::cancellation::Authority::new(budget.clone()).map_err(|_| {
-            DriverError::ResourceExhausted {
+        let authority =
+            Authority::new(budget.clone()).map_err(|_| DriverError::ResourceExhausted {
                 resource: "capability cancellation storage".into(),
-            }
-        })?;
-        let context = crate::capability::Context::new(
+            })?;
+        let context = Context::new(
             Instant::now() + Duration::from_secs(3),
             authority,
             Arc::new(Reservation(budget)),
@@ -251,12 +265,12 @@ fn read_only_capability_uses_native_runtime_before_driver_start(
         let response = driver
             .invoke_capability(
                 "fixture:identity:boot",
-                bytes::Bytes::from_static(b"null"),
+                Bytes::from_static(b"null"),
                 context,
             )
             .await?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(response.as_ref())
+            serde_json::from_slice::<Value>(response.as_ref())
                 .map_err(|error| DriverError::ExecutionError(error.to_string()))?,
             serde_json::json!({"channel": 1})
         );
@@ -306,20 +320,17 @@ impl RuntimeAction for Target {
 struct JournalProbe(AtomicUsize);
 
 #[tokio::test]
-async fn stop_before_start_keeps_native_driver_cleanup_owned(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn stop_before_start_keeps_native_driver_cleanup_owned() -> Result<(), Box<dyn StdError>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Semaphore::new(0));
     let driver = Arc::new({
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::clone(&stopped),
@@ -354,8 +365,7 @@ async fn stop_before_start_keeps_native_driver_cleanup_owned(
 }
 
 #[test]
-fn control_admission_uses_plugin_timers_when_the_host_has_none(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn control_admission_uses_plugin_timers_when_the_host_has_none() -> Result<(), Box<dyn StdError>> {
     let native = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -365,13 +375,11 @@ fn control_admission_uses_plugin_timers_when_the_host_has_none(
     let stopped = Arc::new(AtomicBool::new(false));
     let driver = {
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::clone(&stopped),
@@ -409,7 +417,7 @@ fn control_admission_uses_plugin_timers_when_the_host_has_none(
 }
 #[async_trait::async_trait]
 impl ControlProgress for JournalProbe {
-    async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ValidationError(
             "unexpected audit-budget preflight".into(),
         ))
@@ -418,19 +426,15 @@ impl ControlProgress for JournalProbe {
         self.0.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
-    async fn record_selected(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selected(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError("unexpected selection".into()))
     }
-    async fn record_awaiting_termination(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_awaiting_termination(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError(
             "unexpected enhanced command".into(),
         ))
     }
-    async fn record_termination(
-        &self,
-        _: crate::control::ProtocolCompletion,
-        _: serde_json::Value,
-    ) -> DriverResult<()> {
+    async fn record_termination(&self, _: ProtocolCompletion, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError("unexpected termination".into()))
     }
     async fn record_release_pending(&self, _: ControlOutcome) -> DriverResult<()> {
@@ -438,13 +442,13 @@ impl ControlProgress for JournalProbe {
             "unexpected retained selection".into(),
         ))
     }
-    async fn record_selection_released(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_released(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError(
             "unexpected selection release".into(),
         ))
     }
 
-    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::ExecutionError(
             "unexpected selection cancellation".into(),
@@ -462,7 +466,7 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
     .expect("fixture control receiving receipt admission");
     ControlContext::new(
         ControlIdentity {
-            operation_id: uuid::Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
             principal: Arc::from("test"),
             scope: Arc::from("test"),
             idempotency_key: Arc::from("test"),
@@ -471,7 +475,7 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
             channel_id: 1,
             device_id: 1,
             binding: ControlBinding {
-                authority_id: uuid::Uuid::new_v4().try_into().expect("fixture authority"),
+                authority_id: Uuid::new_v4().try_into().expect("fixture authority"),
                 footprints: vec![ControlFootprint::Object {
                     space: "fixture".into(),
                     key: "fixture".into(),
@@ -487,7 +491,7 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
             },
         },
         Instant::now() + duration,
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         journal,
         receiving,
     )
@@ -495,19 +499,17 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
 
 #[tokio::test]
 async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
     let driver = {
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::clone(&release),
             stopped,
@@ -554,7 +556,7 @@ async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
             context: collection_context()?,
             reply
         }),
-        Err(mpsc::error::TrySendError::Full(_))
+        Err(TrySendError::Full(_))
     ));
     let admission = context(Duration::from_millis(10), Arc::clone(&journal));
     assert!(matches!(
@@ -576,18 +578,16 @@ async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
 
 #[tokio::test]
 async fn cancelled_queued_controls_never_reach_the_driver_or_journal(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let driver = {
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::clone(&release),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -642,19 +642,17 @@ async fn cancelled_queued_controls_never_reach_the_driver_or_journal(
 
 #[tokio::test]
 async fn cancelled_driver_stop_keeps_the_worker_and_waits_for_cleanup(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let stopped = Arc::new(AtomicBool::new(false));
     let release = Arc::new(Semaphore::new(0));
     let driver = Arc::new({
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::clone(&stopped),
@@ -694,18 +692,15 @@ async fn cancelled_driver_stop_keeps_the_worker_and_waits_for_cleanup(
 }
 
 #[tokio::test]
-async fn driver_cleanup_error_cannot_turn_into_a_noop_success(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn driver_cleanup_error_cannot_turn_into_a_noop_success() -> Result<(), Box<dyn StdError>> {
     let (events, received) = mpsc::unbounded_channel();
     let driver = {
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -734,19 +729,17 @@ async fn driver_cleanup_error_cannot_turn_into_a_noop_success(
 
 #[tokio::test]
 async fn expired_send_budget_and_stop_preserve_owned_completion_evidence(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let stopped = Arc::new(AtomicBool::new(false));
     let driver = Arc::new({
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::clone(&stopped),
@@ -775,7 +768,7 @@ async fn expired_send_budget_and_stop_preserve_owned_completion_evidence(
             .await
     });
     assert_eq!(received.recv().await, Some("execute"));
-    tokio::time::sleep_until(deadline.into()).await;
+    time::sleep_until(deadline.into()).await;
     assert!(
         timeout(Duration::from_millis(20), &mut operation)
             .await
@@ -799,42 +792,40 @@ async fn expired_send_budget_and_stop_preserve_owned_completion_evidence(
     Ok(())
 }
 
-fn collection_context() -> DriverResult<crate::collection::CollectionContext> {
-    crate::collection::CollectionContext::new(
-        crate::collection::CollectionIdentity {
+fn collection_context() -> DriverResult<CollectionContext> {
+    CollectionContext::new(
+        CollectionIdentity {
             generation: IngressGeneration {
                 config_epoch: 1,
                 session_epoch: 1,
             },
             attempt: 1,
         },
-        crate::collection::plan::CollectionPlan::new(std::iter::empty(), {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
+        CollectionPlan::new(iter::empty(), {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         })?,
         Instant::now() + Duration::from_secs(10),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )
 }
 
 #[tokio::test]
-async fn queued_poll_expiration_never_invokes_the_native_collector(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn queued_poll_expiration_never_invokes_the_native_collector() -> Result<(), Box<dyn StdError>>
+{
     let (events, mut received) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
     let driver = {
         let original = {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::clone(&release),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -878,16 +869,16 @@ async fn queued_poll_expiration_never_invokes_the_native_collector(
 /// Startup and accepted-message task refusal preserve mailbox, native evidence and retry.
 #[tokio::test]
 async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = {
-        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-        crate::admission::ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
             .expect("test budget admission")
     };
     let (events, mut received) = mpsc::unbounded_channel();
     let driver = {
         let original = original.clone();
-        let inner = crate::allocation::Shared::try_new(&original, || ControlledDriver {
+        let inner = Shared::try_new(&original, || ControlledDriver {
             events,
             release: Arc::new(Semaphore::new(0)),
             stopped: Arc::new(AtomicBool::new(false)),
@@ -907,16 +898,16 @@ async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
     let mut large = Vec::new();
     let mut small = Vec::new();
     loop {
-        match crate::allocation::Shared::try_new(&original, || [7_u8; 4096]) {
+        match Shared::try_new(&original, || [7_u8; 4096]) {
             Ok(value) => large.push(value),
-            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory => break,
             Err(error) => return Err(error.into()),
         }
     }
     loop {
-        match crate::allocation::Shared::try_new(&original, || 7_u64) {
+        match Shared::try_new(&original, || 7_u64) {
             Ok(value) => small.push(value),
-            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory => break,
             Err(error) => return Err(error.into()),
         }
     }
@@ -927,7 +918,7 @@ async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
     assert!(driver
         .rx
         .lock()
-        .map_err(|_| std::io::Error::other("fixture mailbox lock poisoned"))?
+        .map_err(|_| Error::other("fixture mailbox lock poisoned"))?
         .is_some());
     drop(large);
     drop(small);
@@ -945,16 +936,16 @@ async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
     let mut large = Vec::new();
     let mut small = Vec::new();
     loop {
-        match crate::allocation::Shared::try_new(&original, || [7_u8; 4096]) {
+        match Shared::try_new(&original, || [7_u8; 4096]) {
             Ok(value) => large.push(value),
-            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory => break,
             Err(error) => return Err(error.into()),
         }
     }
     loop {
-        match crate::allocation::Shared::try_new(&original, || 7_u64) {
+        match Shared::try_new(&original, || 7_u64) {
             Ok(value) => small.push(value),
-            Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory => break,
             Err(error) => return Err(error.into()),
         }
     }
@@ -972,10 +963,7 @@ async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
         matches!(result.await?,Err(DriverError::ExecutionError(reason)) if reason.contains("control task admission refused"))
     );
     assert_eq!(journal.0.load(Ordering::Acquire), 0);
-    assert!(matches!(
-        received.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
     drop(large);
     drop(small);
     let outcome = driver
@@ -994,7 +982,7 @@ async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
     drop(driver);
     assert_eq!(
         original.used_bytes(),
-        crate::admission::ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::control_bytes().expect("root layout")
     );
     Ok(())
 }

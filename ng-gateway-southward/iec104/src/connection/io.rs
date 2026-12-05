@@ -5,78 +5,28 @@ use super::{
     Connection, ConnectionConfig, OutboundI, Priority, ReceivedAsdu, Request, Transport,
     TransportWritten, CONTROL_QUEUED, CONTROL_WRITING,
 };
-use crate::{error::Error, framing::Codec};
+use crate::{connection::application::Owners, error::Error, framing::Codec};
+use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
 use futures_util::SinkExt;
+use mpsc::error::TrySendError;
 use ng_proto_iec104::{
-    frame::{Apdu, Function, Kind},
-    link::Due,
+    frame::{Apdu, Error as FrameError, Function, Kind, Sequence},
+    link::{Due, Error as LinkError},
 };
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::{
     collections::VecDeque,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-#[cfg(test)]
-use tokio::{net::TcpStream, time::timeout};
 use tokio::{
     select,
     sync::mpsc,
     task::JoinSet,
-    time::{interval, sleep_until},
+    time::{interval, sleep_until, Instant as TimeInstant},
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
-
-#[cfg(test)]
-pub(super) async fn run_connection(
-    session: Arc<Connection>,
-    socket_addr: SocketAddr,
-    config: ConnectionConfig,
-    cancel: CancellationToken,
-) {
-    // establish a single transport (no auto reconnect here)
-    let _ = session.lifecycle_tx.send(ConnectionLifecycle::Connecting);
-    let connect_fut = TcpStream::connect(socket_addr);
-    // t0 bounds transport establishment; t1 owns subsequent I/U confirmations.
-    let connected = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            let _ = session.lifecycle_tx.send(ConnectionLifecycle::Closed);
-            let _ = session.events_tx.send(SessionEvent::LifecycleChanged(ConnectionLifecycle::Closed));
-            return;
-        },
-        result = timeout(Duration::from_millis(config.t0_ms), connect_fut) => result,
-    };
-    let transport = match connected {
-        Ok(Ok(t)) => t,
-        Ok(Err(e)) => {
-            let reason = format!("connect failed: {}", e);
-            let _ = session.events_tx.send(SessionEvent::LifecycleChanged(
-                ConnectionLifecycle::Failed(reason.clone()),
-            ));
-            let _ = session
-                .lifecycle_tx
-                .send(ConnectionLifecycle::Failed(reason));
-            return;
-        }
-        Err(_elapsed) => {
-            let reason = format!("connect timeout after {} ms", config.t0_ms);
-            let _ = session.events_tx.send(SessionEvent::LifecycleChanged(
-                ConnectionLifecycle::Failed(reason.clone()),
-            ));
-            let _ = session
-                .lifecycle_tx
-                .send(ConnectionLifecycle::Failed(reason));
-            tracing::warn!(timeout_ms = config.t0_ms, "connect timeout");
-            return;
-        }
-    };
-    let _ = transport.set_nodelay(config.tcp_nodelay);
-    run_connection_with_stream(session, Box::new(transport), config, cancel).await;
-}
 
 pub(super) async fn run_connection_with_stream(
     session: Arc<Connection>,
@@ -112,7 +62,7 @@ pub(super) async fn run_connection_with_stream(
     // high-priority backlog when window is full; bounded VecDeque
     let mut hi_queue: VecDeque<(OutboundI, usize)> = VecDeque::new();
     let mut hi_queue_bytes: usize = 0;
-    let mut applications = application::Owners::new();
+    let mut applications = Owners::new();
     let mut controls = JoinSet::new();
     let control_stop = CancellationToken::new();
 
@@ -148,7 +98,7 @@ pub(super) async fn run_connection_with_stream(
         origin: state.origin,
         observed: Instant::now(),
     })
-    .map_err(|_| ng_proto_iec104::link::Error::Time)
+    .map_err(|_| LinkError::Time)
     .and_then(|time| state.link.written(Function::StartActivation, time))
     {
         tracing::error!(%error,"initial STARTDT write could not establish link obligation");
@@ -196,7 +146,7 @@ pub(super) async fn run_connection_with_stream(
                     Due::Test=>{
                         if let Err(error)=state.link.prepare(Function::TestActivation) {tracing::error!(%error,"TESTFR already pending");break;}
                         if let Err(error)=send_link_frame(&mut framed,Apdu::unnumbered(Function::TestActivation),&cancel,Duration::from_millis(config.t1_ms)).await {tracing::warn!(%error,"send TESTFR failed");break;}
-                        if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|ng_proto_iec104::link::Error::Time).and_then(|time|state.link.written(Function::TestActivation,time)) {tracing::error!(%error,"TESTFR receipt invalid");break;}
+                        if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.written(Function::TestActivation,time)) {tracing::error!(%error,"TESTFR receipt invalid");break;}
                     }
                     Due::None=>{},
                 }
@@ -208,7 +158,7 @@ pub(super) async fn run_connection_with_stream(
                 } {
                     if let Err(e) = send_link_frame(&mut framed, Apdu::supervisory(u16::from(state.window.receive_sequence())), &cancel,Duration::from_millis(config.t1_ms)).await { tracing::warn!(error=%e, "send S-ACK failed"); break; }
                     state.window.receive_acknowledgement_written();
-                    if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|ng_proto_iec104::link::Error::Time).and_then(|time|state.link.traffic(time)) {tracing::error!(%error,"S-frame receipt time invalid");break;}
+                    if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.traffic(time)) {tracing::error!(%error,"S-frame receipt time invalid");break;}
                 }
 
                 // flush high-priority backlog first when window allows
@@ -302,7 +252,7 @@ pub(super) async fn run_connection_with_stream(
                     Some(Request::U(u)) => {
                         if let Err(error)=state.link.prepare(u) {tracing::warn!(%error,"duplicate link activation refused");continue;}
                         if let Err(error)=send_link_frame(&mut framed,Apdu::unnumbered(u),&cancel,Duration::from_millis(config.t1_ms)).await {tracing::warn!(%error,"send U-frame failed");break;}
-                        if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|ng_proto_iec104::link::Error::Time).and_then(|time|state.link.written(u,time)) {tracing::error!(%error,"U-frame receipt invalid");break;}
+                        if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.written(u,time)) {tracing::error!(%error,"U-frame receipt invalid");break;}
                     }
                     Some(Request::Batch(batch)) => {
                         if controls.len() >= config.send_queue_capacity {
@@ -334,16 +284,16 @@ pub(super) async fn run_connection_with_stream(
                                 if let Some(mut asdu) = apdu.asdu {
                                     if !application::receive(&mut applications, &asdu, send, receive, state.window.acknowledged_count()) {
                                         // Detach the bounded payload from any larger codec backing buffer.
-                                        asdu.raw = bytes::Bytes::copy_from_slice(&asdu.raw);
+                                        asdu.raw = Bytes::copy_from_slice(&asdu.raw);
                                         let received = ReceivedAsdu { asdu, received_at: now, received_time: Utc::now() };
                                         match session.asdu_tx.try_send(received) {
                                             Ok(()) => {},
-                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                            Err(TrySendError::Full(_)) => {
                                                 if session.asdu_drops.try_update(Ordering::AcqRel, Ordering::Acquire, |value|value.checked_add(1)).is_err() {
                                                     tracing::error!("IEC104 inbound loss counter exhausted");break;
                                                 }
                                             },
-                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            Err(TrySendError::Closed(_)) => {
                                                 tracing::warn!("IEC104 application consumer closed");break;
                                             }
                                         }
@@ -370,7 +320,7 @@ pub(super) async fn run_connection_with_stream(
                                             tracing::warn!(error=%e, "send STARTDT_CONFIRM failed");
                                             break;
                                         } else {
-                                            if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|ng_proto_iec104::link::Error::Time).and_then(|time|state.link.written(Function::StartConfirmation,time)) {tracing::error!(%error,"link response receipt invalid");break;}
+                                            if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.written(Function::StartConfirmation,time)) {tracing::error!(%error,"link response receipt invalid");break;}
                                             let _ = session.events_tx.send(SessionEvent::LifecycleChanged(ConnectionLifecycle::Active));
                                             let _ = session.lifecycle_tx.send(ConnectionLifecycle::Active);
                                         }
@@ -380,7 +330,7 @@ pub(super) async fn run_connection_with_stream(
                                             tracing::warn!(error=%e, "send STOPDT_CONFIRM failed");
                                             break;
                                         } else {
-                                            if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|ng_proto_iec104::link::Error::Time).and_then(|time|state.link.written(Function::StopConfirmation,time)) {tracing::error!(%error,"link response receipt invalid");break;}
+                                            if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.written(Function::StopConfirmation,time)) {tracing::error!(%error,"link response receipt invalid");break;}
                                             let _ = session.events_tx.send(SessionEvent::LifecycleChanged(ConnectionLifecycle::Inactive));
                                             let _ = session.lifecycle_tx.send(ConnectionLifecycle::Inactive);
                                         }
@@ -390,7 +340,7 @@ pub(super) async fn run_connection_with_stream(
                                             tracing::warn!(error=%e, "send TESTFR_CONFIRM failed");
                                             break;
                                         }
-                                        if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|ng_proto_iec104::link::Error::Time).and_then(|time|state.link.written(Function::TestConfirmation,time)) {tracing::error!(%error,"TESTFR response receipt invalid");break;}
+                                        if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.written(Function::TestConfirmation,time)) {tracing::error!(%error,"TESTFR response receipt invalid");break;}
                                     }
                                 }
                             }
@@ -465,7 +415,7 @@ fn prune_abandoned_controls(queue: &mut VecDeque<(OutboundI, usize)>, bytes: &mu
 /// Cancellation drops this send future; the caller must then discard Framed.
 async fn send_link_frame(
     framed: &mut Framed<Transport, Codec>,
-    frame: Result<Apdu, ng_proto_iec104::frame::Error>,
+    frame: Result<Apdu, FrameError>,
     cancel: &CancellationToken,
     send_timeout: Duration,
 ) -> Result<(), Error> {
@@ -475,7 +425,7 @@ async fn send_link_frame(
     let frame = frame.map_err(|error| Error::ErrAnyHow(error.into()))?;
     tokio::select! {
         biased;
-        _ = sleep_until(tokio::time::Instant::from_std(deadline)) => Err(Error::ErrSendRequestTimeout),
+        _ = sleep_until(TimeInstant::from_std(deadline)) => Err(Error::ErrSendRequestTimeout),
         _ = cancel.cancelled() => Err(Error::ErrUseClosedConnection),
         result = framed.send(frame) => result.map_err(Error::ErrAnyHow),
     }
@@ -493,7 +443,7 @@ async fn write_i_frame(
     state: &mut SessionState,
     mut request: OutboundI,
     session_cancel: &CancellationToken,
-    applications: &mut application::Owners,
+    applications: &mut Owners,
 ) -> WriteDisposition {
     if let Some(error) = request.rejection() {
         request.reject(error);
@@ -542,7 +492,7 @@ async fn write_i_frame(
             biased;
             _ = session_cancel.cancelled() => Err(Error::ErrControlWriteCancelled),
             _ = control.cancel.cancelled() => Err(Error::ErrControlWriteCancelled),
-            _ = sleep_until(tokio::time::Instant::from_std(control.deadline)) => Err(Error::ErrControlWriteTimeout),
+            _ = sleep_until(TimeInstant::from_std(control.deadline)) => Err(Error::ErrControlWriteTimeout),
             result = framed.send(frame) => result.map_err(Error::ErrAnyHow),
         }
     } else {
@@ -561,7 +511,7 @@ async fn write_i_frame(
                 }
                 return WriteDisposition::Close;
             };
-            let sequence = match ng_proto_iec104::frame::Sequence::try_from(send_sequence) {
+            let sequence = match Sequence::try_from(send_sequence) {
                 Ok(sequence) => sequence,
                 Err(error) => {
                     tracing::error!(%error,"completed write has invalid sequence");

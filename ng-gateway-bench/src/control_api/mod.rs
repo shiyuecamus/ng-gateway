@@ -1,12 +1,13 @@
 //! Authenticated host control measurements; admission is never a service-success sample.
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, Context, Error as AnyhowError, Result as AnyhowResult};
 use ng_gateway_models::control::state::ControlOperationState;
 use ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT;
-use reqwest::{Client, Response, Url};
+use reqwest::{redirect::Policy, Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
+use tokio::time;
 use uuid::Uuid;
 
 /// Fixed response memory ceiling for the sequential benchmark caller, not a server limit.
@@ -57,7 +58,7 @@ pub struct ControlApi {
 
 impl ControlApi {
     /// Authenticate only against an explicitly supplied gateway URL.
-    pub async fn login(base: &str, username: &str, password: &str) -> anyhow::Result<Self> {
+    pub async fn login(base: &str, username: &str, password: &str) -> AnyhowResult<Self> {
         let url = Url::parse(base).context("invalid gateway API URL")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -72,12 +73,12 @@ impl ControlApi {
         let base = base.trim_end_matches('/').to_string();
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(Policy::none())
             .build()?;
         let response = client
             .post(format!("{base}/api/auth/login"))
             .header("X-Gateway-Contract", SDK_BOOT_CONTRACT)
-            .json(&serde_json::json!({"username":username,"password":password}))
+            .json(&serde_json::json!({"username":username,"password":password,"request_id":Uuid::new_v4()}))
             .send()
             .await?;
         let login: Login = decode(response).await?;
@@ -144,12 +145,12 @@ impl ControlApi {
                 observation.state = Some(state);
                 if state.is_terminal() || state == ControlOperationState::Indeterminate {
                     observation.observed_outcome = true;
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
-                tokio::time::sleep(poll_interval).await;
+                time::sleep(poll_interval).await;
             }
         };
-        observation.error = match tokio::time::timeout(observe_timeout, operation).await {
+        observation.error = match time::timeout(observe_timeout, operation).await {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(error.to_string()),
             Err(_) => {
@@ -162,7 +163,7 @@ impl ControlApi {
 }
 
 /// Bound the body before JSON allocation; never include returned credentials in an error.
-async fn decode<T: DeserializeOwned>(mut response: Response) -> anyhow::Result<T> {
+async fn decode<T: DeserializeOwned>(mut response: Response) -> AnyhowResult<T> {
     let status = response.status();
     if response
         .content_length()

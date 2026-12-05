@@ -401,6 +401,7 @@ fn identifier(value: &str) -> Result<(), DeclarationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as StdError;
     fn declared() -> IedContract {
         let digest = AssetDigest::from([1; 32]);
         IedContract {
@@ -429,7 +430,7 @@ mod tests {
 
     #[test]
     fn substitution_claims_require_pics_originals_unique_exact_scope_and_complete_retention(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut contract = declared();
         let source = contract.documents[0].digest;
         contract.substitution = vec![SubstitutionDeclaration {
@@ -484,7 +485,7 @@ mod tests {
 
     #[test]
     fn incomplete_parts_remain_unknown_and_combined_original_has_multiple_roles(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let contract = declared();
         contract.validate()?;
         let bytes = serde_json::to_vec(&contract)?;
@@ -499,7 +500,7 @@ mod tests {
 
     #[test]
     fn all_six_parts_are_independent_and_71_never_fills_other_editions(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut contract = declared();
         let source = contract.documents[0].digest;
         contract.parts = [
@@ -563,7 +564,7 @@ mod tests {
 
     #[test]
     fn retained_capacities_include_unselected_fields_and_vector_spare(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut contract = declared();
         let first = contract.retained_bytes()?;
         contract.documents[0].label.reserve(4096);
@@ -576,7 +577,7 @@ mod tests {
 
     #[test]
     fn clients_cannot_submit_verification_or_global_edition_authority(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for field in [
             "verified",
             "serverEdition",

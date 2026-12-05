@@ -12,6 +12,7 @@ use super::{
 use crate::{
     admission::ByteBudget,
     error::{DriverError, DriverResult},
+    ffi::owned::Prepared,
     southward::transport::ethernet::{
         EthernetCaptureLease, EthernetCaptureObservation, EthernetCaptureRegistry,
         EthernetRuntimeLease,
@@ -133,7 +134,7 @@ pub fn acquire(
     request: NgEthernetLeaseRequest,
 ) -> Result<NgEthernetLeaseHandle, u32> {
     let bytes = usize::try_from(request.bytes).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
-    let storage = owned::Prepared::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+    let storage = Prepared::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
     let lease = match request.kind {
         abi::NG_ETHERNET_CAPTURE_LEASE => registry
             .acquire(request.interface_index, bytes)

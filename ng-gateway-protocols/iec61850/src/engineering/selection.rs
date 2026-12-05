@@ -5,7 +5,10 @@ use super::{
     MmsScalar, NodeKind, PathComponent, Server, ValueType,
 };
 use crate::mms::{alternate::Selection, codec::ObjectName};
-use std::{fmt, iter};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    iter, ptr,
+};
 
 /// Invalid selection never yields a partial runtime binding or a synthetic value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -210,9 +213,9 @@ impl ResolvedField<'_, '_> {
 
     /// Companion fields share their exact FCD and all common indexed ancestors.
     fn companion(&self, other: &Self) -> Result<(), Error> {
-        if !std::ptr::eq(self.device, other.device)
-            || !std::ptr::eq(self.logical_node, other.logical_node)
-            || !std::ptr::eq(self.root, other.root)
+        if !ptr::eq(self.device, other.device)
+            || !ptr::eq(self.logical_node, other.logical_node)
+            || !ptr::eq(self.root, other.root)
             || self.value_constraint()? != other.value_constraint()?
         {
             return Err(Error::FieldRelationship);
@@ -334,8 +337,8 @@ impl DataSetMember {
     }
 }
 
-impl fmt::Display for MemberBinding<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for MemberBinding<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         write!(output, "{}/{}", self.domain, self.item)?;
         for step in &self.selection {
             match step {

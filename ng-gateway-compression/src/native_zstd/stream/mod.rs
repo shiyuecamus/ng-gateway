@@ -4,9 +4,11 @@ use super::{AlignedWord, NATIVE_VERSION};
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use std::{
     ffi::c_void,
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
 };
-use zstd_sys::{ZSTD_EndDirective, ZSTD_inBuffer, ZSTD_outBuffer};
+use zstd_sys::{
+    ZSTD_EndDirective, ZSTD_ResetDirective, ZSTD_cParameter, ZSTD_inBuffer, ZSTD_outBuffer,
+};
 
 /// Matches the existing HTTP streaming encoder's output staging capacity.
 const OUTPUT_BYTES: usize = 32 * 1024;
@@ -37,10 +39,10 @@ pub struct ZstdWriter<W> {
 
 impl<W: Write> ZstdWriter<W> {
     /// The complete workspace and staging allocation for this exact profile.
-    pub fn allocation_bytes() -> io::Result<usize> {
+    pub fn allocation_bytes() -> StdResult<usize> {
         // SAFETY: Both scalar native queries have no pointer inputs or allocation.
         if unsafe { zstd_sys::ZSTD_versionNumber() } != NATIVE_VERSION {
-            return Err(io::ErrorKind::Unsupported.into());
+            return Err(StdErrorKind::Unsupported.into());
         }
         // Unlike estimateCCtxSize, this includes the streaming history and
         // internal input/output buffers for unknown-length level3 input.
@@ -50,13 +52,13 @@ impl<W: Write> ZstdWriter<W> {
             .map(|n| n & !7)
             .and_then(|n| n.checked_add(OUTPUT_BYTES))
             .filter(|n| *n <= isize::MAX as usize)
-            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+            .ok_or_else(|| StdErrorKind::OutOfMemory.into())
     }
 
     /// Reserve every physical buffer before allocation or native initialization.
-    pub fn new_admitted(writer: W, budget: &ByteBudget) -> io::Result<Self> {
+    pub fn new_admitted(writer: W, budget: &ByteBudget) -> StdResult<Self> {
         let bytes = Self::allocation_bytes()?;
-        let credit = budget.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
+        let credit = budget.reserve(bytes).ok_or(StdErrorKind::OutOfMemory)?;
         let words = (bytes - OUTPUT_BYTES) / 8;
         let mut storage = Storage {
             workspace: Vec::new(),
@@ -66,9 +68,9 @@ impl<W: Write> ZstdWriter<W> {
         storage
             .workspace
             .try_reserve_exact(words)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if storage.workspace.capacity() != words {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         storage
             .workspace
@@ -76,9 +78,9 @@ impl<W: Write> ZstdWriter<W> {
         storage
             .output
             .try_reserve_exact(OUTPUT_BYTES)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if storage.output.capacity() != OUTPUT_BYTES {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         storage.output.resize(OUTPUT_BYTES, 0);
         let workspace = storage.workspace.as_mut_ptr().cast::<c_void>();
@@ -87,7 +89,7 @@ impl<W: Write> ZstdWriter<W> {
         // resized or cloned. Moving this owner does not move its backing memory.
         let context = unsafe { zstd_sys::ZSTD_initStaticCCtx(workspace, bytes - OUTPUT_BYTES) };
         if context.is_null() || context.cast::<c_void>() != workspace {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         // SAFETY: The context is initialized and exclusively owned. These
         // no-dictionary scalar setup calls allocate nothing for a static CCtx.
@@ -95,12 +97,12 @@ impl<W: Write> ZstdWriter<W> {
         unsafe {
             checked(zstd_sys::ZSTD_CCtx_reset(
                 context,
-                zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
+                ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
             ))?;
             checked(zstd_sys::ZSTD_initCStream(context, 3))?;
             checked(zstd_sys::ZSTD_CCtx_setParameter(
                 context,
-                zstd_sys::ZSTD_cParameter::ZSTD_c_nbWorkers,
+                ZSTD_cParameter::ZSTD_c_nbWorkers,
                 0,
             ))?;
         }
@@ -120,15 +122,15 @@ impl<W: Write> ZstdWriter<W> {
     }
 
     /// Explicitly finish one frame; errors destroy state without retrying output.
-    pub fn finish(mut self) -> io::Result<W> {
+    pub fn finish(mut self) -> StdResult<W> {
         self.complete(ZSTD_EndDirective::ZSTD_e_end)?;
         Ok(self.writer)
     }
 
     /// Preserve pending output until the original writer has accepted it.
-    fn drain(&mut self) -> io::Result<()> {
+    fn drain(&mut self) -> StdResult<()> {
         if self.failed {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         while self.offset < self.pending {
             match self
@@ -137,14 +139,14 @@ impl<W: Write> ZstdWriter<W> {
             {
                 Ok(0) => {
                     self.failed = true;
-                    return Err(io::ErrorKind::WriteZero.into());
+                    return Err(StdErrorKind::WriteZero.into());
                 }
                 Ok(n) if n <= self.pending - self.offset => self.offset += n,
                 Ok(_) => {
                     self.failed = true;
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(StdErrorKind::InvalidData.into());
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == StdErrorKind::Interrupted => {}
                 Err(error) => {
                     self.failed = true;
                     return Err(error);
@@ -157,13 +159,9 @@ impl<W: Write> ZstdWriter<W> {
     }
 
     /// Only fully drained, healthy contexts may reenter the native stream.
-    fn process(
-        &mut self,
-        bytes: &[u8],
-        directive: ZSTD_EndDirective,
-    ) -> io::Result<(usize, usize)> {
+    fn process(&mut self, bytes: &[u8], directive: ZSTD_EndDirective) -> StdResult<(usize, usize)> {
         if self.failed || self.ended || self.pending != 0 {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let mut input = ZSTD_inBuffer {
             src: bytes.as_ptr().cast::<c_void>(),
@@ -190,7 +188,7 @@ impl<W: Write> ZstdWriter<W> {
             )
         })?;
         if input.pos > bytes.len() || output.pos > self.storage.output.len() {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         self.failed = false;
         self.pending = output.pos;
@@ -198,7 +196,7 @@ impl<W: Write> ZstdWriter<W> {
     }
 
     /// Flush/end requires repeated calls until all native buffered output exits.
-    fn complete(&mut self, directive: ZSTD_EndDirective) -> io::Result<()> {
+    fn complete(&mut self, directive: ZSTD_EndDirective) -> StdResult<()> {
         loop {
             self.drain()?;
             if self.ended {
@@ -213,14 +211,14 @@ impl<W: Write> ZstdWriter<W> {
             }
             if self.pending == 0 {
                 self.failed = true;
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
         }
     }
 }
 
 impl<W: Write> Write for ZstdWriter<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         loop {
             self.drain()?;
             let (consumed, _) = self.process(bytes, ZSTD_EndDirective::ZSTD_e_continue)?;
@@ -229,12 +227,12 @@ impl<W: Write> Write for ZstdWriter<W> {
             }
             if self.pending == 0 {
                 self.failed = true;
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
         }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.complete(ZSTD_EndDirective::ZSTD_e_flush)?;
         if let Err(error) = self.writer.flush() {
             self.failed = true;
@@ -245,8 +243,8 @@ impl<W: Write> Write for ZstdWriter<W> {
 }
 
 /// Preserve the native numeric failure as the I/O error's typed source.
-fn checked(code: usize) -> io::Result<usize> {
-    super::checked(code).map_err(io::Error::other)
+fn checked(code: usize) -> StdResult<usize> {
+    super::checked(code).map_err(IoError::other)
 }
 
 #[cfg(test)]

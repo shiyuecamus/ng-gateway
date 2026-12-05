@@ -11,21 +11,26 @@ use crate::{
 };
 use bytes::Bytes;
 use chrono::Utc;
+use mms::{ObjectName, Pdu, Request, Response, VariableAccess};
 use ng_gateway_sdk::error::{DriverError, DriverResult};
-use ng_proto_iec61850::mms::{
-    codec as mms,
-    data::AccessResult,
-    owner::{ReceiveOutcome, Ticket, WriteCompletion},
-    report::activation::Issue,
+use ng_proto_iec61850::{
+    asn1::DecodeBudget,
+    mms::{
+        codec as mms,
+        data::AccessResult,
+        owner::{ReceiveOutcome, Ticket, WriteCompletion},
+        report::activation::Issue,
+    },
 };
 use std::{
     borrow::Cow,
     time::{Duration, Instant},
 };
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 enum Event {
-    Received(DriverResult<(Bytes, ng_proto_iec61850::asn1::DecodeBudget)>),
+    Received(DriverResult<(Bytes, DecodeBudget)>),
     Written(DriverResult<WriteStep>),
     SegmentDeadline,
     CoDeadline,
@@ -122,10 +127,10 @@ impl Owner<'_, '_> {
             .report_sources
             .get(index)
             .ok_or_else(|| config_error("RCB health source disappeared"))?;
-        let request = mms::Request::Read {
+        let request = Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed(&source.rcb.domain),
                     item: Cow::Borrowed(&source.rcb.item),
                 }]
@@ -165,7 +170,7 @@ impl Owner<'_, '_> {
             let event = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(deadline.into()) => return Err(error("RCB health Read deadline elapsed")),
+                _ = time::sleep_until(deadline.into()) => return Err(error("RCB health Read deadline elapsed")),
                 _ = report_stream::wait_for_deadline(segment_due) => Event::SegmentDeadline,
                 _ = report_stream::wait_for_deadline(co_deadline) => Event::CoDeadline,
                 progress = co_owner::next_progress(self.co) => Event::CoProgress(progress.0, progress.1),
@@ -259,8 +264,8 @@ impl Owner<'_, '_> {
 
     fn validate(&self, index: usize, raw: &[u8]) -> DriverResult<()> {
         let pdu = mms::decode(raw, self.context.codec_limits, &mut budget()?).map_err(error)?;
-        let mms::Pdu::Response {
-            service: mms::Response::Read { results, .. },
+        let Pdu::Response {
+            service: Response::Read { results, .. },
             ..
         } = pdu
         else {

@@ -30,7 +30,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     ffi::c_void,
-    io,
+    io::ErrorKind as StdErrorKind,
     num::{NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -199,8 +199,8 @@ impl NativeControlProgress {
             &evidence,
         )
         .map_err(|error| match error.kind() {
-            io::ErrorKind::OutOfMemory => DriverError::DataAdmission,
-            io::ErrorKind::InvalidData => DriverError::ValidationError(
+            StdErrorKind::OutOfMemory => DriverError::DataAdmission,
+            StdErrorKind::InvalidData => DriverError::ValidationError(
                 "Control evidence exceeds its original byte bound".into(),
             ),
             _ => DriverError::ExecutionError(error.to_string()),

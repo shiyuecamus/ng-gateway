@@ -7,9 +7,15 @@ use ng_gateway_runtime::{
 use std::{
     error::Error,
     future::Future,
+    pin,
     sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
+};
+use tokio::{
+    sync::Barrier,
+    task::{self, JoinError, JoinSet},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -93,13 +99,13 @@ async fn parent_stop_wakes_every_attempt_and_request_waiter() -> Result<(), Box<
     };
     let attempt = Cancellation::scope(Some(channel.clone().into()), budget.clone())?;
     let request = attempt.request()?;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         tokio::join!(
             attempt.cancelled(),
             attempt.cancelled(),
             request.cancelled(),
             async {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
                 channel.cancel();
             }
         );
@@ -127,14 +133,14 @@ async fn local_cancellation_before_or_during_wait_never_stops_a_sibling(
     };
     let attempt = Cancellation::scope(Some(channel.clone().into()), budget.clone())?;
     let sibling = Cancellation::scope(Some(channel.clone().into()), budget.clone())?;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         tokio::join!(attempt.cancelled(), attempt.cancelled(), async {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
             attempt.cancel();
         });
     })
     .await?;
-    tokio::time::timeout(Duration::from_secs(1), attempt.cancelled()).await?;
+    time::timeout(Duration::from_secs(1), attempt.cancelled()).await?;
     assert!(!sibling.is_cancelled());
     assert!(!channel.is_cancelled());
     drop(attempt);
@@ -198,13 +204,13 @@ async fn standalone_scope_wakes_multiple_waiters_and_preserves_independent_sibli
     let scope = Cancellation::scope(None, budget.clone())?;
     let sibling = Cancellation::scope(None, budget.clone())?;
     let request = scope.request()?;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         tokio::join!(
             scope.cancelled(),
             scope.cancelled(),
             request.cancelled(),
             async {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
                 scope.cancel();
             }
         );
@@ -214,8 +220,8 @@ async fn standalone_scope_wakes_multiple_waiters_and_preserves_independent_sibli
     assert!(request.is_cancelled());
     assert!(!sibling.is_cancelled());
     // A cancellation that precedes registration remains immediately observable.
-    tokio::time::timeout(Duration::from_secs(1), scope.cancelled()).await?;
-    tokio::time::timeout(Duration::from_secs(1), request.cancelled()).await?;
+    time::timeout(Duration::from_secs(1), scope.cancelled()).await?;
+    time::timeout(Duration::from_secs(1), request.cancelled()).await?;
     drop(scope);
     drop(request);
     drop(sibling);
@@ -266,8 +272,8 @@ fn pending_waiters_can_retire_before_first_cancel_and_register_after_close(
     let admitted = budget.used_bytes();
     let mut context = Context::from_waker(Waker::noop());
     {
-        let mut first = std::pin::pin!(scope.cancelled());
-        let mut second = std::pin::pin!(scope.cancelled());
+        let mut first = pin::pin!(scope.cancelled());
+        let mut second = pin::pin!(scope.cancelled());
         assert_eq!(first.as_mut().poll(&mut context), Poll::Pending);
         assert_eq!(second.as_mut().poll(&mut context), Poll::Pending);
     }
@@ -276,7 +282,7 @@ fn pending_waiters_can_retire_before_first_cancel_and_register_after_close(
     scope.cancel();
     scope.cancel();
     {
-        let mut late = std::pin::pin!(scope.cancelled());
+        let mut late = pin::pin!(scope.cancelled());
         assert_eq!(late.as_mut().poll(&mut context), Poll::Ready(()));
     }
     drop(scope);
@@ -294,8 +300,8 @@ async fn first_cancellation_racing_registration_wakes_every_local_waiter(
             .expect("test budget admission")
     };
     let scope = Cancellation::scope(None, budget.clone())?;
-    let barrier = Arc::new(tokio::sync::Barrier::new(17));
-    let mut waiters = tokio::task::JoinSet::new();
+    let barrier = Arc::new(Barrier::new(17));
+    let mut waiters = JoinSet::new();
     for _ in 0..16 {
         let signal = scope.clone();
         let start = Arc::clone(&barrier);
@@ -307,11 +313,11 @@ async fn first_cancellation_racing_registration_wakes_every_local_waiter(
     }
     barrier.wait().await;
     scope.cancel();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         while let Some(result) = waiters.join_next().await {
             result?;
         }
-        Ok::<(), tokio::task::JoinError>(())
+        Ok::<(), JoinError>(())
     })
     .await??;
     drop(scope);
@@ -382,9 +388,9 @@ async fn authority_revocation_wakes_operations_without_child_cancellation_upstre
     first.cancel();
     assert!(!root.is_cancelled());
     assert!(!sibling.is_cancelled());
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         tokio::join!(sibling.cancelled(), leaf.cancelled(), async {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
             root.cancel();
         });
     })
@@ -431,9 +437,9 @@ async fn native_work_has_one_request_leaf_and_request_completion_keeps_work_heal
     drop(first);
     assert!(budget.used_bytes() < charged);
     let next = work.request()?;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         tokio::join!(next.cancelled(), async {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
             work.cancel();
         });
     })

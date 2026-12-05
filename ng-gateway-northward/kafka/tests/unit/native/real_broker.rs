@@ -1,5 +1,5 @@
 //! Owned real-broker fault qualification; the native mock omits nontransactional sequence checks.
-use super::{build_producer_config, request, wait_for_ack, NativeProducer};
+use super::{build_producer_config, request, wait_for_ack, AckCapture, NativeProducer};
 use crate::config::{KafkaConnectionConfig, KafkaProducerConfig};
 use ng_gateway_runtime::admission::ByteBudget;
 use rdkafka::{
@@ -10,6 +10,7 @@ use rdkafka::{
 };
 use std::{
     error::Error,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
         Arc,
@@ -21,8 +22,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Notify,
     task::JoinSet,
+    time,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 #[derive(Clone, Copy, Debug)]
 enum FaultMode {
@@ -36,11 +38,7 @@ struct Fault {
     reply_held: Notify,
     release_reply: Notify,
 }
-async fn fault_connection(
-    client: TcpStream,
-    fault: Arc<Fault>,
-    mode: FaultMode,
-) -> std::io::Result<()> {
+async fn fault_connection(client: TcpStream, fault: Arc<Fault>, mode: FaultMode) -> StdResult<()> {
     let upstream = TcpStream::connect("127.0.0.1:19093").await?;
     let (mut client_read, mut client_write) = client.into_split();
     let (mut server_read, mut server_write) = upstream.into_split();
@@ -49,7 +47,7 @@ async fn fault_connection(
         loop {
             let size = client_read.read_u32().await? as usize;
             if !(8..=1_048_576).contains(&size) {
-                return Err(std::io::Error::other("fixture request exceeds bounds"));
+                return Err(IoError::other("fixture request exceeds bounds"));
             }
             let mut body = vec![0; size];
             client_read.read_exact(&mut body).await?;
@@ -73,7 +71,7 @@ async fn fault_connection(
         loop {
             let size = server_read.read_u32().await? as usize;
             if !(4..=1_048_576).contains(&size) {
-                return Err(std::io::Error::other("fixture response exceeds bounds"));
+                return Err(IoError::other("fixture response exceeds bounds"));
             }
             let mut body = vec![0; size];
             server_read.read_exact(&mut body).await?;
@@ -107,21 +105,21 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
     let cancel = CancellationToken::new();
     let owner_cancel = cancel.clone();
     let fault = Arc::clone(&dropped);
-    let owner = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+    let owner = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut clients = JoinSet::new();
         loop {
             tokio::select! {
                 _ = owner_cancel.cancelled() => break,
                 accepted = listener.accept() => {
                     let (client, _) = accepted?;
-                    if clients.len() >= 32 { return Err(std::io::Error::other("fixture connection capacity exhausted")); }
+                    if clients.len() >= 32 { return Err(IoError::other("fixture connection capacity exhausted")); }
                     let fault = Arc::clone(&fault);
                     clients.spawn(async move { fault_connection(client, fault, mode).await });
                 }
                 Some(result) = clients.join_next(), if !clients.is_empty() => {
                     match result? {
                         Ok(()) => {},
-                        Err(error) if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {},
+                        Err(error) if matches!(error.kind(), StdErrorKind::UnexpectedEof | StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset | StdErrorKind::ConnectionAborted) => {},
                         Err(error) => return Err(error),
                     }
                 }
@@ -135,7 +133,7 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        Ok::<_, std::io::Error>(())
+        Ok::<_, IoError>(())
     }));
     let outcome = async {
         let broker = "127.0.0.1:19092";
@@ -169,6 +167,7 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
                 ..KafkaProducerConfig::default()
             },
         ))?;
+        let capture = AckCapture::install(&producer)?;
         let original = ByteBudget::try_new(65536)?;
         let baseline = original.used_bytes();
         let (old_publish, old) = request(&original, 1, &topic, "one-stream", "old-state")?;
@@ -180,7 +179,7 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
         let latest_credit = latest_publish.native.bytes();
         producer.enqueue(latest_publish)?;
         if matches!(mode, FaultMode::AfterProduceReply) {
-            tokio::time::timeout(Duration::from_secs(10), dropped.reply_held.notified()).await?;
+            time::timeout(Duration::from_secs(10), dropped.reply_held.notified()).await?;
             let observer: StreamConsumer = ClientConfig::new()
                 .set("bootstrap.servers",broker)
                 .set("group.id",format!("{topic}-before-ack-loss"))
@@ -188,14 +187,14 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
             let mut partitions=TopicPartitionList::new();
             for partition in 0..3 { partitions.add_partition_offset(&topic,partition,Offset::Beginning)?; }
             observer.assign(&partitions)?;
-            let committed=tokio::time::timeout(Duration::from_secs(10),observer.recv()).await??;
+            let committed=time::timeout(Duration::from_secs(10),observer.recv()).await??;
             assert_eq!(committed.payload(),Some(b"old-state".as_slice()));
             assert_eq!(committed.offset(),0);
             assert_eq!(original.used_bytes(), baseline + old_credit + latest_credit);
             eprintln!("real Kafka commit observed before ACK loss: oldOffset={}", committed.offset());
             dropped.release_reply.notify_one();
         }
-        let (partition, offset) = wait_for_ack(&mut producer, latest, Duration::from_secs(20)).await?;
+        let (partition, offset) = wait_for_ack(&mut producer, &capture, latest, Duration::from_secs(20)).await?;
         assert_eq!(original.used_bytes(), baseline);
         let consumer: StreamConsumer = ClientConfig::new()
             .set("bootstrap.servers", broker)
@@ -206,8 +205,8 @@ async fn real_broker_fault_case(mode: FaultMode) -> Result<(), Box<dyn Error>> {
         let mut assignment = TopicPartitionList::new();
         assignment.add_partition_offset(&topic, partition, Offset::Beginning)?;
         consumer.assign(&assignment)?;
-        let first = tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await??;
-        let second = tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await??;
+        let first = time::timeout(Duration::from_secs(10), consumer.recv()).await??;
+        let second = time::timeout(Duration::from_secs(10), consumer.recv()).await??;
         assert_eq!(first.payload(), Some(b"old-state".as_slice()));
         assert_eq!(second.payload(), Some(b"latest-state".as_slice()));
         assert_eq!((first.offset(), second.offset()), (0, 1));

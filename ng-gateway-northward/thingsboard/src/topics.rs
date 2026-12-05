@@ -83,6 +83,10 @@ impl Topics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handle::MqttPublish;
+    use ::bytes::Bytes;
+    use ng_gateway_sdk::admission::ByteBudget;
+    use std::error::Error as StdError;
 
     #[test]
     fn test_base_topic_constants() {
@@ -100,18 +104,18 @@ mod tests {
     }
 
     #[test]
-    fn test_device_topic_builders() -> Result<(), Box<dyn std::error::Error>> {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4096)?;
+    fn test_device_topic_builders() -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(4096)?;
         assert_eq!(Topics::device_telemetry(), "v1/devices/me/telemetry");
         assert_eq!(Topics::device_attributes(), "v1/devices/me/attributes");
         assert_eq!(Topics::device_claim(), "v1/devices/me/claim");
 
         let request_id = "123";
         assert_eq!(
-            crate::handle::MqttPublish::new(
+            MqttPublish::new(
                 &original,
                 format_args!("{BASE_DEVICE_API_TOPIC}{DEVICE_RPC_RESPONSE}{request_id}"),
-                bytes::Bytes::new(),
+                Bytes::new(),
                 false
             )?
             .topic,
@@ -121,13 +125,13 @@ mod tests {
     }
 
     #[test]
-    fn test_gateway_topic_builders() -> Result<(), Box<dyn std::error::Error>> {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4096)?;
+    fn test_gateway_topic_builders() -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(4096)?;
         assert_eq!(
-            crate::handle::MqttPublish::new(
+            MqttPublish::new(
                 &original,
                 format_args!("{BASE_GATEWAY_API_TOPIC}{TELEMETRY}"),
-                bytes::Bytes::new(),
+                Bytes::new(),
                 false
             )?
             .topic,
@@ -135,20 +139,20 @@ mod tests {
         );
         assert_eq!(Topics::gateway_attributes(), "v1/gateway/attributes");
         assert_eq!(
-            crate::handle::MqttPublish::new(
+            MqttPublish::new(
                 &original,
                 format_args!("{BASE_GATEWAY_API_TOPIC}{CONNECT}"),
-                bytes::Bytes::new(),
+                Bytes::new(),
                 false
             )?
             .topic,
             "v1/gateway/connect"
         );
         assert_eq!(
-            crate::handle::MqttPublish::new(
+            MqttPublish::new(
                 &original,
                 format_args!("{BASE_GATEWAY_API_TOPIC}{DISCONNECT}"),
-                bytes::Bytes::new(),
+                Bytes::new(),
                 false
             )?
             .topic,

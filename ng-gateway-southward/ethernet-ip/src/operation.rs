@@ -5,8 +5,17 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
 };
 
-use rust_ethernet_ip::client::operation::{IoAuthority, Operation};
-use std::{alloc::Layout, io, sync::Arc, time::Instant};
+use rust_ethernet_ip::client::{
+    operation::{IoAuthority, Operation},
+    write::WritePlan,
+};
+use std::{
+    alloc::Layout,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
+    sync::Arc,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 struct Authority {
@@ -25,9 +34,9 @@ async fn wait(authority: Option<&Authority>) {
 }
 
 impl IoAuthority for Authority {
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.request.is_cancelled() || self.session.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
+            return Err(StdErrorKind::Interrupted.into());
         }
         Ok(())
     }
@@ -41,11 +50,9 @@ impl IoAuthority for Authority {
 pub(crate) fn capacity_bytes() -> DriverResult<usize> {
     Layout::new::<Authority>()
         .size()
-        .checked_add(2 * std::mem::size_of::<usize>())
+        .checked_add(2 * mem::size_of::<usize>())
         .and_then(|bytes| bytes.checked_add(Operation::storage_bytes()))
-        .and_then(|bytes| {
-            bytes.checked_add(rust_ethernet_ip::client::write::WritePlan::failure_storage_bytes())
-        })
+        .and_then(|bytes| bytes.checked_add(WritePlan::failure_storage_bytes()))
         .and_then(|bytes| bytes.checked_add(Layout::for_value(&wait(None)).size()))
         .ok_or_else(|| {
             DriverError::ConfigurationError("CIP native authority capacity overflow".into())

@@ -1,8 +1,10 @@
+use web::{Data, ServiceConfig};
 mod receiver;
 
 use super::{control::projection::ControlOperationResponse, topology};
 
 use crate::{
+    api::boot::control,
     extractors::{
         query::{page_sort, page_window},
         ValidatedJson, ValidatedPath, ValidatedQuery,
@@ -10,17 +12,19 @@ use crate::{
     ingress::{decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{http::Method, web};
 use ng_gateway_contracts::management::point::{
+    PointCreateRequest, PointCreateView, PointDetailRequest, PointDetailView, PointListView,
     PointPageRequest, PointPageView, PointUpdateRequest, PointUpdateView,
 };
 use ng_gateway_domain::{
     domain::{
         common::{BatchDeletePayload, ClearByDevicePayload, PathId},
-        point::{NewPoint, PointInfo, PointPageQuery, UpdatePoint, WritePointPayload},
+        control_request::{ControlRequest, ControlTargetExpectation, ControlValue},
+        point::{NewPoint, PointPageQuery, UpdatePoint, WritePointPayload},
     },
     enums::common::{AccessMode, DataPointType, EntityType, Operation},
     error::rbac::RBACError,
@@ -64,44 +68,26 @@ async fn require_unique_key(
 /// - POST `/create`: Create a new point
 /// - PUT `/update`: Update point information
 /// - DELETE `/delete/{id}`: Delete point
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route(
-        "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
-    )
-    .route(
-        "/batch-delete",
-        web::post().to(crate::response::handler::RetainedHandler(batch_delete)),
-    )
-    .route(
-        "/clear",
-        web::post().to(crate::response::handler::RetainedHandler(clear)),
-    )
-    .service(
-        web::resource("/write")
-            .app_data(limits.control)
-            .route(web::post().to(crate::response::handler::RetainedHandler(write))),
-    )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/detail/{id}",
+            web::get().to(handler::RetainedHandler(get_by_id)),
+        )
+        .route(
+            "/batch-delete",
+            web::post().to(handler::RetainedHandler(batch_delete)),
+        )
+        .route("/clear", web::post().to(handler::RetainedHandler(clear)))
+        .service(
+            web::resource("/write")
+                .app_data(limits.control)
+                .route(web::post().to(handler::RetainedHandler(write))),
+        )
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
 /// Initialize RBAC rules for point module
@@ -204,10 +190,10 @@ pub(crate) async fn init_rbac_rules(
 
 /// Receive the complete point DTO while retaining its original request domain.
 pub async fn get_by_id(
-    req: ValidatedPath<PathId>,
+    req: ValidatedPath<PointDetailRequest>,
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
-) -> WebResult<RequestInput<WebResult<WebResponse<PointInfo>>>> {
+    state: Data<ManagementServices>,
+) -> WebResult<RequestInput<WebResult<WebResponse<PointDetailView>>>> {
     let input = arrival.fixed(())?.map(|()| PointRead::Detail(req.id));
     Ok(state.topology.points(input, receiver::receive_detail).await)
 }
@@ -224,8 +210,8 @@ pub async fn get_by_id(
 /// - The complete list and its original receiving receipt.
 async fn list(
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
-) -> WebResult<RequestInput<WebResult<WebResponse<Vec<PointInfo>>>>> {
+    state: Data<ManagementServices>,
+) -> WebResult<RequestInput<WebResult<WebResponse<PointListView>>>> {
     let input = arrival.fixed(())?.map(|()| PointRead::List);
     Ok(state.topology.points(input, receiver::receive_list).await)
 }
@@ -245,7 +231,7 @@ async fn list(
 /// A `PointPageView` payload with a lossless decimal total and an admitted receipt.
 async fn page(
     params: ValidatedQuery<PointPageRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<PointPageView>>> {
     let parts = params.into_inner().into_parts();
     match page_query(parts.value, parts.retention.storage_credit()) {
@@ -292,10 +278,18 @@ fn page_query(params: PointPageRequest, receiving: &DataLease) -> WebResult<Poin
 /// - Bad Request (400): When point data is invalid
 /// - Internal Server Error (500): When point creation fails
 pub async fn create(
-    point: ValidatedJson<NewPoint>,
-    state: web::Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+    point: ValidatedJson<PointCreateRequest>,
+    state: Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<PointCreateView>>> {
     let input = point.into_inner();
+    let point_type = match DataPointType::try_from(input.r#type) {
+        Ok(value) => value,
+        Err(error) => return input.map(|_| Err(WebError::BadRequest(error.to_string()))),
+    };
+    let access_mode = match AccessMode::try_from(input.access_mode) {
+        Ok(value) => value,
+        Err(error) => return input.map(|_| Err(WebError::BadRequest(error.to_string()))),
+    };
     let validation = async {
         let checked = copy_for_validation(&input)?;
         require_unique_key(&state, checked.device_id, &checked.key, None).await
@@ -305,7 +299,23 @@ pub async fn create(
         return input.map(|_| Err(error));
     }
     let result = {
-        let input = match input.singleton().transpose() {
+        let command = input.map(|request| NewPoint {
+            device_id: request.device_id,
+            name: request.name,
+            key: request.key,
+            r#type: point_type,
+            data_type: request.data_type,
+            access_mode,
+            unit: request.unit,
+            min_value: request.min_value,
+            max_value: request.max_value,
+            transform_data_type: request.transform_data_type,
+            transform_scale: request.transform_scale,
+            transform_offset: request.transform_offset,
+            transform_negate: request.transform_negate,
+            driver_config: request.driver_config,
+        });
+        let input = match command.singleton().transpose() {
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
@@ -313,7 +323,7 @@ pub async fn create(
     };
     result.map(|result| {
         result
-            .map(|()| WebResponse::ok(true))
+            .map(|()| WebResponse::ok(PointCreateView(true)))
             .map_err(WebError::from)
     })
 }
@@ -336,7 +346,7 @@ pub async fn create(
 /// - Internal Server Error (500): When point update fails
 pub async fn update(
     point: ValidatedJson<PointUpdateRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<PointUpdateView>>> {
     let input = point.into_inner();
     let point_type = match DataPointType::try_from(input.r#type) {
@@ -362,13 +372,12 @@ pub async fn update(
             name: request.name,
             key: request.key,
             r#type: point_type,
-            data_type: request.data_type.into(),
+            data_type: request.data_type,
             access_mode,
             unit: topology::nullable_update(request.unit),
             min_value: topology::nullable_update(request.min_value),
             max_value: topology::nullable_update(request.max_value),
-            transform_data_type: topology::nullable_update(request.transform_data_type)
-                .map(|value| value.map(Into::into)),
+            transform_data_type: topology::nullable_update(request.transform_data_type),
             transform_scale: topology::nullable_update(request.transform_scale),
             transform_offset: topology::nullable_update(request.transform_offset),
             transform_negate: request.transform_negate,
@@ -404,7 +413,7 @@ pub async fn update(
 /// - Internal Server Error (500): When point deletion fails
 pub async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
     let input = match arrival.fixed(params.id)?.singleton().transpose() {
@@ -431,7 +440,7 @@ pub async fn delete(
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
     payload: ValidatedJson<BatchDeletePayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
         .point_commands
@@ -456,7 +465,7 @@ pub async fn batch_delete(
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
     payload: ValidatedJson<ClearByDevicePayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload.into_inner();
     let reader = match state.topology.reader() {
@@ -483,27 +492,25 @@ pub async fn clear(
 #[instrument(name = "point-write", skip_all)]
 pub async fn write(
     body: RequestJson<WritePointPayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
     let input = body.into_inner().map(|payload| {
-        let caller = super::control::caller(
+        let caller = control::caller(
             context,
             "control",
             payload.idempotency_key,
             payload.timeout_ms,
             payload.expected_configuration_revision,
-            ng_gateway_domain::domain::control_request::ControlTargetExpectation {
+            ControlTargetExpectation {
                 channel_id: payload.expected_channel_id,
                 device_id: payload.expected_device_id,
             },
         )?;
         Ok::<_, WebError>((
-            ng_gateway_domain::domain::control_request::ControlRequest::PointWrite {
+            ControlRequest::PointWrite {
                 point_id: payload.point_id,
-                value: ng_gateway_domain::domain::control_request::ControlValue::Json(
-                    payload.value,
-                ),
+                value: ControlValue::Json(payload.value),
             },
             caller,
         ))
@@ -512,7 +519,7 @@ pub async fn write(
         Ok(value) => value,
         Err(error) => return error.map(Err),
     };
-    super::control::submit_response(state.control_operations.submit_control(input).await)
+    control::submit_response(state.control_operations.submit_control(input).await)
 }
 
 /// Keep the operator capability and route policy identical.

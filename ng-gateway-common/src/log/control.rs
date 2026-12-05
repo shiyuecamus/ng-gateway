@@ -5,6 +5,8 @@
 //! - **Operational safety**: TTL required/bounded; automatic rollback on expiry.
 //! - **Driver propagation**: best-effort sink to push effective levels to `cdylib` drivers.
 
+use crate::log::{driver::HostBridge, host, plugin::HostBridge as PluginHostBridge};
+use chrono::Utc;
 use dashmap::DashMap;
 use ng_gateway_domain::{
     domain::system_settings::{LogLevel, TtlRange},
@@ -12,15 +14,17 @@ use ng_gateway_domain::{
     ports::logging::{ActiveLogOverride, LogOverrideScope, LogScopeState, ScopedLogging},
     settings::LoggingControl,
 };
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicU8, Ordering},
+        Arc, Weak,
     },
     time::Duration,
 };
-use tracing::Instrument;
+use tokio::time;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// A single override lease.
@@ -42,18 +46,37 @@ pub trait LogOverrideChangeSink: Send + Sync + 'static {
     fn on_effective_level_change(&self, scope: LogOverrideScope, level: LogLevel);
 }
 
-static CHANGE_SINK: OnceLock<Arc<dyn LogOverrideChangeSink>> = OnceLock::new();
-
-/// Install a global change sink (best-effort, single assignment).
-///
-/// Returns `true` if installed successfully, `false` if already installed.
-pub fn set_change_sink(sink: Arc<dyn LogOverrideChangeSink>) -> bool {
-    CHANGE_SINK.set(sink).is_ok()
+/// An override observer belongs to one run and can never receive a later run's policy changes.
+pub struct SinkRegistration {
+    manager: Arc<LogOverrideManager>,
+    sink: Arc<dyn LogOverrideChangeSink>,
 }
-
-fn notify_change(scope: LogOverrideScope, level_u8: u8) {
-    if let Some(sink) = CHANGE_SINK.get() {
-        sink.on_effective_level_change(scope, LogLevel::from(level_u8));
+impl SinkRegistration {
+    pub fn install(
+        manager: Arc<LogOverrideManager>,
+        sink: Arc<dyn LogOverrideChangeSink>,
+    ) -> NGResult<Self> {
+        {
+            let mut current = manager.change_sink.lock();
+            if current.as_ref().is_some_and(|old| old.strong_count() != 0) {
+                return Err(NGError::InvalidStateError(
+                    "log override sink is already installed".into(),
+                ));
+            }
+            *current = Some(Arc::downgrade(&sink));
+        }
+        Ok(Self { manager, sink })
+    }
+}
+impl Drop for SinkRegistration {
+    fn drop(&mut self) {
+        let mut current = self.manager.change_sink.lock();
+        if current
+            .as_ref()
+            .is_some_and(|old| old.ptr_eq(&Arc::downgrade(&self.sink)))
+        {
+            current.take();
+        }
     }
 }
 
@@ -125,6 +148,7 @@ impl LogControlSettings {
 /// - `leases`: temporary overrides with TTL.
 /// - `global_level` / `channel_levels`: cached effective levels for fast reads.
 pub struct LogOverrideManager {
+    change_sink: Mutex<Option<Weak<dyn LogOverrideChangeSink>>>,
     base_level: AtomicU8,
     global_level: AtomicU8,
     channel_levels: DashMap<i32, u8>,
@@ -132,20 +156,26 @@ pub struct LogOverrideManager {
     leases: DashMap<Uuid, LogOverrideLease>,
 
     cleanup_interval_ms: AtomicU64,
-    cleanup_started: AtomicBool,
 }
 
 impl LogOverrideManager {
+    fn notify_change(&self, scope: LogOverrideScope, level: u8) {
+        let sink = self.change_sink.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(sink) = sink {
+            sink.on_effective_level_change(scope, LogLevel::from(level));
+        }
+    }
+
     pub fn new(settings: &LogControlSettings) -> Self {
         let base: u8 = LogLevel::Info.into();
         Self {
             base_level: AtomicU8::new(base),
             global_level: AtomicU8::new(base),
+            change_sink: Mutex::new(None),
             channel_levels: DashMap::new(),
             app_levels: DashMap::new(),
             leases: DashMap::new(),
             cleanup_interval_ms: AtomicU64::new(settings.override_cleanup_interval_ms),
-            cleanup_started: AtomicBool::new(false),
         }
     }
 
@@ -211,7 +241,7 @@ impl LogOverrideManager {
             let _ = self.leases.remove(&id);
         }
 
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = Utc::now().timestamp_millis();
         let expires_at_ms = now + ttl_ms as i64;
         let id = Uuid::new_v4();
         let lease = LogOverrideLease {
@@ -265,28 +295,21 @@ impl LogOverrideManager {
         best
     }
 
-    /// Start background cleanup loop (idempotent).
-    ///
-    /// Must be called from within a Tokio runtime context.
-    pub fn start_cleanup_loop(self: &Arc<Self>) {
-        if self.cleanup_started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let this = Arc::clone(self);
-        tokio::spawn(
-            async move {
-                loop {
-                    let ms = this.cleanup_interval_ms.load(Ordering::Relaxed).max(200);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                    this.cleanup_expired();
-                }
+    /// Drive lease expiry in the application's registered log owner until its explicit stop.
+    pub(super) async fn expire(&self, token: CancellationToken) {
+        loop {
+            let interval =
+                Duration::from_millis(self.cleanup_interval_ms.load(Ordering::Relaxed).max(200));
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return,
+                _ = time::sleep(interval) => self.cleanup_expired(),
             }
-            .in_current_span(),
-        );
+        }
     }
 
     fn cleanup_expired(&self) {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = Utc::now().timestamp_millis();
         let ids: Vec<Uuid> = self
             .leases
             .iter()
@@ -324,7 +347,7 @@ impl LogOverrideManager {
         }
         self.global_level.store(max, Ordering::Relaxed);
         if max != old {
-            notify_change(LogOverrideScope::Global, max);
+            self.notify_change(LogOverrideScope::Global, max);
         }
     }
 
@@ -350,7 +373,7 @@ impl LogOverrideManager {
         }
 
         if new != old {
-            notify_change(LogOverrideScope::Channel(channel_id), new);
+            self.notify_change(LogOverrideScope::Channel(channel_id), new);
         }
     }
 
@@ -376,7 +399,7 @@ impl LogOverrideManager {
         }
 
         if new != old {
-            notify_change(LogOverrideScope::App(app_id), new);
+            self.notify_change(LogOverrideScope::App(app_id), new);
         }
     }
 
@@ -409,43 +432,33 @@ impl LogOverrideManager {
     }
 }
 
-/// Global log control runtime (singleton).
+/// Override settings and both native ingest queues for a single installed run.
 pub struct LogControlRuntime {
-    settings: parking_lot::RwLock<LogControlSettings>,
+    pub(super) driver: Arc<HostBridge>,
+    pub(super) plugin: Arc<PluginHostBridge>,
+    settings: RwLock<LogControlSettings>,
     overrides: Arc<LogOverrideManager>,
 }
 
-static GLOBAL: OnceLock<Arc<LogControlRuntime>> = OnceLock::new();
-
-/// Initialize the runtime (idempotent).
-///
-/// First call sets up the runtime; subsequent calls hot-apply settings.
-pub fn init(settings: LogControlSettings) -> NGResult<Arc<LogControlRuntime>> {
-    if let Some(rt) = GLOBAL.get() {
-        rt.apply_settings(settings);
-        return Ok(Arc::clone(rt));
-    }
-
-    let overrides = Arc::new(LogOverrideManager::new(&settings));
-    overrides.start_cleanup_loop();
-
-    let rt = Arc::new(LogControlRuntime {
-        settings: parking_lot::RwLock::new(settings),
-        overrides,
-    });
-
-    GLOBAL
-        .set(Arc::clone(&rt))
-        .map_err(|_| NGError::from("LogControlRuntime already initialized"))?;
-    Ok(rt)
-}
-
-/// Get global runtime.
-pub fn global() -> Option<&'static Arc<LogControlRuntime>> {
-    GLOBAL.get()
+/// Current tracing generation for process-level diagnostics.
+pub fn global() -> Option<Arc<LogControlRuntime>> {
+    host::current_control()
 }
 
 impl LogControlRuntime {
+    /// Install isolated control and callback owners for one application run.
+    pub fn new(settings: LogControlSettings) -> Arc<Self> {
+        let driver = Arc::new(HostBridge::default());
+        let plugin = Arc::new(PluginHostBridge::default());
+        driver.set_capacity(settings.ingest_queue_capacity);
+        plugin.set_capacity(settings.ingest_queue_capacity);
+        Arc::new(Self {
+            overrides: Arc::new(LogOverrideManager::new(&settings)),
+            settings: RwLock::new(settings),
+            driver,
+            plugin,
+        })
+    }
     pub fn settings(&self) -> LogControlSettings {
         *self.settings.read()
     }
@@ -455,6 +468,8 @@ impl LogControlRuntime {
     }
 
     pub fn apply_settings(&self, new_settings: LogControlSettings) {
+        self.driver.set_capacity(new_settings.ingest_queue_capacity);
+        self.plugin.set_capacity(new_settings.ingest_queue_capacity);
         *self.settings.write() = new_settings;
         self.overrides.update_settings(&new_settings);
     }

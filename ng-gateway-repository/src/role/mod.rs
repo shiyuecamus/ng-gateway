@@ -68,14 +68,19 @@ impl RoleCodeConflicts for SqliteRoleReader {
 #[cfg(test)]
 mod tests {
     use super::RoleCodeProbe;
-    use crate::{installation::SqliteRepository, persistence::role};
+    use crate::{
+        installation::SqliteRepository,
+        persistence::role::{ActiveModel, Entity},
+    };
     use ng_gateway_domain::{
         domain::role::{ChangeRoleStatus, NewRole, UpdateRole},
         enums::{common::Status, role::RoleType},
         error::storage::StorageError,
+        lifecycle::installation::DatabaseOpen,
         settings::Sqlite,
     };
     use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_test_support::sqlite::InstalledSqlite;
     use sea_orm::{
         ActiveModelTrait, ConnectionTrait, DatabaseBackend, EntityTrait, Statement,
         TransactionTrait,
@@ -89,13 +94,17 @@ mod tests {
         let db_path = directory.path().join("roles.db");
         let settings = Sqlite {
             path: db_path.to_str().ok_or("invalid fixture path")?.into(),
-            auto_create: true,
-            max_connections: 1,
+            max_read_connections: 1,
             ..Sqlite::default()
         };
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let repository = SqliteRepository::open(&settings, original, [0x67; 32].into()).await?;
-        let db = repository.connection().clone();
+        let repository = SqliteRepository::open(
+            &settings,
+            original.into(),
+            DatabaseOpen::InitializeEmpty([0x67; 32].into()),
+        )
+        .await?;
+        let db = InstalledSqlite::fixture_connection(&settings).await?;
         db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "INSERT INTO role(id,name,code,type,status) VALUES(501,'Test role','ROLE_STORED',1,1)",
@@ -150,15 +159,19 @@ mod tests {
         let db_path = directory.path().join("role-mutation.db");
         let settings = Sqlite {
             path: db_path.to_str().ok_or("invalid fixture path")?.into(),
-            auto_create: true,
-            max_connections: 1,
+            max_read_connections: 1,
             ..Sqlite::default()
         };
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let repository = SqliteRepository::open(&settings, original, [0x69; 32].into()).await?;
-        let db = repository.connection().clone();
+        let repository = SqliteRepository::open(
+            &settings,
+            original.into(),
+            DatabaseOpen::InitializeEmpty([0x69; 32].into()),
+        )
+        .await?;
+        let db = InstalledSqlite::fixture_connection(&settings).await?;
         let transaction = db.begin().await?;
-        let role = role::ActiveModel::from(NewRole {
+        let role = ActiveModel::from(NewRole {
             name: "Role mutation".into(),
             code: "ROLE_ORM_PRIVACY".into(),
             sort: None,
@@ -180,13 +193,13 @@ mod tests {
             r#type: RoleType::Custom,
             additional_info: Some(Some(Value::Null)),
         };
-        let written = role::ActiveModel::from(update.clone())
+        let written = ActiveModel::from(update.clone())
             .update(&transaction)
             .await?;
         assert_eq!(written.sort, Some(19));
         assert_eq!(written.additional_info, Some(Value::Null));
 
-        let untouched = role::ActiveModel::from(UpdateRole {
+        let untouched = ActiveModel::from(UpdateRole {
             sort: None,
             additional_info: None,
             ..update.clone()
@@ -196,7 +209,7 @@ mod tests {
         assert_eq!(untouched.sort, written.sort);
         assert_eq!(untouched.additional_info, written.additional_info);
 
-        let cleared = role::ActiveModel::from(UpdateRole {
+        let cleared = ActiveModel::from(UpdateRole {
             sort: Some(None),
             additional_info: Some(None),
             ..update
@@ -206,7 +219,7 @@ mod tests {
         assert_eq!(cleared.sort, None);
         assert_eq!(cleared.additional_info, None);
 
-        let disabled = role::ActiveModel::from(ChangeRoleStatus {
+        let disabled = ActiveModel::from(ChangeRoleStatus {
             id: role.id,
             status: Status::Disabled,
         })
@@ -217,7 +230,7 @@ mod tests {
         assert_eq!(disabled.created_at, role.created_at);
 
         transaction.rollback().await?;
-        assert!(role::Entity::find_by_id(role.id).one(&db).await?.is_none());
+        assert!(Entity::find_by_id(role.id).one(&db).await?.is_none());
         drop(db);
         repository.close().await?;
         Ok(())

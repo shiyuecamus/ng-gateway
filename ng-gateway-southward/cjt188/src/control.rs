@@ -19,7 +19,10 @@ pub(crate) fn resolve(
 mod tests {
     use super::*;
     use crate::types::{Cjt188Device, Cjt188Point};
-    use ng_gateway_models::value::{data_type::DataType, NGValue};
+    use ng_gateway_models::{
+        control::binding::ControlBindingError,
+        value::{data_type::DataType, NGValue},
+    };
     use ng_gateway_sdk::{
         southward::types::{AccessMode, DataPointType, Status},
         transform::Transform,
@@ -53,9 +56,7 @@ mod tests {
             field_key: "current_flow".into(),
         };
         let authority = "00000000-0000-4000-8000-000000000001".parse().map_err(
-            |error: ng_gateway_models::control::binding::ControlBindingError| {
-                DriverError::ValidationError(error.to_string())
-            },
+            |error: ControlBindingError| DriverError::ValidationError(error.to_string()),
         )?;
         assert!(matches!(
             resolve(

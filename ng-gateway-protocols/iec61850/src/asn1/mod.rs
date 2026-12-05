@@ -11,7 +11,11 @@
 pub mod retention;
 
 use crate::{
-    ber::{self, Class, Element, Tag, Value},
+    asn1::retention::Budget,
+    ber::{
+        BitString, Class, DecodeBudget as BerDecodeBudget, Element, LengthForm,
+        Limits as BerLimits, Reader, Tag, Usage as BerUsage, Value, Writer,
+    },
     error::ProtocolError,
 };
 use std::{borrow::Cow, mem::size_of};
@@ -20,7 +24,7 @@ use std::{borrow::Cow, mem::size_of};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Generic BER limits, including recursive parsing of embedded values.
-    pub ber: ber::Limits,
+    pub ber: BerLimits,
     /// Total schema descriptors admitted across nested codecs.
     pub max_items: usize,
     /// Requested capacity of schema-owned vectors, independent of BER vectors.
@@ -31,7 +35,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            ber: ber::Limits::default(),
+            ber: BerLimits::default(),
             max_items: 4096,
             max_allocation_bytes: 1024 * 1024,
             max_work: 2 * 1024 * 1024,
@@ -47,14 +51,14 @@ pub struct Usage {
 }
 /// Decode owner; never reset a budget when descending into ACSE or user data.
 pub struct DecodeBudget {
-    ber: ber::DecodeBudget,
+    ber: BerDecodeBudget,
     limits: Limits,
     usage: Usage,
 }
 impl DecodeBudget {
     pub fn new(limits: Limits) -> Result<Self, ProtocolError> {
         Ok(Self {
-            ber: ber::DecodeBudget::new(limits.ber)?,
+            ber: BerDecodeBudget::new(limits.ber)?,
             limits,
             usage: Usage::default(),
         })
@@ -62,7 +66,7 @@ impl DecodeBudget {
     pub const fn usage(&self) -> Usage {
         self.usage
     }
-    pub fn ber_usage(&self) -> ber::Usage {
+    pub fn ber_usage(&self) -> BerUsage {
         self.ber.usage()
     }
     /// Admit caller-owned schema lookup and queue descriptors before allocating their storage.
@@ -90,7 +94,7 @@ impl DecodeBudget {
         )
     }
     pub(crate) fn parse<'a>(&mut self, bytes: &'a [u8]) -> Result<Element<'a>, ProtocolError> {
-        let mut reader = ber::Reader::new(bytes, &mut self.ber)?;
+        let mut reader = Reader::new(bytes, &mut self.ber)?;
         let element = reader
             .read()?
             .ok_or(ProtocolError::Truncated { offset: 0 })?;
@@ -227,10 +231,7 @@ impl<'a> ObjectIdentifier<'a> {
     }
 
     /// Move owned contents or copy borrowed bytes under a separate retention owner.
-    pub fn retain(
-        self,
-        budget: &mut retention::Budget,
-    ) -> Result<ObjectIdentifier<'static>, ProtocolError> {
+    pub fn retain(self, budget: &mut Budget) -> Result<ObjectIdentifier<'static>, ProtocolError> {
         Ok(ObjectIdentifier(budget.bytes(self.0)?))
     }
 }
@@ -293,12 +294,12 @@ pub enum EmbeddedValue<'a> {
     Bits(BitStringValue<'a>),
 }
 pub(crate) fn encode_embedded(
-    writer: &mut ber::Writer,
+    writer: &mut Writer,
     value: &EmbeddedValue<'_>,
 ) -> Result<(), ProtocolError> {
     match value {
         EmbeddedValue::SingleAsn1(element) => {
-            writer.constructed(context(0, true), ber::LengthForm::Definite, |writer| {
+            writer.constructed(context(0, true), LengthForm::Definite, |writer| {
                 writer.element(element)
             })
         }
@@ -370,8 +371,8 @@ pub struct BitStringValue<'a> {
     bytes: Cow<'a, [u8]>,
     unused: u8,
 }
-impl<'a> From<ber::BitString<'a>> for BitStringValue<'a> {
-    fn from(value: ber::BitString<'a>) -> Self {
+impl<'a> From<BitString<'a>> for BitStringValue<'a> {
+    fn from(value: BitString<'a>) -> Self {
         Self {
             bytes: Cow::Borrowed(value.bytes()),
             unused: value.unused_bits(),
@@ -381,11 +382,11 @@ impl<'a> From<ber::BitString<'a>> for BitStringValue<'a> {
 impl<'a> BitStringValue<'a> {
     /// Validate owned or borrowed octets before exposing the exact bit-string value.
     pub fn new(bytes: Cow<'a, [u8]>, unused: u8) -> Result<Self, ProtocolError> {
-        ber::BitString::new(unused, &bytes)?;
+        BitString::new(unused, &bytes)?;
         Ok(Self { bytes, unused })
     }
-    pub fn as_bits(&self) -> Result<ber::BitString<'_>, ProtocolError> {
-        ber::BitString::new(self.unused, &self.bytes)
+    pub fn as_bits(&self) -> Result<BitString<'_>, ProtocolError> {
+        BitString::new(self.unused, &self.bytes)
     }
 
     pub(crate) fn owned_capacity(&self) -> usize {
@@ -396,10 +397,7 @@ impl<'a> BitStringValue<'a> {
     }
 
     /// Retain exact bits and unused wire padding without an implicit unbounded clone.
-    pub fn retain(
-        self,
-        budget: &mut retention::Budget,
-    ) -> Result<BitStringValue<'static>, ProtocolError> {
+    pub fn retain(self, budget: &mut Budget) -> Result<BitStringValue<'static>, ProtocolError> {
         Ok(BitStringValue {
             bytes: budget.bytes(self.bytes)?,
             unused: self.unused,

@@ -6,31 +6,32 @@ use super::{
     handle::OutboundPublish,
     session::build_client_config_base,
 };
+use mpsc::{error::TryRecvError, Receiver as MpscReceiver};
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget, ByteLease};
 use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryError},
     error::{NorthwardError, NorthwardResult},
     supervision::protocol::{ReconnectHandle, SessionContext},
 };
-#[cfg(test)]
-use rdkafka::Message;
+use oneshot::{Receiver, Sender};
 use rdkafka::{
     client::ClientContext,
     error::{KafkaError, RDKafkaErrorCode},
     message::{Header, OwnedHeaders},
     producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, ProducerContext, PurgeConfig},
-    ClientConfig,
+    ClientConfig, Message,
 };
 use std::{
     collections::HashMap,
-    io,
-    sync::Mutex,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    sync::{Mutex, OnceLock},
     thread::Builder,
     time::{Duration, Instant},
 };
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -45,9 +46,9 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 pub(super) struct ProducerOwner {
     scope: NativeJoinScope,
     cancel: CancellationToken,
-    exited: oneshot::Receiver<io::Result<()>>,
-    outcome: oneshot::Receiver<NorthwardResult<()>>,
-    failure: oneshot::Receiver<NorthwardError>,
+    exited: Receiver<StdResult<()>>,
+    outcome: Receiver<NorthwardResult<()>>,
+    failure: Receiver<NorthwardError>,
 }
 
 impl ProducerOwner {
@@ -56,7 +57,7 @@ impl ProducerOwner {
         original: &ByteBudget,
         app_id: i32,
         config: ClientConfig,
-        rx: mpsc::Receiver<OutboundPublish>,
+        rx: MpscReceiver<OutboundPublish>,
         close_timeout: Duration,
         ctx: &SessionContext,
     ) -> NorthwardResult<Self> {
@@ -162,8 +163,6 @@ struct NativeProducer {
     client: BaseProducer<DeliveryContext>,
     pending: HashMap<usize, PendingDelivery>,
     next_token: usize,
-    #[cfg(test)]
-    last_ack: Option<(i32, i64)>,
 }
 
 struct PendingDelivery {
@@ -174,8 +173,6 @@ struct PendingDelivery {
 struct DeliveryReport {
     token: usize,
     error: Option<KafkaError>,
-    #[cfg(test)]
-    ack: Option<(i32, i64)>,
 }
 
 struct Reports {
@@ -185,14 +182,18 @@ struct Reports {
     failure: Option<NativeFailure>,
 }
 
-struct DeliveryContext(Mutex<Reports>);
+struct DeliveryContext {
+    reports: Mutex<Reports>,
+    /// Optional observation of the native broker's confirmed record coordinates.
+    observe_ack: OnceLock<Box<dyn Fn(i32, i64) + Send + Sync>>,
+}
 
 impl ClientContext for DeliveryContext {
     fn error(&self, error: KafkaError, reason: &str) {
         let failure = NativeFailure::reported(error, reason);
         if failure.is_terminal() {
             // The owner detects a poisoned mutex after polling, as for delivery reports.
-            if let Ok(mut reports) = self.0.lock() {
+            if let Ok(mut reports) = self.reports.lock() {
                 if reports.failure.is_none() {
                     reports.failure = Some(failure);
                 }
@@ -209,7 +210,7 @@ impl ProducerContext for DeliveryContext {
     fn delivery(&self, result: &DeliveryResult<'_>, token: usize) {
         // Only the BaseProducer owner drives this callback. A poisoned report
         // buffer is also detected by that owner immediately after polling.
-        let Ok(mut reports) = self.0.lock() else {
+        let Ok(mut reports) = self.reports.lock() else {
             return;
         };
         if reports.ready.len() == MAX_PENDING_DELIVERIES {
@@ -219,19 +220,17 @@ impl ProducerContext for DeliveryContext {
         reports.ready.push(DeliveryReport {
             token,
             error: result.as_ref().err().map(|(error, _)| error.clone()),
-            #[cfg(test)]
-            ack: result
-                .as_ref()
-                .ok()
-                .map(|msg| (msg.partition(), msg.offset())),
         });
+        if let (Some(observe), Ok(message)) = (self.observe_ack.get(), result) {
+            observe(message.partition(), message.offset());
+        }
     }
 }
 
 impl NativeProducer {
     fn new(config: &ClientConfig) -> NorthwardResult<Self> {
         let refused = |_| NorthwardError::MemoryAdmission {
-            kind: io::ErrorKind::OutOfMemory,
+            kind: StdErrorKind::OutOfMemory,
         };
         let mut pending = HashMap::new();
         pending
@@ -242,18 +241,19 @@ impl NativeProducer {
             .try_reserve_exact(MAX_PENDING_DELIVERIES)
             .map_err(refused)?;
         let client = config
-            .create_with_context(DeliveryContext(Mutex::new(Reports {
-                ready,
-                overflowed: false,
-                failure: None,
-            })))
+            .create_with_context(DeliveryContext {
+                reports: Mutex::new(Reports {
+                    ready,
+                    overflowed: false,
+                    failure: None,
+                }),
+                observe_ack: OnceLock::new(),
+            })
             .map_err(|error| NorthwardError::from(NativeFailure::new("create producer", error)))?;
         Ok(Self {
             client,
             pending,
             next_token: 1,
-            #[cfg(test)]
-            last_ack: None,
         })
     }
 
@@ -332,7 +332,7 @@ impl NativeProducer {
         let mut reports = self
             .client
             .context()
-            .0
+            .reports
             .lock()
             .map_err(|_| shutdown_error("Kafka delivery report buffer unavailable"))?;
         let mut incomplete = reports.overflowed;
@@ -343,10 +343,6 @@ impl NativeProducer {
                 incomplete = true;
                 continue;
             };
-            #[cfg(test)]
-            if let Some(ack) = report.ack {
-                self.last_ack = Some(ack);
-            }
             let outcome = match report.error {
                 None => Ok(DeliveryConfirmation::BrokerAcknowledged),
                 Some(error) => {
@@ -382,12 +378,12 @@ impl NativeProducer {
 
     fn run(
         mut self,
-        mut rx: mpsc::Receiver<OutboundPublish>,
+        mut rx: MpscReceiver<OutboundPublish>,
         runtime: &Handle,
         reconnect: &ReconnectHandle,
         cancel: &CancellationToken,
         close_timeout: Duration,
-        failed: oneshot::Sender<NorthwardError>,
+        failed: Sender<NorthwardError>,
     ) -> NorthwardResult<()> {
         let result = self.publish(&mut rx, runtime, reconnect, cancel);
         rx.close();
@@ -404,7 +400,7 @@ impl NativeProducer {
 
     fn publish(
         &mut self,
-        rx: &mut mpsc::Receiver<OutboundPublish>,
+        rx: &mut MpscReceiver<OutboundPublish>,
         runtime: &Handle,
         reconnect: &ReconnectHandle,
         cancel: &CancellationToken,
@@ -418,7 +414,7 @@ impl NativeProducer {
             let failure = self
                 .client
                 .context()
-                .0
+                .reports
                 .lock()
                 .map_err(|_| shutdown_error("Kafka native failure buffer unavailable"))?
                 .failure
@@ -431,8 +427,8 @@ impl NativeProducer {
             }
             let request = match rx.try_recv() {
                 Ok(request) => request,
-                Err(mpsc::error::TryRecvError::Disconnected) => break,
-                Err(mpsc::error::TryRecvError::Empty) => {
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {
                     let interval = if self.pending.is_empty() {
                         IDLE_POLL
                     } else {
@@ -442,7 +438,7 @@ impl NativeProducer {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Ok(None),
-                            next = tokio::time::timeout(interval, rx.recv()) => next,
+                            next = time::timeout(interval, rx.recv()) => next,
                         }
                     });
                     match next {

@@ -4,7 +4,16 @@
 //! cargo test -p ng-proto-iec61850 --test mms_peer -- --ignored
 //! This verifies a concrete software peer/profile, not ISO/IEC conformance.
 
+use acse::{Apdu, AssociateRequest, EntityName, External, Limits as AcseLimits};
+use association::{Association, ConnectResult, Input, Limits as AssociationLimits, Role, State};
+use ber::{DecodeBudget as BerDecodeBudget, Limits};
 use bytes::Bytes;
+use context::{Limits as ContextLimits, Presentation, Role as ContextRole};
+use initiate::{Limits as InitiateLimits, Negotiated, NegotiationLimits};
+use mms::{
+    Limits as MmsLimits, ObjectClass, ObjectName, ObjectScope, Pdu, Request, Response,
+    TypeSpecification, VariableAccess, WriteResult,
+};
 use ng_proto_iec61850::{
     acse::{codec as acse, machine as association},
     asn1::{DecodeBudget, EmbeddedValue, Limits as BudgetLimits, ObjectIdentifier},
@@ -20,20 +29,31 @@ use ng_proto_iec61850::{
     session::codec as session,
     transport::{Connect, Reassembler, Tpdu, TpduSize, TpktDecoder, TransportLimits},
 };
+use owner::{Limits as OwnerLimits, State as OwnerState};
+use presentation::{
+    ConnectRequest, Context, Limits as PresentationLimits, Pdv, Ppdu, Service, UserData,
+};
+use session::{
+    Connection, DecodeBudget as SessionDecodeBudget, EncodeBudget,
+    EncodeLimits as SessionEncodeLimits, Limits as SessionLimits, Spdu,
+};
 use std::{
     borrow::Cow,
+    env,
     error::Error,
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
+    result::Result as GenericResult,
+    str as std_str,
     time::{Duration, Instant},
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = GenericResult<T, Box<dyn Error>>;
 fn budget() -> Result<DecodeBudget> {
     Ok(DecodeBudget::new(BudgetLimits::default())?)
 }
 fn element(bytes: &[u8]) -> Result<Element<'_>> {
-    let mut budget = ber::DecodeBudget::new(ber::Limits::default())?;
+    let mut budget = BerDecodeBudget::new(Limits::default())?;
     let mut reader = Reader::new(bytes, &mut budget)?;
     let value = reader.read()?.ok_or("empty test ASN.1 value")?;
     reader.finish()?;
@@ -48,7 +68,7 @@ fn fixture(name: &str) -> Result<Vec<u8>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|hex| Ok(u8::from_str_radix(std::str::from_utf8(hex)?, 16)?))
+        .map(|hex| Ok(u8::from_str_radix(std_str::from_utf8(hex)?, 16)?))
         .collect()
 }
 struct Link {
@@ -106,20 +126,17 @@ impl Link {
         Ok(())
     }
 }
-fn session_bytes(spdu: session::Spdu<'_>) -> Result<Bytes> {
+fn session_bytes(spdu: Spdu<'_>) -> Result<Bytes> {
     Ok(session::encode_tsdu(
         spdu,
-        &mut session::EncodeBudget::new(session::EncodeLimits::default())?,
+        &mut EncodeBudget::new(SessionEncodeLimits::default())?,
     )?)
 }
-fn presentation_bytes(
-    ppdu: &presentation::Ppdu<'_>,
-    service: presentation::Service,
-) -> Result<Bytes> {
+fn presentation_bytes(ppdu: &Ppdu<'_>, service: Service) -> Result<Bytes> {
     Ok(presentation::encode(
         ppdu,
         service,
-        presentation::Limits::default(),
+        PresentationLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?)
@@ -130,7 +147,7 @@ fn now(origin: Instant) -> Result<u64> {
 #[test]
 #[ignore = "requires explicitly started external libIEC61850 peer; exercised separately"]
 fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err("the external test peer must be loopback".into());
     }
@@ -161,96 +178,88 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
     link.decoder.set_negotiated_size(link.size)?;
     // These explicit selectors/OIDs belong only to this reference-peer test profile.
     let proposal_wire = fixture("initiate_request")?;
-    let proposal = initiate::decode(&proposal_wire, initiate::Limits::default(), &mut budget()?)?;
+    let proposal = initiate::decode(&proposal_wire, InitiateLimits::default(), &mut budget()?)?;
     let initiate_bytes = initiate::encode(
         &proposal,
-        initiate::Limits::default(),
+        InitiateLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;
-    let request = acse::AssociateRequest {
+    let request = AssociateRequest {
         version_one: true,
         application_context: ObjectIdentifier::new(&[0x28, 0xca, 0x22, 2, 3])?,
-        called: acse::EntityName::default(),
-        calling: acse::EntityName::default(),
+        called: EntityName::default(),
+        calling: EntityName::default(),
         implementation_information: None,
-        information: vec![acse::External {
+        information: vec![External {
             direct_reference: None,
             indirect_reference: Some(3),
             descriptor: None,
             encoding: EmbeddedValue::SingleAsn1(element(&initiate_bytes)?),
         }],
     };
-    let mut association = association::Association::new(
-        association::Role::Initiator,
-        association::Limits::default(),
-        0,
-    )?;
-    association.step(association::Input::Associate(&request), now(origin)?)?;
+    let mut association = Association::new(Role::Initiator, AssociationLimits::default(), 0)?;
+    association.step(Input::Associate(&request), now(origin)?)?;
     let aarq = acse::encode(
-        &acse::Apdu::AssociateRequest(request),
-        acse::Limits::default(),
+        &Apdu::AssociateRequest(request),
+        AcseLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;
     let transfer = ObjectIdentifier::new(&[0x51, 1])?;
-    let cp = presentation::ConnectRequest {
+    let cp = ConnectRequest {
         version_one: true,
         calling_selector: Some(Cow::Borrowed(&[0, 0, 0, 1])),
         called_selector: Some(Cow::Borrowed(&[0, 0, 0, 1])),
         user_session_requirements: None,
         contexts: vec![
-            presentation::Context {
+            Context {
                 id: 1,
                 abstract_syntax: ObjectIdentifier::new(&[0x52, 1, 0, 1])?,
                 transfer_syntaxes: vec![transfer.clone()],
             },
-            presentation::Context {
+            Context {
                 id: 3,
                 abstract_syntax: ObjectIdentifier::new(&[0x28, 0xca, 0x22, 2, 1])?,
                 transfer_syntaxes: vec![transfer],
             },
         ],
-        user_data: Some(presentation::UserData::Fully(vec![presentation::Pdv {
+        user_data: Some(UserData::Fully(vec![Pdv {
             transfer_syntax: None,
             context_id: 1,
             value: EmbeddedValue::SingleAsn1(element(&aarq)?),
         }])),
     };
-    let mut presentation =
-        context::Presentation::new(context::Role::Initiator, context::Limits::default(), 0)?;
+    let mut presentation = Presentation::new(ContextRole::Initiator, ContextLimits::default(), 0)?;
     presentation.propose(&cp, false, now(origin)?)?;
-    let encoded_cp = presentation_bytes(
-        &presentation::Ppdu::ConnectRequest(cp),
-        presentation::Service::ConnectRequest,
-    )?;
-    let mut connection = session::Connection::duplex_v2(&encoded_cp);
+    let encoded_cp = presentation_bytes(&Ppdu::ConnectRequest(cp), Service::ConnectRequest)?;
+    let mut connection = Connection::duplex_v2(&encoded_cp);
     connection.calling_selector = Some(&[0, 1]);
     connection.called_selector = Some(&[0, 1]);
     link.send(
-        session_bytes(session::Spdu::Connect(connection))?,
+        session_bytes(Spdu::Connect(connection))?,
         Instant::now() + Duration::from_secs(3),
     )?;
     let accepted = link.tsdu()?;
-    let session::Spdu::Accept(accept) = session::decode_tsdu(
+    let Spdu::Accept(accept) = session::decode_tsdu(
         &accepted,
-        &mut session::DecodeBudget::new(session::Limits::default())?,
+        &mut SessionDecodeBudget::new(SessionLimits::default())?,
     )?
     else {
         return Err("expected Session AC".into());
     };
     let mut nested_budget = budget()?;
-    let presentation::Ppdu::ConnectAccept(mut cpa) = presentation::decode(
+    let Ppdu::ConnectAccept(mut cpa) = presentation::decode(
         accept.user_data,
-        presentation::Service::ConnectAccepted,
-        presentation::Limits::default(),
+        Service::ConnectAccepted,
+        PresentationLimits::default(),
         &mut nested_budget,
     )?
     else {
         return Err("expected CPA".into());
     };
     presentation.accept(&cpa, true, now(origin)?)?;
-    let Some(presentation::UserData::Fully(mut values)) = cpa.user_data.take() else {
+    let Some(UserData::Fully(mut values)) = cpa.user_data.take() else {
         return Err("expected AARE in full presentation data".into());
     };
     if values.len() != 1 || values[0].context_id != 1 {
@@ -259,19 +268,19 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
     let EmbeddedValue::SingleAsn1(aare) = values.remove(0).value else {
         return Err("AARE encoding mismatch".into());
     };
-    let acse::Apdu::AssociateResponse(mut aare) =
-        acse::decode_element(aare, acse::Limits::default(), &mut nested_budget)?
+    let Apdu::AssociateResponse(mut aare) =
+        acse::decode_element(aare, AcseLimits::default(), &mut nested_budget)?
     else {
         return Err("expected AARE".into());
     };
     association.step(
-        association::Input::ConnectConfirmation {
-            result: association::ConnectResult::Accepted,
+        Input::ConnectConfirmation {
+            result: ConnectResult::Accepted,
             response: Some(&aare),
         },
         now(origin)?,
     )?;
-    assert_eq!(association.state(), association::State::Associated);
+    assert_eq!(association.state(), State::Associated);
     if aare.information.len() != 1 || aare.information[0].indirect_reference != Some(3) {
         return Err("MMS Initiate EXTERNAL context mismatch".into());
     }
@@ -279,41 +288,37 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
         return Err("MMS Initiate encoding mismatch".into());
     };
     let response =
-        initiate::decode_element(response, initiate::Limits::default(), &mut nested_budget)?;
-    let negotiated = initiate::Negotiated::from_response(
-        &proposal,
-        &response,
-        initiate::NegotiationLimits::default(),
-    )?;
+        initiate::decode_element(response, InitiateLimits::default(), &mut nested_budget)?;
+    let negotiated = Negotiated::from_response(&proposal, &response, NegotiationLimits::default())?;
     let mut owner = RequestOwner::new(
         1,
-        owner::Limits::default(),
+        OwnerLimits::default(),
         negotiated,
-        mms::Limits::default(),
+        MmsLimits::default(),
         now(origin)?,
     )?;
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let mut rcb_layout = None::<RcbLayout>;
     let mut urcb_layout = None::<RcbLayout>;
     let requests = [
-        mms::Request::GetNameList {
-            class: mms::ObjectClass::Domain,
-            scope: mms::ObjectScope::Vmd,
+        Request::GetNameList {
+            class: ObjectClass::Domain,
+            scope: ObjectScope::Vmd,
             continue_after: None,
         },
-        mms::Request::GetVariableAccessAttributes(mms::ObjectName::Domain {
+        Request::GetVariableAccessAttributes(ObjectName::Domain {
             domain: Cow::Borrowed("SampleIEDDevice1"),
             item: Cow::Borrowed("LLN0$ST$Mod"),
         }),
-        mms::Request::Read {
+        Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
+            access: VariableAccess::Explicit(
                 vec![
-                    mms::ObjectName::Domain {
+                    ObjectName::Domain {
                         domain: Cow::Borrowed("SampleIEDDevice1"),
                         item: Cow::Borrowed("LLN0$ST$Mod"),
                     },
-                    mms::ObjectName::Domain {
+                    ObjectName::Domain {
                         domain: Cow::Borrowed("SampleIEDDevice1"),
                         item: Cow::Borrowed("no_such_variable"),
                     },
@@ -323,14 +328,14 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
                 .collect(),
             ),
         },
-        mms::Request::GetVariableAccessAttributes(mms::ObjectName::Domain {
+        Request::GetVariableAccessAttributes(ObjectName::Domain {
             domain: Cow::Borrowed("SampleIEDDevice1"),
             item: Cow::Borrowed("LLN0$BR$LLN0_Events_BuffRep01"),
         }),
-        mms::Request::Read {
+        Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed("LLN0$BR$LLN0_Events_BuffRep01"),
                 }]
@@ -339,27 +344,27 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
                 .collect(),
             ),
         },
-        mms::Request::GetNamedVariableListAttributes(mms::ObjectName::Domain {
+        Request::GetNamedVariableListAttributes(ObjectName::Domain {
             domain: Cow::Borrowed("SampleIEDDevice1"),
             item: Cow::Borrowed("LLN0$dataset1"),
         }),
-        mms::Request::Read {
+        Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Named(mms::ObjectName::Domain {
+            access: VariableAccess::Named(ObjectName::Domain {
                 domain: Cow::Borrowed("SampleIEDDevice1"),
                 item: Cow::Borrowed("LLN0$dataset1"),
             }),
         },
-        mms::Request::Read {
+        Request::Read {
             specification_with_result: true,
-            access: mms::VariableAccess::Named(mms::ObjectName::Domain {
+            access: VariableAccess::Named(ObjectName::Domain {
                 domain: Cow::Borrowed("SampleIEDDevice1"),
                 item: Cow::Borrowed("LLN0$dataset1"),
             }),
         },
-        mms::Request::Write {
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+        Request::Write {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed("LLN0$CF$Mod$ctlModel"),
                 }]
@@ -369,10 +374,10 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
             ),
             values: vec![Data::Integer(1)],
         },
-        mms::Request::Read {
+        Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed("LLN0$CF$Mod$ctlModel"),
                 }]
@@ -381,9 +386,9 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
                 .collect(),
             ),
         },
-        mms::Request::Write {
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+        Request::Write {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed("LLN0$ST$Mod$q"),
                 }]
@@ -393,14 +398,14 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
             ),
             values: vec![Data::Integer(1)],
         },
-        mms::Request::GetVariableAccessAttributes(mms::ObjectName::Domain {
+        Request::GetVariableAccessAttributes(ObjectName::Domain {
             domain: Cow::Borrowed("SampleIEDDevice1"),
             item: Cow::Borrowed("LLN0$RP$unbufEV1"),
         }),
-        mms::Request::Read {
+        Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed("LLN0$RP$unbufEV1"),
                 }]
@@ -422,41 +427,38 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
             &mut budget()?,
         )?;
         let lease = owner.begin_send(ticket, now(origin)?)?;
-        let data = presentation::UserData::Fully(vec![presentation::Pdv {
+        let data = UserData::Fully(vec![Pdv {
             transfer_syntax: None,
             context_id: 3,
             value: EmbeddedValue::SingleAsn1(element(&lease.bytes)?),
         }]);
         presentation.validate_user_data(&data, now(origin)?)?;
-        let bytes = presentation_bytes(
-            &presentation::Ppdu::Data(data),
-            presentation::Service::Data { simple: false },
-        )?;
+        let bytes = presentation_bytes(&Ppdu::Data(data), Service::Data { simple: false })?;
         link.send(
-            session_bytes(session::Spdu::Data(&bytes))?,
+            session_bytes(Spdu::Data(&bytes))?,
             origin + Duration::from_millis(lease.deadline_ms),
         )?;
         owner.written(ticket, now(origin)?)?;
         let received = link.tsdu()?;
-        let session::Spdu::Data(received_mms) = session::decode_tsdu(
+        let Spdu::Data(received_mms) = session::decode_tsdu(
             &received,
-            &mut session::DecodeBudget::new(session::Limits::default())?,
+            &mut SessionDecodeBudget::new(SessionLimits::default())?,
         )?
         else {
             return Err("expected Session data".into());
         };
         let mut nested_budget = budget()?;
-        let presentation::Ppdu::Data(data) = presentation::decode(
+        let Ppdu::Data(data) = presentation::decode(
             received_mms,
-            presentation::Service::Data { simple: false },
-            presentation::Limits::default(),
+            Service::Data { simple: false },
+            PresentationLimits::default(),
             &mut nested_budget,
         )?
         else {
             return Err("expected presentation data".into());
         };
         presentation.validate_user_data(&data, now(origin)?)?;
-        let presentation::UserData::Fully(mut values) = data else {
+        let UserData::Fully(mut values) = data else {
             return Err("expected fully encoded response".into());
         };
         if values.len() != 1 || values[0].context_id != 3 {
@@ -473,24 +475,24 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
         let raw = received_mms.get(range).ok_or("MMS source bounds invalid")?;
         let ReceiveOutcome::Matched {
             ticket: actual,
-            pdu: mms::Pdu::Response { service, .. },
+            pdu: Pdu::Response { service, .. },
         } = owner.receive(1, raw, now(origin)?, &mut nested_budget)?
         else {
             return Err("MMS response was not correlated".into());
         };
         assert_eq!(actual, ticket);
         match (index, service) {
-            (0, mms::Response::GetNameList { names, .. }) => {
+            (0, Response::GetNameList { names, .. }) => {
                 assert!(names.iter().any(|name| name == "SampleIEDDevice1"))
             }
             (
                 1,
-                mms::Response::GetVariableAccessAttributes {
-                    specification: mms::TypeSpecification::Structure { components, .. },
+                Response::GetVariableAccessAttributes {
+                    specification: TypeSpecification::Structure { components, .. },
                     ..
                 },
             ) => assert_eq!(components.len(), 2),
-            (2, mms::Response::Read { results, .. }) => {
+            (2, Response::Read { results, .. }) => {
                 assert_eq!(results.len(), 2);
                 assert!(matches!(results[0], AccessResult::Success(_)));
                 assert!(matches!(
@@ -498,12 +500,12 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
                     AccessResult::Failure(AccessError::ObjectNonExistent)
                 ));
             }
-            (3, mms::Response::GetVariableAccessAttributes { specification, .. }) => {
+            (3, Response::GetVariableAccessAttributes { specification, .. }) => {
                 let layout = RcbLayout::from_type(RcbKind::Buffered, &specification)?;
                 assert_eq!(layout.has_reservation_time(), edition != "ed1");
                 rcb_layout = Some(layout);
             }
-            (4, mms::Response::Read { results, .. }) => {
+            (4, Response::Read { results, .. }) => {
                 let [AccessResult::Success(value)] = results.as_slice() else {
                     return Err("RCB Read did not return one structure".into());
                 };
@@ -520,7 +522,7 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
             }
             (
                 5,
-                mms::Response::GetNamedVariableListAttributes {
+                Response::GetNamedVariableListAttributes {
                     deletable,
                     variables,
                 },
@@ -528,7 +530,7 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
                 assert!(!deletable);
                 assert_eq!(variables.len(), 3);
             }
-            (6, mms::Response::Read { results, .. }) => {
+            (6, Response::Read { results, .. }) => {
                 assert_eq!(results.len(), 3);
                 assert!(matches!(results[0], AccessResult::Success(_)));
                 assert!(results[1..].iter().all(|result| matches!(
@@ -536,35 +538,35 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
                     AccessResult::Failure(AccessError::AccessDenied)
                 )));
             }
-            (7, mms::Response::Read { access, results }) => {
+            (7, Response::Read { access, results }) => {
                 assert!(matches!(
                     access,
-                    Some(mms::VariableAccess::Named(mms::ObjectName::Domain { domain, item }))
+                    Some(VariableAccess::Named(ObjectName::Domain { domain, item }))
                         if domain == "SampleIEDDevice1" && item == "LLN0$dataset1"
                 ));
                 assert_eq!(results.len(), 3);
             }
-            (8, mms::Response::Write { results }) => {
-                assert_eq!(results, [mms::WriteResult::Success]);
+            (8, Response::Write { results }) => {
+                assert_eq!(results, [WriteResult::Success]);
             }
-            (9, mms::Response::Read { results, .. }) => {
+            (9, Response::Read { results, .. }) => {
                 assert!(matches!(
                     results.as_slice(),
                     [AccessResult::Success(Data::Integer(1))]
                 ));
             }
-            (10, mms::Response::Write { results }) => {
+            (10, Response::Write { results }) => {
                 assert_eq!(
                     results,
-                    [mms::WriteResult::Failure(AccessError::TypeInconsistent)]
+                    [WriteResult::Failure(AccessError::TypeInconsistent)]
                 );
             }
-            (11, mms::Response::GetVariableAccessAttributes { specification, .. }) => {
+            (11, Response::GetVariableAccessAttributes { specification, .. }) => {
                 let layout = RcbLayout::from_type(RcbKind::Unbuffered, &specification)?;
                 assert!(!layout.has_reservation_time());
                 urcb_layout = Some(layout);
             }
-            (12, mms::Response::Read { results, .. }) => {
+            (12, Response::Read { results, .. }) => {
                 let [AccessResult::Success(value)] = results.as_slice() else {
                     return Err("URCB Read did not return one structure".into());
                 };
@@ -584,6 +586,6 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
     link.stream.shutdown(Shutdown::Both)?;
     drop(link);
     assert!(owner.transport_closed()?.is_empty());
-    assert_eq!(owner.state(), owner::State::Closed);
+    assert_eq!(owner.state(), OwnerState::Closed);
     Ok(())
 }

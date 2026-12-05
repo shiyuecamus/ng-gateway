@@ -11,7 +11,7 @@ use ng_gateway_sdk::{
 use rumqttc::{
     MqttOptions, Packet, PersistedIncomingQos2, PersistedRequest, Publish, SubscribeFilter,
 };
-use std::{io::ErrorKind, mem::size_of};
+use std::{io::ErrorKind as StdErrorKind, mem::size_of, str};
 
 /// Work capacity for rumqttc-v4-next 0.34 / tokio-util 0.7.20 / bytes 1.12.1.
 ///
@@ -122,10 +122,9 @@ impl IoCapacity {
         original: &ByteBudget,
         message: Publish,
     ) -> NorthwardResult<BackingOwner<Publish, MessageContext>> {
-        let topic =
-            std::str::from_utf8(&message.topic).map_err(|error| NorthwardError::MqttError {
-                reason: error.to_string(),
-            })?;
+        let topic = str::from_utf8(&message.topic).map_err(|error| NorthwardError::MqttError {
+            reason: error.to_string(),
+        })?;
         let context = MessageInput::reserve(
             original,
             topic,
@@ -142,6 +141,6 @@ impl IoCapacity {
 
 fn capacity_error() -> NorthwardError {
     NorthwardError::MemoryAdmission {
-        kind: ErrorKind::OutOfMemory,
+        kind: StdErrorKind::OutOfMemory,
     }
 }

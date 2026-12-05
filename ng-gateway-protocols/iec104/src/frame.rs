@@ -1,6 +1,6 @@
 //! APCI layout follows IEC 60870-5-104:2006 clause5 and IEC TS60870-5-604:2016 table2.
 
-use crate::asdu::{Asdu, IDENTIFIER_BYTES};
+use crate::asdu::{Asdu, Error as AsduError, IDENTIFIER_BYTES};
 use bytes::BytesMut;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
@@ -18,7 +18,7 @@ pub const MIN_INFORMATION_BYTES: usize = 12;
 pub enum Error {
     /// An application envelope retains its original native payload cause.
     #[error(transparent)]
-    Asdu(#[from] crate::asdu::Error),
+    Asdu(#[from] AsduError),
     /// A TCP stream does not start with the required APDU delimiter.
     #[error("invalid IEC104 start octet {0:#04x}")]
     Start(u8),

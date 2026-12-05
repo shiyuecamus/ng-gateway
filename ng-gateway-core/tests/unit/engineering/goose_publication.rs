@@ -6,20 +6,28 @@ use crate::{
     configuration::{
         ChannelOperationGates, ConfigurationCoordinator, ConfigurationCoordinatorParams,
     },
-    southward::{bus::SouthwardDataBus, NGSouthwardManager},
+    southward::{bus::SouthwardDataBus, loader::SouthwardRegistration, NGSouthwardManager},
 };
+use dashmap::DashMap;
 use ng_driver_iec61850::{converter::Iec61850Converter, dispatch::IecConnector};
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
     domain::control::ControlCapacity,
+    error::NGError,
     settings::{Collector, ControlSettings, EngineeringSettings, Southward},
 };
 use ng_gateway_models::sample::Freshness;
 use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared as AllocationShared,
+};
 use ng_gateway_sdk::{
+    allocation::{PreparedShared, Shared},
     capability::Definition,
     engineering::Originals,
-    error::DriverResult,
+    error::{DriverError, DriverResult},
+    revocation, sdk,
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel, SouthwardInitContext},
         preparation::{Context, Resources},
@@ -36,6 +44,11 @@ use ng_gateway_sdk::{
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use std::{error::Error, sync::Arc, time::Duration};
+use tokio::{
+    process::Command,
+    runtime::Handle,
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 /// This adapter uses real native behavior; artifact identity is tested separately by the dynamic cohort.
@@ -57,14 +70,13 @@ impl DriverFactory for Factory {
     async fn create_driver(
         &self,
         context: SouthwardInitContext,
-    ) -> DriverResult<ng_gateway_sdk::allocation::Shared<dyn Driver>> {
+    ) -> DriverResult<Shared<dyn Driver>> {
         let output_storage =
-            ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
-                .map_err(|error| {
-                    ng_gateway_sdk::error::DriverError::ExecutionError(format!(
-                        "fixture driver output admission refused: {error}"
-                    ))
-                })?;
+            PreparedShared::try_new(&context.allocation_budget).map_err(|error| {
+                DriverError::ExecutionError(format!(
+                    "fixture driver output admission refused: {error}"
+                ))
+            })?;
 
         let observer = context
             .observer_factory
@@ -87,11 +99,9 @@ impl DriverFactory for Factory {
         Ok(output_storage
             .initialize(SupervisedDriver::new(supervisor))
             .map_err(|error| {
-                ng_gateway_sdk::error::DriverError::ExecutionError(format!(
-                    "driver output initialization failed: {error}"
-                ))
+                DriverError::ExecutionError(format!("driver output initialization failed: {error}"))
             })?
-            .map(|value| value as &dyn ng_gateway_sdk::southward::Driver))
+            .map(|value| value as &dyn Driver))
     }
     fn convert_runtime_channel(
         &self,
@@ -125,7 +135,7 @@ pub(super) async fn coordinator(
 ) -> Result<Fixture, Box<dyn Error>> {
     db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'native IEC fixture','iec61850',0,'0.0.0-boot',?,?,2,1,1,'/fixture/iec61850',?,'{}')",
-        vec![ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),ng_gateway_sdk::sdk::SDK_VERSION.into(),"b".repeat(64).into()])).await?;
+        vec![sdk::SDK_BOOT_CONTRACT.into(),sdk::SDK_VERSION.into(),"b".repeat(64).into()])).await?;
     Fixture::attach(repository, engineering).await
 }
 
@@ -134,7 +144,7 @@ impl Fixture {
     pub(super) async fn shutdown(&self) -> Result<(), Box<dyn Error>> {
         self.coordinator.shutdown().await?;
         self.manager
-            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .shutdown(Instant::now() + Duration::from_secs(10))
             .await?;
         Ok(())
     }
@@ -145,7 +155,7 @@ impl Fixture {
         peer: &str,
         interface: &str,
     ) -> Result<(), Box<dyn Error>> {
-        let opening = tokio::time::timeout(Duration::from_secs(3), async {
+        let opening = time::timeout(Duration::from_secs(3), async {
             loop {
                 let phase = self
                     .manager
@@ -160,7 +170,7 @@ impl Fixture {
                 if phase == Some(Phase::Failed) {
                     return Err("installed GOOSE source failed before initialization");
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
             Ok::<_, &'static str>(())
         })
@@ -186,11 +196,11 @@ impl Fixture {
                 .into());
             }
         }
-        let mut publisher = tokio::process::Command::new(peer)
+        let mut publisher = Command::new(peer)
             .arg(interface)
             .kill_on_drop(true)
             .spawn()?;
-        let received = tokio::time::timeout(Duration::from_secs(3), async {
+        let received = time::timeout(Duration::from_secs(3), async {
             loop {
                 let devices = self.manager.channel_device_ids(channel_id);
                 if devices
@@ -205,7 +215,7 @@ impl Fixture {
                 {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
@@ -219,7 +229,7 @@ impl Fixture {
         if !sent.success() {
             return Err("independent GOOSE publisher failed".into());
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
+        time::timeout(Duration::from_secs(2), async {
             loop {
                 let devices = self.manager.channel_device_ids(channel_id);
                 if devices
@@ -235,7 +245,7 @@ impl Fixture {
                 {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
@@ -247,31 +257,25 @@ impl Fixture {
         repository: &SqliteRepository,
         engineering: Arc<EngineeringService>,
     ) -> Result<Self, Box<dyn Error>> {
-        let allocation_budget =
-            ng_gateway_runtime::admission::ByteBudget::try_new(256 * 1024 * 1024)?;
-        let receiving =
-            ng_gateway_runtime::allocation::Shared::try_new(&allocation_budget, || {
-                ng_gateway_runtime::admission::DataLease::from(
-                    ng_gateway_runtime::admission::ByteLease::new(allocation_budget.clone()),
-                )
-            })?;
+        let allocation_budget = ByteBudget::try_new(256 * 1024 * 1024)?;
+        let receiving = AllocationShared::try_new(&allocation_budget, || {
+            DataLease::from(ByteLease::new(allocation_budget.clone()))
+        })?;
         let installed = repository
             .driver_artifacts()
             .driver_installation(1, &receiving)
             .await?
             .ok_or("native fixture driver")?;
         let identity = (*installed.identity).clone();
-        let registry = Arc::new(dashmap::DashMap::new());
+        let registry = Arc::new(DashMap::new());
         registry.insert(
             1,
-            crate::southward::loader::SouthwardRegistration::fixture(
-                ng_gateway_runtime::allocation::Shared::try_new(&allocation_budget, || Factory)
+            SouthwardRegistration::fixture(
+                AllocationShared::try_new(&allocation_budget, || Factory)
                     .map_err(|error| {
-                        ng_gateway_domain::error::NGError::Error(format!(
-                            "fixture factory admission refused: {error}"
-                        ))
+                        NGError::Error(format!("fixture factory admission refused: {error}"))
                     })?
-                    .map(|value| value as &dyn ng_gateway_sdk::southward::DriverFactory),
+                    .map(|value| value as &dyn DriverFactory),
                 identity,
             ),
         );
@@ -281,17 +285,17 @@ impl Fixture {
             registry,
             Arc::clone(&metrics),
             Arc::clone(&settings),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
+            Arc::new(revocation::Unavailable),
             Arc::clone(&engineering) as Arc<dyn Originals>,
-            allocation_budget.clone(),
-            tokio::runtime::Handle::current(),
+            allocation_budget.clone().into(),
+            Handle::current(),
         )?);
         let collector = Arc::new(NGCollector::new(
             Collector::default(),
             Arc::clone(&runtime),
             metrics,
             CancellationToken::new(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
         ));
         let manager = Arc::clone(&runtime);
         let coordinator = ConfigurationCoordinator::new(ConfigurationCoordinatorParams {
@@ -308,7 +312,7 @@ impl Fixture {
             engineering: Some(engineering),
             publication_limits: (&EngineeringSettings::default()).into(),
             control_capacity: ControlCapacity::from(&ControlSettings::default()),
-            host_runtime: tokio::runtime::Handle::current(),
+            host_runtime: Handle::current(),
             original: allocation_budget.clone(),
         })?;
         Ok(Self {

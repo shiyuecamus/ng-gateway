@@ -6,6 +6,9 @@ version = { workspace = true }
 repository = { workspace = true }
 rust-version = { workspace = true }
 
+[dependencies.ng-gateway-models]
+workspace = true
+
 [dependencies.toml_edit]
 workspace = true
 
@@ -19,7 +22,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.2.0"
+version = "=0.3.0"
 [dependencies.ng-gateway-utils]
 workspace = true
 

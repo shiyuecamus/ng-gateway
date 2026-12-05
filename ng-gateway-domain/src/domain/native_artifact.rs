@@ -3,6 +3,7 @@
 use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
 use ng_gateway_sdk::ui_schema::{DriverSchemas, PluginConfigSchemas};
 use serde::{Deserialize, Serialize};
+use std::io::{Error as IoError, ErrorKind as StdErrorKind};
 use tokio::sync::Semaphore;
 
 /// The direction served by a native artifact.
@@ -46,18 +47,54 @@ impl NativeImageLimits {
     }
 }
 
+/// Process-wide admission for runtimes constructed by resident plugin images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginRuntimeLimits {
+    /// Sticky slots for unique initialized or failed image bindings.
+    pub max_runtimes: u16,
+    /// Async executor threads granted to each admitted image.
+    pub worker_threads: u16,
+    /// Additional Tokio blocking threads granted to each admitted image.
+    pub max_blocking_threads: u16,
+}
+
+impl Default for PluginRuntimeLimits {
+    fn default() -> Self {
+        Self {
+            max_runtimes: 16,
+            worker_threads: 1,
+            max_blocking_threads: 2,
+        }
+    }
+}
+
+impl PluginRuntimeLimits {
+    /// Validate grants before mapping or entering foreign runtime initialization.
+    pub fn validate(self) -> Result<(), NativeImageError> {
+        if self.max_runtimes == 0 || self.worker_threads == 0 || self.max_blocking_threads == 0 {
+            return Err(NativeImageError::Configuration(
+                "plugin runtime count, worker and blocking limits must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Typed failure before or during a retained native image operation.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum NativeImageError {
     /// The original process domain refused actual native-path or worker storage.
     #[error("native image original-domain resource refusal: {0:?}")]
-    Resource(std::io::ErrorKind),
+    Resource(StdErrorKind),
     /// Startup policy or platform does not support the requested operation.
     #[error("native image configuration: {0}")]
     Configuration(String),
     /// The process has no remaining artifact or blocking-job capacity.
     #[error("native image limit: {0}")]
     Limit(String),
+    /// The next distinct runtime would exceed a process-lifetime slot ceiling.
+    #[error("all {limit} plugin runtime slots are bound; restart with a larger runtime profile")]
+    RuntimeSlots { limit: u16 },
     /// Persisted identity, mapped origin or immutable runtime binding differs.
     #[error("native image identity: {0}")]
     Identity(String),
@@ -78,8 +115,8 @@ pub enum NativeImageError {
     Owner(String),
 }
 
-impl From<std::io::Error> for NativeImageError {
-    fn from(error: std::io::Error) -> Self {
+impl From<IoError> for NativeImageError {
+    fn from(error: IoError) -> Self {
         Self::Io(error.to_string())
     }
 }

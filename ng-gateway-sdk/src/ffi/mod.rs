@@ -5,6 +5,7 @@
 //! - It exists to keep `ng_driver_factory!` / `ng_plugin_factory!` expansions small and readable.
 
 pub mod abi;
+pub mod allocation_observation;
 pub mod budget;
 pub mod capability_invoke;
 pub mod capability_response;
@@ -33,7 +34,6 @@ pub mod operation;
 mod owned;
 pub mod point_metadata;
 pub mod point_sample;
-#[cfg(feature = "phase01-observation")]
 #[doc(hidden)]
 pub mod preparation_observer;
 pub mod revocation;

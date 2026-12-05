@@ -1,5 +1,7 @@
 //! Bounded public-certificate upload preview for operator trust decisions.
 
+use header::HeaderName;
+use web::{Data, Payload, ServiceConfig};
 pub(super) mod preview;
 
 mod upload;
@@ -17,7 +19,7 @@ use actix_web::{
 };
 use ng_gateway_domain::{
     domain::capability::preview::CertificatePreviewContract,
-    error::rbac::RBACError,
+    error::{rbac::RBACError, NGError},
     ports::capability::{Observation, ObservationResponse},
     PermChecker,
 };
@@ -26,7 +28,7 @@ use upload::Upload;
 
 pub(super) const ROUTER_PREFIX: &str = "/certificate";
 
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route("/preview", web::post().to(preview));
 }
 
@@ -46,8 +48,8 @@ pub(crate) async fn init_rbac_rules(
 /// Admit original host authority before consuming or parsing multipart input.
 async fn preview(
     request: HttpRequest,
-    payload: web::Payload,
-    state: web::Data<ManagementServices>,
+    payload: Payload,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> WebResult<HttpResponse> {
     let publication = state
@@ -65,36 +67,62 @@ async fn preview(
     let reply = publication
         .context()
         .respond(&WebResponse::ok(preview))
-        .map_err(|cause| WebError::from(ng_gateway_domain::error::NGError::from(cause)))?;
+        .map_err(|cause| WebError::from(NGError::from(cause)))?;
     let response = ObservationResponse::new(reply, publication).map_err(WebError::from)?;
     ObservationBody::from(response).into_response(
         HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "no-store"))
-            .insert_header((
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            )),
+            .insert_header((HeaderName::from_static("x-content-type-options"), "nosniff")),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{preview::CertificatePreview, upload::Upload};
-    use base64::Engine as _;
+    use actix_web::{
+        dev::Payload,
+        error::PayloadError,
+        http::header::{self, DispositionParam},
+        test::TestRequest,
+        web::Payload as WebPayload,
+        FromRequest,
+    };
+    use base64::{engine::general_purpose, Engine as _};
+    use bytes::Bytes;
+    use futures_util::{stream as futures_util_stream, Stream};
+    use ng_gateway_domain::{
+        domain::capability::preview::CertificatePreviewContract,
+        error::{NGError, NGResult},
+        ports::capability::ObservationPublication,
+    };
     use ng_gateway_error::capability::CapabilityError;
     use ng_gateway_native::budget::HostBudgetProvider;
-    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_pki::certificate::CertificateView;
+    use ng_gateway_runtime::admission::{
+        blocking::BlockingWork, future::AdmittedFuture, ByteBudget,
+    };
     use ng_gateway_sdk::{
         admission::{ByteBudget as SdkBudget, ByteLease},
         cancellation::Authority,
         capability::{Context, ResponseReservation},
     };
+    use ng_gateway_utils::hash;
+    use rcgen::{
+        CertificateParams, CustomExtension, DistinguishedName, DnType, DnValue, KeyPair, SanType,
+        SerialNumber,
+    };
     use serde::Deserialize;
     use std::{
+        error::Error as StdError,
+        mem,
+        pin::Pin,
         sync::Arc,
         time::{Duration, Instant},
     };
-    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+    use tokio::{
+        sync::{OwnedSemaphorePermit, Semaphore},
+        time,
+    };
 
     /// Tests deliberately own the wire observation, independently of the borrowed product view.
     #[derive(Deserialize)]
@@ -109,7 +137,7 @@ mod tests {
         sha256_hex: String,
         der_base64: String,
     }
-    fn parse_preview(input: &[u8]) -> Result<ObservedPreview, Box<dyn std::error::Error>> {
+    fn parse_preview(input: &[u8]) -> Result<ObservedPreview, Box<dyn StdError>> {
         let publication = fixture_publication()?;
         let upload = Upload::fixture(input, &publication)?;
         let der = upload.der()?;
@@ -120,18 +148,13 @@ mod tests {
     /// Decoder fixtures retain an actual original context; persistent host authority is tested in Core.
     struct Publication(Context, ByteBudget);
     #[async_trait::async_trait]
-    impl ng_gateway_domain::ports::capability::ObservationPublication for Publication {
+    impl ObservationPublication for Publication {
         /// This parsing-only fixture has no host executor and refuses native submission.
         fn spawn_blocking(
             self: Arc<Self>,
-            _work: ng_gateway_runtime::admission::blocking::BlockingWork,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<
-                'static,
-                ng_gateway_domain::error::NGResult<()>,
-            >,
-        > {
-            Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
+            _work: BlockingWork,
+        ) -> NGResult<AdmittedFuture<'static, NGResult<()>>> {
+            Err(NGError::ServiceUnavailable)
         }
 
         fn context(&self) -> &Context {
@@ -140,38 +163,24 @@ mod tests {
         fn host_budget(&self) -> &ByteBudget {
             &self.1
         }
-        fn check(&self) -> ng_gateway_domain::error::NGResult<()> {
+        fn check(&self) -> NGResult<()> {
             self.0.check().map_err(Into::into)
         }
-        async fn verify(&self) -> ng_gateway_domain::error::NGResult<()> {
+        async fn verify(&self) -> NGResult<()> {
             self.check()
         }
-        fn revoked(
-            self: Arc<Self>,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
-        > {
+        fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>> {
             let budget = self.host_budget().clone();
-            ng_gateway_runtime::admission::future::AdmittedFuture::new(
-                &budget,
-                move || async move {
-                    tokio::select! {
-                        _ = self.0.cancellation().cancelled() => {},
-                        _ = tokio::time::sleep_until(self.0.deadline().into()) => {},
-                    }
-                },
-            )
-            .ok_or_else(|| {
-                ng_gateway_domain::error::NGError::ResourceExhausted(
-                    "publication revocation future".into(),
-                )
+            AdmittedFuture::new(&budget, move || async move {
+                tokio::select! {
+                    _ = self.0.cancellation().cancelled() => {},
+                    _ = time::sleep_until(self.0.deadline().into()) => {},
+                }
             })
+            .ok_or_else(|| NGError::ResourceExhausted("publication revocation future".into()))
         }
     }
-    fn fixture_publication() -> Result<
-        Arc<dyn ng_gateway_domain::ports::capability::ObservationPublication>,
-        Box<dyn std::error::Error>,
-    > {
+    fn fixture_publication() -> Result<Arc<dyn ObservationPublication>, Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
@@ -216,7 +225,7 @@ mod tests {
 
     #[test]
     fn preview_accepts_one_public_certificate_and_rejects_key_or_trailing_data(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let generated = rcgen::generate_simple_self_signed(vec!["ied.example".into()])?;
         let der = generated.cert.der();
         let from_der = parse_preview(der.as_ref())?;
@@ -225,7 +234,7 @@ mod tests {
         assert_eq!(from_pem.dns_names, vec!["ied.example"]);
         assert!(from_pem.valid_now);
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.decode(from_pem.der_base64)?,
+            general_purpose::STANDARD.decode(from_pem.der_base64)?,
             der.as_ref()
         );
         assert!(parse_preview(generated.signing_key.serialize_pem().as_bytes()).is_err());
@@ -236,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_never_trims_binary_der_signature_octets() -> Result<(), Box<dyn std::error::Error>> {
+    fn preview_never_trims_binary_der_signature_octets() -> Result<(), Box<dyn StdError>> {
         let generated = rcgen::generate_simple_self_signed(vec!["ied.example".into()])?;
         let original = generated.cert.der();
         for final_octet in [0x09, 0x0a, 0x0d, 0x20] {
@@ -244,11 +253,8 @@ mod tests {
             let signature_end = der.last_mut().ok_or("empty generated certificate")?;
             *signature_end = final_octet;
             let preview = parse_preview(&der)?;
-            assert_eq!(
-                base64::engine::general_purpose::STANDARD.decode(preview.der_base64)?,
-                der
-            );
-            assert_eq!(preview.sha256_hex, ng_gateway_utils::hash::sha256_hex(&der));
+            assert_eq!(general_purpose::STANDARD.decode(preview.der_base64)?, der);
+            assert_eq!(preview.sha256_hex, hash::sha256_hex(&der));
         }
         let pem = format!("\n{}\n", generated.cert.pem());
         assert!(parse_preview(pem.as_bytes())?.valid_now);
@@ -257,23 +263,22 @@ mod tests {
     /// Historical expired dates remain preview facts even when a native validation profile differs.
     #[test]
     fn preview_preserves_historical_time_name_and_raw_serial_representation(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut parameters = rcgen::CertificateParams::new(vec!["ied.example".to_string()])?;
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut parameters = CertificateParams::new(vec!["ied.example".to_string()])?;
         parameters.not_before = rcgen::date_time_ymd(1960, 1, 2);
         parameters.not_after = rcgen::date_time_ymd(1961, 12, 3);
-        parameters.serial_number = Some(rcgen::SerialNumber::from(0x8001u64));
-        parameters.distinguished_name = rcgen::DistinguishedName::new();
+        parameters.serial_number = Some(SerialNumber::from(0x8001u64));
+        parameters.distinguished_name = DistinguishedName::new();
         parameters
             .distinguished_name
-            .push(rcgen::DnType::OrganizationName, "Example");
+            .push(DnType::OrganizationName, "Example");
         parameters
             .distinguished_name
-            .push(rcgen::DnType::CommonName, "Gateway, +中文");
-        let key = rcgen::KeyPair::generate()?;
+            .push(DnType::CommonName, "Gateway, +中文");
+        let key = KeyPair::generate()?;
         let certificate = parameters.self_signed(&key)?;
         let preview = parse_preview(certificate.der().as_ref())?;
-        let shared =
-            ng_gateway_pki::certificate::CertificateView::parse(certificate.der().as_ref())?;
+        let shared = CertificateView::parse(certificate.der().as_ref())?;
         let validity = shared.validity()?;
         assert_eq!(
             validity.not_before.timestamp(),
@@ -292,7 +297,7 @@ mod tests {
         assert!(!preview.valid_now);
         assert_eq!(preview.dns_names, vec!["ied.example"]);
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.decode(preview.der_base64)?,
+            general_purpose::STANDARD.decode(preview.der_base64)?,
             certificate.der().as_ref()
         );
         Ok(())
@@ -300,27 +305,27 @@ mod tests {
 
     /// Compare the complete borrowed wire representation with the independently owned old parser.
     #[test]
-    fn borrowed_preview_matches_owned_name_and_san_representations(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut parameters = rcgen::CertificateParams::new(vec!["ied.example".to_string()])?;
+    fn borrowed_preview_matches_owned_name_and_san_representations() -> Result<(), Box<dyn StdError>>
+    {
+        let mut parameters = CertificateParams::new(vec!["ied.example".to_string()])?;
         parameters
             .subject_alt_names
-            .push(rcgen::SanType::URI("urn:ng:preview:unit".try_into()?));
+            .push(SanType::URI("urn:ng:preview:unit".try_into()?));
         parameters
             .subject_alt_names
-            .push(rcgen::SanType::IpAddress("192.0.2.7".parse()?));
+            .push(SanType::IpAddress("192.0.2.7".parse()?));
         parameters
             .subject_alt_names
-            .push(rcgen::SanType::IpAddress("2001:db8::7".parse()?));
+            .push(SanType::IpAddress("2001:db8::7".parse()?));
         parameters.distinguished_name.push(
-            rcgen::DnType::CommonName,
-            rcgen::DnValue::BmpString("中文, +".try_into()?),
+            DnType::CommonName,
+            DnValue::BmpString("中文, +".try_into()?),
         );
         parameters.distinguished_name.push(
-            rcgen::DnType::CustomDnType(vec![1, 2, 3, 4]),
-            rcgen::DnValue::UniversalString("AB".try_into()?),
+            DnType::CustomDnType(vec![1, 2, 3, 4]),
+            DnValue::UniversalString("AB".try_into()?),
         );
-        let key = rcgen::KeyPair::generate()?;
+        let key = KeyPair::generate()?;
         let certificate = parameters.self_signed(&key)?;
         let der = certificate.der();
         let (_, old) = x509_parser::parse_x509_certificate(der.as_ref())?;
@@ -340,21 +345,15 @@ mod tests {
             wire["ip_addresses"],
             serde_json::json!(["192.0.2.7", "2001:db8::7"])
         );
-        assert_eq!(
-            wire["sha256_hex"],
-            ng_gateway_utils::hash::sha256_hex(der.as_ref())
-        );
-        assert_eq!(
-            wire["der_base64"],
-            base64::engine::general_purpose::STANDARD.encode(der)
-        );
+        assert_eq!(wire["sha256_hex"], hash::sha256_hex(der.as_ref()));
+        assert_eq!(wire["der_base64"], general_purpose::STANDARD.encode(der));
         Ok(())
     }
 
     /// Quota refusal and final JSON aliases use the same actual context, byte pool and count owner.
     #[test]
     fn borrowed_preview_response_refuses_and_recovers_in_its_original_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let generated = rcgen::generate_simple_self_signed(vec!["ied.example".into()])?;
         let preview = CertificatePreview::parse(generated.cert.der().as_ref())?;
         let budget = {
@@ -386,7 +385,7 @@ mod tests {
         drop(blocker);
         // Charge the complete encoded body through its final backing alias.
         let reply = context.respond(&preview)?;
-        let bytes = bytes::Bytes::from(reply);
+        let bytes = Bytes::from(reply);
         let retained_bytes = bytes.len();
         assert_eq!(budget.used_bytes(), context_charge + retained_bytes);
         let alias = bytes.slice(1..bytes.len() - 1);
@@ -406,33 +405,22 @@ mod tests {
     async fn form_upload(
         data: Vec<u8>,
         chunk_size: usize,
-        publication: &Arc<dyn ng_gateway_domain::ports::capability::ObservationPublication>,
-    ) -> Result<Upload, Box<dyn std::error::Error>> {
-        let request = actix_web::test::TestRequest::post()
+        publication: &Arc<dyn ObservationPublication>,
+    ) -> Result<Upload, Box<dyn StdError>> {
+        let request = TestRequest::post()
             .insert_header((
-                actix_web::http::header::CONTENT_TYPE,
+                header::CONTENT_TYPE,
                 "multipart/form-data; boundary=ng-preview-test",
             ))
             .to_http_request();
         let chunks = data
             .chunks(chunk_size)
-            .map(|part| {
-                Ok::<_, actix_web::error::PayloadError>(bytes::Bytes::copy_from_slice(part))
-            })
+            .map(|part| Ok::<_, PayloadError>(Bytes::copy_from_slice(part)))
             .collect::<Vec<_>>();
-        let stream: std::pin::Pin<
-            Box<
-                dyn futures_util::Stream<
-                    Item = Result<bytes::Bytes, actix_web::error::PayloadError>,
-                >,
-            >,
-        > = Box::pin(futures_util::stream::iter(chunks));
-        let mut payload = actix_web::dev::Payload::from(stream);
-        let payload = <actix_web::web::Payload as actix_web::FromRequest>::from_request(
-            &request,
-            &mut payload,
-        )
-        .await?;
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+            Box::pin(futures_util_stream::iter(chunks));
+        let mut payload = Payload::from(stream);
+        let payload = <WebPayload as FromRequest>::from_request(&request, &mut payload).await?;
         Ok(Upload::read(request.headers(), payload, publication).await?)
     }
 
@@ -447,7 +435,7 @@ mod tests {
     /// DER is borrowed and PEM has one admitted decoded owner; both retire in the original domain.
     #[actix_web::test]
     async fn multipart_der_pem_and_dense_parameters_keep_original_credit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let generated = rcgen::generate_simple_self_signed(vec!["ied.example".into()])?;
         let publication = fixture_publication()?;
         let budget = publication.host_budget().clone();
@@ -460,8 +448,7 @@ mod tests {
             let upload = form_upload(form_bytes(&file, &parameters), 7, &publication).await?;
             assert_eq!(
                 budget.used_bytes(),
-                context_bytes + ng_gateway_domain::domain::capability::preview::CertificatePreviewContract::MAX_UPLOAD_BYTES
-
+                context_bytes + CertificatePreviewContract::MAX_UPLOAD_BYTES
             );
             let der = upload.der()?;
             assert_eq!(der.as_ref(), generated.cert.der().as_ref());
@@ -472,7 +459,7 @@ mod tests {
         }
         println!(
             "MULTIPART_DISPOSITION_PARAM_BYTES={}",
-            std::mem::size_of::<actix_web::http::header::DispositionParam>()
+            mem::size_of::<DispositionParam>()
         );
         drop(publication);
         assert_eq!(
@@ -485,7 +472,7 @@ mod tests {
     /// Parser scratch exhaustion destroys partial input and a healthy request reuses the same domain.
     #[actix_web::test]
     async fn multipart_work_refusal_and_decode_refusal_recover_without_a_new_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let generated = rcgen::generate_simple_self_signed(vec!["ied.example".into()])?;
         let publication = fixture_publication()?;
         let budget = publication.host_budget().clone();
@@ -531,41 +518,30 @@ mod tests {
     /// A pending raw upload is cancelled by its original context without detached parsing work.
     #[actix_web::test]
     async fn pending_multipart_cancellation_releases_original_input_credit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let publication = fixture_publication()?;
         let budget = publication.host_budget().clone();
         let context_bytes = budget.used_bytes();
-        let request = actix_web::test::TestRequest::post()
+        let request = TestRequest::post()
             .insert_header((
-                actix_web::http::header::CONTENT_TYPE,
+                header::CONTENT_TYPE,
                 "multipart/form-data; boundary=ng-preview-test",
             ))
             .to_http_request();
-        let stream: std::pin::Pin<
-            Box<
-                dyn futures_util::Stream<
-                    Item = Result<bytes::Bytes, actix_web::error::PayloadError>,
-                >,
-            >,
-        > = Box::pin(futures_util::stream::pending());
-        let mut payload = actix_web::dev::Payload::from(stream);
-        let payload = <actix_web::web::Payload as actix_web::FromRequest>::from_request(
-            &request,
-            &mut payload,
-        )
-        .await?;
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+            Box::pin(futures_util_stream::pending());
+        let mut payload = Payload::from(stream);
+        let payload = <WebPayload as FromRequest>::from_request(&request, &mut payload).await?;
         {
             let read = Upload::read(request.headers(), payload, &publication);
             tokio::pin!(read);
             tokio::select! {
                 result = &mut read => return Err(format!("pending upload completed unexpectedly: {}", result.is_ok()).into()),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                _ = time::sleep(Duration::from_millis(10)) => {},
             }
             assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
             publication.context().cancellation().cancel();
-            assert!(tokio::time::timeout(Duration::from_secs(1), read)
-                .await?
-                .is_err());
+            assert!(time::timeout(Duration::from_secs(1), read).await?.is_err());
         }
         assert_eq!(budget.used_bytes(), context_bytes);
         drop(publication);
@@ -578,15 +554,15 @@ mod tests {
     /// A legitimate certificate near the64KiB boundary remains usable in DER and PEM form.
     #[actix_web::test]
     async fn large_public_certificate_remains_usable_with_the_original_limits(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut parameters = rcgen::CertificateParams::new(vec!["ied.example".to_string()])?;
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut parameters = CertificateParams::new(vec!["ied.example".to_string()])?;
         parameters
             .custom_extensions
-            .push(rcgen::CustomExtension::from_oid_content(
+            .push(CustomExtension::from_oid_content(
                 &[1, 2, 3, 4],
                 vec![0; 60 * 1024],
             ));
-        let key = rcgen::KeyPair::generate()?;
+        let key = KeyPair::generate()?;
         let certificate = parameters.self_signed(&key)?;
         assert!(certificate.der().len() > 60 * 1024);
         assert!(certificate.der().len() < 64 * 1024);

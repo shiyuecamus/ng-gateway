@@ -171,11 +171,13 @@ apt install ./ng-gateway_*.deb
 AP 生成文件由 `/var/lib/ng-gateway/ap/` 承载，供手机配网和运行时 AP 管理共同使用。
 
 在线配置时，systemd 重载、启用或启动 Gateway 失败会使配置脚本返回非零状态。启动请求
-完成后，可通过 `/health` 确认网关已就绪。首次初始化管理员时，Gateway 会在启动
+完成后，可通过 `/health/ready` 确认网关已就绪。首次初始化管理员时，Gateway 会在启动
 日志中报告受保护的 `bootstrap-admin.json` 路径，其中保存一次性登录凭据。
 
 离线安装只在目标根内启用服务单元，并记录待处理的 AP 初始化。目标启动后，
 `ng-gateway-ap-bootstrap.service` 执行初始化，成功后清除标记，失败时保留标记以便重试。
+新安装使用一次性的 `.installation-pending` 标记。目标机的 `ng-gateway-installation.service` 在首次启动前初始化空库。自定义配置的首次安装可在运行目录中执行 `/opt/ng-gateway/bin/ng-gateway-bin --init-empty --config /var/lib/ng-gateway/config/gateway.toml`。已有安装在每次启动时验证数据库格式和 DDL；旧格式需要使用匹配的程序与数据库快照。
+
 普通离线安装已标记工厂首次启动步骤完成，延迟 AP 初始化不会扩展分区或重置系统身份。
 RPM 离线根应与宿主的 `/run/systemd` 隔离。Oracle Linux 的 `systemd` 软件包自带文件触发器，检测到 `/run/systemd/system` 时会独立发出重载请求。
 
@@ -196,7 +198,7 @@ RPM 在解包前确认旧 Gateway 已停止，并在 `%posttrans` 完成配置�
 Oracle Linux 9.8 的 `rpm` 可在记录 `%posttrans` 失败警告后仍以 0 退出。
 遇到该警告时，修复日志所示的原因，用同一个包执行 `rpm --reinstall <包路径>`，
 然后运行 `/opt/ng-gateway/scripts/verify-builtin.sh` 核对制品和运行目录。
-在线安装还需通过 `/health` 确认服务已就绪。
+在线安装还需通过 `/health/ready` 确认服务已就绪。
 
 ### 量产设备用手机完成首次配网
 

@@ -14,7 +14,10 @@ use ng_gateway_sdk::{
     northward::model::PointMeta,
     southward::{types::Status, RuntimePoint},
 };
-use std::{io, sync::Arc};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    sync::Arc,
+};
 
 impl NGSouthwardManager {
     /// Get enabled channel instances that are configured for polling collection.
@@ -42,7 +45,7 @@ impl NGSouthwardManager {
             SubscriptionFilter::AllDevices => self.collect_all_connected_devices(),
             SubscriptionFilter::DeviceIds(device_ids) => {
                 if !device_ids.is_admitted_by(&self.allocation_budget) {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+                    return Err(IoError::from(StdErrorKind::InvalidInput).into());
                 }
                 self.collect_specific_connected_devices(device_ids)
             }
@@ -297,7 +300,7 @@ impl NGSouthwardManager {
                         .map_or(0, |ids| ids.len()),
                 )
             })
-            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
         let mut snapshots = Buffer::try_with_capacity(&self.allocation_budget, capacity)?;
 
         for (channel_id, channel_name, last_activity) in connected_channels.into_iter() {

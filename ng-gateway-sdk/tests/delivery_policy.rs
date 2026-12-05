@@ -1,4 +1,7 @@
 use ng_gateway_sdk::{error::NorthwardError, northward::model::QueuePolicy};
+use serde::de::Error as DeserializeError;
+use serde_json::{Error as JsonError, Value};
+use std::error::Error as StdError;
 
 #[test]
 fn delivery_reserves_a_control_slot_and_bounded_bytes() {
@@ -18,11 +21,11 @@ fn delivery_reserves_a_control_slot_and_bounded_bytes() {
 }
 
 #[test]
-fn obsolete_wire_policies_are_rejected() -> Result<(), serde_json::Error> {
+fn obsolete_wire_policies_are_rejected() -> Result<(), JsonError> {
     let mut value = serde_json::to_value(QueuePolicy::default())?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        <serde_json::Error as serde::de::Error>::custom("policy must be an object")
-    })?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| <JsonError as DeserializeError>::custom("policy must be an object"))?;
     object.remove("latestMaxBytes");
     assert!(serde_json::from_value::<QueuePolicy>(value).is_err());
     Ok(())
@@ -31,7 +34,7 @@ fn obsolete_wire_policies_are_rejected() -> Result<(), serde_json::Error> {
 /// Existing stored policy fields keep their ordinary limits while gaining explicit reply reserves.
 #[test]
 fn reply_defaults_extend_stored_policy_without_reducing_ordinary_delivery_capacity(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = QueuePolicy::default();
     let mut value = serde_json::to_value(original)?;
     let object = value.as_object_mut().ok_or("expected policy object")?;
@@ -93,7 +96,7 @@ fn reply_count_and_encoding_headroom_are_validated_independently() {
 /// Omitted reply settings inherit actual ordinary budgets, keeping previously valid large policies valid.
 #[test]
 fn omitted_reply_limits_follow_custom_ordinary_policy_and_preserve_native_sequence_input(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let mut value = serde_json::to_value(QueuePolicy::default())?;
     let object = value.as_object_mut().ok_or("policy object")?;
     for key in ["replyCapacity", "replyMaxBytes", "replyMaxInFlight"] {
@@ -124,10 +127,10 @@ fn omitted_reply_limits_follow_custom_ordinary_policy_and_preserve_native_sequen
 /// Explicit null values cannot silently disable or inherit a supplied reply limit.
 #[test]
 fn explicit_null_reply_settings_preserve_native_numeric_type_errors(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for field in ["replyCapacity", "replyMaxBytes", "replyMaxInFlight"] {
         let mut value = serde_json::to_value(QueuePolicy::default())?;
-        value[field] = serde_json::Value::Null;
+        value[field] = Value::Null;
         assert!(serde_json::from_value::<QueuePolicy>(value).is_err());
     }
     Ok(())
@@ -135,8 +138,8 @@ fn explicit_null_reply_settings_preserve_native_numeric_type_errors(
 
 /// Internal field decoding must retain the public native type name and receiver diagnostic bound.
 #[test]
-fn native_policy_errors_keep_public_type_name_and_sequence_length(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn native_policy_errors_keep_public_type_name_and_sequence_length() -> Result<(), Box<dyn StdError>>
+{
     let wrong = serde_json::from_value::<QueuePolicy>(serde_json::json!(false))
         .err()
         .ok_or("expected native type error")?

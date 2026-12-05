@@ -16,15 +16,15 @@ use crate::{
         lease::Endpoint,
         object,
         operation::Retained,
-        owned,
+        owned::Prepared,
     },
 };
 
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use std::{
     ffi::c_void,
-    io,
-    mem::MaybeUninit,
+    io::Result as StdResult,
+    mem::{self, MaybeUninit},
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::Arc,
@@ -47,7 +47,7 @@ struct Pending {
 pub(super) struct JobProvider(Endpoint<Pending>);
 
 impl JobProvider {
-    pub(super) fn new(original: &ByteBudget, compiler: Box<dyn Compilation>) -> io::Result<Self> {
+    pub(super) fn new(original: &ByteBudget, compiler: Box<dyn Compilation>) -> StdResult<Self> {
         let bytes = compiler.max_bytes();
         let work = compiler.max_work();
         let endpoint = Endpoint::new(original, || Pending {
@@ -84,10 +84,10 @@ impl ForeignCompilation {
     /// Recognize the linked SDK's own job callbacks for host-built callers.
     pub fn is_linked(raw: &NgEngineeringCompileJob) -> bool {
         raw.execute
-            .is_some_and(|callback| std::ptr::fn_addr_eq(callback, execute as Execute))
-            && raw.release_artifact.is_some_and(|callback| {
-                std::ptr::fn_addr_eq(callback, object::release as ReleaseObject)
-            })
+            .is_some_and(|callback| ptr::fn_addr_eq(callback, execute as Execute))
+            && raw
+                .release_artifact
+                .is_some_and(|callback| ptr::fn_addr_eq(callback, object::release as ReleaseObject))
     }
 
     /// Retain the verified original job for the host's actual admitted worker.
@@ -182,7 +182,7 @@ pub(super) struct ForeignArtifact(Mutex<Option<NativeArtifact>, Spinlock>);
 impl ForeignArtifact {
     pub(super) fn take(&self) -> Option<NgNativeObject> {
         let mut actual = self.0.lock().take()?;
-        Some(std::mem::replace(&mut actual.raw, NgNativeObject::absent()))
+        Some(mem::replace(&mut actual.raw, NgNativeObject::absent()))
     }
 }
 
@@ -256,7 +256,7 @@ unsafe extern "C" fn execute(
         let cancelled = || unsafe { cancelled(context.cancellation_context) != 0 };
         let scope = CompileContext::new(deadline, pending.bytes, pending.work, &cancelled);
         scope.check().map_err(compile_status)?;
-        let storage = owned::Prepared::<Box<dyn Artifact>>::new(&pending.original)
+        let storage = Prepared::<Box<dyn Artifact>>::new(&pending.original)
             .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         let compiler = pending
             .compiler

@@ -1,7 +1,7 @@
 //! Original-domain multipart and single-certificate PEM ownership.
 
 use crate::response::{error::WebError, WebResult};
-use actix_multipart::Multipart;
+use actix_multipart::{Multipart, MultipartError};
 use actix_web::{
     error::PayloadError,
     http::{
@@ -19,6 +19,7 @@ use ng_gateway_domain::{
 use ng_gateway_pki::pem::{Document, Limits, Role};
 use ng_gateway_runtime::admission::ByteLease;
 use std::{future::ready, mem::size_of, sync::Arc};
+use web::Payload;
 use zeroize::Zeroize;
 
 /// Backing retires before its original credit and invocation authority.
@@ -80,7 +81,7 @@ impl Upload {
     /// Consume the bounded wire upload before the maintained multipart parser can retain it.
     pub(super) async fn read(
         headers: &HeaderMap,
-        mut payload: web::Payload,
+        mut payload: Payload,
         publication: &Arc<dyn ObservationPublication>,
     ) -> WebResult<Self> {
         let consume = async {
@@ -88,7 +89,7 @@ impl Upload {
             while let Some(chunk) = payload.next().await {
                 raw.append(
                     &chunk
-                        .map_err(actix_multipart::MultipartError::from)
+                        .map_err(MultipartError::from)
                         .map_err(WebError::from)?,
                 )?;
             }

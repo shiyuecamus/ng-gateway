@@ -12,10 +12,11 @@ use dnp3::{
         AddressFilter, Server,
     },
 };
+use oneshot::{Receiver, Sender};
 use std::{
     env,
     error::Error,
-    io::{self, Read, Write},
+    io::{self, Read, Result as StdResult, Write},
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     time::Duration,
@@ -33,13 +34,13 @@ impl OutstationInformation for Information {}
 
 /// Hold the original physical connection at its asynchronous disconnection callback.
 struct DisconnectGate {
-    entered: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
+    entered: Sender<()>,
+    release: Receiver<()>,
 }
 
 /// Observe the original session notification without spawning an additional task.
 struct ConnectionWitness {
-    connected: Option<oneshot::Sender<()>>,
+    connected: Option<Sender<()>>,
     disconnect: Option<DisconnectGate>,
 }
 
@@ -70,7 +71,7 @@ enum Joined {
 }
 
 /// Synchronize the isolated process with the independent peer and allocator observer.
-fn checkpoint(phase: &str, value: usize) -> io::Result<()> {
+fn checkpoint(phase: &str, value: usize) -> StdResult<()> {
     {
         let mut output = io::stdout().lock();
         writeln!(output, "NG_DNP3_OUTSTATION {phase} {value}")?;

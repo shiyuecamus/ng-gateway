@@ -1,25 +1,27 @@
 //! Adapter failures. Native protocol errors retain their original typed source.
 
-use std::io;
+use ng_gateway_sdk::cancellation::CancellationError;
+use ng_proto_s7::error::Error as ErrorError;
+use std::{io::Error as IoError, result::Result as GenericResult};
 
 /// S7 adapter result with native protocol error preservation.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = GenericResult<T, Error>;
 
 /// Runtime failures never enter the pure protocol kernel.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The original aggregate byte domain rejected a native cancellation owner.
     #[error(transparent)]
-    Admission(#[from] ng_gateway_sdk::cancellation::CancellationError),
+    Admission(#[from] CancellationError),
     /// Exact underlying transport failure.
     #[error("S7 transport: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] IoError),
     /// Native rejection or malformed protocol facts.
     #[error(transparent)]
-    Protocol(#[from] ng_proto_s7::error::Error),
+    Protocol(#[from] ErrorError),
     /// The native owner proved no transport send was attempted.
     #[error("S7 request not dispatched: {0}")]
-    NotDispatched(ng_proto_s7::error::Error),
+    NotDispatched(ErrorError),
     /// The original request deadline elapsed.
     #[error("S7 request deadline elapsed")]
     ErrRequestTimeout,

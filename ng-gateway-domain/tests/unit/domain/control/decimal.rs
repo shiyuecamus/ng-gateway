@@ -1,6 +1,7 @@
 //! Preserve canonical decimal strings and optional framing at the real JSON writer.
 use super::{decimal_revision, optional_decimal_revision};
 use serde::Serialize;
+use serde_json::{Error as JsonError, Value};
 
 #[derive(Serialize)]
 struct RevisionWire {
@@ -11,8 +12,7 @@ struct RevisionWire {
 }
 
 #[test]
-fn revision_wire_preserves_exact_required_and_optional_decimal_values(
-) -> Result<(), serde_json::Error> {
+fn revision_wire_preserves_exact_required_and_optional_decimal_values() -> Result<(), JsonError> {
     for value in [0, 1, 9_007_199_254_740_993, i64::MAX as u64, u64::MAX] {
         for optional in [None, Some(value)] {
             let wire = RevisionWire {
@@ -25,10 +25,7 @@ fn revision_wire_preserves_exact_required_and_optional_decimal_values(
             });
             let mut bytes = Vec::new();
             serde_json::to_writer(&mut bytes, &wire)?;
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes)?,
-                expected
-            );
+            assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
             assert_eq!(serde_json::to_value(&wire)?, expected);
         }
     }

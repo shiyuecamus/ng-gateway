@@ -1,11 +1,11 @@
 //! Enforce original Rust definition paths across first-party workspace packages.
 
 use crate::architecture::{authored, workspace::Workspace};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use std::{fs, path::Path};
 
 /// Read the legacy physical source and SDK export checks from the selected Cargo workspace.
-pub(crate) fn inspect(metadata: &Workspace) -> Result<usize> {
+pub(crate) fn inspect(metadata: &Workspace) -> AnyhowResult<usize> {
     let mut inspected = 0;
     for member in metadata.first_party() {
         let source = member.root().join("src");
@@ -18,7 +18,7 @@ pub(crate) fn inspect(metadata: &Workspace) -> Result<usize> {
 }
 
 /// Inspect the real module and existing macro path restrictions with file context.
-fn check_source(source: &str, path: &Path) -> Result<()> {
+fn check_source(source: &str, path: &Path) -> AnyhowResult<()> {
     let findings =
         authored::inspect_imports(source).with_context(|| format!("Inspect {}", path.display()))?;
     ensure!(
@@ -53,7 +53,7 @@ fn check_source(source: &str, path: &Path) -> Result<()> {
 }
 
 /// Walk only the package's real source directory.
-fn visit(directory: &Path, inspected: &mut usize) -> Result<()> {
+fn visit(directory: &Path, inspected: &mut usize) -> AnyhowResult<()> {
     for entry in fs::read_dir(directory)
         .with_context(|| format!("Failed to list {}", directory.display()))?
     {
@@ -74,10 +74,12 @@ fn visit(directory: &Path, inspected: &mut usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use anyhow::Result as AnyhowResult;
 
     #[test]
-    fn only_forwarding_imports_are_rejected() -> Result<()> {
+    fn only_forwarding_imports_are_rejected() -> AnyhowResult<()> {
         let path = Path::new("fixture.rs");
         check_source(
             "pub mod owner { pub struct Thing; } use owner::Thing;",

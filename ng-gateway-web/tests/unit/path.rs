@@ -6,10 +6,10 @@
 use super::{test_owner, OwnedSystem};
 use crate::{
     extractors::{validation_failure, ValidatedPath},
-    ingress::{owner::Owner, RequestArrival},
+    ingress::{self, owner::Owner, RequestArrival},
     response::{
         error::{output_failure, WebError},
-        handler::RetainResponse,
+        handler::{self, RetainResponse},
     },
 };
 use actix_web::{
@@ -20,6 +20,7 @@ use actix_web::{
     test, web, App, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder,
 };
 use bytes::Bytes;
+use header::HeaderValue;
 use ng_gateway_domain::{
     domain::{common::PathId, driver::PathEntityId},
     web::input::RequestInput,
@@ -32,20 +33,26 @@ use ng_gateway_runtime::{
     allocation::{Buffer, Shared},
 };
 use serde::de::DeserializeOwned;
-use std::{fmt, io, io::Write as _};
+use std::{
+    error::Error as StdError,
+    fmt::Debug,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write as _},
+};
+use test::TestRequest;
 use validator::Validate;
+use web::Path;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 type Outcome = (StatusCode, String, Vec<u8>);
 
 /// Compare observable typed fields without imposing a new product wire schema.
 struct DebugReply<T>(T);
 
-impl<T: fmt::Debug> Responder for DebugReply<T> {
+impl<T: Debug> Responder for DebugReply<T> {
     type Body = BoxBody;
 
     fn respond_to(self, _: &HttpRequest) -> HttpResponse {
-        let render = || -> io::Result<HttpResponse> {
+        let render = || -> StdResult<HttpResponse> {
             let output = Output::current()?;
             let mut buffer = OutputBuffer::new(output.clone())?;
             write!(&mut buffer, "{:?}", self.0)?;
@@ -53,7 +60,7 @@ impl<T: fmt::Debug> Responder for DebugReply<T> {
             let mut response = HttpResponse::with_body(StatusCode::OK, body);
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/plain; charset=utf-8"),
+                HeaderValue::from_static("text/plain; charset=utf-8"),
             );
             response.head_mut().output_owner = Some(output);
             Ok(response)
@@ -67,7 +74,7 @@ impl<T: fmt::Debug> Responder for DebugReply<T> {
 
 fn into_bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
     body.try_into_bytes()
-        .map_err(|_| io::Error::other("expected the complete owned path body").into())
+        .map_err(|_| IoError::other("expected the complete owned path body").into())
 }
 
 fn response_outcome<B: MessageBody>(response: HttpResponse<B>) -> TestResult<Outcome> {
@@ -86,7 +93,7 @@ async fn native_value<T>(request: &HttpRequest) -> Result<T, Error>
 where
     T: DeserializeOwned + Validate,
 {
-    let value = web::Path::<T>::from_request(request, &mut Payload::None)
+    let value = Path::<T>::from_request(request, &mut Payload::None)
         .await?
         .into_inner();
     value.validate().map_err(validation_failure)?;
@@ -108,7 +115,7 @@ async fn bounded_route<T>(path: ValidatedPath<T>) -> RequestInput<Result<DebugRe
 
 async fn compare<T>(pattern: &str, cases: &[(&str, StatusCode)]) -> TestResult
 where
-    T: DeserializeOwned + Validate + fmt::Debug + 'static,
+    T: DeserializeOwned + Validate + Debug + 'static,
     ValidatedPath<T>: FromRequest<Error = Error> + 'static,
 {
     let owner = test_owner()?;
@@ -117,32 +124,30 @@ where
     let native = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route(pattern, web::get().to(native_route::<T>)),
     )
     .await;
     let bounded = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route(
                 pattern,
-                web::get().to(crate::response::handler::RetainedHandler(
-                    bounded_route::<T>,
-                )),
+                web::get().to(handler::RetainedHandler(bounded_route::<T>)),
             ),
     )
     .await;
     for (uri, status) in cases {
-        let expected = test::call_service(&native, test::TestRequest::get().uri(uri).to_request())
+        let expected = test::call_service(&native, TestRequest::get().uri(uri).to_request())
             .await
             .into_parts()
             .1;
         let expected = response_outcome(expected)?;
         assert_eq!(expected.0, *status, "native branch for {uri}");
-        let observed = test::call_service(&bounded, test::TestRequest::get().uri(uri).to_request())
+        let observed = test::call_service(&bounded, TestRequest::get().uri(uri).to_request())
             .await
             .into_parts()
             .1;
@@ -169,15 +174,15 @@ async fn matched_request(
     let app = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route(
                 pattern,
                 web::get().to(|| async { HttpResponse::Ok().finish() }),
             ),
     )
     .await;
-    let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+    let response = test::call_service(&app, TestRequest::get().uri(uri).to_request()).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -199,11 +204,11 @@ where
         .map(|path| path.0)
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 

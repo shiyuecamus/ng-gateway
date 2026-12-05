@@ -1,19 +1,128 @@
 //! Real files, SQLite and signed tokens exercise one authority across its lifetimes.
 use super::*;
-use ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE;
+use crate::{
+    control::{admission::ControlAdmission, ControlCoordinator},
+    request_input_fixture,
+};
+use ng_gateway_domain::{
+    authentication::ChannelCreationGrant,
+    domain::auth_session::SessionIssue,
+    enums::common::{EntityType, Operation, Status},
+    error::NGResult,
+    lifecycle::installation::DatabaseOpen,
+    ports::engineering_publication::{EngineeringAssetReader, EngineeringCaptureStore},
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
+};
 use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
-use std::{error::Error, path::PathBuf};
+use serde_json::Value;
+use std::{
+    error::Error,
+    fs,
+    path::PathBuf,
+    time::{Duration as TimeDuration, Instant as TimeInstant},
+};
 use tempfile::TempDir;
+use tokio::{
+    sync::{Barrier, Semaphore},
+    task as tokio_task, time,
+};
 
 const AUTHORITY_DB: &str = "authority.db";
 
+/// Issue a real session in the configuration fixture's database and evaluate its installed policy.
+pub(crate) async fn channel_creation_grant(
+    store: &dyn AuthenticationStore,
+    status: Status,
+) -> Result<ChannelCreationGrant, Box<dyn Error>> {
+    let settings = Authentication::default();
+    let limits = AuthenticationWriteLimits {
+        deadline: None,
+        max_policy_entries: settings.max_policy_entries,
+        max_policy_bytes: settings.max_policy_bytes,
+        max_sessions: settings.max_sessions,
+        max_sessions_per_user: settings.max_sessions_per_user,
+        max_lifetime_seconds: 3600,
+    };
+    let credential = store
+        .bootstrap_credential()
+        .await?
+        .ok_or("missing seeded account")?;
+    let hash = if credential.bootstrap_required {
+        let hash = bcrypt::hash("Isolated configuration fixture credential", 4)?;
+        store
+            .change_password(
+                credential.user_id,
+                credential.password_hash,
+                hash.clone(),
+                credential.generation,
+                limits,
+            )
+            .await?;
+        hash
+    } else {
+        credential.password_hash
+    };
+    let now = Utc::now().timestamp();
+    let request = SessionRegistration {
+        session_id: Uuid::new_v4(),
+        request_id: Uuid::new_v4(),
+        user_id: credential.user_id,
+        verified_password_hash: hash,
+        now,
+        expires_at: now + 3600,
+    };
+    let SessionIssue::Created { session, .. } = store.issue(request, limits).await? else {
+        return Err("expected newly issued channel creation session".into());
+    };
+    let principal = AuthenticatedPrincipal {
+        user_id: session.user_id,
+        credential_generation: session.credential_generation,
+        bootstrap_required: session.bootstrap_required,
+        claims: Claims {
+            jti: session.session_id.to_string(),
+            sub: session.user_id.to_string(),
+            iss: "fixture".into(),
+            aud: None,
+            exp: session.expires_at,
+            nbf: now,
+            iat: now,
+            user_id: session.user_id.to_string(),
+            username: session.username,
+            access_token_expire: 3600,
+        },
+    };
+    let policy = PolicySnapshot::new(
+        store
+            .authorization_snapshot(limits.max_policy_entries, limits.max_policy_bytes)
+            .await?,
+    )?;
+    let create = Permission::operation(EntityType::Channel, Operation::Create, "channel:create");
+    let required = if status == Status::Enabled {
+        Permission::All(vec![
+            create,
+            Permission::operation(EntityType::Channel, Operation::Write, "channel:write"),
+        ])
+    } else {
+        create
+    };
+    let decision = policy.authorize(
+        principal.user_id,
+        principal.credential_generation,
+        &required,
+    )?;
+    Ok(ChannelCreationGrant::granted(&principal, decision)?)
+}
+
 pub(crate) struct Fixture {
+    cpu: Arc<CpuPool>,
     directory: TempDir,
     settings: Settings,
     repository: Arc<SqliteRepository>,
     pub(crate) db: DatabaseConnection,
+    #[cfg(target_os = "macos")]
+    pub(crate) reader: DatabaseConnection,
     pub(crate) service: Arc<AuthenticationService>,
     pub(crate) original_runtime: ByteBudget,
 }
@@ -33,14 +142,17 @@ impl Fixture {
         let directory = TempDir::new()?;
         let path = directory.path().join(AUTHORITY_DB);
         let config = directory.path().join("gateway.toml");
-        std::fs::write(&config, format!("[db.sqlite]\npath = {:?}\nmax_connections = 1\n[web.authentication]\nrequest_timeout_ms = 15000\nlogin_account_burst = 32\n", path.to_string_lossy()))?;
+        fs::write(&config, format!("[db.sqlite]\npath = {:?}\nmax_read_connections = 1\n[web.authentication]\nrequest_timeout_ms = 15000\nlogin_account_burst = 32\n", path.to_string_lossy()))?;
         let settings = Settings::new(config.to_string_lossy().into_owned())?;
-        let (repository, db) = InstalledSqlite::open_with_pool(
+        let (repository, reader) = InstalledSqlite::open_with_reader_pool(
             &settings.db.sqlite,
             original_runtime.clone(),
             [0x41; 32].into(),
         )
         .await?;
+        let db = InstalledSqlite::fixture_connection(&settings.db.sqlite).await?;
+        #[cfg(not(target_os = "macos"))]
+        drop(reader);
         let repository = Arc::new(repository);
         db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -48,33 +160,42 @@ impl Fixture {
             [bcrypt::hash("system_admin", 4)?.into()],
         ))
         .await?;
+        let cpu = Arc::new(
+            CpuPool::start(
+                &Handle::current(),
+                &original_runtime,
+                settings.general.runtime.cpu_threads,
+            )
+            .await?,
+        );
         let service = AuthenticationService::new(
             repository.authentication_store(),
             &settings,
             Handle::current(),
             original_runtime.clone(),
+            Arc::clone(&cpu),
+            TimeInstant::now() + TimeDuration::from_millis(settings.general.startup_timeout_ms),
         )
         .await?;
         Ok(Self {
+            cpu,
             directory,
             settings,
             repository,
             db,
+            #[cfg(target_os = "macos")]
+            reader,
             service,
             original_runtime,
         })
     }
     /// Read the same physical asset catalog used by this fixture's capture store.
-    pub(crate) fn asset_reader(
-        &self,
-    ) -> Arc<dyn ng_gateway_domain::ports::engineering_publication::EngineeringAssetReader> {
+    pub(crate) fn asset_reader(&self) -> Arc<dyn EngineeringAssetReader> {
         self.repository.engineering_asset_reader()
     }
 
     /// Supply the capture store backed by the same physical pool as this authority.
-    pub(crate) fn capture_store(
-        &self,
-    ) -> Arc<dyn ng_gateway_domain::ports::engineering_publication::EngineeringCaptureStore> {
+    pub(crate) fn capture_store(&self) -> Arc<dyn EngineeringCaptureStore> {
         self.repository.engineering_capture_store()
     }
 
@@ -84,14 +205,12 @@ impl Fixture {
     }
 
     /// Close this fixture's actual pool and join its installed native owner.
-    pub(crate) async fn close_database(&self) -> ng_gateway_domain::error::NGResult<()> {
+    pub(crate) async fn close_database(&self) -> NGResult<()> {
         self.repository.close().await
     }
 
-    fn admit_control(
-        &self,
-    ) -> ng_gateway_domain::error::NGResult<crate::control::admission::ControlAdmission> {
-        crate::control::ControlCoordinator::new(
+    fn admit_control(&self) -> NGResult<ControlAdmission> {
+        ControlCoordinator::new(
             self.repository.control_operations(),
             self.settings.general.control.clone(),
             self.original_runtime.clone(),
@@ -108,8 +227,7 @@ impl Fixture {
         if !self.database_path().is_file() {
             return Err("authentication fixture database disappeared".into());
         }
-        let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&self.service.inner.bootstrap_file)?)?;
+        let body: Value = serde_json::from_slice(&fs::read(&self.service.inner.bootstrap_file)?)?;
         Ok(body["password"]
             .as_str()
             .ok_or("missing bootstrap password")?
@@ -151,8 +269,8 @@ async fn original_auth_slots_count_real_admission_and_timed_crypto_waits(
     assert_eq!(initial.crypto.used.0, 0);
 
     let pending = fixture.settings.web.authentication.max_pending;
-    let registered = Arc::new(tokio::sync::Barrier::new(pending + 1));
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let registered = Arc::new(Barrier::new(pending + 1));
+    let release = Arc::new(Semaphore::new(0));
     let mut observers = Vec::with_capacity(pending);
     for _ in 0..pending {
         let service = Arc::clone(&fixture.service);
@@ -169,7 +287,7 @@ async fn original_auth_slots_count_real_admission_and_timed_crypto_waits(
                 .await
         }));
     }
-    tokio::time::timeout(Duration::from_secs(5), registered.wait()).await?;
+    time::timeout(Duration::from_secs(5), registered.wait()).await?;
     assert!(matches!(
         fixture.service.owned(async { Ok(()) }).await,
         Err(AuthError::Capacity)
@@ -357,8 +475,8 @@ async fn revoked_signed_session_stays_revoked_after_database_and_authority_reope
     drop(fixture.service);
     let repository = SqliteRepository::open(
         &fixture.settings.db.sqlite,
-        fixture.original_runtime.clone(),
-        [0x41; 32].into(),
+        fixture.original_runtime.clone().into(),
+        DatabaseOpen::Run([0x41; 32].into()),
     )
     .await?;
     let next = AuthenticationService::new(
@@ -366,6 +484,8 @@ async fn revoked_signed_session_stays_revoked_after_database_and_authority_reope
         &fixture.settings,
         Handle::current(),
         fixture.original_runtime.clone(),
+        Arc::clone(&fixture.cpu),
+        TimeInstant::now() + TimeDuration::from_millis(fixture.settings.general.startup_timeout_ms),
     )
     .await?;
     assert!(matches!(
@@ -397,7 +517,7 @@ async fn cancelled_request_cannot_abandon_an_admitted_mutation_during_shutdown(
     task.abort();
     let service = Arc::clone(&fixture.service);
     let stopping = tokio::spawn(async move { service.stop().await });
-    tokio::task::yield_now().await;
+    tokio_task::yield_now().await;
     assert!(!stopping.is_finished());
     release
         .send(())
@@ -448,6 +568,9 @@ async fn a_second_gateway_cannot_share_installation_authority_while_the_first_ow
             &fixture.settings,
             Handle::current(),
             fixture.original_runtime.clone(),
+            Arc::clone(&fixture.cpu),
+            TimeInstant::now()
+                + TimeDuration::from_millis(fixture.settings.general.startup_timeout_ms),
         )
         .await,
         Err(AuthError::Unavailable(_))
@@ -459,6 +582,8 @@ async fn a_second_gateway_cannot_share_installation_authority_while_the_first_ow
         &fixture.settings,
         Handle::current(),
         fixture.original_runtime.clone(),
+        Arc::clone(&fixture.cpu),
+        TimeInstant::now() + TimeDuration::from_millis(fixture.settings.general.startup_timeout_ms),
     )
     .await
     .is_err());
@@ -468,6 +593,8 @@ async fn a_second_gateway_cannot_share_installation_authority_while_the_first_ow
         &fixture.settings,
         Handle::current(),
         fixture.original_runtime.clone(),
+        Arc::clone(&fixture.cpu),
+        TimeInstant::now() + TimeDuration::from_millis(fixture.settings.general.startup_timeout_ms),
     )
     .await?;
     next.stop().await?;
@@ -481,7 +608,7 @@ impl AuthenticationService {
         &self,
         request: LoginAttempt,
     ) -> Result<LoginOutcome, AuthError> {
-        let input = crate::request_input_fixture::input(&self.inner.original_runtime, || request)
+        let input = request_input_fixture::input(&self.inner.original_runtime, || request)
             .map_err(|_| AuthError::Capacity)?;
         AuthenticationAuthority::login(self, input)
             .await
@@ -494,7 +621,7 @@ impl AuthenticationService {
         principal: &AuthenticatedPrincipal,
         mutation: IdentityMutation,
     ) -> Result<(), AuthError> {
-        let input = crate::request_input_fixture::input(&self.inner.original_runtime, || mutation)
+        let input = request_input_fixture::input(&self.inner.original_runtime, || mutation)
             .map_err(|_| AuthError::Capacity)?;
         AuthenticationAuthority::mutate(self, principal, input)
             .await
@@ -508,9 +635,8 @@ impl AuthenticationService {
         old: String,
         new: String,
     ) -> Result<(), AuthError> {
-        let input =
-            crate::request_input_fixture::input(&self.inner.original_runtime, || (old, new))
-                .map_err(|_| AuthError::Capacity)?;
+        let input = request_input_fixture::input(&self.inner.original_runtime, || (old, new))
+            .map_err(|_| AuthError::Capacity)?;
         AuthenticationAuthority::change_password(self, principal, input)
             .await
             .into_parts()

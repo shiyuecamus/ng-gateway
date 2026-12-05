@@ -5,10 +5,13 @@ use super::{
     handle::{DeliveryLane, MqttPublish, OutboundDelivery, ThingsBoardHandle},
     identity::ActiveIdentity,
     io_capacity::IoCapacity,
-    mqtt::poll_error,
+    mqtt::{poll_error, MAX_READY_PUBLISHES},
     protocol_store::live::checkpoint_error,
     topics::Topics,
 };
+use bytes::Bytes;
+use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
+use mpsc::Receiver;
 use ng_gateway_sdk::{
     allocation::BackingOwner,
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryError},
@@ -16,6 +19,7 @@ use ng_gateway_sdk::{
     mqtt::router::{MessageContext, MessageRouter},
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
+use tokio_util::sync::CancellationToken;
 
 use rumqttc::{
     AsyncClient, ClientError, Event, EventLoop, Packet, Publish, PublishOptions, PublishResult,
@@ -23,10 +27,16 @@ use rumqttc::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Display,
+    future, str,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{mpsc, OwnedSemaphorePermit},
+    task::JoinSet,
+    time::{self, MissedTickBehavior},
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -38,7 +48,7 @@ pub struct ThingsBoardSession {
     pub(crate) client: Option<AsyncClient>,
     pub(crate) event_loop: Option<EventLoop>,
     pub(crate) app_id: i32,
-    pub(crate) outbound: mpsc::Receiver<OutboundDelivery>,
+    pub(crate) outbound: Receiver<OutboundDelivery>,
     /// Already admitted ingress received before tracked subscriptions report Ready.
     pub(crate) pre_ready: VecDeque<BackingOwner<Publish, MessageContext>>,
     /// Keep source/copy capacity and exclusive native identity through root retirement.
@@ -91,10 +101,7 @@ impl Session for ThingsBoardSession {
 
 impl ThingsBoardSession {
     /// Establish the native connection and tracked subscriptions before reporting Ready.
-    async fn initialize(
-        &mut self,
-        cancellation: &tokio_util::sync::CancellationToken,
-    ) -> NorthwardResult<()> {
+    async fn initialize(&mut self, cancellation: &CancellationToken) -> NorthwardResult<()> {
         self.admit_io()?;
         let persistent = !self.config.communication.clean_session;
         let protocol = self
@@ -115,7 +122,7 @@ impl ThingsBoardSession {
         loop {
             tokio::select! {
                 _ = cancellation.cancelled() => return Err(NorthwardError::NotConnected),
-                _ = async {match &protocol {Some(store) if persistent=>store.expired().await,_=>std::future::pending().await}} => return Err(NorthwardError::ConfigurationError {message:"original MQTT checkpoint deadline elapsed; explicit clean-session reset required".into()}),
+                _ = async {match &protocol {Some(store) if persistent=>store.expired().await,_=>future::pending().await}} => return Err(NorthwardError::ConfigurationError {message:"original MQTT checkpoint deadline elapsed; explicit clean-session reset required".into()}),
                 event = events.poll() => {
                     match event.map_err(poll_error)? {
                         Event::Incoming(Packet::ConnAck(ack)) => {
@@ -171,7 +178,7 @@ impl ThingsBoardSession {
             tokio::pin!(poll);
             tokio::select! {
                 _ = cancellation.cancelled() => return Err(NorthwardError::NotConnected),
-                _ = async {match &protocol {Some(store) if persistent=>store.expired().await,_=>std::future::pending().await}} => return Err(NorthwardError::ConfigurationError {message:"original MQTT checkpoint deadline elapsed; explicit clean-session reset required".into()}),
+                _ = async {match &protocol {Some(store) if persistent=>store.expired().await,_=>future::pending().await}} => return Err(NorthwardError::ConfigurationError {message:"original MQTT checkpoint deadline elapsed; explicit clean-session reset required".into()}),
                 result = &mut subscribed => { result.map_err(mqtt_error)?; break; },
                 event = &mut poll => {
                     if let Event::Incoming(Packet::Publish(message)) = event.map_err(poll_error)? {
@@ -193,7 +200,7 @@ impl ThingsBoardSession {
         let router = Arc::clone(&self.router);
         let context = message.retained().clone();
         routes.spawn(message.then(move |message| async move {
-            match std::str::from_utf8(&message.topic) {
+            match str::from_utf8(&message.topic) {
                 Ok(topic) => router.route_message(context, topic, &message.payload).await,
                 Err(error) => Err(mqtt_error(error)),
             }
@@ -218,7 +225,7 @@ impl ThingsBoardSession {
 
     async fn run_delivery_loop(
         &mut self,
-        cancellation: tokio_util::sync::CancellationToken,
+        cancellation: CancellationToken,
     ) -> NorthwardResult<RunOutcome> {
         self.admit_io()?;
         let protocol = self
@@ -237,13 +244,14 @@ impl ThingsBoardSession {
             PublishLane::new(limits.reply_inflight),
         ];
         let mut pending: HashMap<Uuid, PendingDelivery> = HashMap::new();
-        let mut receipts = JoinSet::new();
+        // Native notices borrow no work outside this attempt's already admitted lanes.
+        let mut receipts = FuturesUnordered::new();
         let mut routes: JoinSet<BackingOwner<NorthwardResult<()>, MessageContext>> = JoinSet::new();
         while let Some(message) = self.pre_ready.pop_front() {
             self.route_incoming(&mut routes, message);
         }
-        let mut expiry = tokio::time::interval(Duration::from_millis(100));
-        expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut expiry = time::interval(Duration::from_millis(100));
+        expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let capacity = self.config.communication.outbound_queue_capacity;
         let qos = self.config.communication.qos();
         let outcome = 'session: loop {
@@ -261,10 +269,13 @@ impl ThingsBoardSession {
                         },
                         None => 0,
                     };
-                    if publishing.inflight.saturating_add(restored) >= publishing.limit {
-                        continue;
-                    }
-                    if let Some((id, message)) = publishing.queued.pop_front() {
+                    for _ in 0..MAX_READY_PUBLISHES {
+                        if publishing.inflight.saturating_add(restored) >= publishing.limit {
+                            break;
+                        }
+                        let Some((id, message)) = publishing.queued.pop_front() else {
+                            break;
+                        };
                         let MqttPublish {
                             topic,
                             payload,
@@ -277,31 +288,32 @@ impl ThingsBoardSession {
                         ) {
                             Ok(notice) => {
                                 publishing.inflight += 1;
-                                receipts
-                                    .spawn(async move { (id, lane, notice.wait_async().await) });
+                                receipts.push(async move { (id, lane, notice.wait_async().await) });
                             }
-                            Err(ClientError::RequestChannelFull(request)) => match *request {
-                                Request::Publish(message) => publishing.queued.push_front((
+                            Err(ClientError::RequestChannelFull(request)) => {
+                                let Request::Publish(message) = *request else {
+                                    break 'session Err(NorthwardError::RuntimeError {
+                                        reason: "unexpected MQTT queue refusal".into(),
+                                    });
+                                };
+                                publishing.queued.push_front((
                                     id,
                                     MqttPublish {
                                         topic,
                                         payload: message.payload,
                                         retain: message.retain,
                                     },
-                                )),
-                                _ => {
-                                    break 'session Err(NorthwardError::RuntimeError {
-                                        reason: "unexpected MQTT queue refusal".into(),
-                                    })
-                                }
-                            },
+                                ));
+                                // Let the original event loop drain capacity before retrying this packet.
+                                break;
+                            }
                             Err(error) => break 'session Err(mqtt_error(error)),
                         }
                     }
                 }
                 tokio::select! {
                     _ = cancellation.cancelled() => break 'session Ok(RunOutcome::Disconnected),
-                    _ = async {match &protocol {Some(store)=>store.expired().await,None=>std::future::pending().await}} => break 'session Ok(RunOutcome::ReconnectRequested(Arc::from("MQTT delivery deadline elapsed"))),
+                    _ = async {match &protocol {Some(store)=>store.expired().await,None=>future::pending().await}} => break 'session Ok(RunOutcome::ReconnectRequested(Arc::from("MQTT delivery deadline elapsed"))),
                     _ = expiry.tick() => {
                         if pending.values().any(|delivery| Instant::now() >= delivery.deadline) {
                             break 'session Ok(RunOutcome::ReconnectRequested(Arc::from("MQTT delivery deadline elapsed")));
@@ -313,21 +325,53 @@ impl ThingsBoardSession {
                             Err(error) => warn!(app_id=self.app_id, %error, "ThingsBoard incoming handler failed"),
                         }
                     }
-                    Some(result) = receipts.join_next(), if !receipts.is_empty() => {
-                        let (id, lane, result) = match result { Ok(result) => result, Err(error) => break 'session Err(mqtt_error(error)) };
-                        lanes[lane.index()].inflight -= 1;
-                        let result = match result { Ok(result) => result, Err(error) => break 'session Err(mqtt_error(error)) };
-                        if result.qos() != qos { break 'session Err(NorthwardError::RuntimeError { reason: "MQTT notice QoS mismatch".into() }); }
-                        let confirmation = match result { PublishResult::Qos0Flushed => DeliveryConfirmation::TransportFlushed, PublishResult::Qos1(_) | PublishResult::Qos2Completed(_) => DeliveryConfirmation::BrokerAcknowledged };
-                        if let Some(delivery) = pending.get_mut(&id) {
-                            if Instant::now() >= delivery.deadline { break 'session Ok(RunOutcome::ReconnectRequested(Arc::from("MQTT delivery deadline elapsed"))); }
-                            delivery.remaining -= 1;
-                            if delivery.remaining == 0 {
-                                if let Some(delivery) = pending.remove(&id) {
-                                    if let Some(store)=&protocol {if let Err(error)=store.confirmed(id) {delivery.completion.complete(Err(DeliveryError::Disconnected));break 'session Err(checkpoint_error(error));}}
-                                    delivery.completion.complete(Ok(confirmation));
+                    Some(first) = receipts.next(), if !receipts.is_empty() => {
+                        let mut notice = first;
+                        loop {
+                            let (id, lane, result) = notice;
+                            lanes[lane.index()].inflight -= 1;
+                            let result = match result {
+                                Ok(result) => result,
+                                Err(error) => break 'session Err(mqtt_error(error)),
+                            };
+                            if result.qos() != qos {
+                                break 'session Err(NorthwardError::RuntimeError {
+                                    reason: "MQTT notice QoS mismatch".into(),
+                                });
+                            }
+                            let confirmation = match result {
+                                PublishResult::Qos0Flushed => DeliveryConfirmation::TransportFlushed,
+                                PublishResult::Qos1(_) | PublishResult::Qos2Completed(_) => {
+                                    DeliveryConfirmation::BrokerAcknowledged
+                                }
+                            };
+                            if let Some(delivery) = pending.get_mut(&id) {
+                                if Instant::now() >= delivery.deadline {
+                                    break 'session Ok(RunOutcome::ReconnectRequested(
+                                        Arc::from("MQTT delivery deadline elapsed"),
+                                    ));
+                                }
+                                delivery.remaining -= 1;
+                                if delivery.remaining == 0 {
+                                    if let Some(delivery) = pending.remove(&id) {
+                                        if let Some(store) = &protocol {
+                                            if let Err(error) = store.confirmed(id) {
+                                                delivery.completion.complete(Err(DeliveryError::Disconnected));
+                                                break 'session Err(checkpoint_error(error));
+                                            }
+                                        }
+                                        delivery.completion.complete(Ok(confirmation));
+                                    }
                                 }
                             }
+                            // Complete notices already delivered by this same native poll.
+                            if cancellation.is_cancelled() {
+                                break;
+                            }
+                            let Some(ready) = receipts.next().now_or_never().flatten() else {
+                                break;
+                            };
+                            notice = ready;
                         }
                     }
                     delivery = self.outbound.recv() => {
@@ -340,7 +384,7 @@ impl ThingsBoardSession {
                         let slot = delivery.slot;
                         pending.insert(id, PendingDelivery { remaining: delivery.messages.len(), deadline: delivery.deadline, completion: delivery.completion, _slot: Arc::clone(&slot) });
                         lanes[lane.index()].queued.extend(delivery.messages.into_iter().map(|mut message| {
-                            message.payload = bytes::Bytes::from_owner(BackingOwner::new(message.payload, Arc::clone(&slot)));
+                            message.payload = Bytes::from_owner(BackingOwner::new(message.payload, Arc::clone(&slot)));
                             (id, message)
                         }));
                     }
@@ -370,10 +414,9 @@ impl ThingsBoardSession {
         drop(lanes);
         drop(client);
         drop(events);
+        drop(receipts);
         routes.abort_all();
-        receipts.abort_all();
         while routes.join_next().await.is_some() {}
-        while receipts.join_next().await.is_some() {}
         let prepared_retired = match &preparation {
             Some(preparation) => preparation.drain().await,
             None => Ok(()),
@@ -406,7 +449,7 @@ struct PendingDelivery {
     deadline: Instant,
     completion: DeliveryCompletion,
     /// Logical slot remains held through confirmation as well as all native payload aliases.
-    _slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    _slot: Arc<OwnedSemaphorePermit>,
 }
 
 /// One attempt-local native queue and its explicit outstanding notice count.
@@ -431,7 +474,7 @@ impl PublishLane {
 }
 
 /// Preserve the native error family at the plugin boundary.
-fn mqtt_error(error: impl std::fmt::Display) -> NorthwardError {
+fn mqtt_error(error: impl Display) -> NorthwardError {
     NorthwardError::MqttError {
         reason: error.to_string(),
     }
@@ -441,29 +484,47 @@ fn mqtt_error(error: impl std::fmt::Display) -> NorthwardError {
 mod tests {
     use super::ThingsBoardSession;
     use crate::{
-        config::{CommunicationConfig, ConnectionConfig, ThingsBoardPluginConfig},
-        handle::ThingsBoardHandle,
+        config::{CommunicationConfig, ConnectionConfig, PublishLimits, ThingsBoardPluginConfig},
+        handle::{DeliveryLane, MqttPublish, OutboundDelivery, ThingsBoardHandle},
         identity::{tests::MemoryStore, ClientIdentities},
+        mqtt,
+        provision::ProvisionCredentials,
     };
-    use chrono::Utc;
+    use bytes::Bytes;
+    use chrono::{DateTime, Utc};
     use ng_gateway_models::{sample::PointSample, value::NGValue};
     use ng_gateway_sdk::{
-        delivery::{DeliveryConfirmation, DeliveryError, DeliveryRequest},
+        admission::ByteBudget,
+        delivery::{DeliveryConfirmation, DeliveryError, DeliveryRequest, DeliveryTicket},
+        error::NorthwardError,
         mqtt::router::MessageRouter,
-        northward::{model::TelemetryData, supervised::NorthwardHandle, NorthwardData},
-        supervision::protocol::RunOutcome,
+        northward::{
+            extension::ExtensionStore,
+            model::{ClientRpcResponse, TelemetryData},
+            supervised::NorthwardHandle,
+            types::TargetType,
+            NorthwardData,
+        },
+        supervision::protocol::{RunOutcome, Session},
     };
-    use rumqttc::{AsyncClient, MqttOptions};
+    use rumqttc::{AsyncClient, Event, MqttOptions, Packet};
+    use serde_json::Value;
     use std::{
+        collections::VecDeque,
         error::Error,
-        sync::Arc,
+        str,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
         time::{Duration, Instant},
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::{mpsc, oneshot, Notify},
-        time::timeout,
+        task,
+        time::{self as tokio_time, timeout},
     };
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
@@ -496,7 +557,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let ts = 1_700_000_000_000;
-            let time = chrono::DateTime::from_timestamp_millis(ts).ok_or("test clock")?;
+            let time = DateTime::from_timestamp_millis(ts).ok_or("test clock")?;
             let first =
                 PointSample::observed(1, Arc::from("first"), NGValue::Boolean(false), time);
             let second =
@@ -529,7 +590,7 @@ mod tests {
                     assert_eq!(&body[2..offset], b"v1/gateway/telemetry");
                     let payload = &body[offset + 2..];
                     assert_eq!(payload.len(), max_chunk - index);
-                    assert_eq!(serde_json::from_slice::<serde_json::Value>(payload)?, expected);
+                    assert_eq!(serde_json::from_slice::<Value>(payload)?, expected);
                     ids.push(u16::from_be_bytes([body[offset], body[offset + 1]]));
                 }
                 // This native inbound packet enters a deliberately blocked router task.
@@ -583,11 +644,11 @@ mod tests {
                 },
             });
             let (client, events) = AsyncClient::builder(MqttOptions::new("receipt-test", ("127.0.0.1", address.port()))).capacity(10).try_build()?;
-            let (outbound_tx, outbound) = mpsc::channel(crate::config::PublishLimits::try_from(&config.communication)?.host_queue);
+            let (outbound_tx, outbound) = mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
             let submission_probe = outbound_tx.clone();
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
-                ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                ByteBudget::try_new(64 * 1024 * 1024)?,
                 outbound_tx,
             )?);
             let cancel = CancellationToken::new();
@@ -620,7 +681,7 @@ mod tests {
             let mut completion = Box::pin(ticket.wait());
             // Force admission to interrupt a pending transport handshake. The
             // poll future must remain pinned rather than being cancelled.
-            while submission_probe.capacity() != submission_probe.max_capacity() { tokio::task::yield_now().await; }
+            while submission_probe.capacity() != submission_probe.max_capacity() { task::yield_now().await; }
             let _ = release_connack_tx.send(());
             if let Err(error) = seen_rx.await {
                 cancel.cancel();
@@ -687,12 +748,11 @@ mod tests {
             ))
             .capacity(10)
             .try_build()?;
-            let (outbound_tx, outbound) = mpsc::channel(
-                crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-            );
+            let (outbound_tx, outbound) =
+                mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
-                ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                ByteBudget::try_new(64 * 1024 * 1024)?,
                 outbound_tx,
             )?);
             let mut session = ThingsBoardSession {
@@ -751,7 +811,7 @@ mod tests {
                         max_payload_bytes: 8192,
                     })
                     .await,
-                Err(ng_gateway_sdk::error::NorthwardError::NotConnected)
+                Err(NorthwardError::NotConnected)
             ));
             TestResult::Ok(())
         })
@@ -779,8 +839,7 @@ mod tests {
                     let offset = 2 + topic_len;
                     assert_eq!(&body[2..offset], b"v1/gateway/telemetry");
                     let payload_offset = offset + if qos == 0 { 0 } else { 2 };
-                    let payload: serde_json::Value =
-                        serde_json::from_slice(&body[payload_offset..])?;
+                    let payload: Value = serde_json::from_slice(&body[payload_offset..])?;
                     assert!(payload["native-device"].is_array());
                     if qos == 2 {
                         let id = [body[offset], body[offset + 1]];
@@ -815,12 +874,11 @@ mod tests {
                 ))
                 .capacity(1)
                 .try_build()?;
-                let (outbound_tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (outbound_tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
-                    ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                    ByteBudget::try_new(64 * 1024 * 1024)?,
                     outbound_tx,
                 )?);
                 let mut session = ThingsBoardSession {
@@ -862,8 +920,8 @@ mod tests {
                 let mut completion = Box::pin(ticket.wait());
                 if qos == 2 {
                     assert!(matches!(
-                        handle.reserve_slot(crate::handle::DeliveryLane::Data),
-                        Err(ng_gateway_sdk::error::NorthwardError::QueueFull)
+                        handle.reserve_slot(DeliveryLane::Data),
+                        Err(NorthwardError::QueueFull)
                     ));
                     assert!(timeout(Duration::from_millis(20), &mut completion)
                         .await
@@ -892,7 +950,7 @@ mod tests {
     /// Keep a payload witness in the real native publish, independently of its waiter.
     struct NativePayloadWitness {
         bytes: Vec<u8>,
-        released: Arc<std::sync::atomic::AtomicBool>,
+        released: Arc<AtomicBool>,
     }
 
     impl AsRef<[u8]> for NativePayloadWitness {
@@ -903,8 +961,7 @@ mod tests {
 
     impl Drop for NativePayloadWitness {
         fn drop(&mut self) {
-            self.released
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.released.store(true, Ordering::Release);
         }
     }
 
@@ -944,12 +1001,11 @@ mod tests {
                 ))
                 .capacity(1)
                 .try_build()?;
-                let (outbound_tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (outbound_tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
-                    ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                    ByteBudget::try_new(64 * 1024 * 1024)?,
                     outbound_tx.clone(),
                 )?);
                 let mut session = ThingsBoardSession {
@@ -969,17 +1025,17 @@ mod tests {
                     let cancel = cancel.clone();
                     async move { session.run_delivery_loop(cancel).await }
                 });
-                let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let released = Arc::new(AtomicBool::new(false));
                 let id = Uuid::new_v4();
-                let (ticket, completion) = ng_gateway_sdk::delivery::DeliveryTicket::pair(id);
+                let (ticket, completion) = DeliveryTicket::pair(id);
                 outbound_tx
-                    .send(crate::handle::OutboundDelivery {
+                    .send(OutboundDelivery {
                         delivery_id: id,
-                        lane: crate::handle::DeliveryLane::Data,
-                        slot: handle.reserve_slot(crate::handle::DeliveryLane::Data)?,
-                        messages: std::collections::VecDeque::from([crate::handle::MqttPublish {
+                        lane: DeliveryLane::Data,
+                        slot: handle.reserve_slot(DeliveryLane::Data)?,
+                        messages: VecDeque::from([MqttPublish {
                             topic: "owned-payload".into(),
-                            payload: bytes::Bytes::from_owner(NativePayloadWitness {
+                            payload: Bytes::from_owner(NativePayloadWitness {
                                 bytes: b"retained".to_vec(),
                                 released: Arc::clone(&released),
                             }),
@@ -995,22 +1051,22 @@ mod tests {
                     })
                     .await?;
                 seen_rx.await?;
-                assert!(!released.load(std::sync::atomic::Ordering::Acquire));
+                assert!(!released.load(Ordering::Acquire));
                 if drop_waiter {
                     drop(ticket);
-                    tokio::task::yield_now().await;
-                    assert!(!released.load(std::sync::atomic::Ordering::Acquire));
+                    task::yield_now().await;
+                    assert!(!released.load(Ordering::Acquire));
                     cancel.cancel();
                 } else {
                     assert_eq!(ticket.wait().await, Err(DeliveryError::TimedOut));
-                    assert!(released.load(std::sync::atomic::Ordering::Acquire));
+                    assert!(released.load(Ordering::Acquire));
                 }
                 let outcome = runner.await??;
                 assert!(matches!(
                     (drop_waiter, outcome),
                     (true, RunOutcome::Disconnected) | (false, RunOutcome::ReconnectRequested(_))
                 ));
-                assert!(released.load(std::sync::atomic::Ordering::Acquire));
+                assert!(released.load(Ordering::Acquire));
                 assert!(outbound_tx.is_closed());
                 drop(handle);
                 peer.await??;
@@ -1062,7 +1118,7 @@ mod tests {
                         ..CommunicationConfig::default()
                     },
                 });
-                let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                let original = ByteBudget::try_new(64 * 1024 * 1024)?;
                 let baseline = original.used_bytes();
                 let (client, events) = AsyncClient::builder(MqttOptions::new(
                     "original-budget",
@@ -1070,9 +1126,8 @@ mod tests {
                 ))
                 .capacity(1)
                 .try_build()?;
-                let (outbound_tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (outbound_tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
                     original.clone(),
@@ -1126,7 +1181,7 @@ mod tests {
                 );
                 if drop_waiter {
                     drop(ticket);
-                    tokio::task::yield_now().await;
+                    task::yield_now().await;
                     assert_eq!(original.used_bytes(), held);
                 } else if acknowledge {
                     let mut completion = Box::pin(ticket.wait());
@@ -1194,7 +1249,7 @@ mod tests {
                     assert_eq!(kind >> 4, 3);
                     let end = 2 + usize::from(u16::from_be_bytes([reply[0], reply[1]]));
                     assert_eq!(&reply[2..end], b"v1/devices/me/rpc/response/77");
-                    let body: serde_json::Value = serde_json::from_slice(&reply[end + 2..])?;
+                    let body: Value = serde_json::from_slice(&reply[end + 2..])?;
                     assert_eq!(
                         body,
                         serde_json::json!({"operationId":"synthetic-reply","state":"unknown"})
@@ -1224,28 +1279,27 @@ mod tests {
                     ..CommunicationConfig::default()
                 },
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identity = ClientIdentities::default()
                 .resolve(
                     &original,
                     &config.connection,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &MemoryStore::shared(),
                 )
                 .await?;
-            let (client, events) = crate::mqtt::connect_mqtt_client(
+            let (client, events) = mqtt::connect_mqtt_client(
                 &config,
-                &crate::provision::ProvisionCredentials::None,
+                &ProvisionCredentials::None,
                 &identity,
                 &identity
                     .preparation
                     .prepare(config.transport_input(true)?)
                     .await?,
             )?;
-            let (outbound_tx, outbound) = mpsc::channel(
-                crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-            );
+            let (outbound_tx, outbound) =
+                mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
                 original.clone(),
@@ -1291,29 +1345,27 @@ mod tests {
             assert!(held > baseline);
             assert!(matches!(
                 handle.submit_delivery(request(Arc::clone(&data))).await,
-                Err(ng_gateway_sdk::error::NorthwardError::QueueFull)
+                Err(NorthwardError::QueueFull)
             ));
             assert_eq!(
                 original.used_bytes(),
                 held,
                 "ordinary refusal must precede encoding"
             );
-            let response = Arc::new(NorthwardData::RpcResponse(
-                ng_gateway_sdk::northward::model::ClientRpcResponse::success(
-                    "77".into(),
-                    ng_gateway_sdk::northward::types::TargetType::Gateway,
-                    0,
-                    None,
-                    serde_json::json!({"operationId":"synthetic-reply","state":"unknown"}),
-                ),
-            ));
+            let response = Arc::new(NorthwardData::RpcResponse(ClientRpcResponse::success(
+                "77".into(),
+                TargetType::Gateway,
+                0,
+                None,
+                serde_json::json!({"operationId":"synthetic-reply","state":"unknown"}),
+            )));
             let first = handle
                 .submit_delivery(request(Arc::clone(&response)))
                 .await?;
             reply_seen_rx.await?;
             assert!(matches!(
                 handle.submit_delivery(request(Arc::clone(&response))).await,
-                Err(ng_gateway_sdk::error::NorthwardError::QueueFull)
+                Err(NorthwardError::QueueFull)
             ));
             let _ = reply_ack_tx.send(());
             assert_eq!(
@@ -1323,22 +1375,20 @@ mod tests {
             let second = handle.submit_delivery(request(response)).await?;
             second_seen_rx.await?;
             assert!(matches!(
-                handle.reserve_slot(crate::handle::DeliveryLane::Data),
-                Err(ng_gateway_sdk::error::NorthwardError::QueueFull)
+                handle.reserve_slot(DeliveryLane::Data),
+                Err(NorthwardError::QueueFull)
             ));
             let _ = second_ack_tx.send(());
             second.wait().await?;
             let _ = data_ack_tx.send(());
             timeout(Duration::from_secs(1), async {
                 loop {
-                    match handle.reserve_slot(crate::handle::DeliveryLane::Data) {
+                    match handle.reserve_slot(DeliveryLane::Data) {
                         Ok(slot) => {
                             drop(slot);
                             break TestResult::Ok(());
                         }
-                        Err(ng_gateway_sdk::error::NorthwardError::QueueFull) => {
-                            tokio::task::yield_now().await
-                        }
+                        Err(NorthwardError::QueueFull) => task::yield_now().await,
                         Err(error) => break Err(error.into()),
                     }
                 }
@@ -1349,8 +1399,8 @@ mod tests {
             peer.await??;
             assert_eq!(original.used_bytes(), baseline);
             assert!(matches!(
-                handle.reserve_slot(crate::handle::DeliveryLane::Reply),
-                Err(ng_gateway_sdk::error::NorthwardError::NotConnected)
+                handle.reserve_slot(DeliveryLane::Reply),
+                Err(NorthwardError::NotConnected)
             ));
             TestResult::Ok(())
         })
@@ -1391,19 +1441,19 @@ mod tests {
                     ..CommunicationConfig::default()
                 },
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identity = ClientIdentities::default()
                 .resolve(
                     &original,
                     &config.connection,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &MemoryStore::shared(),
                 )
                 .await?;
-            let (client, events) = crate::mqtt::connect_mqtt_client(
+            let (client, events) = mqtt::connect_mqtt_client(
                 &config,
-                &crate::provision::ProvisionCredentials::None,
+                &ProvisionCredentials::None,
                 &identity,
                 &identity
                     .preparation
@@ -1411,7 +1461,7 @@ mod tests {
                     .await?,
             )?;
             let router = Arc::new(MessageRouter::default());
-            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called = Arc::new(AtomicUsize::new(0));
             let handler_called = Arc::clone(&called);
             router
                 .register(
@@ -1419,15 +1469,14 @@ mod tests {
                     Arc::new(move |_, topic, payload| {
                         assert_eq!(topic, "ok");
                         assert_eq!(payload, b"x");
-                        handler_called.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        handler_called.fetch_add(1, Ordering::AcqRel);
                         accepted.notify_one();
                         Box::pin(async { Ok(()) })
                     }),
                 )
                 .await;
-            let (tx, outbound) = mpsc::channel(
-                crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-            );
+            let (tx, outbound) =
+                mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
                 original.clone(),
@@ -1447,14 +1496,14 @@ mod tests {
             };
             assert!(matches!(
                 session.run_delivery_loop(CancellationToken::new()).await,
-                Err(ng_gateway_sdk::error::NorthwardError::MqttError { .. })
+                Err(NorthwardError::MqttError { .. })
             ));
             peer.await??;
-            assert_eq!(called.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert_eq!(called.load(Ordering::Acquire), 1);
             assert_eq!(original.used_bytes(), baseline);
             assert!(matches!(
-                handle.reserve_slot(crate::handle::DeliveryLane::Reply),
-                Err(ng_gateway_sdk::error::NorthwardError::NotConnected)
+                handle.reserve_slot(DeliveryLane::Reply),
+                Err(NorthwardError::NotConnected)
             ));
             Ok::<(), Box<dyn Error + Send + Sync>>(())
         })
@@ -1476,20 +1525,20 @@ mod tests {
             },
             communication: CommunicationConfig::default(),
         });
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
-        let other = ng_gateway_sdk::admission::ByteBudget::try_new(original.limit())?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let other = ByteBudget::try_new(original.limit())?;
         let baseline = original.used_bytes();
         let identity = ClientIdentities::default()
             .resolve(
                 &original,
                 &config.connection,
-                &crate::provision::ProvisionCredentials::None,
+                &ProvisionCredentials::None,
                 &MemoryStore::shared(),
             )
             .await?;
-        let (client, events) = crate::mqtt::connect_mqtt_client(
+        let (client, events) = mqtt::connect_mqtt_client(
             &config,
-            &crate::provision::ProvisionCredentials::None,
+            &ProvisionCredentials::None,
             &identity,
             &identity
                 .preparation
@@ -1505,9 +1554,8 @@ mod tests {
             events.mqtt_options.read_batch_size(),
             events.mqtt_options.max_request_batch(),
         );
-        let (tx, outbound) = mpsc::channel(
-            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-        );
+        let (tx, outbound) =
+            mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
         let handle = Arc::new(ThingsBoardHandle::new(
             Arc::clone(&config),
             original.clone(),
@@ -1527,7 +1575,7 @@ mod tests {
         };
         assert!(matches!(
             session.run_delivery_loop(CancellationToken::new()).await,
-            Err(ng_gateway_sdk::error::NorthwardError::MemoryAdmission { .. })
+            Err(NorthwardError::MemoryAdmission { .. })
         ));
         assert!(session.io_capacity.is_none());
         assert_eq!(original.used_bytes(), original.limit());
@@ -1562,7 +1610,7 @@ mod tests {
                 options.max_request_batch()
             )
         );
-        ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut session).await?;
+        Session::shutdown(&mut session).await?;
         assert_eq!(original.used_bytes(), baseline);
         assert!(timeout(Duration::from_millis(30), listener.accept())
             .await
@@ -1581,7 +1629,7 @@ mod tests {
                 let (kind, _) = read_packet(&mut stream).await?;
                 assert_eq!(kind >> 4, 1);
                 stream.write_all(&[0x20, 2, 0, 0, 0x30]).await?;
-                tokio::task::yield_now().await;
+                task::yield_now().await;
                 // Complete frame one, followed immediately by frame two.
                 stream
                     .write_all(&[4, 0, 1, b'x', b'1', 0x30, 4, 0, 1, b'x', b'2'])
@@ -1597,19 +1645,19 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identity = ClientIdentities::default()
                 .resolve(
                     &original,
                     &config.connection,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &MemoryStore::shared(),
                 )
                 .await?;
-            let (client, events) = crate::mqtt::connect_mqtt_client(
+            let (client, events) = mqtt::connect_mqtt_client(
                 &config,
-                &crate::provision::ProvisionCredentials::None,
+                &ProvisionCredentials::None,
                 &identity,
                 &identity
                     .preparation
@@ -1630,16 +1678,15 @@ mod tests {
                         Box::pin(async move {
                             tx.send(context)
                                 .await
-                                .map_err(|_| ng_gateway_sdk::error::NorthwardError::NotConnected)?;
+                                .map_err(|_| NorthwardError::NotConnected)?;
                             blocked.cancelled().await;
                             Ok(())
                         })
                     }),
                 )
                 .await;
-            let (tx, outbound) = mpsc::channel(
-                crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-            );
+            let (tx, outbound) =
+                mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
                 original.clone(),
@@ -1775,19 +1822,19 @@ mod tests {
                         ..CommunicationConfig::default()
                     },
                 });
-                let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                let original = ByteBudget::try_new(64 * 1024 * 1024)?;
                 let baseline = original.used_bytes();
                 let identity = ClientIdentities::default()
                     .resolve(
                         &original,
                         &config.connection,
-                        &crate::provision::ProvisionCredentials::None,
+                        &ProvisionCredentials::None,
                         &MemoryStore::shared(),
                     )
                     .await?;
-                let (client, events) = crate::mqtt::connect_mqtt_client(
+                let (client, events) = mqtt::connect_mqtt_client(
                     &config,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &identity,
                     &identity
                         .preparation
@@ -1795,11 +1842,11 @@ mod tests {
                         .await?,
                 )?;
                 let router = Arc::new(MessageRouter::default());
-                let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let ready = Arc::new(AtomicUsize::new(0));
                 let ready_callback = Arc::clone(&ready);
                 router
                     .set_connection_handler(Arc::new(move || {
-                        ready_callback.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        ready_callback.fetch_add(1, Ordering::AcqRel);
                         Box::pin(async { Ok(()) })
                     }))
                     .await;
@@ -1812,14 +1859,13 @@ mod tests {
                             assert_eq!(payload, b"z");
                             let result = message_tx
                                 .try_send(())
-                                .map_err(|_| ng_gateway_sdk::error::NorthwardError::QueueFull);
+                                .map_err(|_| NorthwardError::QueueFull);
                             Box::pin(async move { result })
                         }),
                     )
                     .await;
-                let (tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
                     original.clone(),
@@ -1850,7 +1896,7 @@ mod tests {
                     !initializing.is_finished(),
                     "Ready must wait for the tracked SUBACK"
                 );
-                assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 0);
+                assert_eq!(ready.load(Ordering::Acquire), 0);
                 assert!(
                     message_rx.try_recv().is_err(),
                     "pre-Ready messages are retained without dispatch"
@@ -1863,7 +1909,7 @@ mod tests {
                 let (mut session, result) = initializing.await?;
                 if action == 0 {
                     result?;
-                    assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 1);
+                    assert_eq!(ready.load(Ordering::Acquire), 1);
                     let runner = tokio::spawn({
                         let cancel = cancel.clone();
                         async move { session.run_delivery_loop(cancel).await }
@@ -1876,13 +1922,10 @@ mod tests {
                 } else {
                     assert!(result.is_err());
                     if action == 3 {
-                        assert!(matches!(
-                            result,
-                            Err(ng_gateway_sdk::error::NorthwardError::QueueFull)
-                        ));
+                        assert!(matches!(result, Err(NorthwardError::QueueFull)));
                     }
-                    assert_eq!(ready.load(std::sync::atomic::Ordering::Acquire), 0);
-                    ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut session).await?;
+                    assert_eq!(ready.load(Ordering::Acquire), 0);
+                    Session::shutdown(&mut session).await?;
                     assert!(message_rx.try_recv().is_err());
                 }
                 peer.await??;
@@ -1911,7 +1954,7 @@ mod tests {
                     let (kind, body) = read_packet(&mut stream).await?;
                     assert_eq!(kind >> 4, 1);
                     let length = usize::from(u16::from_be_bytes([body[10], body[11]]));
-                    ids.push(std::str::from_utf8(&body[12..12 + length])?.to_owned());
+                    ids.push(str::from_utf8(&body[12..12 + length])?.to_owned());
                     stream.write_all(&[0x20, 2, 0, 0]).await?;
                     let (kind, subscribe) = read_packet(&mut stream).await?;
                     assert_eq!(kind >> 4, 8);
@@ -1930,29 +1973,28 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             for _ in 0..2 {
                 let identity = ClientIdentities::default()
                     .resolve(
                         &original,
                         &config.connection,
-                        &crate::provision::ProvisionCredentials::None,
+                        &ProvisionCredentials::None,
                         &MemoryStore::shared(),
                     )
                     .await?;
-                let (client, events) = crate::mqtt::connect_mqtt_client(
+                let (client, events) = mqtt::connect_mqtt_client(
                     &config,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &identity,
                     &identity
                         .preparation
                         .prepare(config.transport_input(true)?)
                         .await?,
                 )?;
-                let (tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
                     original.clone(),
@@ -1971,7 +2013,7 @@ mod tests {
                     io_capacity: None,
                 };
                 session.initialize(&CancellationToken::new()).await?;
-                ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut session).await?;
+                Session::shutdown(&mut session).await?;
                 assert_eq!(original.used_bytes(), baseline);
             }
             let ids = peer.await??;
@@ -1999,7 +2041,7 @@ mod tests {
                     let (kind, body) = read_packet(&mut stream).await?;
                     assert_eq!(kind >> 4, 1);
                     let length = usize::from(u16::from_be_bytes([body[10], body[11]]));
-                    ids.push(std::str::from_utf8(&body[12..12 + length])?.to_owned());
+                    ids.push(str::from_utf8(&body[12..12 + length])?.to_owned());
                     stream.write_all(&[0x20, 2, 0, 0]).await?;
                     let (kind, subscribe) = read_packet(&mut stream).await?;
                     assert_eq!(kind >> 4, 8);
@@ -2018,7 +2060,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let store = MemoryStore::shared();
             for _ in 0..2 {
@@ -2026,22 +2068,21 @@ mod tests {
                     .resolve(
                         &original,
                         &config.connection,
-                        &crate::provision::ProvisionCredentials::None,
+                        &ProvisionCredentials::None,
                         &store,
                     )
                     .await?;
-                let (client, events) = crate::mqtt::connect_mqtt_client(
+                let (client, events) = mqtt::connect_mqtt_client(
                     &config,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &identity,
                     &identity
                         .preparation
                         .prepare(config.transport_input(true)?)
                         .await?,
                 )?;
-                let (tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
                     original.clone(),
@@ -2060,7 +2101,7 @@ mod tests {
                     io_capacity: None,
                 };
                 session.initialize(&CancellationToken::new()).await?;
-                ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut session).await?;
+                Session::shutdown(&mut session).await?;
                 assert_eq!(original.used_bytes(), baseline);
             }
             let ids = peer.await??;
@@ -2146,11 +2187,11 @@ mod tests {
                     ..CommunicationConfig::default()
                 },
             });
-            let mut original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let mut original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let mut identities = ClientIdentities::default();
             let store = MemoryStore::shared();
-            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let called = Arc::new(AtomicUsize::new(0));
             let router = Arc::new(MessageRouter::default());
             let count = Arc::clone(&called);
             router
@@ -2159,7 +2200,7 @@ mod tests {
                     Arc::new(move |_, topic, payload| {
                         assert_eq!(topic, "x");
                         assert_eq!(payload, b"z");
-                        if count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                        if count.fetch_add(1, Ordering::AcqRel) == 0 {
                             first_routed.notify_one();
                         }
                         Box::pin(async { Ok(()) })
@@ -2169,28 +2210,27 @@ mod tests {
             for attempt in 0..2 {
                 if recreate && attempt == 1 {
                     identities = ClientIdentities::default();
-                    original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                    original = ByteBudget::try_new(64 * 1024 * 1024)?;
                 }
                 let identity = identities
                     .resolve(
                         &original,
                         &config.connection,
-                        &crate::provision::ProvisionCredentials::None,
+                        &ProvisionCredentials::None,
                         &store,
                     )
                     .await?;
-                let (client, events) = crate::mqtt::connect_mqtt_client(
+                let (client, events) = mqtt::connect_mqtt_client(
                     &config,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     &identity,
                     &identity
                         .preparation
                         .prepare(config.transport_input(true)?)
                         .await?,
                 )?;
-                let (tx, outbound) = mpsc::channel(
-                    crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                );
+                let (tx, outbound) =
+                    mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
                     original.clone(),
@@ -2212,9 +2252,9 @@ mod tests {
                 if attempt == 0 {
                     assert!(matches!(
                         session.run_delivery_loop(CancellationToken::new()).await,
-                        Err(ng_gateway_sdk::error::NorthwardError::MqttError { .. })
+                        Err(NorthwardError::MqttError { .. })
                     ));
-                    assert_eq!(called.load(std::sync::atomic::Ordering::Acquire), 1);
+                    assert_eq!(called.load(Ordering::Acquire), 1);
                     assert_eq!(original.used_bytes(), baseline);
                 } else {
                     let cancel = CancellationToken::new();
@@ -2224,7 +2264,7 @@ mod tests {
                     });
                     second_exchange_rx.await?;
                     // The protocol exchange is complete; allow actual route tasks to run.
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    tokio_time::sleep(Duration::from_millis(30)).await;
                     let _ = stop_peer_tx.send(());
                     cancel.cancel();
                     runner.await??;
@@ -2234,7 +2274,7 @@ mod tests {
             peer.await??;
             assert_eq!(original.used_bytes(), baseline);
             assert_eq!(
-                called.load(std::sync::atomic::Ordering::Acquire),
+                called.load(Ordering::Acquire),
                 1,
                 "persistent QoS2 duplicate must not become a second application delivery"
             );
@@ -2316,7 +2356,7 @@ mod tests {
                         ..CommunicationConfig::default()
                     },
                 });
-                let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                let original = ByteBudget::try_new(64 * 1024 * 1024)?;
                 let baseline = original.used_bytes();
                 let identities = ClientIdentities::default();
                 let store = MemoryStore::shared();
@@ -2327,22 +2367,21 @@ mod tests {
                         .resolve(
                             &original,
                             &config.connection,
-                            &crate::provision::ProvisionCredentials::None,
+                            &ProvisionCredentials::None,
                             &store,
                         )
                         .await?;
-                    let (client, events) = crate::mqtt::connect_mqtt_client(
+                    let (client, events) = mqtt::connect_mqtt_client(
                         &config,
-                        &crate::provision::ProvisionCredentials::None,
+                        &ProvisionCredentials::None,
                         &identity,
                         &identity
                             .preparation
                             .prepare(config.transport_input(true)?)
                             .await?,
                     )?;
-                    let (tx, outbound) = mpsc::channel(
-                        crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-                    );
+                    let (tx, outbound) =
+                        mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
                     let handle = Arc::new(ThingsBoardHandle::new(
                         Arc::clone(&config),
                         original.clone(),
@@ -2428,30 +2467,29 @@ mod tests {
     impl ThingsBoardSession {
         async fn managed_fixture(
             config: Arc<ThingsBoardPluginConfig>,
-            original: &ng_gateway_sdk::admission::ByteBudget,
+            original: &ByteBudget,
             identities: &ClientIdentities,
-            store: &Arc<dyn ng_gateway_sdk::northward::extension::ExtensionStore>,
+            store: &Arc<dyn ExtensionStore>,
         ) -> TestResult<Self> {
             let identity = identities
                 .resolve(
                     original,
                     &config.connection,
-                    &crate::provision::ProvisionCredentials::None,
+                    &ProvisionCredentials::None,
                     store,
                 )
                 .await?;
-            let (client, events) = crate::mqtt::connect_mqtt_client(
+            let (client, events) = mqtt::connect_mqtt_client(
                 &config,
-                &crate::provision::ProvisionCredentials::None,
+                &ProvisionCredentials::None,
                 &identity,
                 &identity
                     .preparation
                     .prepare(config.transport_input(true)?)
                     .await?,
             )?;
-            let (tx, outbound) = mpsc::channel(
-                crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-            );
+            let (tx, outbound) =
+                mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
                 original.clone(),
@@ -2495,7 +2533,7 @@ mod tests {
                 stream.write_all(&[0x20,2,0,0]).await?;
                 let (kind,sub)=read_packet(&mut stream).await?;assert_eq!(kind>>4,8);
                 stream.write_all(&[0x90,6,sub[0],sub[1],1,1,1,1]).await?;
-                let (kind,old)=read_packet(&mut stream).await?;assert_eq!(kind>>4,3);
+                let (kind,old)=read_packet(&mut stream).await?;assert_eq!(kind>>4,3);assert_eq!(kind & 8,0,"the first publish is new on the wire");
                 let end=2+usize::from(u16::from_be_bytes([old[0],old[1]]));let old_id=[old[end],old[end+1]];
                 if qos==2 {
                     stream.write_all(&[0x50,2,old_id[0],old_id[1]]).await?;
@@ -2514,7 +2552,7 @@ mod tests {
                             let end=2+usize::from(u16::from_be_bytes([body[0],body[1]]));
                             let id=[body[end],body[end+1]];
                             if &body[2..end]==b"v1/gateway/telemetry" {
-                                assert_eq!(qos,1);assert_eq!(body,old,"recovery must preserve the exact original topic/payload/id and not admit new data yet");replayed=true;
+                                assert_eq!(qos,1);assert_ne!(kind & 8,0,"the original pending publish is a retransmission");assert_eq!(body,old,"recovery must preserve the exact original topic/payload/id and not admit new data yet");replayed=true;
                             } else {
                                 assert_eq!(&body[2..end],b"v1/devices/me/rpc/response/77");assert_ne!(id,old_id);
                                 if qos==1 {stream.write_all(&[0x40,2,id[0],id[1]]).await?;replied=true;}
@@ -2545,7 +2583,7 @@ mod tests {
                 assert_eq!(stream.read(&mut [0;1]).await?,0);TestResult::Ok(())
             });
             let config=Arc::new(ThingsBoardPluginConfig {connection:ConnectionConfig::None {host:"127.0.0.1".into(),port:address.port(),client_id:Some("outgoing-recovery".into())},communication:CommunicationConfig {qos,clean_session:false,publish_inflight_capacity:1,reply_queue_capacity:1,outbound_queue_capacity:1,..CommunicationConfig::default()}});
-            let original=ng_gateway_sdk::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();
+            let original=ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();
             let identities=ClientIdentities::default();let store=MemoryStore::shared();
             let telemetry=|value|Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("value"),NGValue::Boolean(value),Utc::now())])));
             let request=|data: Arc<NorthwardData>|DeliveryRequest {delivery_id:Uuid::new_v4(),data:data.into(),deadline:Instant::now()+Duration::from_secs(5),max_payload_bytes:8192};
@@ -2557,14 +2595,14 @@ mod tests {
             assert_eq!(original.used_bytes(),baseline);
             let lost_owner=ClientIdentities::default();
             let mut denied=ThingsBoardSession::managed_fixture(Arc::clone(&config),&original,&lost_owner,&store).await?;
-            assert!(matches!(denied.initialize(&CancellationToken::new()).await,Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {..})),"a new owner must not mint a fresh deadline for saved outgoing work");
-            ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut denied).await?;
+            assert!(matches!(denied.initialize(&CancellationToken::new()).await,Err(NorthwardError::ConfigurationError {..})),"a new owner must not mint a fresh deadline for saved outgoing work");
+            Session::shutdown(&mut denied).await?;
             assert_eq!(original.used_bytes(),baseline);
             let mut second=ThingsBoardSession::managed_fixture(Arc::clone(&config),&original,&identities,&store).await?;
             second.initialize(&CancellationToken::new()).await?;let handle=Arc::clone(&second.handle);let cancel=CancellationToken::new();
             let runner=tokio::spawn({let cancel=cancel.clone();async move {second.run_delivery_loop(cancel).await}});
             let data=handle.submit_delivery(request(telemetry(true))).await?;
-            let reply=handle.submit_delivery(request(Arc::new(NorthwardData::RpcResponse(ng_gateway_sdk::northward::model::ClientRpcResponse::success("77".into(),ng_gateway_sdk::northward::types::TargetType::Gateway,0,None,serde_json::json!({"state":"synthetic"})))))).await?;
+            let reply=handle.submit_delivery(request(Arc::new(NorthwardData::RpcResponse(ClientRpcResponse::success("77".into(),TargetType::Gateway,0,None,serde_json::json!({"state":"synthetic"})))))).await?;
             assert_eq!(reply.wait().await?.confirmation,DeliveryConfirmation::BrokerAcknowledged);
             let mut data=Box::pin(data.wait());assert!(timeout(Duration::from_millis(20),&mut data).await.is_err());
             let _=release_old_tx.send(());new_seen_rx.await?;
@@ -2592,12 +2630,12 @@ mod tests {
                 assert_eq!(stream.read(&mut [0;1]).await?,0);TestResult::Ok(())
             });
             let config=Arc::new(ThingsBoardPluginConfig {connection:ConnectionConfig::None {host:"127.0.0.1".into(),port:address.port(),client_id:Some("subscription-recovery".into())},communication:CommunicationConfig::default()});
-            let original=ng_gateway_sdk::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let store=MemoryStore::shared();
+            let original=ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let store=MemoryStore::shared();
             let mut first=ThingsBoardSession::managed_fixture(Arc::clone(&config),&original,&identities,&store).await?;
-            assert!(first.initialize(&CancellationToken::new()).await.is_err());ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut first).await?;
+            assert!(first.initialize(&CancellationToken::new()).await.is_err());Session::shutdown(&mut first).await?;
             assert_eq!(original.used_bytes(),baseline);
             let mut second=ThingsBoardSession::managed_fixture(config,&original,&identities,&store).await?;
-            second.initialize(&CancellationToken::new()).await?;ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut second).await?;
+            second.initialize(&CancellationToken::new()).await?;Session::shutdown(&mut second).await?;
             peer.await??;assert_eq!(original.used_bytes(),baseline);Ok::<(),Box<dyn Error+Send+Sync>>(())
         }).await??;
         Ok(())
@@ -2632,7 +2670,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identities = ClientIdentities::default();
             let store = MemoryStore::shared();
@@ -2680,12 +2718,12 @@ mod tests {
             .await?;
             assert!(matches!(
                 denied.initialize(&CancellationToken::new()).await,
-                Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError { .. })
+                Err(NorthwardError::ConfigurationError { .. })
             ));
             assert!(timeout(Duration::from_millis(20), listener.accept())
                 .await
                 .is_err());
-            ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut denied).await?;
+            Session::shutdown(&mut denied).await?;
             assert_eq!(original.used_bytes(), baseline);
             let reset_peer = tokio::spawn({
                 let listener = Arc::clone(&listener);
@@ -2713,7 +2751,7 @@ mod tests {
             )
             .await?;
             reset.initialize(&CancellationToken::new()).await?;
-            ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut reset).await?;
+            Session::shutdown(&mut reset).await?;
             reset_peer.await??;
             assert_eq!(original.used_bytes(), baseline);
             Ok::<(), Box<dyn Error + Send + Sync>>(())
@@ -2751,7 +2789,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identities = ClientIdentities::default();
             let store = MemoryStore::shared();
@@ -2770,14 +2808,14 @@ mod tests {
                     .ok_or("missing native owner")?
                     .poll()
                     .await?,
-                rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))
+                Event::Incoming(Packet::ConnAck(_))
             ));
-            ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut first).await?;
+            Session::shutdown(&mut first).await?;
             assert_eq!(original.used_bytes(), baseline);
             let mut second =
                 ThingsBoardSession::managed_fixture(config, &original, &identities, &store).await?;
             second.initialize(&CancellationToken::new()).await?;
-            ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut second).await?;
+            Session::shutdown(&mut second).await?;
             peer.await??;
             assert_eq!(original.used_bytes(), baseline);
             Ok::<(), Box<dyn Error + Send + Sync>>(())
@@ -2798,16 +2836,16 @@ mod tests {
                 TestResult::Ok(())
             });
             let config=Arc::new(ThingsBoardPluginConfig {connection:ConnectionConfig::None {host:"127.0.0.1".into(),port:address.port(),client_id:Some("qos0-expiry".into())},communication:CommunicationConfig {qos:0,..CommunicationConfig::default()}});
-            let original=ng_gateway_sdk::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let backend=Arc::new(MemoryStore::default());
-            let store=Arc::clone(&backend) as Arc<dyn ng_gateway_sdk::northward::extension::ExtensionStore>;
+            let original=ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let backend=Arc::new(MemoryStore::default());
+            let store=Arc::clone(&backend) as Arc<dyn ExtensionStore>;
             let mut session=ThingsBoardSession::managed_fixture(config,&original,&identities,&store).await?;
             session.initialize(&CancellationToken::new()).await?;let handle=Arc::clone(&session.handle);
             backend.stall_next_write(150);
             let runner=tokio::spawn(async move {session.run_delivery_loop(CancellationToken::new()).await});
             let ticket=handle.submit_delivery(DeliveryRequest {delivery_id:Uuid::new_v4(),data:Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("late"),NGValue::Boolean(true),Utc::now())]))).into(),deadline:Instant::now()+Duration::from_millis(50),max_payload_bytes:8192}).await?;
             assert_eq!(ticket.wait().await,Err(DeliveryError::TimedOut));let outcome=runner.await?;
-            assert!(matches!(outcome,Err(ng_gateway_sdk::error::NorthwardError::MqttError {..})|Ok(RunOutcome::ReconnectRequested(_))));
-            assert_eq!(backend.stall_next_ms.load(std::sync::atomic::Ordering::Acquire),0,"the planned checkpoint completion stall must occur");
+            assert!(matches!(outcome,Err(NorthwardError::MqttError {..})|Ok(RunOutcome::ReconnectRequested(_))));
+            assert_eq!(backend.stall_next_ms.load(Ordering::Acquire),0,"the planned checkpoint completion stall must occur");
             peer.await??;assert_eq!(original.used_bytes(),baseline);Ok::<(),Box<dyn Error+Send+Sync>>(())
         }).await??;
         Ok(())

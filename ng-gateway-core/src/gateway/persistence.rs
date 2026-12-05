@@ -1,7 +1,7 @@
 //! Installed persistence dependencies consumed while preparing the gateway.
 
 use ng_gateway_domain::ports::{
-    app::{AppConfigurationStore, AppDeletionStore, AppQueueStore, AppReferenceReader},
+    app::{AppConfigurationStore, AppDeletionStore, AppQueueStore},
     app_sub::AppSubStore,
     authentication::AuthenticationStore,
     builtin_artifacts::BuiltinArtifactStore,
@@ -76,8 +76,6 @@ pub struct GatewayPersistence {
     pub quota_alarms: Arc<SqliteQuotaAlarms>,
     /// The journal used for admission-policy application and recovery.
     pub quota_changes: QuotaChanges,
-    /// Stored application references used during command validation.
-    pub app_references: Arc<dyn AppReferenceReader>,
     /// Historical control snapshots in the original receiving domain.
     pub control_history: Arc<SqliteControlHistoryReader>,
 }

@@ -15,6 +15,7 @@ use ng_gateway_sdk::{
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 /// S7 attempt session.
 pub struct S7Session {
@@ -22,7 +23,7 @@ pub struct S7Session {
     handle: Arc<S7Handle>,
     proto_session: Arc<Connection>,
     event_loop: Option<ConnectionTask>,
-    io_task: Option<tokio::task::JoinHandle<()>>,
+    io_task: Option<JoinHandle<()>>,
 }
 
 impl S7Session {

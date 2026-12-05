@@ -1,4 +1,5 @@
 //! Role management API endpoints
+use web::{Data, ServiceConfig};
 pub(super) mod receiver;
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
     },
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{
@@ -138,40 +139,25 @@ impl RoleCodePreflight {
 /// - PUT `/update`: Update role information
 /// - DELETE `/delete/{id}`: Delete role
 /// - POST `/change-status`: Change role status
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route(
-        "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
-    )
-    .route(
-        "/change-status",
-        web::put().to(crate::response::handler::RetainedHandler(change_status)),
-    )
-    .service(
-        web::resource("/{id}/permissions")
-            .app_data(limits.permissions)
-            .route(web::put().to(crate::response::handler::RetainedHandler(set_permissions))),
-    )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/detail/{id}",
+            web::get().to(handler::RetainedHandler(get_by_id)),
+        )
+        .route(
+            "/change-status",
+            web::put().to(handler::RetainedHandler(change_status)),
+        )
+        .service(
+            web::resource("/{id}/permissions")
+                .app_data(limits.permissions)
+                .route(web::put().to(handler::RetainedHandler(set_permissions))),
+        )
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
 /// Initialize RBAC rules for role module
@@ -260,7 +246,7 @@ pub(crate) async fn init_rbac_rules(
 ///   or appropriate error response
 async fn list(
     arrival: RequestArrival,
-    reads: web::Data<RoleReads>,
+    reads: Data<RoleReads>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<RoleInfo>>>>> {
     let input = arrival.fixed(())?.map(|()| RoleSelection::List);
     Ok(reads
@@ -288,7 +274,7 @@ async fn list(
 /// A `RolePageView` payload with the total encoded as an unsigned decimal string.
 async fn page(
     params: ValidatedQuery<RolePageRequest>,
-    reads: web::Data<RoleReads>,
+    reads: Data<RoleReads>,
 ) -> RequestInput<WebResult<WebResponse<RolePageView>>> {
     let parts = params.into_inner().into_parts();
     match page_query(parts.value, parts.retention.storage_credit()) {
@@ -336,7 +322,7 @@ pub(super) fn page_query(
 async fn get_by_id(
     params: ValidatedPath<PathId>,
     arrival: RequestArrival,
-    reads: web::Data<RoleReads>,
+    reads: Data<RoleReads>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<RoleInfo>>>> {
     let input = arrival
         .fixed(())?
@@ -363,8 +349,8 @@ async fn get_by_id(
 /// - Bad Request (400): When role data is invalid
 async fn create(
     role: ValidatedJson<NewRole>,
-    state: web::Data<ManagementServices>,
-    codes: web::Data<RoleCodePreflight>,
+    state: Data<ManagementServices>,
+    codes: Data<RoleCodePreflight>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = role.into_inner();
@@ -406,8 +392,8 @@ async fn create(
 /// - Not Found (404): When role is not found
 async fn update(
     role: ValidatedJson<UpdateRole>,
-    state: web::Data<ManagementServices>,
-    codes: web::Data<RoleCodePreflight>,
+    state: Data<ManagementServices>,
+    codes: Data<RoleCodePreflight>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = role.into_inner();
@@ -451,7 +437,7 @@ async fn update(
 /// - Not Found (404): When role is not found
 async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
@@ -484,7 +470,7 @@ async fn delete(
 /// - Not Found (404): When role is not found
 async fn change_status(
     req: ValidatedJson<ChangeRoleStatus>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = req.into_inner();
@@ -507,7 +493,7 @@ async fn change_status(
 async fn set_permissions(
     params: ValidatedPath<PathId>,
     permissions: RequestJson<Vec<RolePermission>>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = permissions.into_inner();

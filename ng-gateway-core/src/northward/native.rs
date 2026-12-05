@@ -1,7 +1,8 @@
 //! Original operation identities and configuration conversion for installed northern images.
 
 use super::latest_delivery::DeliveryFailure;
-use crate::native_operation::OperationScope;
+use crate::native_operation::{ComponentBackend, OperationScope};
+use bytes::Bytes;
 use ng_gateway_domain::error::{NGError, NGResult};
 use ng_gateway_native::{
     factory::{FactoryError, NativeFactory},
@@ -11,9 +12,8 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
-#[cfg(test)]
-use ng_gateway_sdk::{allocation::Shared as SdkShared, northward::Plugin};
 use ng_gateway_sdk::{
+    allocation::Shared as SdkShared,
     capability::{Context, Reply},
     delivery::{DeliveryError, DeliveryReceipt, DeliveryRequest},
     error::{NorthwardError, NorthwardResult},
@@ -24,43 +24,51 @@ use ng_gateway_sdk::{
         NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
         NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
+    northward::Plugin,
 };
 use serde_json::Value;
-use std::{io, time::Instant};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    str as std_str,
+    time::Instant,
+};
+use tokio::time;
 
 /// The issuing image is the sole production owner of the executable application.
 #[derive(Clone)]
-pub(super) enum AppInstance {
-    Native(Shared<NativeApp>),
-    #[cfg(test)]
-    Linked(SdkShared<dyn Plugin>),
-}
+pub(super) struct AppInstance(ComponentBackend<Shared<NativeApp>, SdkShared<dyn Plugin>>);
 
 impl AppInstance {
+    pub(super) fn fixture(plugin: SdkShared<dyn Plugin>) -> Self {
+        Self(ComponentBackend::Fixture(plugin))
+    }
+
+    pub(super) fn backend(&self) -> ComponentBackend<&Shared<NativeApp>, &SdkShared<dyn Plugin>> {
+        self.0.as_ref()
+    }
+
     pub(super) async fn start(&self) -> NorthwardResult<()> {
-        match self {
-            Self::Native(native) => native.lifecycle(LifecycleAction::Start).await,
-            #[cfg(test)]
-            Self::Linked(plugin) => plugin.start().await,
+        match self.backend() {
+            ComponentBackend::Native(native) => native.lifecycle(LifecycleAction::Start).await,
+            ComponentBackend::Fixture(plugin) => plugin.start().await,
         }
     }
 
     pub(super) async fn stop(&self) -> NorthwardResult<()> {
-        match self {
-            Self::Native(native) => native.lifecycle(LifecycleAction::Stop).await,
-            #[cfg(test)]
-            Self::Linked(plugin) => plugin.stop().await,
+        match self.backend() {
+            ComponentBackend::Native(native) => native.lifecycle(LifecycleAction::Stop).await,
+            ComponentBackend::Fixture(plugin) => plugin.stop().await,
         }
     }
 
     pub(super) async fn invoke_capability(
         &self,
         id: &str,
-        bytes: bytes::Bytes,
+        bytes: Bytes,
         context: Context,
     ) -> NorthwardResult<Reply> {
-        match self {
-            Self::Native(native) => {
+        match self.backend() {
+            ComponentBackend::Native(native) => {
                 let key = native.scope.key().map_err(operation_id_error)?;
                 NativeOperation::invoke_capability(&native.object, key, id, bytes, context)
                     .await
@@ -73,8 +81,7 @@ impl AppInstance {
                         error => factory_failure(error),
                     })
             }
-            #[cfg(test)]
-            Self::Linked(plugin) => plugin.invoke_capability(id, bytes, context).await,
+            ComponentBackend::Fixture(plugin) => plugin.invoke_capability(id, bytes, context).await,
         }
     }
 }
@@ -96,7 +103,7 @@ impl NativeApp {
             object,
             scope,
         })
-        .map(AppInstance::Native)
+        .map(|native| AppInstance(ComponentBackend::Native(native)))
         .map_err(NGError::from)
     }
 
@@ -150,7 +157,7 @@ impl NativeApp {
     fn delivery_start_failure(&self, error: FactoryError) -> DeliveryFailure {
         match error {
             FactoryError::Status(status) => self.delivery_failure(status, None),
-            FactoryError::Io(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+            FactoryError::Io(error) if error.kind() == StdErrorKind::OutOfMemory => {
                 DeliveryError::ReceivingCapacity { kind: error.kind() }.into()
             }
             other => self.delivery_failure(NG_STATUS_INVALID_BUFFER, Some(&other.to_string())),
@@ -163,7 +170,7 @@ impl NativeApp {
     ) -> Result<OperationOutcome, DeliveryFailure> {
         if outcome.detail_admission_failed {
             return Err(DeliveryError::ReceivingCapacity {
-                kind: io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             }
             .into());
         }
@@ -173,20 +180,20 @@ impl NativeApp {
         let detail = outcome
             .detail
             .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            .and_then(|bytes| std_str::from_utf8(bytes).ok());
         Err(self.delivery_failure(outcome.status, detail))
     }
 
     fn delivery_failure(&self, status: u32, detail: Option<&str>) -> DeliveryFailure {
         match status {
             NG_STATUS_RESOURCE_LIMIT => DeliveryError::ReceivingCapacity {
-                kind: io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             },
             NG_STATUS_DELIVERY_CAPACITY_INPUT => DeliveryError::ReceivingCapacity {
-                kind: io::ErrorKind::InvalidInput,
+                kind: StdErrorKind::InvalidInput,
             },
             NG_STATUS_DELIVERY_CAPACITY_OTHER => DeliveryError::ReceivingCapacity {
-                kind: io::ErrorKind::Other,
+                kind: StdErrorKind::Other,
             },
             NG_STATUS_DELIVERY_DISCONNECTED | NG_STATUS_RESOURCE_RETIRED => {
                 DeliveryError::Disconnected
@@ -198,7 +205,7 @@ impl NativeApp {
                     DataLease::from(ByteLease::new(self.original.clone()))
                 }) else {
                     return DeliveryError::ReceivingCapacity {
-                        kind: io::ErrorKind::OutOfMemory,
+                        kind: StdErrorKind::OutOfMemory,
                     }
                     .into();
                 };
@@ -235,7 +242,7 @@ fn operation_id_error(error: NGError) -> NorthwardError {
 fn factory_failure(error: FactoryError) -> NorthwardError {
     match error {
         FactoryError::Status(status) => operation_failure(status, None),
-        FactoryError::Io(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+        FactoryError::Io(error) if error.kind() == StdErrorKind::OutOfMemory => {
             NorthwardError::MemoryAdmission { kind: error.kind() }
         }
         other => NorthwardError::RuntimeError {
@@ -269,7 +276,7 @@ fn message(outcome: &OperationOutcome) -> Option<String> {
     outcome
         .detail
         .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|bytes| std_str::from_utf8(bytes).ok())
         .map(str::to_owned)
 }
 
@@ -296,7 +303,7 @@ impl OperationScope {
 pub(super) fn configuration_start_error(error: FactoryError) -> NGError {
     match error {
         FactoryError::Status(NG_STATUS_RESOURCE_LIMIT) => {
-            io::Error::from(io::ErrorKind::OutOfMemory).into()
+            IoError::from(StdErrorKind::OutOfMemory).into()
         }
         FactoryError::Status(NG_STATUS_RESOURCE_RETIRED) => NGError::ServiceUnavailable,
         FactoryError::Io(error) => error.into(),
@@ -309,7 +316,7 @@ pub(super) async fn configuration_outcome(
     deadline: Option<Instant>,
 ) -> NGResult<OperationOutcome> {
     let outcome = match deadline {
-        Some(deadline) => tokio::time::timeout_at(deadline.into(), operation.outcome())
+        Some(deadline) => time::timeout_at(deadline.into(), operation.outcome())
             .await
             .map_err(|_| NGError::ServiceUnavailable)?,
         None => operation.outcome().await,
@@ -318,7 +325,7 @@ pub(super) async fn configuration_outcome(
         return Ok(outcome);
     }
     if outcome.detail_admission_failed || outcome.status == NG_STATUS_RESOURCE_LIMIT {
-        return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+        return Err(IoError::from(StdErrorKind::OutOfMemory).into());
     }
     if outcome.status == NG_STATUS_RESOURCE_RETIRED {
         return Err(NGError::ServiceUnavailable);
@@ -326,7 +333,7 @@ pub(super) async fn configuration_outcome(
     let message = outcome
         .detail
         .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|bytes| std_str::from_utf8(bytes).ok())
         .map_or_else(
             || format!("native northward status {}", outcome.status),
             str::to_owned,

@@ -1,7 +1,7 @@
 //! Prove exclusions from the legal target configurations reported by rustc.
 
 use super::{super::dependency_graph::PLATFORMS, Finding};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +18,7 @@ pub(super) struct InactiveMacro {
     target_os: BTreeMap<&'static str, String>,
 }
 
-pub(super) fn prove(root: &Path, deferred: &[Finding]) -> Result<Vec<InactiveMacro>> {
+pub(super) fn prove(root: &Path, deferred: &[Finding]) -> AnyhowResult<Vec<InactiveMacro>> {
     let candidates: BTreeSet<_> = deferred
         .iter()
         .filter(|row| row.kind == "macro_items_require_expansion")
@@ -59,7 +59,7 @@ pub(super) fn prove(root: &Path, deferred: &[Finding]) -> Result<Vec<InactiveMac
         .collect())
 }
 
-fn target_os(root: &Path) -> Result<BTreeMap<&'static str, String>> {
+fn target_os(root: &Path) -> AnyhowResult<BTreeMap<&'static str, String>> {
     PLATFORMS
         .into_iter()
         .map(|target| {

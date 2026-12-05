@@ -12,11 +12,10 @@ use ng_gateway_sdk::{
 };
 use ng_gateway_test_support::{sqlite::InstalledSqlite, sqlite_rows::ConfigurationRow};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
-use std::error::Error;
+use serde_json::Error as JsonError;
+use std::{error::Error, path::Path};
 
-async fn database(
-    path: &std::path::Path,
-) -> Result<(SqliteRepository, DatabaseConnection), Box<dyn Error>> {
+async fn database(path: &Path) -> Result<(SqliteRepository, DatabaseConnection), Box<dyn Error>> {
     let (repository, db) = InstalledSqlite::open_at_with_pool(path).await?;
     db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
@@ -95,8 +94,8 @@ async fn invalid_catalog_provenance_preserves_the_original_decode_error(
     ));
     assert!(error
         .source()
-        .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
-        .is_some_and(serde_json::Error::is_data));
+        .and_then(|cause| cause.downcast_ref::<JsonError>())
+        .is_some_and(JsonError::is_data));
 
     assert_eq!(reader.usage().await?, (4, 4));
     assert!(matches!(
@@ -111,8 +110,8 @@ async fn invalid_catalog_provenance_preserves_the_original_decode_error(
         .expect_err("the original catalog codec must reject the malformed provenance");
     assert!(malformed_list
         .source()
-        .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
-        .is_some_and(serde_json::Error::is_data));
+        .and_then(|cause| cause.downcast_ref::<JsonError>())
+        .is_some_and(JsonError::is_data));
     if let Ok(overflowing_limit) = usize::try_from(i64::MAX) {
         let error = reader
             .list(overflowing_limit)

@@ -1,7 +1,10 @@
 //! Original delivery/attempt control for synchronous mapping work.
 use super::MappingError;
 use ng_gateway_sdk::cancellation::Cancellation;
-use std::{io, time::Instant};
+use std::{
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    time::Instant,
+};
 
 /// Original cancellation and optional absolute deadline, copied without renewing either.
 #[derive(Clone, Debug, Default)]
@@ -50,10 +53,10 @@ impl MappingControl {
         Ok(())
     }
     /// Preserve cancellation/timeout through ordinary Serde writer error channels.
-    pub(crate) fn check_io(&self) -> io::Result<()> {
+    pub(crate) fn check_io(&self) -> StdResult<()> {
         self.check().map_err(|error| match error {
-            MappingError::Cancelled => io::ErrorKind::ConnectionAborted.into(),
-            _ => io::ErrorKind::TimedOut.into(),
+            MappingError::Cancelled => StdErrorKind::ConnectionAborted.into(),
+            _ => StdErrorKind::TimedOut.into(),
         })
     }
 }
@@ -61,14 +64,21 @@ impl MappingControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapping::{CompiledMappedJson, MappedJsonSpec};
+    use crate::{
+        mapping::{CompiledMappedJson, MappedJsonSpec},
+        payload::ControlledWriter,
+    };
+    use ng_gateway_sdk::error::NorthwardError;
     use serde_json::json;
-    use std::time::Duration;
+    use std::{
+        error::Error as StdError,
+        io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+        time::Duration,
+    };
     use tokio_util::sync::CancellationToken;
     /// Lossy application and compilation retain terminal control categories.
     #[test]
-    fn original_cancel_and_expired_deadline_are_not_lossy_nulls(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn original_cancel_and_expired_deadline_are_not_lossy_nulls() -> Result<(), Box<dyn StdError>> {
         let spec: MappedJsonSpec =
             serde_json::from_value(json!({"rules":[{"outPath":"v","expr":"value"}]}))?;
         let compiled = CompiledMappedJson::compile(&spec, &MappingControl::default())?;
@@ -100,26 +110,26 @@ mod tests {
             Err(MappingError::DeadlineElapsed)
         ));
         assert!(matches!(
-            ng_gateway_sdk::error::NorthwardError::from(MappingError::DeadlineElapsed),
-            ng_gateway_sdk::error::NorthwardError::Timeout { .. }
+            NorthwardError::from(MappingError::DeadlineElapsed),
+            NorthwardError::Timeout { .. }
         ));
         Ok(())
     }
     /// A writer which revokes the original token cannot publish success for a completed chunk.
     #[test]
     fn output_rechecks_original_cancellation_after_the_actual_write(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         struct Revoke {
             token: CancellationToken,
             bytes: Vec<u8>,
         }
-        impl std::io::Write for Revoke {
-            fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+        impl Write for Revoke {
+            fn write(&mut self, value: &[u8]) -> StdResult<usize> {
                 self.bytes.extend_from_slice(value);
                 self.token.cancel();
                 Ok(value.len())
             }
-            fn flush(&mut self) -> io::Result<()> {
+            fn flush(&mut self) -> StdResult<()> {
                 Ok(())
             }
         }
@@ -132,15 +142,15 @@ mod tests {
             token: token.clone(),
             bytes: Vec::new(),
         };
-        let mut writer = crate::payload::ControlledWriter {
+        let mut writer = ControlledWriter {
             output: &mut receiver,
             control: &control,
         };
         assert_eq!(
-            std::io::Write::write_all(&mut writer, b"encoded")
+            Write::write_all(&mut writer, b"encoded")
                 .err()
                 .map(|error| error.kind()),
-            Some(io::ErrorKind::ConnectionAborted)
+            Some(StdErrorKind::ConnectionAborted)
         );
         assert_eq!(receiver.bytes, b"encoded");
         assert!(matches!(control.check(), Err(MappingError::Cancelled)));

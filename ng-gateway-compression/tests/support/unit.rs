@@ -1,4 +1,7 @@
 use super::*;
+use ::brotli::Decompressor;
+use ::zstd::stream::read::Decoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use std::{convert::Infallible, error::Error, io::Read};
 
 /// Reproducible bytes exercise incompressible inputs without ambient randomness.
@@ -19,16 +22,16 @@ fn decode(format: Compression, input: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> 
     let mut decoded = Vec::new();
     match format {
         Compression::Brotli => {
-            ::brotli::Decompressor::new(input, 16384).read_to_end(&mut decoded)?;
+            Decompressor::new(input, 16384).read_to_end(&mut decoded)?;
         }
         Compression::Gzip => {
-            flate2::read::GzDecoder::new(input).read_to_end(&mut decoded)?;
+            GzDecoder::new(input).read_to_end(&mut decoded)?;
         }
         Compression::Deflate => {
-            flate2::read::ZlibDecoder::new(input).read_to_end(&mut decoded)?;
+            ZlibDecoder::new(input).read_to_end(&mut decoded)?;
         }
         Compression::Zstd => {
-            zstd::stream::read::Decoder::new(input)?.read_to_end(&mut decoded)?;
+            Decoder::new(input)?.read_to_end(&mut decoded)?;
         }
     }
     Ok(decoded)

@@ -3,18 +3,25 @@
 mod oid;
 
 use crate::response::{error::WebError, WebResult};
-use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use base64::{
+    display::Base64Display,
+    engine::{general_purpose::STANDARD, GeneralPurpose},
+};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use ng_gateway_contracts::management::certificate::CertificatePreviewView;
 use ng_gateway_domain::domain::capability::preview::CertificatePreviewContract;
 use ng_gateway_pki::certificate::{
     CertificateView, GeneralName, GeneralNames, Name, NameAttribute,
 };
-use serde::{ser::SerializeSeq, Serialize, Serializer};
+use serde::{
+    ser::{Error as SerializeError, SerializeSeq},
+    Serialize, Serializer,
+};
 use sha2::{Digest, Sha256};
 use std::{
-    fmt::{self, Write as _},
+    fmt::{self, Display, Formatter, Result as FmtResult, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str as std_str,
 };
 /// All variable certificate data remains borrowed until the response has been serialized.
 pub(in crate::api::boot) struct CertificatePreview<'a> {
@@ -28,7 +35,7 @@ pub(in crate::api::boot) struct CertificatePreview<'a> {
     not_after: Shown<TimeDisplay>,
     valid_now: bool,
     sha256_hex: Shown<DigestDisplay>,
-    der_base64: Shown<Base64Display<'a, 'static, base64::engine::GeneralPurpose>>,
+    der_base64: Shown<Base64Display<'a, 'static, GeneralPurpose>>,
 }
 
 impl Serialize for CertificatePreview<'_> {
@@ -101,7 +108,7 @@ impl<'a> CertificatePreview<'a> {
 
 /// The serializer streams Display into its existing output rather than calling to_string.
 struct Shown<T>(T);
-impl<T: fmt::Display> Serialize for Shown<T> {
+impl<T: Display> Serialize for Shown<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(&self.0)
     }
@@ -127,8 +134,8 @@ impl<'a> NameDisplay<'a> {
         Ok(Self { name, valid })
     }
 }
-impl fmt::Display for NameDisplay<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for NameDisplay<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         if !self.valid {
             return output.write_str("<X509Error: Invalid X.509 name>");
         }
@@ -162,7 +169,7 @@ impl AttributeDisplay<'_> {
     fn valid(&self) -> bool {
         let value = self.0.value();
         match value.tag().0 {
-            7 | 12 | 18..=22 | 25..=27 => std::str::from_utf8(value.data).is_ok(),
+            7 | 12 | 18..=22 | 25..=27 => std_str::from_utf8(value.data).is_ok(),
             30 => char::decode_utf16(value.data.chunks(2).map(|bytes| {
                 if bytes.len() == 2 {
                     u16::from_be_bytes([bytes[0], bytes[1]])
@@ -175,8 +182,8 @@ impl AttributeDisplay<'_> {
         }
     }
 }
-impl fmt::Display for AttributeDisplay<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for AttributeDisplay<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let oid = self.0.oid();
         match oid::short_name(oid.as_bytes()) {
             Some(label) => output.write_str(label)?,
@@ -187,7 +194,7 @@ impl fmt::Display for AttributeDisplay<'_> {
         let value = self.0.value();
         match value.tag().0 {
             7 | 12 | 18..=22 | 25..=27 => {
-                output.write_str(std::str::from_utf8(value.data).map_err(|_| fmt::Error)?)
+                output.write_str(std_str::from_utf8(value.data).map_err(|_| fmt::Error)?)
             }
             30 => {
                 for character in char::decode_utf16(value.data.chunks(2).map(|bytes| {
@@ -213,8 +220,8 @@ impl fmt::Display for AttributeDisplay<'_> {
 
 /// Native-format timestamps keep the previous ASN1Time display without an owned date string.
 struct TimeDisplay(DateTime<Utc>);
-impl fmt::Display for TimeDisplay {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for TimeDisplay {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
@@ -236,8 +243,8 @@ struct HexDisplay<'a> {
     bytes: &'a [u8],
     colon: bool,
 }
-impl fmt::Display for HexDisplay<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for HexDisplay<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         for (index, byte) in self.bytes.iter().enumerate() {
             if self.colon && index != 0 {
                 output.write_char(':')?;
@@ -249,8 +256,8 @@ impl fmt::Display for HexDisplay<'_> {
 }
 /// Fixed digest storage is part of the stack preview value.
 struct DigestDisplay([u8; 32]);
-impl fmt::Display for DigestDisplay {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for DigestDisplay {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         HexDisplay {
             bytes: &self.0,
             colon: false,
@@ -272,15 +279,14 @@ struct SanDisplay<'a> {
 impl Serialize for SanDisplay<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut sequence = serializer.serialize_seq(None)?;
-        for name in self.names.iter().map_err(serde::ser::Error::custom)? {
-            match (&self.kind, name.map_err(serde::ser::Error::custom)?) {
+        for name in self.names.iter().map_err(SerializeError::custom)? {
+            match (&self.kind, name.map_err(SerializeError::custom)?) {
                 (SanKind::Uri, GeneralName::Uri(value))
                 | (SanKind::Dns, GeneralName::DnsName(value)) => {
                     sequence.serialize_element(value)?
                 }
-                (SanKind::Ip, GeneralName::IpAddress(bytes)) => sequence.serialize_element(
-                    &Shown(address(bytes).map_err(serde::ser::Error::custom)?),
-                )?,
+                (SanKind::Ip, GeneralName::IpAddress(bytes)) => sequence
+                    .serialize_element(&Shown(address(bytes).map_err(SerializeError::custom)?))?,
                 _ => {}
             }
         }

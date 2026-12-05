@@ -1,17 +1,18 @@
 //! Verify the vendored Rust inventory against its resolved Cargo packages.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
+    io::{Result as StdResult, Write},
     path::{Component, Path, PathBuf},
 };
 
-const REGISTRY: &str = "ng-gateway-xtask/policy/phase-01/vendor-provenance.json";
-const LEDGER: &str = "ng-gateway-xtask/policy/phase-01/ledger.json";
+const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/vendor-provenance.json";
+const LEDGER: &str = "ng-gateway-xtask/verification/ledger.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,7 +80,7 @@ pub(super) fn inspect(
     root: &Path,
     paths: &BTreeSet<PathBuf>,
     resolved: &BTreeMap<PathBuf, (String, String)>,
-) -> Result<Report> {
+) -> AnyhowResult<Report> {
     let raw = fs::read(root.join(REGISTRY)).context("Read the Phase-01 vendor provenance")?;
     let Registry {
         schema_version,
@@ -87,13 +88,11 @@ pub(super) fn inspect(
         baseline_commit,
         packages,
     } = serde_json::from_slice(&raw)?;
-    let ledger: serde_json::Value = serde_json::from_slice(&fs::read(root.join(LEDGER))?)?;
+    let ledger: Value = serde_json::from_slice(&fs::read(root.join(LEDGER))?)?;
     ensure!(
         schema_version == 1
             && phase == "P01"
-            && ledger
-                .pointer("/base/root")
-                .and_then(serde_json::Value::as_str)
+            && ledger.pointer("/base/root").and_then(Value::as_str)
                 == Some(baseline_commit.as_str())
             && hash_text(&baseline_commit, 40)
             && !packages.is_empty(),
@@ -175,7 +174,7 @@ pub(super) fn inspect(
 }
 
 impl Report {
-    pub(super) fn write_text(&self, mut output: impl Write) -> io::Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> StdResult<()> {
         writeln!(
             output,
             "Vendor provenance {}: {} packages verified, {} Rust sources pending",
@@ -196,7 +195,7 @@ impl Package {
         root: &Path,
         files: &BTreeSet<PathBuf>,
         resolved: Option<&(String, String)>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         ensure!(
             resolved
                 .is_some_and(|(name, version)| name == &self.package && version == &self.version),
@@ -248,7 +247,7 @@ impl Package {
     }
 }
 
-fn tree_identity(directory: &Path, files: &BTreeSet<PathBuf>) -> Result<String> {
+fn tree_identity(directory: &Path, files: &BTreeSet<PathBuf>) -> AnyhowResult<String> {
     let mut hash = Sha256::new();
     for relative in files {
         hash.update(
@@ -262,7 +261,7 @@ fn tree_identity(directory: &Path, files: &BTreeSet<PathBuf>) -> Result<String> 
     Ok(hex::encode(hash.finalize()))
 }
 
-fn digest(path: &Path) -> Result<[u8; 32]> {
+fn digest(path: &Path) -> AnyhowResult<[u8; 32]> {
     ensure!(
         path.canonicalize()? == path,
         "Aliased vendor source: {}",
@@ -282,10 +281,11 @@ fn hash_text(value: &str, length: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::tree_identity;
+    use anyhow::Result as AnyhowResult;
     use std::{collections::BTreeSet, fs, path::PathBuf};
 
     #[test]
-    fn tracks_vendor_edits() -> anyhow::Result<()> {
+    fn tracks_vendor_edits() -> AnyhowResult<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let path = root.join("input.rs");

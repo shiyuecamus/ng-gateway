@@ -9,7 +9,8 @@ use ng_gateway_runtime::{
 };
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{Error, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
+    mem,
     path::PathBuf,
 };
 use zip::{
@@ -41,7 +42,7 @@ impl Stored {
         original: &ByteBudget,
         inputs: Vec<(String, PathBuf)>,
         stamp: DateTime,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let mut entries = Buffer::try_with_capacity(original, inputs.len())?;
         for (index, (name, path)) in inputs.into_iter().enumerate() {
             entries.try_push_with(|| Entry {
@@ -59,12 +60,12 @@ impl Stored {
                 || entry.name.contains("..")
                 || entry.name.len() > u16::MAX as usize
             {
-                return Err(io::ErrorKind::InvalidInput.into());
+                return Err(StdErrorKind::InvalidInput.into());
             }
         }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         if entries.windows(2).any(|pair| pair[0].name == pair[1].name) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         entries.sort_unstable_by_key(|entry| entry.index);
         let read = Buffer::try_new(original, 128 * 1024, |_| 0)?;
@@ -75,14 +76,14 @@ impl Stored {
         })
     }
 
-    pub(super) fn write_to<W: Write>(mut self, output: &mut W, owner: &Output) -> io::Result<()> {
+    pub(super) fn write_to<W: Write>(mut self, output: &mut W, owner: &Output) -> StdResult<()> {
         let mut output = Positioned {
             output,
             position: 0,
         };
         for entry in self.entries.iter_mut() {
             owner.check_output()?;
-            let path = std::mem::take(&mut entry.path);
+            let path = mem::take(&mut entry.path);
             let mut file = File::open(&path)?;
             drop(path);
             entry.offset = output.position;
@@ -96,10 +97,10 @@ impl Stored {
                 }
                 let next = u64::from(entry.size)
                     .checked_add(count as u64)
-                    .ok_or(io::ErrorKind::Other)?;
+                    .ok_or(StdErrorKind::Other)?;
                 // Match the existing Stored options: large_file(false), no silent per-file widening.
                 if next >= u64::from(u32::MAX) {
-                    return Err(io::ErrorKind::Other.into());
+                    return Err(StdErrorKind::Other.into());
                 }
                 crc.update(&self.read[..count]);
                 output.write_all(&self.read[..count])?;
@@ -121,7 +122,7 @@ impl Stored {
         let size = output
             .position
             .checked_sub(start)
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         end(&mut output, self.entries.len() as u64, start, size)?;
         // No custom Drop, finalization, flush or publication runs on an error path.
         Ok(())
@@ -133,15 +134,15 @@ struct Positioned<'a, W> {
     position: u64,
 }
 impl<W: Write> Write for Positioned<'_, W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.position
             .checked_add(bytes.len() as u64)
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         let count = self.output.write(bytes)?;
         self.position += count as u64;
         Ok(count)
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.output.flush()
     }
 }
@@ -159,7 +160,7 @@ fn u64_at(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn local<W: Write>(output: &mut W, name: &str, stamp: DateTime) -> io::Result<()> {
+fn local<W: Write>(output: &mut W, name: &str, stamp: DateTime) -> StdResult<()> {
     let mut block = [0u8; 30];
     block[..4].copy_from_slice(b"PK\x03\x04");
     u16_at(&mut block, 4, 10);
@@ -169,13 +170,13 @@ fn local<W: Write>(output: &mut W, name: &str, stamp: DateTime) -> io::Result<()
     u16_at(
         &mut block,
         26,
-        u16::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+        u16::try_from(name.len()).map_err(|_| StdErrorKind::InvalidInput)?,
     );
     output.write_all(&block)?;
     output.write_all(name.as_bytes())
 }
 
-fn central<W: Write>(output: &mut W, entry: &Entry, stamp: DateTime) -> io::Result<()> {
+fn central<W: Write>(output: &mut W, entry: &Entry, stamp: DateTime) -> StdResult<()> {
     let wide = entry.offset >= u64::from(u32::MAX);
     let version = if wide { 45 } else { 10 };
     let mut block = [0u8; 46];
@@ -191,7 +192,7 @@ fn central<W: Write>(output: &mut W, entry: &Entry, stamp: DateTime) -> io::Resu
     u16_at(
         &mut block,
         28,
-        u16::try_from(entry.name.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+        u16::try_from(entry.name.len()).map_err(|_| StdErrorKind::InvalidInput)?,
     );
     u16_at(&mut block, 30, if wide { 12 } else { 0 });
     u32_at(&mut block, 38, 0o100644 << 16);
@@ -209,7 +210,7 @@ fn central<W: Write>(output: &mut W, entry: &Entry, stamp: DateTime) -> io::Resu
 }
 
 // Explicit completion is the only path that can publish directory/end records.
-fn end<W: Write>(output: &mut W, count: u64, start: u64, size: u64) -> io::Result<()> {
+fn end<W: Write>(output: &mut W, count: u64, start: u64, size: u64) -> StdResult<()> {
     let wide = count > u64::from(u16::MAX) || start.max(size) > u64::from(u32::MAX);
     if wide {
         let mut block = [0u8; 56];
@@ -226,11 +227,11 @@ fn end<W: Write>(output: &mut W, count: u64, start: u64, size: u64) -> io::Resul
             disk_with_central_directory: 0,
             end_of_central_directory_offset: start
                 .checked_add(size)
-                .ok_or(io::ErrorKind::InvalidData)?,
+                .ok_or(StdErrorKind::InvalidData)?,
             number_of_disks: 1,
         }
         .write(output)
-        .map_err(io::Error::from)?;
+        .map_err(Error::from)?;
     }
     Zip32CentralDirectoryEnd {
         disk_number: 0,
@@ -242,7 +243,7 @@ fn end<W: Write>(output: &mut W, count: u64, start: u64, size: u64) -> io::Resul
         zip_file_comment: Box::new([]),
     }
     .write(output)
-    .map_err(io::Error::from)
+    .map_err(Error::from)
 }
 
 #[cfg(test)]
@@ -251,15 +252,19 @@ mod tests {
     use std::{
         error::Error,
         fs,
-        io::{Cursor, Seek, SeekFrom},
+        io::{
+            Cursor, Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Seek,
+            SeekFrom,
+        },
         mem::size_of,
+        path::Path,
     };
     use zip::{
         write::{SimpleFileOptions, ZipWriter},
         CompressionMethod, ZipArchive,
     };
 
-    fn inputs(path: &std::path::Path) -> io::Result<Vec<(String, PathBuf)>> {
+    fn inputs(path: &Path) -> StdResult<Vec<(String, PathBuf)>> {
         let mut entries = Vec::new();
         for (name, bytes) in [
             ("z.log", b"hello\n".as_slice()),
@@ -327,10 +332,10 @@ mod tests {
             .collect();
         let fill = original
             .reserve(original.limit() - original.used_bytes() - 640 * 1024)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let full = original.used_bytes();
         assert!(Stored::prepare(&original, entries, DateTime::default())
-            .is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory));
+            .is_err_and(|error| error.kind() == StdErrorKind::OutOfMemory));
         assert_eq!(original.used_bytes(), full);
         drop(fill);
         for name in ["../a.log", "a/b.log", "a\\b.log", "a\0.log", ""] {
@@ -339,7 +344,7 @@ mod tests {
                 vec![(name.to_owned(), missing.clone())],
                 DateTime::default()
             )
-            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+            .is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
             assert_eq!(original.used_bytes(), baseline);
         }
         assert!(Stored::prepare(
@@ -350,7 +355,7 @@ mod tests {
             ],
             DateTime::default()
         )
-        .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+        .is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
         assert_eq!(original.used_bytes(), baseline);
         Ok(())
     }
@@ -374,7 +379,7 @@ mod tests {
         let mut bytes = Vec::new();
         assert!(archive
             .write_to(&mut bytes, &owner)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound));
+            .is_err_and(|error| error.kind() == StdErrorKind::NotFound));
         assert!(!bytes
             .windows(4)
             .any(|word| word == b"PK\x01\x02" || word == b"PK\x05\x06"));
@@ -395,7 +400,7 @@ mod tests {
         position: u64,
     }
     impl Read for Prefix {
-        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        fn read(&mut self, bytes: &mut [u8]) -> StdResult<usize> {
             if self.position < self.prefix {
                 let count = ((self.prefix - self.position).min(bytes.len() as u64)) as usize;
                 bytes[..count].fill(0);
@@ -409,7 +414,7 @@ mod tests {
         }
     }
     impl Seek for Prefix {
-        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        fn seek(&mut self, from: SeekFrom) -> StdResult<u64> {
             let next = match from {
                 SeekFrom::Start(value) => i128::from(value),
                 SeekFrom::Current(value) => i128::from(self.position) + i128::from(value),
@@ -419,7 +424,7 @@ mod tests {
                         + i128::from(value)
                 }
             };
-            self.position = u64::try_from(next).map_err(|_| io::ErrorKind::InvalidInput)?;
+            self.position = u64::try_from(next).map_err(|_| StdErrorKind::InvalidInput)?;
             Ok(self.position)
         }
     }

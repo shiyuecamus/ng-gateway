@@ -7,7 +7,8 @@
 
 use super::types::{EthernetIpChannel, EthernetIpDevice};
 use crate::{
-    control::{ControlDiagnostic, FailedBatch, WriteFailure},
+    control::{self, ControlDiagnostic, FailedBatch, PreparedTagWrite, WriteFailure},
+    operation::Input,
     pool::EipSessionPool,
 };
 use arc_swap::ArcSwapOption;
@@ -20,6 +21,8 @@ use ng_gateway_models::{
     value::NGValue,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
+    collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -27,12 +30,17 @@ use ng_gateway_sdk::{
         CollectionGroupKey, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
 };
+use rust_ethernet_ip::client::{
+    operation::Operation,
+    write::{WriteLimits, WritePlan},
+};
 use std::{sync::Arc, time::Duration as StdDuration};
+use tokio::time;
 
 /// Ethernet/IP data-plane handle.
 pub struct EthernetIpHandle {
     pub(crate) inner: Arc<EthernetIpChannel>,
-    pub(crate) staging: ng_gateway_sdk::admission::ByteBudget,
+    pub(crate) staging: ByteBudget,
     /// Published snapshot of the pool owned by the current supervised attempt.
     pool: ArcSwapOption<EipSessionPool>,
 }
@@ -41,10 +49,7 @@ impl EthernetIpHandle {
     /// ASCII: "ENCH"
     const KIND_ETH_CHANNEL: u32 = 0x454E_4348;
 
-    pub(crate) fn new(
-        inner: Arc<EthernetIpChannel>,
-        staging: ng_gateway_sdk::admission::ByteBudget,
-    ) -> Self {
+    pub(crate) fn new(inner: Arc<EthernetIpChannel>, staging: ByteBudget) -> Self {
         Self {
             inner,
             staging,
@@ -68,11 +73,11 @@ impl EthernetIpHandle {
 
     async fn dispatch_writes(
         &self,
-        writes: Vec<crate::control::PreparedTagWrite>,
+        writes: Vec<PreparedTagWrite>,
         context: ControlContext,
         phase: ControlSendPhase,
     ) -> DriverResult<ControlOutcome> {
-        let actual = crate::control::binding(context.target().binding.authority_id, &writes);
+        let actual = control::binding(context.target().binding.authority_id, &writes);
         if !context.target().binding.covers(&actual) {
             return Err(DriverError::ValidationError(
                 "Prepared CIP writes exceed physical authorization".into(),
@@ -85,7 +90,7 @@ impl EthernetIpHandle {
         }
         context.remaining()?;
         context
-            .validate_completion_evidence(crate::control::completion_envelope_bound())
+            .validate_completion_evidence(control::completion_envelope_bound())
             .await?;
         let pool = self.load_pool()?;
         let slot = pool.pick()?;
@@ -93,7 +98,7 @@ impl EthernetIpHandle {
             biased;
             _ = pool.cancellation.cancelled()=>return Err(DriverError::ServiceUnavailable),
             _ = context.cancellation().cancelled()=>return Err(DriverError::ServiceUnavailable),
-            result=tokio::time::timeout_at(context.deadline().into(),slot.client.lock())=>result.map_err(|_| DriverError::Timeout(StdDuration::ZERO))?,
+            result=time::timeout_at(context.deadline().into(),slot.client.lock())=>result.map_err(|_| DriverError::Timeout(StdDuration::ZERO))?,
         };
         pool.check()?;
         let mut current = lease.take().ok_or_else(|| {
@@ -106,14 +111,13 @@ impl EthernetIpHandle {
         let total = writes.len();
         let mut granted = false;
         for write in writes {
-            let options: Result<rust_ethernet_ip::client::operation::Operation, DriverError> =
-                crate::operation::Input {
-                    deadline: context.deadline(),
-                    response_bytes: self.inner.config.max_response_bytes,
-                    request: context.cancellation().clone().into(),
-                    session: pool.cancellation.clone(),
-                }
-                .try_into();
+            let options: Result<Operation, DriverError> = Input {
+                deadline: context.deadline(),
+                response_bytes: self.inner.config.max_response_bytes,
+                request: context.cancellation().clone().into(),
+                session: pool.cancellation.clone(),
+            }
+            .try_into();
             let options = match options {
                 Ok(options) => options,
                 Err(error) => {
@@ -132,12 +136,12 @@ impl EthernetIpHandle {
                     .try_into();
                 }
             };
-            let result = match rust_ethernet_ip::client::write::WritePlan::prepare(
+            let result = match WritePlan::prepare(
                 current,
                 &write.address,
                 write.value,
                 options,
-                rust_ethernet_ip::client::write::WriteLimits {
+                WriteLimits {
                     value_bytes: self.inner.config.max_variable_bytes,
                     working_bytes: self.inner.config.max_pending_bytes,
                 },
@@ -248,7 +252,7 @@ impl SouthwardHandle for EthernetIpHandle {
                 "EtherNet/IP device does not belong to this channel".into(),
             ));
         }
-        let bytes = crate::control::working_bytes(
+        let bytes = control::working_bytes(
             &request,
             self.inner.config.value_codec()?,
             self.inner.config.max_variable_bytes,
@@ -261,9 +265,9 @@ impl SouthwardHandle for EthernetIpHandle {
                 .ok_or_else(|| DriverError::ResourceExhausted {
                     resource: "CIP control preparation".into(),
                 })?;
-        Ok(crate::control::binding(
+        Ok(control::binding(
             authority_id,
-            &crate::control::prepare(request, self.inner.config.value_codec()?)?,
+            &control::prepare(request, self.inner.config.value_codec()?)?,
         ))
     }
 
@@ -280,8 +284,8 @@ impl SouthwardHandle for EthernetIpHandle {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         self.collect(items, context).await
     }
 
@@ -305,7 +309,7 @@ impl SouthwardHandle for EthernetIpHandle {
             action: action.as_ref(),
             parameters: &parameters,
         };
-        let bytes = crate::control::working_bytes(
+        let bytes = control::working_bytes(
             &request,
             self.inner.config.value_codec()?,
             self.inner.config.max_variable_bytes,
@@ -323,7 +327,7 @@ impl SouthwardHandle for EthernetIpHandle {
                 .ok_or_else(|| DriverError::ResourceExhausted {
                     resource: "shared CIP control working bytes".into(),
                 })?;
-        let writes = crate::control::prepare(request, self.inner.config.value_codec()?)?;
+        let writes = control::prepare(request, self.inner.config.value_codec()?)?;
         self.dispatch_writes(writes, context, ControlSendPhase::Action)
             .await
     }
@@ -348,7 +352,7 @@ impl SouthwardHandle for EthernetIpHandle {
             point: point.as_ref(),
             value,
         };
-        let bytes = crate::control::working_bytes(
+        let bytes = control::working_bytes(
             &request,
             self.inner.config.value_codec()?,
             self.inner.config.max_variable_bytes,
@@ -366,7 +370,7 @@ impl SouthwardHandle for EthernetIpHandle {
                 .ok_or_else(|| DriverError::ResourceExhausted {
                     resource: "shared CIP control working bytes".into(),
                 })?;
-        let writes = crate::control::prepare(request, self.inner.config.value_codec()?)?;
+        let writes = control::prepare(request, self.inner.config.value_codec()?)?;
         self.dispatch_writes(writes, context, ControlSendPhase::ParameterWrite)
             .await
     }

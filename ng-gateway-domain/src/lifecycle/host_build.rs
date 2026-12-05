@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fmt,
+    fmt::{self, Display, Formatter, Result as FmtResult},
     str::{self, FromStr},
 };
 use thiserror::Error;
@@ -39,8 +39,8 @@ impl FromStr for HostBuildFingerprint {
     }
 }
 
-impl fmt::Display for HostBuildFingerprint {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for HostBuildFingerprint {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let mut text = [0; 64];
         hex::encode_to_slice(self.0, &mut text).map_err(|_| fmt::Error)?;
         output.write_str(str::from_utf8(&text).map_err(|_| fmt::Error)?)

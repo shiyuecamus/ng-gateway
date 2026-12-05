@@ -1,5 +1,7 @@
 use super::*;
 use ng_gateway_domain::{domain::control::ControlVerificationState, error::NGError};
+use ng_gateway_test_support::sqlite;
+use sea_orm::Value;
 
 #[tokio::test]
 async fn authority_creation_retry_uses_its_uuid_and_creator_without_name_deduplication(
@@ -116,7 +118,7 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
     input.binding.authority_id = id;
     input.authority_binding_revision = 1;
     assert!(
-        matches!(store.register(&input, &limits(), &receiving).await, Err(ControlError::AuthorityUnverified(value)) if value == id)
+        matches!(store.register(sqlite::control_registration(&input, &receiving)?, &limits(), &receiving).await, Err(ControlError::AuthorityUnverified(value)) if value == id)
     );
     assert!(matches!(
         authorities.verify_route(9, 1, verification(), &limits(), &receiving).await,
@@ -127,7 +129,13 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
         .verify(id, 1, verification(), &limits(), &receiving)
         .await?;
     assert!(matches!(
-        store.register(&input, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&input, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::RouteBindingUnverified(9))
     ));
     authorities
@@ -135,7 +143,13 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
         .await?;
     input.authority_binding_revision = 2;
     assert!(matches!(
-        store.register(&input, &limits(), &receiving).await?,
+        store
+            .register(
+                sqlite::control_registration(&input, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await?,
         RegistrationOutcome::Created(_)
     ));
     Ok(())
@@ -146,16 +160,23 @@ async fn concurrent_cross_channel_aliases_share_the_same_physical_exclusion(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
     let receiving = fixture.receiving.clone();
-    let directory = fixture.directory();
     let store = fixture.installed.control_operations();
-    let other = second_installation(&directory.path().join("control.db")).await?;
+    let other = &fixture.installed;
     let other_store = other.control_operations();
     let first = request("channel-one", "IED/CSWI1.Pos");
     let second = other_route(request("channel-two", "IED/CSWI1.Pos"));
     let capacity = limits();
     let (first, second) = tokio::join!(
-        store.register(&first, &capacity, &receiving),
-        other_store.register(&second, &capacity, &receiving)
+        store.register(
+            sqlite::control_registration(&first, &receiving)?,
+            &capacity,
+            &receiving
+        ),
+        other_store.register(
+            sqlite::control_registration(&second, &receiving)?,
+            &capacity,
+            &receiving
+        )
     );
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     let (winner, loser) = if let Ok(value) = first {
@@ -190,7 +211,13 @@ async fn concurrent_cross_channel_aliases_share_the_same_physical_exclusion(
     changed.target_snapshot = json!({"pointKey":"renamed","generation":99});
     changed = other_route(changed);
     assert!(matches!(
-        store.register(&changed, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&changed, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::TargetBusy { .. })
     ));
     Ok(())
@@ -205,7 +232,13 @@ async fn interval_overlap_uses_half_open_ranges_not_string_equality() -> Result<
     let store = fixture.installed.control_operations();
     let mut first = request("range-one", "ignored");
     first.binding.footprints = vec![interval(100, 102)];
-    store.register(&first, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&first, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     for (key, start, end) in [
         ("partial", 101, 103),
         ("contained", 100, 101),
@@ -214,20 +247,38 @@ async fn interval_overlap_uses_half_open_ranges_not_string_equality() -> Result<
         let mut input = other_route(request(key, "ignored"));
         input.binding.footprints = vec![interval(start, end)];
         assert!(matches!(
-            store.register(&input, &limits(), &receiving).await,
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving
+                )
+                .await,
             Err(ControlError::TargetBusy { .. })
         ));
     }
     let mut adjacent = other_route(request("adjacent", "ignored"));
     adjacent.binding.footprints = vec![interval(102, 103)];
-    store.register(&adjacent, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&adjacent, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     let mut independent = request("separate-space", "ignored");
     independent.binding.footprints = vec![ControlFootprint::Range {
         space: "modbus:coil".into(),
         start: 100,
         end_exclusive: 102,
     }];
-    store.register(&independent, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&independent, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     assert_eq!(
         number(
             &db,
@@ -249,7 +300,11 @@ async fn complete_multi_target_claims_roll_back_together_and_unknown_holds_the_u
     let store = fixture.installed.control_operations();
     let occupied = operation(
         store
-            .register(&request("occupied", "z"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("occupied", "z"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let before = number(
@@ -272,7 +327,13 @@ async fn complete_multi_target_claims_roll_back_together_and_unknown_holds_the_u
     ];
     let rejected_id = batch.operation_id;
     assert!(matches!(
-        store.register(&batch, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&batch, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::TargetBusy { .. })
     ));
     assert!(observed_operation(&db, rejected_id).await?.is_none());
@@ -303,7 +364,15 @@ async fn complete_multi_target_claims_roll_back_together_and_unknown_holds_the_u
             &receiving,
         )
         .await?;
-    let batch = operation(store.register(&batch, &limits(), &receiving).await?);
+    let batch = operation(
+        store
+            .register(
+                sqlite::control_registration(&batch, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     store
         .record_dispatch(
             batch.operation_id,
@@ -327,7 +396,10 @@ async fn complete_multi_target_claims_roll_back_together_and_unknown_holds_the_u
         assert!(matches!(
             store
                 .register(
-                    &request(&format!("blocked-{key}"), key),
+                    sqlite::control_registration(
+                        &request(&format!("blocked-{key}"), key),
+                        &receiving
+                    )?,
                     &limits(),
                     &receiving
                 )
@@ -338,7 +410,13 @@ async fn complete_multi_target_claims_roll_back_together_and_unknown_holds_the_u
     let mut range = request("blocked-range", "ignored");
     range.binding.footprints = vec![interval(14, 16)];
     assert!(matches!(
-        store.register(&range, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&range, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::TargetBusy { .. })
     ));
     store
@@ -384,13 +462,23 @@ async fn whole_authority_conflicts_with_every_object_and_coordinate_space(
     let store = fixture.installed.control_operations();
     let first = operation(
         store
-            .register(&request("object", "object-one"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("object", "object-one"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let mut restart = other_route(request("restart", "ignored"));
     restart.binding.footprints = vec![ControlFootprint::WholeAuthority];
     assert!(matches!(
-        store.register(&restart, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&restart, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::TargetBusy { .. })
     ));
     store
@@ -402,17 +490,32 @@ async fn whole_authority_conflicts_with_every_object_and_coordinate_space(
             &receiving,
         )
         .await?;
-    store.register(&restart, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&restart, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     let mut range = request("other-range", "ignored");
     range.binding.footprints = vec![interval(999, 1000)];
     assert!(matches!(
-        store.register(&range, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&range, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::TargetBusy { .. })
     ));
     assert!(matches!(
         store
             .register(
-                &request("other-object", "unrelated-object"),
+                sqlite::control_registration(
+                    &request("other-object", "unrelated-object"),
+                    &receiving
+                )?,
                 &limits(),
                 &receiving
             )
@@ -434,7 +537,13 @@ async fn explicit_shared_object_claim_fences_multiple_coordinate_spaces(
     };
     let mut modbus = request("modbus", "ignored");
     modbus.binding.footprints = vec![shared.clone(), interval(10, 11)];
-    store.register(&modbus, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&modbus, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     let mut opcua = other_route(request("opcua", "ignored"));
     opcua.binding.footprints = vec![
         shared,
@@ -444,7 +553,13 @@ async fn explicit_shared_object_claim_fences_multiple_coordinate_spaces(
         },
     ];
     assert!(matches!(
-        store.register(&opcua, &limits(), &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&opcua, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::TargetBusy { .. })
     ));
     Ok(())
@@ -461,7 +576,10 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
     let operation = operation(
         store
             .register(
-                &request("before-config-change", "object"),
+                sqlite::control_registration(
+                    &request("before-config-change", "object"),
+                    &receiving,
+                )?,
                 &limits(),
                 &receiving,
             )
@@ -488,7 +606,10 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
     assert!(matches!(
         store
             .register(
-                &request("after-config-change", "different-object"),
+                sqlite::control_registration(
+                    &request("after-config-change", "different-object"),
+                    &receiving
+                )?,
                 &limits(),
                 &receiving
             )
@@ -537,7 +658,13 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
         .await?;
     let mut input = request("new-verified-route", "object");
     input.authority_binding_revision = verified.revision;
-    store.register(&input, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&input, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     Ok(())
 }
 
@@ -550,7 +677,15 @@ async fn sqlite_trigger_also_rejects_overlap_when_application_preflight_is_bypas
     let store = fixture.installed.control_operations();
     let mut request = request("occupied-range", "ignored");
     request.binding.footprints = vec![interval(100, 102)];
-    let source = operation(store.register(&request, &limits(), &receiving).await?);
+    let source = operation(
+        store
+            .register(
+                sqlite::control_registration(&request, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     let mut binding = source.binding.clone();
     binding.footprints = vec![interval(101, 103)];
     let candidate = Uuid::new_v4();
@@ -564,7 +699,7 @@ async fn sqlite_trigger_also_rejects_overlap_when_application_preflight_is_bypas
         .into_iter()
         .map(|row| row.try_get::<String>("", "name"))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut values = Vec::<sea_orm::Value>::new();
+    let mut values = Vec::<Value>::new();
     let projection = columns
         .iter()
         .map(|column| match column.as_str() {
@@ -652,16 +787,24 @@ async fn mixed_driver_routes_require_whole_authority_even_when_spaces_differ(
     let mut narrow = request("narrow-after-route-change", "unused");
     narrow.binding.footprints = vec![interval(10, 11)];
     assert!(
-        matches!(store.register(&narrow,&limits(), &receiving).await,Err(ControlError::MixedProtocolScopeRequired(id)) if id==authority_id())
+        matches!(store.register(sqlite::control_registration(&narrow, &receiving)?,&limits(), &receiving).await,Err(ControlError::MixedProtocolScopeRequired(id)) if id==authority_id())
     );
     let mut whole = request("whole-protocol-one", "unused");
     whole.binding.footprints = vec![ControlFootprint::WholeAuthority];
-    let registered = operation(store.register(&whole, &limits(), &receiving).await?);
+    let registered = operation(
+        store
+            .register(
+                sqlite::control_registration(&whole, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     let mut competitor = other_route(request("whole-protocol-two", "unused"));
     competitor.authority_binding_revision = 4;
     competitor.binding.footprints = vec![ControlFootprint::WholeAuthority];
     assert!(
-        matches!(store.register(&competitor,&limits(), &receiving).await,Err(ControlError::TargetBusy { operation_id,.. }) if operation_id==registered.operation_id)
+        matches!(store.register(sqlite::control_registration(&competitor, &receiving)?,&limits(), &receiving).await,Err(ControlError::TargetBusy { operation_id,.. }) if operation_id==registered.operation_id)
     );
     store
         .record_dispatch(
@@ -686,7 +829,10 @@ async fn dispatch_rechecks_mixed_route_scope_even_after_a_direct_storage_bypass(
     let registered = operation(
         store
             .register(
-                &request("scoped-before-mixed", "physical-output"),
+                sqlite::control_registration(
+                    &request("scoped-before-mixed", "physical-output"),
+                    &receiving,
+                )?,
                 &limits(),
                 &receiving,
             )
@@ -727,7 +873,10 @@ async fn registered_narrow_claim_freezes_new_cross_driver_route_before_it_can_ex
     let registered = operation(
         store
             .register(
-                &request("narrow-pending", "physical-output"),
+                sqlite::control_registration(
+                    &request("narrow-pending", "physical-output"),
+                    &receiving,
+                )?,
                 &limits(),
                 &receiving,
             )

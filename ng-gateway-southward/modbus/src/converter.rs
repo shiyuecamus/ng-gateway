@@ -10,14 +10,16 @@
 use super::types::{
     ModbusAction, ModbusChannel, ModbusDevice, ModbusFunctionCode, ModbusParameter, ModbusPoint,
 };
+use crate::types::ModbusChannelConfig;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
-        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Default model converter for the Modbus driver.
@@ -33,9 +35,9 @@ struct MemoryConfig {
     quantity: u16,
 }
 
-impl TryFrom<serde_json::Value> for MemoryConfig {
+impl TryFrom<Value> for MemoryConfig {
     type Error = DriverError;
-    fn try_from(value: serde_json::Value) -> DriverResult<Self> {
+    fn try_from(value: Value) -> DriverResult<Self> {
         serde_json::from_value(value)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))
     }
@@ -46,9 +48,8 @@ impl SouthwardModelConverter for ModbusConverter {
         &self,
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        let config: crate::types::ModbusChannelConfig =
-            serde_json::from_value(channel.driver_config)
-                .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        let config: ModbusChannelConfig = serde_json::from_value(channel.driver_config)
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         config.validate()?;
         Ok(Arc::new(ModbusChannel {
             id: channel.id,
@@ -151,9 +152,7 @@ impl SouthwardModelConverter for ModbusConverter {
             command: action.command,
             input_parameters: input_parameters
                 .into_iter()
-                .map(|parameter| {
-                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
-                })
+                .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
                 .collect(),
         }))
     }
@@ -162,6 +161,8 @@ impl SouthwardModelConverter for ModbusConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{ModbusChannelConfig, ModbusConnection};
+    use ng_gateway_sdk::southward::types::{CollectionType, ReportType, Status};
 
     #[test]
     fn malformed_native_configuration_cannot_panic_truncate_or_repair_quantity() {
@@ -212,7 +213,7 @@ mod tests {
             (2, 1, true),
             (2, 2, false),
         ] {
-            let config: crate::types::ModbusChannelConfig = serde_json::from_value(serde_json::json!({
+            let config: ModbusChannelConfig = serde_json::from_value(serde_json::json!({
                 "connection":{"kind":"rtu","port":"/test","baudRate":9600,"dataBits":8,"stopBits":stop,"parity":parity},
                 "byteOrder":0,"wordOrder":0,
             })).map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
@@ -221,7 +222,7 @@ mod tests {
         for retired in ["tcpPoolSize", "maxTimeouts"] {
             let mut config = serde_json::json!({"connection":{"kind":"tcp","host":"localhost","port":502},"byteOrder":0,"wordOrder":0});
             config[retired] = serde_json::json!(1);
-            assert!(serde_json::from_value::<crate::types::ModbusChannelConfig>(config).is_err());
+            assert!(serde_json::from_value::<ModbusChannelConfig>(config).is_err());
         }
         Ok(())
     }
@@ -240,10 +241,10 @@ mod tests {
                 id: 1,
                 name: "native RTU port admission".into(),
                 driver_id: 1,
-                collection_type: ng_gateway_sdk::southward::types::CollectionType::Report,
-                report_type: ng_gateway_sdk::southward::types::ReportType::Change,
+                collection_type: CollectionType::Report,
+                report_type: ReportType::Change,
                 period: None,
-                status: ng_gateway_sdk::southward::types::Status::Enabled,
+                status: Status::Enabled,
                 connection_policy: Default::default(),
                 driver_config: serde_json::json!({
                     "connection":{"kind":"rtu","port":port,"baudRate":9600,"dataBits":8,"stopBits":2,"parity":0},
@@ -257,7 +258,7 @@ mod tests {
                     DriverError::ConfigurationError("wrong test channel type".into())
                 })?;
                 assert!(
-                    matches!(&channel.config.connection, crate::types::ModbusConnection::Rtu { port: actual, .. } if actual == port)
+                    matches!(&channel.config.connection, ModbusConnection::Rtu { port: actual, .. } if actual == port)
                 );
             } else {
                 assert!(

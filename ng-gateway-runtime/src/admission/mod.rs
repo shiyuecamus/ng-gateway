@@ -17,13 +17,15 @@ pub mod output;
 /// Fixed registry storage and real runtime task cells in the original domain.
 pub mod task;
 
+use crate::allocation::{PreparedShared, Shared};
 use delegate::{ByteBudgetDelegate, DelegatedBudget};
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use owning_ref::OwningRef;
 use std::{
     alloc::Layout,
     any::Any,
-    fmt, io,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use triomphe::Arc as StorageArc;
@@ -40,6 +42,14 @@ pub struct ByteBudgetState {
 }
 
 impl ByteBudgetState {
+    fn charge(&self, bytes: usize) -> bool {
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes).filter(|next| *next <= self.limit)
+            })
+            .is_ok()
+    }
+
     /// Observe the original pinned counter without retaining another root owner.
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
@@ -57,20 +67,32 @@ pub struct ByteBudget {
     owner: BudgetOwner,
 }
 
+enum Funding {
+    OnDemand(ByteBudget),
+    Reserved { _credit: ByteLease },
+}
+
+struct Category {
+    funding: Funding,
+    usage: ByteBudgetState,
+}
+
 #[derive(Clone)]
 enum BudgetOwner {
     /// Typed projection and erased owner share the same pinned allocation.
     Local(OwningRef<'static, StorageArc<dyn Any + Send + Sync>, ByteBudgetState>),
     /// Retain the original counter through its thread-safe provider.
     Delegated(DelegatedBudget),
+    /// Storage for the local counters is admitted by the same aggregate it charges.
+    Category(Shared<Category>),
 }
 
 // Moving the handle moves only owner/projection pointers. The counter and its
 // allocation remain pinned at the original address until the final owner exits.
 impl Unpin for ByteBudget {}
 
-impl fmt::Debug for ByteBudget {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for ByteBudget {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("ByteBudget")
             .field("limit", &self.limit())
@@ -81,11 +103,11 @@ impl fmt::Debug for ByteBudget {
 
 impl ByteBudget {
     /// Exact source-bound triomphe0.1.17 root control and counter extent.
-    pub fn control_bytes() -> io::Result<usize> {
+    pub fn control_bytes() -> StdResult<usize> {
         Layout::new::<AtomicUsize>()
             .extend(Layout::new::<ByteBudgetState>())
             .map(|(layout, _)| layout.pad_to_align().size())
-            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+            .map_err(|_| StdErrorKind::OutOfMemory.into())
     }
 
     /// Admit root control before its allocation; no unavailable std Arc factory.
@@ -93,29 +115,85 @@ impl ByteBudget {
     /// Limits smaller than the complete root refuse with typed OutOfMemory
     /// before the allocator. Physical NULL has the same typed failure. Callers
     /// pass their actual total policy, without silently adding a payload margin.
-    pub fn try_new(limit: usize) -> io::Result<Self> {
+    pub fn try_new(limit: usize) -> StdResult<Self> {
         let root = Self::control_bytes()?;
         if limit < root {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let owner = StorageArc::try_new(ByteBudgetState {
             limit,
             used: AtomicUsize::new(root),
         })
-        .map_err(|_| io::ErrorKind::OutOfMemory)?
+        .map_err(|_| StdErrorKind::OutOfMemory)?
         .unsize(Coercion!(to dyn Any + Send + Sync));
         let value = OwningRef::new(owner).try_map(|state| {
             state
                 .downcast_ref::<ByteBudgetState>()
-                .ok_or(io::ErrorKind::InvalidData)
+                .ok_or(StdErrorKind::InvalidData)
         })?;
         Ok(Self {
             owner: BudgetOwner::Local(value),
         })
     }
 
+    /// Create a separately capped category under this process aggregate. Every live charge
+    /// must pass both limits. The category control itself remains charged to its parent
+    /// through deallocation. Descendants remain subject to this category and to all of its ancestors.
+    pub fn category(&self, limit: usize) -> StdResult<Self> {
+        self.admit_category(limit, 0)
+    }
+
+    /// Exact shared storage used by a category's control, charged once to its original parent.
+    pub fn category_control_bytes() -> StdResult<usize> {
+        PreparedShared::<Category>::storage_bytes()
+    }
+
+    /// Apply a total category ceiling to payload and its control. The underlying allocation
+    /// provides the parent charge, so recording its size locally does not take a second lease.
+    pub fn total_category(&self, limit: usize) -> StdResult<Self> {
+        self.admit_category(limit, Self::category_control_bytes()?)
+    }
+
+    fn admit_category(&self, limit: usize, initial_use: usize) -> StdResult<Self> {
+        if limit == 0 || limit > isize::MAX as usize {
+            return Err(StdErrorKind::InvalidInput.into());
+        }
+        if limit < initial_use {
+            return Err(StdErrorKind::OutOfMemory.into());
+        }
+        let owner = Shared::try_new(self, || Category {
+            funding: Funding::OnDemand(self.clone()),
+            usage: ByteBudgetState {
+                limit,
+                used: AtomicUsize::new(initial_use),
+            },
+        })?;
+        Ok(Self {
+            owner: BudgetOwner::Category(owner),
+        })
+    }
+
+    /// Reserve the full ceiling up front for control or repair that must remain available
+    /// while unrelated categories saturate. The last original owner returns this reservation.
+    pub fn reserved_category(&self, limit: usize) -> StdResult<Self> {
+        if limit == 0 {
+            return Err(StdErrorKind::InvalidInput.into());
+        }
+        let credit = self.reserve(limit).ok_or(StdErrorKind::OutOfMemory)?;
+        let owner = Shared::try_new(self, || Category {
+            funding: Funding::Reserved { _credit: credit },
+            usage: ByteBudgetState {
+                limit,
+                used: AtomicUsize::new(0),
+            },
+        })?;
+        Ok(Self {
+            owner: BudgetOwner::Category(owner),
+        })
+    }
+
     /// Retain a delegated domain and admit the actual local ownership controls.
-    pub fn from_delegate(delegate: impl ByteBudgetDelegate) -> io::Result<Self> {
+    pub fn from_delegate(delegate: impl ByteBudgetDelegate) -> StdResult<Self> {
         Ok(Self {
             owner: BudgetOwner::Delegated(DelegatedBudget::new(delegate)?),
         })
@@ -126,6 +204,7 @@ impl ByteBudget {
         match &self.owner {
             BudgetOwner::Local(value) => Some(value),
             BudgetOwner::Delegated(_) => None,
+            BudgetOwner::Category(value) => Some(&value.usage),
         }
     }
 
@@ -134,6 +213,7 @@ impl ByteBudget {
         match &self.owner {
             BudgetOwner::Local(value) => value.limit,
             BudgetOwner::Delegated(value) => value.usage().0,
+            BudgetOwner::Category(value) => value.usage.limit,
         }
     }
 
@@ -142,6 +222,7 @@ impl ByteBudget {
         match &self.owner {
             BudgetOwner::Local(value) => value.used_bytes(),
             BudgetOwner::Delegated(value) => value.usage().1,
+            BudgetOwner::Category(value) => value.usage.used_bytes(),
         }
     }
 
@@ -153,6 +234,9 @@ impl ByteBudget {
             }
             (BudgetOwner::Delegated(left), BudgetOwner::Delegated(right)) => {
                 left.same_domain(right)
+            }
+            (BudgetOwner::Category(left), BudgetOwner::Category(right)) => {
+                Shared::ptr_eq(left, right)
             }
             _ => false,
         }
@@ -168,12 +252,19 @@ impl ByteBudget {
 
     fn charge(&self, bytes: usize) -> bool {
         match &self.owner {
-            BudgetOwner::Local(value) => value
-                .used
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    used.checked_add(bytes).filter(|next| *next <= value.limit)
-                })
-                .is_ok(),
+            BudgetOwner::Local(value) => value.charge(bytes),
+            BudgetOwner::Category(value) => {
+                if !value.usage.charge(bytes) {
+                    return false;
+                }
+                if let Funding::OnDemand(parent) = &value.funding {
+                    if !parent.charge(bytes) {
+                        value.usage.used.fetch_sub(bytes, Ordering::AcqRel);
+                        return false;
+                    }
+                }
+                true
+            }
             BudgetOwner::Delegated(value) => value.reserve(bytes),
         }
     }
@@ -187,6 +278,12 @@ impl ByteBudget {
                 value.used.fetch_sub(bytes, Ordering::AcqRel);
             }
             BudgetOwner::Delegated(value) => value.relinquish(bytes),
+            BudgetOwner::Category(value) => {
+                value.usage.used.fetch_sub(bytes, Ordering::AcqRel);
+                if let Funding::OnDemand(parent) = &value.funding {
+                    parent.relinquish(bytes);
+                }
+            }
         }
     }
 }
@@ -299,12 +396,12 @@ impl From<ByteLease> for DataLease {
 
 impl DataLease {
     /// Transfer an already live original-domain receipt without returning its charge.
-    pub fn merge(&self, other: &mut ByteLease) -> io::Result<()> {
+    pub fn merge(&self, other: &mut ByteLease) -> StdResult<()> {
         let mut credit = self.credit.lock();
         if credit.merge(other) {
             Ok(())
         } else {
-            Err(io::ErrorKind::InvalidInput.into())
+            Err(StdErrorKind::InvalidInput.into())
         }
     }
     /// Borrow the same original domain without locking or constructing a new authority.
@@ -319,12 +416,12 @@ impl DataLease {
 
     /// Admit additional actual storage while all existing aliases retain earlier credit.
     /// New working/storage credit stays until the final actual receiving owner retires.
-    pub fn grow(&self, bytes: usize) -> io::Result<()> {
+    pub fn grow(&self, bytes: usize) -> StdResult<()> {
         let mut credit = self.credit.lock();
         if credit.grow(bytes) {
             Ok(())
         } else {
-            Err(io::ErrorKind::OutOfMemory.into())
+            Err(StdErrorKind::OutOfMemory.into())
         }
     }
 

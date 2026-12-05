@@ -1,7 +1,7 @@
 //! Pure conversion rejects unsupported capabilities before runtime activation.
 use crate::{
     config::{config_error, ChannelConfig, DeviceConfig, PointConfig},
-    model::{ControlPoint, Device, MmsChannel, ParameterPoint, Point},
+    model::{ControlPoint, Device, GooseChannel, GoosePoint, MmsChannel, ParameterPoint, Point},
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
@@ -53,7 +53,7 @@ impl SouthwardModelConverter for Iec61850Converter {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             ChannelConfig::Goose(config) => {
                 config.validate(channel.collection_type)?;
-                Ok(Arc::new(crate::model::GooseChannel {
+                Ok(Arc::new(GooseChannel {
                     id: channel.id,
                     name: channel.name,
                     driver_id: channel.driver_id,
@@ -103,7 +103,7 @@ impl SouthwardModelConverter for Iec61850Converter {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             PointConfig::GooseRead(config) if point.access_mode == AccessMode::Read => {
                 config.validate()?;
-                Ok(Arc::new(crate::model::GoosePoint {
+                Ok(Arc::new(GoosePoint {
                     id: point.id,
                     device_id: point.device_id,
                     name: point.name,

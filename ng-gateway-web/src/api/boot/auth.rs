@@ -5,7 +5,7 @@ use crate::{
     rbac::authenticated,
     response::{
         error::{json_response, output_failure, WebError},
-        WebResponse, WebResult,
+        handler, WebResponse, WebResult,
     },
     ManagementServices,
 };
@@ -20,18 +20,20 @@ use ng_gateway_domain::{
     domain::auth::LoginAttempt, error::rbac::RBACError, web::input::RequestInput, PermChecker,
 };
 use ng_gateway_runtime::admission::output::Output;
+use serde::Serialize;
+use web::{Data, ServiceConfig};
 
 pub(super) const ROUTER_PREFIX: &str = "/auth";
 
-pub fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route(
         "/ws-ticket",
-        web::post().to(crate::response::handler::RetainedHandler(ws_ticket)),
+        web::post().to(handler::RetainedHandler(ws_ticket)),
     )
     .route("/logout", web::post().to(logout))
     .route(
         "/password",
-        web::put().to(crate::response::handler::RetainedHandler(change_password)),
+        web::put().to(handler::RetainedHandler(change_password)),
     );
 }
 
@@ -65,7 +67,7 @@ pub(crate) async fn init_rbac_rules(
 
 pub async fn login(
     req: RequestJson<AuthLoginRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<HttpResponse>> {
     state
         .authentication
@@ -99,7 +101,7 @@ pub async fn login(
 
 async fn logout(
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<bool>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     state.authentication.logout(&principal).await?;
@@ -109,7 +111,7 @@ async fn logout(
 async fn change_password(
     context: RequestContext,
     req: RequestJson<AuthPasswordRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<AuthPasswordView>>> {
     let input = req
         .into_inner()
@@ -133,7 +135,7 @@ async fn ws_ticket(
     request: HttpRequest,
     context: RequestContext,
     payload: RequestJson<AuthTicketRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<HttpResponse>> {
     payload
         .into_inner()
@@ -155,7 +157,7 @@ async fn ws_ticket(
 }
 
 /// Private authentication output shares original admission and always disables caching.
-fn private_json<T: serde::Serialize>(value: T) -> HttpResponse {
+fn private_json<T: Serialize>(value: T) -> HttpResponse {
     let mut response = HttpResponse::Ok();
     response.insert_header((header::CACHE_CONTROL, "no-store"));
     match Output::current().and_then(|owner| json_response(owner, &mut response, &value)) {

@@ -1,7 +1,10 @@
 //! The public northward JSON envelope.
 
 use serde::{Deserialize, Serialize};
-use std::{fmt, sync::Arc};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    sync::Arc,
+};
 
 /// Stable JSON envelope used by northward plugins for interop.
 ///
@@ -91,8 +94,8 @@ pub enum EnvelopeKind {
     RpcResponseReceived,
 }
 
-impl fmt::Display for EnvelopeKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for EnvelopeKind {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(self.as_str())
     }
 }

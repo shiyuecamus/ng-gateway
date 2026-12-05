@@ -1,6 +1,8 @@
 //! Actual native TCP polling through the admitted host result owner.
 
 use super::*;
+use crate::handle::control_tests::native_peer::ControlPeer;
+use ::anyhow::Result as AnyhowResult;
 use ng_gateway_models::sample::{Freshness, QualityValidity};
 use ng_gateway_sdk::{
     admission::ByteBudget,
@@ -13,8 +15,8 @@ use ng_gateway_sdk::{
 /// pre-I/O denial, cancellation and subsequent recovery on the same connection.
 #[tokio::test]
 async fn polling_alias_result_retains_credit_through_host_disposition_and_recovers(
-) -> anyhow::Result<()> {
-    let peer = native_peer::ControlPeer::connect().await?;
+) -> AnyhowResult<()> {
+    let peer = ControlPeer::connect().await?;
     let handle = handle();
     handle.attach_session(peer.session.clone());
     let first = point("nsu=urn:physical-A;s=output")?;

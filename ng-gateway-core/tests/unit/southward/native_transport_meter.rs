@@ -8,7 +8,7 @@ use ng_gateway_sdk::{
     ffi::{abi::NG_STATUS_INVALID_BUFFER, transport_meter::NativeTransportMeter},
     southward::transport::{stream::MeteredStream, SouthwardTransportMeter},
 };
-use std::{sync::Arc, time::Duration};
+use std::{error::Error as StdError, io::Error as IoError, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -17,7 +17,7 @@ use tokio::{
 
 #[tokio::test]
 async fn native_transport_reports_actual_bytes_to_its_original_channel(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let metrics = NGMetricsHub::new()?;
     let original = ByteBudget::try_new(64 * 1024)?;
     let start = original.used_bytes();
@@ -56,7 +56,7 @@ async fn native_transport_reports_actual_bytes_to_its_original_channel(
         let mut confirmation = [0_u8; 3];
         native.read_exact(&mut confirmation).await?;
         assert_eq!(&confirmation, b"ack");
-        Ok::<(), std::io::Error>(())
+        Ok::<(), IoError>(())
     })
     .await??;
     let measured = channel.snapshot_metrics();

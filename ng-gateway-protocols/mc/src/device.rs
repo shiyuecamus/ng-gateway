@@ -1,7 +1,10 @@
 //! Native device codes and address notation from Mitsubishi SH-080008-AB.
 
 use crate::error::Error;
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// A wire address schema is independent of the outer 3E/4E frame family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -404,8 +407,8 @@ impl FromStr for Device {
     }
 }
 
-impl fmt::Display for Device {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Device {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(self.symbol())
     }
 }

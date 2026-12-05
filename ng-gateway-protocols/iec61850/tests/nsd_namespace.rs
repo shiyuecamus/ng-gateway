@@ -6,13 +6,13 @@ use ng_proto_iec61850::{
         PathComponent,
     },
     nsd::{
-        namespace::{Binding, Name},
+        namespace::{Binding, Level, Name, Rules, State, Unknown},
         set::{Limits as SetLimits, NamespaceSet},
         Document, Error, Limits, Role,
     },
     scl::{Document as SclDocument, Limits as SclLimits},
 };
-use std::error::Error as StdError;
+use std::{error::Error as StdError, ptr};
 
 /// Minimal schema-shaped originals keep namespace purpose and component release explicit.
 fn document(id: &str, purpose: &str, release: u8) -> Result<Document, Error> {
@@ -69,7 +69,7 @@ fn exact_binding_uses_pinned_release_and_never_selects_a_revision_default(
     else {
         return Err("missing exact pin".into());
     };
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         component,
         original.identity().component().ok_or("component")?
     ));
@@ -214,7 +214,7 @@ fn inherited_declaration_namespaces_keep_actual_cdc_definition_owner(
         let mut calls = 0;
         let bound = set.bind_declaration_namespaces(
             &declaration,
-            ng_proto_iec61850::nsd::namespace::Rules::Iec71Edition2,
+            Rules::Iec71Edition2,
             SetLimits::default(),
             &mut || {
                 calls += 1;
@@ -224,8 +224,8 @@ fn inherited_declaration_namespaces_keep_actual_cdc_definition_owner(
         if missing {
             assert!(matches!(
                 bound.data,
-                ng_proto_iec61850::nsd::namespace::State::Unknown {
-                    reason: ng_proto_iec61850::nsd::namespace::Unknown::UnspecifiedValue,
+                State::Unknown {
+                    reason: Unknown::UnspecifiedValue,
                     ..
                 }
             ));
@@ -242,22 +242,15 @@ fn inherited_declaration_namespaces_keep_actual_cdc_definition_owner(
                 bound.cdc_definition.ok_or("CDC definition")?.component(),
                 base.identity().component()
             );
-            assert!(matches!(
-                bound.cdc,
-                ng_proto_iec61850::nsd::namespace::State::Definition(_)
-            ));
-            let ng_proto_iec61850::nsd::namespace::State::Matched { component, value } = bound.data
-            else {
+            assert!(matches!(bound.cdc, State::Definition(_)));
+            let State::Matched { component, value } = bound.data else {
                 return Err("inherited data namespace missing".into());
             };
             assert_eq!(
                 component,
                 domain.identity().component().ok_or("domain component")?
             );
-            assert!(matches!(
-                value.level,
-                ng_proto_iec61850::nsd::namespace::Level::LogicalDevice
-            ));
+            assert!(matches!(value.level, Level::LogicalDevice));
         }
         for limits in [
             SetLimits {
@@ -272,7 +265,7 @@ fn inherited_declaration_namespaces_keep_actual_cdc_definition_owner(
             assert!(matches!(
                 set.bind_declaration_namespaces(
                     &declaration,
-                    ng_proto_iec61850::nsd::namespace::Rules::Iec71Edition2,
+                    Rules::Iec71Edition2,
                     limits,
                     &mut || Ok(())
                 ),
@@ -283,7 +276,7 @@ fn inherited_declaration_namespaces_keep_actual_cdc_definition_owner(
         assert!(matches!(
             set.bind_declaration_namespaces(
                 &declaration,
-                ng_proto_iec61850::nsd::namespace::Rules::Iec71Edition2,
+                Rules::Iec71Edition2,
                 SetLimits::default(),
                 &mut || {
                     now += 1;

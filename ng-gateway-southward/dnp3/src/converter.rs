@@ -11,13 +11,14 @@ use super::types::{
     Dnp3Action, Dnp3Channel, Dnp3CommandType, Dnp3ControlMode, Dnp3Device, Dnp3Parameter,
     Dnp3Point, Dnp3PointGroup,
 };
+use crate::types::Dnp3ChannelConfig;
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
         types::{AccessMode, CollectionType},
-        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
 };
@@ -51,7 +52,7 @@ impl SouthwardModelConverter for Dnp3Converter {
         &self,
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        let config: crate::types::Dnp3ChannelConfig = serde_json::from_value(channel.driver_config)
+        let config: Dnp3ChannelConfig = serde_json::from_value(channel.driver_config)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         config.validate()?;
         if channel.collection_type != CollectionType::Report {
@@ -185,9 +186,7 @@ impl SouthwardModelConverter for Dnp3Converter {
             command: action.command,
             input_parameters: inputs
                 .into_iter()
-                .map(|parameter| {
-                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
-                })
+                .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
                 .collect(),
         }))
     }
@@ -197,9 +196,9 @@ impl SouthwardModelConverter for Dnp3Converter {
 mod tests {
     use super::*;
     use ng_gateway_sdk::{southward::model::Parameter, transform::Transform};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
-    fn action(data_type: DataType, driver_config: serde_json::Value) -> ActionModel {
+    fn action(data_type: DataType, driver_config: Value) -> ActionModel {
         ActionModel {
             id: 1,
             device_id: 1,

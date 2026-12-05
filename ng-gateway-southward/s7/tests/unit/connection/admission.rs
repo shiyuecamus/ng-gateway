@@ -2,14 +2,19 @@
 
 use super::{handshake, ConnectionConfig};
 use crate::{framing::Codec, types::CpuType};
+use arc_swap::ArcSwapOption;
 use ng_proto_s7::{
     address::Address,
     reassembly::Assembly,
     transport::{Packet, Tpdu},
 };
-use std::{error::Error, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_util::codec::Framed;
+use std::{
+    error::Error,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_util::{codec::Framed, sync::CancellationToken};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -23,7 +28,7 @@ const WRONG_SETUP_REFERENCE: &[u8] = &[
     0xc0,
 ];
 
-async fn complete_request(peer: &mut tokio::io::DuplexStream) -> TestResult {
+async fn complete_request(peer: &mut DuplexStream) -> TestResult {
     let mut header = [0; 4];
     peer.read_exact(&mut header).await?;
     assert_eq!(&header[..2], &[3, 0]);
@@ -48,9 +53,7 @@ fn complete_eot_with_truncated_ack_header_cannot_become_a_fragment() {
     let mut assembly =
         Assembly::new(960, 16, Duration::from_secs(1)).expect("qualified assembly budget");
     assert!(
-        assembly
-            .receive(payload, end, std::time::Instant::now())
-            .is_err(),
+        assembly.receive(payload, end, Instant::now()).is_err(),
         "complete EOT malformed AckData was accepted as a waiting fragment"
     );
 }
@@ -62,14 +65,14 @@ async fn cc_cannot_accept_a_different_connection_reference() -> TestResult {
         write_timeout: Duration::from_millis(200),
         ..ConnectionConfig::default()
     });
-    let (stream, mut peer) = tokio::io::duplex(1024);
+    let (stream, mut peer) = io::duplex(1024);
     let mut transport = Framed::new(stream, Codec::default());
     let (result, peer_result) = tokio::join!(
         handshake::iso_connect(
             &mut transport,
             config,
-            Arc::new(arc_swap::ArcSwapOption::empty()),
-            tokio_util::sync::CancellationToken::new()
+            Arc::new(ArcSwapOption::empty()),
+            CancellationToken::new()
         ),
         async {
             complete_request(&mut peer).await?;
@@ -92,7 +95,7 @@ async fn setup_cannot_accept_a_different_request_reference() -> TestResult {
         write_timeout: Duration::from_millis(200),
         ..ConnectionConfig::default()
     });
-    let (stream, mut peer) = tokio::io::duplex(1024);
+    let (stream, mut peer) = io::duplex(1024);
     let mut transport = Framed::new(stream, Codec::default());
     let (result, peer_result) = tokio::join!(
         handshake::negotiation(
@@ -100,8 +103,8 @@ async fn setup_cannot_accept_a_different_request_reference() -> TestResult {
             config,
             0x1234,
             1024,
-            Arc::new(arc_swap::ArcSwapOption::empty()),
-            tokio_util::sync::CancellationToken::new()
+            Arc::new(ArcSwapOption::empty()),
+            CancellationToken::new()
         ),
         async {
             complete_request(&mut peer).await?;

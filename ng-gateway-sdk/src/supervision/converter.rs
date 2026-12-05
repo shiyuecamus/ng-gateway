@@ -16,6 +16,7 @@ use crate::{
         RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Convert southward models into runtime trait objects.
@@ -31,10 +32,7 @@ pub trait SouthwardModelConverter: Send + Sync + 'static {
 
 /// Convert northward plugin config JSON into a typed config object.
 pub trait NorthwardModelConverter: Send + Sync + 'static {
-    fn convert_plugin_config(
-        &self,
-        config: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>>;
+    fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>>;
 
     /// Check whether an already persisted identity can be replaced by the
     /// candidate without an out-of-band operator ceremony.

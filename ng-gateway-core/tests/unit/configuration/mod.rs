@@ -1,23 +1,39 @@
 use super::*;
+use crate::{
+    auth::tests,
+    configuration::Operation,
+    request_input_fixture,
+    southward::{index::RuntimeIndex, loader::SouthwardRegistration},
+};
+use ::bytes::Bytes;
+use ::chrono::{Duration as ChronoDuration, Utc};
+use ::tempfile::TempDir;
 use async_trait::async_trait;
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
     domain::{
-        channel::{ChangeChannelStatus, UpdateChannel},
+        channel::{ChangeChannelStatus, ChannelCreation, NewChannel, UpdateChannel},
         configuration::ConfigurationState,
         control::{
             ControlRegistration, ControlRouteProposal, ControlTransition, ControlVerification,
             ControlVerificationState,
         },
-        device::{NewDevice, UpdateDevice},
+        device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
+        driver::DriverArtifactIdentity,
         import::ImportedDevicePoints,
         point::{NewPoint, UpdatePoint},
+        resource_quota::southward_materials::SouthwardMaterialQuotaSnapshot,
     },
     enums::common::{
         AccessMode as StoredAccessMode, CollectionType as StoredCollectionType,
-        DataPointType as StoredDataPointType, ReportType as StoredReportType, Status,
+        DataPointType as StoredDataPointType, OsArch, OsType, ReportType as StoredReportType,
+        Status,
     },
-    error::storage::StorageError,
+    error::{
+        material::MaterialError,
+        storage::{StorageError, WriterError},
+        NGError as ErrorNGError,
+    },
     ports::{control_binding::ControlAuthorityStore, topology::ChannelInput},
     settings::{Collector, ControlSettings, EngineeringSettings, Sqlite},
 };
@@ -33,20 +49,25 @@ use ng_gateway_repository::{
     control_operation::SqliteControlOperations, installation::SqliteRepository,
 };
 use ng_gateway_runtime::{
-    admission::{ByteLease, DataLease},
+    admission::{ByteBudget as AdmissionByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
 use ng_gateway_sdk::{
-    collection::output::CollectionOutput,
+    allocation::{PreparedShared, Shared as AllocationShared},
+    capability::{Context as CapabilityContext, Definition, Reply},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    engineering::{self as ng_gateway_sdk_engineering, AssetDigest, Originals, ReadContext},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
+    revocation, sdk,
     southward::{
         model::{
             ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel,
             SouthwardInitContext,
         },
-        types::{AccessMode, CollectionType, DataPointType, ReportType},
+        preparation::{Context, Prepared, Resources},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status as TypesStatus},
         CollectItem, Driver, DriverConfig, DriverFactory, RuntimeAction, RuntimeChannel,
         RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
@@ -54,21 +75,30 @@ use ng_gateway_sdk::{
         observer::{Observer, SouthwardObserverLabels},
         state::{ConnectionState, Phase},
     },
+    transform::Transform,
 };
 use ng_gateway_test_support::{
-    sqlite::InstalledSqlite,
+    sqlite::{self, InstalledSqlite},
     sqlite_rows::{statement, ChannelRow, ConfigurationRow, DeviceRow, PointRow},
 };
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
 };
-use std::{future::pending, sync::atomic::AtomicUsize, time::Instant};
+use serde_json::{Error as JsonError, Value};
+use std::{
+    error::Error as StdError,
+    future::pending,
+    sync::{atomic::AtomicUsize, Mutex, Weak},
+    time::{Duration as TimeDuration, Instant},
+};
 use tokio::{
-    runtime::Builder,
+    runtime::{Builder, Handle},
     sync::{watch, Notify},
-    task::JoinSet,
+    task::{self, JoinSet},
+    time::{self, Instant as TimeInstant},
 };
 use uuid::Uuid;
+use watch::{Receiver, Sender};
 
 #[derive(Debug)]
 struct TestChannel {
@@ -94,7 +124,7 @@ impl RuntimeChannel for TestChannel {
     fn period(&self) -> Option<u32> {
         self.model.period
     }
-    fn status(&self) -> ng_gateway_sdk::southward::types::Status {
+    fn status(&self) -> TypesStatus {
         self.model.status
     }
     fn connection_policy(&self) -> &ConnectionPolicy {
@@ -122,7 +152,7 @@ impl RuntimeDevice for TestDevice {
     fn device_type(&self) -> &str {
         &self.model.device_type
     }
-    fn status(&self) -> ng_gateway_sdk::southward::types::Status {
+    fn status(&self) -> TypesStatus {
         self.model.status
     }
 }
@@ -130,8 +160,8 @@ impl RuntimeDevice for TestDevice {
 /// Exact nested immutable source, retained weakly by the fault-injection factory.
 #[derive(Clone)]
 struct MaterialOriginal {
-    owner: std::sync::Weak<dyn ng_gateway_sdk::engineering::Originals>,
-    digest: ng_gateway_sdk::engineering::AssetDigest,
+    owner: Weak<dyn Originals>,
+    digest: AssetDigest,
 }
 
 #[derive(Default)]
@@ -156,15 +186,15 @@ struct Controls {
     material_entered: Notify,
     material_release: Notify,
     /// A real original read can exercise nested host admission without retaining a service cycle.
-    material_original: std::sync::Mutex<Option<MaterialOriginal>>,
+    material_original: Mutex<Option<MaterialOriginal>>,
 }
 
 struct TestMaterials {
     controls: Arc<Controls>,
-    policy: serde_json::Value,
+    policy: Value,
 }
 #[async_trait]
-impl ng_gateway_sdk::southward::preparation::Resources for TestMaterials {
+impl Resources for TestMaterials {
     fn retained_bytes(&self) -> usize {
         256
     }
@@ -173,10 +203,7 @@ impl ng_gateway_sdk::southward::preparation::Resources for TestMaterials {
             .downcast_ref::<TestChannel>()
             .is_some_and(|channel| channel.model.driver_config == self.policy)
     }
-    async fn verify(
-        &self,
-        context: ng_gateway_sdk::southward::preparation::Context,
-    ) -> DriverResult<()> {
+    async fn verify(&self, context: Context) -> DriverResult<()> {
         context.check()?;
         if !self.accepts(context.channel.as_ref())
             || self.controls.material_invalid.load(Ordering::Acquire)
@@ -214,8 +241,8 @@ impl DriverFactory for TestFactory {
     }
     async fn prepare_configuration(
         &self,
-        context: ng_gateway_sdk::southward::preparation::Context,
-    ) -> DriverResult<Option<Arc<dyn ng_gateway_sdk::southward::preparation::Resources>>> {
+        context: Context,
+    ) -> DriverResult<Option<Arc<dyn Resources>>> {
         context.check()?;
         self.controls.material_calls.fetch_add(1, Ordering::AcqRel);
         self.controls.material_entered.notify_one();
@@ -241,7 +268,7 @@ impl DriverFactory for TestFactory {
             let source = originals
                 .model_input(
                     read.digest,
-                    ng_gateway_sdk::engineering::ReadContext {
+                    ReadContext {
                         deadline: context.deadline,
                         cancel: context.cancel.clone(),
                         max_bytes: 16 * 1024 * 1024,
@@ -268,20 +295,15 @@ impl DriverFactory for TestFactory {
         })))
     }
 
-    fn capabilities(&self) -> &'static [ng_gateway_sdk::capability::Definition] {
+    fn capabilities(&self) -> &'static [Definition] {
         capability_tests::DEFINITIONS
     }
     async fn create_driver(
         &self,
         ctx: SouthwardInitContext,
-    ) -> DriverResult<ng_gateway_sdk::allocation::Shared<dyn Driver>> {
-        let output_storage = ng_gateway_sdk::allocation::PreparedShared::try_new(
-            &ctx.allocation_budget,
-        )
-        .map_err(|error| {
-            ng_gateway_sdk::error::DriverError::ExecutionError(format!(
-                "fixture driver output admission refused: {error}"
-            ))
+    ) -> DriverResult<AllocationShared<dyn Driver>> {
+        let output_storage = PreparedShared::try_new(&ctx.allocation_budget).map_err(|error| {
+            DriverError::ExecutionError(format!("fixture driver output admission refused: {error}"))
         })?;
 
         self.controls.created.fetch_add(1, Ordering::AcqRel);
@@ -329,11 +351,9 @@ impl DriverFactory for TestFactory {
                 stall_start: channel.model.driver_config["startStall"] == true,
             })
             .map_err(|error| {
-                ng_gateway_sdk::error::DriverError::ExecutionError(format!(
-                    "driver output initialization failed: {error}"
-                ))
+                DriverError::ExecutionError(format!("driver output initialization failed: {error}"))
             })?
-            .map(|value| value as &dyn ng_gateway_sdk::southward::Driver))
+            .map(|value| value as &dyn Driver))
     }
     fn convert_runtime_channel(
         &self,
@@ -370,10 +390,10 @@ impl DriverFactory for TestFactory {
 }
 
 struct TestDriver {
-    _prepared: Option<ng_gateway_sdk::southward::preparation::Prepared>,
+    _prepared: Option<Prepared>,
     controls: Arc<Controls>,
     observer: Arc<dyn Observer>,
-    state: watch::Sender<Arc<ConnectionState>>,
+    state: Sender<Arc<ConnectionState>>,
     fail_start: bool,
     stall_start: bool,
 }
@@ -391,9 +411,9 @@ impl Driver for TestDriver {
     async fn invoke_capability(
         &self,
         id: &str,
-        request: bytes::Bytes,
-        context: ng_gateway_sdk::capability::Context,
-    ) -> DriverResult<ng_gateway_sdk::capability::Reply> {
+        request: Bytes,
+        context: CapabilityContext,
+    ) -> DriverResult<Reply> {
         if id != capability_tests::ID || serde_json::from_slice::<()>(&request).is_err() {
             return Err(DriverError::ConfigurationError(
                 "invalid fixture observation".into(),
@@ -446,14 +466,14 @@ impl Driver for TestDriver {
         self.set_state(Phase::Disconnected);
         Ok(())
     }
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.state.subscribe()
     }
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let output = CollectionOutput::new(
             &context,
             items
@@ -461,10 +481,7 @@ impl Driver for TestDriver {
                 .map(|(device, _)| (device.id(), device.device_name())),
             0,
         )?;
-        context
-            .run(async { Ok(output) })
-            .await?
-            .finish(chrono::Utc::now())
+        context.run(async { Ok(output) }).await?.finish(Utc::now())
     }
     async fn execute_action(
         &self,
@@ -505,13 +522,13 @@ impl RuntimePoint for TestPoint {
     fn key(&self) -> &str {
         &self.model.key
     }
-    fn r#type(&self) -> ng_gateway_sdk::southward::types::DataPointType {
+    fn r#type(&self) -> DataPointType {
         self.model.r#type
     }
-    fn data_type(&self) -> ng_gateway_models::value::data_type::DataType {
+    fn data_type(&self) -> DataType {
         self.model.data_type
     }
-    fn access_mode(&self) -> ng_gateway_sdk::southward::types::AccessMode {
+    fn access_mode(&self) -> AccessMode {
         self.model.access_mode
     }
     fn unit(&self) -> Option<&str> {
@@ -523,14 +540,14 @@ impl RuntimePoint for TestPoint {
     fn max_value(&self) -> Option<f64> {
         self.model.max_value
     }
-    fn transform(&self) -> &ng_gateway_sdk::transform::Transform {
+    fn transform(&self) -> &Transform {
         &self.model.transform
     }
 }
 
 #[test]
 fn mixed_access_topology_publishes_a_stable_readable_snapshot() {
-    let index = crate::southward::index::RuntimeIndex::default();
+    let index = RuntimeIndex::default();
     let make_point = |id: i32, access_mode| {
         Arc::new(TestPoint {
             model: PointModel {
@@ -544,7 +561,7 @@ fn mixed_access_topology_publishes_a_stable_readable_snapshot() {
                 unit: None,
                 min_value: None,
                 max_value: None,
-                transform: ng_gateway_sdk::transform::Transform::default(),
+                transform: Transform::default(),
                 driver_config: serde_json::json!({}),
             },
         }) as Arc<dyn RuntimePoint>
@@ -585,7 +602,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new(settings: Southward) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn new(settings: Southward) -> Result<Self, Box<dyn StdError>> {
         let installed = InstalledSqlite::new().await?;
         let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
         let fixture = Self::with_repository(
@@ -609,7 +626,7 @@ impl Fixture {
         db: DatabaseConnection,
         publication_limits: EngineeringPublicationQuotaLimits,
         engineering: Option<Arc<EngineeringService>>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn StdError>> {
         db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "PRAGMA foreign_keys=ON",
@@ -617,7 +634,7 @@ impl Fixture {
         .await?;
         db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
-            vec![ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(), ng_gateway_sdk::sdk::SDK_VERSION.into(), "b".repeat(64).into()],
+            vec![sdk::SDK_BOOT_CONTRACT.into(), sdk::SDK_VERSION.into(), "b".repeat(64).into()],
         )).await?;
         let channel =
             insert_fixture_channel(&db, new_channel("existing", serde_json::json!({}))).await?;
@@ -626,9 +643,8 @@ impl Fixture {
         let controls = Arc::new(Controls::default());
         let registry = Arc::new(DashMap::new());
         let allocation_budget = {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root = AdmissionByteBudget::control_bytes().expect("test root layout");
+            AdmissionByteBudget::try_new(
                 root.checked_add(256 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -639,41 +655,36 @@ impl Fixture {
                 controls: Arc::clone(&controls),
             })
             .map_err(|error| {
-                ng_gateway_domain::error::NGError::Error(format!(
-                    "fixture factory admission refused: {error}"
-                ))
+                ErrorNGError::Error(format!("fixture factory admission refused: {error}"))
             })?
             .map(|value| value as &dyn DriverFactory);
-        let artifact = ng_gateway_domain::domain::driver::DriverArtifactIdentity {
+        let artifact = DriverArtifactIdentity {
             checksum: "b".repeat(64),
             driver_type: "fixture".into(),
             version: "1.0.0".into(),
-            boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
-            sdk_version: ng_gateway_sdk::sdk::SDK_VERSION.into(),
-            os_type: ng_gateway_domain::enums::common::OsType::Mac,
-            os_arch: ng_gateway_domain::enums::common::OsArch::X86_64,
+            boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
+            sdk_version: sdk::SDK_VERSION.into(),
+            os_type: OsType::Mac,
+            os_arch: OsArch::X86_64,
             size: 1,
         };
-        registry.insert(
-            1,
-            crate::southward::loader::SouthwardRegistration::fixture(factory, artifact),
-        );
+        registry.insert(1, SouthwardRegistration::fixture(factory, artifact));
         let settings = Arc::new(settings);
         let runtime = Arc::new(NGSouthwardManager::new(
             registry,
             Arc::clone(&metrics),
             Arc::clone(&settings),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
-            allocation_budget.clone(),
-            tokio::runtime::Handle::current(),
+            Arc::new(revocation::Unavailable),
+            Arc::new(ng_gateway_sdk_engineering::Unavailable),
+            allocation_budget.clone().into(),
+            Handle::current(),
         )?);
         let collector = Arc::new(NGCollector::new(
             Collector::default(),
             Arc::clone(&runtime),
             metrics,
             CancellationToken::new(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
         ));
         let coordinator = ConfigurationCoordinator::new(ConfigurationCoordinatorParams {
             activation_store: repository.channel_activation_store(),
@@ -689,7 +700,7 @@ impl Fixture {
             publication_limits,
             engineering,
             control_capacity: ControlCapacity::from(&ControlSettings::default()),
-            host_runtime: tokio::runtime::Handle::current(),
+            host_runtime: Handle::current(),
             original: allocation_budget.clone(),
         })?;
         let receiving = Shared::try_new(&coordinator.original, || {
@@ -706,13 +717,11 @@ impl Fixture {
         })
     }
 
-    async fn channel_ids(&self) -> Result<BTreeSet<i32>, sea_orm::DbErr> {
+    async fn channel_ids(&self) -> Result<BTreeSet<i32>, DbErr> {
         ChannelRow::ids(&self.db).await
     }
 
-    fn material_quota(
-        &self,
-    ) -> ng_gateway_domain::domain::resource_quota::southward_materials::SouthwardMaterialQuotaSnapshot{
+    fn material_quota(&self) -> SouthwardMaterialQuotaSnapshot {
         self.coordinator
             .runtime
             .runtime
@@ -732,7 +741,29 @@ impl Fixture {
         ]
     }
 
-    async fn state(&self, id: i32) -> Result<ConfigurationRow, Box<dyn std::error::Error>> {
+    async fn create_channel_fixture(&self, channel: NewChannel) -> Result<(), Box<dyn StdError>> {
+        let (_, repository) = self
+            .installed
+            .as_ref()
+            .ok_or("channel creation requires its own installed fixture")?;
+        let authority = tests::channel_creation_grant(
+            repository.authentication_store().as_ref(),
+            channel.status,
+        )
+        .await?;
+        let input = request_input_fixture::input(&self.coordinator.original, || ChannelCreation {
+            channel,
+            authority,
+        })?;
+        self.coordinator
+            .create_channel(input)
+            .await
+            .into_parts()
+            .value?;
+        Ok(())
+    }
+
+    async fn state(&self, id: i32) -> Result<ConfigurationRow, Box<dyn StdError>> {
         Ok(ConfigurationRow::read(&self.db, id)
             .await?
             .ok_or("missing configuration state")?)
@@ -755,7 +786,7 @@ impl Fixture {
 async fn insert_fixture_channel(
     db: &DatabaseConnection,
     channel: NewChannel,
-) -> Result<i32, Box<dyn std::error::Error>> {
+) -> Result<i32, Box<dyn StdError>> {
     let transaction = db.begin().await?;
     let id = ChannelRow::insert(&transaction, channel).await?;
     transaction.commit().await?;
@@ -791,8 +822,9 @@ fn material_fixture(channel: &ChannelRow) -> ChannelInput {
     }
 }
 
-fn new_channel(name: &str, config: serde_json::Value) -> NewChannel {
+fn new_channel(name: &str, config: Value) -> NewChannel {
     NewChannel {
+        status: Status::Enabled,
         name: name.into(),
         driver_id: 1,
         collection_type: StoredCollectionType::Report,
@@ -808,7 +840,7 @@ mod publication_tests;
 
 #[test]
 fn activated_collection_outlives_the_configuration_requests_runtime(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let host = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -838,13 +870,13 @@ fn activated_collection_outlives_the_configuration_requests_runtime(
         fixture
             .coordinator
             .runtime
-            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
             .await
     })?;
     Ok(())
 }
 
-fn update_channel(id: i32, name: &str, config: serde_json::Value) -> ConfigurationChange {
+fn update_channel(id: i32, name: &str, config: Value) -> ConfigurationChange {
     ConfigurationChange::UpdateChannel(Box::new(UpdateChannel {
         id,
         name: name.into(),
@@ -859,7 +891,7 @@ fn update_channel(id: i32, name: &str, config: serde_json::Value) -> Configurati
 
 #[tokio::test]
 async fn complete_channel_update_clears_polling_period_when_switching_to_reports(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     for (collection_type, period) in [
         (StoredCollectionType::Collection, Some(500)),
@@ -894,7 +926,7 @@ async fn complete_channel_update_clears_polling_period_when_switching_to_reports
 
 #[tokio::test]
 async fn topology_updates_commit_nullable_changes_and_keep_device_status(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.controls.engineering.store(true, Ordering::Release);
     let address = serde_json::json!({"address": 7});
@@ -910,12 +942,10 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
     let device = DeviceRow::first(&fixture.db).await?.ok_or("device")?;
     fixture
         .coordinator
-        .apply_fixture(ConfigurationChange::SetDeviceStatus(
-            ng_gateway_domain::domain::device::ChangeDeviceStatus {
-                id: device.id,
-                status: Status::Disabled,
-            },
-        ))
+        .apply_fixture(ConfigurationChange::SetDeviceStatus(ChangeDeviceStatus {
+            id: device.id,
+            status: Status::Disabled,
+        }))
         .await?;
     fixture
         .coordinator
@@ -924,7 +954,7 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
             name: "temperature".into(),
             key: "temp".into(),
             r#type: StoredDataPointType::Telemetry,
-            data_type: DataType::UInt16.into(),
+            data_type: DataType::UInt16,
             access_mode: StoredAccessMode::Read,
             unit: Some("C".into()),
             min_value: Some(0.0),
@@ -998,7 +1028,7 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
 
 #[tokio::test]
 async fn strict_validation_rolls_back_desired_and_keeps_old_runtime_live(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.coordinator.reactivate(1, 1).await?;
     let ingress = fixture
@@ -1036,7 +1066,7 @@ async fn strict_validation_rolls_back_desired_and_keeps_old_runtime_live(
 
 #[tokio::test]
 async fn factory_failure_keeps_committed_desired_and_permanently_revokes_old_source(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.coordinator.reactivate(1, 1).await?;
     let ingress = fixture
@@ -1075,8 +1105,7 @@ async fn factory_failure_keeps_committed_desired_and_permanently_revokes_old_sou
 }
 
 #[tokio::test]
-async fn activation_deadline_marks_the_fenced_runtime_failed(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn activation_deadline_marks_the_fenced_runtime_failed() -> Result<(), Box<dyn StdError>> {
     let settings = serde_json::from_value(serde_json::json!({ "start_timeout_ms": 50 }))?;
     let fixture = Fixture::new(settings).await?;
     fixture.coordinator.reactivate(1, 1).await?;
@@ -1124,7 +1153,7 @@ async fn activation_deadline_marks_the_fenced_runtime_failed(
 
 #[tokio::test]
 async fn caller_cancellation_after_commit_does_not_cancel_activation_or_hold_database_transaction(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.coordinator.reactivate(1, 1).await?;
     let coordinator = Arc::clone(&fixture.coordinator);
@@ -1172,11 +1201,9 @@ async fn caller_cancellation_after_commit_does_not_cancel_activation_or_hold_dat
 }
 
 #[tokio::test]
-async fn create_disable_and_delete_use_the_same_fenced_workflow(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn create_disable_and_delete_use_the_same_fenced_workflow() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture
-        .coordinator
         .create_channel_fixture(new_channel("created", serde_json::json!({})))
         .await?;
     let ids = fixture.channel_ids().await?;
@@ -1193,7 +1220,7 @@ async fn create_disable_and_delete_use_the_same_fenced_workflow(
     assert_eq!(state.desired_revision, 2);
     assert_eq!(state.applied_revision, Some(2));
     assert_eq!(state.state, ConfigurationState::Disabled);
-    let deletion = crate::request_input_fixture::input(&fixture.coordinator.original, || id)?;
+    let deletion = request_input_fixture::input(&fixture.coordinator.original, || id)?;
     fixture
         .coordinator
         .delete_channel(deletion)
@@ -1208,11 +1235,10 @@ async fn create_disable_and_delete_use_the_same_fenced_workflow(
 
 #[tokio::test]
 async fn moved_device_changes_both_channel_revisions_without_partial_index_ownership(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.coordinator.reactivate(1, 1).await?;
     fixture
-        .coordinator
         .create_channel_fixture(new_channel("other", serde_json::json!({})))
         .await?;
     let other = *fixture
@@ -1266,7 +1292,7 @@ async fn moved_device_changes_both_channel_revisions_without_partial_index_owner
 
 #[tokio::test]
 async fn startup_returns_after_pending_is_durable_and_one_failed_ied_does_not_block_others(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let db = &fixture.db;
     db.execute_raw(Statement::from_sql_and_values(
@@ -1299,9 +1325,9 @@ async fn startup_returns_after_pending_is_durable_and_one_failed_ied_does_not_bl
         loop {
             let state = fixture.state(other).await?;
             if state.state == ConfigurationState::Active {
-                return Ok::<_, Box<dyn std::error::Error>>(());
+                return Ok::<_, Box<dyn StdError>>(());
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await??;
@@ -1313,7 +1339,7 @@ async fn startup_returns_after_pending_is_durable_and_one_failed_ied_does_not_bl
 
 #[tokio::test]
 async fn manual_recovery_uses_the_same_revision_and_rejects_stale_requests(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.controls.unavailable.store(true, Ordering::Release);
     fixture.coordinator.reactivate(1, 1).await?;
@@ -1332,7 +1358,7 @@ async fn manual_recovery_uses_the_same_revision_and_rejects_stale_requests(
 }
 
 #[tokio::test]
-async fn reactivation_writer_failure() -> Result<(), Box<dyn std::error::Error>> {
+async fn reactivation_writer_failure() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let before = fixture.state(1).await?;
     let db = &fixture.db;
@@ -1380,7 +1406,7 @@ async fn reactivation_writer_failure() -> Result<(), Box<dyn std::error::Error>>
 
 /// Reject a late driver-model error before publishing devices, points or a revision.
 #[tokio::test]
-async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn std::error::Error>> {
+async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.controls.engineering.store(true, Ordering::Release);
     fixture.coordinator.reactivate(1, 1).await?;
@@ -1393,7 +1419,7 @@ async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn std::err
                 "type": 1, "dataType": 3, "accessMode": 2, "driverConfig": {},
                 "transformNegate": false
             }))?;
-            Ok::<_, serde_json::Error>(ImportedDevicePoints {
+            Ok::<_, JsonError>(ImportedDevicePoints {
                 device: NewDevice {
                     channel_id: 1,
                     device_name: key.into(),
@@ -1416,14 +1442,20 @@ async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn std::err
         .await;
     db.execute_unprepared("DROP TRIGGER refuse_workbook_point")
         .await?;
-    let Err(NGError::StorageError(StorageError::TransactionRollback(failure))) = rejected else {
+    let Err(NGError::StorageError(StorageError::Writer(WriterError::TransactionRollback {
+        failure,
+        ..
+    }))) = rejected
+    else {
         return Err(format!("Workbook rollback lost its original failure: {rejected:?}").into());
     };
-    assert!(matches!(&failure.primary,
-        NGError::StorageError(StorageError::DBError(error))
+    assert!(matches!(failure.primary.downcast_ref::<NGError>(),
+        Some(NGError::StorageError(StorageError::DBError(error)))
             if error.to_string().contains("fixture automatically rolled back workbook import")));
-    assert!(matches!(&failure.rollback, StorageError::DBError(error)
-        if error.to_string().contains("cannot rollback - no transaction is active")));
+    assert!(failure
+        .rollback
+        .to_string()
+        .contains("cannot rollback - no transaction is active"));
     assert!(DeviceRow::all(db).await?.is_empty());
     assert!(PointRow::all(db).await?.is_empty());
     assert_eq!(
@@ -1483,7 +1515,7 @@ async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn std::err
 
 #[tokio::test]
 async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_waiters(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let settings = serde_json::from_value::<Southward>(serde_json::json!({
         "configuration_max_pending": 1, "configuration_max_pending_bytes": 4096,
     }))?;
@@ -1543,9 +1575,9 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
         "configuration_max_pending": 2, "configuration_max_pending_bytes": 12,
     }))?;
     let byte_owner = Fixture::new(settings).await?;
-    let permit = byte_owner.coordinator.reserve(&super::Operation::Restore)?;
+    let permit = byte_owner.coordinator.reserve(&Operation::Restore)?;
     assert!(matches!(
-        byte_owner.coordinator.reserve(&super::Operation::Restore),
+        byte_owner.coordinator.reserve(&Operation::Restore),
         Err(NGError::ServiceUnavailable)
     ));
     let held = byte_owner.coordinator.quota_snapshot()?;
@@ -1554,7 +1586,7 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
     assert_eq!(held.refused_bytes.0, 1);
     drop(permit);
     assert_eq!(byte_owner.coordinator.quota_snapshot()?.bytes.used.0, 0);
-    drop(byte_owner.coordinator.reserve(&super::Operation::Restore)?);
+    drop(byte_owner.coordinator.reserve(&Operation::Restore)?);
     Ok(())
 }
 
@@ -1563,7 +1595,7 @@ async fn bind_device(
     fixture: &Fixture,
     channel_id: i32,
     authority_id: PhysicalAuthorityId,
-) -> Result<i32, Box<dyn std::error::Error>> {
+) -> Result<i32, Box<dyn StdError>> {
     fixture
         .coordinator
         .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
@@ -1620,9 +1652,7 @@ fn engineering_verification() -> ControlVerification {
     }
 }
 
-async fn physical_authority(
-    fixture: &Fixture,
-) -> Result<PhysicalAuthorityId, Box<dyn std::error::Error>> {
+async fn physical_authority(fixture: &Fixture) -> Result<PhysicalAuthorityId, Box<dyn StdError>> {
     let id = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
     let receiving = Shared::try_new(&fixture.coordinator.original, || {
         DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
@@ -1654,7 +1684,7 @@ async fn unknown_operation(
     fixture: &Fixture,
     authority_id: PhysicalAuthorityId,
     device_id: i32,
-) -> Result<Uuid, Box<dyn std::error::Error>> {
+) -> Result<Uuid, Box<dyn StdError>> {
     let id = Uuid::new_v4();
     let receiving = Shared::try_new(&fixture.coordinator.original, || {
         DataLease::from(ByteLease::new(fixture.coordinator.original.clone()))
@@ -1662,29 +1692,32 @@ async fn unknown_operation(
     fixture
         .operations
         .register(
-            &ControlRegistration {
-                session: None,
-                operation_id: id,
-                principal: "app:1".into(),
-                scope: "fixture".into(),
-                idempotency_key: id.to_string(),
-                client_request: serde_json::json!({"write": true}),
-                target_snapshot: serde_json::json!({"address": 7}),
-                channel_id: 1,
-                device_id,
-                authority_binding_revision: 2,
-                binding: ControlBinding {
-                    authority_id,
-                    requires_termination: true,
-                    requires_release: false,
-                    footprints: vec![ControlFootprint::Object {
-                        space: "fixture".into(),
-                        key: "physical-output".into(),
-                    }],
+            sqlite::control_registration(
+                &ControlRegistration {
+                    session: None,
+                    operation_id: id,
+                    principal: "app:1".into(),
+                    scope: "fixture".into(),
+                    idempotency_key: id.to_string(),
+                    client_request: serde_json::json!({"write": true}),
+                    target_snapshot: serde_json::json!({"address": 7}),
+                    channel_id: 1,
+                    device_id,
+                    authority_binding_revision: 2,
+                    binding: ControlBinding {
+                        authority_id,
+                        requires_termination: true,
+                        requires_release: false,
+                        footprints: vec![ControlFootprint::Object {
+                            space: "fixture".into(),
+                            key: "physical-output".into(),
+                        }],
+                    },
+                    configuration_revision: fixture.state(1).await?.desired_revision_value()?,
+                    deadline: Utc::now() + ChronoDuration::minutes(5),
                 },
-                configuration_revision: fixture.state(1).await?.desired_revision_value()?,
-                deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
-            },
+                &receiving,
+            )?,
             &fixture.coordinator.control_capacity,
             &receiving,
         )
@@ -1719,12 +1752,11 @@ async fn unknown_operation(
 
 #[tokio::test]
 async fn unknown_control_freezes_all_route_aliases_but_same_revision_monitoring_can_recover(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let authority = physical_authority(&fixture).await?;
     let first = bind_device(&fixture, 1, authority).await?;
     fixture
-        .coordinator
         .create_channel_fixture(new_channel("alias", serde_json::json!({})))
         .await?;
     let alias = *fixture
@@ -1793,7 +1825,7 @@ async fn unknown_control_freezes_all_route_aliases_but_same_revision_monitoring_
 
 #[tokio::test]
 async fn route_verification_changes_only_with_physical_configuration_and_rolls_back_atomically(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let authority = physical_authority(&fixture).await?;
     let device_id = bind_device(&fixture, 1, authority).await?;
@@ -1858,12 +1890,11 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
 
 #[tokio::test]
 async fn settled_route_deletion_and_device_move_retain_engineering_history(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let authority = physical_authority(&fixture).await?;
     let device_id = bind_device(&fixture, 1, authority).await?;
     fixture
-        .coordinator
         .create_channel_fixture(new_channel("destination", serde_json::json!({})))
         .await?;
     let other = *fixture
@@ -1896,7 +1927,7 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
     );
     let events = fixture.authority_events(authority).await?;
     assert_eq!(events.last().map(String::as_str), Some("routeRemoved"));
-    let deletion = crate::request_input_fixture::input(&fixture.coordinator.original, || other)?;
+    let deletion = request_input_fixture::input(&fixture.coordinator.original, || other)?;
     fixture
         .coordinator
         .delete_channel(deletion)
@@ -1922,7 +1953,7 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
 
 #[tokio::test]
 async fn channel_readers_share_dispatch_access_and_configuration_writer_waits(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let gate = fixture.coordinator.gates.lock_for(1);
     let first = Arc::clone(&gate).read_owned().await;
@@ -1950,7 +1981,7 @@ async fn channel_readers_share_dispatch_access_and_configuration_writer_waits(
 
 #[tokio::test]
 async fn failed_engineering_audit_rolls_back_device_delete_before_runtime_revoke(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let authority = physical_authority(&fixture).await?;
     let device_id = bind_device(&fixture, 1, authority).await?;
@@ -1989,7 +2020,7 @@ mod capability_tests;
 
 #[tokio::test]
 async fn material_rejection_preserves_desired_topology_before_sql_commit(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let before = fixture.state(1).await?;
     let channel = ChannelRow::read(&fixture.db, 1).await?;
@@ -2002,7 +2033,7 @@ async fn material_rejection_preserves_desired_topology_before_sql_commit(
         ))
         .await;
     assert!(
-        matches!(result, Err(NGError::Material(ng_gateway_domain::error::material::MaterialError::Invalid(message))) if message.contains("material rejected"))
+        matches!(result, Err(NGError::Material(MaterialError::Invalid(message))) if message.contains("material rejected"))
     );
     assert_eq!(fixture.state(1).await?, before);
     assert_eq!(ChannelRow::read(&fixture.db, 1).await?, channel);
@@ -2012,14 +2043,14 @@ async fn material_rejection_preserves_desired_topology_before_sql_commit(
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding_sql(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture
         .controls
@@ -2036,7 +2067,7 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
             ))
             .await
     });
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_secs(2),
         fixture.controls.material_entered.notified(),
     )
@@ -2044,17 +2075,17 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
     request.abort();
     assert!(request.await.is_err_and(|cause| cause.is_cancelled()));
     // The sole real SQLite connection remains available while native preparation waits.
-    let before = tokio::time::timeout(Duration::from_secs(1), fixture.state(1)).await??;
+    let before = time::timeout(Duration::from_secs(1), fixture.state(1)).await??;
     assert_eq!(before.desired_revision_value()?, 1);
     assert_eq!(fixture.material_quota().compilations.available.0, 3);
     assert_eq!(fixture.material_quota().bytes.available.0, bytes - 256);
     fixture.controls.material_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    time::timeout(Duration::from_secs(3), async {
         loop {
             if fixture.state(1).await?.desired_revision_value()? == 2 {
-                break Ok::<_, Box<dyn std::error::Error>>(());
+                break Ok::<_, Box<dyn StdError>>(());
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await??;
@@ -2064,7 +2095,7 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     assert_eq!(fixture.material_quota().bytes.available.0, bytes);
     Ok(())
@@ -2072,7 +2103,7 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
 
 #[tokio::test]
 async fn shutdown_joins_actual_material_completion_before_releasing_admission(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture
         .controls
@@ -2088,18 +2119,16 @@ async fn shutdown_joins_actual_material_completion_before_releasing_admission(
             ))
             .await
     });
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_secs(2),
         fixture.controls.material_entered.notified(),
     )
     .await?;
     let coordinator = Arc::clone(&fixture.coordinator);
     let mut shutdown = tokio::spawn(async move { coordinator.shutdown().await });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), &mut shutdown)
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(30), &mut shutdown)
+        .await
+        .is_err());
     assert_eq!(fixture.material_quota().compilations.available.0, 3);
     fixture.controls.material_release.notify_one();
     shutdown.await??;
@@ -2109,14 +2138,14 @@ async fn shutdown_joins_actual_material_completion_before_releasing_admission(
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn compiled_resource_byte_admission_is_retained_and_never_evicts_an_owner(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let settings: Southward =
         serde_json::from_value(serde_json::json!({"material_max_bytes":1024}))?;
     let fixture = Fixture::new(settings).await?;
@@ -2147,9 +2176,7 @@ async fn compiled_resource_byte_admission_is_retained_and_never_evicts_an_owner(
                 CancellationToken::new()
             )
             .await,
-        Err(NGError::Material(
-            ng_gateway_domain::error::material::MaterialError::Capacity(_)
-        ))
+        Err(NGError::Material(MaterialError::Capacity(_)))
     ));
     assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 4);
     assert_eq!(fixture.material_quota().refused_bytes.0, 1);
@@ -2171,14 +2198,14 @@ async fn compiled_resource_byte_admission_is_retained_and_never_evicts_an_owner(
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn startup_material_failure_is_durable_without_advancing_the_desired_revision(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     let changed = fixture
         .db
@@ -2189,7 +2216,7 @@ async fn startup_material_failure_is_durable_without_advancing_the_desired_revis
         .await?;
     assert_eq!(changed.rows_affected(), 1);
     fixture.coordinator.restore().await?;
-    tokio::time::timeout(Duration::from_secs(3), async {
+    time::timeout(Duration::from_secs(3), async {
         loop {
             let state = fixture.state(1).await?;
             if state.state == ConfigurationState::Failed {
@@ -2198,9 +2225,9 @@ async fn startup_material_failure_is_durable_without_advancing_the_desired_revis
                 assert!(state
                     .last_error
                     .is_some_and(|message| message.contains("material rejected")));
-                break Ok::<_, Box<dyn std::error::Error>>(());
+                break Ok::<_, Box<dyn StdError>>(());
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await??;
@@ -2209,14 +2236,14 @@ async fn startup_material_failure_is_durable_without_advancing_the_desired_revis
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture
         .controls
@@ -2238,9 +2265,9 @@ async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
                 .await
         });
     }
-    tokio::time::timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         while fixture.controls.material_calls.load(Ordering::Acquire) != 4 {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -2254,9 +2281,7 @@ async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
                 CancellationToken::new()
             )
             .await,
-        Err(NGError::Material(
-            ng_gateway_domain::error::material::MaterialError::Capacity(_)
-        ))
+        Err(NGError::Material(MaterialError::Capacity(_)))
     ));
     assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 4);
     let saturated = fixture.material_quota();
@@ -2277,14 +2302,14 @@ async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn material_staging_is_returned_only_after_compile_and_retained_bytes_follow_last_owner(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let settings: Southward =
         serde_json::from_value(serde_json::json!({"material_max_bytes":1024}))?;
     let fixture = Fixture::new(settings).await?;
@@ -2315,7 +2340,7 @@ async fn material_staging_is_returned_only_after_compile_and_retained_bytes_foll
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     Ok(())
 }
@@ -2323,7 +2348,7 @@ async fn material_staging_is_returned_only_after_compile_and_retained_bytes_foll
 /// Runtime gauges follow committed topology and fenced connection transitions, including retirement.
 #[tokio::test]
 async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.controls.engineering.store(true, Ordering::Release);
     assert_eq!(fixture.topology_counts().await, [0, 0, 0, 0, 0]);
@@ -2406,9 +2431,31 @@ async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
     fixture
         .coordinator
         .runtime
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
         .await?;
     assert_eq!(fixture.topology_counts().await, [0, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// A preadmitted upload/parser receipt can be wider than the actual queued SQLite mutation.
+#[tokio::test]
+async fn imported_devices_use_their_moved_backing_under_a_large_original_receipt(
+) -> Result<(), Box<dyn StdError>> {
+    let fixture = Fixture::new(Southward::default()).await?;
+    let input = request_input_fixture::input(&fixture.coordinator.original, || {
+        ConfigurationChange::ImportDevicePoints(vec![ImportedDevicePoints {
+            device: NewDevice {
+                channel_id: 1,
+                device_name: "receipt-owner".into(),
+                device_type: "fixture".into(),
+                driver_config: None,
+            },
+            points: vec![],
+        }])
+    })?;
+    input.reserve(48 * 1024 * 1024)?;
+    fixture.coordinator.apply(input).await.into_parts().value?;
+    assert_eq!(DeviceRow::all(&fixture.db).await?.len(), 1);
     Ok(())
 }
 
@@ -2418,14 +2465,9 @@ impl ConfigurationCoordinator {
         self: &Arc<Self>,
         change: ConfigurationChange,
     ) -> NGResult<()> {
-        let input = crate::request_input_fixture::input(&self.original, || change)
-            .map_err(|_| overloaded())?;
+        let input =
+            request_input_fixture::input(&self.original, || change).map_err(|_| overloaded())?;
         self.apply(input).await.into_parts().value
-    }
-    async fn create_channel_fixture(self: &Arc<Self>, channel: NewChannel) -> NGResult<()> {
-        let input = crate::request_input_fixture::input(&self.original, || channel)
-            .map_err(|_| overloaded())?;
-        self.create_channel(input).await.into_parts().value
     }
     async fn change_channel_status_fixture(
         self: &Arc<Self>,
@@ -2446,24 +2488,24 @@ impl ConfigurationCoordinator {
         self: &Arc<Self>,
         proposal: PreparedPublication,
     ) -> NGResult<PublicationReceipt> {
-        let input = crate::request_input_fixture::input(&self.original, || proposal)
-            .map_err(|_| overloaded())?;
+        let input =
+            request_input_fixture::input(&self.original, || proposal).map_err(|_| overloaded())?;
         self.publish(input).await.into_parts().value
     }
 }
 
 #[tokio::test]
 async fn startup_and_manual_recovery_wait_for_existing_sqlite_writer_before_reading_snapshot(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for startup in [true, false] {
-        let directory = tempfile::TempDir::new()?;
+        let directory = TempDir::new()?;
         let path = directory.path().join("recovery.db");
         let config = Sqlite {
             path: path
                 .to_str()
                 .ok_or("recovery database path is not UTF-8")?
                 .into(),
-            max_connections: 4,
+            max_read_connections: 4,
             ..Sqlite::default()
         };
         let storage = ByteBudget::try_new(64 * 1024 * 1024)?;
@@ -2506,12 +2548,12 @@ async fn startup_and_manual_recovery_wait_for_existing_sqlite_writer_before_read
                 let state = fixture.state(1).await?;
                 if state.state == ConfigurationState::Active {
                     assert_eq!(state.desired_revision, 1);
-                    return Ok::<_, Box<dyn std::error::Error>>(());
+                    return Ok::<_, Box<dyn StdError>>(());
                 }
                 if state.state == ConfigurationState::Failed {
                     return Err(format!("recovery failed: {state:?}").into());
                 }
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await??;

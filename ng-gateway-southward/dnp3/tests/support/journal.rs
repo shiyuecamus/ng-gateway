@@ -2,8 +2,12 @@ use ng_gateway_models::control::{binding::ControlBinding, phase::ControlSendPhas
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-    control::{ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
+    control::{
+        ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget,
+        ProtocolCompletion,
+    },
     error::{DriverError, DriverResult},
+    ingress::IngressGeneration,
 };
 
 use serde_json::Value;
@@ -22,7 +26,7 @@ pub struct Journal {
 
 #[async_trait::async_trait]
 impl ControlProgress for Journal {
-    async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ValidationError(
             "unexpected audit-budget preflight".into(),
         ))
@@ -43,11 +47,7 @@ impl ControlProgress for Journal {
         ))
     }
 
-    async fn record_termination(
-        &self,
-        _: ng_gateway_sdk::control::ProtocolCompletion,
-        _: Value,
-    ) -> DriverResult<()> {
+    async fn record_termination(&self, _: ProtocolCompletion, _: Value) -> DriverResult<()> {
         Err(DriverError::ValidationError(
             "unexpected termination result".into(),
         ))
@@ -105,7 +105,7 @@ impl Input {
                 binding,
                 authority_binding_revision: 1,
                 configuration_revision: 1,
-                generation: ng_gateway_sdk::ingress::IngressGeneration {
+                generation: IngressGeneration {
                     config_epoch: 1,
                     session_epoch: 1,
                 },

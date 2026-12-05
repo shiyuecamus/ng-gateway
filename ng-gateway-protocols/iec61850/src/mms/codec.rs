@@ -10,16 +10,20 @@ use super::{
 };
 use crate::{
     asn1::{children, context, explicit, ordered, universal, DecodeBudget},
-    ber::{Class, Element, EncodeLimits, LengthForm, Writer},
+    ber::{Class, Element, EncodeLimits, LengthForm, Tag, Writer},
     error::ProtocolError,
+    mms::{
+        data::Limits as DataLimits,
+        initiate::{Initiate, Limits as InitiateLimits},
+    },
 };
 use bytes::Bytes;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    pub data: data::Limits,
-    pub initiate: initiate::Limits,
+    pub data: DataLimits,
+    pub initiate: InitiateLimits,
     pub max_identifier_bytes: usize,
     pub max_variables: usize,
     pub max_named_list_members: usize,
@@ -32,8 +36,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            data: data::Limits::default(),
-            initiate: initiate::Limits::default(),
+            data: DataLimits::default(),
+            initiate: InitiateLimits::default(),
             max_identifier_bytes: 255,
             max_variables: 1024,
             max_named_list_members: 4096,
@@ -276,7 +280,7 @@ pub struct InformationReport<'a> {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pdu<'a> {
-    Initiate(initiate::Initiate<'a>),
+    Initiate(Initiate<'a>),
     InitiateError(ServiceError<'a>),
     Request {
         invoke_id: u32,
@@ -449,7 +453,7 @@ fn variable_access<'a>(
 }
 fn access_results<'a>(
     element: Element<'a>,
-    tag: crate::ber::Tag,
+    tag: Tag,
     limits: Limits,
     max_results: usize,
     budget: &mut DecodeBudget,
@@ -1114,7 +1118,7 @@ fn type_specification<'a>(
 }
 fn service_error<'a>(
     root: Element<'a>,
-    tag: crate::ber::Tag,
+    tag: Tag,
     limits: Limits,
     budget: &mut DecodeBudget,
 ) -> Result<ServiceError<'a>, ProtocolError> {
@@ -1229,11 +1233,7 @@ fn reject(root: Element<'_>, budget: &mut DecodeBudget) -> Result<Reject, Protoc
         reason,
     })
 }
-fn write_identifier(
-    writer: &mut Writer,
-    tag: crate::ber::Tag,
-    name: &str,
-) -> Result<(), ProtocolError> {
+fn write_identifier(writer: &mut Writer, tag: Tag, name: &str) -> Result<(), ProtocolError> {
     writer.primitive(tag, name.as_bytes())
 }
 fn write_name(writer: &mut Writer, name: &ObjectName<'_>) -> Result<(), ProtocolError> {

@@ -1,14 +1,18 @@
 //! Protected installation identity and one-time bootstrap credentials.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ng_gateway_domain::{domain::auth_session::CredentialSnapshot, error::auth::AuthError};
+use bcrypt::HashParts;
+use ng_gateway_domain::{
+    authentication, domain::auth_session::CredentialSnapshot, error::auth::AuthError,
+};
 use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
-    io::{Read, Write},
+    ffi::OsStr,
+    fs::{self, File, OpenOptions, Permissions, TryLockError},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Write},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -73,9 +77,9 @@ pub(super) fn prepare(
     let bootstrap_file = directory.join("bootstrap-admin.json");
     let bootstrap_update = if let Some(credential) = credential {
         let mut needs_bootstrap =
-            credential.password_hash == ng_gateway_domain::authentication::UNINITIALIZED_PASSWORD;
+            credential.password_hash == authentication::UNINITIALIZED_PASSWORD;
         if !needs_bootstrap {
-            let parsed = bcrypt::HashParts::from_str(&credential.password_hash)
+            let parsed = HashParts::from_str(&credential.password_hash)
                 .map_err(|_| AuthError::Configuration("administrator hash is invalid".into()))?;
             if parsed.get_cost() > 15 {
                 return Err(AuthError::Configuration(
@@ -163,7 +167,7 @@ fn bind_installation(
     for entry in fs::read_dir(directory).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let path = entry.path();
-        if entry.file_name() == std::ffi::OsStr::new("identity.lock")
+        if entry.file_name() == OsStr::new("identity.lock")
             || path == staging
             || external_key.as_ref().is_some_and(|key| {
                 fs::canonicalize(&path).is_ok_and(|candidate| candidate.as_path() == key.as_path())
@@ -191,7 +195,7 @@ fn random_bytes() -> Result<[u8; 32], AuthError> {
 fn create_private_directory(path: &Path) -> Result<(), AuthError> {
     fs::create_dir_all(path).map_err(io_error)?;
     #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+    fs::set_permissions(path, Permissions::from_mode(0o700)).map_err(io_error)?;
     #[cfg(not(unix))]
     return Err(AuthError::Configuration(
         "managed credential permissions are unsupported on this platform".into(),
@@ -245,7 +249,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
     let staging = path.with_extension("initializing");
     match fs::remove_file(&staging) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == StdErrorKind::NotFound => {}
         Err(error) => return Err(io_error(error)),
     }
     let mut options = OpenOptions::new();
@@ -265,7 +269,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn io_error(error: std::io::Error) -> AuthError {
+fn io_error(error: IoError) -> AuthError {
     AuthError::Configuration(format!("identity storage: {error}"))
 }
 
@@ -273,11 +277,11 @@ fn io_error(error: std::io::Error) -> AuthError {
 mod tests {
     use super::prepare;
     use ng_gateway_domain::error::auth::AuthError;
+    use std::{error::Error as StdError, fs};
     use uuid::Uuid;
 
     #[test]
-    fn identity_directory_is_bound_to_one_boot_installation(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn identity_directory_is_bound_to_one_boot_installation() -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
         let installation_id = Uuid::new_v4();
         drop(prepare(directory.path(), None, installation_id, None)?);
@@ -288,10 +292,9 @@ mod tests {
     }
 
     #[test]
-    fn identity_material_without_a_boot_marker_is_rejected(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn identity_material_without_a_boot_marker_is_rejected() -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
-        std::fs::write(directory.path().join("signing.key"), [7u8; 32])?;
+        fs::write(directory.path().join("signing.key"), [7u8; 32])?;
         let result = prepare(directory.path(), None, Uuid::new_v4(), None);
         assert!(matches!(result, Err(AuthError::Configuration(_))));
         Ok(())

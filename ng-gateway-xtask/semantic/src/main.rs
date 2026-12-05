@@ -1,14 +1,25 @@
 //! Inspect concrete Rust definitions and macro outputs from one Cargo feature vector.
 
+use crate::{
+    error_conversions::Facts as ErrorConversionsFacts, expansions::Input, function_body::Facts,
+    import_origins::ModuleGlobs, public_surface::Surface, rust_use_sites::CrateUseSites,
+    serde_flow::Facts as SerdeFlowFacts,
+};
+use ast::{
+    Attr, CallExpr, Expr, Fn, Item, MacroCall, MethodCallExpr, NameRef, Path as AstPath, PathType,
+    RetType, Type as AstType, TypeBound,
+};
+mod body_test_macros;
 mod error_conversions;
 mod expansions;
 mod function_body;
 mod import_origins;
 mod native_macro_blocks;
 mod public_surface;
+mod rust_use_sites;
 mod serde_flow;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use expansions::MacroExpansion;
 use ra_ap_hir::{
     db::HirDatabase, AsAssocItem, AssocItem, AssocItemContainer, Callable, CallableKind, CfgAtom,
@@ -24,8 +35,10 @@ use ra_ap_syntax::{ast, utils, AstNode, TextRange};
 use ra_ap_vfs::{AbsPathBuf, FileExcluded, Vfs, VfsPath};
 use serde::{Deserialize, Serialize};
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     io::{self, Read},
+    mem,
     path::{Path, PathBuf},
 };
 
@@ -34,6 +47,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Request {
     workspace: PathBuf,
+    #[serde(default)]
+    additional_workspaces: Vec<PathBuf>,
     target: Option<String>,
     #[serde(default)]
     features: Vec<String>,
@@ -52,6 +67,11 @@ struct Request {
 struct FileRequest {
     file: PathBuf,
     queries: Vec<Query>,
+}
+
+struct ProjectFiles {
+    workspace: PathBuf,
+    entries: Vec<(usize, PathBuf, FileRequest)>,
 }
 
 /// Byte offsets within the UTF-8 source or an identified macro expansion.
@@ -79,6 +99,8 @@ enum Query {
     CrateModules,
     /// Report file-module edges for every active crate rooted at the requested file.
     CrateModuleLayouts,
+    /// Resolve first-party type and value use sites across one real Cargo target.
+    CrateRustUseSites,
     /// Inspect declared public API types from this Cargo crate entrypoint.
     PublicSurface {
         #[serde(default)]
@@ -164,14 +186,17 @@ enum Finding {
     CrateModuleLayouts {
         crates: Vec<CrateModuleLayout>,
     },
+    CrateRustUseSites {
+        crates: Vec<CrateUseSites>,
+    },
     PublicSurface {
-        surface: public_surface::Surface,
+        surface: Surface,
     },
     ModuleContexts {
         contexts: Vec<ModuleContext>,
     },
     AuthoredImportGlobs {
-        contexts: Vec<import_origins::ModuleGlobs>,
+        contexts: Vec<ModuleGlobs>,
     },
     ModuleBindings {
         name: String,
@@ -212,17 +237,17 @@ enum Finding {
     FunctionBody {
         span: Span,
         #[serde(flatten)]
-        facts: function_body::Facts,
+        facts: Facts,
     },
     SerdeFlow {
         span: Span,
         #[serde(flatten)]
-        facts: serde_flow::Facts,
+        facts: SerdeFlowFacts,
     },
     ErrorConversion {
         span: Span,
         #[serde(flatten)]
-        facts: error_conversions::Facts,
+        facts: ErrorConversionsFacts,
     },
     ExpandedMacro {
         span: Span,
@@ -262,7 +287,11 @@ enum CallTarget {
 }
 
 impl CallTarget {
-    fn resolve(kind: CallableKind<'_>, database: &dyn HirDatabase, vfs: &Vfs) -> Result<Self> {
+    fn resolve(
+        kind: CallableKind<'_>,
+        database: &dyn HirDatabase,
+        vfs: &Vfs,
+    ) -> AnyhowResult<Self> {
         Ok(match kind {
             CallableKind::Function(function) => Self::Function {
                 definition: Definition::resolve(function.into(), database, vfs)?,
@@ -376,7 +405,7 @@ struct SourceSpan {
     span: Span,
 }
 
-fn main() -> Result<()> {
+fn main() -> AnyhowResult<()> {
     let mut input = Vec::new();
     const LIMIT: u64 = 1024 * 1024;
     io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input)?;
@@ -391,7 +420,7 @@ fn main() -> Result<()> {
 
 impl Request {
     /// Require real Cargo build scripts, a compatible macro server, and all requested results.
-    fn inspect(self) -> Result<Report> {
+    fn inspect(mut self) -> AnyhowResult<Report> {
         let workspace = self
             .workspace
             .canonicalize()
@@ -400,9 +429,34 @@ impl Request {
             !self.files.is_empty(),
             "A semantic request requires at least one source file"
         );
+        let mut projects = Vec::new();
+        for nested in &self.additional_workspaces {
+            ensure!(
+                nested.is_relative(),
+                "Additional Cargo workspaces must use relative paths"
+            );
+            let absolute = workspace.join(nested);
+            ensure!(
+                absolute.starts_with(&workspace)
+                    && absolute != workspace
+                    && absolute.canonicalize()? == absolute
+                    && projects
+                        .iter()
+                        .all(|project: &ProjectFiles| project.workspace != absolute),
+                "Additional Cargo workspace is repeated or outside the requested source"
+            );
+            projects.push(ProjectFiles {
+                workspace: absolute,
+                entries: Vec::new(),
+            });
+        }
+        projects.sort_unstable_by_key(|project| Reverse(project.workspace.components().count()));
+        projects.push(ProjectFiles {
+            workspace: workspace.clone(),
+            entries: Vec::new(),
+        });
         let mut declared = HashSet::new();
-        let mut files = Vec::with_capacity(self.files.len());
-        for entry in self.files {
+        for (index, entry) in mem::take(&mut self.files).into_iter().enumerate() {
             ensure!(
                 !entry.queries.is_empty(),
                 "A source file requires at least one query"
@@ -415,24 +469,70 @@ impl Request {
                 .join(&entry.file)
                 .canonicalize()
                 .context("Resolve source file")?;
-            let relative = file
-                .strip_prefix(&workspace)
-                .context("Source file is outside the workspace")?
-                .to_path_buf();
             ensure!(
-                declared.insert(relative.clone()),
+                declared.insert(file.clone()),
                 "Source file requested more than once: {}",
-                relative.display()
+                entry.file.display()
             );
-            files.push((file, relative, entry.queries));
+            let project = projects
+                .iter_mut()
+                .find(|project| file.starts_with(&project.workspace))
+                .context("Source file is outside the workspace")?;
+            let relative = file.strip_prefix(&workspace)?.to_path_buf();
+            project.entries.push((
+                index,
+                file,
+                FileRequest {
+                    file: relative,
+                    queries: entry.queries,
+                },
+            ));
         }
+        let mut compiled = Vec::new();
+        for project in projects {
+            if project.workspace != workspace {
+                ensure!(
+                    !project.entries.is_empty()
+                        && project.entries.iter().all(|(_, _, file)| file
+                            .queries
+                            .iter()
+                            .all(|query| matches!(query, Query::CrateRustUseSites))),
+                    "Additional Cargo workspaces require at least one use-site query"
+                );
+            } else if project.entries.is_empty() {
+                continue;
+            }
+            compiled.extend(self.inspect_project(&workspace, project)?);
+        }
+        compiled.sort_unstable_by_key(|(index, _)| *index);
+        Ok(Report {
+            target: self.target,
+            features: self.features,
+            no_default_features: self.no_default_features,
+            all_targets: self.all_targets,
+            test_cfg: self.test_cfg,
+            files: compiled.into_iter().map(|(_, file)| file).collect(),
+        })
+    }
+
+    fn inspect_project(
+        &self,
+        primary: &Path,
+        selected: ProjectFiles,
+    ) -> AnyhowResult<Vec<(usize, FileReport)>> {
+        let ProjectFiles { workspace, entries } = selected;
+        let main_project = workspace == primary;
         let config = CargoConfig {
             all_targets: self.all_targets,
             set_test: self.test_cfg,
             target: self.target.clone(),
             features: CargoFeatures::Selected {
-                features: self.features.clone(),
-                no_default_features: self.no_default_features,
+                features: if main_project {
+                    self.features.clone()
+                } else {
+                    Vec::new()
+                },
+                no_default_features: main_project && self.no_default_features,
             },
             sysroot: Some(RustLibSource::Discover),
             extra_args: vec!["--locked".into(), "--offline".into()],
@@ -459,24 +559,22 @@ impl Request {
         };
         let (database, vfs, macro_server) = load_workspace(project, &config.extra_env, &load)?;
         let _macro_server = macro_server.context("Rust toolchain proc-macro server unavailable")?;
-        let files = attach_db(&database, || {
+        attach_db(&database, || {
             let semantic = Semantics::new(&database);
-            files
+            entries
                 .into_iter()
-                .map(|(absolute, file, queries)| {
+                .map(|(index, absolute, FileRequest { file, queries })| {
+                    if queries
+                        .iter()
+                        .any(|query| matches!(query, Query::CrateRustUseSites))
+                    {
+                        eprintln!("Resolve Rust use sites for {}", file.display());
+                    }
                     inspect_file(&database, &semantic, &vfs, &absolute, queries)
-                        .map(|results| FileReport { file, results })
+                        .map(|results| (index, FileReport { file, results }))
                         .with_context(|| format!("Inspect {}", absolute.display()))
                 })
-                .collect::<Result<Vec<_>>>()
-        })?;
-        Ok(Report {
-            target: self.target,
-            features: self.features,
-            no_default_features: self.no_default_features,
-            all_targets: self.all_targets,
-            test_cfg: self.test_cfg,
-            files,
+                .collect::<AnyhowResult<Vec<_>>>()
         })
     }
 }
@@ -488,7 +586,7 @@ fn inspect_file<DB: HirDatabase>(
     vfs: &Vfs,
     file: &Path,
     queries: Vec<Query>,
-) -> Result<Vec<Finding>> {
+) -> AnyhowResult<Vec<Finding>> {
     let (identity, excluded) = vfs
         .file_id(&VfsPath::from(absolute_path(file)?))
         .context("Requested source file is absent from the Cargo graph")?;
@@ -507,6 +605,7 @@ fn inspect_file<DB: HirDatabase>(
                 query,
                 Query::ModuleContexts
                     | Query::CrateModuleLayouts
+                    | Query::CrateRustUseSites
                     | Query::AuthoredImportGlobs
                     | Query::ResolveModuleBinding { .. }
             )),
@@ -524,6 +623,7 @@ fn inspect_file<DB: HirDatabase>(
         match query {
             Query::CrateModules
             | Query::CrateModuleLayouts
+            | Query::CrateRustUseSites
             | Query::PublicSurface { .. }
             | Query::ModuleContexts
             | Query::AuthoredImportGlobs
@@ -567,6 +667,7 @@ fn inspect_file<DB: HirDatabase>(
             query,
             Query::CrateModules
                 | Query::CrateModuleLayouts
+                | Query::CrateRustUseSites
                 | Query::PublicSurface { .. }
                 | Query::ModuleContexts
                 | Query::AuthoredImportGlobs
@@ -575,7 +676,7 @@ fn inspect_file<DB: HirDatabase>(
     });
     let syntax = needs_syntax.then(|| semantic.parse_guess_edition(identity));
     for node in syntax.iter().flat_map(|file| file.syntax().descendants()) {
-        if let Some(call) = ast::MacroCall::cast(node.clone()) {
+        if let Some(call) = MacroCall::cast(node.clone()) {
             if let Some(callee) = call.path() {
                 let span = callee.syntax().text_range().into();
                 if wanted_macros.contains(&span) {
@@ -585,37 +686,37 @@ fn inspect_file<DB: HirDatabase>(
         }
         let span = node.text_range().into();
         if wanted_items.contains(&span) {
-            if let Some(item) = ast::Item::cast(node.clone()) {
+            if let Some(item) = Item::cast(node.clone()) {
                 items.insert(span, item);
             }
         }
         if wanted_derives.contains(&span) {
-            if let Some(meta) = ast::Attr::cast(node.clone()).and_then(|attr| attr.meta()) {
+            if let Some(meta) = Attr::cast(node.clone()).and_then(|attr| attr.meta()) {
                 derives.insert(span, meta);
             }
         }
         if wanted_types.contains(&span) {
-            if let Some(annotation) = ast::Type::cast(node.clone()) {
+            if let Some(annotation) = AstType::cast(node.clone()) {
                 types.insert(span, annotation);
             }
         }
         if wanted_methods.contains(&span) {
-            if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+            if let Some(call) = MethodCallExpr::cast(node.clone()) {
                 methods.insert(span, call);
             }
         }
         if wanted_calls.contains(&span) {
-            if let Some(call) = ast::CallExpr::cast(node.clone()) {
+            if let Some(call) = CallExpr::cast(node.clone()) {
                 calls.insert(span, call);
             }
         }
         if wanted_functions.contains(&span) {
-            if let Some(function) = ast::Fn::cast(node.clone()) {
+            if let Some(function) = Fn::cast(node.clone()) {
                 functions.insert(span, function);
             }
         }
         if wanted_paths.contains(&span) {
-            if let Some(path) = ast::Path::cast(node) {
+            if let Some(path) = AstPath::cast(node) {
                 paths.insert(span, path);
             }
         }
@@ -653,8 +754,11 @@ fn inspect_file<DB: HirDatabase>(
             Query::CrateModuleLayouts => Finding::CrateModuleLayouts {
                 crates: CrateModuleLayout::inspect(&modules, database, vfs)?,
             },
+            Query::CrateRustUseSites => Finding::CrateRustUseSites {
+                crates: rust_use_sites::inspect(&modules, semantic, vfs)?,
+            },
             Query::PublicSurface { module_prefix } => Finding::PublicSurface {
-                surface: public_surface::Surface::inspect(*module, database, vfs, module_prefix)?,
+                surface: Surface::inspect(*module, database, vfs, module_prefix)?,
             },
             Query::ModuleContexts => {
                 let contexts = modules
@@ -675,7 +779,7 @@ fn inspect_file<DB: HirDatabase>(
                 let mut contexts = modules
                     .iter()
                     .map(|module| ContextBindings::resolve(*module, &name, database, vfs))
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<AnyhowResult<Vec<_>>>()?;
                 contexts.sort_unstable_by(|left, right| left.context.cmp(&right.context));
                 ensure!(
                     contexts
@@ -692,7 +796,7 @@ fn inspect_file<DB: HirDatabase>(
                 let contexts = modules
                     .iter()
                     .map(|module| ModuleContext::require_absent(*module, &name, database, vfs))
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<AnyhowResult<Vec<_>>>()?;
                 Finding::ModuleBindingAbsent {
                     name,
                     contexts: ModuleContext::ordered(contexts)?,
@@ -745,7 +849,7 @@ fn inspect_file<DB: HirDatabase>(
                     .params()
                     .into_iter()
                     .map(|parameter| TypeOwners::resolve(parameter.ty(), database, vfs))
-                    .collect::<Result<_>>()?;
+                    .collect::<AnyhowResult<_>>()?;
                 Finding::ResolvedCall {
                     span,
                     expanded_span,
@@ -760,9 +864,9 @@ fn inspect_file<DB: HirDatabase>(
                     .context("Expected a complete Rust function at the requested byte offsets")?;
                 Finding::FunctionBody {
                     span,
-                    facts: function_body::Facts::inspect(function, semantic, vfs).with_context(
-                        || format!("Inspect function bytes {}..{}", span.start, span.end),
-                    )?,
+                    facts: Facts::inspect(function, semantic, vfs).with_context(|| {
+                        format!("Inspect function bytes {}..{}", span.start, span.end)
+                    })?,
                 }
             }
             Query::InspectSerdeFlow { span } => {
@@ -771,18 +875,18 @@ fn inspect_file<DB: HirDatabase>(
                     .context("Expected a complete Rust function at the requested byte offsets")?;
                 Finding::SerdeFlow {
                     span,
-                    facts: serde_flow::Facts::inspect(function, semantic, vfs).with_context(
-                        || format!("Inspect Serde flow bytes {}..{}", span.start, span.end),
-                    )?,
+                    facts: SerdeFlowFacts::inspect(function, semantic, vfs).with_context(|| {
+                        format!("Inspect Serde flow bytes {}..{}", span.start, span.end)
+                    })?,
                 }
             }
             Query::InspectErrorConversion { span } => {
-                let Some(ast::Item::Impl(implementation)) = items.get(&span) else {
+                let Some(Item::Impl(implementation)) = items.get(&span) else {
                     bail!("Expected a complete Rust implementation at the requested byte offsets");
                 };
                 Finding::ErrorConversion {
                     span,
-                    facts: error_conversions::Facts::inspect(implementation, semantic, vfs)?,
+                    facts: ErrorConversionsFacts::inspect(implementation, semantic, vfs)?,
                 }
             }
             Query::ExpandMacro {
@@ -802,7 +906,7 @@ fn inspect_file<DB: HirDatabase>(
                     span,
                     attribute_item,
                     expansions: MacroExpansion::inspect(
-                        expansions::Input::Bang(call),
+                        Input::Bang(call),
                         semantic,
                         vfs,
                         nested_derives,
@@ -821,7 +925,7 @@ fn inspect_file<DB: HirDatabase>(
                     span,
                     attribute_item: None,
                     expansions: MacroExpansion::inspect(
-                        expansions::Input::Attribute(item.clone()),
+                        Input::Attribute(item.clone()),
                         semantic,
                         vfs,
                         false,
@@ -837,7 +941,7 @@ fn inspect_file<DB: HirDatabase>(
                     span,
                     attribute_item: None,
                     expansions: MacroExpansion::inspect(
-                        expansions::Input::Derive(meta.clone()),
+                        Input::Derive(meta.clone()),
                         semantic,
                         vfs,
                         false,
@@ -853,9 +957,9 @@ fn inspect_file<DB: HirDatabase>(
 
 /// Resolve an authored call or its unique source-preserving attribute expansion.
 fn resolve_call<'db, DB: HirDatabase>(
-    authored: &ast::CallExpr,
+    authored: &CallExpr,
     semantic: &Semantics<'db, DB>,
-) -> Result<(Callable<'db>, Option<Span>)> {
+) -> AnyhowResult<(Callable<'db>, Option<Span>)> {
     let expression = authored.expr().context("Call lacks a callee expression")?;
     if let Some(callable) = semantic.resolve_expr_as_callable(&expression) {
         return Ok((callable, None));
@@ -892,9 +996,9 @@ fn resolve_call<'db, DB: HirDatabase>(
 
 /// Find the rewritten call through its actual callee token when the whole range changed.
 fn resolve_call_name<DB: HirDatabase>(
-    authored_callee: &ast::Expr,
+    authored_callee: &Expr,
     semantic: &Semantics<'_, DB>,
-) -> Result<ast::CallExpr> {
+) -> AnyhowResult<CallExpr> {
     let name = path_callee_name(authored_callee)
         .context("No callable Rust target or attributable path callee")?;
     let token = name
@@ -909,8 +1013,8 @@ fn resolve_call_name<DB: HirDatabase>(
         .into_iter()
         .filter(|value| value.file_id.is_macro())
         .filter_map(|value| {
-            let name = ast::NameRef::cast(value.value.parent()?)?;
-            let call = name.syntax().ancestors().find_map(ast::CallExpr::cast)?;
+            let name = NameRef::cast(value.value.parent()?)?;
+            let call = name.syntax().ancestors().find_map(CallExpr::cast)?;
             if path_callee_name(&call.expr()?).as_ref() != Some(&name) {
                 return None;
             }
@@ -927,17 +1031,17 @@ fn resolve_call_name<DB: HirDatabase>(
     Ok(call)
 }
 
-fn path_callee_name(callee: &ast::Expr) -> Option<ast::NameRef> {
-    let ast::Expr::PathExpr(path) = callee else {
+fn path_callee_name(callee: &Expr) -> Option<NameRef> {
+    let Expr::PathExpr(path) = callee else {
         return None;
     };
     path.path()?.segment()?.name_ref()
 }
 
 fn resolve_method<DB: HirDatabase>(
-    authored: &ast::MethodCallExpr,
+    authored: &MethodCallExpr,
     semantic: &Semantics<'_, DB>,
-) -> Result<(Function, Option<Span>)> {
+) -> AnyhowResult<(Function, Option<Span>)> {
     if let Some(method) = semantic.resolve_method_call(authored) {
         return Ok((method, None));
     }
@@ -956,8 +1060,8 @@ fn resolve_method<DB: HirDatabase>(
         .into_iter()
         .filter(|token| token.file_id.is_macro())
         .filter_map(|token| {
-            let name = ast::NameRef::cast(token.value.parent()?)?;
-            let call = ast::MethodCallExpr::cast(name.syntax().parent()?)?;
+            let name = NameRef::cast(token.value.parent()?)?;
+            let call = MethodCallExpr::cast(name.syntax().parent()?)?;
             (call.name_ref().as_ref() == Some(&name)).then_some((name, call))
         });
     let (expanded_name, expanded) = mapped
@@ -982,7 +1086,12 @@ fn resolve_method<DB: HirDatabase>(
 }
 
 impl ContextBindings {
-    fn resolve(module: Module, name: &str, database: &dyn HirDatabase, vfs: &Vfs) -> Result<Self> {
+    fn resolve(
+        module: Module,
+        name: &str,
+        database: &dyn HirDatabase,
+        vfs: &Vfs,
+    ) -> AnyhowResult<Self> {
         let context = ModuleContext::from_module(module, database, vfs);
         let definitions = module
             .resolve_mod_path(database, [Name::new_root(name)])
@@ -999,7 +1108,7 @@ impl ContextBindings {
                     definition: Definition::resolve(definition, database, vfs)?,
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<AnyhowResult<Vec<_>>>()?;
         ensure!(
             !bindings.is_empty(),
             "Module {} has no resolved binding for {name:?}",
@@ -1013,7 +1122,11 @@ impl ContextBindings {
 
 impl CrateModuleLayout {
     /// Select the crate-root role even when another crate uses this file as a named module.
-    fn inspect(modules: &[Module], database: &dyn HirDatabase, vfs: &Vfs) -> Result<Vec<Self>> {
+    fn inspect(
+        modules: &[Module],
+        database: &dyn HirDatabase,
+        vfs: &Vfs,
+    ) -> AnyhowResult<Vec<Self>> {
         let mut layouts: Vec<_> = modules
             .iter()
             .copied()
@@ -1104,7 +1217,7 @@ impl ModuleLocation {
 }
 
 impl ModuleContext {
-    fn ordered(mut contexts: Vec<Self>) -> Result<Vec<Self>> {
+    fn ordered(mut contexts: Vec<Self>) -> AnyhowResult<Vec<Self>> {
         contexts.sort_unstable();
         ensure!(
             contexts.windows(2).all(|pair| pair[0] != pair[1]),
@@ -1119,7 +1232,7 @@ impl ModuleContext {
         name: &str,
         database: &dyn HirDatabase,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let edition = module.krate(database).edition(database);
         let valid = match name.strip_prefix("r#") {
             Some(raw) => {
@@ -1185,14 +1298,14 @@ impl ModuleContext {
 /// Lower a complete return annotation through the owning declaration, preserving opaque bounds.
 fn lower_type<'db, DB: HirDatabase>(
     semantic: &Semantics<'db, DB>,
-    annotation: &ast::Type,
-) -> Result<Type<'db>> {
+    annotation: &AstType,
+) -> AnyhowResult<Type<'db>> {
     let owner = annotation
         .syntax()
         .parent()
-        .and_then(ast::RetType::cast)
+        .and_then(RetType::cast)
         .and_then(|return_type| return_type.syntax().parent())
-        .and_then(ast::Fn::cast);
+        .and_then(Fn::cast);
     if let Some(owner) = owner {
         let function = semantic.to_fn_def(&owner).context("No return type owner")?;
         return if function.is_async(semantic.db) {
@@ -1211,10 +1324,10 @@ fn lower_type<'db, DB: HirDatabase>(
 impl Finding {
     fn resolve_type<DB: HirDatabase>(
         span: Span,
-        annotation: &ast::Type,
+        annotation: &AstType,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let lowered = lower_type(semantic, annotation)?;
         Ok(Self::ResolvedType {
             span,
@@ -1231,7 +1344,7 @@ impl TypeOwners {
         lowered: &Type<'db>,
         database: &'db dyn HirDatabase,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         ensure!(
             !lowered.contains_unknown(),
             "Rust type contains unresolved components"
@@ -1257,9 +1370,9 @@ impl TypeOwners {
             let mut definitions = items
                 .into_iter()
                 .map(|item| Definition::resolve(item, database, vfs))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<AnyhowResult<Vec<_>>>()?;
             definitions.sort_unstable();
-            Ok::<_, anyhow::Error>(definitions)
+            Ok::<_, AnyhowError>(definitions)
         };
         Ok(Self {
             nominal_types: definitions(nominal)?,
@@ -1271,22 +1384,22 @@ impl TypeOwners {
 
 impl TraitBound {
     fn resolve_in<DB: HirDatabase>(
-        annotation: &ast::Type,
+        annotation: &AstType,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Vec<Self>> {
+    ) -> AnyhowResult<Vec<Self>> {
         let mut explicit = Vec::new();
         for bound in annotation
             .syntax()
             .descendants()
-            .filter_map(ast::TypeBound::cast)
+            .filter_map(TypeBound::cast)
         {
             if bound.lifetime().is_some() || bound.use_token().is_some() {
                 continue;
             }
             let path = bound
                 .ty()
-                .and_then(|ty| ast::PathType::cast(ty.syntax().clone()))
+                .and_then(|ty| PathType::cast(ty.syntax().clone()))
                 .and_then(|ty| ty.path())
                 .context("Unsupported explicit trait bound syntax")?;
             let trait_ = semantic
@@ -1305,7 +1418,7 @@ impl TraitBound {
 
 impl Definition {
     /// Preserve the defining crate even when the Cargo dependency is renamed by its consumer.
-    fn resolve(definition: ModuleDef, database: &dyn HirDatabase, vfs: &Vfs) -> Result<Self> {
+    fn resolve(definition: ModuleDef, database: &dyn HirDatabase, vfs: &Vfs) -> AnyhowResult<Self> {
         if let Some(associated) = definition.as_assoc_item(database) {
             let (_, owner) = MethodOwner::resolve(associated, database, vfs)?;
             return owner.member(definition, database);
@@ -1335,7 +1448,7 @@ impl Definition {
         })
     }
 
-    fn member(mut self, member: ModuleDef, database: &dyn HirDatabase) -> Result<Self> {
+    fn member(mut self, member: ModuleDef, database: &dyn HirDatabase) -> AnyhowResult<Self> {
         let edition = member
             .module(database)
             .context("Associated item has no implementation module")?
@@ -1355,7 +1468,7 @@ impl MethodOwner {
         item: AssocItem,
         database: &dyn HirDatabase,
         vfs: &Vfs,
-    ) -> Result<(Self, Definition)> {
+    ) -> AnyhowResult<(Self, Definition)> {
         match item.container(database) {
             AssocItemContainer::Trait(trait_) => Ok((
                 Self::Trait,
@@ -1395,7 +1508,7 @@ impl MethodOwner {
 }
 
 /// Report an unsupported path through the process error channel.
-fn absolute_path(path: &Path) -> Result<AbsPathBuf> {
+fn absolute_path(path: &Path) -> AnyhowResult<AbsPathBuf> {
     let value = path
         .to_str()
         .context("Semantic tools require UTF-8 paths")?;

@@ -1,5 +1,9 @@
 //! Host-owned registered observation dispatch, admission and exact runtime fences.
 
+use bytes::Bytes;
+use chrono::Utc;
+use ng_gateway_error::capability::CapabilityError;
+use serde_json::value::RawValue;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../../tests/unit/capability/cold_allocation.rs"]
 pub(crate) mod cold_allocation_tests;
@@ -10,20 +14,27 @@ mod preview;
 mod quota;
 
 use crate::{
+    allocation_observation::Attribution,
+    capability::preview::Publication as PreviewPublication,
     northward::{actor::AppActor, manager::NGNorthwardManager},
     southward::{native_driver::RuntimeDriver, NGSouthwardManager},
 };
 use async_trait::async_trait;
 use maitake_sync::{blocking::Mutex as CreditMutex, spin::Spinlock};
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
+    authentication::{
+        AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority,
+        AuthorizationDecision, Permission,
+    },
     domain::{
         capability::{
-            CapabilityDefinition, CapabilityInventory, CapabilityResourcePermission,
-            CapabilityTarget,
+            preview as capability_preview, CapabilityDefinition, CapabilityInventory,
+            CapabilityResourcePermission, CapabilityTarget,
         },
+        configuration::ConfigurationRevision,
         resource_quota::{capability_admission::CapabilityAdmissionQuotaSnapshot, QuotaAmount},
     },
+    enums::common::OsType,
     error::{auth::AuthError, NGError, NGResult},
     ports::capability::{
         Capabilities, CapabilityBinding, CapabilityInvocation, CapabilityPublication,
@@ -46,14 +57,17 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::{
     admission::{ByteBudget as SdkBudget, ByteLease},
     cancellation::{Authority, Cancellation},
-    capability::{Context, Definition, ResponseReservation},
-    error::DriverError,
+    capability::{Context, Definition, Reply, ResponseReservation},
+    error::{DriverError, NorthwardError},
     southward::opcua_client::CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
     supervision::state::Phase,
 };
 use quota::{Refusal, Telemetry};
 use std::{
     collections::BTreeSet,
+    future::{self, Future},
+    io::Error as IoError,
+    mem,
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex as StdMutex, Weak,
@@ -62,7 +76,8 @@ use std::{
 };
 use tokio::{
     runtime::{Handle, PreparedBlockingTask},
-    sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{oneshot, watch::Receiver, Mutex, OwnedSemaphorePermit, Semaphore},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -81,7 +96,6 @@ type BorrowedDefinition<'a> = Definition<&'a str, &'a [BinaryOsType]>;
 #[derive(Clone)]
 pub(crate) enum InstalledDefinitions {
     Native(Arc<CapabilityManifest>),
-    #[cfg(test)]
     Linked(&'static [Definition]),
 }
 
@@ -89,7 +103,6 @@ impl InstalledDefinitions {
     fn iter(&self) -> impl Iterator<Item = BorrowedDefinition<'_>> {
         let (linked, native): (&[Definition], Option<&Arc<CapabilityManifest>>) = match self {
             Self::Native(manifest) => (&[][..], Some(manifest)),
-            #[cfg(test)]
             Self::Linked(definitions) => (*definitions, None),
         };
         linked
@@ -121,12 +134,7 @@ impl Clone for NativeTarget {
     }
 }
 impl NativeTarget {
-    async fn invoke(
-        &self,
-        id: &str,
-        request: bytes::Bytes,
-        context: Context,
-    ) -> NGResult<ng_gateway_sdk::capability::Reply> {
+    async fn invoke(&self, id: &str, request: Bytes, context: Context) -> NGResult<Reply> {
         match self {
             Self::Channel(driver) => driver
                 .invoke_capability(id, request, context)
@@ -140,7 +148,7 @@ impl NativeTarget {
     }
     async fn retired(&self) {
         match self {
-            Self::Channel(_) => std::future::pending::<()>().await,
+            Self::Channel(_) => future::pending::<()>().await,
             Self::App(actor) => actor.control_cancellation().cancelled().await,
         }
     }
@@ -161,11 +169,8 @@ impl ResponseReservation for Reservation {
     fn response_limit(&self) -> usize {
         self.response_limit
     }
-    fn reserve_response(
-        &self,
-        bytes: usize,
-    ) -> Result<ByteLease, ng_gateway_error::capability::CapabilityError> {
-        let exhausted = || ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+    fn reserve_response(&self, bytes: usize) -> Result<ByteLease, CapabilityError> {
+        let exhausted = || CapabilityError::ResourceExhausted {
             resource: "original capability response backing",
         };
         if bytes > self.response_limit {
@@ -213,8 +218,6 @@ pub(crate) struct CapabilityOwner {
     tasks: Mutex<TaskSet<()>>,
     stopping: AtomicBool,
     stopped: Authority,
-    #[cfg(test)]
-    authority_bytes: usize,
     failures: StdMutex<Vec<String>>,
 }
 
@@ -268,7 +271,9 @@ impl CapabilityOwner {
         if preview_timeout.is_zero() {
             return Err(invalid("certificate preview deadline must be positive"));
         }
-        let bytes = ByteBudget::try_new(settings.max_pending_bytes)?;
+        let bytes = manager
+            .allocation_budget
+            .category(settings.max_pending_bytes)?;
         // At most one observation and one intrinsic native stage can coexist
         // per original operation. Completed slots are reaped before admission.
         let task_slots = settings
@@ -277,13 +282,9 @@ impl CapabilityOwner {
             .ok_or_else(|| invalid("capability task registry capacity overflow"))?;
         let tasks = TaskSet::new(&bytes, task_slots)
             .map_err(|_| capacity("capability task registry storage"))?;
-        #[cfg(test)]
-        let before_authority = bytes.used_bytes();
         let sdk_bytes = HostBudgetProvider::retained_sdk(&bytes)?;
         let stopped =
             Authority::new(sdk_bytes.clone()).map_err(|_| capacity("capability stop authority"))?;
-        #[cfg(test)]
-        let authority_bytes = bytes.used_bytes() - before_authority;
         Ok(Arc::new_cyclic(move |owner| Self {
             owner: owner.clone(),
             runtime,
@@ -296,13 +297,10 @@ impl CapabilityOwner {
             telemetry: Arc::new(Telemetry::new()),
             settings,
             preview_timeout,
-            preview_permission:
-                ng_gateway_domain::domain::capability::preview::CertificatePreviewContract.into(),
+            preview_permission: capability_preview::CertificatePreviewContract.into(),
             tasks: Mutex::new(tasks),
             stopping: AtomicBool::new(false),
             stopped,
-            #[cfg(test)]
-            authority_bytes,
             failures: StdMutex::new(Vec::new()),
         }))
     }
@@ -392,7 +390,7 @@ impl CapabilityOwner {
         let reply = context
             .observe(target.native.invoke(
                 definition.id,
-                bytes::Bytes::from_static(b"null"),
+                Bytes::from_static(b"null"),
                 context.clone(),
             ))
             .await?;
@@ -447,8 +445,7 @@ impl CapabilityOwner {
         }
     }
     fn permission(definition: &BorrowedDefinition<'_>) -> Permission {
-        #[cfg(all(test, target_os = "macos"))]
-        let _phase = cold_allocation_tests::phase("Core.permission");
+        let _phase = Attribution::enter("Core.permission");
         let mut alternatives = vec![
             Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
             Permission::Scope(definition.permission_scope.into()),
@@ -479,11 +476,11 @@ impl CapabilityOwner {
     async fn before_deadline<T>(
         &self,
         deadline: Instant,
-        work: impl std::future::Future<Output = NGResult<T>>,
+        work: impl Future<Output = NGResult<T>>,
     ) -> NGResult<T> {
         tokio::select! { biased;
             _ = self.stopped.cancelled() => Err(NGError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => Err(NGError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(deadline.into()) => Err(NGError::Timeout(Duration::ZERO)),
             result = work => result,
         }
     }
@@ -492,8 +489,7 @@ impl CapabilityOwner {
         request_bytes: usize,
         response_bytes: usize,
     ) -> NGResult<Arc<dyn ResponseReservation>> {
-        #[cfg(all(test, target_os = "macos"))]
-        let _phase = cold_allocation_tests::phase("Core.reserve");
+        let _phase = Attribution::enter("Core.reserve");
         if let Ok(mut tasks) = self.tasks.try_lock() {
             self.reap_completed(&mut tasks);
         }
@@ -587,7 +583,7 @@ impl CapabilityOwner {
                             }
                             Err(error) => {
                                 task_owner.record_failure(error.to_string());
-                                completed.reject(std::io::Error::other(error.to_string()));
+                                completed.reject(IoError::other(error.to_string()));
                                 drop(native_publication);
                             }
                         },
@@ -611,7 +607,7 @@ impl CapabilityOwner {
         CapabilityAdmissionQuotaSnapshot {
             owner_id: self.telemetry.owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting: !self.stopping.load(Ordering::Acquire) && !self.stopped.is_cancelled(),
             observations: self
                 .telemetry
@@ -630,12 +626,6 @@ impl CapabilityOwner {
     #[cfg(test)]
     pub(crate) fn admission_state(&self) -> (usize, usize) {
         (self.count.available_permits(), self.bytes.used_bytes())
-    }
-
-    /// The stop signal and its original SDK budget account are retained after task shutdown.
-    #[cfg(test)]
-    pub(crate) fn observed_authority_bytes(&self) -> usize {
-        self.authority_bytes
     }
 
     /// Borrow the actual domain for the disposable physical-allocation observer.
@@ -678,7 +668,7 @@ impl Capabilities for CapabilityOwner {
         &self,
         observation: Observation,
     ) -> NGResult<Arc<dyn ObservationPublication>> {
-        preview::Publication::admit(
+        PreviewPublication::admit(
             self.owner.upgrade().ok_or(NGError::ServiceUnavailable)?,
             observation,
         )
@@ -708,7 +698,7 @@ impl Capabilities for CapabilityOwner {
         let mut selected = Vec::new();
         for (index, definition) in target.definitions.iter().enumerate() {
             if definition.platforms.iter().any(|platform| {
-                std::mem::discriminant(platform) == std::mem::discriminant(&BinaryOsType::current())
+                mem::discriminant(platform) == mem::discriminant(&BinaryOsType::current())
             }) && self
                 .before_deadline(deadline, self.allowed(&principal, &definition))
                 .await?
@@ -727,7 +717,7 @@ impl Capabilities for CapabilityOwner {
                         .platforms
                         .iter()
                         .copied()
-                        .map(ng_gateway_domain::enums::common::OsType::from)
+                        .map(OsType::from)
                         .collect(),
                     request_schema: serde_json::from_str(definition.request_schema)?,
                     response_schema: serde_json::from_str(definition.response_schema)?,
@@ -774,11 +764,11 @@ impl Capabilities for CapabilityOwner {
         &self,
         resource: CapabilityTarget,
         capability_ids: Vec<String>,
-        expected_revision: ng_gateway_domain::domain::configuration::ConfigurationRevision,
+        expected_revision: ConfigurationRevision,
         principal: AuthenticatedPrincipal,
         deadline: Instant,
         cancelled: CancellationToken,
-    ) -> NGResult<Box<dyn CapabilityBinding>> {
+    ) -> NGResult<Arc<dyn CapabilityBinding>> {
         if capability_ids.is_empty()
             || capability_ids.len() > 16
             || capability_ids.iter().any(|id| id.len() > 255)
@@ -806,7 +796,7 @@ impl Capabilities for CapabilityOwner {
                 .find(|(_, definition)| definition.id == id)
                 .ok_or_else(|| invalid("captured capability is not registered"))?;
             if !definition.platforms.iter().any(|platform| {
-                std::mem::discriminant(platform) == std::mem::discriminant(&BinaryOsType::current())
+                mem::discriminant(platform) == mem::discriminant(&BinaryOsType::current())
             }) {
                 return Err(invalid(
                     "captured capability is not supported on this platform",
@@ -834,13 +824,13 @@ impl Capabilities for CapabilityOwner {
                 .map_err(|_| capacity("capability binding cancellation"))?,
         };
         binding.verify().await?;
-        Ok(Box::new(binding))
+        Ok(Arc::new(binding))
     }
     async fn admit(
         &self,
         resource: CapabilityTarget,
         capability_id: String,
-        expected_revision: ng_gateway_domain::domain::configuration::ConfigurationRevision,
+        expected_revision: ConfigurationRevision,
         observation: Observation,
     ) -> NGResult<Box<dyn CapabilityInvocation>> {
         let target = self.target(resource)?;
@@ -889,7 +879,7 @@ impl CapabilityOwner {
             .find(|(_, definition)| definition.id == capability_id)
             .ok_or_else(|| invalid("southward capability is not registered"))?;
         if !definition.platforms.iter().any(|platform| {
-            std::mem::discriminant(platform) == std::mem::discriminant(&BinaryOsType::current())
+            mem::discriminant(platform) == mem::discriminant(&BinaryOsType::current())
         }) {
             return Err(invalid("capability is not supported on this platform"));
         }
@@ -946,7 +936,7 @@ struct BoundCapabilities {
     resource: CapabilityTarget,
     definitions: Vec<usize>,
     principal: AuthenticatedPrincipal,
-    session: Arc<ng_gateway_domain::authentication::AuthenticatedSessionLease>,
+    session: Arc<AuthenticatedSessionLease>,
     deadline: Instant,
     cancelled: Cancellation,
 }
@@ -989,7 +979,7 @@ impl CapabilityBinding for BoundCapabilities {
         }
         self.owner.fence(self.resource, &self.target)
     }
-    async fn verify(&self) -> NGResult<ng_gateway_domain::authentication::AuthorizationDecision> {
+    async fn verify(&self) -> NGResult<AuthorizationDecision> {
         self.check_runtime()?;
         let permission = Permission::All(
             self.selected()
@@ -1053,7 +1043,7 @@ struct PreparedCapability {
     max_request_bytes: usize,
     resource: CapabilityTarget,
     principal: AuthenticatedPrincipal,
-    session: Arc<ng_gateway_domain::authentication::AuthenticatedSessionLease>,
+    session: Arc<AuthenticatedSessionLease>,
     context: Context,
     cancelled: Cancellation,
     completed: bool,
@@ -1073,7 +1063,7 @@ impl CapabilityInvocation for PreparedCapability {
     fn deadline(&self) -> Instant {
         self.context.deadline()
     }
-    async fn execute(mut self: Box<Self>, request: bytes::Bytes) -> NGResult<CapabilityResult> {
+    async fn execute(mut self: Box<Self>, request: Bytes) -> NGResult<CapabilityResult> {
         self.context.check().map_err(NGError::from)?;
         if self.cancelled.is_cancelled() {
             return Err(NGError::ServiceUnavailable);
@@ -1083,23 +1073,14 @@ impl CapabilityInvocation for PreparedCapability {
         }
         self.owner.fence(self.resource, &self.target)?;
         let (sender, receiver) = {
-            #[cfg(all(test, target_os = "macos"))]
-            let _phase = cold_allocation_tests::phase("Core.reply-channel");
+            let _phase = Attribution::enter("Core.reply-channel");
             oneshot::channel()
         };
         {
-            #[cfg(all(test, target_os = "macos"))]
             let _phase_guard;
-            #[cfg(all(test, target_os = "macos"))]
             let mut tasks =
-                cold_allocation_tests::in_phase("Core.registry-lock", self.owner.tasks.lock())
-                    .await;
-            #[cfg(not(all(test, target_os = "macos")))]
-            let mut tasks = self.owner.tasks.lock().await;
-            #[cfg(all(test, target_os = "macos"))]
-            {
-                _phase_guard = cold_allocation_tests::phase("Core.registry-spawn-and-release");
-            }
+                Attribution::during("Core.registry-lock", self.owner.tasks.lock()).await;
+            _phase_guard = Attribution::enter("Core.registry-spawn-and-release");
             self.owner.reap_completed(&mut tasks);
             if self.owner.stopping.load(Ordering::Acquire) {
                 return Err(NGError::ServiceUnavailable);
@@ -1133,7 +1114,7 @@ impl CapabilityInvocation for PreparedCapability {
                             serde_json::from_slice::<()>(&request).map_err(|_| NGError::ConfigurationError(
                                 "OPC UA client certificate capability expects a null request".into(),
                             ))?;
-                            let public = serde_json::from_slice::<&serde_json::value::RawValue>(&certificate[..])?;
+                            let public = serde_json::from_slice::<&RawValue>(&certificate[..])?;
                             return native.respond(public).map_err(NGError::from);
                         }
                         native_target.invoke(definition.id,request,native.clone()).await
@@ -1148,7 +1129,7 @@ impl CapabilityInvocation for PreparedCapability {
                 let result = tokio::select! { biased;
                     _ = cancelled.cancelled() => { native.cancellation().cancel(); Err(NGError::ServiceUnavailable) },
                     _ = native.cancellation().cancelled() => Err(NGError::ServiceUnavailable),
-                    _ = tokio::time::sleep_until(native.deadline().into()) => {
+                    _ = time::sleep_until(native.deadline().into()) => {
                         native.cancellation().cancel();
                         Err(NGError::Timeout(Duration::ZERO))
                     },
@@ -1213,7 +1194,7 @@ struct Publication {
     binding: BoundCapabilities,
     context: Context,
     verified_revision: AtomicI64,
-    policy: tokio::sync::watch::Receiver<i64>,
+    policy: Receiver<i64>,
     native_active: AtomicBool,
 }
 impl NativePublication for Publication {
@@ -1257,13 +1238,9 @@ impl ObservationPublication for Publication {
             .store(decision.policy_revision, Ordering::Release);
         self.check()
     }
-    fn revoked(
-        self: Arc<Self>,
-    ) -> ng_gateway_domain::error::NGResult<
-        ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
-    > {
+    fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>> {
         let budget = self.host_budget().clone();
-        ng_gateway_runtime::admission::future::AdmittedFuture::new(&budget, move || async move {
+        AdmittedFuture::new(&budget, move || async move {
             if self.check().is_err() {
                 return;
             }
@@ -1275,14 +1252,10 @@ impl ObservationPublication for Publication {
                 _ = self.binding.owner.stopped.cancelled() => {},
                 _ = self.binding.target.native.retired() => {},
                 _ = policy.changed() => {},
-                _ = tokio::time::sleep_until(self.context.deadline().into()) => {},
+                _ = time::sleep_until(self.context.deadline().into()) => {},
             }
         })
-        .ok_or_else(|| {
-            ng_gateway_domain::error::NGError::ResourceExhausted(
-                "publication revocation future".into(),
-            )
-        })
+        .ok_or_else(|| NGError::ResourceExhausted("publication revocation future".into()))
     }
 }
 impl CapabilityPublication for Publication {
@@ -1310,13 +1283,11 @@ fn driver_error(error: DriverError) -> NGError {
 }
 
 /// Preserve native northward failure classes at the host observation boundary.
-fn northward_error(error: ng_gateway_sdk::error::NorthwardError) -> NGError {
+fn northward_error(error: NorthwardError) -> NGError {
     match error {
-        ng_gateway_sdk::error::NorthwardError::ResourceExhausted { resource } => {
-            NGError::ResourceExhausted(resource)
-        }
-        ng_gateway_sdk::error::NorthwardError::NotConnected => NGError::ServiceUnavailable,
-        ng_gateway_sdk::error::NorthwardError::Timeout { timeout_ms, .. } => {
+        NorthwardError::ResourceExhausted { resource } => NGError::ResourceExhausted(resource),
+        NorthwardError::NotConnected => NGError::ServiceUnavailable,
+        NorthwardError::Timeout { timeout_ms, .. } => {
             NGError::Timeout(Duration::from_millis(timeout_ms))
         }
         other => NGError::Error(other.to_string()),

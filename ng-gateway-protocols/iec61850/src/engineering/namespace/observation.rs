@@ -3,11 +3,13 @@
 use super::{Limits, Selection};
 use crate::{
     engineering::{
-        work::Work, DataNode, FcProjection, FunctionalConstraint, PathComponent, Server,
+        work::Work, DataNode, FcProjection, FunctionalConstraint, LogicalNode, PathComponent,
+        Server,
     },
     error::ProtocolError,
     mms::data::{AccessError, AccessResult, Data},
 };
+use std::ptr;
 
 /// Complete EX type coverage is independent of read success and concrete value selection.
 #[derive(Clone, Copy, Debug, Default)]
@@ -170,7 +172,7 @@ impl Server {
 }
 
 fn plate<'a>(
-    node: Option<&'a crate::engineering::LogicalNode>,
+    node: Option<&'a LogicalNode>,
     field: &str,
     directory_complete: bool,
     max_depth: usize,
@@ -385,7 +387,7 @@ fn child<'a>(
     let Some(position) = projection
         .child_order
         .iter()
-        .position(|index| std::ptr::eq(&node.children[*index], child))
+        .position(|index| ptr::eq(&node.children[*index], child))
     else {
         return Ok(None);
     };

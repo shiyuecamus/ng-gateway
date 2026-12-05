@@ -15,7 +15,15 @@ use super::{
     codec::{self, Pdu, Request, Response, VariableAccess},
     initiate::Negotiated,
 };
-use crate::{asn1::DecodeBudget, ber::EncodeLimits, error::ProtocolError};
+use crate::{
+    asn1::DecodeBudget,
+    ber::EncodeLimits,
+    error::ProtocolError,
+    mms::{
+        codec::{InformationReport, Limits as CodecLimits},
+        initiate::Service,
+    },
+};
 use bytes::Bytes;
 use std::mem::size_of;
 
@@ -131,14 +139,14 @@ pub struct Sweep {
 #[derive(Debug)]
 pub struct UnconfirmedFrame<'a> {
     raw: &'a [u8],
-    report: codec::InformationReport<'a>,
+    report: InformationReport<'a>,
 }
 
 impl<'a> UnconfirmedFrame<'a> {
     /// Construct a paired frame for offline replay without an association.
     pub fn decode(
         raw: &'a [u8],
-        limits: codec::Limits,
+        limits: CodecLimits,
         budget: &mut DecodeBudget,
     ) -> Result<Self, ProtocolError> {
         let Pdu::Unconfirmed(report) = codec::decode(raw, limits, budget)? else {
@@ -153,11 +161,11 @@ impl<'a> UnconfirmedFrame<'a> {
         self.raw
     }
 
-    pub fn report(&self) -> &codec::InformationReport<'a> {
+    pub fn report(&self) -> &InformationReport<'a> {
         &self.report
     }
 
-    pub fn into_report(self) -> codec::InformationReport<'a> {
+    pub fn into_report(self) -> InformationReport<'a> {
         self.report
     }
 }
@@ -197,7 +205,7 @@ pub struct RequestOwner {
     state: State,
     limits: Limits,
     negotiated: Negotiated,
-    codec_limits: codec::Limits,
+    codec_limits: CodecLimits,
     pending: Vec<Pending>,
     writer: Option<ActiveWriter>,
     retained_bytes: usize,
@@ -210,7 +218,7 @@ impl RequestOwner {
         association: u64,
         limits: Limits,
         negotiated: Negotiated,
-        codec_limits: codec::Limits,
+        codec_limits: CodecLimits,
         now_ms: u64,
     ) -> Result<Self, Error> {
         let base_bytes = limits
@@ -283,7 +291,7 @@ impl RequestOwner {
             .min()
     }
     /// Query the peer's actual called-service advertisement before admission.
-    pub fn supports_service(&self, service: super::initiate::Service) -> bool {
+    pub fn supports_service(&self, service: Service) -> bool {
         self.negotiated.supports(service)
     }
     fn time(&mut self, now: u64) -> Result<(), Error> {
@@ -706,7 +714,7 @@ impl RequestOwner {
 fn validate_response(
     wire: &[u8],
     response: &Response<'_>,
-    limits: codec::Limits,
+    limits: CodecLimits,
     budget: &mut DecodeBudget,
 ) -> Result<(), ProtocolError> {
     let Pdu::Request {
@@ -783,7 +791,7 @@ mod tests {
         asn1::Limits as BudgetLimits,
         ber::BitString,
         mms::{
-            codec::{ObjectClass, ObjectScope},
+            codec::{Limits as CodecLimits, ObjectClass, ObjectScope},
             initiate::{Initiate, Kind, NegotiationLimits},
         },
     };
@@ -811,13 +819,8 @@ mod tests {
         };
         let negotiated =
             Negotiated::from_response(&proposal, &response, NegotiationLimits::default())?;
-        let mut owner = RequestOwner::new(
-            1,
-            Limits::default(),
-            negotiated,
-            codec::Limits::default(),
-            0,
-        )?;
+        let mut owner =
+            RequestOwner::new(1, Limits::default(), negotiated, CodecLimits::default(), 0)?;
         owner.last_issued = u32::MAX - 1;
         let request = Request::GetNameList {
             class: ObjectClass::Domain,

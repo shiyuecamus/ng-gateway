@@ -6,10 +6,14 @@ use self::{
 
 mod app;
 mod app_sub;
+mod artifact_journal;
 mod branding;
 mod menu;
 mod native_text;
 mod persistence;
+/// Durable startup evidence and confirmed local forwarding watermarks.
+pub mod process_run;
+mod writer;
 
 pub mod auth_identity;
 

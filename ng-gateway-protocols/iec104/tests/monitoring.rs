@@ -1,5 +1,8 @@
 use ng_proto_iec104::{
-    asdu::{Address, Cause, Identifier, Transmission, TypeId, VariableStructure, IDENTIFIER_BYTES},
+    asdu::{
+        Address, Cause, Error as AsduError, Identifier, Transmission, TypeId, VariableStructure,
+        IDENTIFIER_BYTES,
+    },
     information::{
         CounterReading, DoublePoint, DoubleState, OutputCircuits, ProtectionEvent,
         ProtectionQuality, QualityDescriptor, QualityFlags, SinglePoint, StartEvents, StepPosition,
@@ -374,7 +377,7 @@ fn complete_object_admission_and_encoding_fail_before_mutation() -> Result<(), B
             objects: &[point, gap]
         }
         .write(&mut output),
-        Err(Error::Asdu(ng_proto_iec104::asdu::Error::SequenceAddress))
+        Err(Error::Asdu(AsduError::SequenceAddress))
     ));
     let mut boundary = point;
     boundary.address = Address::MAX;
@@ -407,7 +410,7 @@ fn complete_object_admission_and_encoding_fail_before_mutation() -> Result<(), B
             objects: &too_large
         }
         .write(&mut output),
-        Err(Error::Asdu(ng_proto_iec104::asdu::Error::Payload))
+        Err(Error::Asdu(AsduError::Payload))
     ));
     assert!(output.iter().all(|byte| *byte == 0xab));
     let id = identifier(TypeId::C_SC_NA_1, false, 1)?;

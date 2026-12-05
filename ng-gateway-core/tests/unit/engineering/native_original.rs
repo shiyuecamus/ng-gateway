@@ -1,7 +1,11 @@
 //! The original store retains verified file bytes and committed roles across the C observer.
 
 use super::EngineeringService;
-use crate::engineering::tests::{encoded, Validator, SOURCE};
+use crate::{
+    auth::tests::Fixture,
+    engineering::tests::{encoded, Validator, SOURCE},
+};
+use ng_engineering_iec61850::scl_input;
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::engineering::{AssetSource, XmlEncoding},
@@ -13,6 +17,7 @@ use ng_gateway_native::{
     engineering_original::EngineeringOriginalProvider,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     engineering::{model_input::ModelBounds, AssetDigest, Originals, Provenance, ReadContext},
     error::DriverError,
     ffi::{
@@ -34,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 async fn native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         validator_path: Validator::from_environment()?.path,
@@ -65,9 +70,8 @@ async fn native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits(
     )?;
     let general = HostBudgetProvider::new(original)?;
     // SAFETY: The original verifier's budget stays published through the guest retain.
-    let native_budget = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
-        HostBudget::from_abi(general.callbacks())
-    }?)?;
+    let native_budget =
+        ByteBudget::from_host(unsafe { HostBudget::from_abi(general.callbacks()) }?)?;
     // SAFETY: This is the exact installed verifier and original source backing.
     let native =
         unsafe { NativeEngineeringModelInputs::from_abi(provider.callbacks(), &native_budget) }
@@ -89,7 +93,7 @@ async fn native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits(
     };
     assert_eq!(limits.max_model_bytes, settings.max_model_bytes as u64);
     assert!(limits.max_input_bytes < exact.len() as u64);
-    let model = ng_engineering_iec61850::scl_input::compile(&input)?;
+    let model = scl_input::compile(&input)?;
     assert_eq!(model.servers().len(), 1);
     assert_eq!(model.servers()[0].ied_name.as_deref(), Some("IED1"));
     assert_eq!(service.outputs.available_permits(), baseline - exact.len());
@@ -131,7 +135,7 @@ async fn native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits(
 async fn native_engineering_original_retains_exact_digest_role_and_output_credit(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         validator_path: Validator::from_environment()?.path,
@@ -167,9 +171,8 @@ async fn native_engineering_original_retains_exact_digest_role_and_output_credit
     )?;
     let general = HostBudgetProvider::new(&budget)?;
     // SAFETY: The installed host retains this original domain while the guest acquires it.
-    let native_budget = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
-        HostBudget::from_abi(general.callbacks())
-    }?)?;
+    let native_budget =
+        ByteBudget::from_host(unsafe { HostBudget::from_abi(general.callbacks()) }?)?;
     // SAFETY: The configured original service remains published until the guest retains it.
     let native =
         unsafe { NativeEngineeringOriginals::from_abi(provider.callbacks(), &native_budget) }

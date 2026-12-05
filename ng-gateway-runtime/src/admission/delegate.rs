@@ -1,7 +1,13 @@
 //! Local accounting handles for a domain whose counter lives behind an adapter.
 
 use fallible_collections::FallibleBox;
-use std::{alloc::Layout, any::Any, io, mem::MaybeUninit, sync::atomic::AtomicUsize};
+use std::{
+    alloc::Layout,
+    any::Any,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem::MaybeUninit,
+    sync::atomic::AtomicUsize,
+};
 use triomphe::{Arc as StorageArc, UniqueArc};
 
 /// A retained handle to another owner's exact byte domain.
@@ -75,29 +81,29 @@ struct Control {
 pub(super) struct DelegatedBudget(Option<StorageArc<Control>>);
 
 impl DelegatedBudget {
-    pub(super) fn new<D: ByteBudgetDelegate>(delegate: D) -> io::Result<Self> {
+    pub(super) fn new<D: ByteBudgetDelegate>(delegate: D) -> StdResult<Self> {
         let bytes = Layout::new::<AtomicUsize>()
             .extend(Layout::new::<Control>())
             .ok()
             .and_then(|(layout, _)| layout.pad_to_align().size().checked_add(size_of::<D>()))
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         if !ByteBudgetDelegate::reserve(&delegate, bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let preparation = (|| {
             let control = UniqueArc::try_new(Control {
                 delegate: None,
                 bytes,
             })
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
             // Preserve the retained delegate on allocator refusal so it can return credit.
             let storage = <Box<MaybeUninit<D>> as FallibleBox<_>>::try_new(MaybeUninit::uninit())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
-            Ok::<_, io::ErrorKind>((control, storage))
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
+            Ok::<_, StdErrorKind>((control, storage))
         })();
         let Ok((mut control, storage)) = preparation else {
             ByteBudgetDelegate::relinquish(&delegate, bytes);
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         };
         control.delegate = Some(Box::write(storage, delegate));
         Ok(Self(Some(control.shareable())))

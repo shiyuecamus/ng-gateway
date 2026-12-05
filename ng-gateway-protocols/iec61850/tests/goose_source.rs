@@ -1,3 +1,4 @@
+use asn1::Limits;
 use ng_proto_iec61850::{
     asn1::{
         self,
@@ -6,17 +7,18 @@ use ng_proto_iec61850::{
     },
     error::ProtocolError,
     goose::{
-        binding::{Binding, Declaration, Rejection},
+        binding::{Binding, Declaration, Limits as BindingLimits, Rejection},
         source::{
             Admission, Commit, Guard, Identity, Ignored, Invalidation, Outcome, Plan, Policy,
             Status,
         },
-        supervision::Policy as TimingPolicy,
+        supervision::{Policy as TimingPolicy, Reception},
         wire::{self, EthernetHeader, Frame, Header, Vlan},
     },
     mms::{data::Data, model::Shape},
 };
 use std::{error::Error, mem, sync::Arc};
+use wire::{Envelope, Limits as WireLimits};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -35,7 +37,7 @@ fn retired_capture_keeps_delivered_evidence_but_cannot_allocate_another_epoch() 
         assert!(matches!(
             source.plan(
                 frame(1, sequence, false)?,
-                ng_proto_iec61850::goose::supervision::Reception {
+                Reception {
                     received_at_ms: 10,
                     processed_at_ms: 20
                 }
@@ -127,13 +129,9 @@ fn bytes() -> TestResult<Vec<u8>> {
 
 fn frame(state: u32, sequence: u32, value: bool) -> TestResult<Frame<'static>> {
     let bytes = bytes()?;
-    let mut decode = DecodeBudget::new(asn1::Limits::default())?;
-    let mut frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut decode))?;
+    let mut decode = DecodeBudget::new(Limits::default())?;
+    let mut frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut decode))?;
     frame.pdu.state_number = state;
     frame.pdu.sequence_number = sequence;
     frame.pdu.members[3] = Data::Boolean(value);
@@ -154,7 +152,7 @@ fn complete(plan: Plan<'_>, now_ms: u64) -> TestResult<Commit> {
 fn deliver(guard: &mut Guard, frame: Frame<'_>, now_ms: u64) -> TestResult<Commit> {
     let Outcome::Plan(plan) = guard.plan(
         frame,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: now_ms,
             processed_at_ms: now_ms,
         },
@@ -172,16 +170,16 @@ fn complete_capture_is_owned_before_reuse_and_retransmission_allocates_no_retain
     let mut source = guard(&pool, 0)?;
     assert_eq!(source.status(), Status::Unknown);
     let mut captured = bytes()?;
-    let mut decode = DecodeBudget::new(asn1::Limits::default())?;
-    let packet = wire::Envelope::parse(
+    let mut decode = DecodeBudget::new(Limits::default())?;
+    let packet = Envelope::parse(
         &captured,
         captured.len(),
-        (wire::Limits::default()).max_frame_bytes,
+        (WireLimits::default()).max_frame_bytes,
     )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut decode))?;
+    .and_then(|envelope| envelope.decode(WireLimits::default(), &mut decode))?;
     let Outcome::Plan(plan) = source.plan(
         packet,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -210,7 +208,7 @@ fn complete_capture_is_owned_before_reuse_and_retransmission_allocates_no_retain
     assert!(matches!(
         source.plan(
             frame(1, 1, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1000,
                 processed_at_ms: 1000
             }
@@ -246,7 +244,7 @@ fn every_mismatch_advances_time_without_replacing_or_renewing_the_delivered_base
             _ => return Err("unknown mismatch case".into()),
         }
         assert!(
-            matches!(source.plan(packet, ng_proto_iec61850::goose::supervision::Reception { received_at_ms: 1000 + u64::from(case), processed_at_ms: 1000 + u64::from(case) })?, Outcome::Ignored(Ignored::Binding(actual)) if actual == expected)
+            matches!(source.plan(packet, Reception { received_at_ms: 1000 + u64::from(case), processed_at_ms: 1000 + u64::from(case) })?, Outcome::Ignored(Ignored::Binding(actual)) if actual == expected)
         );
         assert_eq!(source.status(), Status::Expired);
         assert_eq!(source.source_epoch(), 1);
@@ -268,7 +266,7 @@ fn same_state_conflict_is_visible_and_requires_complete_forward_progress_recover
     assert!(matches!(
         source.plan(
             frame(10, 8, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1,
                 processed_at_ms: 1
             }
@@ -284,7 +282,7 @@ fn same_state_conflict_is_visible_and_requires_complete_forward_progress_recover
     assert!(matches!(
         source.plan(
             frame(10, 8, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2,
                 processed_at_ms: 2
             }
@@ -296,7 +294,7 @@ fn same_state_conflict_is_visible_and_requires_complete_forward_progress_recover
     ));
     let Outcome::Plan(plan) = source.plan(
         frame(10, 9, false)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 3,
             processed_at_ms: 3,
         },
@@ -323,7 +321,7 @@ fn timeout_restart_with_reused_counters_cannot_publish_after_one_frame_or_a_dupl
     assert!(matches!(
         source.plan(
             frame(1, 0, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1001,
                 processed_at_ms: 1001
             }
@@ -333,7 +331,7 @@ fn timeout_restart_with_reused_counters_cannot_publish_after_one_frame_or_a_dupl
     assert!(matches!(
         source.plan(
             frame(1, 0, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1002,
                 processed_at_ms: 1002
             }
@@ -347,7 +345,7 @@ fn timeout_restart_with_reused_counters_cannot_publish_after_one_frame_or_a_dupl
     assert!(matches!(
         source.plan(
             frame(1, 0, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1200,
                 processed_at_ms: 1200
             }
@@ -373,7 +371,7 @@ fn a_decreased_state_after_timeout_is_requalified_instead_of_labelled_an_attack(
     assert!(matches!(
         source.plan(
             frame(1, 0, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1000,
                 processed_at_ms: 1000
             }
@@ -401,7 +399,7 @@ fn conflicting_probe_restarts_confirmation_and_expiration_releases_only_its_leas
     assert!(matches!(
         source.plan(
             frame(2, 0, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1000,
                 processed_at_ms: 1000
             }
@@ -416,7 +414,7 @@ fn conflicting_probe_restarts_confirmation_and_expiration_releases_only_its_leas
     assert!(matches!(
         source.plan(
             frame(2, 1, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1001,
                 processed_at_ms: 1001
             }
@@ -445,7 +443,7 @@ fn dropped_delivery_keeps_the_last_baseline_and_old_receipts_never_seal_a_reused
     let baseline_charge = pool.used_bytes();
     let Outcome::Plan(plan) = source.plan(
         frame(2, 0, false)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 1,
             processed_at_ms: 1,
         },
@@ -467,7 +465,7 @@ fn dropped_delivery_keeps_the_last_baseline_and_old_receipts_never_seal_a_reused
     assert!(matches!(
         source.plan(
             frame(2, 1, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2,
                 processed_at_ms: 2
             }
@@ -479,7 +477,7 @@ fn dropped_delivery_keeps_the_last_baseline_and_old_receipts_never_seal_a_reused
     ));
     let Outcome::Plan(plan) = source.plan(
         frame(2, 2, false)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 3,
             processed_at_ms: 3,
         },
@@ -525,7 +523,7 @@ fn deadline_is_exclusive_and_a_valid_early_admission_that_finishes_late_expires(
         let mut source = guard(&pool, 0)?;
         let Outcome::Plan(plan) = source.plan(
             frame(1, 0, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 0,
                 processed_at_ms: 0,
             },
@@ -574,7 +572,7 @@ fn a_forgotten_waiter_keeps_candidate_storage_in_the_owner_until_disposition() -
     let mut source = guard(&pool, 0)?;
     let Outcome::Plan(plan) = source.plan(
         frame(1, 0, true)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -617,7 +615,7 @@ fn shared_pool_refusal_retires_only_the_affected_delivery_and_preserves_other_ow
     assert!(matches!(
         other_domain.plan(
             packet,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 0,
                 processed_at_ms: 0
             }
@@ -651,7 +649,7 @@ fn wrap_late_and_backwards_clock_preserve_the_delivered_generation() -> TestResu
     assert!(matches!(
         source.plan(
             frame(u32::MAX, 1, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 13,
                 processed_at_ms: 13
             }
@@ -661,7 +659,7 @@ fn wrap_late_and_backwards_clock_preserve_the_delivered_generation() -> TestResu
     assert!(matches!(
         source.plan(
             frame(1, 1, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 12,
                 processed_at_ms: 12
             }
@@ -684,7 +682,7 @@ fn receipts_from_another_scope_model_capture_or_source_are_rejected_even_with_eq
     let mut original = guard(&pool, 0)?;
     let Outcome::Plan(plan) = original.plan(
         frame(1, 0, true)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -706,7 +704,7 @@ fn receipts_from_another_scope_model_capture_or_source_are_rejected_even_with_eq
         let mut replacement = guard_bound(&pool, 0, identity)?;
         let Outcome::Plan(plan) = replacement.plan(
             frame(1, 0, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 0,
                 processed_at_ms: 0,
             },
@@ -743,7 +741,7 @@ fn pending_input_loss_cannot_be_hidden_by_an_eventually_successful_original_rece
     let mut source = guard(&pool, 0)?;
     let Outcome::Plan(plan) = source.plan(
         frame(1, 0, true)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -756,7 +754,7 @@ fn pending_input_loss_cannot_be_hidden_by_an_eventually_successful_original_rece
     assert!(matches!(
         source.plan(
             frame(2, 0, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1,
                 processed_at_ms: 1
             }
@@ -773,7 +771,7 @@ fn pending_input_loss_cannot_be_hidden_by_an_eventually_successful_original_rece
     assert!(matches!(
         source.plan(
             frame(2, 1, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 3,
                 processed_at_ms: 3
             }
@@ -798,7 +796,7 @@ fn unresolved_delivery_deadline_releases_its_payload_and_never_reuses_the_alloca
     let mut source = guard(&pool, 0)?;
     let Outcome::Plan(plan) = source.plan(
         frame(1, 0, true)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -816,7 +814,7 @@ fn unresolved_delivery_deadline_releases_its_payload_and_never_reuses_the_alloca
     assert!(matches!(
         source.plan(
             frame(1, 0, true)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1001,
                 processed_at_ms: 1001
             }
@@ -828,7 +826,7 @@ fn unresolved_delivery_deadline_releases_its_payload_and_never_reuses_the_alloca
     ));
     let Outcome::Plan(plan) = source.plan(
         frame(1, 1, true)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 1002,
             processed_at_ms: 1002,
         },
@@ -853,7 +851,7 @@ fn invalid_tal_cannot_invalidate_a_live_payload_or_mark_pending_input_loss() -> 
         assert!(matches!(
             source.plan(
                 invalid,
-                ng_proto_iec61850::goose::supervision::Reception {
+                Reception {
                     received_at_ms: 1,
                     processed_at_ms: 1
                 }
@@ -867,7 +865,7 @@ fn invalid_tal_cannot_invalidate_a_live_payload_or_mark_pending_input_loss() -> 
     }
     let Outcome::Plan(plan) = source.plan(
         frame(2, 0, false)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 2,
             processed_at_ms: 2,
         },
@@ -883,7 +881,7 @@ fn invalid_tal_cannot_invalidate_a_live_payload_or_mark_pending_input_loss() -> 
     assert!(matches!(
         source.plan(
             invalid,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 3,
                 processed_at_ms: 3
             }
@@ -919,7 +917,7 @@ fn continually_changing_complete_states_recover_with_the_latest_values_under_two
     assert!(matches!(
         source.plan(
             frame(2, 0, false)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1001,
                 processed_at_ms: 1001
             }
@@ -932,7 +930,7 @@ fn continually_changing_complete_states_recover_with_the_latest_values_under_two
     assert_eq!(pool.used_bytes(), one_charge * 2);
     let Outcome::Plan(plan) = source.plan(
         frame(3, 0, true)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 1002,
             processed_at_ms: 1002,
         },
@@ -958,8 +956,8 @@ fn continually_changing_complete_states_recover_with_the_latest_values_under_two
 }
 
 /// Explicit test catalog policy, independent of frame and retention allowances.
-fn binding_limits() -> ng_proto_iec61850::goose::binding::Limits {
-    ng_proto_iec61850::goose::binding::Limits {
+fn binding_limits() -> BindingLimits {
+    BindingLimits {
         max_depth: 64,
         max_nodes: 65_536,
         max_bytes: 8 * 1024 * 1024,

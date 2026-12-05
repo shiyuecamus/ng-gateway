@@ -5,7 +5,10 @@ use crate::{
     error::{storage::StorageError, NGError, NGResult},
 };
 use async_trait::async_trait;
-use std::{error::Error, fmt};
+use std::{
+    error::Error,
+    fmt::{Display, Formatter, Result as FmtResult},
+};
 
 /// The runtime outcome to record for an exact desired revision.
 pub enum ActivationUpdate<'a> {
@@ -35,16 +38,14 @@ impl From<ActivationWriteError> for NGError {
     }
 }
 
-impl fmt::Display for ActivationWriteError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ActivationWriteError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match &self.0 {
-            NGError::StorageError(StorageError::DBError(error)) => {
-                fmt::Display::fmt(error, formatter)
-            }
+            NGError::StorageError(StorageError::DBError(error)) => Display::fmt(error, formatter),
             NGError::ConfigurationConflict(reason) | NGError::ConfigurationError(reason) => {
                 formatter.write_str(reason)
             }
-            other => fmt::Display::fmt(other, formatter),
+            other => Display::fmt(other, formatter),
         }
     }
 }

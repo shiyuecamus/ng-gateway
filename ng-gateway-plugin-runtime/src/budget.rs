@@ -3,7 +3,7 @@
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use ng_gateway_runtime::admission::{delegate::ByteBudgetDelegate, ByteBudget};
 use ng_gateway_sdk::admission::{ByteBudget as SdkBudget, ByteLease};
-use std::{io, ptr};
+use std::{io::Result as StdResult, ptr};
 
 struct Account {
     original: SdkBudget,
@@ -45,7 +45,7 @@ impl ByteBudgetDelegate for Account {
 ///
 /// Pass clones of the returned budget to owners that transfer private leases.
 /// Other accounts may charge the same SDK domain under separate retained leases.
-pub fn native_budget(original: &SdkBudget) -> io::Result<ByteBudget> {
+pub fn native_budget(original: &SdkBudget) -> StdResult<ByteBudget> {
     ByteBudget::from_delegate(Account {
         original: original.clone(),
         retained: Mutex::new_with_raw_mutex(ByteLease::new(original.clone()), Spinlock::new()),

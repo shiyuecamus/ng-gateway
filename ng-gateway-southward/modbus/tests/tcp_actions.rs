@@ -1,3 +1,6 @@
+use control_context::Input;
+use tokio::time;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 use ng_gateway_test_support::control_context;
@@ -12,6 +15,7 @@ use ng_driver_modbus::{
 };
 use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
+    control::ControlBindingRequest,
     southward::{supervised::SupervisedDriver, types::AccessMode, Driver, RuntimeAction},
     supervision::{
         protocol::Connector,
@@ -79,7 +83,7 @@ async fn test_modbus_tcp_actions() {
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<ModbusConnector> = SupervisedDriver::new(loop_);
@@ -93,7 +97,7 @@ async fn test_modbus_tcp_actions() {
     // 5. 等待连接成功
     tracing::info!("Waiting for connection...");
     let mut conn_rx = driver.subscribe_connection_state();
-    let wait_res = tokio::time::timeout(Duration::from_secs(10), async move {
+    let wait_res = time::timeout(Duration::from_secs(10), async move {
         loop {
             let state = conn_rx.borrow().clone();
             tracing::debug!("Current connection state: {:?}", state);
@@ -129,7 +133,7 @@ async fn test_modbus_tcp_actions() {
     let binding = driver
         .resolve_control_binding(
             control_context::authority_id(),
-            ng_gateway_sdk::control::ControlBindingRequest::Action {
+            ControlBindingRequest::Action {
                 device: device_arc.as_ref(),
                 action: test_action.as_ref(),
                 parameters: &params,
@@ -142,7 +146,7 @@ async fn test_modbus_tcp_actions() {
             Arc::clone(&device_arc),
             Arc::clone(&test_action) as Arc<dyn RuntimeAction>,
             params,
-            control_context::Input::new()
+            Input::new()
                 .expect("standalone original control input")
                 .context(device_arc.as_ref(), binding, Duration::from_secs(5), None),
         )

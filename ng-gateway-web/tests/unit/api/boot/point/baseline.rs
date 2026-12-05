@@ -1,7 +1,8 @@
 //! Independently read the stored point columns and query order from SQLite.
 use super::fixture::TestResult;
 use ng_gateway_contracts::management::{point::PointPageRequest, query::SortDirection};
-use ng_gateway_domain::enums::common::{AccessMode, DataPointType, DataType};
+use ng_gateway_domain::enums::common::{AccessMode, DataPointType};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_test_support::sqlite_rows::{page_observation, statement, SqliteInteger};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement,
@@ -10,7 +11,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 #[derive(Debug, Serialize, FromQueryResult)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct OriginalPointInfo {
     pub(super) id: i32,
     pub(super) device_id: i32,

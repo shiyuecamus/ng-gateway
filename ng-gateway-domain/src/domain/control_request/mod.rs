@@ -1,7 +1,10 @@
 //! Authenticated control inputs and operator-facing operation details.
 
 use super::control::{ControlOperation, ControlOperationEvent};
-use ng_gateway_models::{sample::PointSample, value::NGValue};
+use crate::{authentication::AuthenticatedPrincipal, error::NGError};
+use ng_gateway_models::{
+    control::binding::PhysicalAuthorityId, sample::PointSample, value::NGValue,
+};
 use serde::{
     ser::{Error, SerializeMap},
     Serialize, Serializer,
@@ -73,7 +76,7 @@ pub enum ControlRequest {
 #[derive(Debug, Clone)]
 pub struct ControlCaller {
     /// Present only for an authenticated human entry point; never deserialized.
-    pub user: Option<crate::authentication::AuthenticatedPrincipal>,
+    pub user: Option<AuthenticatedPrincipal>,
     pub principal: String,
     pub scope: String,
     pub idempotency_key: String,
@@ -106,7 +109,7 @@ pub struct CancelControlRequest {
 
 impl CancelControlRequest {
     /// Reject ambiguous identities and empty operator reasons before admission.
-    pub fn validate(&self) -> Result<(), crate::error::NGError> {
+    pub fn validate(&self) -> Result<(), NGError> {
         if self.idempotency_key.is_empty()
             || self.idempotency_key.len() > 256
             || self.idempotency_key.chars().any(char::is_control)
@@ -119,7 +122,7 @@ impl CancelControlRequest {
             || self.reason.len() > 512
             || self.reason.chars().any(char::is_control)
         {
-            return Err(crate::error::NGError::ConfigurationError("Cancellation requires a bounded identity, original fingerprint and operator reason".into()));
+            return Err(NGError::ConfigurationError("Cancellation requires a bounded identity, original fingerprint and operator reason".into()));
         }
         Ok(())
     }
@@ -137,7 +140,7 @@ pub struct ReconcileControlRequest {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateControlAuthority {
-    pub authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
+    pub authority_id: PhysicalAuthorityId,
     pub label: String,
 }
 
@@ -154,7 +157,7 @@ pub struct VerifyControlAuthority {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProposeControlRoute {
-    pub authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
+    pub authority_id: PhysicalAuthorityId,
     pub channel_id: i32,
     pub expected_revision: Option<String>,
     pub route_snapshot: Value,

@@ -4,13 +4,21 @@
 use futures::task::AtomicWaker;
 use ng_gateway_domain::web::input::{RequestInput, RequestOrigin};
 use ng_gateway_runtime::{
-    admission::{output::Output, ByteBudget},
+    admission::{
+        blocking::{BlockingCompletion, BlockingJob, BlockingWork},
+        future::AdmittedFuture,
+        native::NativeJoinScope,
+        output::{Output, OutputOwner},
+        ByteBudget,
+    },
     allocation::Shared,
 };
 use std::{
     alloc::Layout,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::atomic::{AtomicBool, Ordering},
+    task::Context,
+    thread::Builder as ThreadBuilder,
     time::Instant,
 };
 
@@ -25,6 +33,8 @@ struct ControlledState {
     cancelled: AtomicBool,
     /// Actual pending native waits are notified by the same revocation event.
     wake: AtomicWaker,
+    /// An explicit test-owned native registry for operations that read or write actual files.
+    native: Option<NativeJoinScope>,
 }
 
 /// A test may revoke only the actual original input it created.
@@ -53,23 +63,23 @@ impl RequestOrigin for ControlledOrigin {
     fn deadline(&self) -> Option<Instant> {
         None
     }
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.0.cancelled.load(Ordering::Acquire) {
-            Err(io::ErrorKind::ConnectionAborted.into())
+            Err(StdErrorKind::ConnectionAborted.into())
         } else {
             Ok(())
         }
     }
-    fn output_owner(&self) -> io::Result<Output> {
+    fn output_owner(&self) -> StdResult<Output> {
         Output::new(Self(self.0.clone()))
     }
 }
 
-impl ng_gateway_runtime::admission::output::OutputOwner for ControlledOrigin {
-    fn check_output(&self) -> io::Result<()> {
+impl OutputOwner for ControlledOrigin {
+    fn check_output(&self) -> StdResult<()> {
         self.check()
     }
-    fn poll_output(&self, context: &mut std::task::Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.0.wake.register(context.waker());
         self.check()
     }
@@ -78,10 +88,30 @@ impl ng_gateway_runtime::admission::output::OutputOwner for ControlledOrigin {
     }
     fn spawn_blocking(
         &self,
-        _: ng_gateway_runtime::admission::blocking::BlockingWork,
-    ) -> io::Result<ng_gateway_runtime::admission::future::AdmittedFuture<'static, io::Result<()>>>
-    {
-        Err(io::ErrorKind::Unsupported.into())
+        work: BlockingWork,
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+        self.check()?;
+        let native = self.0.native.clone().ok_or(StdErrorKind::Unsupported)?;
+        if !work.is_admitted_by(native.budget()) {
+            return Err(StdErrorKind::InvalidInput.into());
+        }
+        AdmittedFuture::new(&self.0.original, move || async move {
+            let (job, completion): (BlockingJob, BlockingCompletion) = work.into();
+            let retired = async {
+                native
+                    .spawn(ThreadBuilder::new(), || {}, move || job.run())
+                    .await?
+                    .await
+                    .map_err(|_| StdErrorKind::BrokenPipe)?
+            }
+            .await;
+            match retired {
+                Ok(()) => completion.finish(),
+                Err(error) => completion.reject(error),
+            }
+            Ok(())
+        })
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
     }
     fn cancel_output(&self) {
         self.0.cancelled.store(true, Ordering::Release);
@@ -93,12 +123,29 @@ impl ng_gateway_runtime::admission::output::OutputOwner for ControlledOrigin {
 pub(crate) fn revocable_input<T>(
     original: &ByteBudget,
     make: impl FnOnce() -> T,
-) -> io::Result<(RequestInput<T>, InputControl)> {
+) -> StdResult<(RequestInput<T>, InputControl)> {
+    controlled_input(original, None, make)
+}
+
+/// Bind a revocable input to one bounded native registry and its original byte budget.
+pub(crate) fn revocable_input_on<T>(
+    native: &NativeJoinScope,
+    make: impl FnOnce() -> T,
+) -> StdResult<(RequestInput<T>, InputControl)> {
+    controlled_input(native.budget(), Some(native.clone()), make)
+}
+
+fn controlled_input<T>(
+    original: &ByteBudget,
+    native: Option<NativeJoinScope>,
+    make: impl FnOnce() -> T,
+) -> StdResult<(RequestInput<T>, InputControl)> {
     let state = Shared::try_new(original, || ControlledState {
         original: original.clone(),
         arrival: Instant::now(),
         cancelled: AtomicBool::new(false),
         wake: AtomicWaker::new(),
+        native,
     })?;
     let control = InputControl(state.clone());
     let origin = Shared::try_new(original, || ControlledOrigin(state))?;
@@ -106,7 +153,7 @@ pub(crate) fn revocable_input<T>(
     let input = RequestInput::new(origin, || {
         let credit = original
             .reserve(Layout::new::<T>().size())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         Ok((make(), credit))
     })?;
     Ok((input, control))
@@ -127,11 +174,11 @@ impl RequestOrigin for Origin {
     fn deadline(&self) -> Option<Instant> {
         None
     }
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         Ok(())
     }
-    fn output_owner(&self) -> io::Result<Output> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
     }
 }
 
@@ -139,7 +186,7 @@ impl RequestOrigin for Origin {
 pub(crate) fn input<T>(
     original: &ByteBudget,
     make: impl FnOnce() -> T,
-) -> io::Result<RequestInput<T>> {
+) -> StdResult<RequestInput<T>> {
     let origin = Shared::try_new(original, || Origin {
         original: original.clone(),
         received_at: Instant::now(),
@@ -148,7 +195,7 @@ pub(crate) fn input<T>(
     RequestInput::new(origin, || {
         let credit = original
             .reserve(Layout::new::<T>().size())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         Ok((make(), credit))
     })
 }
@@ -156,26 +203,22 @@ pub(crate) fn input<T>(
 /// A metadata-only output fixture uses the real original domain without claiming HTTP authority.
 #[derive(Debug)]
 struct OutputFixture(ByteBudget);
-impl ng_gateway_runtime::admission::output::OutputOwner for OutputFixture {
-    fn check_output(&self) -> io::Result<()> {
+impl OutputOwner for OutputFixture {
+    fn check_output(&self) -> StdResult<()> {
         Ok(())
     }
-    fn poll_output(&self, _: &mut std::task::Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, _: &mut Context<'_>) -> StdResult<()> {
         Ok(())
     }
     fn allocation_budget(&self) -> &ByteBudget {
         &self.0
     }
-    fn spawn_blocking(
-        &self,
-        _: ng_gateway_runtime::admission::blocking::BlockingWork,
-    ) -> io::Result<ng_gateway_runtime::admission::future::AdmittedFuture<'static, io::Result<()>>>
-    {
-        Err(io::ErrorKind::Unsupported.into())
+    fn spawn_blocking(&self, _: BlockingWork) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+        Err(StdErrorKind::Unsupported.into())
     }
     fn cancel_output(&self) {}
 }
 /// Encoding fixtures bind actual output allocation to the same existing process budget.
-pub(crate) fn output(original: &ByteBudget) -> io::Result<Output> {
+pub(crate) fn output(original: &ByteBudget) -> StdResult<Output> {
     Output::new(OutputFixture(original.clone()))
 }

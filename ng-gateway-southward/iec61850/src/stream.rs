@@ -3,7 +3,7 @@
 use crate::tls::Security;
 use ng_gateway_sdk::southward::transport::stream::MeteredStream;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -48,15 +48,12 @@ impl AsyncRead for Stream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_read(cx, buffer),
             Self::Tls { io, security } => {
                 if let Err(error) = security.check_time() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        error,
-                    )));
+                    return Poll::Ready(Err(IoError::new(StdErrorKind::PermissionDenied, error)));
                 }
                 Pin::new(io.as_mut()).poll_read(cx, buffer)
             }
@@ -69,37 +66,31 @@ impl AsyncWrite for Stream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_write(cx, bytes),
             Self::Tls { io, security } => {
                 if let Err(error) = security.check_time() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        error,
-                    )));
+                    return Poll::Ready(Err(IoError::new(StdErrorKind::PermissionDenied, error)));
                 }
                 Pin::new(io.as_mut()).poll_write(cx, bytes)
             }
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_flush(cx),
             Self::Tls { io, security } => {
                 if let Err(error) = security.check_time() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        error,
-                    )));
+                    return Poll::Ready(Err(IoError::new(StdErrorKind::PermissionDenied, error)));
                 }
                 Pin::new(io.as_mut()).poll_flush(cx)
             }
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         match self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Tls { io, .. } => Pin::new(io.as_mut()).poll_shutdown(cx),

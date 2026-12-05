@@ -7,6 +7,7 @@
 //! native completion owner. The request and worker budgets are deliberately
 //! distinct real domains so worker bookkeeping cannot mask released input credit.
 
+use mpsc::Sender;
 use ng_gateway_domain::web::input::{RequestInput, RequestOrigin};
 use ng_gateway_runtime::{
     admission::{native::NativeJoinScope, output::Output, task::TaskSet, ByteBudget},
@@ -17,9 +18,10 @@ use sea_orm::sqlx::{
     sqlite::{SqliteArguments, SqliteConnectOptions, SqliteOperation},
     Arguments, ConnectOptions, Connection,
 };
+use sqlx::Error as SqlxError;
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
@@ -52,17 +54,17 @@ impl RequestOrigin for Origin {
         None
     }
 
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         Ok(())
     }
 
-    fn output_owner(&self) -> io::Result<Output> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
     }
 }
 
 /// Dropping the sender releases a blocked public SQLite callback on every exit.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 
 impl ReleaseGate {
     fn open(&mut self) {
@@ -76,7 +78,7 @@ impl Drop for ReleaseGate {
     }
 }
 
-fn input(original: &ByteBudget) -> io::Result<RequestInput<Vec<u8>>> {
+fn input(original: &ByteBudget) -> StdResult<RequestInput<Vec<u8>>> {
     let origin = Shared::try_new(original, || Origin {
         original: original.clone(),
         received_at: Instant::now(),
@@ -85,13 +87,13 @@ fn input(original: &ByteBudget) -> io::Result<RequestInput<Vec<u8>>> {
     RequestInput::new(origin, || {
         let credit = original
             .reserve(PAYLOAD_CAPACITY)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(PAYLOAD_CAPACITY)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if bytes.capacity() != PAYLOAD_CAPACITY {
-            return Err(io::Error::other(
+            return Err(IoError::other(
                 "fixture vector capacity differs from its receipt",
             ));
         }
@@ -149,8 +151,8 @@ async fn actual_task_abort_keeps_input_credit_with_the_native_sql_arguments() ->
                 let mut arguments = SqliteArguments::default();
                 arguments
                     .retain_data(context.storage_credit())
-                    .map_err(sqlx::Error::Io)?;
-                Arguments::add(&mut arguments, bytes).map_err(sqlx::Error::Encode)?;
+                    .map_err(SqlxError::Io)?;
+                Arguments::add(&mut arguments, bytes).map_err(SqlxError::Encode)?;
                 // No independent HTTP/context alias is deliberately kept outside
                 // the accepted future or the actual parameter owner.
                 drop(context);
@@ -161,7 +163,7 @@ async fn actual_task_abort_keeps_input_credit_with_the_native_sql_arguments() ->
                 let close = connection.close().await;
                 operation?;
                 close?;
-                Ok::<(), sqlx::Error>(())
+                Ok::<(), SqlxError>(())
             })
             .await
     })?;
@@ -189,8 +191,8 @@ async fn actual_task_abort_keeps_input_credit_with_the_native_sql_arguments() ->
     let final_input = original_input.used_bytes();
 
     reached_native.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "UPDATE never reached its native callback",
         )
     })?;
@@ -199,24 +201,23 @@ async fn actual_task_abort_keeps_input_credit_with_the_native_sql_arguments() ->
         Ok(Some(Err(error))) => return Err(error.into()),
         _ => {
             return Err(
-                io::Error::other("the actual accepted task was not observed cancelled").into(),
+                IoError::other("the actual accepted task was not observed cancelled").into(),
             )
         }
     }
     if let Some(result) = callback_finished {
-        result.map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "UPDATE callback did not retire")
-        })?;
+        result
+            .map_err(|_| IoError::new(StdErrorKind::TimedOut, "UPDATE callback did not retire"))?;
     }
     native_finished.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "actual SQLite native scope did not join",
         )
     })??;
     tasks_finished.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "accepted task registry did not drain",
         )
     })?;

@@ -98,9 +98,12 @@ This is the existing environment override for `[general.engineering].validator_p
 # Build backend + drivers/plugins (skip UI build for faster iteration)
 cargo xtask build --profile debug --without-ui
 
-# Run (default config file: gateway.toml)
-cohort="$(cargo xtask cohort-dir --profile debug)" &&
-  "$cohort/ng-gateway-bin" --config ./gateway.toml
+# Initialize an empty installation once using the selected runtime directory.
+cohort="$(cargo xtask cohort-dir --profile debug)"
+"$cohort/ng-gateway-bin" --init-empty --config ./gateway.toml
+
+# Start or restart the installed Gateway.
+"$cohort/ng-gateway-bin" --config ./gateway.toml
 ```
 
 Start Web UI (recommended: dev server with HMR):

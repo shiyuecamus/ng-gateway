@@ -4,20 +4,24 @@ use super::{
     native_review::{current_compiler, current_tests, CargoCase},
     FunctionNameResults, Report, SourceCheck, SourceFinding, NATIVE_SAFETY,
 };
-use crate::architecture::semantic_receipt::checked_path;
-use anyhow::{ensure, Context, Result};
+use crate::architecture::{
+    authored::ProtocolBoundaries,
+    semantic_receipt::{checked_path, Span},
+};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{Result as StdResult, Write},
     mem,
     path::{Path, PathBuf},
+    slice,
 };
 
-const FIXTURES: &str = "ng-gateway-xtask/policy/phase-01/fixture-cases.json";
+const FIXTURES: &str = "ng-gateway-xtask/verification/fixture-cases.json";
 
 // The stable P01 rule ranges in V2. These are identities, not coverage claims.
 const FAMILIES: [(&str, usize); 4] = [("AR", 9), ("RS", 8), ("FD", 7), ("CT", 8)];
@@ -62,7 +66,7 @@ struct Rows {
 }
 
 impl Rows {
-    fn observe(&mut self, severity: &str) -> Result<()> {
+    fn observe(&mut self, severity: &str) -> AnyhowResult<()> {
         match severity {
             "hard" => self.hard += 1,
             "review" => self.review += 1,
@@ -132,7 +136,7 @@ fn qualify_rules(
     root: &Path,
     rules: &BTreeMap<String, RuleObservation>,
     mut qualified: BTreeSet<String>,
-) -> Result<(BTreeSet<String>, BTreeMap<String, String>)> {
+) -> AnyhowResult<(BTreeSet<String>, BTreeMap<String, String>)> {
     let registry_path = Path::new(FIXTURES);
     let raw = fs::read(checked_path(root, registry_path)?)?;
     let registry: FixtureRegistry = serde_json::from_slice(&raw)?;
@@ -194,7 +198,7 @@ fn qualify_rules(
 /// Preserve validated native sites outside the active diagnostics.
 pub(super) fn split_verified<'source>(
     findings: &mut Vec<SourceFinding<'source>>,
-) -> Result<Vec<SourceFinding<'source>>> {
+) -> AnyhowResult<Vec<SourceFinding<'source>>> {
     let (verified, active): (Vec<_>, Vec<_>) = mem::take(findings)
         .into_iter()
         .partition(|entry| entry.finding.severity == "verified");
@@ -209,14 +213,17 @@ pub(super) fn split_verified<'source>(
     Ok(verified)
 }
 
-fn rows<'a>(object: &'a Value, key: &str) -> Result<&'a [Value]> {
+fn rows<'a>(object: &'a Value, key: &str) -> AnyhowResult<&'a [Value]> {
     object[key]
         .as_array()
         .map(Vec::as_slice)
         .with_context(|| format!("Selected diagnostic producer omits array {key}"))
 }
 
-fn collect_other(values: &[Value], rules: &mut BTreeMap<String, RuleObservation>) -> Result<()> {
+fn collect_other(
+    values: &[Value],
+    rules: &mut BTreeMap<String, RuleObservation>,
+) -> AnyhowResult<()> {
     for value in values {
         let rule = value["rule_id"]
             .as_str()
@@ -236,12 +243,12 @@ fn collect_other(values: &[Value], rules: &mut BTreeMap<String, RuleObservation>
 #[derive(Deserialize)]
 struct NativeReceiptRow {
     file: PathBuf,
-    item: super::semantic_receipt::Span,
+    item: Span,
     sites: usize,
 }
 
 /// Pair every separated observation with the native review producer's accepted item.
-fn verify_native_observations(report: &Report<'_>, native: &Value) -> Result<()> {
+fn verify_native_observations(report: &Report<'_>, native: &Value) -> AnyhowResult<()> {
     let mut observed = BTreeMap::new();
     for entry in &report.verified_observations {
         let item = entry
@@ -271,7 +278,7 @@ impl SelectedReadback {
         report: &Report<'_>,
         names: &FunctionNameResults<'_, '_>,
         compiler_rules: BTreeSet<String>,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let mut rules: BTreeMap<_, _> = FAMILIES
             .into_iter()
             .flat_map(|(prefix, count)| {
@@ -316,12 +323,9 @@ impl SelectedReadback {
         }
         if matches!(
             &report.protocol_boundaries,
-            super::ProtocolBoundaries::Violation { .. }
+            ProtocolBoundaries::Violation { .. }
         ) {
-            collect_other(
-                std::slice::from_ref(&raw["protocol_boundaries"]),
-                &mut rules,
-            )?;
+            collect_other(slice::from_ref(&raw["protocol_boundaries"]), &mut rules)?;
         }
 
         let (qualified_rule_ids, rule_qualification_failures) =
@@ -431,7 +435,7 @@ impl SelectedReadback {
             || self.selected_function_name_reviews.expired > 0
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> std::io::Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> StdResult<()> {
         for (family, result) in &self.family_reports {
             writeln!(output, "{family} {}: {} selected rule IDs, {} authored hard rows, {} other hard rows, {} verified native observations",
                 result.coverage, result.rules_inspected.len(), result.authored_rows.hard,

@@ -1,7 +1,7 @@
 //! Bounded native batch planning with original positional response ownership.
 
 use crate::{
-    command::{validate_bits, Access, Batch, LongTimer},
+    command::{self, validate_bits, Access, Batch, LongTimer},
     device::{Address, Addressing, Device, Unit},
     error::Error,
     frame::{Format, Status},
@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use bytes::{Bytes, BytesMut};
+use std::{cmp, mem};
 
 /// Explicit operation and frame resource bounds supplied by the adapter.
 #[derive(Debug, Clone, Copy)]
@@ -194,7 +195,7 @@ impl ReadPlan {
             (
                 address.device,
                 address.head,
-                std::cmp::Reverse(batch.map_or(0, Batch::device_span)),
+                cmp::Reverse(batch.map_or(0, Batch::device_span)),
             )
         });
         let mut retained = 0usize;
@@ -876,7 +877,7 @@ impl WritePlan {
                             && points <= cap
                             && candidate.payload_bytes() + overhead <= limits.frame_bytes
                         {
-                            let original = std::mem::take(data);
+                            let original = mem::take(data);
                             let mut combined = match original.try_into_mut() {
                                 Ok(data) => data,
                                 Err(data) => BytesMut::from(data.as_ref()),
@@ -908,7 +909,7 @@ impl WritePlan {
                 });
             }
             let data = if access == Access::Bits {
-                crate::command::pack_bits(&[spec.value[0] != 0])?
+                command::pack_bits(&[spec.value[0] != 0])?
             } else {
                 spec.value.clone()
             };

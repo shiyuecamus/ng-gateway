@@ -8,7 +8,7 @@ use dnp3::{
         },
         MaybeAsync, ResponseHeader,
     },
-    master::{HeaderInfo, ReadHandler, ReadType, TaskError},
+    master::{HeaderInfo, ReadContext, ReadHandler, ReadType, TaskError},
 };
 use ng_gateway_models::sample::{
     time::SourceTimeStatus, PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality,
@@ -23,7 +23,7 @@ use ng_gateway_sdk::{
     southward::types::DataPointType,
 };
 
-use std::{alloc::Layout, sync::Arc};
+use std::{alloc::Layout, mem, sync::Arc};
 
 /// Parsed source evidence for one DNP3 measurement, with absent flags explicit.
 struct Observation {
@@ -208,7 +208,7 @@ impl FragmentMemory {
         if !self.charge(layout.size()) {
             return false;
         }
-        let old_bytes = values.capacity() * std::mem::size_of::<T>();
+        let old_bytes = values.capacity() * mem::size_of::<T>();
         if values.try_reserve_exact(capacity - values.len()).is_err() {
             self.bytes -= layout.size();
             return false;
@@ -409,7 +409,7 @@ impl ReadHandler for Dnp3SoeHandler {
         &mut self,
         _: ReadType,
         _: ResponseHeader,
-        context: Option<&dnp3::master::ReadContext>,
+        context: Option<&ReadContext>,
     ) -> MaybeAsync<Result<(), TaskError>> {
         let Some(fragment) = self.fragment.take() else {
             return MaybeAsync::ready(Err(TaskError::ReadAdmissionRejected));
@@ -587,12 +587,15 @@ impl ReadHandler for Dnp3SoeHandler {
 #[cfg(test)]
 mod tests {
     use super::{Observation, Value};
-    use crate::{report_tests::Fixture, types::Dnp3PointGroup};
+    use crate::{
+        report_tests::{self, Fixture},
+        types::Dnp3PointGroup,
+    };
     use bytes::Bytes;
     use chrono::Utc;
     use dnp3::{
         app::measurement::{Flags, Time},
-        master::{ReadHandler, ReadType},
+        master::{ReadHandler, ReadType, TaskError},
     };
     use ng_gateway_models::{
         sample::{PointSample, QualityValidity},
@@ -601,18 +604,20 @@ mod tests {
     use ng_gateway_sdk::{
         admission::ByteBudget,
         ingress::{
-            IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
-            TimedIngressReceipt,
+            IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch,
+            SampleIngress, TimedIngressReceipt,
         },
         northward::{model::TelemetryData, NorthwardData},
     };
 
     use std::{
         error::Error,
+        mem,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
         },
+        time::Instant,
     };
 
     struct ObservedBytes {
@@ -676,9 +681,9 @@ mod tests {
             &self,
             generation: IngressGeneration,
             data: &[NorthwardData],
-            deadline: std::time::Instant,
+            deadline: Instant,
         ) -> Result<TimedIngressReceipt, IngressError> {
-            let admitted_at = std::time::Instant::now();
+            let admitted_at = Instant::now();
             if admitted_at >= deadline {
                 return Err(IngressError::AdmissionExpired);
             }
@@ -689,23 +694,20 @@ mod tests {
         }
         fn accept_with_work(
             &self,
-            generation: ng_gateway_sdk::ingress::IngressGeneration,
-            data: &[ng_gateway_sdk::northward::NorthwardData],
-            deadline: Option<std::time::Instant>,
-            _work: &mut ng_gateway_sdk::ingress::IngressWork,
-        ) -> Result<
-            ng_gateway_sdk::ingress::TimedIngressReceipt,
-            ng_gateway_sdk::ingress::IngressError,
-        > {
+            generation: IngressGeneration,
+            data: &[NorthwardData],
+            deadline: Option<Instant>,
+            _work: &mut IngressWork,
+        ) -> Result<TimedIngressReceipt, IngressError> {
             // This observation double has no authoritative Core preparation workspace.
             match deadline {
                 Some(deadline) => self.accept_before(generation, data, deadline),
-                None => self.accept(generation, data).map(|receipt| {
-                    ng_gateway_sdk::ingress::TimedIngressReceipt {
+                None => self
+                    .accept(generation, data)
+                    .map(|receipt| TimedIngressReceipt {
                         receipt,
-                        admitted_no_later_than: std::time::Instant::now(),
-                    }
-                }),
+                        admitted_no_later_than: Instant::now(),
+                    }),
             }
         }
 
@@ -721,7 +723,7 @@ mod tests {
     #[test]
     fn alias_sample_capacity_stays_within_fragment_byte_admission() -> Result<(), Box<dyn Error>> {
         let aliases = 9;
-        let sample_bytes = std::mem::size_of::<PointSample>();
+        let sample_bytes = mem::size_of::<PointSample>();
         let reserved = usize::try_from(aliases)? * (sample_bytes + 128);
         let mut fixture = Fixture::new(
             Dnp3PointGroup::BinaryInput,
@@ -733,7 +735,7 @@ mod tests {
         )?;
         let _ = fixture
             .handler
-            .begin_fragment(ReadType::SinglePoll, crate::report_tests::response_header());
+            .begin_fragment(ReadType::SinglePoll, report_tests::response_header());
         fixture.handler.buffer(
             Observation {
                 group: Dnp3PointGroup::BinaryInput,
@@ -774,7 +776,7 @@ mod tests {
     async fn alias_growth_is_atomic_at_byte_limit_and_accepts_with_sufficient_capacity(
     ) -> Result<(), Box<dyn Error>> {
         let aliases = 9;
-        let small = usize::try_from(aliases)? * std::mem::size_of::<PointSample>();
+        let small = usize::try_from(aliases)? * mem::size_of::<PointSample>();
         for reserved in [small, 8192] {
             let mut fixture = Fixture::new(
                 Dnp3PointGroup::BinaryInput,
@@ -784,7 +786,7 @@ mod tests {
                 reserved,
                 8192,
             )?;
-            let header = crate::report_tests::response_header();
+            let header = report_tests::response_header();
             fixture
                 .handler
                 .begin_fragment(ReadType::SinglePoll, header)
@@ -821,10 +823,7 @@ mod tests {
                     "old/new growth storage must both fit before allocation"
                 );
                 assert!(samples < usize::try_from(aliases)?);
-                assert!(matches!(
-                    result,
-                    Err(dnp3::master::TaskError::ReadAdmissionRejected)
-                ));
+                assert!(matches!(result, Err(TaskError::ReadAdmissionRejected)));
                 assert!(fixture.samples()?.is_empty());
             } else {
                 assert!(!rejected);
@@ -856,7 +855,7 @@ mod tests {
         let observed = Arc::new(AtomicUsize::new(usize::MAX));
         let _ = fixture
             .handler
-            .begin_fragment(ReadType::SinglePoll, crate::report_tests::response_header());
+            .begin_fragment(ReadType::SinglePoll, report_tests::response_header());
         assert_eq!(
             budget.used_bytes(),
             reserved + ByteBudget::control_bytes().expect("root layout")
@@ -916,7 +915,7 @@ mod tests {
         fixture.handler.ingress = Arc::new(DeduplicatingIngress);
         let observed = Arc::new(AtomicUsize::new(usize::MAX));
         let budget = fixture.staging.clone();
-        let header = crate::report_tests::response_header();
+        let header = report_tests::response_header();
         fixture
             .handler
             .begin_fragment(ReadType::SinglePoll, header)

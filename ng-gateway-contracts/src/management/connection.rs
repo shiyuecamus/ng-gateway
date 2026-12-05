@@ -4,7 +4,10 @@ use serde::{
     de::{Error, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use std::{fmt, sync::Arc};
+use std::{
+    fmt::{Formatter, Result as FmtResult},
+    sync::Arc,
+};
 
 /// A lossless unsigned 64-bit integer on the management wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -23,7 +26,7 @@ impl<'de> Deserialize<'de> for DecimalU64 {
         impl<'value> Visitor<'value> for Decimal {
             type Value = DecimalU64;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
                 formatter.write_str("an unsigned 64-bit decimal string")
             }
 

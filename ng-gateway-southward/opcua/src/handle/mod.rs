@@ -9,6 +9,7 @@
 //! Connection lifecycle is governed by the SDK supervisor; the current `opcua_client::Session`
 //! is attached/detached by `OpcUaSession`.
 
+use crate::types::OpcUaParameter as TypesOpcUaParameter;
 mod collect;
 
 use super::{
@@ -31,13 +32,14 @@ use ng_gateway_models::{
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
     southward::{
         model::SouthwardInitContext,
         supervised::SouthwardHandle,
-        types::{AccessMode, CollectionType},
+        types::{AccessMode, CollectionType, Status},
         CollectItem, CollectionGroupKey, RuntimeAction, RuntimeDevice, RuntimeParameter,
         RuntimePoint,
     },
@@ -153,10 +155,7 @@ impl OpcUaHandle {
     }
 
     /// Inject reconnect handle (best-effort, idempotent).
-    pub(crate) fn set_reconnect(
-        &self,
-        reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
-    ) {
+    pub(crate) fn set_reconnect(&self, reconnect: ReconnectHandle) {
         let _ = self.reconnect.set(reconnect);
     }
 
@@ -287,9 +286,7 @@ impl OpcUaHandle {
             if !self
                 .device_catalog
                 .get(&meta.device_id)
-                .is_some_and(|device| {
-                    device.status == ng_gateway_sdk::southward::types::Status::Enabled
-                })
+                .is_some_and(|device| device.status == Status::Enabled)
             {
                 continue;
             }
@@ -390,9 +387,7 @@ impl OpcUaHandle {
                             )
                         })?;
                     if !action.input_parameters.iter().any(|declared| {
-                        let Some(declared) =
-                            declared.downcast_ref::<crate::types::OpcUaParameter>()
-                        else {
+                        let Some(declared) = declared.downcast_ref::<TypesOpcUaParameter>() else {
                             return false;
                         };
                         declared.key == parameter.key
@@ -570,8 +565,8 @@ impl SouthwardHandle for OpcUaHandle {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         self.collect(items, context).await
     }
 

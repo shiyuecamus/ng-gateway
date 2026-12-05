@@ -27,10 +27,11 @@ use crate::{
     pki::CertSummary,
     protocol::{
         access_mode_label, data_type_label, opcua_access_level_label, opcua_data_type_name,
-        point_type_label,
+        point_type_label, BrowsePath,
     },
     publication::RuntimeSubscriber,
 };
+use bytes::Bytes;
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_sdk::{
     capability::{Context, Reply},
@@ -40,9 +41,13 @@ use ng_gateway_sdk::{
         runtime_api::NorthwardRuntimeApi,
     },
 };
-use opcua_types::admission::{DecodeScope, Decoded};
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    Error as OpcuaTypesError, StatusCode,
+};
 use std::sync::Arc;
 use tracing::warn;
+use uuid::Uuid;
 
 /// Connector-owned inspector for the `inspector:boot` capability.
 ///
@@ -71,7 +76,7 @@ impl OpcuaServerInspector {
     }
 
     /// Construct only inside the original host work domain and retain it through reply encoding.
-    pub async fn handle(&self, request: bytes::Bytes, context: Context) -> NorthwardResult<Reply> {
+    pub async fn handle(&self, request: Bytes, context: Context) -> NorthwardResult<Reply> {
         context.check()?;
         if serde_json::from_slice::<()>(&request).is_err() {
             return Err(NorthwardError::ValidationFailed {
@@ -150,7 +155,7 @@ impl OpcuaServerInspector {
     /// transient races to the caller.
     fn materialized_view(
         &self,
-        incarnation: uuid::Uuid,
+        incarnation: Uuid,
         scope: &DecodeScope,
     ) -> NorthwardResult<Vec<MaterializedNode>> {
         let bindings = self
@@ -216,7 +221,7 @@ impl OpcuaServerInspector {
                 browse_path: scope
                     .format(format_args!(
                         "{}",
-                        crate::protocol::BrowsePath {
+                        BrowsePath {
                             channel: meta.channel_name.as_ref(),
                             device: meta.device_name.as_ref(),
                             point_key: meta.point_key.as_ref(),
@@ -259,12 +264,13 @@ impl OpcuaServerInspector {
 }
 
 /// Preserve original resource refusal instead of reporting a generic snapshot failure.
-fn allocation_error(error: opcua_types::Error) -> NorthwardError {
+fn allocation_error(error: OpcuaTypesError) -> NorthwardError {
     match error.status() {
-        opcua_types::StatusCode::BadEncodingLimitsExceeded
-        | opcua_types::StatusCode::BadOutOfMemory => NorthwardError::ResourceExhausted {
-            resource: "original OPC UA observation work".into(),
-        },
+        StatusCode::BadEncodingLimitsExceeded | StatusCode::BadOutOfMemory => {
+            NorthwardError::ResourceExhausted {
+                resource: "original OPC UA observation work".into(),
+            }
+        }
         _ => NorthwardError::RuntimeError {
             reason: error.to_string(),
         },
@@ -290,10 +296,21 @@ impl From<CertSummary> for OpcuaServerCertSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::publication::{channel, RuntimePublication, RuntimePublicationGuard};
+    use crate::{
+        protocol,
+        publication::{channel, RuntimePublication, RuntimePublicationGuard, RuntimeSubscriber},
+    };
+    use ::bytes::Bytes;
+    use ::dashmap::DashMap;
+    use ::uuid::Uuid;
     use async_trait::async_trait;
+    use ng_gateway_error::capability::CapabilityError;
     use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_runtime::admission::ByteBudget as AdmissionByteBudget;
     use ng_gateway_sdk::{
+        admission::{ByteBudget, ByteLease},
+        cancellation::Authority,
+        capability::ResponseReservation,
         northward::{
             model::{PointMeta, PointSnapshot},
             opcua_server::CAPABILITY_INSPECTOR_BOOT,
@@ -302,70 +319,62 @@ mod tests {
         southward::types::{AccessMode, DataPointType},
         transform::Transform,
     };
-    use opcua_types::NodeId;
-    use serde_json::json;
+    use opcua_types::{
+        admission::{DecodeScope, Decoded},
+        Error as OpcuaTypesError, NodeId, StatusCode,
+    };
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
 
     /// Use the actual admitted byte interface while keeping existing semantic assertions.
-    async fn inspect(
-        inspector: &OpcuaServerInspector,
-        request: serde_json::Value,
-    ) -> NorthwardResult<serde_json::Value> {
-        struct Reservation(ng_gateway_sdk::admission::ByteBudget);
-        impl ng_gateway_sdk::capability::ResponseReservation for Reservation {
+    async fn inspect(inspector: &OpcuaServerInspector, request: Value) -> NorthwardResult<Value> {
+        struct Reservation(ByteBudget);
+        impl ResponseReservation for Reservation {
             fn response_limit(&self) -> usize {
                 4 * 1024 * 1024
             }
-            fn allocation_budget(&self) -> &ng_gateway_sdk::admission::ByteBudget {
+            fn allocation_budget(&self) -> &ByteBudget {
                 &self.0
             }
-            fn reserve_response(
-                &self,
-                bytes: usize,
-            ) -> Result<
-                ng_gateway_sdk::admission::ByteLease,
-                ng_gateway_error::capability::CapabilityError,
-            > {
-                self.0.reserve(bytes).ok_or(
-                    ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+            fn reserve_response(&self, bytes: usize) -> Result<ByteLease, CapabilityError> {
+                self.0
+                    .reserve(bytes)
+                    .ok_or(CapabilityError::ResourceExhausted {
                         resource: "fixture inspector reply",
-                    },
-                )
+                    })
             }
         }
         let budget = {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         };
         let authority =
-            ng_gateway_sdk::cancellation::Authority::new(budget.clone()).map_err(|_| {
-                ng_gateway_error::capability::CapabilityError::ResourceExhausted {
-                    resource: "capability cancellation storage",
-                }
+            Authority::new(budget.clone()).map_err(|_| CapabilityError::ResourceExhausted {
+                resource: "capability cancellation storage",
             })?;
         let context = Context::new(
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             authority,
             Arc::new(Reservation(budget)),
         )?;
-        let request = bytes::Bytes::from(serde_json::to_vec(&request)?);
+        let request = Bytes::from(serde_json::to_vec(&request)?);
         let reply = inspector.handle(request, context).await?;
         serde_json::from_slice(reply.as_ref()).map_err(Into::into)
     }
 
     /// Minimal NorthwardRuntimeApi double for inspector tests.
     struct FakeRuntime {
-        points: dashmap::DashMap<i32, Arc<PointMeta>>,
+        points: DashMap<i32, Arc<PointMeta>>,
     }
 
     impl FakeRuntime {
         fn new() -> Self {
             Self {
-                points: dashmap::DashMap::new(),
+                points: DashMap::new(),
             }
         }
 
@@ -451,38 +460,27 @@ mod tests {
         }
     }
 
-    fn cache_fixture() -> (Arc<NodeCache>, uuid::Uuid) {
+    fn cache_fixture() -> (Arc<NodeCache>, Uuid) {
         let budget = {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = AdmissionByteBudget::control_bytes().expect("test root layout");
+            AdmissionByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         };
         let cache = Arc::new(NodeCache::new(&budget));
-        let incarnation = uuid::Uuid::new_v4();
+        let incarnation = Uuid::new_v4();
         cache.begin_attempt(incarnation);
         (cache, incarnation)
     }
 
-    fn install(cache: &NodeCache, incarnation: uuid::Uuid, meta: &PointMeta, node: NodeId) {
-        let admitted = opcua_types::admission::Decoded::cloned(
-            &node,
-            opcua_types::admission::DecodeScope::new(cache.allocation_budget()),
-        )
-        .expect("admitted fixture identity");
+    fn install(cache: &NodeCache, incarnation: Uuid, meta: &PointMeta, node: NodeId) {
+        let admitted = Decoded::cloned(&node, DecodeScope::new(cache.allocation_budget()))
+            .expect("admitted fixture identity");
         cache
             .materialize(incarnation, meta, admitted, |_, _| Ok(()))
             .expect("materialized fixture identity");
     }
 
-    fn live(
-        incarnation: uuid::Uuid,
-    ) -> (
-        RuntimePublicationGuard,
-        crate::publication::RuntimeSubscriber,
-    ) {
+    fn live(incarnation: Uuid) -> (RuntimePublicationGuard, RuntimeSubscriber) {
         let (publisher, receiver) = channel();
         let guard = RuntimePublicationGuard::publish(
             publisher,
@@ -519,9 +517,7 @@ mod tests {
         let inspector =
             OpcuaServerInspector::new(Arc::clone(&cfg), runtime, Arc::clone(&cache), rx);
 
-        let resp = inspect(&inspector, serde_json::Value::Null)
-            .await
-            .expect("snapshot");
+        let resp = inspect(&inspector, Value::Null).await.expect("snapshot");
         let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         assert_eq!(snap.namespace_index, 1);
         assert_eq!(snap.bind_addr, "0.0.0.0:14840");
@@ -562,12 +558,9 @@ mod tests {
         );
         let (_publisher, rx) = channel();
         let inspector = OpcuaServerInspector::new(cfg, runtime, cache, rx);
-        let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(
-            inspect(&inspector, serde_json::Value::Null)
-                .await
-                .expect("fallback"),
-        )
-        .expect("snapshot");
+        let snap: OpcuaServerRuntimeSnapshot =
+            serde_json::from_value(inspect(&inspector, Value::Null).await.expect("fallback"))
+                .expect("snapshot");
         assert_eq!(snap.namespace_index, 1);
         assert_eq!(snap.bind_addr, "0.0.0.0:14840");
         assert!(snap.cert_summary.is_none());
@@ -597,12 +590,9 @@ mod tests {
         );
         let mut replacement = meta(1, "new-channel", "new-device", "new-key", "new-name");
         replacement.data_type = DataType::String;
-        let node_id = crate::protocol::make_node_id(
-            1,
-            &replacement,
-            opcua_types::admission::DecodeScope::new(cache.allocation_budget()),
-        )
-        .expect("new identity");
+        let node_id =
+            protocol::make_node_id(1, &replacement, DecodeScope::new(cache.allocation_budget()))
+                .expect("new identity");
         runtime.points.insert(1, Arc::new(replacement));
         let refused = cache.materialize(
             incarnation,
@@ -613,25 +603,22 @@ mod tests {
                 .as_ref(),
             node_id,
             |_, _| {
-                Err(opcua_types::Error::new(
-                    opcua_types::StatusCode::BadEncodingLimitsExceeded,
+                Err(OpcuaTypesError::new(
+                    StatusCode::BadEncodingLimitsExceeded,
                     "model quota refusal",
                 ))
             },
         );
         assert!(
-            matches!(refused,Err(error) if error.status()==opcua_types::StatusCode::BadEncodingLimitsExceeded)
+            matches!(refused,Err(error) if error.status()==StatusCode::BadEncodingLimitsExceeded)
         );
         let (_guard, rx) = live(incarnation);
         let runtime_api: Arc<dyn NorthwardRuntimeApi> =
             Arc::clone(&runtime) as Arc<dyn NorthwardRuntimeApi>;
         let inspector = OpcuaServerInspector::new(cfg, runtime_api, cache, rx);
-        let snapshot: OpcuaServerRuntimeSnapshot = serde_json::from_value(
-            inspect(&inspector, serde_json::Value::Null)
-                .await
-                .expect("snapshot"),
-        )
-        .expect("typed snapshot");
+        let snapshot: OpcuaServerRuntimeSnapshot =
+            serde_json::from_value(inspect(&inspector, Value::Null).await.expect("snapshot"))
+                .expect("typed snapshot");
         assert_eq!(
             snapshot.materialized[0].node_id,
             "ns=1;s=old-channel/old-device/old-key"
@@ -660,12 +647,9 @@ mod tests {
         );
         let (_guard, rx) = live(incarnation);
         let inspector = OpcuaServerInspector::new(cfg, runtime, cache, rx);
-        let snapshot: OpcuaServerRuntimeSnapshot = serde_json::from_value(
-            inspect(&inspector, serde_json::Value::Null)
-                .await
-                .expect("snapshot"),
-        )
-        .expect("typed snapshot");
+        let snapshot: OpcuaServerRuntimeSnapshot =
+            serde_json::from_value(inspect(&inspector, Value::Null).await.expect("snapshot"))
+                .expect("typed snapshot");
         assert_eq!(snapshot.materialized[0].wire_data_type, "float32");
         assert_eq!(snapshot.materialized[0].logical_data_type, "float64");
         assert_eq!(snapshot.materialized[0].opcua_data_type, "Double");
@@ -689,7 +673,7 @@ mod tests {
         );
 
         let inspector = OpcuaServerInspector::new(Arc::clone(&cfg), runtime, cache, rx);
-        let resp = inspect(&inspector, serde_json::Value::Null).await.unwrap();
+        let resp = inspect(&inspector, Value::Null).await.unwrap();
         let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         assert_eq!(snap.namespace_index, 7);
         assert_eq!(
@@ -713,7 +697,7 @@ mod tests {
         let (_guard, rx) = live(incarnation);
 
         let inspector = OpcuaServerInspector::new(Arc::clone(&cfg), runtime, cache, rx);
-        let resp = inspect(&inspector, serde_json::Value::Null).await.unwrap();
+        let resp = inspect(&inspector, Value::Null).await.unwrap();
         let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         assert!(snap.materialized.is_empty());
     }
@@ -760,7 +744,7 @@ mod tests {
         let (_guard, rx) = live(incarnation);
 
         let inspector = OpcuaServerInspector::new(cfg, runtime, cache, rx);
-        let resp = inspect(&inspector, serde_json::Value::Null).await.unwrap();
+        let resp = inspect(&inspector, Value::Null).await.unwrap();
         let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         let rows: Vec<(String, String)> = snap
             .materialized
@@ -797,7 +781,7 @@ mod tests {
         let (_guard, rx) = live(incarnation);
 
         let inspector = OpcuaServerInspector::new(cfg, runtime, cache, rx);
-        let resp = inspect(&inspector, serde_json::Value::Null).await.unwrap();
+        let resp = inspect(&inspector, Value::Null).await.unwrap();
         let snap: OpcuaServerRuntimeSnapshot = serde_json::from_value(resp).unwrap();
         let row = &snap.materialized[0];
         assert_eq!(row.node_id, "ns=1;s=通道一/1号温湿度计/湿度");

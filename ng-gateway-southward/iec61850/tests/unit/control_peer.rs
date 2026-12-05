@@ -4,8 +4,9 @@
 
 use super::configuration;
 use crate::association::{budget, Link};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Result as AnyhowResult};
 use bytes::Bytes;
+use mms::{Limits, TypeSpecification};
 use ng_gateway_sdk::southward::{
     transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
     types::CollectionType,
@@ -24,6 +25,7 @@ use ng_proto_iec61850::mms::{
 };
 use std::{
     borrow::Cow,
+    env,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,7 +33,7 @@ use std::{
 use tokio::{net::TcpStream, time::timeout};
 use tokio_util::sync::CancellationToken;
 
-async fn exchange(link: &mut Link, request: &Request<'_>) -> Result<(Bytes, Vec<Bytes>)> {
+async fn exchange(link: &mut Link, request: &Request<'_>) -> AnyhowResult<(Bytes, Vec<Bytes>)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let cancel = CancellationToken::new();
     let ticket = link.submit(request, deadline, &cancel).await?;
@@ -57,11 +59,11 @@ async fn exchange(link: &mut Link, request: &Request<'_>) -> Result<(Bytes, Vec<
     }
 }
 
-fn read_value(raw: &[u8]) -> Result<Data<'_>> {
+fn read_value(raw: &[u8]) -> AnyhowResult<Data<'_>> {
     let Pdu::Response {
         service: Response::Read { results, .. },
         ..
-    } = mms::decode(raw, mms::Limits::default(), &mut budget()?)?
+    } = mms::decode(raw, Limits::default(), &mut budget()?)?
     else {
         return Err(anyhow!("control peer did not return MMS Read"));
     };
@@ -73,11 +75,11 @@ fn read_value(raw: &[u8]) -> Result<Data<'_>> {
     Ok(value)
 }
 
-fn write_accepted(raw: &[u8]) -> Result<()> {
+fn write_accepted(raw: &[u8]) -> AnyhowResult<()> {
     let Pdu::Response {
         service: Response::Write { results },
         ..
-    } = mms::decode(raw, mms::Limits::default(), &mut budget()?)?
+    } = mms::decode(raw, Limits::default(), &mut budget()?)?
     else {
         return Err(anyhow!("control peer did not return MMS Write"));
     };
@@ -104,7 +106,7 @@ fn read_attribute<'a>(domain: &'a str, item: &str) -> Request<'a> {
     }
 }
 
-async fn discover(link: &mut Link, index: u8) -> Result<Layout> {
+async fn discover(link: &mut Link, index: u8) -> AnyhowResult<Layout> {
     let item = format!("GGIO1$CF$SPCSO{index}$ctlModel");
     let (raw, events) = exchange(link, &read_attribute("simpleIOGenericIO", &item)).await?;
     if !events.is_empty() {
@@ -140,12 +142,12 @@ async fn discover(link: &mut Link, index: u8) -> Result<Layout> {
     let Pdu::Response {
         service: Response::GetVariableAccessAttributes { specification, .. },
         ..
-    } = mms::decode(&raw, mms::Limits::default(), &mut budget()?)?
+    } = mms::decode(&raw, Limits::default(), &mut budget()?)?
     else {
         return Err(anyhow!("control peer did not return its online CO type"));
     };
     let (layout, value_type) = Layout::from_type(object, model, &specification)?;
-    if !matches!(value_type, mms::TypeSpecification::Boolean)
+    if !matches!(value_type, TypeSpecification::Boolean)
         || layout.operate().timestamp() != TimestampKind::Utc
         || !layout.operate().has_control_number()
     {
@@ -154,7 +156,7 @@ async fn discover(link: &mut Link, index: u8) -> Result<Layout> {
     Ok(layout)
 }
 
-fn current_utc() -> Result<ControlTimestamp> {
+fn current_utc() -> AnyhowResult<ControlTimestamp> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let seconds = u32::try_from(now.as_secs())?;
     let fraction = (u64::from(now.subsec_nanos()) * (1 << 24)) / 1_000_000_000;
@@ -188,7 +190,7 @@ async fn select(
     layout: &Layout,
     value: bool,
     timestamp: ControlTimestamp,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     match layout.model() {
         Model::SelectNormal => {
             let (raw, events) = exchange(link, &layout.select()?).await?;
@@ -218,9 +220,8 @@ async fn select(
     Ok(())
 }
 
-fn termination(raw: &[u8], layout: &Layout, value: bool, negative: bool) -> Result<()> {
-    let Pdu::Unconfirmed(information) = mms::decode(raw, mms::Limits::default(), &mut budget()?)?
-    else {
+fn termination(raw: &[u8], layout: &Layout, value: bool, negative: bool) -> AnyhowResult<()> {
+    let Pdu::Unconfirmed(information) = mms::decode(raw, Limits::default(), &mut budget()?)? else {
         return Err(anyhow!("enhanced control did not emit InformationReport"));
     };
     let Some(ControlReport::CommandTermination {
@@ -256,7 +257,7 @@ async fn operate(
     value: bool,
     negative: bool,
     timestamp: ControlTimestamp,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let request = layout.checked_write(
         CheckedPhase::Operate,
         fields(value, timestamp),
@@ -289,11 +290,11 @@ async fn operate(
     Ok(())
 }
 
-fn rejected_operate(raw: &[u8], events: &[Bytes], layout: &Layout) -> Result<()> {
+fn rejected_operate(raw: &[u8], events: &[Bytes], layout: &Layout) -> AnyhowResult<()> {
     let Pdu::Response {
         service: Response::Write { results },
         ..
-    } = mms::decode(raw, mms::Limits::default(), &mut budget()?)?
+    } = mms::decode(raw, Limits::default(), &mut budget()?)?
     else {
         return Err(anyhow!("rejected control lacked WriteResponse"));
     };
@@ -302,8 +303,7 @@ fn rejected_operate(raw: &[u8], events: &[Bytes], layout: &Layout) -> Result<()>
             "rejected control lacked one item failure and diagnosis"
         ));
     }
-    let Pdu::Unconfirmed(information) =
-        mms::decode(&events[0], mms::Limits::default(), &mut budget()?)?
+    let Pdu::Unconfirmed(information) = mms::decode(&events[0], Limits::default(), &mut budget()?)?
     else {
         return Err(anyhow!("rejected control diagnosis is not unconfirmed"));
     };
@@ -328,8 +328,8 @@ fn rejected_operate(raw: &[u8], events: &[Bytes], layout: &Layout) -> Result<()>
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 control server"]
-async fn reference_peer_four_control_models_accept_our_real_mms_requests() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
+async fn reference_peer_four_control_models_accept_our_real_mms_requests() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("control test peer must use loopback"));
     }

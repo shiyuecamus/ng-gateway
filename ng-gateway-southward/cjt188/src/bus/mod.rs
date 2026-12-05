@@ -23,6 +23,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, Semaphore},
+    time,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
 use write_guard::Guarded;
@@ -129,7 +130,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         let mut holder = tokio::select! {biased;
             _=self.owner.cancelled()=>return Err(Error::Cancelled),
             _=cancel.cancelled()=>return Err(Error::AdmissionCancelled),
-            result=tokio::time::timeout_at(deadline.into(),self.lease.lock())=>result.map_err(|_|Error::AdmissionExpired)?,
+            result=time::timeout_at(deadline.into(),self.lease.lock())=>result.map_err(|_|Error::AdmissionExpired)?,
         };
         // Await the quiet window while leaving the idle stream in its holder. A queued or
         // quiet-window cancellation transfers no bytes and does not poison an untouched stream.
@@ -137,7 +138,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         tokio::select! {biased;
             _=self.owner.cancelled()=>return Err(Error::Cancelled),
             _=cancel.cancelled()=>return Err(Error::AdmissionCancelled),
-            result=tokio::time::timeout_at(deadline.into(),tokio::time::sleep_until(ready.into()))=>result.map_err(|_|Error::AdmissionExpired)?,
+            result=time::timeout_at(deadline.into(),time::sleep_until(ready.into()))=>result.map_err(|_|Error::AdmissionExpired)?,
         };
         if cancel.is_cancelled() {
             return Err(Error::AdmissionCancelled);
@@ -152,7 +153,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         let result = tokio::select! {biased;
             _=self.owner.cancelled()=>Err(Error::Cancelled),
             _=cancel.cancelled()=>Err(Error::Cancelled),
-            result=tokio::time::timeout_at(deadline.into(),async {
+            result=time::timeout_at(deadline.into(),async {
                 if !self.config.wakeup_preamble.is_empty(){lease.stream.get_mut().write_all(&self.config.wakeup_preamble).await?;}
                 lease.stream.get_mut().write_all(&wire).await?;lease.stream.get_mut().flush().await?;lease.native.sent(Instant::now())?;
                 let frame=lease.stream.next().await.ok_or(Error::Retired)??;let received_at=Utc::now();

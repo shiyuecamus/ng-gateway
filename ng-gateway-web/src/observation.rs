@@ -3,7 +3,7 @@
 use std::{
     env,
     fs::OpenOptions,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Error as IoError, Result as StdResult, Write},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
@@ -70,13 +70,13 @@ impl Recorder {
         }
     }
 
-    fn write(&self, mut output: impl Write) -> io::Result<()> {
+    fn write(&self, mut output: impl Write) -> StdResult<()> {
         let rows = self
             .rows
             .lock()
-            .map_err(|_| io::Error::other("monitor observations are unavailable"))?;
+            .map_err(|_| IoError::other("monitor observations are unavailable"))?;
         if rows.full {
-            return Err(io::Error::other(
+            return Err(IoError::other(
                 "monitor observations exceeded their row bound",
             ));
         }
@@ -97,14 +97,14 @@ pub(crate) struct Monitor {
 
 impl Monitor {
     /// Record only an actual authorized workload subscription.
-    pub(crate) fn subscribed(label: &str, credential: i64) -> Option<Self> {
+    pub(crate) fn subscribed(label: &str, credential: impl FnOnce() -> i64) -> Option<Self> {
         let owner = recorder()?;
         let client = label.strip_prefix("phase01-")?.parse().ok()?;
         let instance = owner.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let monitor = Self {
             client,
             instance,
-            credential,
+            credential: credential(),
         };
         owner.record(monitor, Transport::Subscribed);
         Some(monitor)
@@ -140,7 +140,7 @@ impl Monitor {
         }
     }
 
-    fn write(self, output: &mut impl Write, at: u128, event: &Transport) -> io::Result<()> {
+    fn write(self, output: &mut impl Write, at: u128, event: &Transport) -> StdResult<()> {
         let Self {
             client,
             instance,
@@ -162,7 +162,7 @@ impl Monitor {
 }
 
 /// Write the raw monitor records when the measured Gateway has joined its original owners.
-pub fn write() -> io::Result<()> {
+pub fn write() -> StdResult<()> {
     let Some(path) = env::var_os(OUTPUT_ENV) else {
         return Ok(());
     };

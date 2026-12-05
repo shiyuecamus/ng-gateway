@@ -14,12 +14,16 @@ use std::os::{
 };
 use std::{
     future::poll_fn,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     path::Path,
+    str as std_str,
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::net::UnixDatagram;
+use tokio::{net::UnixDatagram, time};
+#[cfg(target_os = "linux")]
+use uuid::Uuid;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/unit/network/platform/hostapd/native.rs"]
 mod native_tests;
@@ -81,7 +85,7 @@ impl<'a> Client<'a> {
         let original = context.origin().allocation_budget();
         if !original.is_same_domain(owner.allocation_budget()) {
             return Err(NGError::network_admission(
-                io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let deadline = context
@@ -98,27 +102,23 @@ impl<'a> Client<'a> {
             .max_response_bytes
             .checked_add(1)
             .ok_or(NGError::DataAdmission)?;
-        let fixed = std::mem::size_of::<Self>()
+        let fixed = mem::size_of::<Self>()
             .checked_add(37 + 32 + MAC_BYTES + NEXT_PREFIX.len() + MAC_BYTES)
             .and_then(|value| value.checked_add(length))
             .ok_or(NGError::DataAdmission)?;
         if !credit.grow(fixed) {
-            return Err(NGError::network_admission(
-                io::ErrorKind::OutOfMemory.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()));
         }
         let path = settings_data::formatted(&mut credit, format_args!("{directory}/{interface}"))
             .map_err(NGError::network_admission)?;
         // The native path representation and syscall overlap are accepted before physical work.
         if !credit.grow(path.len().checked_mul(2).ok_or(NGError::DataAdmission)?) {
-            return Err(NGError::network_admission(
-                io::ErrorKind::OutOfMemory.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()));
         }
         let mut response = Vec::new();
         response
             .try_reserve_exact(length)
-            .map_err(|_| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
+            .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         if response.capacity() != length {
             return Err(NGError::DataAdmission);
         }
@@ -126,13 +126,13 @@ impl<'a> Client<'a> {
         context.check().map_err(NGError::network_admission)?;
         owner.check_output().map_err(NGError::network_admission)?;
         if Instant::now() >= deadline {
-            return Err(NGError::network_admission(io::ErrorKind::TimedOut.into()));
+            return Err(NGError::network_admission(StdErrorKind::TimedOut.into()));
         }
         let connected = Self::connect(Path::new(&path));
         context.check().map_err(NGError::network_admission)?;
         owner.check_output().map_err(NGError::network_admission)?;
         if Instant::now() >= deadline {
-            return Err(NGError::network_admission(io::ErrorKind::TimedOut.into()));
+            return Err(NGError::network_admission(StdErrorKind::TimedOut.into()));
         }
         let socket = match connected {
             Ok(socket) => socket,
@@ -141,11 +141,11 @@ impl<'a> Client<'a> {
                 owner.check_output().map_err(NGError::network_admission)?;
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::OutOfMemory
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::BrokenPipe
+                    StdErrorKind::OutOfMemory
+                        | StdErrorKind::WouldBlock
+                        | StdErrorKind::TimedOut
+                        | StdErrorKind::ConnectionAborted
+                        | StdErrorKind::BrokenPipe
                 ) {
                     return Err(NGError::network_admission(error));
                 }
@@ -169,7 +169,7 @@ impl<'a> Client<'a> {
             stopped = poll_fn(|cx| match owner.poll_output(cx) {
                 Ok(()) => Poll::Pending, Err(error) => Poll::Ready(error),
             }) => Err(stopped),
-            () = tokio::time::sleep_until(client.deadline.into()) => Err(io::ErrorKind::TimedOut.into()),
+            () = time::sleep_until(client.deadline.into()) => Err(StdErrorKind::TimedOut.into()),
             value = client.enumerate() => value,
         };
         client.check().map_err(NGError::network_admission)?;
@@ -178,11 +178,11 @@ impl<'a> Client<'a> {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::OutOfMemory
-                        | io::ErrorKind::WouldBlock
+                    StdErrorKind::TimedOut
+                        | StdErrorKind::ConnectionAborted
+                        | StdErrorKind::BrokenPipe
+                        | StdErrorKind::OutOfMemory
+                        | StdErrorKind::WouldBlock
                 ) =>
             {
                 Err(NGError::network_admission(error))
@@ -193,9 +193,9 @@ impl<'a> Client<'a> {
 
     /// Linux abstract addresses retire with OwnedFd; no fixed path or unrelated file is unlinked.
     #[cfg(target_os = "linux")]
-    fn connect(path: &Path) -> io::Result<UnixDatagram> {
+    fn connect(path: &Path) -> StdResult<UnixDatagram> {
         let mut encoded = [0u8; 32];
-        uuid::Uuid::new_v4().simple().encode_lower(&mut encoded);
+        Uuid::new_v4().simple().encode_lower(&mut encoded);
         let mut name = [0u8; 37];
         name[..5].copy_from_slice(b"nggw-");
         name[5..].copy_from_slice(&encoded);
@@ -208,35 +208,35 @@ impl<'a> Client<'a> {
 
     /// Non-Linux hosts compile this Linux adapter for shared tests, without claiming OS support.
     #[cfg(not(target_os = "linux"))]
-    fn connect(_: &Path) -> io::Result<UnixDatagram> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn connect(_: &Path) -> StdResult<UnixDatagram> {
+        Err(StdErrorKind::Unsupported.into())
     }
 
     /// A command is one complete datagram; no partial send can advance the station iterator.
-    async fn send(&self, command: &[u8]) -> io::Result<()> {
+    async fn send(&self, command: &[u8]) -> StdResult<()> {
         loop {
             self.check()?;
             match self.socket.send(command).await {
                 Ok(length) if length == command.len() => return Ok(()),
-                Ok(_) => return Err(io::ErrorKind::WriteZero.into()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(_) => return Err(StdErrorKind::WriteZero.into()),
+                Err(error) if error.kind() == StdErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         }
     }
 
     /// The same authority and fixed original deadline fence even continuously ready datagrams.
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         self.context.check()?;
         self.owner.check_output()?;
         if Instant::now() >= self.deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(StdErrorKind::TimedOut.into());
         }
         Ok(())
     }
 
     /// Count through the real end marker, never an arbitrary 255-station success cap.
-    async fn enumerate(&mut self) -> io::Result<u32> {
+    async fn enumerate(&mut self) -> StdResult<u32> {
         self.send(b"STA-FIRST").await?;
         let mut count = 0u32;
         let mut previous = None;
@@ -246,24 +246,24 @@ impl<'a> Client<'a> {
             self.check()?;
             let length = match self.socket.recv(&mut self.response).await {
                 Ok(length) => length,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == StdErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
             self.check()?;
             if length == self.response.len() {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
-            let text = std::str::from_utf8(&self.response[..length])
-                .map_err(|_| io::ErrorKind::InvalidData)?;
+            let text = std_str::from_utf8(&self.response[..length])
+                .map_err(|_| StdErrorKind::InvalidData)?;
             if text.trim_end() == "FAIL" {
                 return Ok(count);
             }
-            let mac = Self::station(text).ok_or(io::ErrorKind::InvalidData)?;
+            let mac = Self::station(text).ok_or(StdErrorKind::InvalidData)?;
             if previous == Some(mac) {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
             previous = Some(mac);
-            count = count.checked_add(1).ok_or(io::ErrorKind::OutOfMemory)?;
+            count = count.checked_add(1).ok_or(StdErrorKind::OutOfMemory)?;
             next[NEXT_PREFIX.len()..].copy_from_slice(&mac);
             self.send(&next).await?;
         }

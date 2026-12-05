@@ -8,6 +8,7 @@ use crate::persistence::{
     integer_enum::Status,
     user::{ActiveModel, Entity as UserEntity},
 };
+use ng_gateway_domain::authentication;
 use ng_gateway_macros::SeedableInitializer;
 use sea_orm::{
     prelude::Json, sea_query::*, DatabaseBackend, DbErr, DeriveIden, DeriveIntoActiveModel,
@@ -101,7 +102,7 @@ async fn get_user_seed_data(_: &mut InitContext) -> Result<Option<Vec<UserSeed>>
     Ok(Some(vec![UserSeed {
         id: 1,
         username: "system_admin".into(),
-        password: ng_gateway_domain::authentication::UNINITIALIZED_PASSWORD.into(),
+        password: authentication::UNINITIALIZED_PASSWORD.into(),
         nickname: "System Administrator".into(),
         avatar: None,
         phone: None,
@@ -126,7 +127,7 @@ impl SeedableTrait for UserSeed {
     type ActiveModel = ActiveModel;
     type Entity = UserEntity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(self.clone().into_active_model())
     }
 

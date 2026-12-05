@@ -14,7 +14,8 @@ use nix::{
     unistd::Pid,
 };
 use std::{
-    fs, io,
+    fs,
+    io::Error as IoError,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -23,12 +24,12 @@ use std::{
     },
     time::Duration,
 };
-use tempfile::TempDir;
+use tempfile::{Builder, TempDir};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     task::JoinSet,
-    time::{timeout_at, Instant},
+    time::{self, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -134,7 +135,7 @@ impl SchemaValidator {
         directory: &Path,
         quota: Arc<EngineeringQuotaMeter>,
     ) -> Result<Self, EngineeringError> {
-        let schemas = tempfile::Builder::new()
+        let schemas = Builder::new()
             .prefix("schemas-boot-")
             .tempdir_in(directory)
             .map_err(|error| EngineeringError::io("create private schemas", error))?;
@@ -307,7 +308,7 @@ impl SchemaValidator {
                     if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
                     continue;
                 }
-                _ = tokio::time::sleep_until(deadline), if failure.is_none() => {
+                _ = time::sleep_until(deadline), if failure.is_none() => {
                     self.quota.refuse_validator(ValidatorRefusal::Deadline);
                     failure = Some(EngineeringError::Deadline);
                     if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
@@ -500,7 +501,7 @@ fn signal_group(group: i32, child: &mut Child) -> Result<(), EngineeringError> {
                 .map_err(|error| EngineeringError::io("stop validator leader", error))?;
             Err(EngineeringError::io(
                 "stop validator group",
-                io::Error::from_raw_os_error(error as i32),
+                IoError::from_raw_os_error(error as i32),
             ))
         }
     }

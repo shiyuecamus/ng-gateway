@@ -1,4 +1,6 @@
 use super::*;
+use ng_gateway_test_support::sqlite;
+use serde_json::Value;
 
 /// Definite mixed protocol completions release claims both before and after timeout.
 #[tokio::test]
@@ -11,7 +13,15 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
     for late in [false, true] {
         let mut input = request(&format!("protocol-partial-{late}"), "ignored");
         input.binding.requires_termination = true;
-        let operation = operation(store.register(&input, &limits(), &receiving).await?);
+        let operation = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         store
             .record_dispatch(
                 operation.operation_id,
@@ -73,7 +83,15 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
     }
     let mut input = request("late-native-zero-send", "ignored");
     input.binding.requires_termination = true;
-    let operation = operation(store.register(&input, &limits(), &receiving).await?);
+    let operation = operation(
+        store
+            .register(
+                sqlite::control_registration(&input, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     store
         .record_dispatch(
             operation.operation_id,
@@ -128,7 +146,15 @@ async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_bat
     ] {
         let mut input = request(&format!("illegal-protocol-partial-{index}"), "ignored");
         input.binding.requires_termination = termination;
-        let operation = operation(store.register(&input, &limits(), &receiving).await?);
+        let operation = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         store
             .record_dispatch(
                 operation.operation_id,
@@ -213,7 +239,15 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
                 key: "rejected-item".into(),
             },
         ];
-        let operation = operation(store.register(&input, &limits(), &receiving).await?);
+        let operation = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         store
             .record_dispatch(
                 operation.operation_id,
@@ -301,7 +335,15 @@ async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
             &format!("target-{index}"),
         );
         input.binding.requires_termination = requires_termination;
-        let operation = operation(store.register(&input, &limits(), &receiving).await?);
+        let operation = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         store
             .record_dispatch(
                 operation.operation_id,
@@ -354,7 +396,15 @@ async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unkno
     let store = fixture.installed.control_operations();
     let mut input = request("uncertain-batch", "object");
     input.binding.requires_termination = false;
-    let operation = operation(store.register(&input, &limits(), &receiving).await?);
+    let operation = operation(
+        store
+            .register(
+                sqlite::control_registration(&input, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     store
         .record_dispatch(
             operation.operation_id,
@@ -365,7 +415,7 @@ async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unkno
             &receiving,
         )
         .await?;
-    for missing in [None, Some(serde_json::Value::Null)] {
+    for missing in [None, Some(Value::Null)] {
         let mut invalid = definite_partial();
         invalid.evidence = missing;
         assert!(matches!(

@@ -1,19 +1,21 @@
 //! Authenticated operation evidence and explicit physical-authority engineering.
 
+use web::{Data, Path, ServiceConfig};
 pub(super) mod projection;
 
 use self::projection::{ControlDetailsResponse, ControlOperationResponse};
 use super::page_projection;
 use crate::{
+    api::boot::{action, point},
     extractors::{
-        query::{self, Parameters},
+        query::{bound, Parameters},
         ValidatedPath, ValidatedQuery,
     },
     history_cursor::CursorAuthority,
     ingress::{ApiJsonLimits, RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{
@@ -34,14 +36,14 @@ use ng_gateway_domain::{
         control::{ControlAuthority, ControlOperation, ControlRouteBinding},
         control_request::{
             CancelControlRequest, ControlCaller, ControlCapabilities, ControlServiceStatus,
-            CreateControlAuthority, ProposeControlRoute, ReconcileControlRequest,
-            VerifyControlAuthority,
+            ControlTargetExpectation, CreateControlAuthority, ProposeControlRoute,
+            ReconcileControlRequest, VerifyControlAuthority,
         },
     },
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, storage::StorageError, NGError, NGResult},
     ports::control_history::{ControlHistoryRow, ControlOperationSearch},
-    rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
+    rbac::{AuthorizationContext, PermRule, SYSTEM_ADMIN_ROLE_CODE},
     web::input::RequestInput,
     PermChecker,
 };
@@ -50,7 +52,7 @@ use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::BackingOwner,
 };
-use std::{io, mem::size_of, sync::Arc};
+use std::{io::Result as StdResult, mem::size_of, sync::Arc};
 use uuid::Uuid;
 
 pub(super) const ROUTER_PREFIX: &str = "/control";
@@ -79,62 +81,57 @@ pub(super) fn submit_response(
     })
 }
 
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
     cfg.app_data(limits.control)
         .route("/capabilities", web::get().to(capabilities))
-        .route(
-            "/status",
-            web::get().to(crate::response::handler::RetainedHandler(status)),
-        )
+        .route("/status", web::get().to(handler::RetainedHandler(status)))
         .route(
             "/operations",
-            web::get().to(crate::response::handler::RetainedHandler(list_operations)),
+            web::get().to(handler::RetainedHandler(list_operations)),
         )
         .route(
             "/operations/by-key",
-            web::get().to(crate::response::handler::RetainedHandler(find_by_key)),
+            web::get().to(handler::RetainedHandler(find_by_key)),
         )
         .route(
             "/operations/{id}",
-            web::get().to(crate::response::handler::RetainedHandler(details)),
+            web::get().to(handler::RetainedHandler(details)),
         )
         .route(
             "/operations/{id}/cancel",
-            web::post().to(crate::response::handler::RetainedHandler(cancel)),
+            web::post().to(handler::RetainedHandler(cancel)),
         )
         .route(
             "/operations/{id}/reconcile",
-            web::post().to(crate::response::handler::RetainedHandler(reconcile)),
+            web::post().to(handler::RetainedHandler(reconcile)),
         )
         .route(
             "/authorities",
-            web::post().to(crate::response::handler::RetainedHandler(create_authority)),
+            web::post().to(handler::RetainedHandler(create_authority)),
         )
         .route(
             "/authorities/{id}",
-            web::get().to(crate::response::handler::RetainedHandler(authority)),
+            web::get().to(handler::RetainedHandler(authority)),
         )
         .route(
             "/authorities/{id}/verify",
-            web::post().to(crate::response::handler::RetainedHandler(verify_authority)),
+            web::post().to(handler::RetainedHandler(verify_authority)),
         )
         .route(
             "/authorities/{id}/invalidate",
-            web::post().to(crate::response::handler::RetainedHandler(
-                invalidate_authority,
-            )),
+            web::post().to(handler::RetainedHandler(invalidate_authority)),
         )
         .route(
             "/routes/{device_id}",
-            web::get().to(crate::response::handler::RetainedHandler(route)),
+            web::get().to(handler::RetainedHandler(route)),
         )
         .route(
             "/routes/{device_id}",
-            web::put().to(crate::response::handler::RetainedHandler(propose_route)),
+            web::put().to(handler::RetainedHandler(propose_route)),
         )
         .route(
             "/routes/{device_id}/verify",
-            web::post().to(crate::response::handler::RetainedHandler(verify_route)),
+            web::post().to(handler::RetainedHandler(verify_route)),
         );
 }
 
@@ -146,7 +143,7 @@ pub(crate) async fn init_rbac_rules(
         .register(
             Method::POST,
             format!("{prefix}{ROUTER_PREFIX}/operations/{{id}}/cancel"),
-            super::point::execution_rule()?,
+            point::execution_rule()?,
         )
         .await?;
     checker
@@ -155,16 +152,16 @@ pub(crate) async fn init_rbac_rules(
             format!("{prefix}{ROUTER_PREFIX}/operations"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
                 .or(has_scope("control:read")?)
-                .or(super::point::execution_rule()?)
-                .or(super::action::execution_rule()?),
+                .or(point::execution_rule()?)
+                .or(action::execution_rule()?),
         )
         .await?;
     checker
         .register(
             Method::GET,
             format!("{prefix}{ROUTER_PREFIX}/operations/by-key"),
-            super::point::execution_rule()?
-                .or(super::action::execution_rule()?)
+            point::execution_rule()?
+                .or(action::execution_rule()?)
                 .or(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?)
                 .or(has_scope("control:read")?),
         )
@@ -173,8 +170,8 @@ pub(crate) async fn init_rbac_rules(
         .register(
             Method::GET,
             format!("{prefix}{ROUTER_PREFIX}/status"),
-            super::point::execution_rule()?
-                .or(super::action::execution_rule()?)
+            point::execution_rule()?
+                .or(action::execution_rule()?)
                 .or(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?)
                 .or(has_scope("control:read")?)
                 .or(has_scope("control:engineer")?)
@@ -185,8 +182,8 @@ pub(crate) async fn init_rbac_rules(
         .register(
             Method::GET,
             format!("{prefix}{ROUTER_PREFIX}/capabilities"),
-            super::point::execution_rule()?
-                .or(super::action::execution_rule()?)
+            point::execution_rule()?
+                .or(action::execution_rule()?)
                 .or(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?)
                 .or(has_scope("control:read")?)
                 .or(has_scope("control:engineer")?)
@@ -242,7 +239,7 @@ pub(super) fn caller(
     key: String,
     timeout_ms: Option<u64>,
     expected_revision: Option<String>,
-    expected_target: ng_gateway_domain::domain::control_request::ControlTargetExpectation,
+    expected_target: ControlTargetExpectation,
 ) -> WebResult<ControlCaller> {
     let received_at = context.received_at;
     let user = context.principal.ok_or(WebError::Unauthorized)?;
@@ -277,7 +274,7 @@ fn positive_decimal(value: &str, field: &str) -> WebResult<u64> {
 async fn details(
     path: ValidatedPath<ControlDetailRequest>,
     request: HttpRequest,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlDetailsResponse>>> {
     let input = path.into_inner().map(|ControlDetailRequest(id)| id);
     let principal = match ControlReadPrincipal::try_from(&request) {
@@ -321,10 +318,10 @@ async fn details(
 
 /// Accepted intent never promises an Operate rollback or a remote Cancel confirmation.
 async fn cancel(
-    path: web::Path<Uuid>,
+    path: Path<Uuid>,
     context: RequestContext,
     body: RequestJson<ControlCancelRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<CustomizeResponder<WebResponse<ControlOperationResponse>>>> {
     let input = body.into_inner();
     let principal = match context.principal {
@@ -353,11 +350,11 @@ async fn cancel(
 }
 
 impl Parameters for ControlHistoryPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
-        query::bound::control_operation_text_peak(query_len)
+    fn text_peak(query_len: usize) -> StdResult<usize> {
+        bound::control_operation_text_peak(query_len)
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         Ok(self.cursor.as_ref().map_or(0, String::capacity))
     }
 }
@@ -405,8 +402,7 @@ impl ControlReadPrincipal {
         authority: &dyn AuthenticationAuthority,
         receiving: &DataLease,
     ) -> WebResult<Option<i64>> {
-        // Temporary permission backing retires after the awaited authority calls;
-        // only a returned diagnostic is merged into the final response receipt.
+        // Temporary permission backing retires after the awaited authority calls.
         let working = DataLease::from(ByteLease::new(receiving.budget().clone()));
         working
             .grow(size_of::<String>())
@@ -424,16 +420,10 @@ impl ControlReadPrincipal {
                 .map_err(|_| WebError::TooManyRequests)?,
         );
         let role = Permission::AnyRole(roles);
-        let native_error = |_| {
-            receiving
-                .format(format_args!("{}", RBACError::Primitive))
-                .map(WebError::InternalError)
-                .unwrap_or(WebError::TooManyRequests)
-        };
         let decision = authority
             .authorize(self.user_id, self.credential_generation, &role)
             .await
-            .map_err(native_error)?;
+            .map_err(WebError::from)?;
         if decision.allowed {
             return Ok(Some(decision.policy_revision));
         }
@@ -446,7 +436,7 @@ impl ControlReadPrincipal {
             .authorize(self.user_id, self.credential_generation, &scope)
             .await
             .map(|decision| decision.allowed.then_some(decision.policy_revision))
-            .map_err(native_error)
+            .map_err(WebError::from)
     }
 
     /// Preserve point.execution_rule's three separate policy observations and OR order.
@@ -472,16 +462,10 @@ impl ControlReadPrincipal {
                 .map_err(|_| WebError::TooManyRequests)?,
         );
         let role = Permission::AnyRole(roles);
-        let native_error = |_| {
-            receiving
-                .format(format_args!("{}", RBACError::Primitive))
-                .map(WebError::InternalError)
-                .unwrap_or(WebError::TooManyRequests)
-        };
         if authority
             .authorize(self.user_id, self.credential_generation, &role)
             .await
-            .map_err(native_error)?
+            .map_err(WebError::from)?
             .allowed
         {
             return Ok(true);
@@ -497,7 +481,7 @@ impl ControlReadPrincipal {
         if authority
             .authorize(self.user_id, self.credential_generation, &resource)
             .await
-            .map_err(native_error)?
+            .map_err(WebError::from)?
             .allowed
         {
             return Ok(true);
@@ -511,7 +495,7 @@ impl ControlReadPrincipal {
             .authorize(self.user_id, self.credential_generation, &scope)
             .await
             .map(|decision| decision.allowed)
-            .map_err(native_error)
+            .map_err(WebError::from)
     }
 }
 
@@ -519,7 +503,7 @@ impl ControlReadPrincipal {
 async fn list_operations(
     query: ValidatedQuery<ControlHistoryPageRequest>,
     request: HttpRequest,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlHistoryPageView>>> {
     let input = query.into_inner();
     let context = input.context();
@@ -640,10 +624,10 @@ fn history_record(row: ControlHistoryRow) -> ControlHistoryRecord {
 }
 
 async fn reconcile(
-    path: web::Path<Uuid>,
+    path: Path<Uuid>,
     body: RequestJson<ControlReconcileRequest>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
     let input = body.into_inner();
     let principal = match context.principal {
@@ -669,7 +653,7 @@ async fn reconcile(
 async fn create_authority(
     body: RequestJson<CreateControlAuthority>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
     let input = body.into_inner();
     let principal = match context.principal {
@@ -685,7 +669,7 @@ async fn create_authority(
 
 async fn authority(
     path: ValidatedPath<PhysicalAuthorityId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
     let input = path.into_inner();
     let retention = input.context().into_parts().retention;
@@ -711,10 +695,10 @@ async fn authority(
 }
 
 async fn verify_authority(
-    path: web::Path<PhysicalAuthorityId>,
+    path: Path<PhysicalAuthorityId>,
     body: RequestJson<VerifyControlAuthority>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
     let input = body.into_inner();
     if let Err(error) = positive_decimal(&input.expected_revision, "Revision") {
@@ -732,10 +716,10 @@ async fn verify_authority(
 }
 
 async fn invalidate_authority(
-    path: web::Path<PhysicalAuthorityId>,
+    path: Path<PhysicalAuthorityId>,
     body: RequestJson<VerifyControlAuthority>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlAuthority>>> {
     let input = body.into_inner();
     if let Err(error) = positive_decimal(&input.expected_revision, "Revision") {
@@ -754,7 +738,7 @@ async fn invalidate_authority(
 
 async fn route(
     path: ValidatedPath<i32>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<Option<ControlRouteBinding>>>> {
     let input = path.into_inner();
     let retention = input.context().into_parts().retention;
@@ -773,10 +757,10 @@ async fn route(
 }
 
 async fn propose_route(
-    path: web::Path<i32>,
+    path: Path<i32>,
     body: RequestJson<ProposeControlRoute>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlRouteBinding>>> {
     let input = body.into_inner();
     if let Err(error) = input
@@ -799,10 +783,10 @@ async fn propose_route(
 }
 
 async fn verify_route(
-    path: web::Path<i32>,
+    path: Path<i32>,
     body: RequestJson<VerifyControlAuthority>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ControlRouteBinding>>> {
     let input = body.into_inner();
     if let Err(error) = positive_decimal(&input.expected_revision, "Revision") {
@@ -821,24 +805,24 @@ async fn verify_route(
 
 async fn capabilities(
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<ControlCapabilities>> {
-    let context = ng_gateway_domain::rbac::AuthorizationContext {
+    let context = AuthorizationContext {
         principal: Arc::new(context.principal.ok_or(WebError::Unauthorized)?),
         authority: Arc::clone(&state.authentication),
     };
     let evaluate = |rule: Result<Box<dyn PermRule>, RBACError>| {
         let context = context.clone();
         async move {
-            rule.map_err(|error| WebError::InternalError(error.to_string()))?
+            rule.map_err(WebError::from)?
                 .check("GET", "/control/capabilities", context)
                 .await
-                .map_err(|error| WebError::InternalError(error.to_string()))
+                .map_err(WebError::from)
         }
     };
     Ok(WebResponse::ok(ControlCapabilities {
-        can_write_point: evaluate(super::point::execution_rule()).await?,
-        can_execute_action: evaluate(super::action::execution_rule()).await?,
+        can_write_point: evaluate(point::execution_rule()).await?,
+        can_execute_action: evaluate(action::execution_rule()).await?,
         can_read_all: evaluate(
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])
                 .and_then(|rule| Ok(rule.or(has_scope("control:read")?))),
@@ -860,7 +844,7 @@ async fn capabilities(
 /// Preserve the query-free status read while retaining its original arrival receipt.
 async fn status(
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ControlServiceStatus>>>> {
     let input = arrival.fixed(())?;
     Ok(state
@@ -873,7 +857,7 @@ async fn status(
 async fn find_by_key(
     query: ValidatedQuery<ControlByKeyRequest>,
     request: HttpRequest,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<Option<ControlDetailsResponse>>>> {
     let input = query.into_inner();
     let principal = match ControlReadPrincipal::try_from(&request) {
@@ -902,12 +886,18 @@ async fn find_by_key(
 #[cfg(test)]
 mod ingress_time_tests {
     use super::*;
-    use ng_gateway_domain::{authentication::AuthenticatedPrincipal, domain::auth::Claims};
-    use std::time::{Duration, Instant};
+    use ng_gateway_domain::{
+        authentication::AuthenticatedPrincipal,
+        domain::{auth::Claims, control_request::ControlTargetExpectation},
+    };
+    use std::{
+        error::Error as StdError,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn control_caller_keeps_original_time_after_body_and_authentication(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let received_at = Instant::now() - Duration::from_secs(2);
         let context = RequestContext {
             received_at,
@@ -935,7 +925,7 @@ mod ingress_time_tests {
             "test-key".into(),
             Some(1000),
             None,
-            ng_gateway_domain::domain::control_request::ControlTargetExpectation {
+            ControlTargetExpectation {
                 channel_id: None,
                 device_id: None,
             },

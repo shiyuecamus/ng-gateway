@@ -12,7 +12,7 @@ use ng_proto_iec61850::nsd::{
     profile::{Assessment, Edition, Originals},
     qualification::Qualification,
     set::{Limits, NamespaceSet},
-    Document, NamespaceType, PublicationStage,
+    Document, Error as NsdError, NamespaceType, PublicationStage,
 };
 use std::mem::size_of;
 
@@ -62,21 +62,24 @@ impl<'original> StandardOwners<'original> {
         set: &NamespaceSet<'original>,
         qualification: &Qualification<'_, 'original>,
         limits: Limits,
-        checkpoint: &mut dyn FnMut() -> Result<(), ng_proto_iec61850::nsd::Error>,
-    ) -> Result<StandardAssessment<'original>, ng_proto_iec61850::nsd::Error> {
+        checkpoint: &mut dyn FnMut() -> Result<(), NsdError>,
+    ) -> Result<StandardAssessment<'original>, NsdError> {
         checkpoint()?;
-        let max_work = limits.max_work.checked_sub(self.work_used).ok_or(
-            ng_proto_iec61850::nsd::Error::Capacity {
+        let max_work = limits
+            .max_work
+            .checked_sub(self.work_used)
+            .ok_or(NsdError::Capacity {
                 resource: "joined standard owner work",
                 limit: limits.max_work,
-            },
-        )?;
-        let max_bytes = limits.max_bytes.checked_sub(self.reserved_bytes).ok_or(
-            ng_proto_iec61850::nsd::Error::Capacity {
-                resource: "joined standard owner bytes",
-                limit: limits.max_bytes,
-            },
-        )?;
+            })?;
+        let max_bytes =
+            limits
+                .max_bytes
+                .checked_sub(self.reserved_bytes)
+                .ok_or(NsdError::Capacity {
+                    resource: "joined standard owner bytes",
+                    limit: limits.max_bytes,
+                })?;
         let assessment = set.assess_standard_owners(
             qualification,
             self.originals,
@@ -87,16 +90,17 @@ impl<'original> StandardOwners<'original> {
             },
             checkpoint,
         )?;
-        let work_used = self.work_used.checked_add(assessment.work_used()).ok_or(
-            ng_proto_iec61850::nsd::Error::Capacity {
-                resource: "joined standard owner work",
-                limit: limits.max_work,
-            },
-        )?;
+        let work_used =
+            self.work_used
+                .checked_add(assessment.work_used())
+                .ok_or(NsdError::Capacity {
+                    resource: "joined standard owner work",
+                    limit: limits.max_work,
+                })?;
         let reserved_bytes = self
             .reserved_bytes
             .checked_add(assessment.reserved_bytes())
-            .ok_or(ng_proto_iec61850::nsd::Error::Capacity {
+            .ok_or(NsdError::Capacity {
                 resource: "joined standard owner bytes",
                 limit: limits.max_bytes,
             })?;
@@ -273,18 +277,22 @@ mod tests {
             codec::{TypeComponent, TypeSpecification},
             data::{AccessResult, Data},
         },
-        nsd::{namespace::Rules as NamespaceRules, presence::RuleSet, qualification::DeviceInput},
+        nsd::{
+            namespace::Rules as NamespaceRules, presence::RuleSet,
+            profile::Edition as ProfileEdition, qualification::DeviceInput, Error as NsdError,
+            Limits as NsdLimits, Role,
+        },
         scl::{Document as Scl, Limits as SclLimits},
     };
-    use std::borrow::Cow;
+    use std::{borrow::Cow, error::Error as StdError};
 
     /// Synthetic complete models exercise adapter accounting, never standard-device certification.
     #[test]
     fn standard_owner_assessment_joins_complete_qualification_and_adapter_budgets(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let parse = |part: &str, contents: &str| {
             Document::parse(format!(r#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="IEC 61850-{part}" version="2007" revision="B">{contents}</NS>"#).as_bytes(),
-                ng_proto_iec61850::nsd::Role::Data, ng_proto_iec61850::nsd::Limits::default(), &mut || Ok(()))
+                Role::Data, NsdLimits::default(), &mut || Ok(()))
         };
         let acsi = parse(
             "7-2",
@@ -448,7 +456,7 @@ mod tests {
         ] {
             assert!(matches!(
                 select()?.assess(&set, &qualified, limits, &mut || Ok(())),
-                Err(ng_proto_iec61850::nsd::Error::Capacity { .. })
+                Err(NsdError::Capacity { .. })
             ));
         }
         let mut checkpoints = 0;
@@ -461,12 +469,12 @@ mod tests {
             select()?.assess(&set, &qualified, Limits::default(), &mut || {
                 current += 1;
                 if current == checkpoints {
-                    Err(ng_proto_iec61850::nsd::Error::Cancelled)
+                    Err(NsdError::Cancelled)
                 } else {
                     Ok(())
                 }
             }),
-            Err(ng_proto_iec61850::nsd::Error::Cancelled)
+            Err(NsdError::Cancelled)
         ));
         let foreign_nodes = parse(
             "7-4",
@@ -480,7 +488,7 @@ mod tests {
         )?;
         assert!(matches!(
             select()?.assess(&foreign, &qualified, Limits::default(), &mut || Ok(())),
-            Err(ng_proto_iec61850::nsd::Error::Reference { .. })
+            Err(NsdError::Reference { .. })
         ));
         Ok(())
     }
@@ -488,12 +496,12 @@ mod tests {
     /// Exact part citations and independent editions cannot borrow a similarly named owner.
     #[test]
     fn standard_owner_selection_requires_all_parts_exact_citations_and_one_budget(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let parse = |part: &str, revision: char, extra: &str| {
             Document::parse(
                 format!(r#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="IEC 61850-{part}" version="2007" revision="{revision}" {extra}/>"#).as_bytes(),
-                ng_proto_iec61850::nsd::Role::Data,
-                ng_proto_iec61850::nsd::Limits::default(),
+                Role::Data,
+                NsdLimits::default(),
                 &mut || Ok(()),
             )
         };
@@ -579,9 +587,9 @@ mod tests {
         assert_eq!(
             editions,
             [
-                ng_proto_iec61850::nsd::profile::Edition::TwoAmended,
-                ng_proto_iec61850::nsd::profile::Edition::TwoAmended,
-                ng_proto_iec61850::nsd::profile::Edition::Two
+                ProfileEdition::TwoAmended,
+                ProfileEdition::TwoAmended,
+                ProfileEdition::Two
             ]
         );
         for (bytes, work) in [(bytes - 1, 16384), (16384, work - 1)] {

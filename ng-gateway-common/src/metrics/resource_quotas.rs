@@ -961,11 +961,12 @@ pub(super) fn collect(snapshot: &GatewayQuotaSnapshot) -> [MetricFamily; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::prometheus::Error as PrometheusError;
     use prometheus::TextEncoder;
 
     #[test]
     fn unavailable_and_unobserved_dimensions_are_absent_from_capacity_series(
-    ) -> Result<(), prometheus::Error> {
+    ) -> Result<(), PrometheusError> {
         let mut metrics = Families::new();
         metrics.unavailable(GlobalQuotaResource::ExtensionStore);
         let text = TextEncoder::new().encode_to_string(&[metrics.available.clone()])?;

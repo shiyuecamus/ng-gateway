@@ -12,14 +12,20 @@ use ng_gateway_ui_manifest::{
     UiContentHash, UiManifestDecoder, UiManifestEntry, UiManifestError, UiManifestHeader,
     UiManifestLimits, UiTreeAccumulator, UiTreeId, UiTreeSummary, HEADER_LINE_BYTES, STORE_OWNER,
 };
+use serde_json::Error as JsonError;
 use sha2::{Digest, Sha256};
 use std::{
-    env,
+    collections::TryReserveError,
+    env::{self, VarError},
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
-    path::Component,
-    path::{Path, PathBuf},
+    io::{
+        BufRead, BufReader, BufWriter, Error as IoError, ErrorKind as StdErrorKind, Read,
+        Result as StdResult, Write,
+    },
+    path::{Component, Path, PathBuf},
+    str,
 };
+use tempfile::{Builder, NamedTempFile};
 use thiserror::Error;
 
 /// Host-side resource policy shared by staging and complete verification.
@@ -61,8 +67,8 @@ impl UiBuildLimits {
                 Ok(value) => value
                     .parse()
                     .map_err(|_| UiArtifactError::InvalidLimit(key)),
-                Err(env::VarError::NotPresent) => Ok(fallback),
-                Err(env::VarError::NotUnicode(_)) => Err(UiArtifactError::InvalidLimit(key)),
+                Err(VarError::NotPresent) => Ok(fallback),
+                Err(VarError::NotUnicode(_)) => Err(UiArtifactError::InvalidLimit(key)),
             }
         };
         let policy = Self {
@@ -102,7 +108,7 @@ impl UiBuildLimits {
 pub enum UiArtifactError {
     /// A native filesystem operation failed.
     #[error("UI artifact I/O failed: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] IoError),
     /// A named policy value is malformed or contradictory.
     #[error("invalid UI build limit: {0}")]
     InvalidLimit(&'static str),
@@ -111,10 +117,10 @@ pub enum UiArtifactError {
     Manifest(#[from] UiManifestError),
     /// A trusted manifest encoder encountered an original writer error.
     #[error("UI manifest serialization failed: {0}")]
-    Serialization(#[from] serde_json::Error),
+    Serialization(#[from] JsonError),
     /// Fallible bounded host workspace allocation failed.
     #[error("UI manifest workspace allocation failed: {0}")]
-    Allocation(#[from] std::collections::TryReserveError),
+    Allocation(#[from] TryReserveError),
     /// The publication pointer has no canonical identity.
     #[error("UI CURRENT must contain exactly one lowercase 64-hex identity")]
     InvalidPointer,
@@ -137,7 +143,7 @@ pub enum UiArtifactError {
         id: UiTreeId,
         /// Original failure after the atomic pointer replacement.
         #[source]
-        source: io::Error,
+        source: IoError,
     },
 }
 
@@ -172,6 +178,14 @@ struct FileRecord {
     digest: [u8; 32],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationStep {
+    ObjectInstalled,
+    ManifestInstalled,
+    ManifestResync,
+    SelectionReplaced,
+}
+
 impl UiArtifactStore {
     /// Construct the publication authority; no filesystem access happens here.
     pub fn new(root: PathBuf, limits: UiBuildLimits) -> Result<Self, UiArtifactError> {
@@ -185,6 +199,14 @@ impl UiArtifactStore {
     /// replacement returns `CommitUncertain`; retry verifies and synchronizes
     /// the selected object again without rewriting its immutable bytes.
     pub fn publish(&self, input: &Path) -> Result<UiArtifact, UiArtifactError> {
+        self.publish_with(input, |_| Ok(()))
+    }
+
+    fn publish_with(
+        &self,
+        input: &Path,
+        mut checkpoint: impl FnMut(PublicationStep) -> StdResult<()>,
+    ) -> Result<UiArtifact, UiArtifactError> {
         if fs::symlink_metadata(input)?.file_type().is_symlink() {
             return Err(UiArtifactError::invalid(
                 input,
@@ -227,7 +249,7 @@ impl UiArtifactStore {
         let id = records.summary.id;
         let destination = self.root.join("objects").join(id.to_string());
         if !destination.try_exists()? {
-            let local = tempfile::Builder::new()
+            let local = Builder::new()
                 .prefix(".pending-")
                 .tempdir_in(self.root.join("objects"))?;
             for record in &records.records {
@@ -241,10 +263,9 @@ impl UiArtifactStore {
             let pending = Self::open_directory(local.path())?;
             self.sync_tree(&pending, 0, &mut 0)?;
             fs::rename(local.path(), &destination)?;
-            #[cfg(test)]
-            faults::check(faults::Point::ObjectInstalled)?;
+            checkpoint(PublicationStep::ObjectInstalled)?;
         }
-        self.publish_manifest(&records)?;
+        self.publish_manifest(&records, &mut checkpoint)?;
         let verified = self.object(id)?;
         // Re-sync existing objects too: an earlier process may have returned
         // CommitUncertain after making exactly this identity visible.
@@ -253,18 +274,15 @@ impl UiArtifactStore {
         Self::sync_directory(&root.open_dir_nofollow("objects")?)?;
         Self::sync_directory(&root.open_dir_nofollow("manifests")?)?;
         if previous != Some(id) {
-            let mut pointer = tempfile::NamedTempFile::new_in(&self.root)?;
+            let mut pointer = NamedTempFile::new_in(&self.root)?;
             writeln!(pointer, "{id}")?;
             pointer.as_file().sync_all()?;
             pointer
                 .persist(self.root.join("CURRENT"))
                 .map_err(|error| error.error)?;
         }
-        #[cfg(test)]
-        let completion = faults::check(faults::Point::SelectionReplaced)
+        let completion = checkpoint(PublicationStep::SelectionReplaced)
             .and_then(|()| Self::sync_directory(&root));
-        #[cfg(not(test))]
-        let completion = Self::sync_directory(&root);
         completion.map_err(|source| UiArtifactError::CommitUncertain { id, source })?;
         Ok(verified)
     }
@@ -272,7 +290,7 @@ impl UiArtifactStore {
     /// Resolve once and verify the complete selected object before compilation.
     pub fn current(&self) -> Result<Option<UiArtifact>, UiArtifactError> {
         match fs::symlink_metadata(&self.root) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
@@ -282,13 +300,13 @@ impl UiArtifactStore {
 
     fn initialize(&self) -> Result<(), UiArtifactError> {
         match fs::symlink_metadata(&self.root) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&self.root)?,
+            Err(error) if error.kind() == StdErrorKind::NotFound => fs::create_dir(&self.root)?,
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
         let root = Self::open_directory(&self.root)?;
         match root.symlink_metadata("OWNER") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 if root.entries()?.next().is_some() {
                     return Err(UiArtifactError::invalid(
                         &self.root,
@@ -306,18 +324,16 @@ impl UiArtifactStore {
                 file.write_all(STORE_OWNER)?;
                 file.sync_all()?;
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == StdErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
         match root.symlink_metadata("objects") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => root.create_dir("objects")?,
+            Err(error) if error.kind() == StdErrorKind::NotFound => root.create_dir("objects")?,
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
         match root.symlink_metadata("manifests") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                root.create_dir("manifests")?
-            }
+            Err(error) if error.kind() == StdErrorKind::NotFound => root.create_dir("manifests")?,
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
@@ -363,7 +379,7 @@ impl UiArtifactStore {
         let result = Self::read_control::<66>(&root, "CURRENT");
         let (value, count) = match result {
             Ok(value) => value,
-            Err(UiArtifactError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Err(UiArtifactError::Io(error)) if error.kind() == StdErrorKind::NotFound => {
                 return Ok(None)
             }
             Err(error) => return Err(error),
@@ -371,8 +387,7 @@ impl UiArtifactStore {
         if count > 65 {
             return Err(UiArtifactError::InvalidPointer);
         }
-        let value =
-            std::str::from_utf8(&value[..count]).map_err(|_| UiArtifactError::InvalidPointer)?;
+        let value = str::from_utf8(&value[..count]).map_err(|_| UiArtifactError::InvalidPointer)?;
         value
             .strip_suffix('\n')
             .unwrap_or(value)
@@ -494,7 +509,7 @@ impl UiArtifactStore {
         Ok(())
     }
 
-    fn sync_directory(directory: &Dir) -> io::Result<()> {
+    fn sync_directory(directory: &Dir) -> StdResult<()> {
         // Reopen the retained directory with a descriptor that supports syncing.
         #[cfg(unix)]
         {
@@ -574,7 +589,11 @@ impl UiArtifactStore {
         Ok(())
     }
 
-    fn publish_manifest(&self, tree: &CapturedTree) -> Result<(), UiArtifactError> {
+    fn publish_manifest(
+        &self,
+        tree: &CapturedTree,
+        checkpoint: &mut impl FnMut(PublicationStep) -> StdResult<()>,
+    ) -> Result<(), UiArtifactError> {
         let destination = self
             .root
             .join("manifests")
@@ -582,14 +601,13 @@ impl UiArtifactStore {
         match fs::symlink_metadata(&destination) {
             Ok(_) => {
                 self.verify_manifest(tree)?;
-                #[cfg(test)]
-                faults::check(faults::Point::ManifestResync)?;
+                checkpoint(PublicationStep::ManifestResync)?;
                 let root = self.validate_store()?;
                 let name = format!("manifests/{}.jsonl", tree.summary.id);
                 Self::open_regular(&root, Path::new(&name), &Self::read_options())?.sync_all()?;
                 return Ok(());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == StdErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         let mut count = ManifestCounter {
@@ -605,7 +623,7 @@ impl UiArtifactStore {
             });
         }
         result?;
-        let mut temporary = tempfile::NamedTempFile::new_in(self.root.join("manifests"))?;
+        let mut temporary = NamedTempFile::new_in(self.root.join("manifests"))?;
         {
             let mut output = BufWriter::with_capacity(64 * 1024, temporary.as_file_mut());
             tree.encode(&mut output)?;
@@ -615,8 +633,7 @@ impl UiArtifactStore {
         temporary
             .persist_noclobber(destination)
             .map_err(|error| error.error)?;
-        #[cfg(test)]
-        faults::check(faults::Point::ManifestInstalled)?;
+        checkpoint(PublicationStep::ManifestInstalled)?;
         Self::sync_directory(&Self::open_directory(&self.root.join("manifests"))?)?;
         Ok(())
     }
@@ -863,7 +880,7 @@ struct ManifestCounter {
     exceeded: bool,
 }
 impl Write for ManifestCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         match self
             .written
             .checked_add(bytes.len())
@@ -875,14 +892,14 @@ impl Write for ManifestCounter {
             }
             None => {
                 self.exceeded = true;
-                Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
+                Err(IoError::new(
+                    StdErrorKind::FileTooLarge,
                     "UI manifest encoded bytes limit",
                 ))
             }
         }
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -909,34 +926,6 @@ impl<R: BufRead> ManifestReader<R> {
             return Err(UiManifestError::Limit("record bytes").into());
         }
         Ok(&self.buffer)
-    }
-}
-
-#[cfg(test)]
-mod faults {
-    use std::{cell::Cell, io};
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Point {
-        ObjectInstalled,
-        ManifestInstalled,
-        ManifestResync,
-        SelectionReplaced,
-    }
-    thread_local! { static NEXT: Cell<Option<Point>> = const { Cell::new(None) }; }
-
-    pub(super) fn inject(point: Point) {
-        NEXT.set(Some(point));
-    }
-
-    pub(super) fn check(point: Point) -> io::Result<()> {
-        if NEXT.get() == Some(point) {
-            NEXT.set(None);
-            return Err(io::Error::other(
-                "injected publication synchronization failure",
-            ));
-        }
-        Ok(())
     }
 }
 

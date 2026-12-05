@@ -1,4 +1,6 @@
 //! Web server module for the NG Gateway application
+use ng_gateway_models::lifecycle::{StartupStage, TaskRole};
+use rustls::ServerConfig;
 #[macro_use]
 mod ingress;
 pub(crate) mod api;
@@ -6,26 +8,48 @@ mod capability;
 mod extractors;
 mod history_cursor;
 mod middleware;
-#[cfg(feature = "phase01-observation")]
 pub mod observation;
 mod rbac;
 mod response;
-#[cfg(feature = "phase01-observation")]
 pub mod snapshot_observation;
 mod static_ui;
 mod streams;
 mod tls;
 
-use crate::response::{error::WebError, WebResult};
+use crate::{
+    api::{
+        boot::{
+            self,
+            action::ActionReads,
+            app::AppReads,
+            app_sub::AppSubReads,
+            branding::BrandingWrites,
+            import::transport::Service,
+            menu::MenuReads,
+            plugin::PluginCatalog,
+            role::{RoleCodePreflight, RoleReads},
+            system::{LoggingAccess, SettingsRead},
+            topology::TopologyReads,
+            user::UserProfileReads,
+        },
+        public::health,
+    },
+    history_cursor::HistoryCursorCodec,
+    ingress::owner::Owner,
+    middleware::lifecycle as middleware_lifecycle,
+    response::{error::WebError, WebResult},
+    streams::Streams,
+    tls::{Error as TlsError, TlsOwner},
+};
 use actix_web::{
     dev::{Server, ServerHandle},
-    middleware::{Compress, Logger, NormalizePath},
+    middleware::{self as actix_web_middleware, Compress, Logger, NormalizePath},
     web::{self, Data},
     App, HttpServer,
 };
 use async_trait::async_trait;
 use ingress::ApiJsonLimits;
-use middleware::cors::middleware;
+use middleware::{cors::middleware, worker_readiness::WorkerReadiness};
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::resource_quota::{
@@ -38,8 +62,10 @@ use ng_gateway_domain::{
     enums::common::EntityType,
     error::{storage::StorageError, NGError, NGResult},
     lifecycle::{
-        ApplicationReadiness, StartupContext, WebAlarm, WebConfiguration, WebControl, WebIdentity,
-        WebInfrastructure, WebManagement, WebNorthward, WebSouthward, WebStartup,
+        installation::RuntimePaths, tasks::ProcessTasks, ApplicationReadiness, DatabaseUse,
+        ProcessInspectionSource, RetirementReport, StartupContext, WebAlarm, WebConfiguration,
+        WebControl, WebIdentity, WebInfrastructure, WebManagement, WebNorthward, WebSouthward,
+        WebStartup,
     },
     ports::{
         action::ActionReader,
@@ -76,15 +102,19 @@ use ng_gateway_domain::{
     DriverRuntimeCmd, NorthwardManager, PermChecker, PluginRuntimeCmd, PointRuntimeCmd,
     SouthwardManager, WebServer,
 };
-use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_runtime::{allocation::Shared, cancellation::Cancellation, supervision::TaskTicket};
 use static_ui::{error::UiFailure, preparation::UiPreparation, UiService};
 use std::{
     error::Error,
-    fmt,
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::{Arc, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::Instant as TimeInstant,
+};
 use tracing::{info, instrument, Instrument};
 
 #[derive(Clone)]
@@ -162,7 +192,8 @@ impl DriverTemplateReads {
 
 /// Management services shared by every HTTP worker.
 pub struct ManagementServices {
-    streams: Arc<streams::Streams>,
+    paths: RuntimePaths,
+    streams: Arc<Streams>,
     permissions: Arc<dyn PermChecker>,
     router_prefix: String,
     driver_commands: Arc<dyn DriverRuntimeCmd>,
@@ -181,15 +212,15 @@ pub struct ManagementServices {
     control_history: Arc<dyn ControlHistoryReader>,
     quota_alarm_reader: Arc<dyn QuotaAlarmReader>,
     quota_alarm_writer: Arc<dyn QuotaAlarmWriter>,
-    app_reads: api::boot::app::AppReads,
-    plugins: api::boot::plugin::PluginCatalog,
+    app_reads: AppReads,
+    plugins: PluginCatalog,
     driver_registrations: Arc<dyn DriverRegistrationStore>,
     configuration_conflicts: Arc<dyn ConfigurationConflicts>,
-    topology: api::boot::topology::TopologyReads,
+    topology: TopologyReads,
     app_queue_reader: Arc<dyn AppQueueReader>,
     quota_changes: QuotaChanges,
     readiness: Shared<dyn ApplicationReadiness>,
-    user_profiles: api::boot::user::UserProfileReads,
+    user_profiles: UserProfileReads,
     capabilities: Arc<dyn Capabilities>,
     engineering: Arc<dyn Engineering>,
     engineering_publication: Arc<dyn EngineeringPublication>,
@@ -200,11 +231,11 @@ pub struct ManagementServices {
     /// Log override leases are owned by the original installed controller.
     scoped_logging: ScopedLogService,
     /// Keyed continuation authority for the lifetime of this Web server.
-    history_cursor: history_cursor::HistoryCursorCodec,
-    native_uploads: Arc<tokio::sync::Semaphore>,
+    history_cursor: HistoryCursorCodec,
+    native_uploads: Arc<Semaphore>,
     native_max_image_bytes: u64,
     /// HTTP upload buffers are admitted before consuming multipart payloads.
-    engineering_uploads: Arc<tokio::sync::Semaphore>,
+    engineering_uploads: Arc<Semaphore>,
     /// A slow multipart stream cannot retain an upload slot indefinitely.
     engineering_upload_timeout_ms: u64,
 }
@@ -258,6 +289,9 @@ impl ManagementServices {
 
 /// NGWebServer handles the web server initialization and management
 pub struct NGWebServer {
+    tasks: ProcessTasks,
+    inspection: Shared<dyn ProcessInspectionSource>,
+    workers: WorkerReadiness,
     settings: Settings,
     startup: StartupContext,
     readiness: Shared<dyn ApplicationReadiness>,
@@ -306,13 +340,13 @@ pub struct NGWebServer {
     quota_changes: QuotaChanges,
     host_logging: Arc<dyn HostLogging>,
     scoped_logging: ScopedLogService,
-    streams: Arc<streams::Streams>,
+    streams: Arc<Streams>,
     server: Mutex<ServerLifecycle>,
-    api: Shared<ingress::owner::Owner>,
-    quota_api: Shared<ingress::owner::Owner>,
+    api: Shared<Owner>,
+    quota_api: Shared<Owner>,
     ui: Option<UiPreparation>,
-    tls: Option<tls::TlsOwner>,
-    template_import: OnceLock<Data<api::boot::import::transport::Service>>,
+    tls: Option<TlsOwner>,
+    template_import: OnceLock<Data<Service>>,
     network_starter: Arc<dyn NetworkStarter>,
     /// Keep the native socket's real close authority after the HTTP factory retires.
     network: Mutex<Option<Arc<dyn NetworkManagement>>>,
@@ -331,13 +365,13 @@ enum ServerLifecycle {
 #[derive(Debug)]
 struct WebShutdownFailure {
     ui: Option<Arc<UiFailure>>,
-    tls: Option<Arc<tls::Error>>,
+    tls: Option<Arc<TlsError>>,
     listener: Option<NGError>,
     streams: Option<NGError>,
 }
 
-impl fmt::Display for WebShutdownFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for WebShutdownFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let mut separated = false;
         if let Some(error) = &self.ui {
             write!(output, "UI preparation drain failed: {error}")?;
@@ -385,18 +419,24 @@ impl Error for WebShutdownFailure {
 /// Retaining the join handle makes repeated or cancelled shutdown waits observable.
 struct ServerOwner {
     handle: ServerHandle,
-    task: Option<tokio::task::JoinHandle<NGResult<()>>>,
-    cancellation: ng_gateway_runtime::cancellation::Cancellation,
+    task: Option<TaskTicket<NGError>>,
+    cancellation: Cancellation,
     failure: Option<Arc<NGError>>,
 }
 
 impl NGWebServer {
+    /// Confirm that each actual HTTP worker can run a challenge on its own executor.
+    pub async fn check_responsive(&self, until: TimeInstant) -> StdResult<()> {
+        self.workers.check(self.settings.web.workers, until).await
+    }
+
     /// Create and configure the HTTP server
     async fn create_server(
         &self,
         ui: Option<Data<UiService>>,
-        tls_config: Option<Arc<rustls::ServerConfig>>,
-    ) -> NGResult<Server> {
+        tls_config: Option<Arc<ServerConfig>>,
+        workers: WorkerReadiness,
+    ) -> NGResult<(Server, usize)> {
         let settings = &self.settings;
         let startup = &self.startup;
         startup.check()?;
@@ -404,7 +444,7 @@ impl NGWebServer {
         self.api.bind_management_policy(json_limits.management)?;
         self.quota_api
             .bind_management_policy(json_limits.management)?;
-        let template_import = Data::new(api::boot::import::transport::Service::new(
+        let template_import = Data::new(Service::new(
             settings.web.template_import,
             self.api.allocation_budget(),
         )?);
@@ -422,22 +462,21 @@ impl NGWebServer {
 
         let addr = format!("{}:{}", settings.web.host, settings.web.port);
         let router_prefix = settings.web.router_prefix.clone();
-        let worker_count = settings.web.get_worker_count();
+        let worker_count = settings.web.workers;
         let cors_config = settings.web.cors.clone();
 
         let ui_enabled = ui.is_some();
 
         let state = Data::new(ManagementServices {
+            paths: self.settings.paths().clone(),
             streams: Arc::clone(&self.streams),
             permissions: Arc::clone(&self.permissions),
             router_prefix: router_prefix.clone(),
-            native_uploads: Arc::new(tokio::sync::Semaphore::new(
+            native_uploads: Arc::new(Semaphore::new(
                 settings.general.native_libraries.max_concurrent_loads,
             )),
             native_max_image_bytes: settings.general.native_libraries.max_image_bytes,
-            engineering_uploads: Arc::new(tokio::sync::Semaphore::new(
-                settings.general.engineering.max_jobs,
-            )),
+            engineering_uploads: Arc::new(Semaphore::new(settings.general.engineering.max_jobs)),
             engineering_upload_timeout_ms: settings.general.engineering.request_timeout_ms,
             driver_commands: Arc::clone(&self.driver_commands),
             southward: Arc::clone(&self.southward),
@@ -455,7 +494,7 @@ impl NGWebServer {
             control_history: Arc::clone(&self.control_history),
             quota_alarm_reader: Arc::clone(&self.quota_alarm_reader),
             quota_alarm_writer: Arc::clone(&self.quota_alarm_writer),
-            plugins: api::boot::plugin::PluginCatalog::new(
+            plugins: PluginCatalog::new(
                 Arc::clone(&self.plugin_reader),
                 Arc::clone(&self.plugin_artifacts),
                 Arc::clone(&self.plugin_registrations),
@@ -463,11 +502,8 @@ impl NGWebServer {
             ),
             driver_registrations: Arc::clone(&self.driver_registrations),
             configuration_conflicts: Arc::clone(&self.configuration_conflicts),
-            topology: api::boot::topology::TopologyReads::new(
-                Arc::clone(&self.topology_reader),
-                self.readiness.clone(),
-            ),
-            app_reads: api::boot::app::AppReads::new(
+            topology: TopologyReads::new(Arc::clone(&self.topology_reader), self.readiness.clone()),
+            app_reads: AppReads::new(
                 Arc::clone(&self.app_reader),
                 Arc::clone(&self.app_reference_reader),
                 self.readiness.clone(),
@@ -475,7 +511,7 @@ impl NGWebServer {
             app_queue_reader: Arc::clone(&self.app_queue_reader),
             quota_changes: self.quota_changes.clone(),
             readiness: self.readiness.clone(),
-            user_profiles: api::boot::user::UserProfileReads::new(
+            user_profiles: UserProfileReads::new(
                 Arc::clone(&self.user_profile_reader),
                 self.readiness.clone(),
             ),
@@ -486,7 +522,7 @@ impl NGWebServer {
             monitor_snapshots: Arc::clone(&self.monitor_snapshots),
             app_subscriptions: Arc::clone(&self.app_subscriptions),
             scoped_logging: self.scoped_logging.clone(),
-            history_cursor: history_cursor::HistoryCursorCodec::generate()?,
+            history_cursor: HistoryCursorCodec::generate()?,
         });
 
         // The same Web native registry retains cold-file/provider initialization through real join.
@@ -496,28 +532,24 @@ impl NGWebServer {
         let status = settings.general.network_status;
         let services = settings.general.network_service.clone();
         let bus = settings.general.network_bus;
-        let initialized =
-            ingress::owner::Owner::startup_native(&self.api, startup.clone(), move |witness, _| {
-                witness
-                    .check()
-                    .map_err(|_| std::io::ErrorKind::Interrupted)?;
-                Ok(network_starter.start_network(NetworkStart {
-                    startup: &witness,
-                    probe: &probe,
-                    status,
-                    services: &services,
-                    bus,
-                }))
-            })
-            .await;
+        let initialized = Owner::startup_native(&self.api, startup.clone(), move |witness, _| {
+            witness.check().map_err(|_| StdErrorKind::Interrupted)?;
+            Ok(network_starter.start_network(NetworkStart {
+                startup: &witness,
+                probe: &probe,
+                status,
+                services: &services,
+                bus,
+            }))
+        })
+        .await;
         startup.check()?;
         let initialized = initialized.map_err(NGError::from)?;
         let network_service: Option<Data<dyn NetworkManagement>> = match initialized {
             Ok(svc) => {
                 // The cold initializer has really joined. Reuse its registry sequentially,
                 // including when the configured native capacity is exactly one.
-                let warmed = match ingress::owner::Owner::startup_input(&self.api, startup.clone())
-                {
+                let warmed = match Owner::startup_input(&self.api, startup.clone()) {
                     Ok(input) => svc.capabilities(input).await,
                     Err(error) => Err(NGError::from(error)),
                 };
@@ -567,11 +599,8 @@ impl NGWebServer {
             reader: Arc::clone(&self.driver_template_reader),
             readiness: readiness.clone(),
         });
-        let settings_read = Data::new(api::boot::system::SettingsRead::new(
-            settings,
-            readiness.clone(),
-        ));
-        let branding = Data::new(api::boot::branding::BrandingWrites::new(
+        let settings_read = Data::new(SettingsRead::new(settings, readiness.clone()));
+        let branding = Data::new(BrandingWrites::new(
             Arc::clone(&self.branding),
             readiness.clone(),
         ));
@@ -579,31 +608,32 @@ impl NGWebServer {
             repository: Arc::clone(&self.branding_reader),
             readiness: readiness.clone(),
         });
-        let menu_reads = Data::new(api::boot::menu::MenuReads::new(
+        let menu_reads = Data::new(MenuReads::new(
             Arc::clone(&self.menu_reader),
             readiness.clone(),
         ));
-        let action_reads = Data::new(api::boot::action::ActionReads::new(
+        let action_reads = Data::new(ActionReads::new(
             Arc::clone(&self.action_reader),
             readiness.clone(),
         ));
-        let app_sub_reads = Data::new(api::boot::app_sub::AppSubReads::new(
+        let app_sub_reads = Data::new(AppSubReads::new(
             Arc::clone(&self.app_sub_reader),
             readiness.clone(),
         ));
-        let role_reads = Data::new(api::boot::role::RoleReads::new(
+        let role_reads = Data::new(RoleReads::new(
             Arc::clone(&self.role_reader),
             readiness.clone(),
         ));
-        let role_codes = Data::new(api::boot::role::RoleCodePreflight::new(
+        let role_codes = Data::new(RoleCodePreflight::new(
             Arc::clone(&self.role_code_conflicts),
             readiness.clone(),
         ));
-        let logging = Data::new(api::boot::system::LoggingAccess::new(
+        let logging = Data::new(LoggingAccess::new(
             Arc::clone(&self.host_logging),
             readiness.clone(),
         ));
         let original = api.allocation_budget().clone();
+        let inspection = self.inspection.clone();
         let mut server = HttpServer::new(move || {
             let mut app = App::new()
                 .app_data(state.clone())
@@ -611,6 +641,7 @@ impl NGWebServer {
                 .app_data(driver_reads.clone())
                 .app_data(driver_templates.clone())
                 .app_data(readiness.clone())
+                .app_data(inspection.clone())
                 .app_data(branding_reads.clone())
                 .app_data(menu_reads.clone())
                 .app_data(action_reads.clone())
@@ -630,15 +661,18 @@ impl NGWebServer {
             let settings_read = settings_read.clone();
             let branding = branding.clone();
             let logging = logging.clone();
-            let mut app = app
+            let app = app
                 .wrap(middleware(&cors_config))
                 .wrap(Logger::default())
                 .wrap(NormalizePath::trim())
-                .wrap(actix_web::middleware::from_fn(
-                    middleware::lifecycle::require_ready,
+                .wrap(workers.clone())
+                .configure(health::configure);
+            let mut products = web::scope("")
+                .wrap(actix_web_middleware::from_fn(
+                    middleware_lifecycle::require_ready,
                 ))
                 .configure(api::configure_public_routes)
-                .service(api::boot::quota_management_scope(
+                .service(boot::quota_management_scope(
                     &router_prefix,
                     quota_api.clone(),
                     json_limits.management,
@@ -647,11 +681,11 @@ impl NGWebServer {
                 .service(
                     web::scope(&router_prefix)
                         .app_data(json_limits.management)
-                        .wrap(actix_web::middleware::from_fn(ingress::bind_output))
+                        .wrap(actix_web_middleware::from_fn(ingress::bind_output))
                         .wrap(Compress::default())
-                        .wrap(actix_web::middleware::from_fn(ingress::capture_arrival))
+                        .wrap(actix_web_middleware::from_fn(ingress::capture_arrival))
                         .configure(move |cfg| {
-                            api::boot::configure_routes(
+                            boot::configure_routes(
                                 cfg,
                                 json_limits,
                                 settings_read,
@@ -662,15 +696,15 @@ impl NGWebServer {
                 );
 
             if ui_enabled {
-                app = app.configure(static_ui::configure_ui_routes);
+                products = products.configure(static_ui::configure_ui_routes);
             }
-
-            app
+            app.service(products)
         })
         .on_connect(move |_, extensions| {
             extensions.insert(original.clone());
         })
         .workers(worker_count)
+        .worker_max_blocking_threads(settings.web.worker_max_blocking_threads)
         .disable_signals();
 
         startup.check()?;
@@ -688,7 +722,15 @@ impl NGWebServer {
             .map_err(|e| NGError::from(format!("Failed to bind HTTP server to {addr}: {e}")))?;
 
         startup.check()?;
-        Ok(server.run())
+        let services = server
+            .addrs()
+            .len()
+            .checked_mul(worker_count)
+            .filter(|count| *count > 0)
+            .ok_or_else(|| {
+                NGError::ConfigurationError("invalid HTTP listener/worker count".into())
+            })?;
+        Ok((server.run(), services))
     }
 }
 
@@ -720,7 +762,10 @@ impl NGWebServer {
         let WebStartup {
             infrastructure:
                 WebInfrastructure {
+                    memory,
+                    tasks,
                     readiness,
+                    inspection,
                     startup,
                     execution,
                     network_starter,
@@ -798,31 +843,31 @@ impl NGWebServer {
             ))
         })?;
         let quota_api =
-            ingress::owner::Owner::new_quota_management(&execution, startup.cancellation.clone())
+            Owner::new_quota_management(&execution, startup.cancellation.clone(), &memory)
                 .map_err(|error| {
-                NGError::ConfigurationError(format!(
-                    "Resource quota management admission preparation failed: {error}"
-                ))
-            })?;
-        let api = ingress::owner::Owner::new(
+                    NGError::ConfigurationError(format!(
+                        "Resource quota management admission preparation failed: {error}"
+                    ))
+                })?;
+        let api = Owner::new(
             execution,
             startup.cancellation.clone(),
             settings.web.max_pending_requests,
-            settings.web.get_worker_count(),
+            settings.web.workers,
         )
         .map_err(|error| {
             NGError::ConfigurationError(format!("HTTP admission preparation failed: {error}"))
         })?;
-        let streams = streams::Streams::new(
+        let streams = Streams::new(
             settings.web.authentication.clone(),
-            std::time::Duration::from_millis(settings.general.shutdown_timeout_ms),
+            Duration::from_millis(settings.general.shutdown_timeout_ms),
         )?;
         let ui = if settings.web.ui.enabled {
-            Some(UiPreparation::new(settings, &startup)?)
+            Some(UiPreparation::new(settings, &startup, &memory)?)
         } else {
             None
         };
-        let tls = tls::TlsOwner::new(&settings.web.tls, &startup)
+        let tls = TlsOwner::new(&settings.web.tls, &startup, &memory)
             .map_err(|error| NGError::StdError(Box::new(error)))?;
         let scoped_logging = ScopedLogService {
             control: scoped_logging,
@@ -830,6 +875,9 @@ impl NGWebServer {
             readiness: readiness.clone(),
         };
         Ok(Arc::new(Self {
+            tasks,
+            inspection,
+            workers: WorkerReadiness::new(api.allocation_budget(), settings.web.workers)?,
             settings: settings.clone(),
             startup,
             readiness,
@@ -923,17 +971,24 @@ impl WebServer for NGWebServer {
             },
             None => None,
         };
-        let server = match self.create_server(ui, tls_config).await {
+        let workers = self.workers.clone();
+        let (server, services) = match self.create_server(ui, tls_config, workers.clone()).await {
             Ok(server) => server,
             Err(error) => {
                 *owner_state = ServerLifecycle::StartFailed;
                 return Err(error);
             }
         };
-        // The exact HTTP task is retained before any following suspension.
-        *owner_state =
-            ServerLifecycle::Running(ServerOwner::new(server, self.startup.cancellation.clone()));
-        Ok(())
+        let owner = match ServerOwner::new(server, self.startup.cancellation.clone(), &self.tasks) {
+            Ok(owner) => owner,
+            Err(error) => {
+                *owner_state = ServerLifecycle::StartFailed;
+                return Err(error);
+            }
+        };
+        *owner_state = ServerLifecycle::Running(owner);
+        drop(owner_state);
+        workers.wait(services, &self.startup).await
     }
 
     fn websocket_quota_source(&self) -> Option<Arc<dyn WebSocketQuotaSource>> {
@@ -946,7 +1001,7 @@ impl WebServer for NGWebServer {
     }
 
     fn web_tls_quota_source(&self) -> Option<Arc<dyn WebTlsQuotaSource>> {
-        self.tls.as_ref().map(tls::TlsOwner::quota_source)
+        self.tls.as_ref().map(TlsOwner::quota_source)
     }
 
     fn web_template_quota_source(&self) -> Option<Arc<dyn WebTemplateQuotaSource>> {
@@ -956,7 +1011,7 @@ impl WebServer for NGWebServer {
     }
 
     #[instrument(name = "web-server-stop", skip_all)]
-    async fn stop(&self, deadline: Instant) -> ng_gateway_domain::lifecycle::RetirementReport {
+    async fn stop(&self, deadline: Instant) -> RetirementReport {
         info!("Stopping web server");
         self.streams.cancel.cancel();
         self.api.begin_stop();
@@ -1008,22 +1063,16 @@ impl WebServer for NGWebServer {
             ))),
         };
         let database_use = match &*lifecycle {
-            _ if !self.api.is_retired() || !self.quota_api.is_retired() => {
-                ng_gateway_domain::lifecycle::DatabaseUse::Unconfirmed
-            }
-            ServerLifecycle::Stopped { failure: None } => {
-                ng_gateway_domain::lifecycle::DatabaseUse::Retired
-            }
+            _ if !self.api.is_retired() || !self.quota_api.is_retired() => DatabaseUse::Unconfirmed,
+            ServerLifecycle::Stopped { failure: None } => DatabaseUse::Retired,
             ServerLifecycle::Stopped {
                 failure: Some(failure),
-            } if failure.listener.is_none() && failure.streams.is_none() => {
-                ng_gateway_domain::lifecycle::DatabaseUse::Retired
-            }
-            _ => ng_gateway_domain::lifecycle::DatabaseUse::Unconfirmed,
+            } if failure.listener.is_none() && failure.streams.is_none() => DatabaseUse::Retired,
+            _ => DatabaseUse::Unconfirmed,
         };
         // Pure UI preparation has no SQL capability. Preserve its original failure
         // while confirming the real HTTP/request and stream owners independently.
-        ng_gateway_domain::lifecycle::RetirementReport {
+        RetirementReport {
             result,
             database_use,
         }
@@ -1035,8 +1084,8 @@ impl ServerLifecycle {
     async fn drain(
         &mut self,
         ui: Option<&UiPreparation>,
-        tls: Option<&tls::TlsOwner>,
-        streams: &streams::Streams,
+        tls: Option<&TlsOwner>,
+        streams: &Streams,
     ) -> NGResult<()> {
         if let Self::Stopped { failure } = self {
             return match failure {
@@ -1099,45 +1148,29 @@ impl ServerLifecycle {
 
 impl ServerOwner {
     /// Observe actual I/O termination and revoke the original process on every exit.
-    fn new(server: Server, cancellation: ng_gateway_runtime::cancellation::Cancellation) -> Self {
+    fn new(server: Server, cancellation: Cancellation, tasks: &ProcessTasks) -> NGResult<Self> {
         let handle = server.handle();
-        let original = cancellation.clone();
-        let exit = cancellation.clone().cancel_on_drop();
-        let task = tokio::spawn(
-            async move {
-                let _exit = exit;
-                match server.await {
-                    Ok(()) if original.is_cancelled() => Ok(()),
-                    Ok(()) => Err(NGError::InvalidStateError(
-                        "HTTP server exited before original process cancellation".into(),
-                    )),
-                    Err(error) => Err(NGError::IoError(error)),
-                }
-            }
-            .in_current_span(),
-        );
-        Self {
+        let task = tasks.resident(TaskRole::HttpServer, StartupStage::WebStart, move || {
+            async move { server.await.map_err(NGError::IoError) }.in_current_span()
+        })?;
+        Ok(Self {
             handle,
             task: Some(task),
             cancellation,
             failure: None,
-        }
+        })
     }
 
     /// Keep the actual task and typed failure through cancelled or repeated drains.
     async fn drain(&mut self) -> NGResult<()> {
-        if self.task.is_some() {
+        if let Some(task) = &self.task {
+            task.expect_stop();
             self.cancellation.cancel();
             self.handle.stop(true).await;
-            if let Some(task) = self.task.as_mut() {
-                let result = task.await;
-                self.task = None;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => self.failure = Some(Arc::new(error)),
-                    Err(error) => self.failure = Some(Arc::new(NGError::JoinError(error))),
-                }
+            if let Err(error) = task.wait().await {
+                self.failure = Some(Arc::new(NGError::StdError(Box::new(error))));
             }
+            self.task = None;
         }
         if let Some(failure) = &self.failure {
             return Err(NGError::StdError(Box::new(Arc::clone(failure))));

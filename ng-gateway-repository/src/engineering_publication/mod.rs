@@ -3,12 +3,17 @@
 use crate::{
     channel_configuration::{ChannelConfigurationRepository, ConfigurationError},
     configuration_change::{load_channels, ChannelTopology},
-    persistence::{channel, channel_configuration, device},
+    persistence::{
+        channel::{Column as ChannelColumn, Entity},
+        channel_configuration::{self, Column},
+        device::{Column as DeviceColumn, Entity as DeviceEntity},
+    },
+    writer::SqliteWriter,
 };
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
-    authentication::AuthenticatedPrincipal,
+    authentication::SessionProof,
     domain::{
         configuration::ConfigurationRevision,
         control::ControlCapacity,
@@ -19,8 +24,11 @@ use ng_gateway_domain::{
         ied_contract::{CapturedContract, CapturedDeclarations},
     },
     error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
-    ports::engineering_publication::{
-        EngineeringPublicationReader, PublicationRuntime, PublicationSnapshot,
+    ports::{
+        engineering::EngineeringOutput,
+        engineering_publication::{
+            EngineeringPublicationReader, PublicationRuntime, PublicationSnapshot,
+        },
     },
     settings::{EngineeringPublicationQuotaLimits, EngineeringSettings},
 };
@@ -33,36 +41,36 @@ use sea_orm::{
     sea_query::{Expr, ExprTrait, Query, SelectStatement},
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
     DeriveIden, EntityName, EntityTrait, QueryFilter, QueryResult, QuerySelect, QueryTrait,
-    Statement,
+    Statement, Value,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// The receiving domain and immutable proposal already admitted by the Core worker.
-pub struct PublicationWrite<'a> {
+pub struct PublicationWrite {
     /// Canonical publication request.
-    pub request: &'a PublicationRequest,
+    pub request: PublicationRequest,
     /// Compiled host mapping reviewed before publication.
-    pub mapping: &'a PublicationMapping,
+    pub mapping: EngineeringOutput<PublicationMapping>,
     /// Exact loaded artifact checked before handing off the proposal.
-    pub identity: &'a DriverArtifactIdentity,
+    pub identity: DriverArtifactIdentity,
     /// Digest compared against the writer snapshot.
     pub preview_digest: AssetDigest,
     /// Snapshot and materialization limits captured during review.
-    pub settings: &'a EngineeringSettings,
+    pub settings: EngineeringSettings,
     /// Original request serialization retained for audit.
-    pub request_json: &'a str,
+    pub request_json: String,
     /// Authorized actor text persisted in the publication.
-    pub published_by: &'a str,
+    pub published_by: String,
     /// Current session and revision witness to revalidate under the writer.
-    pub authorization: Option<&'a (AuthenticatedPrincipal, i64)>,
+    pub authorization: (SessionProof, i64),
     /// Original channels against which the writer fences physical control.
-    pub old_channels: &'a BTreeSet<i32>,
+    pub old_channels: BTreeSet<i32>,
     /// Original durable count and byte admission.
-    pub publication_limits: &'a EngineeringPublicationQuotaLimits,
+    pub publication_limits: EngineeringPublicationQuotaLimits,
     /// Original control and audit quota.
-    pub control_capacity: &'a ControlCapacity,
+    pub control_capacity: ControlCapacity,
     /// Original request domain for writer arguments and typed error causes.
-    pub receiving: &'a Shared<DataLease>,
+    pub receiving: Shared<DataLease>,
 }
 
 /// Publication review and the complete single database writer use case.
@@ -86,7 +94,7 @@ pub trait EngineeringPublicationStore: EngineeringPublicationReader {
     /// Advance configuration, authority, immutable evidence and durable charge together.
     async fn commit(
         &self,
-        input: PublicationWrite<'_>,
+        input: PublicationWrite,
         runtime: &mut dyn PublicationRuntime,
     ) -> NGResult<EngineeringPublicationRecord>;
 }
@@ -125,16 +133,10 @@ fn current_publications() -> SelectStatement {
         .inner_join(
             channel_configuration::Entity.table_ref(),
             Expr::col((PublicationColumn::Table, PublicationColumn::ChannelId))
-                .equals((
-                    channel_configuration::Entity,
-                    channel_configuration::Column::ChannelId,
-                ))
+                .equals((channel_configuration::Entity, Column::ChannelId))
                 .and(
                     Expr::col((PublicationColumn::Table, PublicationColumn::DesiredRevision))
-                        .equals((
-                            channel_configuration::Entity,
-                            channel_configuration::Column::DesiredRevision,
-                        )),
+                        .equals((channel_configuration::Entity, Column::DesiredRevision)),
                 ),
         );
     select
@@ -164,25 +166,18 @@ impl PublicationSql {
         revision: ConfigurationRevision,
         maximum_bytes: usize,
     ) -> NGResult<CapturedDeclarations> {
-        let result = channel_configuration::Entity::update_many()
-            // A matching self-assignment acquires SQLite's writer lock without advancing the revision.
-            .col_expr(
-                channel_configuration::Column::DesiredRevision,
-                Expr::col(channel_configuration::Column::DesiredRevision),
-            )
-            .filter(channel_configuration::Column::ChannelId.eq(channel_id))
-            .filter(channel_configuration::Column::DesiredRevision.eq(i64::from(revision)))
-            .exec(transaction)
+        // The first read fixes this transaction's SQLite snapshot. Final source
+        // registration repeats the same comparison inside the actual writer.
+        let actual = ChannelConfigurationRepository::get(transaction, channel_id)
             .await
-            .map_err(StorageError::database)?;
-        if result.rows_affected != 1 {
-            let actual = ChannelConfigurationRepository::get(transaction, channel_id)
-                .await
-                .map_err(|error| match error {
-                    ConfigurationError::Database(source) => StorageError::database(source).into(),
-                    other => NGError::ConfigurationError(other.to_string()),
-                })?
-                .ok_or(ng_gateway_domain::error::engineering::EngineeringError::NotFound)?;
+            .map_err(|error| match error {
+                ConfigurationError::Database(source) => {
+                    NGError::from(StorageError::database(source))
+                }
+                other => NGError::ConfigurationError(other.to_string()),
+            })?
+            .ok_or(EngineeringError::NotFound)?;
+        if actual.desired_revision != i64::from(revision) {
             return Err(NGError::ConfigurationConflict(format!("capture channel {channel_id} desired revision changed: expected {revision}, actual {}", actual.desired_revision_value().map_err(StorageError::database)?)));
         }
         let declarations = match contract_in(
@@ -246,12 +241,12 @@ impl PublicationSql {
         name: &str,
         retained_id: Option<i32>,
     ) -> NGResult<()> {
-        let existing = channel::Entity::find()
+        let existing = Entity::find()
             .select_only()
-            .column(channel::Column::Id)
-            .filter(channel::Column::Name.eq(name))
+            .column(ChannelColumn::Id)
+            .filter(ChannelColumn::Name.eq(name))
             .apply_if(retained_id, |select, id| {
-                select.filter(channel::Column::Id.ne(id))
+                select.filter(ChannelColumn::Id.ne(id))
             })
             .into_tuple::<i32>()
             .one(db)
@@ -272,13 +267,13 @@ impl PublicationSql {
         retained_channel: Option<i32>,
     ) -> NGResult<()> {
         for chunk in names.chunks(512) {
-            let existing = device::Entity::find()
+            let existing = DeviceEntity::find()
                 .select_only()
-                .column(device::Column::DeviceName)
+                .column(DeviceColumn::DeviceName)
                 .apply_if(retained_channel, |select, id| {
-                    select.filter(device::Column::ChannelId.ne(id))
+                    select.filter(DeviceColumn::ChannelId.ne(id))
                 })
-                .filter(device::Column::DeviceName.is_in(chunk.iter().copied()))
+                .filter(DeviceColumn::DeviceName.is_in(chunk.iter().copied()))
                 .into_tuple::<String>()
                 .one(db)
                 .await
@@ -369,11 +364,12 @@ impl PublicationSql {
 /// The installed pool used for bounded views; writer queries retain their transaction.
 pub(crate) struct SqlitePublicationStore {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl SqlitePublicationStore {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 }
 
@@ -525,12 +521,12 @@ fn record(row: &QueryResult) -> NGResult<EngineeringPublicationRecord> {
             .try_get("", "published_by")
             .map_err(StorageError::database)?,
         created_at: row
-            .try_get::<chrono::DateTime<Utc>>("", "created_at")
+            .try_get::<DateTime<Utc>>("", "created_at")
             .map_err(StorageError::database)?,
     })
 }
 
-fn statement(sql: &str, values: Vec<sea_orm::Value>) -> Statement {
+fn statement(sql: &str, values: Vec<Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Sqlite, sql, values)
 }
 fn invalid(message: &str) -> NGError {

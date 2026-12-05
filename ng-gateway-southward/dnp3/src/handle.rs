@@ -12,11 +12,14 @@ use super::types::{
     Dnp3Parameter, Dnp3Point, Dnp3PointGroup,
 };
 use crate::{
-    control::{classify_command, classify_command_error, classify_task_error, Dnp3ControlGate},
+    control::{
+        self, classify_command, classify_command_error, classify_task_error, Dnp3ControlGate,
+    },
     points::Points,
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
+use chrono::Utc;
 use dnp3::{
     app::control::{
         CommandStatus, ControlCode as Dnp3ControlCode, Group12Var1, Group41Var1, Group41Var2,
@@ -24,10 +27,13 @@ use dnp3::{
     },
     master::{control::ControlOptions, AssociationHandle, CommandBuilder, CommandSupport as _},
 };
-use ng_gateway_models::value::{data_type::DataType, NGValue, NGValueCastError};
+use ng_gateway_models::{
+    control::binding::{ControlBinding, PhysicalAuthorityId},
+    value::{data_type::DataType, NGValue, NGValueCastError},
+};
 use ng_gateway_sdk::{
-    collection::output::CollectionOutput,
-    control::{ControlContext, ControlOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
     southward::{
@@ -255,17 +261,17 @@ impl Dnp3Handle {
 impl SouthwardHandle for Dnp3Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
-        crate::control::resolve(self.inner.config.remote_addr, authority_id, request)
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        control::resolve(self.inner.config.remote_addr, authority_id, request)
     }
 
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         CollectionOutput::new(
             &context,
             items
@@ -273,7 +279,7 @@ impl SouthwardHandle for Dnp3Handle {
                 .map(|(device, _)| (device.id(), device.device_name())),
             0,
         )?
-        .finish(chrono::Utc::now())
+        .finish(Utc::now())
     }
 
     async fn execute_action(
@@ -294,7 +300,7 @@ impl SouthwardHandle for Dnp3Handle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Action {
+            ControlBindingRequest::Action {
                 device: device.as_ref(),
                 action: action.as_ref(),
                 parameters: &parameters,
@@ -380,7 +386,7 @@ impl SouthwardHandle for Dnp3Handle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Point {
+            ControlBindingRequest::Point {
                 device: device.as_ref(),
                 point: point.as_ref(),
                 value,

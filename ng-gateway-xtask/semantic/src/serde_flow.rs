@@ -1,10 +1,11 @@
 //! Trace actual JSON values without treating unrelated Serde calls as a round trip.
 
 use crate::{Definition, Span};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result as AnyhowResult};
+use ast::{Attr, CallExpr, Expr, FieldList, Fn, LetStmt, MacroCall, Pat, PathExpr};
 use ra_ap_hir::{
-    db::HirDatabase, Adt, AsAssocItem, Crate, Function, HirDisplay, Local, PathResolution,
-    Semantics, Type,
+    db::HirDatabase, Adt, AsAssocItem, Crate, Function, HirDisplay, Local, ModuleDef,
+    PathResolution, Semantics, Type,
 };
 use ra_ap_syntax::{
     ast::{self, HasArgList, HasAttrs},
@@ -62,7 +63,7 @@ struct Codec {
 }
 
 struct Trace<'db> {
-    call: ast::CallExpr,
+    call: CallExpr,
     uses: HashMap<Local<'db>, Span>,
 }
 
@@ -75,10 +76,10 @@ struct RecordProof {
 
 impl Facts {
     pub(super) fn inspect<'db, DB: HirDatabase>(
-        function: &ast::Fn,
+        function: &Fn,
         semantic: &Semantics<'db, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let database = semantic.db;
         let definition = semantic
             .to_fn_def(function)
@@ -95,14 +96,14 @@ impl Facts {
         let bindings: HashMap<_, _> = body
             .syntax()
             .descendants()
-            .filter_map(ast::LetStmt::cast)
+            .filter_map(LetStmt::cast)
             .filter_map(|statement| immutable_binding(statement, semantic))
             .collect();
         let opaque_macros = body
             .syntax()
             .descendants()
-            .any(|node| ast::MacroCall::can_cast(node.kind()));
-        for call in body.syntax().descendants().filter_map(ast::CallExpr::cast) {
+            .any(|node| MacroCall::can_cast(node.kind()));
+        for call in body.syntax().descendants().filter_map(CallExpr::cast) {
             let Some(Codec {
                 operation: Operation::Decode(representation),
                 definition: decoder,
@@ -141,7 +142,7 @@ impl Facts {
                 .strip_references();
             let decoder_span = call.syntax().text_range().into();
             let result = semantic
-                .type_of_expr(&ast::Expr::CallExpr(call))
+                .type_of_expr(&Expr::CallExpr(call))
                 .context("Serde decoder result type is unresolved")?;
             let (result_type, args) = result
                 .original
@@ -159,7 +160,7 @@ impl Facts {
             } else {
                 body.syntax()
                     .descendants()
-                    .filter_map(ast::PathExpr::cast)
+                    .filter_map(PathExpr::cast)
                     .filter(|path| {
                         path_local(path, semantic)
                             .and_then(|local| used.get(&local))
@@ -189,11 +190,7 @@ impl Facts {
     }
 }
 
-fn ensure_result(
-    definition: ra_ap_hir::ModuleDef,
-    database: &dyn HirDatabase,
-    vfs: &Vfs,
-) -> Result<()> {
+fn ensure_result(definition: ModuleDef, database: &dyn HirDatabase, vfs: &Vfs) -> AnyhowResult<()> {
     let origin = definition
         .module(database)
         .map(|module| module.krate(database).origin(database));
@@ -206,15 +203,15 @@ fn ensure_result(
 }
 
 fn codec<DB: HirDatabase>(
-    mut call: ast::CallExpr,
+    mut call: CallExpr,
     owner: Crate,
     semantic: &Semantics<'_, DB>,
     vfs: &Vfs,
-) -> Result<Option<Codec>> {
+) -> AnyhowResult<Option<Codec>> {
     let database = semantic.db;
     let mut helpers = Vec::new();
     loop {
-        let Some(callee @ ast::Expr::PathExpr(_)) = call.expr() else {
+        let Some(callee @ Expr::PathExpr(_)) = call.expr() else {
             return Ok(None);
         };
         let Some(function) = semantic
@@ -264,7 +261,7 @@ fn codec<DB: HirDatabase>(
 fn forwarded_input<DB: HirDatabase>(
     definition: Function,
     semantic: &Semantics<'_, DB>,
-) -> Option<ast::CallExpr> {
+) -> Option<CallExpr> {
     if definition.as_assoc_item(semantic.db).is_some() {
         return None;
     }
@@ -278,7 +275,7 @@ fn forwarded_input<DB: HirDatabase>(
     }
     let parameters = source.value.param_list()?;
     let mut parameters = parameters.params();
-    let ast::Pat::IdentPat(parameter) = parameters.next()?.pat()? else {
+    let Pat::IdentPat(parameter) = parameters.next()?.pat()? else {
         return None;
     };
     if parameters.next().is_some()
@@ -292,27 +289,27 @@ fn forwarded_input<DB: HirDatabase>(
     if body.statements().next().is_some() {
         return None;
     }
-    let ast::Expr::CallExpr(call) = body.tail_expr()? else {
+    let Expr::CallExpr(call) = body.tail_expr()? else {
         return None;
     };
     let arguments = call.arg_list()?;
     let mut arguments = arguments.args();
-    let ast::Expr::PathExpr(input) = arguments.next()? else {
+    let Expr::PathExpr(input) = arguments.next()? else {
         return None;
     };
     (arguments.next().is_none()
         && semantic.to_def(&parameter)? == path_local(&input, semantic)?
         && !semantic
-            .type_of_expr(&ast::Expr::PathExpr(input))?
+            .type_of_expr(&Expr::PathExpr(input))?
             .has_adjustment())
     .then_some(call)
 }
 
 fn immutable_binding<'db, DB: HirDatabase>(
-    statement: ast::LetStmt,
+    statement: LetStmt,
     semantic: &Semantics<'db, DB>,
-) -> Option<(Local<'db>, ast::Expr)> {
-    let ast::Pat::IdentPat(binding) = statement.pat()? else {
+) -> Option<(Local<'db>, Expr)> {
+    let Pat::IdentPat(binding) = statement.pat()? else {
         return None;
     };
     if binding.mut_token().is_some()
@@ -326,7 +323,7 @@ fn immutable_binding<'db, DB: HirDatabase>(
 }
 
 fn path_local<'db, DB: HirDatabase>(
-    path: &ast::PathExpr,
+    path: &PathExpr,
     semantic: &Semantics<'db, DB>,
 ) -> Option<Local<'db>> {
     match semantic.resolve_path(&path.path()?) {
@@ -336,18 +333,18 @@ fn path_local<'db, DB: HirDatabase>(
 }
 
 fn trace<'db, DB: HirDatabase>(
-    mut expr: ast::Expr,
-    bindings: &HashMap<Local<'db>, ast::Expr>,
+    mut expr: Expr,
+    bindings: &HashMap<Local<'db>, Expr>,
     semantic: &Semantics<'db, DB>,
 ) -> Option<Trace<'db>> {
     let mut uses = HashMap::new();
     loop {
         expr = match expr {
-            ast::Expr::CallExpr(call) => return Some(Trace { call, uses }),
-            ast::Expr::TryExpr(result) => result.expr()?,
-            ast::Expr::ParenExpr(parenthesized) => parenthesized.expr()?,
-            ast::Expr::RefExpr(reference) if reference.mut_token().is_none() => reference.expr()?,
-            ast::Expr::PathExpr(path) => {
+            Expr::CallExpr(call) => return Some(Trace { call, uses }),
+            Expr::TryExpr(result) => result.expr()?,
+            Expr::ParenExpr(parenthesized) => parenthesized.expr()?,
+            Expr::RefExpr(reference) if reference.mut_token().is_none() => reference.expr()?,
+            Expr::PathExpr(path) => {
                 let local = path_local(&path, semantic)?;
                 if uses
                     .insert(local, path.syntax().text_range().into())
@@ -367,7 +364,7 @@ impl RecordProof {
         payload: &Type<'db>,
         semantic: &Semantics<'db, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let database = semantic.db;
         let Some((Adt::Struct(structure), arguments)) = payload.as_adt_with_args() else {
             return Ok(Self::default());
@@ -377,12 +374,7 @@ impl RecordProof {
         };
         let mut proof = Self::default();
         let mut other_attributes = false;
-        for attribute in source
-            .value
-            .syntax()
-            .descendants()
-            .filter_map(ast::Attr::cast)
-        {
+        for attribute in source.value.syntax().descendants().filter_map(Attr::cast) {
             let Some(meta) = attribute.meta() else {
                 other_attributes = true;
                 continue;
@@ -420,7 +412,7 @@ impl RecordProof {
             && arguments.is_empty()
             && matches!(
                 source.value.field_list(),
-                Some(ast::FieldList::RecordFieldList(_))
+                Some(FieldList::RecordFieldList(_))
             )
             && !proof.type_has_serde_attributes
             && !other_attributes

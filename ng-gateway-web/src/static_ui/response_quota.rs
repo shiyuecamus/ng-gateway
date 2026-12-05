@@ -1,5 +1,6 @@
 //! Count only the existing static response decisions.
 
+use chrono::Utc;
 use ng_gateway_domain::{
     domain::resource_quota::{web_ui_response::WebUiResponseQuotaSnapshot, QuotaAmount},
     settings::WebUiLimits,
@@ -57,7 +58,7 @@ impl ResponseQuota {
         WebUiResponseQuotaSnapshot {
             owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting,
             min_asset_request_path_bytes: min_asset_request_path_bytes.into(),
             max_request_path_bytes: limits.max_request_path_bytes.into(),

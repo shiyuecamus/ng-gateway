@@ -10,10 +10,13 @@ use ng_gateway_runtime::{
 };
 use sea_orm::{
     sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Sqlite},
-    ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction, DbErr,
-    QueryResult, RuntimeErr,
+    DatabaseTransaction, DbErr, QueryResult, RuntimeErr,
 };
-use std::{fmt, mem::size_of};
+use sqlx::Error as SqlxError;
+use std::{
+    fmt::{self, Arguments as FmtArguments, Result as FmtResult, Write},
+    mem::size_of,
+};
 
 /// Trusted literal SQL or an already-admitted original ORM statement.
 /// Owned SQL transfers to the actual native argument token before callback submission.
@@ -28,16 +31,6 @@ impl AsRef<str> for AuditSql {
             Self::Owned(value) => value,
         }
     }
-}
-
-/// Native insert completion data; no transaction or replay policy is inferred from it.
-pub(crate) struct InsertCompletion {
-    /// Complete original RETURNING row, if that legal graph selects one.
-    pub(crate) row: Option<QueryResult>,
-    /// SQLite's original affected row count.
-    pub(crate) affected: u64,
-    /// Original SQLite native row id, before SeaORM's checked i32 conversion.
-    pub(crate) last_id: i64,
 }
 
 /// Owned audit bindings retain their own receipt through the actual native consumer.
@@ -80,7 +73,7 @@ impl AuditArguments {
         text.push_str(value);
         self.arguments
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(execution)?;
         Ok(())
     }
@@ -95,20 +88,20 @@ impl AuditArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.arguments
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(execution)?;
         Ok(())
     }
 
     /// Format a fixed domain identifier or enum after exact counting, without an interim String.
-    pub(crate) fn display(&mut self, value: fmt::Arguments<'_>) -> Result<(), ControlError> {
+    pub(crate) fn display(&mut self, value: FmtArguments<'_>) -> Result<(), ControlError> {
         let text = self
             .owner
             .format(value)
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.arguments
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(execution)?;
         Ok(())
     }
@@ -120,7 +113,7 @@ impl AuditArguments {
             None => {
                 self.arguments
                     .add(Option::<String>::None)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(execution)?;
                 Ok(())
             }
@@ -134,7 +127,7 @@ impl AuditArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.arguments
             .add(value)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(execution)?;
         Ok(())
     }
@@ -146,7 +139,7 @@ impl AuditArguments {
             None => {
                 self.arguments
                     .add(Option::<i32>::None)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(execution)?;
                 Ok(())
             }
@@ -160,7 +153,7 @@ impl AuditArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.arguments
             .add(value)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(execution)?;
         Ok(())
     }
@@ -172,7 +165,7 @@ impl AuditArguments {
             None => {
                 self.arguments
                     .add(Option::<i64>::None)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(execution)?;
                 Ok(())
             }
@@ -281,95 +274,6 @@ impl AuditArguments {
         Ok(row)
     }
 
-    /// Run the original pooled insert without introducing a writer transaction or rollback.
-    pub(crate) async fn insert_owned(
-        self,
-        db: &DatabaseConnection,
-        sql: BackingOwner<String, ByteLease>,
-        returning: bool,
-    ) -> Result<InsertCompletion, ControlError> {
-        if !matches!(
-            &db.inner,
-            DatabaseConnectionType::SqlxSqlitePoolConnection(_)
-        ) {
-            return Err(DbErr::BackendNotSupported {
-                db: "non-SQLite",
-                ctx: "received Driver insert",
-            }
-            .into());
-        }
-        let sql = sql
-            .transfer(&self.owner)
-            .map_err(|_| ControlError::ReceivingCapacity)?;
-        let mut connection = db
-            .get_sqlite_connection_pool()
-            .acquire()
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-                sqlx::Error::PoolClosed => {
-                    DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed)
-                }
-                other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
-            })?;
-        let Self {
-            arguments,
-            owner,
-            receiving,
-        } = self;
-        let mut first_error = None;
-        let mut completions = 0usize;
-        let mut result = InsertCompletion {
-            row: None,
-            affected: 0,
-            last_id: 0,
-        };
-        {
-            let mut stream = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
-                sqlx::AssertSqlSafe(sql.as_str()),
-                arguments,
-            ));
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(Either::Right(row))
-                        if returning && result.row.is_none() && first_error.is_none() =>
-                    {
-                        result.row = Some(row.into())
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(done)) => {
-                        completions = completions.saturating_add(1);
-                        result.affected = done.rows_affected();
-                        result.last_id = done.last_insert_rowid();
-                    }
-                    Err(error) if first_error.is_none() => {
-                        first_error = Some(if returning {
-                            DbErr::Query(RuntimeErr::SqlxError(error.into()))
-                        } else {
-                            execution(error)
-                        })
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        drop(owner);
-        if let Some(error) = first_error {
-            return Err(error.into());
-        }
-        if completions != 1 {
-            return Err(DbErr::Query(RuntimeErr::Internal(
-                receiving
-                    .format(format_args!(
-                        "Driver insert did not produce exactly one native completion"
-                    ))
-                    .map_err(|_| ControlError::ReceivingCapacity)?,
-            ))
-            .into());
-        }
-        Ok(result)
-    }
-
     /// Receive every native row on the same writer and drain the original query through EOF.
     /// The array owns its original-domain storage; each SQLite row keeps its native data owner.
     pub(crate) async fn all(
@@ -449,15 +353,15 @@ impl AuditArguments {
         let text = self.timestamp_text(value)?;
         self.arguments
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(execution)?;
         Ok(())
     }
 
     fn timestamp_text(&self, value: DateTime<Utc>) -> Result<String, ControlError> {
         struct Length(usize);
-        impl fmt::Write for Length {
-            fn write_str(&mut self, value: &str) -> fmt::Result {
+        impl Write for Length {
+            fn write_str(&mut self, value: &str) -> FmtResult {
                 self.0 = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
                 Ok(())
             }
@@ -560,7 +464,7 @@ impl AuditArguments {
     }
 }
 
-fn execution(error: sqlx::Error) -> DbErr {
+fn execution(error: SqlxError) -> DbErr {
     DbErr::Exec(RuntimeErr::SqlxError(error.into()))
 }
 
@@ -569,10 +473,11 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
     use ng_gateway_runtime::admission::ByteBudget;
+    use std::error::Error as StdError;
 
     #[test]
     fn timestamp_bytes_match_original_rfc3339_for_calendar_and_fraction_edges(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let receipt = Shared::try_new(&original, || {
             DataLease::from(ByteLease::new(original.clone()))

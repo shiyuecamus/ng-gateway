@@ -10,7 +10,10 @@ use ng_gateway_domain::{
     error::engineering::EngineeringError,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
-use ng_proto_iec61850::engineering::{DataNode, Model, NodeKind, Server};
+use ng_proto_iec61850::{
+    engineering::{DataNode, Model, NodeKind, Server},
+    mms::report::rcb::Kind,
+};
 use std::{mem::size_of, ops::Range};
 
 /// Complete traversal input is validated before creating any public node page.
@@ -226,12 +229,8 @@ impl<'a> Browser<'a> {
                             name: budget.text(&report.name)?,
                             declaration: BrowseDeclaration::ReportControl {
                                 report_kind: match report.kind {
-                                    ng_proto_iec61850::mms::report::rcb::Kind::Buffered => {
-                                        ReportKind::Buffered
-                                    }
-                                    ng_proto_iec61850::mms::report::rcb::Kind::Unbuffered => {
-                                        ReportKind::Unbuffered
-                                    }
+                                    Kind::Buffered => ReportKind::Buffered,
+                                    Kind::Unbuffered => ReportKind::Unbuffered,
                                 },
                                 report_id: report
                                     .report_id

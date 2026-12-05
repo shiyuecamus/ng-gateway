@@ -1,25 +1,41 @@
 use ng_gateway_models::{
     change::{NullablePatch, Patch},
-    query::PageWindow,
+    query::{PageWindow, PageWindowError},
 };
 use serde::{Deserialize, Serialize};
-use validator::Validate;
 
-/// Device node within a channel device tree
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceTreeNode {
-    pub id: i32,
-    pub name: String,
+/// One ordered directory level. The cursor excludes the last observed primary key.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceDirectoryQuery {
+    /// None selects channels. A channel ID selects only its devices.
+    pub channel_id: Option<i32>,
+    /// Last observed ID in this level.
+    pub after_id: Option<i32>,
+    page_size: u32,
 }
 
-/// Channel with its devices for selection trees
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelDeviceTree {
-    pub id: i32,
-    pub name: String,
-    pub devices: Vec<DeviceTreeNode>,
+impl DeviceDirectoryQuery {
+    /// Validate the physical fetch bound for every caller.
+    pub fn new(
+        channel_id: Option<i32>,
+        after_id: Option<i32>,
+        page_size: Option<u16>,
+    ) -> Result<Self, PageWindowError> {
+        let window = match page_size {
+            Some(size) => PageWindow::new(1, i128::from(size))?,
+            None => PageWindow::default(),
+        };
+        Ok(Self {
+            channel_id,
+            after_id,
+            page_size: window.page_size(),
+        })
+    }
+
+    /// At most one additional row determines whether another page exists.
+    pub fn page_size(self) -> u32 {
+        self.page_size
+    }
 }
 
 /// Validated northward subscription query.
@@ -31,7 +47,7 @@ pub struct AppSubPageQuery {
 }
 
 /// Northward subscription information used for read-only responses
-#[derive(Debug, Serialize, Clone, Deserialize)]
+#[derive(Debug, Serialize, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSubInfo {
     pub id: i32,
@@ -42,8 +58,7 @@ pub struct AppSubInfo {
 }
 
 /// New northward subscription for insertion
-#[derive(Clone, Debug, PartialEq, Validate, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NewAppSub {
     pub app_id: i32,
     pub all_devices: bool,
@@ -62,6 +77,49 @@ pub struct AppSubUpdate {
     pub device_ids: NullablePatch<Vec<i32>>,
     /// Change the signed delivery priority.
     pub priority: Patch<i16>,
+}
+
+/// Application revision and enablement used when preparing subscription routing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubscriptionApp {
+    pub id: i32,
+    pub desired_revision: i64,
+    pub disabled: bool,
+}
+
+/// Consistent short-read preimage used for routing preparation and transactional comparison.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SubscriptionPreimage {
+    pub app: SubscriptionApp,
+    pub row: AppSubInfo,
+}
+
+impl SubscriptionPreimage {
+    /// Borrow the original ordered IDs without allocating another routing input.
+    pub fn selection(&self) -> AppSubSelection<'_> {
+        AppSubSelection {
+            app_id: self.app.id,
+            app_disabled: self.app.disabled,
+            all_devices: self.row.all_devices,
+            device_ids: self.row.device_ids.as_deref(),
+            priority: self.row.priority,
+        }
+    }
+}
+
+/// Only these mutations can be handed to the installed subscription writer.
+pub enum SubscriptionChange {
+    Create {
+        input: NewAppSub,
+        expected: SubscriptionApp,
+    },
+    Update {
+        patch: AppSubUpdate,
+        expected: SubscriptionPreimage,
+    },
+    Delete {
+        id: i32,
+    },
 }
 
 /// The subscription selection used to prepare routing for a committed update.

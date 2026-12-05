@@ -1,5 +1,5 @@
 //! A direct once-ready process announcement needs no asynchronous event bus.
-use colored::Colorize;
+use colored::{control, Colorize};
 use ng_gateway_domain::error::NGResult;
 use std::io::{self, Write};
 use sys_locale::get_locale;
@@ -45,7 +45,7 @@ impl Translations {
 }
 
 pub(crate) fn announce_ready() -> NGResult<()> {
-    colored::control::set_override(true);
+    control::set_override(true);
 
     let (version, repo) = (env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_REPOSITORY"));
 

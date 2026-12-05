@@ -12,13 +12,27 @@ use tokio::sync::Notify;
 pub struct SouthwardDataBus {
     notify: Notify,
     next_configuration: AtomicU64,
+    publication_wakes: AtomicU64,
     lifecycle_dirty: AtomicBool,
 }
 
 impl SouthwardDataBus {
     /// Coalesce concurrent notifications into one pending wake.
     pub fn notify(&self) {
+        // Count publications, including coalesced quality/lifecycle notifications. The
+        // terminal sentinel makes an unrepresentable watermark explicit at retirement.
+        let _ =
+            self.publication_wakes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    (current < i64::MAX as u64).then(|| current + 1)
+                });
         self.notify.notify_one();
+    }
+
+    /// The final sample is read after real producer joins. It counts publication notifications,
+    /// not MQTT acknowledgements or individual point values.
+    pub(crate) fn publication_wakes(&self) -> u64 {
+        self.publication_wakes.load(Ordering::Relaxed)
     }
 
     /// Await a change, then rescan authoritative state.

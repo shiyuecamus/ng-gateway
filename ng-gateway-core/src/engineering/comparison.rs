@@ -14,10 +14,17 @@ use ng_gateway_domain::{
     error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::{CapturedDeclarationProvenance, DeclarationSource};
-use ng_proto_iec61850::engineering::{
-    comparison::{Comparison, Error, Evidence, Input, Limit, Limits, Reason, Status},
-    DataNode, FunctionalConstraint, Model, NodeKind, ReportControl, ValueKind,
+use ng_gateway_sdk::{
+    engineering::{CapturedDeclarationProvenance, DeclarationSource},
+    error::DriverError,
+};
+use ng_proto_iec61850::{
+    engineering::{
+        comparison::{Comparison, Error, Evidence, Finding, Input, Limit, Limits, Reason, Status},
+        mapping::Rules,
+        DataNode, FunctionalConstraint, Model, NodeKind, ReportControl, ValueKind,
+    },
+    mms::report::rcb::Kind,
 };
 use std::{collections::BTreeSet, mem::size_of};
 
@@ -179,10 +186,7 @@ impl<'a> Comparer<'a> {
         checkpoint().map_err(Self::checkpoint_error)?;
         let domain_count = request.domains.len();
         let selection_bytes = domain_count
-            .checked_mul(
-                size_of::<&str>()
-                    + size_of::<Option<ng_proto_iec61850::engineering::mapping::Rules>>(),
-            )
+            .checked_mul(size_of::<&str>() + size_of::<Option<Rules>>())
             .ok_or_else(|| self.refuse(ComparisonRefusal::ScratchBytes))?;
         let mut remaining_bytes = self.remaining(
             self.settings.max_comparison_bytes,
@@ -209,7 +213,7 @@ impl<'a> Comparer<'a> {
                 checkpoint: &mut || {
                     checkpoint().map_err(|error| {
                         interruption = Some(error);
-                        ng_gateway_sdk::error::DriverError::ServiceUnavailable
+                        DriverError::ServiceUnavailable
                     })
                 },
             })
@@ -220,9 +224,7 @@ impl<'a> Comparer<'a> {
                     ApplicabilityError::ScratchBytes => {
                         self.refuse(ComparisonRefusal::ScratchBytes)
                     }
-                    error => EngineeringError::InvalidInput(
-                        ng_gateway_sdk::error::DriverError::from(error).to_string(),
-                    ),
+                    error => EngineeringError::InvalidInput(DriverError::from(error).to_string()),
                 },
             })?;
             remaining_work =
@@ -300,7 +302,7 @@ impl<'a> Comparer<'a> {
                 Status::Unknown => summary.unknown += 1,
             }
         }
-        let accepted = |finding: &&ng_proto_iec61850::engineering::comparison::Finding<'_>| {
+        let accepted = |finding: &&Finding<'_>| {
             request.statuses.is_empty()
                 || request.statuses.iter().any(|status| {
                     matches!(
@@ -557,12 +559,8 @@ impl PageBudget {
             })
             .transpose()?;
         let (report_kind, label) = match report.kind {
-            ng_proto_iec61850::mms::report::rcb::Kind::Buffered => {
-                (ReportKind::Buffered, "buffered")
-            }
-            ng_proto_iec61850::mms::report::rcb::Kind::Unbuffered => {
-                (ReportKind::Unbuffered, "unbuffered")
-            }
+            Kind::Buffered => (ReportKind::Buffered, "buffered"),
+            Kind::Unbuffered => (ReportKind::Unbuffered, "unbuffered"),
         };
         self.charge_text(label)?;
         Ok(ComparisonEvidence::Report {
@@ -608,8 +606,8 @@ mod tests {
     use chrono::Utc;
     use ng_gateway_domain::{
         domain::engineering::{
-            AssetInfo, AssetSelection, AssetSource, ComparisonReason, ComparisonRequest,
-            ComparisonStatus, XmlEncoding,
+            AssetInfo, AssetSelection, AssetSource, ComparisonEvidence, ComparisonReason,
+            ComparisonRequest, ComparisonStatus, XmlEncoding,
         },
         error::engineering::EngineeringError,
         settings::EngineeringSettings,
@@ -622,6 +620,7 @@ mod tests {
     };
     use ng_proto_iec61850::{
         engineering::{
+            comparison::Error as ComparisonError,
             observation::{Fcd, Input, Limits as ObservationLimits},
             FunctionalConstraint, Model,
         },
@@ -637,7 +636,7 @@ mod tests {
         observation: Model,
         declaration_info: AssetInfo,
         observation_info: AssetInfo,
-        declarations: ng_gateway_sdk::engineering::DeclarationSource,
+        declarations: DeclarationSource,
         quota: EngineeringQuotaMeter,
     }
     impl Fixture {
@@ -707,8 +706,7 @@ mod tests {
                 digest: AssetDigest::from([2; 32]),
                 size_bytes: 1,
                 source: AssetSource::Mms {
-                    declarations:
-                        ng_gateway_sdk::engineering::CapturedDeclarationProvenance::Unrecorded {},
+                    declarations: CapturedDeclarationProvenance::Unrecorded {},
                     channel_id: 1,
                     configuration_revision: "1".parse()?,
                     capture_id: Uuid::from_u128(1),
@@ -725,7 +723,7 @@ mod tests {
                 observation,
                 declaration_info,
                 observation_info,
-                declarations: ng_gateway_sdk::engineering::DeclarationSource::Unrecorded,
+                declarations: DeclarationSource::Unrecorded,
                 quota: EngineeringQuotaMeter::new(),
             })
         }
@@ -912,7 +910,7 @@ mod tests {
                     Comparer::new(&settings, &fixture.quota).page(
                         fixture.sources(),
                         request.clone(),
-                        &mut || Err(ng_proto_iec61850::engineering::comparison::Error::Cancelled)
+                        &mut || Err(ComparisonError::Cancelled)
                     ),
                     Err(EngineeringError::Stopping)
                 ));
@@ -1064,21 +1062,11 @@ mod tests {
             .ok_or("FC-specific packing diagnostic absent")?;
         assert!(matches!(
             finding.observation,
-            Some(
-                ng_gateway_domain::domain::engineering::ComparisonEvidence::Boolean {
-                    value: Some(false)
-                }
-            )
+            Some(ComparisonEvidence::Boolean { value: Some(false) })
         ));
         for (error, deadline) in [
-            (
-                ng_proto_iec61850::engineering::comparison::Error::Deadline,
-                true,
-            ),
-            (
-                ng_proto_iec61850::engineering::comparison::Error::Cancelled,
-                false,
-            ),
+            (ComparisonError::Deadline, true),
+            (ComparisonError::Cancelled, false),
         ] {
             let mut error = Some(error);
             let result = comparer.page(fixture.sources(), fixture.request(), &mut || {
@@ -1190,9 +1178,9 @@ mod tests {
                         &mut || {
                             checkpoints += 1;
                             if token.is_cancelled() {
-                                Err(ng_proto_iec61850::engineering::comparison::Error::Cancelled)
+                                Err(ComparisonError::Cancelled)
                             } else if started.elapsed().as_secs() >= 15 {
-                                Err(ng_proto_iec61850::engineering::comparison::Error::Deadline)
+                                Err(ComparisonError::Deadline)
                             } else {
                                 Ok(())
                             }

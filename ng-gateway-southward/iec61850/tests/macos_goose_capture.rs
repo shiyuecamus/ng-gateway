@@ -1,18 +1,24 @@
 #![cfg(target_os = "macos")]
 
+use crate::receiver_fixture::{Host, Point};
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use group::{Context, Input, Limits as GroupLimits, Sources};
 use ng_driver_iec61850::goose::{
     capture::{Opener, Policy, Stop},
-    group, receiver,
+    group,
+    receiver::{self, Field, PointBinding},
     runtime::Runtime,
 };
-use ng_gateway_models::sample::Freshness;
+use ng_gateway_models::sample::{time::ProtocolTimeKind, Freshness};
 use ng_gateway_sdk::{
     admission::ByteBudget,
+    error::DriverError,
     ingress::{IngressGeneration, SampleIngress},
     southward::{
         transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
         RuntimeDevice, RuntimePoint,
     },
+    transform::Transform,
 };
 use ng_proto_iec61850::{
     asn1::{retention::Limits as RetentionLimits, DecodeBudget, Limits as DecodeLimits},
@@ -24,8 +30,16 @@ use ng_proto_iec61850::{
     },
     mms::{data::Data, model::Shape},
 };
-use std::{env, sync::Arc, time::Duration};
-use tokio::time::Instant;
+use receiver::{Input as ReceiverInput, Limits};
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, Instant as TimeInstant},
+};
+use tokio::{
+    process::Command,
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 #[path = "common/goose_receiver.rs"]
@@ -35,7 +49,7 @@ mod receiver_fixture;
 #[tokio::test]
 #[ignore = "requires existing BPF permissions and the isolated reference VM bridge"]
 async fn macos_native_runtime_preserves_point_quality_and_independent_source_expiration(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let registry = EthernetCaptureRegistry::new(1, 16 * 1024 * 1024)?;
     let opener = Opener::default();
     let policy = Policy {
@@ -63,14 +77,14 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         ("quiet", 7, "FixtureLD/LLN0$GO$events"),
         ("busy", 8, "FixtureLD/LLN0$GO$others"),
     ] {
-        let point: Arc<dyn RuntimePoint> = Arc::new(receiver_fixture::Point {
+        let point: Arc<dyn RuntimePoint> = Arc::new(Point {
             id: point_id,
             key: format!("point-{point_id}"),
-            transform: ng_gateway_sdk::transform::Transform::default(),
+            transform: Transform::default(),
         });
-        inputs.push(group::Input {
+        inputs.push(Input {
             id: Arc::from(id),
-            model: receiver::Input {
+            model: ReceiverInput {
                 declaration: Declaration {
                     ethernet: EthernetHeader {
                         source: [0x66, 0xf0, 0x8c, 0x41, 0x94, 0x39],
@@ -106,23 +120,23 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
                     },
                     recovery_confirmations: 2,
                 },
-                points: vec![receiver::PointBinding {
+                points: vec![PointBinding {
                     device: Arc::clone(&device),
                     point,
-                    value: receiver::Field {
+                    value: Field {
                         member_index: 0,
                         path: Vec::new(),
                     },
-                    quality: Some(receiver::Field {
+                    quality: Some(Field {
                         member_index: 1,
                         path: Vec::new(),
                     }),
-                    time: Some(receiver::Field {
+                    time: Some(Field {
                         member_index: 2,
                         path: Vec::new(),
                     }),
                 }],
-                limits: receiver::Limits {
+                limits: Limits {
                     max_points: 1,
                     max_devices: 1,
                     max_model_bytes: 16 * 1024,
@@ -134,15 +148,15 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
             .into(),
         });
     }
-    let host = Arc::new(receiver_fixture::Host::default());
+    let host = Arc::new(Host::default());
     let pending = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
             .expect("test budget admission")
     };
-    let sources = group::Sources::new(
+    let sources = Sources::new(
         inputs,
-        group::Context {
+        Context {
             channel_id: 1,
             generation: IngressGeneration {
                 config_epoch: 1,
@@ -153,7 +167,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
             pending_samples: pending.clone(),
             ethernet: Arc::clone(&registry),
         },
-        group::Limits {
+        GroupLimits {
             max_sources: 2,
             max_points: 2,
             max_model_bytes: 128 * 1024,
@@ -171,7 +185,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         ("FixtureLD/LLN0$GO$others", "5000", "1000", "1000"),
     ] {
         peers.push(
-            tokio::process::Command::new("orb")
+            Command::new("orb")
                 .args([
                     "-m",
                     "ng-iec61850-r5-lab",
@@ -190,7 +204,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
     }
     let cancel = CancellationToken::new();
     runtime
-        .initialize(&cancel, std::time::Instant::now() + Duration::from_secs(2))
+        .initialize(&cancel, TimeInstant::now() + Duration::from_secs(2))
         .await?;
     assert!(runtime
         .sources()
@@ -213,12 +227,12 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
                 }
                 if complete_baseline && freshness(7) == Some(Freshness::Stale)
                     && freshness(8) == Some(Freshness::Current) {
-                    return Ok::<_, anyhow::Error>(samples);
+                    return Ok::<_, AnyhowError>(samples);
                 }
                 if Instant::now() >= deadline {
                     return Err(anyhow::anyhow!("native sources did not complete baseline and independent expiration before the absolute deadline"));
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         }.await;
         tick_cancel.cancel();
@@ -245,7 +259,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         );
     }
     for peer in &mut peers {
-        assert!(tokio::time::timeout(Duration::from_secs(5), peer.wait())
+        assert!(time::timeout(Duration::from_secs(5), peer.wait())
             .await??
             .success());
     }
@@ -290,7 +304,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         );
         assert_eq!(
             sample.protocol_time.map(|time| time.kind),
-            Some(ng_gateway_models::sample::time::ProtocolTimeKind::DatasetStateChanged)
+            Some(ProtocolTimeKind::DatasetStateChanged)
         );
     }
     assert!(
@@ -300,7 +314,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         "cancelled physical capture must withdraw every delivered Current sample before success"
     );
     runtime
-        .shutdown(std::time::Instant::now() + Duration::from_secs(2))
+        .shutdown(TimeInstant::now() + Duration::from_secs(2))
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);
@@ -315,7 +329,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
 #[tokio::test]
 #[ignore = "requires existing BPF permissions and the isolated reference VM bridge"]
 async fn independent_linux_peer_preserves_complete_ethernet_vlan_and_member_values_in_bpf(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let opener = Opener::default();
     let policy = Policy {
@@ -354,7 +368,7 @@ async fn independent_linux_peer_preserves_complete_ethernet_vlan_and_member_valu
             },
         ),
     ] {
-        let mut child = tokio::process::Command::new("orb")
+        let mut child = Command::new("orb")
             .args([
                 "-m",
                 "ng-iec61850-r5-lab",
@@ -376,19 +390,15 @@ async fn independent_linux_peer_preserves_complete_ethernet_vlan_and_member_valu
         while observed == 0 {
             let batch = capture
                 .read_batch(&cancel, deadline, |frame| {
-                    let mut budget =
-                        DecodeBudget::new(DecodeLimits::default()).map_err(|error| {
-                            ng_gateway_sdk::error::DriverError::CodecError(error.to_string())
-                        })?;
+                    let mut budget = DecodeBudget::new(DecodeLimits::default())
+                        .map_err(|error| DriverError::CodecError(error.to_string()))?;
                     let packet = Envelope::parse(
                         frame.bytes,
                         frame.wire_len as usize,
                         WireLimits::default().max_frame_bytes,
                     )
                     .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))
-                    .map_err(|error| {
-                        ng_gateway_sdk::error::DriverError::CodecError(error.to_string())
-                    })?;
+                    .map_err(|error| DriverError::CodecError(error.to_string()))?;
                     if packet.pdu.control_block_reference == "FixtureLD/LLN0$GO$events" {
                         assert_eq!(packet.ethernet.vlan, expected);
                         assert_eq!(packet.ethernet.source, [0x66, 0xf0, 0x8c, 0x41, 0x94, 0x39]);
@@ -423,7 +433,7 @@ async fn independent_linux_peer_preserves_complete_ethernet_vlan_and_member_valu
 #[tokio::test]
 #[ignore = "requires an explicitly selected Ethernet BPF interface and existing BPF permissions"]
 async fn native_bpf_capture_schedules_quiet_deadlines_and_retains_its_original_interface_lease(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let policy = Policy {
         interface: env::var("NG_IEC61850_MACOS_CAPTURE_INTERFACE")?,
         max_frame_bytes: 9216,

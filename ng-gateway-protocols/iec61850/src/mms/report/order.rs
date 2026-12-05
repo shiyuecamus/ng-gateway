@@ -5,8 +5,14 @@
 //! corresponding values. GI coverage is evidence, not permission to publish
 //! Current: the runtime still has to prove its GI request and stream continuity.
 
-use super::{binding, Report};
-use crate::{error::ProtocolError, mms::data::AccessResult};
+use super::Report;
+use crate::{
+    error::ProtocolError,
+    mms::{
+        data::AccessResult,
+        report::binding::{Binding, Issue},
+    },
+};
 use std::{mem::size_of, sync::Arc};
 
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +32,7 @@ impl Default for Limits {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalidation {
-    Binding(binding::Issue),
+    Binding(Issue),
     BatchLayout,
     RepeatedMember,
     AmbiguousSequence,
@@ -93,7 +99,7 @@ pub enum Outcome<'a> {
 }
 
 pub struct Guard {
-    binding: Arc<binding::Binding>,
+    binding: Arc<Binding>,
     limits: Limits,
     last_sequences: Vec<Option<u16>>,
     seen_marks: Vec<u64>,
@@ -103,7 +109,7 @@ pub struct Guard {
 }
 
 impl Guard {
-    pub fn new(binding: Arc<binding::Binding>, limits: Limits) -> Result<Self, ProtocolError> {
+    pub fn new(binding: Arc<Binding>, limits: Limits) -> Result<Self, ProtocolError> {
         if limits.max_reports_per_event == 0 || limits.max_reports_per_event > 1024 {
             return Err(ProtocolError::InvalidConfiguration(
                 "invalid logical report segment limit",

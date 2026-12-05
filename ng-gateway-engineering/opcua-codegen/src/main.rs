@@ -7,11 +7,12 @@ use opcua_codegen::input::{
 };
 use std::{
     env,
+    error::Error as StdError,
     path::Path,
     process::ExitCode,
     time::{Duration, Instant},
 };
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<(), Box<dyn StdError>> {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let [configuration, artifact] = arguments.as_slice() else {
         return Err("usage: ng-gateway-opcua-codegen CONFIG_YAML ARTIFACT_JSON".into());

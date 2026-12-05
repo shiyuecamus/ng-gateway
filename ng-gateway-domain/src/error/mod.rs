@@ -1,3 +1,16 @@
+use crate::error::{
+    auth::AuthError,
+    engineering::EngineeringError,
+    lifecycle::{
+        ApplicationShutdownFailure, GatewayShutdownFailure, ProcessFailure, ProcessStateError,
+        StartupFailure, StartupInterrupted,
+    },
+    material::MaterialError,
+    network::{ApChangeFailure, ApFileFault, ApServiceFailure, ApServiceFault, ProbeFailure},
+    storage::WriterError,
+};
+use ng_gateway_runtime::cancellation::CancellationError;
+use uuid::Uuid;
 pub mod auth;
 pub mod engineering;
 pub mod init;
@@ -6,7 +19,7 @@ pub mod network;
 pub mod rbac;
 pub mod storage;
 
-use anyhow::Error as AnyhowError;
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use config::ConfigError;
 use init::InitContextError;
 use network::NetworkAdmissionError;
@@ -15,14 +28,15 @@ use ng_gateway_models::control::write::WriteValueError;
 use serde_json::Error as SerdeJsonError;
 use std::{
     error::Error as StdError,
-    io::{Error as IoError, ErrorKind},
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     num::TryFromIntError,
+    sync::Arc,
 };
 use storage::StorageError;
 use thiserror::Error;
 use tokio::{task::JoinError, time::Duration};
 
-pub type NGResult<T, E = NGError> = anyhow::Result<T, E>;
+pub type NGResult<T, E = NGError> = AnyhowResult<T, E>;
 
 pub mod material;
 pub type StorageResult<T, E = StorageError> = Result<T, E>;
@@ -60,45 +74,45 @@ pub enum NGError {
     WireWriteValue(#[from] WriteValueError),
     /// A temporary AP probe keeps primary and cleanup outcomes without allocating diagnostics.
     #[error(transparent)]
-    NetworkProbe(#[from] network::ProbeFailure),
+    NetworkProbe(#[from] ProbeFailure),
     /// Fixed AP file failures preserve native detail without allocating a late diagnostic.
     #[error(transparent)]
-    ApFile(#[from] network::ApFileFault),
+    ApFile(#[from] ApFileFault),
     /// Admitted AP change evidence retains primary, rollback and service recovery outcomes.
     #[error(transparent)]
-    ApChange(#[from] network::ApChangeFailure),
+    ApChange(#[from] ApChangeFailure),
     /// Original service job and independent recovery outcomes use preaccepted immutable storage.
     #[error(transparent)]
-    ApService(#[from] network::ApServiceFailure),
+    ApService(#[from] ApServiceFailure),
     /// A fixed primary fault leaves its actual operation owner available for accepted rollback.
     #[error(transparent)]
-    ApServiceFault(#[from] network::ApServiceFault),
+    ApServiceFault(#[from] ApServiceFault),
     /// The original process failure reuses storage admitted before activation.
     #[error(transparent)]
-    Process(#[from] lifecycle::ProcessFailure),
+    Process(#[from] ProcessFailure),
     /// Cancellation admission failures remain typed without allocating a wrapper.
     #[error("{0}")]
-    Cancellation(#[from] ng_gateway_runtime::cancellation::CancellationError),
+    Cancellation(#[from] CancellationError),
     /// Every failed gateway retirement stage keeps its original source.
     #[error("{0}")]
-    GatewayShutdown(#[from] std::sync::Arc<lifecycle::GatewayShutdownFailure>),
+    GatewayShutdown(#[from] Arc<GatewayShutdownFailure>),
     /// The original activation deadline/cancellation witness rejected work.
     #[error("{0}")]
-    StartupInterrupted(#[from] lifecycle::StartupInterrupted),
+    StartupInterrupted(#[from] StartupInterrupted),
     /// Keeps primary initialization and rollback failures independently typed.
     #[error("{0}")]
-    ApplicationStartup(#[from] std::sync::Arc<lifecycle::StartupFailure>),
+    ApplicationStartup(#[from] Arc<StartupFailure>),
     /// Retains every failed application retirement stage and its original cause.
     #[error("{0}")]
-    ApplicationShutdown(#[from] lifecycle::ApplicationShutdownFailure),
+    ApplicationShutdown(#[from] ApplicationShutdownFailure),
     /// Pre-transaction material compilation is independent of field activation.
     #[error("{0}")]
-    Material(#[from] material::MaterialError),
+    Material(#[from] MaterialError),
     /// Engineering errors do not imply a field protocol or control failure.
     #[error("{0}")]
-    Engineering(#[from] engineering::EngineeringError),
+    Engineering(#[from] EngineeringError),
     #[error("{0}")]
-    Authentication(#[from] auth::AuthError),
+    Authentication(#[from] AuthError),
     #[error("service unavailable")]
     #[default]
     ServiceUnavailable,
@@ -130,10 +144,16 @@ pub enum NGError {
     DriverError(String),
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
+    /// The northward configuration owner has no free slot for another request.
+    #[error("northward configuration request capacity exhausted")]
+    AppConfigurationBusy,
     #[error("Configuration conflict: {0}")]
     ConfigurationConflict(String),
     #[error("Resource exhausted: {0}")]
     ResourceExhausted(String),
+    /// The current resident runtime policy cannot admit another native artifact.
+    #[error("{0}")]
+    NativeRuntimeCapacity(String),
     #[error("Initialization error: {0}")]
     InitializationError(String),
     #[error("Shutdown error: {0}")]
@@ -148,17 +168,28 @@ pub enum NGError {
     None,
     /// Fixed process refusals preserve their typed cause without allocating text.
     #[error(transparent)]
-    ProcessState(#[from] lifecycle::ProcessStateError),
+    ProcessState(#[from] ProcessStateError),
 }
 
 impl NGError {
+    /// Identify a write whose original physical outcome must be reconciled before releasing prepared state.
+    pub fn unconfirmed_write(&self) -> Option<Uuid> {
+        match self {
+            Self::StorageError(StorageError::Writer(
+                WriterError::CommitUnknown { operation_id, .. }
+                | WriterError::RollbackUnconfirmed { operation_id, .. },
+            )) => Some(*operation_id),
+            _ => None,
+        }
+    }
+
     /// Classify an I/O error at a native network admission boundary while keeping its source.
     pub fn network_admission(source: IoError) -> Self {
         let error = match source.kind() {
-            ErrorKind::OutOfMemory | ErrorKind::WouldBlock => {
+            StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => {
                 NetworkAdmissionError::Capacity(source)
             }
-            ErrorKind::TimedOut => NetworkAdmissionError::Deadline(source),
+            StdErrorKind::TimedOut => NetworkAdmissionError::Deadline(source),
             _ => NetworkAdmissionError::Unavailable(source),
         };
         Self::NetworkAdmission(error)
@@ -171,16 +202,15 @@ impl NGError {
             Self::ControlRouteUnavailable => WritePointErrorKind::InvalidState,
             Self::WireWriteValue(error) => error.kind(),
             Self::Authentication(
-                auth::AuthError::Forbidden
-                | auth::AuthError::InvalidCredentials
-                | auth::AuthError::InvalidSession
-                | auth::AuthError::PasswordChangeRequired,
+                AuthError::Forbidden
+                | AuthError::InvalidCredentials
+                | AuthError::InvalidSession
+                | AuthError::PasswordChangeRequired,
             ) => WritePointErrorKind::AccessDenied,
             Self::ResourceExhausted(_)
+            | Self::AppConfigurationBusy
             | Self::DataAdmission
-            | Self::Authentication(auth::AuthError::Capacity) => {
-                WritePointErrorKind::ResourceExhausted
-            }
+            | Self::Authentication(AuthError::Capacity) => WritePointErrorKind::ResourceExhausted,
             Self::ServiceUnavailable => WritePointErrorKind::NotConnected,
             Self::InvalidStateError(_) | Self::ConfigurationConflict(_) => {
                 WritePointErrorKind::InvalidState
@@ -229,28 +259,30 @@ mod source_tests {
     use super::{CapabilityError, IoError, NGError, StdError, StorageError};
     use ng_gateway_error::engineering::DeclarationError;
     use std::{
-        io::{self, ErrorKind, Write},
+        io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
         time::Duration,
     };
 
     #[test]
     fn causes_reach_typed_sources() {
-        let database = NGError::from(StorageError::database(IoError::from(ErrorKind::NotFound)));
+        let database = NGError::from(StorageError::database(IoError::from(
+            StdErrorKind::NotFound,
+        )));
         let cause = database
             .source()
             .and_then(StdError::source)
             .and_then(|error| error.downcast_ref::<IoError>())
             .map(IoError::kind);
-        assert_eq!(cause, Some(ErrorKind::NotFound));
+        assert_eq!(cause, Some(StdErrorKind::NotFound));
 
         let original: Box<dyn StdError + Send + Sync> =
-            Box::new(IoError::from(ErrorKind::ConnectionReset));
+            Box::new(IoError::from(StdErrorKind::ConnectionReset));
         let error = NGError::from(original);
         let cause = error
             .source()
             .and_then(|error| error.downcast_ref::<IoError>())
             .map(IoError::kind);
-        assert_eq!(cause, Some(ErrorKind::ConnectionReset));
+        assert_eq!(cause, Some(StdErrorKind::ConnectionReset));
     }
 
     #[test]
@@ -279,11 +311,11 @@ mod source_tests {
 
         struct ClosedWriter;
         impl Write for ClosedWriter {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(ErrorKind::BrokenPipe.into())
+            fn write(&mut self, _: &[u8]) -> StdResult<usize> {
+                Err(StdErrorKind::BrokenPipe.into())
             }
 
-            fn flush(&mut self) -> io::Result<()> {
+            fn flush(&mut self) -> StdResult<()> {
                 Ok(())
             }
         }
@@ -292,7 +324,7 @@ mod source_tests {
         let projected = NGError::from(DeclarationError::Encoding(original));
         assert!(matches!(
             projected,
-            NGError::Json(cause) if cause.io_error_kind() == Some(ErrorKind::BrokenPipe)
+            NGError::Json(cause) if cause.io_error_kind() == Some(StdErrorKind::BrokenPipe)
         ));
     }
 }
@@ -300,6 +332,7 @@ mod source_tests {
 #[cfg(test)]
 mod point_write_error_tests {
     use super::*;
+    use crate::error::auth::AuthError;
 
     #[test]
     fn core_write_rejection_keeps_the_original_category() {
@@ -308,7 +341,7 @@ mod point_write_error_tests {
             reason: "not writable",
         };
         let generic = NGError::ConfigurationError("not writable".into());
-        let denied = NGError::Authentication(auth::AuthError::Forbidden);
+        let denied = NGError::Authentication(AuthError::Forbidden);
         assert_eq!(known.point_write_kind(), WritePointErrorKind::NotWritable);
         assert_eq!(
             generic.point_write_kind(),

@@ -16,7 +16,7 @@ use ng_gateway_sdk::{
 };
 use ng_proto_mc::{
     device::{Address, Unit},
-    planner::{WritePlan, WriteSpec},
+    planner::{WriteFrame, WritePlan, WriteSpec},
     transaction::Prepared,
 };
 
@@ -84,7 +84,7 @@ pub(crate) fn resolve(
     let limits = config.limits()?;
     let plan = WritePlan::new(limits, &entries).map_err(|error| invalid(&error.to_string()))?;
     for frame in plan.frames() {
-        let maximum_accesses = if matches!(frame, ng_proto_mc::planner::WriteFrame::BitRandom(_)) {
+        let maximum_accesses = if matches!(frame, WriteFrame::BitRandom(_)) {
             config.random_bit_limit()
         } else {
             config.random_write_limit()

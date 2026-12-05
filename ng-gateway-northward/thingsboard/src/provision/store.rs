@@ -12,12 +12,16 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::extension::ExtensionStore,
 };
+use serde_json::Value;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    io::ErrorKind as StdErrorKind,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 pub(crate) const STORAGE_KEY: &str = "provision_credentials";
@@ -176,7 +180,7 @@ impl<'a> CredentialStore<'a> {
     fn encode<T: Serialize>(
         &self,
         record: &Record<T>,
-    ) -> NorthwardResult<BackingOwner<serde_json::Value, ByteLease>> {
+    ) -> NorthwardResult<BackingOwner<Value, ByteLease>> {
         let encoded = payload::encode(self.original, self.limit, record)?;
         let work = self.limit.checked_mul(8).ok_or_else(memory)?;
         let work = self.original.reserve(work).ok_or_else(memory)?;
@@ -202,7 +206,7 @@ fn invalid(message: &'static str) -> NorthwardError {
 }
 fn memory() -> NorthwardError {
     NorthwardError::MemoryAdmission {
-        kind: std::io::ErrorKind::OutOfMemory,
+        kind: StdErrorKind::OutOfMemory,
     }
 }
 

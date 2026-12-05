@@ -117,7 +117,7 @@ impl SeedableTrait for RoleSeed {
     type ActiveModel = ActiveModel;
     type Entity = RoleEntity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(self.clone().into_active_model())
     }
 

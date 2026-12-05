@@ -3,9 +3,14 @@ use super::{
     fixture::{Fixture, TestResult},
     ControlCapacity, ControlError, SqliteControlOperations,
 };
-use crate::control_operation::{
-    canonical_json, encoded_size, invalid, validate_identity, IdentityFingerprint,
+use crate::{
+    control_operation::{
+        canonical_json, encoded_size, history::baseline, invalid, validate_identity,
+        IdentityFingerprint,
+    },
+    writer::SqliteWriter,
 };
+use mpsc::Sender;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -13,8 +18,9 @@ use ng_gateway_runtime::{
 use sea_orm::sqlx;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
+use sqlx::Error as SqlxError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
@@ -41,7 +47,7 @@ fn limits() -> ControlCapacity {
 }
 
 /// An actual caller receipt, not a reconstructed HTTP request.
-fn make_receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn make_receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -53,13 +59,13 @@ fn quoted(value: &str) -> String {
 }
 
 /// Occupy real original-domain storage before testing admission refusal.
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     Buffer::try_new(
         original,
         original
             .limit()
             .checked_sub(original.used_bytes())
-            .ok_or(io::ErrorKind::InvalidInput)?,
+            .ok_or(StdErrorKind::InvalidInput)?,
         |_| 0,
     )
 }
@@ -128,7 +134,7 @@ async fn received_fingerprint_keeps_native_bytes_limits_and_first_errors() -> Te
                     _ => {}
                 }
                 let expected = native_fingerprint(principal, scope, key, body, &settings);
-                let actual = super::super::IdentityFingerprint::receive(
+                let actual = IdentityFingerprint::receive(
                     principal, scope, key, body, &settings, &receiving,
                 );
                 match (expected, actual) {
@@ -146,7 +152,7 @@ async fn received_fingerprint_keeps_native_bytes_limits_and_first_errors() -> Te
                     (Err(expected), Err(actual)) => {
                         assert_eq!(actual.to_string(), expected.to_string())
                     }
-                    _ => return Err(io::Error::other("native identity result changed").into()),
+                    _ => return Err(IoError::other("native identity result changed").into()),
                 }
             }
         }
@@ -158,16 +164,10 @@ async fn received_fingerprint_keeps_native_bytes_limits_and_first_errors() -> Te
     let expected = native_fingerprint("", "", "", &JsonValue::Null, &invalid_limits)
         .err()
         .ok_or("native accepted invalid limits")?;
-    let actual = super::super::IdentityFingerprint::receive(
-        "",
-        "",
-        "",
-        &JsonValue::Null,
-        &invalid_limits,
-        &receiving,
-    )
-    .err()
-    .ok_or("receiver accepted invalid limits")?;
+    let actual =
+        IdentityFingerprint::receive("", "", "", &JsonValue::Null, &invalid_limits, &receiving)
+            .err()
+            .ok_or("receiver accepted invalid limits")?;
     assert_eq!(actual.to_string(), expected.to_string());
     Ok(())
 }
@@ -181,14 +181,7 @@ async fn fingerprint_work_refuses_recovers_and_outputs_retire_independently() ->
     let body = serde_json::json!({"payload":"z".repeat(32*1024)});
     let pressure = occupy(&original)?;
     assert!(matches!(
-        super::super::IdentityFingerprint::receive(
-            "user:7",
-            "control",
-            "key",
-            &body,
-            &limits(),
-            &receiving
-        ),
+        IdentityFingerprint::receive("user:7", "control", "key", &body, &limits(), &receiving),
         Err(ControlError::ReceivingCapacity)
     ));
     drop(pressure);
@@ -196,14 +189,7 @@ async fn fingerprint_work_refuses_recovers_and_outputs_retire_independently() ->
         let IdentityFingerprint {
             client_request: canonical,
             fingerprint: hash,
-        } = super::super::IdentityFingerprint::receive(
-            "user:7",
-            "control",
-            "key",
-            &body,
-            &limits(),
-            &receiving,
-        )?;
+        } = IdentityFingerprint::receive("user:7", "control", "key", &body, &limits(), &receiving)?;
         assert_eq!(receiving.bytes(), 0);
         drop(canonical);
         assert_eq!(original.used_bytes(), stable + hash.retained().bytes());
@@ -214,14 +200,7 @@ async fn fingerprint_work_refuses_recovers_and_outputs_retire_independently() ->
     let IdentityFingerprint {
         client_request: canonical,
         fingerprint: hash,
-    } = super::super::IdentityFingerprint::receive(
-        "user:7",
-        "control",
-        "key",
-        &body,
-        &limits(),
-        &receiving,
-    )?;
+    } = IdentityFingerprint::receive("user:7", "control", "key", &body, &limits(), &receiving)?;
     drop(receiving);
     assert!(original.used_bytes() > baseline);
     drop(canonical);
@@ -265,7 +244,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     let stable = original.used_bytes();
     let rows = occupy(&fixture.rows)?;
     assert!(matches!(
-        SqliteControlOperations::new(fixture.db.clone())
+        SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .get_by_idempotency(
                 "user:7",
                 "control",
@@ -280,7 +259,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     drop(rows);
     let pressure = occupy(&original)?;
     assert!(matches!(
-        SqliteControlOperations::new(fixture.db.clone())
+        SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .get_by_idempotency(
                 "user:7",
                 "control",
@@ -294,7 +273,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     ));
     drop(pressure);
     for _ in 0..3 {
-        let result = SqliteControlOperations::new(fixture.db.clone())
+        let result = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .get_by_idempotency(
                 "user:7",
                 "control",
@@ -322,7 +301,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     .await?
     .is_none());
     assert!(matches!(
-        SqliteControlOperations::new(fixture.db.clone())
+        SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .get_by_idempotency(
                 "user:7",
                 "control",
@@ -363,12 +342,11 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     ] {
         let fixture = saved(&body, &[(column, value), ("fingerprint", "'mismatch'")]).await?;
         let receiving = make_receiving(&original)?;
-        let expected =
-            super::baseline::identity(&fixture.db, "user:7", "control", "saved-key", &limits())
-                .await
-                .err()
-                .ok_or("original complete identity decode accepted corrupt row")?;
-        let actual = SqliteControlOperations::new(fixture.db.clone())
+        let expected = baseline::identity(&fixture.db, "user:7", "control", "saved-key", &limits())
+            .await
+            .err()
+            .ok_or("original complete identity decode accepted corrupt row")?;
+        let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
             .get_by_idempotency(
                 "user:7",
                 "control",
@@ -391,7 +369,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
 }
 
 /// Dropping the sender releases the actual native callback on every exit path.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -500,7 +478,7 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
             .await?;
         let mut handle = connection.lock_handle().await?;
         handle.remove_progress_handler();
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), SqlxError>(())
     })
     .await;
     let after_reset = original.used_bytes();
@@ -508,8 +486,8 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "production history identity did not reach its native progress gate",
         )
     })?;
@@ -519,8 +497,8 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
     );
     if let Some(result) = callback_retired {
         result.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "native history identity gate did not retire",
             )
         })?;
@@ -528,8 +506,8 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
     if let Some(result) = late_join {
         result
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
+                IoError::new(
+                    StdErrorKind::TimedOut,
                     "history identity waiter did not drain after native gate release",
                 )
             })?
@@ -537,14 +515,14 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
             .ok_or("aborted history identity waiter unexpectedly completed")?;
     }
     reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "history identity native reset barrier did not finish",
         )
     })??;
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "history identity pool/native scope did not close and join",
         )
     })??;

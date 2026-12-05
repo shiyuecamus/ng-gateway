@@ -2,19 +2,20 @@ use super::initialize;
 use crate::installation::SqliteRepository;
 use ng_gateway_domain::{
     enums::common::{EntityType, OsArch, OsType, SourceType},
-    error::{init::InitContextError, NGError},
-    lifecycle::host_build::HostBuildFingerprint,
+    lifecycle::{host_build::HostBuildFingerprint, installation::DatabaseOpen},
     rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::Sqlite,
 };
 use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_VERSION};
-use ng_gateway_test_support::sqlite::database_cause;
+use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
 use sea_orm::{
     sqlx, ConnAcquireErr, ConnectOptions, ConnectionTrait, Database, DatabaseBackend,
-    DatabaseConnection, DbErr, RuntimeErr, Statement,
+    DatabaseConnection, DbErr, RuntimeErr, Statement, TransactionTrait,
 };
+use sqlx::Error;
+use std::error::Error as StdError;
 
 async fn database() -> Result<DatabaseConnection, DbErr> {
     let mut options = ConnectOptions::new("sqlite::memory:");
@@ -25,7 +26,7 @@ async fn database() -> Result<DatabaseConnection, DbErr> {
 #[tokio::test]
 async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr> {
     let db = database().await?;
-    initialize(&db, [0x41; 32].into()).await?;
+    initialize(&db, DatabaseOpen::InitializeEmpty([0x41; 32].into())).await?;
     let tables = db
         .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -98,7 +99,7 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
         "UPDATE user SET nickname='Operator Changed' WHERE id=1",
     ))
     .await?;
-    initialize(&db, [0x41; 32].into()).await?;
+    initialize(&db, DatabaseOpen::Run([0x41; 32].into())).await?;
     let nickname = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -119,7 +120,7 @@ async fn prior_database_is_rejected_without_mutation() -> Result<(), DbErr> {
         "CREATE TABLE user(id INTEGER PRIMARY KEY)",
     ))
     .await?;
-    assert!(initialize(&db, [0x41; 32].into()).await.is_err());
+    assert!(initialize(&db, DatabaseOpen::Client).await.is_err());
     let tables = db
         .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -141,8 +142,8 @@ async fn foreign_view_only_database_is_rejected_without_adoption() -> Result<(),
         ))
         .await?;
         assert!(
-            matches!(initialize(&db, [0x41; 32].into()).await, Err(DbErr::Custom(message))
-            if message.contains("not a boot installation"))
+            matches!(initialize(&db, DatabaseOpen::Client).await, Err(DbErr::Custom(message))
+            if message.contains("has no Gateway installation"))
         );
         let objects = db
             .query_all_raw(Statement::from_string(
@@ -164,39 +165,47 @@ async fn schema_drift_is_rejected() -> Result<(), DbErr> {
         "CREATE VIEW sqliteX_fixture AS SELECT 1 AS value",
     ] {
         let db = database().await?;
-        initialize(&db, [0x41; 32].into()).await?;
+        initialize(&db, DatabaseOpen::InitializeEmpty([0x41; 32].into())).await?;
         db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, statement))
             .await?;
-        assert!(initialize(&db, [0x41; 32].into()).await.is_err());
+        // An editor can forge the stored observation but cannot change the
+        // executable's independently qualified catalogue digest.
+        let transaction = db.begin().await?;
+        let forged = super::schema_hash(&transaction).await?;
+        transaction.commit().await?;
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE gateway_boot SET schema_hash=?",
+            [forged.into()],
+        ))
+        .await?;
+        assert!(initialize(&db, DatabaseOpen::Client).await.is_err());
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_different_build_identity_is_rejected() -> Result<(), DbErr> {
+async fn compatible_build_reopens_and_preserves_creation_provenance() -> Result<(), DbErr> {
     let db = database().await?;
-    initialize(&db, [0x41; 32].into()).await?;
-    db.execute_raw(Statement::from_sql_and_values(
-        DatabaseBackend::Sqlite,
-        "UPDATE gateway_boot SET build_id=? WHERE name='boot'",
-        ["f".repeat(64).into()],
-    ))
-    .await?;
-    assert!(initialize(&db, [0x41; 32].into()).await.is_err());
+    initialize(&db, DatabaseOpen::InitializeEmpty([0x41; 32].into())).await?;
+    let original = boot_identity(&db).await?;
+    initialize(&db, DatabaseOpen::Run([0xcd; 32].into())).await?;
+    assert_eq!(boot_identity(&db).await?, original);
+    assert!(
+        initialize(&db, DatabaseOpen::InitializeEmpty([0xcd; 32].into()))
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn std::error::Error>> {
+async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("gateway.db");
     let settings = Sqlite {
-        path: path
-            .to_str()
-            .ok_or("fixture path must be UTF-8")?
-            .to_owned(),
-        auto_create: true,
-        max_connections: 1,
+        path: path.clone(),
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(16 * 1024 * 1024)?;
@@ -208,8 +217,13 @@ async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn std:
         .to_ascii_uppercase()
         .parse::<HostBuildFingerprint>()
         .is_err());
-    let first_repository = SqliteRepository::open(&settings, budget.clone(), selected_host).await?;
-    let first = first_repository.connection().clone();
+    let first_repository = SqliteRepository::open(
+        &settings,
+        budget.clone().into(),
+        DatabaseOpen::InitializeEmpty(selected_host),
+    )
+    .await?;
+    let first = InstalledSqlite::fixture_connection(&settings).await?;
     let installation = boot_identity(&first).await?;
     assert_eq!(installation.1, fingerprint);
     check_integrity(&first).await?;
@@ -236,29 +250,12 @@ async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn std:
     drop(first_repository);
     assert_eq!(budget.used_bytes(), native_baseline);
 
-    let settings = Sqlite {
-        auto_create: false,
-        ..settings
-    };
-    let rejected = SqliteRepository::open(&settings, budget.clone(), [0xcd; 32].into()).await;
-    let cause = match rejected {
-        Err(InitContextError::Component {
-            stage: "database boot",
-            cause,
-        }) => cause,
-        _ => return Err("wrong fingerprint lost its actual boot refusal".into()),
-    };
-    assert!(
-        matches!(cause.downcast_ref::<NGError>(), Some(NGError::ApplicationStartup(failure))
-        if failure.cleanup.is_none()
-            && matches!(&failure.primary, NGError::StorageError(error)
-                if matches!(database_cause(error), Some(DbErr::Custom(message))
-                    if message.contains("does not match"))))
-    );
-    drop(cause);
-    assert_eq!(budget.used_bytes(), native_baseline);
-    let reopened_repository =
-        SqliteRepository::open(&settings, budget.clone(), selected_host).await?;
+    let reopened_repository = SqliteRepository::open(
+        &settings,
+        budget.clone().into(),
+        DatabaseOpen::Run([0xcd; 32].into()),
+    )
+    .await?;
     let reopened = reopened_repository.connection().clone();
     assert_eq!(boot_identity(&reopened).await?, installation);
     check_integrity(&reopened).await?;
@@ -281,13 +278,12 @@ async fn file_backed_boot_reopens_without_reseeding() -> Result<(), Box<dyn std:
 
 /// Verify the original selection, native identity input, and storage failures on an installed file.
 #[tokio::test]
-async fn startup_driver_catalog() -> Result<(), Box<dyn std::error::Error>> {
+async fn startup_driver_catalog() -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("driver-catalog.db");
     let config = Sqlite {
         path: path.to_str().ok_or("fixture path must be UTF-8")?.into(),
-        auto_create: true,
-        max_connections: 1,
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(16 * 1024 * 1024)?;
@@ -295,13 +291,18 @@ async fn startup_driver_catalog() -> Result<(), Box<dyn std::error::Error>> {
     let os = BinaryOsType::Mac;
     let architecture = BinaryArch::Arm64;
     let checksum = "a".repeat(64);
-    let installed = SqliteRepository::open(&config, budget.clone(), fingerprint).await?;
+    let installed = SqliteRepository::open(
+        &config,
+        budget.clone().into(),
+        DatabaseOpen::InitializeEmpty(fingerprint),
+    )
+    .await?;
     assert!(installed
         .driver_artifacts()
         .startup(os, architecture)
         .await?
         .is_empty());
-    let db = installed.connection().clone();
+    let db = InstalledSqlite::fixture_connection(&config).await?;
     for (id, driver_type, version, source, target_os, target_arch, digest) in [
         (
             96,
@@ -390,11 +391,8 @@ async fn startup_driver_catalog() -> Result<(), Box<dyn std::error::Error>> {
             Some(DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed)))
     ));
 
-    let config = Sqlite {
-        auto_create: false,
-        ..config
-    };
-    let reopened = SqliteRepository::open(&config, budget, fingerprint).await?;
+    let reopened =
+        SqliteRepository::open(&config, budget.into(), DatabaseOpen::Run(fingerprint)).await?;
     let persisted = reopened
         .driver_artifacts()
         .startup(os, architecture)
@@ -404,7 +402,7 @@ async fn startup_driver_catalog() -> Result<(), Box<dyn std::error::Error>> {
         [13, 96]
     );
     assert_eq!(persisted[1].identity, valid.identity);
-    let db = reopened.connection().clone();
+    let db = InstalledSqlite::fixture_connection(&config).await?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE driver SET metadata='not-json' WHERE id=96",
@@ -413,7 +411,7 @@ async fn startup_driver_catalog() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
         reopened.driver_artifacts().startup(os, architecture).await,
         Err(error) if matches!(database_cause(&error), Some(DbErr::Query(RuntimeErr::SqlxError(error)))
-            if matches!(error.as_ref(), sqlx::Error::ColumnDecode { index, .. } if index.contains("metadata")))
+            if matches!(error.as_ref(), Error::ColumnDecode { index, .. } if index.contains("metadata")))
     ));
     drop(db);
     reopened.close().await?;
@@ -421,18 +419,23 @@ async fn startup_driver_catalog() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn credentials_survive_catalog_reopen() -> Result<(), Box<dyn std::error::Error>> {
+async fn credentials_survive_catalog_reopen() -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("credentials.db");
     let config = Sqlite {
         path: path.to_str().ok_or("fixture path must be UTF-8")?.into(),
-        max_connections: 1,
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(16 * 1024 * 1024)?;
     let fingerprint = [0x41; 32].into();
-    let installed = SqliteRepository::open(&config, budget.clone(), fingerprint).await?;
-    let db = installed.connection().clone();
+    let installed = SqliteRepository::open(
+        &config,
+        budget.clone().into(),
+        DatabaseOpen::InitializeEmpty(fingerprint),
+    )
+    .await?;
+    let db = InstalledSqlite::fixture_connection(&config).await?;
     let schema = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -453,11 +456,8 @@ async fn credentials_survive_catalog_reopen() -> Result<(), Box<dyn std::error::
     drop(db);
     installed.close().await?;
 
-    let config = Sqlite {
-        auto_create: false,
-        ..config
-    };
-    let reopened = SqliteRepository::open(&config, budget, fingerprint).await?;
+    let reopened =
+        SqliteRepository::open(&config, budget.into(), DatabaseOpen::Run(fingerprint)).await?;
     let db = reopened.connection().clone();
     let actual = db
         .query_one_raw(Statement::from_string(

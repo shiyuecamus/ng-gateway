@@ -3,12 +3,16 @@
 //! The existing router match_info and Actix Path extractor remain authoritative.
 //! No parser, normalizer, capture reconstruction or replacement counter is added.
 
+use web::Path;
 mod bound;
 
 use super::{native_text_failure::NativeTextFailure, validation_failure};
 use crate::ingress::{input_error, RequestArrival};
 use actix_web::{dev::Payload, web, Error, FromRequest, HttpMessage, HttpRequest};
-use ng_gateway_contracts::management::control::ControlDetailRequest;
+use ng_gateway_contracts::management::{
+    action::ActionDetailRequest, channel::ChannelDetailRequest, control::ControlDetailRequest,
+    device::DeviceDetailRequest, point::PointDetailRequest,
+};
 use ng_gateway_domain::{
     domain::{common::PathId, driver::PathEntityId},
     web::input::RequestInput,
@@ -16,7 +20,7 @@ use ng_gateway_domain::{
 use ng_gateway_models::control::binding::PhysicalAuthorityId;
 use ng_gateway_runtime::admission::ByteLease;
 use serde::de::DeserializeOwned;
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 use validator::{Validate, ValidationErrors};
 
 /// Only these reviewed native DTOs and scalars select their proven text bound.
@@ -24,7 +28,7 @@ pub(super) trait Parameters: DeserializeOwned {
     /// Preserve each existing DTO's native validation after native path decoding.
     fn validate_native(&self) -> Result<(), ValidationErrors>;
     /// Select only the proven text bound for this concrete native receiver.
-    fn text_peak(request: &HttpRequest) -> io::Result<usize> {
+    fn text_peak(request: &HttpRequest) -> StdResult<usize> {
         bound::text_peak(request)
     }
 
@@ -33,6 +37,42 @@ pub(super) trait Parameters: DeserializeOwned {
 }
 
 impl Parameters for PathId {
+    fn validate_native(&self) -> Result<(), ValidationErrors> {
+        Validate::validate(self)
+    }
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl Parameters for ActionDetailRequest {
+    fn validate_native(&self) -> Result<(), ValidationErrors> {
+        Validate::validate(self)
+    }
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl Parameters for ChannelDetailRequest {
+    fn validate_native(&self) -> Result<(), ValidationErrors> {
+        Validate::validate(self)
+    }
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl Parameters for DeviceDetailRequest {
+    fn validate_native(&self) -> Result<(), ValidationErrors> {
+        Validate::validate(self)
+    }
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl Parameters for PointDetailRequest {
     fn validate_native(&self) -> Result<(), ValidationErrors> {
         Validate::validate(self)
     }
@@ -55,7 +95,7 @@ impl Parameters for ControlDetailRequest {
     fn validate_native(&self) -> Result<(), ValidationErrors> {
         Ok(())
     }
-    fn text_peak(request: &HttpRequest) -> io::Result<usize> {
+    fn text_peak(request: &HttpRequest) -> StdResult<usize> {
         bound::uuid_text_peak(request)
     }
     fn retained_bytes(&self) -> usize {
@@ -69,7 +109,7 @@ impl Parameters for PhysicalAuthorityId {
     fn validate_native(&self) -> Result<(), ValidationErrors> {
         Ok(())
     }
-    fn text_peak(request: &HttpRequest) -> io::Result<usize> {
+    fn text_peak(request: &HttpRequest) -> StdResult<usize> {
         bound::uuid_text_peak(request)
     }
     fn retained_bytes(&self) -> usize {
@@ -97,18 +137,18 @@ pub(super) fn extract<T: Parameters>(
         .extensions()
         .get::<RequestArrival>()
         .cloned()
-        .ok_or_else(|| input_error(io::ErrorKind::NotConnected.into()))?;
+        .ok_or_else(|| input_error(StdErrorKind::NotConnected.into()))?;
     let original = arrival.business.allocation_budget().clone();
     RequestInput::new(arrival.business, || {
         let mut credit = ByteLease::new(original);
         let peak = T::text_peak(request)?;
         if !credit.grow(peak) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         // The pinned public Path::Future is actix_utils::future::Ready.
         // Its into_inner() consumes this freshly created, never-polled future.
         // Keep native capture decoding, field/error order and default 404 intact.
-        let result = web::Path::<T>::from_request(request, payload)
+        let result = Path::<T>::from_request(request, payload)
             .into_inner()
             .and_then(|value| {
                 let value = value.into_inner();
@@ -119,7 +159,7 @@ pub(super) fn extract<T: Parameters>(
             let retained = value.retained_bytes();
             if !credit.shrink_to(retained) {
                 drop(result);
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
         }
         Ok((result, credit))

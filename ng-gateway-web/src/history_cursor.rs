@@ -9,7 +9,10 @@ use ng_gateway_domain::ports::control_history::{ControlHistoryPosition, ControlO
 use ng_gateway_runtime::admission::DataLease;
 use rand::{rngs::SysRng, TryRng};
 use sha2::Sha256;
-use std::io;
+use std::{
+    io::{Error as IoError, Result as StdResult},
+    str as std_str,
+};
 use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -39,10 +42,10 @@ pub(crate) struct HistoryCursorCodec {
 
 impl HistoryCursorCodec {
     /// Generate an independent key for the lifetime of this Web server.
-    pub(crate) fn generate() -> io::Result<Self> {
+    pub(crate) fn generate() -> StdResult<Self> {
         let mut key = [0u8; 32];
-        SysRng.try_fill_bytes(&mut key).map_err(io::Error::other)?;
-        let template = HmacSha256::new_from_slice(&key).map_err(io::Error::other)?;
+        SysRng.try_fill_bytes(&mut key).map_err(IoError::other)?;
+        let template = HmacSha256::new_from_slice(&key).map_err(IoError::other)?;
         Ok(Self { template })
     }
 
@@ -68,7 +71,7 @@ impl HistoryCursorCodec {
         let rendered = URL_SAFE_NO_PAD
             .encode_slice(cursor, &mut text)
             .ok()
-            .and_then(|length| std::str::from_utf8(&text[..length]).ok())
+            .and_then(|length| std_str::from_utf8(&text[..length]).ok())
             .ok_or_else(|| {
                 receiving
                     .format(format_args!("Control history cursor encoding failed"))

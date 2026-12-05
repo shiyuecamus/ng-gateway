@@ -1,7 +1,10 @@
 //! One control-operation state owner shared by durable host logic and SDK responses.
 
 use super::phase::ControlSendPhase;
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::value::{Error, StrDeserializer},
+    Deserialize, Serialize,
+};
 use std::{fmt, str::FromStr};
 
 // Literal tags are shared by Serde, Display and the durable state identifiers.
@@ -75,10 +78,10 @@ control_operation_states! {
 }
 
 impl FromStr for ControlOperationState {
-    type Err = serde::de::value::Error;
+    type Err = Error;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::<Self::Err>::new(value))
+        Self::deserialize(StrDeserializer::<Self::Err>::new(value))
     }
 }
 

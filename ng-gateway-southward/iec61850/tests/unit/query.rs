@@ -1,25 +1,35 @@
 use super::*;
 use crate::{
+    association,
+    handle::Live,
     query::{self, Query},
-    query_owner,
+    query_owner::Owner,
+};
+use ::anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use ::bytes::Bytes;
+use data::{AccessError, AccessResult, FloatingPoint};
+use mms::{
+    ObjectName, Pdu, Request, Response, TypeSpecification as MmsTypeSpecification, VariableAccess,
 };
 use ng_gateway_error::capability::CapabilityError;
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     cancellation::Authority,
-    capability::{Context as QueryContext, ResponseReservation},
+    capability::{Context as QueryContext, Reply, ResponseReservation},
     southward::types::CollectionType,
 };
+use std::{env, process::Stdio, result::Result as GenericResult};
 
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::OwnedSemaphorePermit,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task as tokio_task, time,
 };
 
 fn parse(id: &str, value: Value, limits: &Limits) -> DriverResult<Query> {
-    let encoded = serde_json::to_vec(&value).map_err(crate::association::error)?;
+    let encoded = serde_json::to_vec(&value).map_err(association::error)?;
     Query::parse(id, &encoded, limits)
 }
 async fn observe(
@@ -27,9 +37,9 @@ async fn observe(
     id: &str,
     value: Value,
     context: QueryContext,
-) -> DriverResult<ng_gateway_sdk::capability::Reply> {
-    let encoded = serde_json::to_vec(&value).map_err(crate::association::error)?;
-    handle.query(id, bytes::Bytes::from(encoded), context).await
+) -> DriverResult<Reply> {
+    let encoded = serde_json::to_vec(&value).map_err(association::error)?;
+    handle.query(id, Bytes::from(encoded), context).await
 }
 
 struct Reservation {
@@ -44,7 +54,7 @@ impl ResponseReservation for Reservation {
     fn allocation_budget(&self) -> &ByteBudget {
         &self.budget
     }
-    fn reserve_response(&self, bytes: usize) -> std::result::Result<ByteLease, CapabilityError> {
+    fn reserve_response(&self, bytes: usize) -> GenericResult<ByteLease, CapabilityError> {
         self.budget
             .reserve(bytes)
             .ok_or(CapabilityError::ResourceExhausted {
@@ -58,7 +68,7 @@ impl Drop for Reservation {
     }
 }
 fn admitted(limit: usize, duration: Duration) -> QueryContext {
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
+    let semaphore = Arc::new(Semaphore::new(limit));
     // Aggregate admission includes the separately owned root and operation signal.
     // The registered wire ceiling and its original semaphore remain unchanged.
     let budget = {
@@ -90,7 +100,8 @@ fn admitted(limit: usize, duration: Duration) -> QueryContext {
 }
 
 #[test]
-fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract() -> Result<()> {
+fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract(
+) -> AnyhowResult<()> {
     for body in [
         json!({"kind":"vmd","item":"Native"}),
         json!({"kind":"domain","domain":"PlantDomain","item":"Native"}),
@@ -98,20 +109,20 @@ fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract
     ] {
         let query = parse(query::NAMED_TYPE, body.clone(), &Limits::default())?;
         let request = query.request();
-        let mms::Request::GetNamedTypeAttributes(name) = request else {
+        let Request::GetNamedTypeAttributes(name) = request else {
             return Err(anyhow!("named type became a variable query"));
         };
         match (name, body["kind"].as_str()) {
-            (mms::ObjectName::Vmd(_), Some("vmd"))
-            | (mms::ObjectName::Association(_), Some("association"))
-            | (mms::ObjectName::Domain { .. }, Some("domain")) => {}
+            (ObjectName::Vmd(_), Some("vmd"))
+            | (ObjectName::Association(_), Some("association"))
+            | (ObjectName::Domain { .. }, Some("domain")) => {}
             _ => return Err(anyhow!("named type scope changed")),
         }
-        let pdu = mms::Pdu::Response {
+        let pdu = Pdu::Response {
             invoke_id: 1,
-            service: mms::Response::GetNamedTypeAttributes {
+            service: Response::GetNamedTypeAttributes {
                 deletable: false,
-                specification: mms::TypeSpecification::Unsigned(32),
+                specification: MmsTypeSpecification::Unsigned(32),
             },
         };
         let reply = query.respond(&admitted(4096, Duration::from_secs(1)), GENERATION, &pdu)?;
@@ -134,7 +145,7 @@ fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract
 }
 #[test]
 fn observational_contract_rejects_control_and_unregistered_requests_before_wire_allocation(
-) -> Result<()> {
+) -> AnyhowResult<()> {
     for item in [
         "CSWI1$CO$Pos$SBO",
         "CSWI1$CO$Pos$Oper",
@@ -173,7 +184,7 @@ fn observational_contract_rejects_control_and_unregistered_requests_before_wire_
         json!({"variables":[{"domain":"PlantDomain","item":"GGIO1$ST$Ind"}]}),
         &Limits::default(),
     )?;
-    assert!(matches!(read.request(), mms::Request::Read { .. }));
+    assert!(matches!(read.request(), Request::Read { .. }));
     for definition in query::DEFINITIONS {
         definition.validate()?;
     }
@@ -181,7 +192,8 @@ fn observational_contract_rejects_control_and_unregistered_requests_before_wire_
 }
 
 #[test]
-fn report_control_observation_reads_one_complete_block_and_rejects_other_access() -> Result<()> {
+fn report_control_observation_reads_one_complete_block_and_rejects_other_access() -> AnyhowResult<()>
+{
     const REPORT: &str = "ng:southward:iec61850:mms:report-control-read";
     for item in ["LLN0$RP$urEvents01", "LLN0$BR$buffered"] {
         let query = parse(
@@ -189,9 +201,9 @@ fn report_control_observation_reads_one_complete_block_and_rejects_other_access(
             json!({"domain":"PlantDomain","item":item}),
             &Limits::default(),
         )?;
-        let mms::Request::Read {
+        let Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(variables),
+            access: VariableAccess::Explicit(variables),
         } = query.request()
         else {
             anyhow::bail!("RCB observation must be a single explicit MMS Read");
@@ -199,7 +211,7 @@ fn report_control_observation_reads_one_complete_block_and_rejects_other_access(
         assert_eq!(variables.len(), 1);
         assert_eq!(
             variables[0].name,
-            mms::ObjectName::Domain {
+            ObjectName::Domain {
                 domain: Cow::Borrowed("PlantDomain"),
                 item: Cow::Borrowed(item),
             }
@@ -242,17 +254,18 @@ fn report_control_observation_reads_one_complete_block_and_rejects_other_access(
 }
 
 #[test]
-fn report_control_observation_retains_raw_values_and_rejects_result_count_mismatch() -> Result<()> {
+fn report_control_observation_retains_raw_values_and_rejects_result_count_mismatch(
+) -> AnyhowResult<()> {
     let query = parse(
         "ng:southward:iec61850:mms:report-control-read",
         json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
         &Limits::default(),
     )?;
-    let pdu = mms::Pdu::Response {
+    let pdu = Pdu::Response {
         invoke_id: 1,
-        service: mms::Response::Read {
+        service: Response::Read {
             access: None,
-            results: vec![data::AccessResult::Success(Data::Structure(vec![
+            results: vec![AccessResult::Success(Data::Structure(vec![
                 Data::VisibleString(Cow::Borrowed("ArrayEvents")),
                 Data::Unsigned(u128::MAX),
             ]))],
@@ -265,9 +278,9 @@ fn report_control_observation_retains_raw_values_and_rejects_result_count_mismat
         envelope["result"]["results"][0]["value"]["values"][1]["value"],
         u128::MAX.to_string()
     );
-    let invalid = mms::Pdu::Response {
+    let invalid = Pdu::Response {
         invoke_id: 1,
-        service: mms::Response::Read {
+        service: Response::Read {
             access: None,
             results: vec![],
         },
@@ -287,15 +300,16 @@ fn report_control_observation_retains_raw_values_and_rejects_result_count_mismat
     Ok(())
 }
 #[test]
-fn type_contract_retains_named_components_signed_lengths_and_absent_scl_metadata() -> Result<()> {
+fn type_contract_retains_named_components_signed_lengths_and_absent_scl_metadata(
+) -> AnyhowResult<()> {
     let query = parse(
         query::TYPE,
         json!({"domain":"PlantDomain","item":"GGIO1$MX$Vector"}),
         &Limits::default(),
     )?;
-    let pdu = mms::Pdu::Response {
+    let pdu = Pdu::Response {
         invoke_id: 1,
-        service: mms::Response::GetVariableAccessAttributes {
+        service: Response::GetVariableAccessAttributes {
             deletable: false,
             specification: TypeSpecification::Structure {
                 packed: true,
@@ -329,7 +343,8 @@ fn type_contract_retains_named_components_signed_lengths_and_absent_scl_metadata
     Ok(())
 }
 #[test]
-fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octets() -> Result<()> {
+fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octets(
+) -> AnyhowResult<()> {
     let variables = (0..4)
         .map(|_| json!({"domain":"PlantDomain","item":"GGIO1$ST$Ind"}))
         .collect::<Vec<_>>();
@@ -338,15 +353,15 @@ fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octet
         json!({"variables":variables}),
         &Limits::default(),
     )?;
-    let pdu = mms::Pdu::Response {
+    let pdu = Pdu::Response {
         invoke_id: 1,
-        service: mms::Response::Read {
+        service: Response::Read {
             access: None,
             results: vec![
-                data::AccessResult::Success(Data::Unsigned(u128::MAX)),
-                data::AccessResult::Success(Data::Float(data::FloatingPoint::Binary32(0x7fc12345))),
-                data::AccessResult::Failure(data::AccessError::Other(127)),
-                data::AccessResult::Success(Data::UtcTime([1, 2, 3, 4, 5, 6, 7, 0xef])),
+                AccessResult::Success(Data::Unsigned(u128::MAX)),
+                AccessResult::Success(Data::Float(FloatingPoint::Binary32(0x7fc12345))),
+                AccessResult::Failure(AccessError::Other(127)),
+                AccessResult::Success(Data::UtcTime([1, 2, 3, 4, 5, 6, 7, 0xef])),
             ],
         },
     };
@@ -361,16 +376,16 @@ fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octet
     Ok(())
 }
 #[test]
-fn directory_requires_progress_and_output_never_exceeds_actual_admission() -> Result<()> {
+fn directory_requires_progress_and_output_never_exceeds_actual_admission() -> AnyhowResult<()> {
     let query = parse(
         query::DIRECTORY,
         json!({"class":"domains","continue_after":"PlantDomain"}),
         &Limits::default(),
     )?;
     for names in [vec![], vec![Cow::Borrowed("PlantDomain")]] {
-        let pdu = mms::Pdu::Response {
+        let pdu = Pdu::Response {
             invoke_id: 1,
-            service: mms::Response::GetNameList {
+            service: Response::GetNameList {
                 names,
                 more_follows: true,
             },
@@ -380,9 +395,9 @@ fn directory_requires_progress_and_output_never_exceeds_actual_admission() -> Re
             Err(DriverError::SessionError(_))
         ));
     }
-    let pdu = mms::Pdu::Response {
+    let pdu = Pdu::Response {
         invoke_id: 1,
-        service: mms::Response::GetNameList {
+        service: Response::GetNameList {
             names: vec![Cow::Borrowed("OtherDomain")],
             more_follows: false,
         },
@@ -394,7 +409,7 @@ fn directory_requires_progress_and_output_never_exceeds_actual_admission() -> Re
     Ok(())
 }
 #[tokio::test]
-async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> Result<()> {
+async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> AnyhowResult<()> {
     let (mut fixture, _, ingress) = fixture(15000, vec![])?;
     fixture.devices.clear();
     fixture.points_by_device.clear();
@@ -408,9 +423,9 @@ async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> Result<()> 
         fixture.pending_ingress.clone(),
     );
     let (tx, mut rx) = mpsc::channel(1);
-    let count = Arc::new(tokio::sync::Semaphore::new(1));
-    let bytes = Arc::new(tokio::sync::Semaphore::new(65536));
-    handle.live.store(Some(Arc::new(crate::handle::Live {
+    let count = Arc::new(Semaphore::new(1));
+    let bytes = Arc::new(Semaphore::new(65536));
+    handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
         tx: mpsc::channel(1).0,
@@ -419,11 +434,11 @@ async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> Result<()> 
         query_count: Arc::clone(&count),
         query_bytes: Arc::clone(&bytes),
         controls: Arc::new(BTreeMap::new()),
-        control_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
-        control_count: Arc::new(tokio::sync::Semaphore::new(1)),
+        control_bytes: Arc::new(Semaphore::new(1024)),
+        control_count: Arc::new(Semaphore::new(1)),
         cancel: CancellationToken::new(),
-        quota: Arc::new(tokio::sync::Semaphore::new(1)),
-        result_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
+        quota: Arc::new(Semaphore::new(1)),
+        result_bytes: Arc::new(Semaphore::new(1024)),
     })));
     let result = observe(
         &handle,
@@ -439,7 +454,7 @@ async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> Result<()> 
         "native admission survives an uncollected queued job"
     );
     let job = rx.try_recv()?;
-    let mut owner = query_owner::Owner::new();
+    let mut owner = Owner::new();
     assert!(owner.admit(job, GENERATION).is_none());
     assert!(owner.is_empty());
     assert_eq!(count.available_permits(), 1);
@@ -447,15 +462,15 @@ async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> Result<()> 
     Ok(())
 }
 
-async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
-    let binary = std::env::var("NG_IEC61850_ENGINEERING_PEER_BIN")?;
+async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
+    let binary = env::var("NG_IEC61850_ENGINEERING_PEER_BIN")?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     drop(listener);
     let mut child = Command::new(binary)
         .args(["ed21", &port.to_string(), "no-data-reference"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
     let mut lines = BufReader::new(child.stdout.take().context("peer stdout")?).lines();
@@ -611,7 +626,7 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
                     )
                     .await?;
                 }
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), AnyhowError>(())
             };
             let reports = async {
                 timeout(Duration::from_secs(3), async {
@@ -622,13 +637,13 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
                             .map_err(|_| anyhow!("patches poisoned"))?
                             .is_empty()
                         {
-                            return Ok::<(), anyhow::Error>(());
+                            return Ok::<(), AnyhowError>(());
                         }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        time::sleep(Duration::from_millis(5)).await;
                     }
                 })
                 .await??;
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), AnyhowError>(())
             };
             tokio::try_join!(queries, reports)?;
         } else {
@@ -665,10 +680,10 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
             live.query_count.available_permits(),
             handle.channel.config.limits.max_pending_queries
         );
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
-    tokio::task::yield_now().await;
+    tokio_task::yield_now().await;
     let observed_state = supervisor.subscribe_state().borrow().clone();
     task.stop().await?;
     child.kill().await?;
@@ -682,27 +697,27 @@ async fn online_queries_with_peer(report_mode: bool) -> Result<()> {
 }
 #[tokio::test]
 #[ignore = "requires pinned independent engineering-test-peer binary"]
-async fn independent_peer_registered_queries_share_the_polling_association() -> Result<()> {
+async fn independent_peer_registered_queries_share_the_polling_association() -> AnyhowResult<()> {
     online_queries_with_peer(false).await
 }
 #[tokio::test]
 #[ignore = "requires pinned independent engineering-test-peer binary"]
-async fn independent_peer_registered_queries_keep_reports_and_gi_live() -> Result<()> {
+async fn independent_peer_registered_queries_keep_reports_and_gi_live() -> AnyhowResult<()> {
     online_queries_with_peer(true).await
 }
 
 #[tokio::test]
 #[ignore = "requires pinned independent engineering-test-peer binary"]
 async fn independent_peer_abandoned_query_retains_native_admission_until_its_late_response(
-) -> Result<()> {
-    let binary = std::env::var("NG_IEC61850_ENGINEERING_PEER_BIN")?;
+) -> AnyhowResult<()> {
+    let binary = env::var("NG_IEC61850_ENGINEERING_PEER_BIN")?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     drop(listener);
     let mut child = Command::new(binary)
         .args(["ed21", &port.to_string(), "no-data-reference"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
     let mut lines = BufReader::new(child.stdout.take().context("peer stdout")?).lines();
@@ -752,7 +767,7 @@ async fn independent_peer_abandoned_query_retains_native_admission_until_its_lat
                 if live.query_count.available_permits() == 2 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
@@ -773,7 +788,7 @@ async fn independent_peer_abandoned_query_retains_native_admission_until_its_lat
             admitted(4096, Duration::from_secs(1)),
         )
         .await?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;

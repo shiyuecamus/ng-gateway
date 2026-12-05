@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use bytes::BytesMut;
 use ng_proto_iec104::{
     asdu::{Asdu, Identifier, IDENTIFIER_BYTES},
@@ -10,9 +10,9 @@ use tokio_util::codec::{Decoder, Encoder};
 pub struct Codec;
 
 impl Encoder<Apdu> for Codec {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
-    fn encode(&mut self, apdu: Apdu, buf: &mut BytesMut) -> Result<()> {
+    fn encode(&mut self, apdu: Apdu, buf: &mut BytesMut) -> AnyhowResult<()> {
         apdu.encode(buf)?;
 
         Ok(())
@@ -22,9 +22,9 @@ impl Encoder<Apdu> for Codec {
 impl Decoder for Codec {
     type Item = Apdu;
 
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
-    fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>> {
+    fn decode(&mut self, buf: &mut BytesMut) -> AnyhowResult<Option<Self::Item>> {
         let Some(frame) = Frame::parse(buf.as_ref())? else {
             return Ok(None);
         };
@@ -50,6 +50,7 @@ impl Decoder for Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result as AnyhowResult;
     use bytes::Bytes;
     use ng_proto_iec104::{
         asdu::{Transmission, TypeId, VariableStructure},
@@ -58,7 +59,7 @@ mod tests {
 
     /// Invalid framing/ASDU identifier cannot yield success or consume a following message.
     #[test]
-    fn invalid_frame_or_asdu_identifier_never_consumes_or_returns_success() -> Result<()> {
+    fn invalid_frame_or_asdu_identifier_never_consumes_or_returns_success() -> AnyhowResult<()> {
         for invalid in [
             vec![0x68, 4, 0, 0, 0, 0],
             vec![0x68, 10, 0, 0, 1, 0, 1, 1, 3, 0, 1, 0],
@@ -100,7 +101,7 @@ mod tests {
 
     /// An invalid outgoing header/body pair is rejected before any bytes reach the writer.
     #[test]
-    fn encoding_rejects_header_payload_mismatch_without_partial_output() -> Result<()> {
+    fn encoding_rejects_header_payload_mismatch_without_partial_output() -> AnyhowResult<()> {
         let header = Header::try_from([0x68, 10, 0, 0, 0, 0])?;
         let mut output = BytesMut::from(&b"retained"[..]);
         let original = output.clone();
@@ -112,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_iapci() -> Result<()> {
+    fn decode_iapci() -> AnyhowResult<()> {
         let mut codec = Codec;
         let mut buf = BytesMut::from(
             &[
@@ -163,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_iapci() -> Result<()> {
+    fn encode_iapci() -> AnyhowResult<()> {
         let mut codec = Codec;
         let apdu = Apdu {
             header: Header::try_from((

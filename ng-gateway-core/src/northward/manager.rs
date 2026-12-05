@@ -11,19 +11,21 @@ use super::{
     actor::AppActor,
     alarm_monitor::QuotaAlarmMonitor,
     extension::HostExtensionStoreHub,
-    loader::RegisteredFactory,
     native::{configuration_outcome, configuration_start_error},
     router::{SubscriptionInfo, SubscriptionRouter},
     subscription_sync::{compute_sync_plan, DeviceSyncStatus, SubscriptionSyncTracker, SyncPlan},
 };
 use crate::{
-    native_operation::OperationScope,
+    native_operation::{ComponentBackend, OperationScope},
     northward::{bus::NorthwardEventsBus, loader::NorthwardRegistry},
-    southward::snapshot_cache::SnapshotDispatch,
+    southward::{snapshot_cache::SnapshotDispatch, SubscriptionFilter},
 };
+use parking_lot::Mutex;
+use serde_json::Value;
+use tokio::{runtime::Handle, sync::Mutex as SyncMutex, task, time::Instant as TimeInstant};
+use uuid::Uuid;
 
 use dashmap::DashMap;
-use futures::future::join_all;
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
     core::metrics::{AppActorState, NorthwardAppStatsSnapshot, NorthwardManagerMetricsSnapshot},
@@ -40,10 +42,10 @@ use ng_gateway_domain::{
     settings::ExtensionStoreSettings,
     NorthwardManager,
 };
-use ng_gateway_models::sample::Freshness;
+use ng_gateway_models::{lifecycle::DeliveryDrain, sample::Freshness};
 use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_repository::app_ext::AppExtensionStore;
-use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     admission::ByteBudget as PluginBudget,
     ingress::SampleIngress,
@@ -66,15 +68,16 @@ use tracing::{debug, error, info, warn};
 #[derive(Clone)]
 pub struct NGNorthwardManager {
     /// The same process original already retained by the actual southward manager.
-    pub(super) allocation_budget: ng_gateway_runtime::admission::ByteBudget,
+    pub(super) allocation_budget: ByteBudget,
     /// Plugin data and replies retain this account on the same host aggregate.
     pub(super) plugin_budget: PluginBudget,
-    pub(super) host_runtime: tokio::runtime::Handle,
+    pub(super) host_runtime: Handle,
     /// Plugin registry: plugin_id -> Factory (passed from Gateway)
     pub(super) plugin_registry: NorthwardRegistry,
 
     /// Active app actors: app_id -> AppActor
     pub(super) app_actors: Arc<DashMap<i32, Arc<AppActor>>>,
+    deliveries: Arc<Mutex<Option<DeliveryDrain>>>,
 
     /// Subscription router for device -> apps resolution
     pub(super) router: Arc<SubscriptionRouter>,
@@ -88,9 +91,9 @@ pub struct NGNorthwardManager {
     /// Tracker storing per-app subscription reconciliation state.
     pub(super) subscription_tracker: Arc<SubscriptionSyncTracker>,
     /// Serialize lifecycle admission per app across API updates and wake scans.
-    subscription_sync_locks: Arc<DashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
+    subscription_sync_locks: Arc<DashMap<i32, Arc<SyncMutex<()>>>>,
     /// Serialize create, stop and replace for the same application identity.
-    app_lifecycle_locks: Arc<DashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
+    app_lifecycle_locks: Arc<DashMap<i32, Arc<SyncMutex<()>>>>,
 
     /// Host-owned extension store hub (actor-backed).
     pub(super) extension_store_hub: HostExtensionStoreHub,
@@ -123,8 +126,8 @@ impl NGNorthwardManager {
     pub(crate) async fn validate_app_config_transition(
         &self,
         plugin_id: i32,
-        previous: Option<&serde_json::Value>,
-        candidate: &serde_json::Value,
+        previous: Option<&Value>,
+        candidate: &Value,
         deadline: Option<Instant>,
     ) -> NGResult<()> {
         let registration = self
@@ -136,8 +139,8 @@ impl NGNorthwardManager {
                     "northward plugin {plugin_id} is unavailable for configuration validation"
                 ))
             })?;
-        match &registration.factory {
-            RegisteredFactory::Native(native) => {
+        match registration.factory.backend() {
+            ComponentBackend::Native(native) => {
                 let scope = OperationScope::new()?;
                 let next = scope.convert(&native.factory, candidate, deadline).await?;
                 if let Some(previous) = previous {
@@ -149,8 +152,7 @@ impl NGNorthwardManager {
                     configuration_outcome(validation, deadline).await?;
                 }
             }
-            #[cfg(test)]
-            RegisteredFactory::Linked(factory) => {
+            ComponentBackend::Fixture(factory) => {
                 let next = factory
                     .convert_plugin_config(candidate.clone())
                     .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
@@ -185,7 +187,7 @@ impl NGNorthwardManager {
         metrics_hub: Arc<NGMetricsHub>,
         southward_manager: Arc<NGSouthwardManager>,
         store: AppExtensionStore,
-        host_runtime: tokio::runtime::Handle,
+        host_runtime: Handle,
         extension_store: ExtensionStoreSettings,
     ) -> NGResult<Arc<Self>> {
         let quota_management = Arc::new(OnceLock::new());
@@ -200,6 +202,7 @@ impl NGNorthwardManager {
             host_runtime: host_runtime.clone(),
             plugin_registry,
             app_actors,
+            deliveries: Arc::default(),
             router: Arc::new(SubscriptionRouter::new(
                 southward_manager.allocation_budget.clone(),
             )),
@@ -247,54 +250,33 @@ impl NGNorthwardManager {
         if has_current && ready_generation.is_none() {
             return false;
         }
-        let targets: Vec<_> = self
-            .router
-            .resolve_iter(device_id)
-            .map(|app_id| {
-                let lifecycle_admitted = self
-                    .subscription_tracker
-                    .get_state(app_id, device_id)
-                    .is_some_and(|state| match ready_generation {
-                        Some(generation) => {
-                            state.status == DeviceSyncStatus::Connected
-                                && state.generation == generation
-                        }
-                        None => state.status == DeviceSyncStatus::Disconnected,
-                    });
-                (
-                    app_id,
-                    self.app_actors
-                        .get(&app_id)
-                        .map(|entry| Arc::clone(entry.value())),
-                    lifecycle_admitted,
-                )
-            })
-            .collect();
-        let results = join_all(
-            targets
-                .into_iter()
-                .map(|(app_id, actor, lifecycle_admitted)| {
-                    let dispatch = dispatch.clone();
-                    async move {
-                        if !lifecycle_admitted {
-                            return false;
-                        }
-                        let Some(actor) = actor else {
-                            return false;
-                        };
-                        match actor.send_snapshot(dispatch).await {
-                            Ok(true) => true,
-                            Ok(false) => false,
-                            Err(error) => {
-                                warn!(app_id, %error, "Latest-state admission will be retried");
-                                false
-                            }
-                        }
+        let mut accepted = true;
+        for app_id in self.router.resolve_iter(device_id) {
+            let announced = self
+                .subscription_tracker
+                .get_state(app_id, device_id)
+                .is_some_and(|state| match ready_generation {
+                    Some(generation) => {
+                        state.status == DeviceSyncStatus::Connected
+                            && state.generation == generation
                     }
-                }),
-        )
-        .await;
-        results.into_iter().all(|admitted| admitted)
+                    None => state.status == DeviceSyncStatus::Disconnected,
+                });
+            let actor = self.get_app(app_id);
+            if let Some(actor) = actor.filter(|_| announced) {
+                match actor.send_snapshot(&dispatch) {
+                    Ok(admitted) => accepted &= admitted,
+                    Err(error) => {
+                        accepted = false;
+                        warn!(app_id, %error, "Latest-state admission will be retried");
+                    }
+                }
+            } else {
+                accepted = false;
+            }
+            task::consume_budget().await;
+        }
+        accepted
     }
 
     /// Derive lifecycle changes from authoritative topology on every wake and
@@ -355,7 +337,7 @@ impl NGNorthwardManager {
             };
             let current = match self
                 .southward_manager
-                .list_connected_devices(crate::southward::SubscriptionFilter::DeviceIds(ids))
+                .list_connected_devices(SubscriptionFilter::DeviceIds(ids))
             {
                 Ok(current) => current,
                 Err(error) => {
@@ -404,7 +386,7 @@ impl NGNorthwardManager {
                 }
             };
             let connect = SyncPlan {
-                connect_filter: Some(crate::southward::SubscriptionFilter::DeviceIds(ids)),
+                connect_filter: Some(SubscriptionFilter::DeviceIds(ids)),
                 disconnect_ids: None,
             };
             if let Err(error) = self.execute_subscription_sync(app_id, connect).await {
@@ -488,7 +470,7 @@ impl NGNorthwardManager {
     ) -> NGResult<()> {
         let lock = self.app_lifecycle_lock(app.id);
         let lifecycle_guard = lock.lock().await;
-        self.teardown_app_locked(app.id).await?;
+        self.teardown_app_locked(app.id, None).await?;
         let result = self
             .create_app_locked(
                 app,
@@ -502,7 +484,7 @@ impl NGNorthwardManager {
         result
     }
 
-    fn app_lifecycle_lock(&self, app_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+    fn app_lifecycle_lock(&self, app_id: i32) -> Arc<SyncMutex<()>> {
         // Retired IDs with no holder/waiter need not accumulate forever. A held
         // or queued lock is never removed and therefore cannot split its epoch.
         self.app_lifecycle_locks
@@ -510,7 +492,7 @@ impl NGNorthwardManager {
         Arc::clone(
             self.app_lifecycle_locks
                 .entry(app_id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .or_insert_with(|| Arc::new(SyncMutex::new(())))
                 .value(),
         )
     }
@@ -563,8 +545,8 @@ impl NGNorthwardManager {
         }
         .await;
         if let Err(start_error) = startup {
-            self.remove_subscription(app.id);
-            if let Err(stop_error) = actor.stop().await {
+            self.remove_route(app.id);
+            if let Err(stop_error) = actor.stop(None).await {
                 self.refresh_metrics_from_registry();
                 return Err(NGError::ShutdownError(format!("App {} startup failed: {start_error}; candidate remains quarantined because shutdown is incomplete: {stop_error}", app.id)));
             }
@@ -591,7 +573,7 @@ impl NGNorthwardManager {
         let sync_lock = Arc::clone(
             self.subscription_sync_locks
                 .entry(app_id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .or_insert_with(|| Arc::new(SyncMutex::new(())))
                 .value(),
         );
         let sync_guard = sync_lock.lock().await;
@@ -669,7 +651,7 @@ impl NGNorthwardManager {
                     .southward_manager
                     .snapshot_dispatches(snapshot.device_id)
                 {
-                    match actor.send_snapshot(dispatch).await {
+                    match actor.send_snapshot(&dispatch) {
                         Ok(true) => {}
                         Ok(false) => self
                             .southward_manager
@@ -737,23 +719,27 @@ impl NGNorthwardManager {
     pub async fn stop_and_remove_app(&self, app_id: i32) -> NGResult<()> {
         let lock = self.app_lifecycle_lock(app_id);
         let lifecycle_guard = lock.lock().await;
-        let result = self.teardown_app_locked(app_id).await;
+        let result = self.teardown_app_locked(app_id, None).await;
         drop(lifecycle_guard);
         result
     }
 
-    async fn teardown_app_locked(&self, app_id: i32) -> NGResult<()> {
+    async fn teardown_app_locked(
+        &self,
+        app_id: i32,
+        deadline: Option<TimeInstant>,
+    ) -> NGResult<()> {
         let actor = self
             .app_actors
             .get(&app_id)
             .map(|entry| Arc::clone(entry.value()));
         // Stop admitting output immediately. Registry ownership and diagnostics
         // remain until every native/owned task has actually stopped.
-        self.remove_subscription(app_id);
+        self.remove_route(app_id);
         let Some(actor) = actor else {
             return Ok(());
         };
-        if let Err(error) = actor.stop().await {
+        if let Err(error) = actor.stop(deadline).await {
             self.refresh_metrics_from_registry();
             return Err(error);
         }
@@ -915,9 +901,7 @@ impl NGNorthwardManager {
     /// This removes all subscriptions for this app from the router.
     /// The subscriptions should already be deleted from the database.
     pub fn remove_subscription(&self, app_id: i32) {
-        self.router.remove(app_id);
-        self.subscription_tracker.clear_app(app_id);
-        self.subscription_sync_locks.remove(&app_id);
+        self.remove_route(app_id);
         if let Some(actor) = self.app_actors.get(&app_id) {
             if let Err(error) = actor.retain_snapshot_devices(&HashSet::new()) {
                 warn!(app_id, %error, "Unable to clear removed subscription's delivery slots");
@@ -926,21 +910,44 @@ impl NGNorthwardManager {
         info!("Removed subscription for app {}", app_id);
     }
 
-    /// Shutdown all apps
-    pub async fn shutdown(&self) -> NGResult<()> {
+    fn remove_route(&self, app_id: i32) {
+        self.router.remove(app_id);
+        self.subscription_tracker.clear_app(app_id);
+        self.subscription_sync_locks.remove(&app_id);
+    }
+
+    pub(crate) fn delivery_drain(&self) -> Option<DeliveryDrain> {
+        *self.deliveries.lock()
+    }
+
+    /// Retire every actor under the same process deadline.
+    pub async fn shutdown(&self, deadline: TimeInstant) -> NGResult<()> {
         info!(
             "Shutting down northward manager with {} apps",
             self.app_actors.len()
         );
 
-        let app_ids: Vec<i32> = self.app_actors.iter().map(|e| *e.key()).collect();
+        let actors: Vec<_> = self
+            .app_actors
+            .iter()
+            .map(|entry| {
+                entry.value().fence_deliveries(Some(deadline));
+                Arc::clone(entry.value())
+            })
+            .collect();
 
         let mut failures = Vec::new();
-        for app_id in app_ids {
-            if let Err(error) = self.stop_and_remove_app(app_id).await {
+        let mut drained = DeliveryDrain::default();
+        for actor in &actors {
+            let app_id = actor.app_id();
+            let lock = self.app_lifecycle_lock(app_id);
+            let _guard = lock.lock().await;
+            if let Err(error) = self.teardown_app_locked(app_id, Some(deadline)).await {
                 failures.push(format!("app {app_id}: {error}"));
             }
+            drained += actor.delivery_drain();
         }
+        self.deliveries.lock().get_or_insert(drained);
         self.router.clear();
         if let Err(error) = self.quota_alarms.stop().await {
             failures.push(format!("extension storage alarms: {error}"));
@@ -983,7 +990,7 @@ impl NorthwardManager for NGNorthwardManager {
 
     fn publish_extension_store_quota(
         &self,
-        expected_owner: uuid::Uuid,
+        expected_owner: Uuid,
         expected_revision: u64,
         policy: ExtensionStoreSettings,
     ) -> NGResult<u64> {
@@ -1011,30 +1018,41 @@ mod shutdown_tests {
         settings::{ExtensionStoreSettings, Northward, Southward},
     };
     use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
-    use ng_gateway_runtime::allocation::Shared;
+    use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
     use ng_gateway_sdk::{
+        allocation::{PreparedShared, Shared as AllocationShared},
         delivery::{DeliveryRequest, DeliveryTicket},
+        engineering,
         error::{NorthwardError, NorthwardResult},
         northward::{
             model::QueuePolicy, NorthwardInitContext, Plugin, PluginConfig, PluginFactory,
         },
         retry::RetryPolicy,
-        supervision::state::{ConnectionState, Phase},
+        revocation,
+        supervision::{
+            observer::NorthwardObserverLabels,
+            state::{ConnectionState, Phase},
+        },
     };
     use ng_gateway_test_support::sqlite::InstalledSqlite;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+    use serde_json::Value;
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
     };
-    use tokio::sync::watch;
+    use tokio::{runtime::Handle, sync::watch, time::Instant};
     use tokio_util::sync::CancellationToken;
+    use watch::{Receiver, Sender};
 
     #[derive(Debug)]
     struct TestConfig;
     impl PluginConfig for TestConfig {}
 
     struct StopFailurePlugin {
-        state: watch::Sender<Arc<ConnectionState>>,
+        state: Sender<Arc<ConnectionState>>,
         stops: Arc<AtomicUsize>,
     }
     #[async_trait]
@@ -1048,7 +1066,7 @@ mod shutdown_tests {
                 reason: "test producer still owns native I/O".into(),
             })
         }
-        fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+        fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
             self.state.subscribe()
         }
         async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
@@ -1064,25 +1082,22 @@ mod shutdown_tests {
         async fn create_plugin(
             &self,
             context: NorthwardInitContext,
-        ) -> NorthwardResult<ng_gateway_sdk::allocation::Shared<dyn Plugin>> {
+        ) -> NorthwardResult<AllocationShared<dyn Plugin>> {
             let output_storage =
-                ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
-                    .map_err(
-                        |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                            reason: format!("fixture plugin output admission refused: {error}"),
-                        },
-                    )?;
+                PreparedShared::try_new(&context.allocation_budget).map_err(|error| {
+                    NorthwardError::RuntimeError {
+                        reason: format!("fixture plugin output admission refused: {error}"),
+                    }
+                })?;
 
             self.creates.fetch_add(1, Ordering::AcqRel);
             let initial = ConnectionState::arc_now(Phase::Connected, 1);
             context
                 .observer_factory
-                .create_northward(
-                    ng_gateway_sdk::supervision::observer::NorthwardObserverLabels {
-                        app_id: context.app_id,
-                        plugin_kind: Arc::from("shutdown-fixture"),
-                    },
-                )
+                .create_northward(NorthwardObserverLabels {
+                    app_id: context.app_id,
+                    plugin_kind: Arc::from("shutdown-fixture"),
+                })
                 .on_state(&initial);
             let (state, _) = watch::channel(initial);
             Ok(output_storage
@@ -1090,17 +1105,12 @@ mod shutdown_tests {
                     state,
                     stops: Arc::clone(&self.stops),
                 })
-                .map_err(
-                    |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                        reason: format!("plugin output initialization failed: {error}"),
-                    },
-                )?
-                .map(|value| value as &dyn ng_gateway_sdk::northward::Plugin))
+                .map_err(|error| NorthwardError::RuntimeError {
+                    reason: format!("plugin output initialization failed: {error}"),
+                })?
+                .map(|value| value as &dyn Plugin))
         }
-        fn convert_plugin_config(
-            &self,
-            _: serde_json::Value,
-        ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+        fn convert_plugin_config(&self, _: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
             Ok(Arc::new(TestConfig))
         }
         fn validate_config_transition(
@@ -1127,18 +1137,18 @@ mod shutdown_tests {
             Arc::new(DashMap::new()),
             Arc::clone(&metrics),
             Arc::new(Southward::default()),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            Arc::new(revocation::Unavailable),
+            Arc::new(engineering::Unavailable),
             {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
-            },
-            tokio::runtime::Handle::current(),
+            }
+            .into(),
+            Handle::current(),
         )?);
         let creates = Arc::new(AtomicUsize::new(0));
         let stops = Arc::new(AtomicUsize::new(0));
@@ -1148,11 +1158,7 @@ mod shutdown_tests {
                 creates: Arc::clone(&creates),
                 stops: Arc::clone(&stops),
             })
-            .map_err(|error| {
-                ng_gateway_domain::error::NGError::Error(format!(
-                    "fixture factory admission refused: {error}"
-                ))
-            })?
+            .map_err(|error| NGError::Error(format!("fixture factory admission refused: {error}")))?
             .map(|value| value as &dyn PluginFactory);
         plugins.insert(
             3,
@@ -1182,7 +1188,7 @@ mod shutdown_tests {
             Arc::clone(&metrics),
             southward,
             repository.app_extensions(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             ExtensionStoreSettings::default(),
         )?;
         let app = AppActivation {
@@ -1242,7 +1248,9 @@ mod shutdown_tests {
         assert_eq!(creates.load(Ordering::Acquire), 1);
         assert_eq!(stops.load(Ordering::Acquire), 1);
         assert!(matches!(
-            manager.shutdown().await,
+            manager
+                .shutdown(Instant::now() + Duration::from_secs(2))
+                .await,
             Err(NGError::ShutdownError(_))
         ));
         assert!(manager

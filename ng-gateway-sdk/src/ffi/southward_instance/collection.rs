@@ -22,7 +22,8 @@ use crate::{
         },
         object::{self, DriverModel, OfferedObject},
         operation::{self, AcknowledgementMode, Reply},
-        owned,
+        owned::{self, Prepared},
+        preparation_observer::Capture,
         sample_batch::Source,
     },
     southward::{types::DataPointType, CollectItem, RuntimePoint},
@@ -145,8 +146,7 @@ pub unsafe extern "C" fn prepare(
     raw: NgSouthwardCollectionPlan,
     output: *mut NgNativeObject,
 ) -> u32 {
-    #[cfg(feature = "phase01-observation")]
-    let _allocations = crate::ffi::preparation_observer::Capture::begin();
+    let _allocations = Capture::begin();
     if output.is_null() || !output.is_aligned() {
         return NG_STATUS_INVALID_BUFFER;
     }
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn prepare(
         return NG_STATUS_RESOURCE_RETIRED;
     }
     let prepared = catch_unwind(AssertUnwindSafe(|| {
-        let storage = owned::Prepared::<Shared<PreparedCollection>>::new(&instance.pending)
+        let storage = Prepared::<Shared<PreparedCollection>>::new(&instance.pending)
             .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         // SAFETY: The original topologies and exact keys remain live in this call.
         let group = unsafe { PreparedCollection::from_abi(instance, raw) }?;
@@ -238,7 +238,7 @@ pub unsafe extern "C" fn start(
             generation: request.identity.generation.into(),
             attempt: request.identity.attempt,
         };
-        let Ok(storage) = owned::Prepared::<CollectionOutcome>::new(&instance.pending) else {
+        let Ok(storage) = Prepared::<CollectionOutcome>::new(&instance.pending) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
         let group = group.clone();

@@ -6,7 +6,7 @@ use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::ffi::abi::{
     NgBudgetUsage, NgHostBudget, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_RETIRED,
 };
-use std::{error::Error, ffi::c_void, path::PathBuf, ptr};
+use std::{env, error::Error, ffi::c_void, path::PathBuf, ptr};
 
 struct Observation<'a> {
     original: &'a ByteBudget,
@@ -37,7 +37,7 @@ unsafe extern "C" fn observe(context: *mut c_void, usage: NgBudgetUsage) -> u32 
 fn separately_linked_budget_keeps_original_charge_and_refuses_closed_admission(
 ) -> Result<(), Box<dyn Error>> {
     let image = PathBuf::from(
-        std::env::var_os("NG_PHASE01_PORTABLE_BUDGET_IMAGE").ok_or("missing built budget image")?,
+        env::var_os("NG_PHASE01_PORTABLE_BUDGET_IMAGE").ok_or("missing built budget image")?,
     )
     .canonicalize()?;
     // SAFETY: The path points to the isolated product test image built from the SDK storage source.

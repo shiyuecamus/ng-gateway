@@ -1,9 +1,10 @@
 //! Report expression and binding facts for function ownership reviews.
 
+use ast::{AwaitExpr, BlockExpr, Expr, Fn, MacroCall, Param, Pat, PathExpr, UnaryOp};
 mod multiple_inputs;
 
 use crate::{CallTarget, Definition};
-use anyhow::{Context, Result};
+use anyhow::{Context, Error as AnyhowError, Result as AnyhowResult};
 use multiple_inputs::MultipleInputs;
 use ra_ap_hir::{
     db::HirDatabase, Adjust, Adjustment, Adt, AsAssocItem, AssocItem, AssocItemContainer,
@@ -102,10 +103,10 @@ struct MethodReceiver {
 
 impl Facts {
     pub(super) fn inspect<DB: HirDatabase>(
-        function: &ast::Fn,
+        function: &Fn,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let definition = semantic
             .to_fn_def(function)
             .context("Rust function definition is absent")?;
@@ -183,10 +184,10 @@ impl Association {
 impl Factory {
     fn inspect<DB: HirDatabase>(
         function: Function,
-        body: &ast::BlockExpr,
+        body: &BlockExpr,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let database = semantic.db;
         let output = if function.is_async(database) {
             function.async_ret_type(database)
@@ -213,11 +214,11 @@ impl Factory {
 impl Unary {
     fn inspect<DB: HirDatabase>(
         function: Function,
-        syntax: &ast::Fn,
-        body: &ast::BlockExpr,
+        syntax: &Fn,
+        body: &BlockExpr,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let database = semantic.db;
         let parameter = function
             .assoc_fn_params(database)
@@ -249,7 +250,7 @@ impl Unary {
 
 impl UnaryUse {
     fn inspect<'db, DB: HirDatabase>(
-        body: &ast::BlockExpr,
+        body: &BlockExpr,
         binding: Local<'db>,
         adt: Adt,
         semantic: &Semantics<'db, DB>,
@@ -259,7 +260,7 @@ impl UnaryUse {
             .filter(|_| body.statements().next().is_none())
         {
             match tail {
-                ast::Expr::FieldExpr(field)
+                Expr::FieldExpr(field)
                     if field
                         .expr()
                         .is_some_and(|base| binds(&base, Some(binding), semantic)) =>
@@ -275,7 +276,7 @@ impl UnaryUse {
                         Self::IndirectField
                     };
                 }
-                ast::Expr::MatchExpr(pattern)
+                Expr::MatchExpr(pattern)
                     if pattern
                         .expr()
                         .is_some_and(|value| directly_matches(&value, binding, semantic)) =>
@@ -286,9 +287,9 @@ impl UnaryUse {
             }
         }
         let used = body.syntax().descendants().any(|node| {
-            ast::PathExpr::cast(node.clone())
-                .is_some_and(|path| binds(&ast::Expr::PathExpr(path), Some(binding), semantic))
-                || ast::MacroCall::can_cast(node.kind())
+            PathExpr::cast(node.clone())
+                .is_some_and(|path| binds(&Expr::PathExpr(path), Some(binding), semantic))
+                || MacroCall::can_cast(node.kind())
         });
         if used {
             Self::Other
@@ -299,12 +300,12 @@ impl UnaryUse {
 }
 
 fn directly_matches<'db, DB: HirDatabase>(
-    expression: &ast::Expr,
+    expression: &Expr,
     binding: Local<'db>,
     semantic: &Semantics<'db, DB>,
 ) -> bool {
     match expression {
-        ast::Expr::PrefixExpr(prefix) if prefix.op_kind() == Some(ast::UnaryOp::Deref) => {
+        Expr::PrefixExpr(prefix) if prefix.op_kind() == Some(UnaryOp::Deref) => {
             prefix.expr().is_some_and(|base| {
                 binds(&base, Some(binding), semantic)
                     && semantic
@@ -318,12 +319,12 @@ fn directly_matches<'db, DB: HirDatabase>(
 
 impl Construction {
     fn inspect<DB: HirDatabase>(
-        tail: &ast::Expr,
+        tail: &Expr,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let construction = match tail {
-            ast::Expr::RecordExpr(record)
+            Expr::RecordExpr(record)
                 if record.record_expr_field_list().is_some_and(|fields| {
                     fields.dotdot_token().is_none()
                         && fields.fields().all(|field| {
@@ -335,7 +336,7 @@ impl Construction {
             {
                 Self::Record
             }
-            ast::Expr::PathExpr(path)
+            Expr::PathExpr(path)
                 if path
                     .path()
                     .and_then(|path| semantic.resolve_path(&path))
@@ -345,7 +346,7 @@ impl Construction {
             {
                 Self::UnitVariant
             }
-            ast::Expr::CallExpr(call) => {
+            Expr::CallExpr(call) => {
                 let expression = call.expr().context("Factory call lacks its callee")?;
                 let Some(callee) = semantic.resolve_expr_as_callable(&expression) else {
                     return Ok(Self::Other);
@@ -383,10 +384,10 @@ impl Construction {
     }
 }
 
-fn independent_value<DB: HirDatabase>(value: &ast::Expr, semantic: &Semantics<'_, DB>) -> bool {
+fn independent_value<DB: HirDatabase>(value: &Expr, semantic: &Semantics<'_, DB>) -> bool {
     match value {
-        ast::Expr::Literal(_) => true,
-        ast::Expr::PathExpr(path) => path
+        Expr::Literal(_) => true,
+        Expr::PathExpr(path) => path
             .path()
             .and_then(|path| semantic.resolve_path(&path))
             .is_some_and(|item| {
@@ -401,22 +402,22 @@ fn independent_value<DB: HirDatabase>(value: &ast::Expr, semantic: &Semantics<'_
 
 impl Body {
     fn inspect<DB: HirDatabase>(
-        body: ast::BlockExpr,
-        function: &ast::Fn,
+        body: BlockExpr,
+        function: &Fn,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let statements = body.statements().count();
         let Some(tail) = body.tail_expr().filter(|_| statements == 0) else {
             return Ok(Self::Other { statements });
         };
-        let awaited = ast::AwaitExpr::cast(tail.syntax().clone());
+        let awaited = AwaitExpr::cast(tail.syntax().clone());
         let leaf = match &awaited {
             Some(awaited) => awaited.expr().context("Await expression lacks its input")?,
             None => tail.clone(),
         };
         let (callee, arguments, receiver, direct_parameters) = match leaf {
-            ast::Expr::CallExpr(call) => {
+            Expr::CallExpr(call) => {
                 let expression = call.expr().context("Tail call lacks a callee expression")?;
                 let callable = semantic
                     .resolve_expr_as_callable(&expression)
@@ -432,7 +433,7 @@ impl Body {
                     direct_parameters,
                 )
             }
-            ast::Expr::MethodCallExpr(call) => {
+            Expr::MethodCallExpr(call) => {
                 let method = semantic
                     .resolve_method_call(&call)
                     .context("Tail method call is unresolved")?;
@@ -465,7 +466,7 @@ impl Body {
                     Some(parameter) => (semantic.to_def(parameter), "self_parameter"),
                     None => (bindings.next().flatten(), "first_parameter"),
                 };
-                Ok::<_, anyhow::Error>(MethodReceiver {
+                Ok::<_, AnyhowError>(MethodReceiver {
                     binding: if binds(&expression, expected, semantic) {
                         role
                     } else {
@@ -515,21 +516,21 @@ impl Body {
 }
 
 pub(super) fn parameter_binding<'db, DB: HirDatabase>(
-    parameter: ast::Param,
+    parameter: Param,
     semantic: &Semantics<'db, DB>,
 ) -> Option<Local<'db>> {
-    let ast::Pat::IdentPat(pattern) = parameter.pat()? else {
+    let Pat::IdentPat(pattern) = parameter.pat()? else {
         return None;
     };
     semantic.to_def(&pattern)
 }
 
 pub(super) fn binds<'db, DB: HirDatabase>(
-    expression: &ast::Expr,
+    expression: &Expr,
     expected: Option<Local<'db>>,
     semantic: &Semantics<'db, DB>,
 ) -> bool {
-    let (ast::Expr::PathExpr(path), Some(expected)) = (expression, expected) else {
+    let (Expr::PathExpr(path), Some(expected)) = (expression, expected) else {
         return false;
     };
     path.path().and_then(|path| semantic.resolve_path(&path))
@@ -537,17 +538,17 @@ pub(super) fn binds<'db, DB: HirDatabase>(
 }
 
 fn is_adjusted<DB: HirDatabase>(
-    expression: &ast::Expr,
+    expression: &Expr,
     semantic: &Semantics<'_, DB>,
-) -> Result<bool> {
+) -> AnyhowResult<bool> {
     Ok(adjustments(expression, semantic)?.is_some_and(|adjustments| !adjustments.is_empty()))
 }
 
 /// Preserve the original unresolved-expression error and the whole adjustment list.
 fn adjustments<'db, DB: HirDatabase>(
-    expression: &ast::Expr,
+    expression: &Expr,
     semantic: &Semantics<'db, DB>,
-) -> Result<Option<Vec<Adjustment<'db>>>> {
+) -> AnyhowResult<Option<Vec<Adjustment<'db>>>> {
     semantic
         .type_of_expr(expression)
         .context("Tail call input type is unresolved")?;

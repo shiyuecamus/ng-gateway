@@ -8,8 +8,9 @@ use super::{
     read_records,
 };
 use crate::response::handler::RetainResponse;
-use actix_web::{body::MessageBody, http::StatusCode, test, Responder};
+use actix_web::{body::MessageBody, http::StatusCode, rt, test, Responder};
 use bytes::Bytes;
+use mpsc::Sender;
 use ng_gateway_domain::{
     enums::common::Status,
     ports::menu::{MenuReadError, MenuSelection},
@@ -17,8 +18,10 @@ use ng_gateway_domain::{
 };
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use sea_orm::sqlx;
+use serde_json::Value;
 use std::{
-    io,
+    error::Error as StdError,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     mem::size_of,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -26,6 +29,7 @@ use std::{
     },
     time::Duration,
 };
+use test::TestRequest;
 use tokio::{sync::Notify, time::timeout};
 
 const DEADLOCK_GUARD: Duration = Duration::from_secs(5);
@@ -48,7 +52,7 @@ async fn assigned_tree(
     )
     .await?;
     let reply = receiver::render_accessible(rows);
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/api/menu/accessable")
         .to_http_request();
     let response = reply.retain_response().respond_to(&request);
@@ -56,12 +60,12 @@ async fn assigned_tree(
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("menu responder did not produce its owned wire bytes").into())
+        .map_err(|_| IoError::other("menu responder did not produce its owned wire bytes").into())
 }
 
 /// All fixture menus are independent roots. Do not impose order on assigned SQL rows.
 fn tree_ids(wire: &Bytes) -> TestResult<Vec<i32>> {
-    let value: serde_json::Value = serde_json::from_slice(wire)?;
+    let value: Value = serde_json::from_slice(wire)?;
     assert_eq!(value["code"], 0);
     let values = value["data"]
         .as_array()
@@ -86,20 +90,20 @@ async fn seed_menu(fixture: &Fixture, id: i32, status: i16) -> TestResult {
     sqlx::query("INSERT INTO main.menu(id,name,parent_id,type,path,component,title,status) VALUES(?,?,0,1,?,'fixture-component','fixture-title',?)")
         .bind(id).bind(format!("menu-leaf-{id}"))
         .bind(format!("/menu-leaf/{id}")).bind(status)
-        .execute(fixture.db.get_sqlite_connection_pool()).await?;
+        .execute(fixture.seed_db.get_sqlite_connection_pool()).await?;
     Ok(())
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
 /// Closing the sender releases the native callback on success and every early exit.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -272,7 +276,7 @@ async fn menu_snapshot_arguments_refuse_recover_and_survive_actual_waiter_abort(
         .checked_mul(size_of::<i32>())
         .ok_or("ID bytes overflow")?;
     let reader = Arc::clone(&fixture.reader);
-    let waiter = actix_web::rt::spawn(async move {
+    let waiter = rt::spawn(async move {
         let parts = input.into_parts();
         let rows = read_records(
             reader.as_ref(),
@@ -284,13 +288,13 @@ async fn menu_snapshot_arguments_refuse_recover_and_survive_actual_waiter_abort(
         )
         .await?;
         let reply = receiver::render_accessible(rows);
-        let request = test::TestRequest::get()
+        let request = TestRequest::get()
             .uri("/api/menu/accessable")
             .to_http_request();
         let response = reply.retain_response().respond_to(&request);
         assert_eq!(response.status(), StatusCode::OK);
         drop(response);
-        Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<(), Box<dyn StdError>>(())
     });
     // No other SQL is submitted after the hook is armed. The pool's native
     // worker/storage domain is independent of the Web/input domain in Fixture,
@@ -311,29 +315,29 @@ async fn menu_snapshot_arguments_refuse_recover_and_survive_actual_waiter_abort(
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "menu query never reached native progress callback",
         )
     })?;
     let joined = joined.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "menu waiter did not retire after abort",
         )
     })?;
     assert!(joined.is_err_and(|error| error.is_cancelled()));
     if let Some(retired) = retired {
         retired.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "native menu callback did not retire",
             )
         })?;
     }
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "menu pool/native scope did not close",
         )
     })??;

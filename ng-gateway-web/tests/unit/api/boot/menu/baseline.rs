@@ -6,7 +6,7 @@ use ng_gateway_domain::enums::{common::Status, menu::MenuType};
 use ng_gateway_test_support::sqlite_rows::SqliteInteger;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
-    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Select, Statement,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -63,7 +63,7 @@ pub(super) struct OriginalMenuInfo {
     pub(super) hide_in_menu: bool,
     pub(super) hide_children_in_menu: bool,
 }
-fn query() -> sea_orm::Select<Menu> {
+fn query() -> Select<Menu> {
     Menu::find().select_only().columns([
         MenuColumn::Id,
         MenuColumn::ParentId,

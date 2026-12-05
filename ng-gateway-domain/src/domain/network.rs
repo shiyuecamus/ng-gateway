@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::{fmt, io, net::IpAddr, ops, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    net::IpAddr,
+    ops,
+    str::FromStr,
+};
 
 // ─────────────────── Enums ───────────────────
 
@@ -193,8 +199,8 @@ pub enum ApMode {
     Unavailable,
 }
 
-impl fmt::Display for ApMode {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ApMode {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(match self {
             Self::Concurrent => "concurrent",
             Self::DedicatedCard => "dedicated_card",
@@ -205,7 +211,7 @@ impl fmt::Display for ApMode {
 }
 
 impl FromStr for ApMode {
-    type Err = io::Error;
+    type Err = IoError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
@@ -213,7 +219,7 @@ impl FromStr for ApMode {
             "dedicated_card" => Ok(Self::DedicatedCard),
             "exclusive" => Ok(Self::Exclusive),
             "unavailable" => Ok(Self::Unavailable),
-            _ => Err(io::ErrorKind::InvalidData.into()),
+            _ => Err(StdErrorKind::InvalidData.into()),
         }
     }
 }

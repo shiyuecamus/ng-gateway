@@ -13,8 +13,8 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
-use pulsar::{executor::Executor, Authentication, ConnectionRetryOptions, Pulsar};
-use std::sync::Mutex;
+use pulsar::{executor::Executor, Authentication, ConnectionRetryOptions, Pulsar, RequestLimits};
+use std::{path::Path, sync::Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -84,6 +84,7 @@ impl PulsarAttempt {
         &self,
         config: &PulsarConnectionConfig,
         producer: &PulsarProducerConfig,
+        root: &Path,
     ) -> NorthwardResult<Pulsar<PulsarExecutor>> {
         let mut owner = self.producer.lock().await;
         if self.cancel.is_cancelled() {
@@ -96,7 +97,7 @@ impl PulsarAttempt {
         }
         let mut builder = Pulsar::builder(config.service_url.as_str(), self.work.clone());
         if let Some(path) = &config.ca_cert_path {
-            let path = path.clone();
+            let path = root.join(path);
             let (max_bytes, max_certificates) = (config.max_ca_bytes, config.max_ca_certificates);
             let original = self.allocation_budget.clone();
             let cancel = self.cancel.clone();
@@ -125,7 +126,7 @@ impl PulsarAttempt {
         }
         let build = builder
             .with_max_frame_bytes(config.max_frame_bytes)
-            .with_request_limits(pulsar::RequestLimits::try_from(config)?)
+            .with_request_limits(RequestLimits::try_from(config)?)
             .with_connection_retry_options(ConnectionRetryOptions::default())
             .build();
         let client = tokio::select! {

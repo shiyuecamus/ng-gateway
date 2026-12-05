@@ -15,17 +15,21 @@ use super::{
     },
 };
 use crate::{
-    error::NorthwardResult,
+    capability::{Context, Reply},
+    error::{DriverResult, NorthwardResult},
     ingress::{IngressGeneration, SampleIngress},
     retry::{RetryController, RetryDecision, RetryPolicy},
 };
+use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch, Mutex},
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
+    time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info_span, Instrument, Span};
+use watch::{Receiver, Sender};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/supervision/loop.rs"]
@@ -80,31 +84,25 @@ impl SupervisorHandle {
     /// calls observe the same owner and cannot create a replacement session.
     pub async fn stop(&self) -> Result<(), ShutdownFailure> {
         self.cancel.cancel();
-        let deadline = tokio::time::Instant::now() + self.shutdown_timeout;
-        let mut completion = tokio::time::timeout_at(deadline, self.completion.lock())
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let mut completion = time::timeout_at(deadline, self.completion.lock())
             .await
             .map_err(|_| ShutdownFailure {
                 reason: Arc::from("supervisor shutdown deadline exceeded; owner retained"),
             })?;
         let result = match &mut *completion {
             SupervisorCompletion::Finished(result) => return result.clone(),
-            SupervisorCompletion::Running(task) => {
-                match tokio::time::timeout_at(deadline, task).await {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(error)) => Err(ShutdownFailure {
-                        reason: Arc::from(format!(
-                            "supervisor task did not complete safely: {error}"
-                        )),
-                    }),
-                    Err(_) => {
-                        return Err(ShutdownFailure {
-                            reason: Arc::from(
-                                "supervisor shutdown deadline exceeded; owner retained",
-                            ),
-                        })
-                    }
+            SupervisorCompletion::Running(task) => match time::timeout_at(deadline, task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => Err(ShutdownFailure {
+                    reason: Arc::from(format!("supervisor task did not complete safely: {error}")),
+                }),
+                Err(_) => {
+                    return Err(ShutdownFailure {
+                        reason: Arc::from("supervisor shutdown deadline exceeded; owner retained"),
+                    })
                 }
-            }
+            },
         };
         *completion = SupervisorCompletion::Finished(result.clone());
         result
@@ -123,7 +121,7 @@ where
     observer: Arc<dyn Observer>,
     span: Span,
 
-    state_tx: watch::Sender<Arc<ConnectionState>>,
+    state_tx: Sender<Arc<ConnectionState>>,
     handle_cell: HandleCell<PublishedHandle<C::Handle>>,
     ingress: Option<Arc<dyn SampleIngress>>,
 
@@ -145,7 +143,7 @@ where
         params: SupervisorParams,
         observer: Arc<dyn Observer>,
         ingress: Option<Arc<dyn SampleIngress>>,
-    ) -> (Self, watch::Receiver<Arc<ConnectionState>>) {
+    ) -> (Self, Receiver<Arc<ConnectionState>>) {
         Self::new_with_span(connector, params, observer, Span::none(), ingress)
     }
 
@@ -156,7 +154,7 @@ where
         observer: Arc<dyn Observer>,
         span: Span,
         ingress: Option<Arc<dyn SampleIngress>>,
-    ) -> (Self, watch::Receiver<Arc<ConnectionState>>) {
+    ) -> (Self, Receiver<Arc<ConnectionState>>) {
         let init = ConnectionState::arc_now(Phase::Disconnected, 0);
         let (state_tx, state_rx) = watch::channel(init);
         let cancel = CancellationToken::new();
@@ -180,7 +178,7 @@ where
         connector: C,
         params: SupervisorParams,
         ingress: Option<Arc<dyn SampleIngress>>,
-    ) -> (Self, watch::Receiver<Arc<ConnectionState>>) {
+    ) -> (Self, Receiver<Arc<ConnectionState>>) {
         Self::new(connector, params, Arc::new(NoopObserver), ingress)
     }
 
@@ -190,12 +188,12 @@ where
         params: SupervisorParams,
         span: Span,
         ingress: Option<Arc<dyn SampleIngress>>,
-    ) -> (Self, watch::Receiver<Arc<ConnectionState>>) {
+    ) -> (Self, Receiver<Arc<ConnectionState>>) {
         Self::new_with_span(connector, params, Arc::new(NoopObserver), span, ingress)
     }
 
     /// Subscribe to state snapshots.
-    pub fn subscribe_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    pub fn subscribe_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.state_tx.subscribe()
     }
 
@@ -225,9 +223,9 @@ where
     pub async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> NorthwardResult<crate::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
         self.connector
             .invoke_capability(capability_id, request, context)
             .await
@@ -237,9 +235,9 @@ where
     pub async fn invoke_driver_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> crate::error::DriverResult<crate::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> DriverResult<Reply> {
         self.connector
             .invoke_driver_capability(capability_id, request, context)
             .await
@@ -454,7 +452,7 @@ where
             enum StopReason<E> {
                 Cancelled,
                 Reconnect(Option<Arc<str>>),
-                Done(Result<Result<RunOutcome, E>, tokio::task::JoinError>),
+                Done(Result<Result<RunOutcome, E>, JoinError>),
             }
 
             let reason: StopReason<<C::Session as Session>::Error> = tokio::select! {
@@ -563,7 +561,7 @@ where
 
     fn run_outcome(
         &self,
-        join: Result<Result<RunOutcome, <C::Session as Session>::Error>, tokio::task::JoinError>,
+        join: Result<Result<RunOutcome, <C::Session as Session>::Error>, JoinError>,
     ) -> RunOutcome {
         match join {
             Ok(Ok(outcome)) => outcome,
@@ -634,7 +632,7 @@ where
                         self.publish_state(ConnectionState::arc_now(Phase::Disconnected, attempt));
                         false
                     },
-                    _ = tokio::time::sleep(delay) => true,
+                    _ = time::sleep(delay) => true,
                 }
             }
             RetryDecision::Exhausted => {

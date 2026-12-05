@@ -9,11 +9,13 @@ use super::{
     into_bytes, occupy_except, persisted_json_error, RuntimeState,
 };
 use crate::{
+    api::boot::channel::receiver::ReadFailure,
     ingress::{input_error, owner::Owner},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
 use actix_web::{http::StatusCode, test, Responder, ResponseError};
 use bytes::Bytes;
+use ng_gateway_contracts::management::channel::{ChannelDetailView, ChannelListView};
 use ng_gateway_domain::{
     domain::{
         channel::ChannelInfo,
@@ -31,7 +33,8 @@ use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows::Configuration
 use sea_orm::{sqlx, ConnectionTrait, DatabaseBackend, DbErr, Statement, TransactionTrait};
 use serde::Serialize;
 use serde_json::Value;
-use std::{io, sync::atomic::Ordering};
+use std::{io::Error as IoError, sync::atomic::Ordering};
+use test::TestRequest;
 
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
@@ -47,7 +50,7 @@ async fn list(
     query: SortParams,
     owner: &Shared<Owner>,
     runtime: &dyn SouthwardManager,
-) -> WebResult<Reply<Vec<ChannelInfo>>> {
+) -> WebResult<Reply<ChannelListView>> {
     let input = receiving(owner).map_err(input_error)?;
     let snapshot = fixture.load(ChannelRead::List(query), input).await?;
     receiver::receive_list(snapshot, runtime, false)
@@ -58,7 +61,7 @@ async fn detail(
     id: i32,
     owner: &Shared<Owner>,
     runtime: &dyn SouthwardManager,
-) -> WebResult<Reply<ChannelInfo>> {
+) -> WebResult<Reply<ChannelDetailView>> {
     let input = receiving(owner).map_err(input_error)?;
     let snapshot = fixture.load(ChannelRead::Detail(id), input).await?;
     receiver::receive_detail(snapshot, runtime, false)
@@ -79,8 +82,8 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("read response omitted data").into()),
-        Err(error) => Err(io::Error::other(format!("inner read error: {error}")).into()),
+            .ok_or_else(|| IoError::other("read response omitted data").into()),
+        Err(error) => Err(IoError::other(format!("inner read error: {error}")).into()),
     }
 }
 
@@ -89,13 +92,13 @@ fn error<T>(result: WebResult<T>) -> TestResult<WebError> {
         Err(error) => Ok(error),
         Ok(value) => {
             drop(value);
-            Err(io::Error::other("corrupt or refused read unexpectedly succeeded").into())
+            Err(IoError::other("corrupt or refused read unexpectedly succeeded").into())
         }
     }
 }
 
 fn render<T: Serialize>(reply: Reply<T>, uri: &str) -> TestResult<Bytes> {
-    let request = test::TestRequest::get().uri(uri).to_http_request();
+    let request = TestRequest::get().uri(uri).to_http_request();
     let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     into_bytes(response)
@@ -138,7 +141,7 @@ async fn list_default_unknown_and_direction_only_keep_name_order_without_paginat
     ];
     for (query, expected) in cases {
         let reply = list(&fixture, query, &owner, &runtime).await?;
-        let rows = data(&reply)?;
+        let rows = &data(&reply)?.0;
         assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
         assert_eq!(rows.len(), 27, "list must not inherit a page-size window");
         assert!(rows
@@ -186,13 +189,13 @@ async fn detail_absence_and_list_cross_batch_validation_keep_distinct_errors() -
     let input = receiving(&owner)?;
     assert!(matches!(
         fixture.load(ChannelRead::Detail(9999), input).await,
-        Err(receiver::ReadFailure::Missing)
+        Err(ReadFailure::Missing)
     ));
     let absent = error(detail(&fixture, 9999, &owner, &runtime).await)?;
     assert!(matches!(absent, WebError::NotFound(_)));
     assert_eq!(absent.status_code(), StatusCode::NOT_FOUND);
     sqlx::query("DELETE FROM channel_configuration WHERE channel_id=1")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let missing = error(detail(&fixture, 1, &owner, &runtime).await)?;
     assert!(
@@ -202,27 +205,27 @@ async fn detail_absence_and_list_cross_batch_validation_keep_distinct_errors() -
     assert_eq!(missing.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
     sqlx::query("UPDATE channel SET connection_policy=? WHERE id=501")
         .bind(r#"{"connectTimeoutMs":0}"#)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let policy = error(list(&fixture, SortParams::default(), &owner, &runtime).await)?;
     assert!(matches!(policy, WebError::StorageError(cause)
             if matches!(database_cause(&cause), Some(DbErr::Type(message))
                 if message.contains("Connection timeouts must be positive"))));
     sqlx::query("UPDATE channel SET connection_policy='{}' WHERE id=501")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let missing = error(list(&fixture, SortParams::default(), &owner, &runtime).await)?;
     assert!(matches!(
         missing,
         WebError::StorageError(StorageError::EntityNotFound(_))
     ));
-    ConfigurationRow::seed(&fixture.db, 1).await?;
+    ConfigurationRow::seed(&fixture.seed_db, 1).await?;
     sqlx::query("UPDATE channel_configuration SET state='failed',last_error=? WHERE channel_id=1")
         .bind("\t")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     sqlx::query("UPDATE channel_configuration SET updated_at='2451544.5' WHERE channel_id=501")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let ids: Vec<i32> = (1..=501).collect();
     let expected = ConfigurationRow::list(&fixture.db, &ids).await.expect_err(
@@ -233,7 +236,7 @@ async fn detail_absence_and_list_cross_batch_validation_keep_distinct_errors() -
     sqlx::query(
         "UPDATE channel_configuration SET updated_at='2001-01-01 00:00:00' WHERE channel_id=501",
     )
-    .execute(fixture.db.get_sqlite_connection_pool())
+    .execute(fixture.seed_db.get_sqlite_connection_pool())
     .await?;
     let expected = ConfigurationRow::list(&fixture.db, &ids)
         .await
@@ -244,10 +247,10 @@ async fn detail_absence_and_list_cross_batch_validation_keep_distinct_errors() -
     sqlx::query(
         "UPDATE channel_configuration SET last_error='retained failure' WHERE channel_id=1",
     )
-    .execute(fixture.db.get_sqlite_connection_pool())
+    .execute(fixture.seed_db.get_sqlite_connection_pool())
     .await?;
     let reply = list(&fixture, SortParams::default(), &owner, &runtime).await?;
-    assert_eq!(data(&reply)?.len(), 501);
+    assert_eq!(data(&reply)?.0.len(), 501);
     drop(reply);
     owner.stop().await?;
     fixture.close().await
@@ -273,7 +276,7 @@ async fn large_list_and_detail_refuse_then_recover_and_keep_final_wire_alias_cre
             "UPDATE channel_configuration SET state='failed',last_error=? WHERE channel_id=1",
         )
         .bind(&diagnostic)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
         let runtime = RuntimeState::new(1, "actual-installed");
         let row_baseline = fixture.rows.used_bytes();
@@ -303,7 +306,7 @@ async fn large_list_and_detail_refuse_then_recover_and_keep_final_wire_alias_cre
                 .await
                 .map_err(WebError::from)?;
             let reply = receiver::receive_list(snapshot, &runtime, false)?;
-            let row = &data(&reply)?[0];
+            let row = &data(&reply)?.0[0];
             assert_eq!(
                 row.driver_config["payload"].as_str(),
                 Some(payload.as_str())
@@ -347,11 +350,11 @@ async fn large_list_and_detail_refuse_then_recover_and_keep_final_wire_alias_cre
             &wire["data"]
         };
         assert_eq!(
-            row["driverConfig"]["payload"].as_str(),
+            row["driver_config"]["payload"].as_str(),
             Some(payload.as_str())
         );
         assert_eq!(
-            row["configuration"]["lastError"].as_str(),
+            row["configuration"]["last_error"].as_str(),
             Some(diagnostic.as_str())
         );
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -376,7 +379,7 @@ async fn large_list_and_detail_refuse_then_recover_and_keep_final_wire_alias_cre
 /// Reuse the existing publication fixture's exact capacity charge and immutable INSERT.
 /// Deterministic Julian TEXT passes boot constraints but fails the SQLx chrono decoder.
 async fn bad_publication(fixture: &Fixture, channel_id: i32) -> TestResult {
-    let db = &fixture.db;
+    let db = &fixture.seed_db;
     let source_digest = AssetDigest::from([2; 32]);
     fixture.seed_reference(source_digest).await?;
     let request_json = "{}";
@@ -388,7 +391,7 @@ async fn bad_publication(fixture: &Fixture, channel_id: i32) -> TestResult {
         .and_then(|bytes| bytes.checked_add(published_by.len()))
         .and_then(|bytes| bytes.checked_add(512))
         .and_then(|bytes| i64::try_from(bytes).ok())
-        .ok_or_else(|| io::Error::other("publication fixture charge overflow"))?;
+        .ok_or_else(|| IoError::other("publication fixture charge overflow"))?;
     let settings = EngineeringSettings::default();
     let maximum_bytes = i64::try_from(settings.max_publication_bytes)?;
     let maximum_count = i64::try_from(settings.max_publications)?;
@@ -430,7 +433,7 @@ async fn metadata_keeps_full_preflight_and_activation_configuration_keeps_the_ow
     bad_publication(&fixture, 2).await?;
     let runtime = RuntimeState::new(2, "must-not-be-visited");
     sqlx::query("DELETE FROM channel_configuration WHERE channel_id=1")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let missing = error(metadata(&fixture, 1, &owner).await)?;
     assert!(matches!(
@@ -441,7 +444,7 @@ async fn metadata_keeps_full_preflight_and_activation_configuration_keeps_the_ow
     let malformed = " \n{\"bad\":\"\\uD800\"}";
     sqlx::query("UPDATE channel SET driver_config=? WHERE id=2")
         .bind(malformed)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let expected_json = serde_json::from_str::<Value>(malformed)
         .expect_err("the malformed persisted fixture must remain native JSON failure");
@@ -458,11 +461,11 @@ async fn metadata_keeps_full_preflight_and_activation_configuration_keeps_the_ow
         StatusCode::INTERNAL_SERVER_ERROR
     );
     sqlx::query("UPDATE channel SET driver_config='{}' WHERE id=2")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     sqlx::query("UPDATE channel SET connection_policy=? WHERE id=2")
         .bind(r#"{"connectTimeoutMs":0}"#)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     for failure in [
         error(metadata(&fixture, 2, &owner).await)?,
@@ -473,7 +476,7 @@ async fn metadata_keeps_full_preflight_and_activation_configuration_keeps_the_ow
                     if message.contains("Connection timeouts must be positive"))));
     }
     sqlx::query("UPDATE channel SET connection_policy='{}' WHERE id=2")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let expected = fixture
         .publication_timestamp(2)
@@ -497,7 +500,7 @@ async fn metadata_keeps_full_preflight_and_activation_configuration_keeps_the_ow
     let diagnostic = format!("{}!", "界".repeat(1365));
     sqlx::query("UPDATE channel_configuration SET state='failed',last_error=? WHERE channel_id=3")
         .bind(&diagnostic)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let validated = metadata(&fixture, 3, &owner).await?;
     assert!(validated.connection_state.is_none() && validated.runtime_driver_type.is_none());

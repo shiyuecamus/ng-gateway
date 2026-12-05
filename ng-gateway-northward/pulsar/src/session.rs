@@ -14,6 +14,7 @@ use super::{
     subscription::DownlinkSubscription,
 };
 use async_trait::async_trait;
+use mpsc::Receiver;
 use ng_gateway_northward_codec::downlink::DownlinkRouteTable;
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
@@ -21,12 +22,12 @@ use ng_gateway_sdk::{
     error::NorthwardError,
     northward::event_ingress::NorthwardEventSender,
     retry::{RetryController, RetryPolicy},
-    supervision::protocol::{RunOutcome, Session, SessionContext},
+    supervision::protocol::{ReconnectHandle, RunOutcome, Session, SessionContext},
 };
 
 use pulsar::{ConsumerMessageLimits, Pulsar};
-use std::sync::Arc;
-use tokio::{sync::mpsc, task::JoinSet};
+use std::{sync::Arc, time::Instant};
+use tokio::{runtime::Handle, sync::mpsc, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -36,7 +37,7 @@ pub struct PulsarSession {
     pulsar: Pulsar<PulsarExecutor>,
     /// Connector-retained producer state and actual session/native task handles.
     attempt: Shared<PulsarAttempt>,
-    outbound_rx: Option<mpsc::Receiver<OutboundPublish>>,
+    outbound_rx: Option<Receiver<OutboundPublish>>,
     downlink_routes: Option<Arc<DownlinkRouteTable>>,
     downlink_limits: ConsumerMessageLimits,
     subscription_limits: SubscriptionLimits,
@@ -57,7 +58,7 @@ pub(crate) struct PulsarSessionArgs {
     /// Same actual owner retained by Connector across Session exit or failed close.
     pub(crate) attempt: Shared<PulsarAttempt>,
     /// Attempt-scoped outbound publish queue.
-    pub outbound_rx: mpsc::Receiver<OutboundPublish>,
+    pub outbound_rx: Receiver<OutboundPublish>,
     /// Optional pre-built downlink routing table.
     pub downlink_routes: Option<Arc<DownlinkRouteTable>>,
     /// Same validated numeric limits for every native downlink reconnect.
@@ -143,7 +144,7 @@ impl Session for PulsarSession {
         let reconnect = ctx.reconnect.clone();
         let mut tasks = self.attempt.tasks.lock().await;
         tasks
-            .try_spawn_on(&tokio::runtime::Handle::current(), move || {
+            .try_spawn_on(&Handle::current(), move || {
                 async move {
                     let mut producer = attempt.producer.lock().await;
                     let producer = producer.as_mut().ok_or(NorthwardError::NotConnected)?;
@@ -164,7 +165,7 @@ impl Session for PulsarSession {
             let cancel = self.attempt.cancel.child_token();
             let attempt = Shared::clone(&self.attempt);
             tasks
-                .try_spawn_on(&tokio::runtime::Handle::current(), move || {
+                .try_spawn_on(&Handle::current(), move || {
                     async move {
                         let mut downlink = attempt.downlink.lock().await;
                         downlink
@@ -205,8 +206,8 @@ impl Session for PulsarSession {
 
 async fn spawn_publisher_loop(
     producer: &mut ProducerCache<PulsarExecutor>,
-    rx: &mut mpsc::Receiver<OutboundPublish>,
-    reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
+    rx: &mut Receiver<OutboundPublish>,
+    reconnect: ReconnectHandle,
     cancel: CancellationToken,
 ) -> Result<(), NorthwardError> {
     /// Bound receipt awaits to avoid unbounded task growth.
@@ -233,7 +234,7 @@ async fn spawn_publisher_loop(
                     }
                 }
 
-                if std::time::Instant::now() >= p.deadline {
+                if Instant::now() >= p.deadline {
                     p.completion.complete(Err(DeliveryError::TimedOut));
                     continue;
                 }
@@ -248,7 +249,7 @@ async fn spawn_publisher_loop(
                         inflight.spawn(async move {
                             let result = tokio::select! {
                                 _ = cancellation.cancelled() => Err(DeliveryError::Disconnected),
-                                _ = tokio::time::sleep_until(p.deadline.into()) => Err(DeliveryError::TimedOut),
+                                _ = time::sleep_until(p.deadline.into()) => Err(DeliveryError::TimedOut),
                                 result = receipt_f => match result {
                                     Ok(_) => Ok(DeliveryConfirmation::BrokerAcknowledged),
                                     Err(error) => Err(DeliveryError::from(NativeFailure::from(error))),

@@ -2,21 +2,25 @@
 
 use super::*;
 use std::{
+    env,
+    error::Error as StdError,
     fs,
+    io::Result as StdResult,
     path::PathBuf,
+    process,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
 /// Exclusive fixture directory; cleanup never touches a shared trust store.
 struct Material(PathBuf);
 impl Material {
-    fn new(bytes: &[u8]) -> std::io::Result<Self> {
+    fn new(bytes: &[u8]) -> StdResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let directory = std::env::temp_dir().join(format!(
+        let directory = env::temp_dir().join(format!(
             "ng-pulsar-ca-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&directory)?;

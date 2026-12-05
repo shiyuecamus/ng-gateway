@@ -10,11 +10,10 @@ use ng_gateway_models::{
     },
     value::NGValue,
 };
-use std::sync::Arc;
+use std::{error::Error as StdError, ptr, sync::Arc};
 
 #[test]
-fn native_point_sample_preserves_all_clock_and_quality_evidence(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn native_point_sample_preserves_all_clock_and_quality_evidence() -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(64 * 1024)?;
     let base = original.used_bytes();
     let received_at = DateTime::from_timestamp(1_700_000_001, 654_321_987).ok_or("fixture time")?;
@@ -96,7 +95,7 @@ fn native_point_sample_preserves_all_clock_and_quality_evidence(
 
 #[test]
 fn native_point_sample_refusal_drops_partial_copies_before_returning(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(8192)?;
     let mut existing = original
         .reserve(17)
@@ -143,5 +142,58 @@ fn native_point_sample_refusal_drops_partial_copies_before_returning(
     drop(accepted);
     drop(existing);
     assert_eq!(original.used_bytes(), used - 17);
+    Ok(())
+}
+
+#[test]
+fn registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors(
+) -> Result<(), Box<dyn StdError>> {
+    let key: Arc<str> = Arc::from("测量温度/1");
+    let foreign = PointSample::observed(
+        2,
+        Arc::from(key.as_ref()),
+        NGValue::Int32(12),
+        DateTime::<Utc>::UNIX_EPOCH,
+    );
+    let mut raw = NgPointSample::borrow(&foreign).map_err(|code| format!("wire status {code}"))?;
+    assert!(!Arc::ptr_eq(&key, &foreign.point_key));
+    // SAFETY: The foreign sample lends its original fields throughout each synchronous call.
+    let sample = unsafe { raw.copy_with(4096, Some(&key), &mut |_| false) }
+        .map_err(|code| format!("registered key status {code}"))?;
+    assert!(Arc::ptr_eq(&sample.point_key, &key));
+    assert_eq!(sample, foreign);
+    let other: Arc<str> = Arc::from("测量温度/2");
+    for registered in [Some(&other), None] {
+        // SAFETY: The same foreign fields remain borrowed, including when credit is refused.
+        assert!(matches!(
+            unsafe { raw.copy_with(4096, registered, &mut |_| false) },
+            Err(NG_STATUS_RESOURCE_LIMIT)
+        ));
+        // SAFETY: The original sample still owns all its fields.
+        let copied = unsafe { raw.copy_with(4096, registered, &mut |_| true) }
+            .map_err(|code| format!("fallback status {code}"))?;
+        assert_eq!(copied, foreign);
+        assert!(!Arc::ptr_eq(&copied.point_key, &foreign.point_key));
+        assert!(!Arc::ptr_eq(&copied.point_key, &other));
+    }
+    // SAFETY: The original live byte range exceeds the receiving limit.
+    assert!(matches!(
+        unsafe { raw.copy_with(1, Some(&key), &mut |_| true) },
+        Err(NG_STATUS_RESOURCE_LIMIT)
+    ));
+    let invalid = [0xffu8];
+    raw.point_key.data = invalid.as_ptr();
+    raw.point_key.len = 1;
+    // SAFETY: The invalid UTF-8 byte remains live for this call.
+    assert!(matches!(
+        unsafe { raw.copy_with(4096, Some(&key), &mut |_| true) },
+        Err(NG_STATUS_INVALID_BUFFER)
+    ));
+    raw.point_key.data = ptr::null();
+    // SAFETY: A missing pointer is rejected before attempting a borrow.
+    assert!(matches!(
+        unsafe { raw.copy_with(4096, Some(&key), &mut |_| true) },
+        Err(NG_STATUS_INVALID_BUFFER)
+    ));
     Ok(())
 }

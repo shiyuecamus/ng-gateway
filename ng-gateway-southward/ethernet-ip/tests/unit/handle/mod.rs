@@ -1,16 +1,21 @@
 //! Isolated native transport tests. No field-device addresses are used.
 
-use ng_gateway_test_support::control_context;
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use control_context::{Input, JournalProbe};
+use ng_gateway_test_support::control_context::{self, Input as ControlContextInput};
+use rust_ethernet_ip_protocol::values::{TextEncoding, ValueCodec};
+use tokio_util::sync::CancellationToken;
 #[path = "authority.rs"]
 mod authority;
 use super::EthernetIpHandle;
 use crate::{
+    control::{binding as control_binding, prepare as prepare_control, PreparedTagWrite},
     test_support::{
-        fixture::{connected, ManagedFixture},
-        native::{execute_native_control, read_physical},
-        wire::{data_request, handshake, reply, write_reply},
+        fixture::{self as test_support_fixture, connected, ManagedFixture},
+        native::{self, execute_native_control, read_physical},
+        wire::{self as test_support_wire, data_request, handshake, reply, write_reply},
     },
-    types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint},
+    types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint, TagAddressKind, TagTarget},
 };
 use ng_gateway_models::{
     control::phase::ControlSendPhase,
@@ -20,7 +25,9 @@ use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
+    error::{DriverError, DriverResult},
     ingress::IngressGeneration,
+    northward::NorthwardData,
     southward::{
         model::ConnectionPolicy,
         supervised::SouthwardHandle,
@@ -30,35 +37,41 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 
+use chrono::{DateTime, Utc};
 use rust_ethernet_ip::{
     client::{
         controller::SymbolicModel,
         operation::Operation,
+        schema::SchemaLimits,
         selection::{AddressKind, TagSelection},
-        MessagingMode,
+        ConnectionPolicy as ClientConnectionPolicy, MessagingMode,
     },
-    PlcValue, RoutePath,
+    error::EtherNetIpError,
+    EipClient, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
 };
 use std::{
-    io,
+    future::Future,
+    io::Result as StdResult,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    task::{Context, Poll},
-    time::{Duration, Instant},
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time,
 };
 
-fn options(_mode: MessagingMode, deadline: Instant) -> rust_ethernet_ip::Result<Operation> {
-    crate::test_support::native::operation(
+fn options(_mode: MessagingMode, deadline: Instant) -> RustEthernetIpResult<Operation> {
+    native::operation(
         deadline,
-        tokio_util::sync::CancellationToken::new(),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
+        CancellationToken::new(),
         65535,
     )
 }
@@ -70,7 +83,7 @@ fn staging() -> ByteBudget {
     }
 }
 
-async fn dropped_native_request_retires_epoch(control: bool) -> anyhow::Result<()> {
+async fn dropped_native_request_retires_epoch(control: bool) -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
     let device: Arc<dyn RuntimeDevice> = Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>;
@@ -87,26 +100,21 @@ async fn dropped_native_request_retires_epoch(control: bool) -> anyhow::Result<(
         },
         CollectionPlan::from_items(&items, staging())?,
         Instant::now() + Duration::from_secs(2),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
-    let writes = vec![crate::control::PreparedTagWrite {
-        address: TagSelection::try_from((
-            &rust_ethernet_ip::TagPath::parse("Counter")?,
-            AddressKind::Atomic,
-        ))?,
+    let writes = vec![PreparedTagWrite {
+        address: TagSelection::try_from((&TagPath::parse("Counter")?, AddressKind::Atomic))?,
         value: PlcValue::Dint(17),
     }];
-    let context = control_context::Input::new()
+    let context = Input::new()
         .expect("standalone original control input")
         .context(
             fixture.device.as_ref(),
-            crate::control::binding(control_context::authority_id(), &writes),
+            control_binding(control_context::authority_id(), &writes),
             Duration::from_secs(2),
-            Some(Arc::new(control_context::JournalProbe::new(Some(
-                16 * 1024,
-            )))),
+            Some(Arc::new(JournalProbe::new(Some(16 * 1024)))),
         );
-    let (observed, sent) = tokio::sync::oneshot::channel();
+    let (observed, sent) = oneshot::channel();
     let operation = async {
         let request = async {
             if control {
@@ -134,21 +142,20 @@ async fn dropped_native_request_retires_epoch(control: bool) -> anyhow::Result<(
             "dropped native owner left a live empty pool epoch"
         );
         assert!(fixture.pool.pick().is_err());
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let target = async {
-        let request =
-            tokio::time::timeout(Duration::from_secs(1), data_request(&mut peer)).await??;
+        let request = time::timeout(Duration::from_secs(1), data_request(&mut peer)).await??;
         assert_eq!(request[50], if control { 0x4D } else { 0x4C });
         observed
             .send(())
             .map_err(|_| anyhow::anyhow!("observation receiver retired prematurely"))?;
         let mut byte = [0];
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+            time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
             0
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (operation, target) = tokio::join!(operation, target);
     operation?;
@@ -157,33 +164,30 @@ async fn dropped_native_request_retires_epoch(control: bool) -> anyhow::Result<(
 }
 
 #[tokio::test]
-async fn dropping_pending_collection_retires_its_pool_epoch() -> anyhow::Result<()> {
+async fn dropping_pending_collection_retires_its_pool_epoch() -> AnyhowResult<()> {
     dropped_native_request_retires_epoch(false).await
 }
 
 #[tokio::test]
-async fn dropping_pending_control_retires_its_pool_epoch() -> anyhow::Result<()> {
+async fn dropping_pending_control_retires_its_pool_epoch() -> AnyhowResult<()> {
     dropped_native_request_retires_epoch(true).await
 }
 
 #[tokio::test]
 async fn audit_capacity_refusal_precedes_profile_reads_and_preserves_the_idle_pool(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
-    let writes = vec![crate::control::PreparedTagWrite {
-        address: TagSelection::try_from((
-            &rust_ethernet_ip::TagPath::parse("Text")?,
-            AddressKind::Atomic,
-        ))?,
+    let writes = vec![PreparedTagWrite {
+        address: TagSelection::try_from((&TagPath::parse("Text")?, AddressKind::Atomic))?,
         value: PlcValue::String("value".into()),
     }];
-    let journal = Arc::new(control_context::JournalProbe::new(Some(64)));
-    let context = control_context::Input::new()
+    let journal = Arc::new(JournalProbe::new(Some(64)));
+    let context = Input::new()
         .expect("standalone original control input")
         .context(
             fixture.device.as_ref(),
-            crate::control::binding(control_context::authority_id(), &writes),
+            control_binding(control_context::authority_id(), &writes),
             Duration::from_secs(1),
             Some(Arc::clone(&journal)),
         );
@@ -191,17 +195,14 @@ async fn audit_capacity_refusal_precedes_profile_reads_and_preserves_the_idle_po
         .handle
         .dispatch_writes(writes, context, ControlSendPhase::ParameterWrite)
         .await;
-    assert!(matches!(
-        result,
-        Err(ng_gateway_sdk::error::DriverError::ResourceExhausted { .. })
-    ));
+    assert!(matches!(result, Err(DriverError::ResourceExhausted { .. })));
     assert_eq!(journal.preflights.load(Ordering::Acquire), 1);
     assert_eq!(journal.dispatches.load(Ordering::Acquire), 0);
     assert!(fixture.pool.check().is_ok());
     assert!(fixture.pool.clients[0].client.lock().await.is_some());
     let mut byte = [0];
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+        time::timeout(Duration::from_millis(20), peer.read(&mut byte))
             .await
             .is_err()
     );
@@ -209,27 +210,27 @@ async fn audit_capacity_refusal_precedes_profile_reads_and_preserves_the_idle_po
 }
 
 #[tokio::test]
-async fn complete_native_status_and_unsent_tail_fit_the_admitted_audit_envelope(
-) -> anyhow::Result<()> {
+async fn complete_native_status_and_unsent_tail_fit_the_admitted_audit_envelope() -> AnyhowResult<()>
+{
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
     let writes = (0..3)
         .map(|index| {
-            Ok(crate::control::PreparedTagWrite {
+            Ok(PreparedTagWrite {
                 address: TagSelection::try_from((
-                    &rust_ethernet_ip::TagPath::parse(&format!("Counter{index}"))?,
+                    &TagPath::parse(&format!("Counter{index}"))?,
                     AddressKind::Atomic,
                 ))?,
                 value: PlcValue::Dint(17),
             })
         })
-        .collect::<rust_ethernet_ip::Result<Vec<_>>>()?;
-    let journal = Arc::new(control_context::JournalProbe::new(Some(16 * 1024)));
-    let context = control_context::Input::new()
+        .collect::<RustEthernetIpResult<Vec<_>>>()?;
+    let journal = Arc::new(JournalProbe::new(Some(16 * 1024)));
+    let context = Input::new()
         .expect("standalone original control input")
         .context(
             fixture.device.as_ref(),
-            crate::control::binding(control_context::authority_id(), &writes),
+            control_binding(control_context::authority_id(), &writes),
             Duration::from_secs(1),
             Some(Arc::clone(&journal)),
         );
@@ -244,7 +245,7 @@ async fn complete_native_status_and_unsent_tail_fit_the_admitted_audit_envelope(
             rejection.extend_from_slice(&word.to_le_bytes());
         }
         write_reply(&mut peer, &second, &rejection).await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (result, target) = tokio::join!(
         fixture
@@ -276,7 +277,7 @@ async fn complete_native_status_and_unsent_tail_fit_the_admitted_audit_envelope(
     assert!(fixture.pool.clients[0].client.lock().await.is_some());
     let mut byte = [0];
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+        time::timeout(Duration::from_millis(20), peer.read(&mut byte))
             .await
             .is_err()
     );
@@ -284,22 +285,19 @@ async fn complete_native_status_and_unsent_tail_fit_the_admitted_audit_envelope(
 }
 
 #[tokio::test]
-async fn rejected_string_profile_is_known_unsent_without_a_dispatch_grant() -> anyhow::Result<()> {
+async fn rejected_string_profile_is_known_unsent_without_a_dispatch_grant() -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
-    let writes = vec![crate::control::PreparedTagWrite {
-        address: TagSelection::try_from((
-            &rust_ethernet_ip::TagPath::parse("Text")?,
-            AddressKind::Atomic,
-        ))?,
+    let writes = vec![PreparedTagWrite {
+        address: TagSelection::try_from((&TagPath::parse("Text")?, AddressKind::Atomic))?,
         value: PlcValue::String("value".into()),
     }];
-    let journal = Arc::new(control_context::JournalProbe::new(Some(16 * 1024)));
-    let context = control_context::Input::new()
+    let journal = Arc::new(JournalProbe::new(Some(16 * 1024)));
+    let context = Input::new()
         .expect("standalone original control input")
         .context(
             fixture.device.as_ref(),
-            crate::control::binding(control_context::authority_id(), &writes),
+            control_binding(control_context::authority_id(), &writes),
             Duration::from_secs(1),
             Some(Arc::clone(&journal)),
         );
@@ -308,7 +306,7 @@ async fn rejected_string_profile_is_known_unsent_without_a_dispatch_grant() -> a
         assert_eq!(read[50], 0x4C);
         assert_eq!(journal.dispatches.load(Ordering::Acquire), 0);
         reply(&mut peer, &read, Some(&[0xCC, 0, 5, 1, 0x34, 0x12])).await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (outcome, target) = tokio::join!(
         fixture
@@ -325,7 +323,7 @@ async fn rejected_string_profile_is_known_unsent_without_a_dispatch_grant() -> a
     assert!(fixture.pool.clients[0].client.lock().await.is_some());
     let mut byte = [0];
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+        time::timeout(Duration::from_millis(20), peer.read(&mut byte))
             .await
             .is_err()
     );
@@ -333,32 +331,26 @@ async fn rejected_string_profile_is_known_unsent_without_a_dispatch_grant() -> a
 }
 
 #[tokio::test]
-async fn known_unsent_tail_after_an_accepted_write_is_exact_partial_acceptance(
-) -> anyhow::Result<()> {
+async fn known_unsent_tail_after_an_accepted_write_is_exact_partial_acceptance() -> AnyhowResult<()>
+{
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
     let writes = vec![
-        crate::control::PreparedTagWrite {
-            address: TagSelection::try_from((
-                &rust_ethernet_ip::TagPath::parse("Counter")?,
-                AddressKind::Atomic,
-            ))?,
+        PreparedTagWrite {
+            address: TagSelection::try_from((&TagPath::parse("Counter")?, AddressKind::Atomic))?,
             value: PlcValue::Dint(17),
         },
-        crate::control::PreparedTagWrite {
-            address: TagSelection::try_from((
-                &rust_ethernet_ip::TagPath::parse("Text")?,
-                AddressKind::Atomic,
-            ))?,
+        PreparedTagWrite {
+            address: TagSelection::try_from((&TagPath::parse("Text")?, AddressKind::Atomic))?,
             value: PlcValue::String("a".repeat(83)),
         },
     ];
-    let journal = Arc::new(control_context::JournalProbe::new(Some(16 * 1024)));
-    let context = control_context::Input::new()
+    let journal = Arc::new(JournalProbe::new(Some(16 * 1024)));
+    let context = Input::new()
         .expect("standalone original control input")
         .context(
             fixture.device.as_ref(),
-            crate::control::binding(control_context::authority_id(), &writes),
+            control_binding(control_context::authority_id(), &writes),
             Duration::from_secs(1),
             Some(Arc::clone(&journal)),
         );
@@ -400,7 +392,7 @@ async fn known_unsent_tail_after_an_accepted_write_is_exact_partial_acceptance(
         }
 
         // DATA[82] refuses the 83-byte value during preparation, before a final guard.
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let operation = async {
         let outcome = fixture
@@ -419,9 +411,9 @@ async fn known_unsent_tail_after_an_accepted_write_is_exact_partial_acceptance(
             evidence["reason"],
             "String too long: max length is 82, but got 83"
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         tokio::try_join!(operation, target)
     })
     .await??;
@@ -429,7 +421,7 @@ async fn known_unsent_tail_after_an_accepted_write_is_exact_partial_acceptance(
     assert!(fixture.pool.check().is_ok());
     let mut byte = [0];
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+        time::timeout(Duration::from_millis(20), peer.read(&mut byte))
             .await
             .is_err()
     );
@@ -438,13 +430,10 @@ async fn known_unsent_tail_after_an_accepted_write_is_exact_partial_acceptance(
 
 #[tokio::test]
 async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collection(
-) -> anyhow::Result<()> {
-    let (client, mut peer) = crate::test_support::fixture::connected_with_codec(
+) -> AnyhowResult<()> {
+    let (client, mut peer) = test_support_fixture::connected_with_codec(
         MessagingMode::UnconnectedSend,
-        rust_ethernet_ip_protocol::values::ValueCodec::new(
-            rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
-            3,
-        )?,
+        ValueCodec::new(TextEncoding::Latin1, 3)?,
     )
     .await?;
     let mut fixture = ManagedFixture::new(client)?;
@@ -455,10 +444,7 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
     let mut text = fixture.point.as_ref().clone();
     text.id = 2;
     text.key = "text".into();
-    text.target = crate::types::TagTarget::try_from((
-        serde_json::json!({"tagName":"Text"}),
-        DataType::String,
-    ))?;
+    text.target = TagTarget::try_from((serde_json::json!({"tagName":"Text"}), DataType::String))?;
     text.data_type = DataType::String;
     let device: Arc<dyn RuntimeDevice> = Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>;
     let numeric: Arc<dyn RuntimePoint> = Arc::clone(&fixture.point) as Arc<dyn RuntimePoint>;
@@ -475,7 +461,7 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
         },
         CollectionPlan::from_items(&items, staging())?,
         Instant::now() + Duration::from_secs(1),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
     let target = async {
         // One metadata probe precedes the original two bare application reads.
@@ -504,7 +490,7 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
                 .any(|bytes| bytes == name.as_bytes()));
             reply(&mut peer, &read, Some(value)).await?;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (result, target) = tokio::join!(fixture.handle.collect_data(&items, context), target);
     target?;
@@ -514,7 +500,7 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
         .data()
         .iter()
         .filter_map(|data| match data {
-            ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => Some(&data.values),
+            NorthwardData::Telemetry(data) => Some(&data.values),
             _ => None,
         })
         .flatten()
@@ -528,8 +514,8 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
 }
 
 #[tokio::test]
-async fn integer_bit_control_is_atomic_and_alias_reads_share_one_native_service(
-) -> anyhow::Result<()> {
+async fn integer_bit_control_is_atomic_and_alias_reads_share_one_native_service() -> AnyhowResult<()>
+{
     let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
     let target = async {
         let query = data_request(&mut peer).await?;
@@ -558,10 +544,10 @@ async fn integer_bit_control_is_atomic_and_alias_reads_share_one_native_service(
         reply(&mut peer, &reads, Some(&response)).await?;
         let mut byte = [0];
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+            time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
             0
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let control = async {
         let completed = execute_native_control(
@@ -601,11 +587,11 @@ async fn integer_bit_control_is_atomic_and_alias_reads_share_one_native_service(
         ]
         .iter()
         .map(|name| {
-            let logical = rust_ethernet_ip::TagPath::parse(name)?;
+            let logical = TagPath::parse(name)?;
             let address = TagSelection::try_from((&logical, AddressKind::Atomic))?;
             Ok(address.project(raw, read.1[0].wire_type)?.into_owned())
         })
-        .collect::<rust_ethernet_ip::Result<Vec<_>>>()?;
+        .collect::<RustEthernetIpResult<Vec<_>>>()?;
         assert_eq!(
             values,
             [
@@ -616,7 +602,7 @@ async fn integer_bit_control_is_atomic_and_alias_reads_share_one_native_service(
             ]
         );
         drop(read.0);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (control, target) = tokio::join!(control, target);
     control?;
@@ -626,7 +612,7 @@ async fn integer_bit_control_is_atomic_and_alias_reads_share_one_native_service(
 
 #[tokio::test]
 async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_deadlock(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let handle = EthernetIpHandle::new(
         Arc::new(EthernetIpChannel {
@@ -644,9 +630,9 @@ async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_dea
         }),
         staging(),
     );
-    handle.attach_pool(Arc::new(crate::test_support::fixture::pool(
+    handle.attach_pool(Arc::new(test_support_fixture::pool(
         vec![client],
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         handle.inner.as_ref(),
     )?));
     let device: Arc<dyn RuntimeDevice> = Arc::new(EthernetIpDevice {
@@ -670,10 +656,10 @@ async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_dea
                 min_value: None,
                 max_value: None,
                 transform: Transform::default(),
-                target: crate::types::TagTarget::try_from((serde_json::json!({"tagName":format!("Counter{id}"),"addressKind":crate::types::TagAddressKind::Scalar}),DataType::Int32))?,
+                target: TagTarget::try_from((serde_json::json!({"tagName":format!("Counter{id}"),"addressKind":TagAddressKind::Scalar}),DataType::Int32))?,
             }) as Arc<dyn RuntimePoint>)
         })
-        .collect::<anyhow::Result<Vec<_>>>()?
+        .collect::<AnyhowResult<Vec<_>>>()?
         .into();
     let items = [(device, points)];
     let context = CollectionContext::new(
@@ -690,14 +676,13 @@ async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_dea
                 .expect("test budget admission")
         })?,
         Instant::now() + Duration::from_secs(1),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
     let observe = async move {
-        let request =
-            tokio::time::timeout(Duration::from_millis(250), data_request(&mut peer)).await??;
+        let request = time::timeout(Duration::from_millis(250), data_request(&mut peer)).await??;
         assert!(!request.is_empty());
         drop(peer);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (_, evidence) = tokio::join!(handle.collect_data(&items, context), observe);
     evidence?;
@@ -705,7 +690,7 @@ async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_dea
 }
 
 #[tokio::test]
-async fn rejection_never_replays_with_direct_cip() -> anyhow::Result<()> {
+async fn rejection_never_replays_with_direct_cip() -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let response = async {
         let request = data_request(&mut peer).await?;
@@ -714,11 +699,11 @@ async fn rejection_never_replays_with_direct_cip() -> anyhow::Result<()> {
         reply(&mut peer, &request, Some(&[0xD2, 0, 8, 0])).await?;
         let mut byte = [0];
         assert_eq!(
-            tokio::time::timeout(Duration::from_millis(100), peer.read(&mut byte)).await??,
+            time::timeout(Duration::from_millis(100), peer.read(&mut byte)).await??,
             0,
             "an unconfirmed inner write must close without a direct replay"
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (result, peer_result) = tokio::join!(
         execute_native_control(
@@ -737,35 +722,35 @@ async fn rejection_never_replays_with_direct_cip() -> anyhow::Result<()> {
         result,
         Err(failure) if failure.writer_entered
             && failure.client.is_none()
-            && matches!(&failure.error,rust_ethernet_ip::error::EtherNetIpError::RemoteReply(reply) if reply.service==0xD2 && reply.status==8 && reply.additional_status.is_empty())
+            && matches!(&failure.error,EtherNetIpError::RemoteReply(reply) if reply.service==0xD2 && reply.status==8 && reply.additional_status.is_empty())
     ));
     Ok(())
 }
 
 #[tokio::test]
 async fn router_timeout_after_forwarding_preserves_uncertainty_status_and_unsent_tail(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for (accepted_prefix, word_count) in [(0, 1), (1, usize::from(u8::MAX))] {
         let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
         let fixture = ManagedFixture::new(client)?;
         let total = accepted_prefix + 2;
         let writes = (0..total)
             .map(|index| {
-                Ok(crate::control::PreparedTagWrite {
+                Ok(PreparedTagWrite {
                     address: TagSelection::try_from((
-                        &rust_ethernet_ip::TagPath::parse(&format!("Counter{index}"))?,
+                        &TagPath::parse(&format!("Counter{index}"))?,
                         AddressKind::Atomic,
                     ))?,
                     value: PlcValue::Dint(7),
                 })
             })
-            .collect::<rust_ethernet_ip::Result<Vec<_>>>()?;
-        let journal = Arc::new(control_context::JournalProbe::new(Some(16 * 1024)));
-        let context = control_context::Input::new()
+            .collect::<RustEthernetIpResult<Vec<_>>>()?;
+        let journal = Arc::new(JournalProbe::new(Some(16 * 1024)));
+        let context = Input::new()
             .expect("standalone original control input")
             .context(
                 fixture.device.as_ref(),
-                crate::control::binding(control_context::authority_id(), &writes),
+                control_binding(control_context::authority_id(), &writes),
                 Duration::from_secs(2),
                 Some(Arc::clone(&journal)),
             );
@@ -788,11 +773,11 @@ async fn router_timeout_after_forwarding_preserves_uncertainty_status_and_unsent
             reply(&mut peer, &request, Some(&timeout)).await?;
             let mut byte = [0];
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+                time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
                 0,
                 "router timeout replayed a write or retained the old native transport"
             );
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let (outcome, bridge) = tokio::join!(
             fixture
@@ -841,7 +826,7 @@ async fn router_timeout_after_forwarding_preserves_uncertainty_status_and_unsent
 }
 
 #[tokio::test]
-async fn explicit_direct_mode_checks_matching_service() -> anyhow::Result<()> {
+async fn explicit_direct_mode_checks_matching_service() -> AnyhowResult<()> {
     for (service, accepted) in [(0xCD, true), (0xCC, false)] {
         let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
         let response = async {
@@ -868,7 +853,7 @@ async fn explicit_direct_mode_checks_matching_service() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn route_shared_owner_and_expired_deadline_reject_without_bytes() -> anyhow::Result<()> {
+async fn route_shared_owner_and_expired_deadline_reject_without_bytes() -> AnyhowResult<()> {
     for case in 0..3 {
         let (mut client, mut peer) = connected(MessagingMode::DirectCip).await?;
         let clone = if case == 1 {
@@ -887,7 +872,7 @@ async fn route_shared_owner_and_expired_deadline_reject_without_bytes() -> anyho
             };
         let operation = options(MessagingMode::DirectCip, deadline)?;
         if case == 2 {
-            tokio::time::sleep_until(deadline.into()).await;
+            time::sleep_until(deadline.into()).await;
         }
         let result = execute_native_control(client, "Counter", PlcValue::Dint(7), operation).await;
         let Err(failure) = result else {
@@ -897,21 +882,18 @@ async fn route_shared_owner_and_expired_deadline_reject_without_bytes() -> anyho
         };
         assert!(!failure.writer_entered);
         if case == 2 {
-            assert!(matches!(
-                failure.error,
-                rust_ethernet_ip::error::EtherNetIpError::Timeout(_)
-            ));
+            assert!(matches!(failure.error, EtherNetIpError::Timeout(_)));
         }
         let mut byte = [0];
         if case == 1 {
             assert!(matches!(
                 &failure.error,
-                rust_ethernet_ip::error::EtherNetIpError::Protocol(reason)
+                EtherNetIpError::Protocol(reason)
                     if reason == "Prepared native write requires sole transport ownership"
             ));
             assert!(failure.client.is_none());
             assert!(
-                tokio::time::timeout(Duration::from_millis(30), peer.read(&mut byte))
+                time::timeout(Duration::from_millis(30), peer.read(&mut byte))
                     .await
                     .is_err()
             );
@@ -919,7 +901,7 @@ async fn route_shared_owner_and_expired_deadline_reject_without_bytes() -> anyho
         } else {
             drop(failure);
             assert_eq!(
-                tokio::time::timeout(Duration::from_millis(100), peer.read(&mut byte)).await??,
+                time::timeout(Duration::from_millis(100), peer.read(&mut byte)).await??,
                 0
             );
         }
@@ -929,10 +911,10 @@ async fn route_shared_owner_and_expired_deadline_reject_without_bytes() -> anyho
 }
 
 #[tokio::test]
-async fn dropping_owned_control_closes_native_stream() -> anyhow::Result<()> {
+async fn dropping_owned_control_closes_native_stream() -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
     let operation = async {
-        let result = tokio::time::timeout(
+        let result = time::timeout(
             Duration::from_millis(100),
             execute_native_control(
                 client,
@@ -946,15 +928,15 @@ async fn dropping_owned_control_closes_native_stream() -> anyhow::Result<()> {
         )
         .await;
         assert!(!matches!(result, Ok(Ok(_))));
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let observe = async {
         let request = data_request(&mut peer).await?;
         assert_eq!(request[40], 0x4D);
         let mut byte = [0];
-        let count = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??;
+        let count = time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??;
         assert_eq!(count, 0, "cancelled client must close the native stream");
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (finished, observed) = tokio::join!(operation, observe);
     finished?;
@@ -981,7 +963,7 @@ impl AsyncRead for GatedStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_read(cx, out)
     }
 }
@@ -990,7 +972,7 @@ impl AsyncWrite for GatedStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if !self.probe.stall.load(Ordering::Acquire) {
             return Pin::new(&mut self.inner).poll_write(cx, bytes);
         }
@@ -1007,22 +989,22 @@ impl AsyncWrite for GatedStream {
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 #[tokio::test]
-async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> anyhow::Result<()> {
+async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let stream = TcpStream::connect(listener.local_addr()?).await?;
     let (mut peer, _) = listener.accept().await?;
     let probe = Arc::new(WriteProbe::default());
     let (client, handshake_result) = tokio::join!(
-        crate::test_support::native::connected_stream(
+        native::connected_stream(
             GatedStream {
                 inner: stream,
                 probe: Arc::clone(&probe)
@@ -1052,9 +1034,9 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
         )?,
     };
     let handle = EthernetIpHandle::new(Arc::new(channel), staging());
-    let pool = Arc::new(crate::test_support::fixture::pool(
+    let pool = Arc::new(test_support_fixture::pool(
         vec![client?],
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         handle.inner.as_ref(),
     )?);
     handle.attach_pool(Arc::clone(&pool));
@@ -1077,14 +1059,14 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
         min_value: None,
         max_value: None,
         transform: Transform::default(),
-        target: crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"Counter","addressKind":crate::types::TagAddressKind::Scalar}),
+        target: TagTarget::try_from((
+            serde_json::json!({"tagName":"Counter","addressKind":TagAddressKind::Scalar}),
             DataType::Int32,
         ))?,
     };
     let value = NGValue::Int32(17);
     let prepare = || {
-        crate::control::prepare(
+        prepare_control(
             ControlBindingRequest::Point {
                 device: &device,
                 point: &point,
@@ -1094,12 +1076,12 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
         )
     };
     let writes = prepare()?;
-    let binding = crate::control::binding(control_context::authority_id(), &writes);
-    let journal = Arc::new(control_context::JournalProbe::new(Some(16 * 1024)));
+    let binding = control_binding(control_context::authority_id(), &writes);
+    let journal = Arc::new(JournalProbe::new(Some(16 * 1024)));
     probe.stall.store(true, Ordering::Release);
     let operation = handle.dispatch_writes(
         writes,
-        control_context::Input::new()
+        Input::new()
             .expect("standalone original control input")
             .context(
                 &device,
@@ -1112,14 +1094,14 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
     let observer = async {
         // Preparation checks twice and dispatch revalidates once before writing.
         for _ in 0..3 {
-            crate::test_support::wire::controller_guard(&mut peer).await?;
+            test_support_wire::controller_guard(&mut peer).await?;
         }
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).await?, 1);
         assert_eq!(byte[0], 0x6F);
         assert_eq!(probe.bytes.load(Ordering::Acquire), 1);
         assert_eq!(peer.read(&mut byte).await?, 0);
-        Ok::<_, anyhow::Error>(vec![0x6F])
+        Ok::<_, AnyhowError>(vec![0x6F])
     };
     let (result, observed) = tokio::join!(operation, observer);
     let mut bytes = observed?;
@@ -1131,7 +1113,7 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
     assert!(handle
         .dispatch_writes(
             prepare()?,
-            control_context::Input::new()
+            ControlContextInput::new()
                 .expect("standalone original control input")
                 .context(
                     &device,
@@ -1144,7 +1126,7 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
         .await
         .is_err());
     assert_eq!(journal.dispatches.load(Ordering::Acquire), 1);
-    tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes)).await??;
+    time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes)).await??;
     assert_eq!(
         bytes,
         vec![0x6F],
@@ -1154,7 +1136,7 @@ async fn partial_write_deadline_destroys_pool_lease_before_next_operation() -> a
 }
 
 #[tokio::test]
-async fn only_complete_matching_negative_replies_are_definite_rejections() -> anyhow::Result<()> {
+async fn only_complete_matching_negative_replies_are_definite_rejections() -> AnyhowResult<()> {
     for (wire, definite) in [
         (vec![0xCD, 0, 5, 1, 0x34, 0x12], true),
         (vec![0xCD, 1, 5, 1, 0x34, 0x12], false),
@@ -1188,7 +1170,7 @@ async fn only_complete_matching_negative_replies_are_definite_rejections() -> an
 }
 
 #[tokio::test]
-async fn malformed_cpf_cannot_be_a_definite_control_result() -> anyhow::Result<()> {
+async fn malformed_cpf_cannot_be_a_definite_control_result() -> AnyhowResult<()> {
     let valid = vec![
         0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0xB2, 0, 4, 0, 0xCD, 0, 5, 0,
     ];
@@ -1217,7 +1199,7 @@ async fn malformed_cpf_cannot_be_a_definite_control_result() -> anyhow::Result<(
             response[2..4].copy_from_slice(&(body.len() as u16).to_le_bytes());
             response.extend_from_slice(&body);
             peer.write_all(&response).await?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let (result, target) = tokio::join!(
             execute_native_control(
@@ -1238,7 +1220,7 @@ async fn malformed_cpf_cannot_be_a_definite_control_result() -> anyhow::Result<(
 }
 
 #[tokio::test]
-async fn direct_mode_cannot_accept_an_unconnected_send_envelope() -> anyhow::Result<()> {
+async fn direct_mode_cannot_accept_an_unconnected_send_envelope() -> AnyhowResult<()> {
     for mode in [MessagingMode::UnconnectedSend, MessagingMode::DirectCip] {
         let (client, mut peer) = connected(mode).await?;
         let target = async {
@@ -1266,13 +1248,13 @@ async fn direct_mode_cannot_accept_an_unconnected_send_envelope() -> anyhow::Res
 
 #[tokio::test]
 async fn buffered_stream_flushes_registration_and_control_under_the_original_capability(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let stream = TcpStream::connect(listener.local_addr()?).await?;
     let (mut peer, _) = listener.accept().await?;
     let (client, registered) = tokio::join!(
-        crate::test_support::native::connected_stream(
-            tokio::io::BufStream::new(stream),
+        native::connected_stream(
+            BufStream::new(stream),
             None,
             MessagingMode::DirectCip,
             SymbolicModel::Logix,
@@ -1308,8 +1290,8 @@ async fn buffered_stream_flushes_registration_and_control_under_the_original_cap
 }
 
 #[tokio::test]
-async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
-) -> anyhow::Result<()> {
+async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning() -> AnyhowResult<()>
+{
     let (first, mut peer1) = connected(MessagingMode::UnconnectedSend).await?;
     let (second, mut peer2) = connected(MessagingMode::UnconnectedSend).await?;
     let mut fixture = ManagedFixture::new(first)?;
@@ -1324,9 +1306,9 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
         .ok_or_else(|| anyhow::anyhow!("shared fixture"))?
         .config
         .pool_size = 2;
-    fixture.pool = Arc::new(crate::test_support::fixture::pool(
+    fixture.pool = Arc::new(test_support_fixture::pool(
         vec![first, second],
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         fixture.handle.inner.as_ref(),
     )?);
     fixture.handle.attach_pool(Arc::clone(&fixture.pool));
@@ -1338,7 +1320,7 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
     let mut bit2 = fixture.point.as_ref().clone();
     bit2.id = 2;
     bit2.key = "counter-bit2".into();
-    bit2.target = crate::types::TagTarget::try_from((
+    bit2.target = TagTarget::try_from((
         serde_json::json!({"tagName":"Counter.2"}),
         DataType::Boolean,
     ))?;
@@ -1346,7 +1328,7 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
     let mut bit17 = bit2.clone();
     bit17.id = 3;
     bit17.key = "counter-bit17".into();
-    bit17.target = crate::types::TagTarget::try_from((
+    bit17.target = TagTarget::try_from((
         serde_json::json!({"tagName":"Counter.17"}),
         DataType::Boolean,
     ))?;
@@ -1365,10 +1347,10 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
         },
         CollectionPlan::from_items(&items, staging())?,
         Instant::now() + Duration::from_secs(2),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
     let count = Arc::new(AtomicUsize::new(0));
-    let stop = tokio_util::sync::CancellationToken::new();
+    let stop = CancellationToken::new();
     let collect = async {
         let result = fixture.handle.collect_data(&items, context).await;
         stop.cancel();
@@ -1392,7 +1374,7 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
         .data()
         .iter()
         .filter_map(|data| match data {
-            ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => Some(&data.values),
+            NorthwardData::Telemetry(data) => Some(&data.values),
             _ => None,
         })
         .flatten()
@@ -1416,8 +1398,8 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
 async fn serve_changing_alias_word(
     peer: &mut TcpStream,
     count: &AtomicUsize,
-    stop: &tokio_util::sync::CancellationToken,
-) -> anyhow::Result<()> {
+    stop: &CancellationToken,
+) -> AnyhowResult<()> {
     loop {
         let request = tokio::select! {biased;_=stop.cancelled()=>return Ok(()),request=data_request(peer)=>request?};
         assert_eq!(request[50], 0x4C);
@@ -1430,7 +1412,7 @@ async fn serve_changing_alias_word(
 }
 
 #[tokio::test]
-async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> anyhow::Result<()> {
+async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let mut fixture = ManagedFixture::new(client)?;
     Arc::get_mut(&mut fixture.device)
@@ -1462,11 +1444,11 @@ async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> any
         },
         CollectionPlan::from_items(&items, budget.clone())?,
         Instant::now() + Duration::from_secs(1),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
     assert!(matches!(
         fixture.handle.collect_data(&items, context).await,
-        Err(ng_gateway_sdk::error::DriverError::ResourceExhausted { .. })
+        Err(DriverError::ResourceExhausted { .. })
     ));
     assert_eq!(
         budget.used_bytes(),
@@ -1476,7 +1458,7 @@ async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> any
     assert!(fixture.pool.clients[0].client.lock().await.is_some());
     let mut byte = [0];
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+        time::timeout(Duration::from_millis(20), peer.read(&mut byte))
             .await
             .is_err()
     );
@@ -1485,12 +1467,12 @@ async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> any
 
 #[tokio::test]
 async fn packed_boolean_32_uses_second_dword_and_rejects_a_different_storage_type(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for code in [0xD3, 0xC8] {
         let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
         let fixture = ManagedFixture::new(client)?;
         let mut point = fixture.point.as_ref().clone();
-        point.target = crate::types::TagTarget::try_from((
+        point.target = TagTarget::try_from((
             serde_json::json!({"tagName":"Flags[32]","addressKind":"packedBooleanElement"}),
             DataType::Boolean,
         ))?;
@@ -1504,8 +1486,8 @@ async fn packed_boolean_32_uses_second_dword_and_rejects_a_different_storage_typ
                 value: &value,
             },
         )?;
-        let journal = Arc::new(control_context::JournalProbe::new(Some(16 * 1024)));
-        let context = control_context::Input::new()
+        let journal = Arc::new(JournalProbe::new(Some(16 * 1024)));
+        let context = Input::new()
             .expect("standalone original control input")
             .context(
                 fixture.device.as_ref(),
@@ -1542,7 +1524,7 @@ async fn packed_boolean_32_uses_second_dword_and_rejects_a_different_storage_typ
                 );
                 write_reply(&mut peer, &write, &[0xCE, 0, 0, 0]).await?;
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let (result, target) = tokio::join!(
             fixture.handle.write_point(device, point, &value, context),
@@ -1557,7 +1539,7 @@ async fn packed_boolean_32_uses_second_dword_and_rejects_a_different_storage_typ
             assert_eq!(journal.dispatches.load(Ordering::Acquire), 0);
             let mut byte = [0];
             assert!(
-                tokio::time::timeout(Duration::from_millis(20), peer.read(&mut byte))
+                time::timeout(Duration::from_millis(20), peer.read(&mut byte))
                     .await
                     .is_err()
             );
@@ -1570,7 +1552,7 @@ async fn packed_boolean_32_uses_second_dword_and_rejects_a_different_storage_typ
 
 #[tokio::test]
 async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for wrong_second_type in [false, true] {
         let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
         let mut fixture = ManagedFixture::new(client)?;
@@ -1580,35 +1562,25 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
             .batch_size = 1;
         let mut points: Vec<Arc<dyn RuntimePoint>> = Vec::new();
         for (id, tag, kind, data_type) in [
-            (
-                1,
-                "Flags[0]",
-                crate::types::TagAddressKind::Scalar,
-                DataType::UInt32,
-            ),
+            (1, "Flags[0]", TagAddressKind::Scalar, DataType::UInt32),
             (
                 2,
                 "Flags[31]",
-                crate::types::TagAddressKind::PackedBooleanElement,
+                TagAddressKind::PackedBooleanElement,
                 DataType::Boolean,
             ),
-            (
-                3,
-                "Flags[1]",
-                crate::types::TagAddressKind::Scalar,
-                DataType::UInt32,
-            ),
+            (3, "Flags[1]", TagAddressKind::Scalar, DataType::UInt32),
             (
                 4,
                 "Flags[32]",
-                crate::types::TagAddressKind::PackedBooleanElement,
+                TagAddressKind::PackedBooleanElement,
                 DataType::Boolean,
             ),
         ] {
             let mut point = fixture.point.as_ref().clone();
             point.id = id;
             point.key = format!("point-{id}");
-            point.target = crate::types::TagTarget::try_from((
+            point.target = TagTarget::try_from((
                 serde_json::json!({"tagName":tag,"addressKind":kind}),
                 data_type,
             ))?;
@@ -1628,7 +1600,7 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
             },
             CollectionPlan::from_items(&items, staging())?,
             Instant::now() + Duration::from_secs(1),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         )?;
         let target = async {
             for (index, value) in [(0, 0x8000_0000u32), (1, 1)] {
@@ -1646,7 +1618,7 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
                 reply(&mut peer, &request, Some(&response)).await?;
             }
 
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let (result, target) = tokio::join!(fixture.handle.collect_data(&items, context), target);
         target?;
@@ -1656,7 +1628,7 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
             .data()
             .iter()
             .filter_map(|data| match data {
-                ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => Some(&data.values),
+                NorthwardData::Telemetry(data) => Some(&data.values),
                 _ => None,
             })
             .flatten()
@@ -1683,17 +1655,15 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
 
 #[tokio::test]
 async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_target(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
     let mut text = fixture.point.as_ref().clone();
     text.id = 2;
     text.key = "text-alias".into();
     text.data_type = DataType::String;
-    text.target = crate::types::TagTarget::try_from((
-        serde_json::json!({"tagName":"Counter"}),
-        DataType::String,
-    ))?;
+    text.target =
+        TagTarget::try_from((serde_json::json!({"tagName":"Counter"}), DataType::String))?;
     let numeric: Arc<dyn RuntimePoint> = Arc::clone(&fixture.point) as Arc<dyn RuntimePoint>;
     let device: Arc<dyn RuntimeDevice> = Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>;
     let points: Arc<[Arc<dyn RuntimePoint>]> = Arc::from([numeric, Arc::new(text)]);
@@ -1708,7 +1678,7 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
         },
         CollectionPlan::from_items(&items, staging())?,
         Instant::now() + Duration::from_secs(2),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
     let target = async {
         let read = data_request(&mut peer).await?;
@@ -1730,7 +1700,7 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
             Some(&[0xCC, 0, 0, 0, 0xD0, 0, 3, 0, b't', b'a', b'g']),
         )
         .await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (result, target) = tokio::join!(fixture.handle.collect_data(&items, context), target);
     target?;
@@ -1740,7 +1710,7 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
         .data()
         .iter()
         .filter_map(|data| match data {
-            ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => Some(&data.values),
+            NorthwardData::Telemetry(data) => Some(&data.values),
             _ => None,
         })
         .flatten()
@@ -1754,7 +1724,7 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
 
 /// Logical aliases share one physical read and cannot multiply native decode work.
 #[tokio::test]
-async fn physical_aliases_fit_a_bounded_native_work_scope() -> anyhow::Result<()> {
+async fn physical_aliases_fit_a_bounded_native_work_scope() -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let mut fixture = ManagedFixture::new(client)?;
     let config = &mut Arc::get_mut(&mut fixture.handle.inner)
@@ -1790,9 +1760,9 @@ async fn physical_aliases_fit_a_bounded_native_work_scope() -> anyhow::Result<()
         },
         CollectionPlan::from_items(&items, budget.clone())?,
         Instant::now() + Duration::from_secs(3),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
-    let done = tokio_util::sync::CancellationToken::new();
+    let done = CancellationToken::new();
     let stop = done.clone();
     let server = tokio::spawn(async move {
         let mut reads = 0usize;
@@ -1813,7 +1783,7 @@ async fn physical_aliases_fit_a_bounded_native_work_scope() -> anyhow::Result<()
             response.extend_from_slice(&[0xCC, 0, 0, 0, 0xC4, 0, 42, 0, 0, 0]);
             reply(&mut peer, &request, Some(&response)).await?;
         }
-        Ok::<usize, anyhow::Error>(reads)
+        Ok::<usize, AnyhowError>(reads)
     });
     let result = fixture.handle.collect_data(&items, context).await;
     done.cancel();
@@ -1826,7 +1796,7 @@ async fn physical_aliases_fit_a_bounded_native_work_scope() -> anyhow::Result<()
     assert!(result.fully_observed());
     assert_eq!(result.coverage().len(), 64);
     assert_eq!(reads, 1, "aliases duplicated physical scalar exchanges");
-    let [ng_gateway_sdk::northward::NorthwardData::Telemetry(data)] = result.data() else {
+    let [NorthwardData::Telemetry(data)] = result.data() else {
         return Err(anyhow::anyhow!("alias read lost its device envelope"));
     };
     assert_eq!(data.values.len(), 64);
@@ -1843,7 +1813,7 @@ async fn physical_aliases_fit_a_bounded_native_work_scope() -> anyhow::Result<()
 
 /// Collection aliases retain independent declared text/binary interpretations of one read.
 #[tokio::test]
-async fn structured_text_and_binary_aliases_use_one_physical_collection_value() -> anyhow::Result<()>
+async fn structured_text_and_binary_aliases_use_one_physical_collection_value() -> AnyhowResult<()>
 {
     for (valid, fragmented) in [(true, false), (false, false), (true, true), (false, true)] {
         let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
@@ -1861,18 +1831,14 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
         text.id = 1;
         text.key = "text".into();
         text.data_type = DataType::String;
-        text.target = crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"Text"}),
-            DataType::String,
-        ))?;
+        text.target =
+            TagTarget::try_from((serde_json::json!({"tagName":"Text"}), DataType::String))?;
         let mut binary = text.clone();
         binary.id = 2;
         binary.key = "binary".into();
         binary.data_type = DataType::Binary;
-        binary.target = crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"Text"}),
-            DataType::Binary,
-        ))?;
+        binary.target =
+            TagTarget::try_from((serde_json::json!({"tagName":"Text"}), DataType::Binary))?;
         let mut text_alias = text.clone();
         text_alias.id = 3;
         text_alias.key = "text-alias".into();
@@ -1898,7 +1864,7 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
             },
             CollectionPlan::from_items(&items, budget.clone())?,
             Instant::now() + Duration::from_secs(3),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         )?;
         let target = async {
             let request = data_request(&mut peer).await?;
@@ -1917,15 +1883,15 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
                 let mut final_fragment = vec![0xD2, 0, 0, 0];
                 final_fragment.extend_from_slice(&value[4..8]);
                 final_fragment.extend_from_slice(&value[12..]);
-                received_after = std::time::SystemTime::now();
+                received_after = SystemTime::now();
                 reply(&mut peer, &request, Some(&final_fragment)).await?;
             } else {
-                received_after = std::time::SystemTime::now();
+                received_after = SystemTime::now();
                 reply(&mut peer, &request, Some(&value)).await?;
             }
             let request = data_request(&mut peer).await?;
             assert_eq!(request[40], 0x55);
-            let metadata_started = std::time::SystemTime::now();
+            let metadata_started = SystemTime::now();
             reply(
                 &mut peer,
                 &request,
@@ -1966,8 +1932,8 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
             let mut body = vec![0xCC, 0, 0, 0];
             body.extend_from_slice(&definition);
             reply(&mut peer, &request, Some(&body)).await?;
-            crate::test_support::wire::controller_guard(&mut peer).await?;
-            Ok::<_, anyhow::Error>((received_after, metadata_started, staged))
+            test_support_wire::controller_guard(&mut peer).await?;
+            Ok::<_, AnyhowError>((received_after, metadata_started, staged))
         };
         let (outcome, served) = tokio::join!(fixture.handle.collect_data(&items, context), target);
         let (received_after, metadata_started, staged) = served?;
@@ -1977,7 +1943,7 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
             .data()
             .iter()
             .filter_map(|data| match data {
-                ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => Some(&data.values),
+                NorthwardData::Telemetry(data) => Some(&data.values),
                 _ => None,
             })
             .flatten()
@@ -2020,8 +1986,8 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
         let first_time = values[0]
             .received_time
             .ok_or_else(|| anyhow::anyhow!("native receive time was lost"))?;
-        assert!(first_time >= chrono::DateTime::<chrono::Utc>::from(received_after));
-        assert!(first_time <= chrono::DateTime::<chrono::Utc>::from(metadata_started));
+        assert!(first_time >= DateTime::<Utc>::from(received_after));
+        assert!(first_time <= DateTime::<Utc>::from(metadata_started));
         assert!(values
             .iter()
             .all(|sample| sample.received_time == Some(first_time)));
@@ -2037,9 +2003,7 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
         );
         assert!(fixture.pool.check().is_ok());
         let slot = fixture.pool.clients[0].client.lock().await;
-        assert!(slot
-            .as_ref()
-            .is_some_and(rust_ethernet_ip::EipClient::is_quiescent));
+        assert!(slot.as_ref().is_some_and(EipClient::is_quiescent));
         drop(slot);
         drop(values);
         drop(outcome);
@@ -2054,51 +2018,44 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
 
 #[tokio::test]
 async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_pool(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let connect = async {
         let stream = TcpStream::connect(address).await?;
-        let mut client = rust_ethernet_ip::EipClient::connect_with_stream_policy(
+        let mut client = EipClient::connect_with_stream_policy(
             stream,
-            rust_ethernet_ip::client::ConnectionPolicy {
+            ClientConnectionPolicy {
                 route: None,
                 messaging_mode: MessagingMode::DirectCip,
-                value_codec: rust_ethernet_ip_protocol::values::ValueCodec::new(
-                    rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
-                    255,
-                )?,
-                schema_limits: rust_ethernet_ip::client::schema::SchemaLimits {
+                value_codec: ValueCodec::new(TextEncoding::Latin1, 255)?,
+                schema_limits: SchemaLimits {
                     max_exchanges: 1,
                     ..Default::default()
                 },
             },
-            crate::test_support::native::setup_operation()?,
+            native::setup_operation()?,
         )
         .await?;
-        client.set_operation(crate::test_support::native::setup_operation()?)?;
+        client.set_operation(native::setup_operation()?)?;
         client
-            .admit_controller(crate::test_support::native::controller_policy(
-                SymbolicModel::Logix,
-            ))
+            .admit_controller(native::controller_policy(SymbolicModel::Logix))
             .await?;
         client.finish_operation()?;
-        Ok::<_, anyhow::Error>(client)
+        Ok::<_, AnyhowError>(client)
     };
     let accept = async {
         let (mut stream, _) = listener.accept().await?;
         handshake(&mut stream).await?;
-        Ok::<_, anyhow::Error>(stream)
+        Ok::<_, AnyhowError>(stream)
     };
     let (client, mut peer) = tokio::try_join!(connect, accept)?;
     let mut fixture = ManagedFixture::new(client)?;
     let point =
         Arc::get_mut(&mut fixture.point).ok_or_else(|| anyhow::anyhow!("shared quota point"))?;
     point.data_type = DataType::String;
-    point.target = crate::types::TagTarget::try_from((
-        serde_json::json!({"tagName":"Counter"}),
-        DataType::String,
-    ))?;
+    point.target =
+        TagTarget::try_from((serde_json::json!({"tagName":"Counter"}), DataType::String))?;
     let points: Arc<[Arc<dyn RuntimePoint>]> =
         Arc::from([Arc::clone(&fixture.point) as Arc<dyn RuntimePoint>]);
     let items = [(
@@ -2115,7 +2072,7 @@ async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_poo
         },
         CollectionPlan::from_items(&items, staging())?,
         Instant::now() + Duration::from_secs(2),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
     )?;
     let serve = async {
         // The real dtype probe consumes the original metadata exchange. Its
@@ -2136,12 +2093,12 @@ async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_poo
             Some(&[0xCC, 0, 0, 0, 0xC4, 0, 9, 0, 0, 0]),
         )
         .await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let exercise = async {
         assert!(matches!(
             fixture.handle.collect_data(&items, context).await,
-            Err(ng_gateway_sdk::error::DriverError::ResourceExhausted { .. })
+            Err(DriverError::ResourceExhausted { .. })
         ));
         assert!(fixture.pool.check().is_ok());
         let mut slot = fixture.pool.clients[0].client.lock().await;
@@ -2149,16 +2106,16 @@ async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_poo
             .take()
             .ok_or_else(|| anyhow::anyhow!("localquotaretiredhealthyslot"))?;
         assert!(client.is_quiescent());
-        client.set_operation(crate::test_support::native::setup_operation()?)?;
+        client.set_operation(native::setup_operation()?)?;
         assert!(matches!(
             client.read_tag("Counter").await?,
             PlcValue::Dint(9)
         ));
         client.finish_operation()?;
         *slot = Some(client);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
-    tokio::time::timeout(Duration::from_secs(3), async {
+    time::timeout(Duration::from_secs(3), async {
         tokio::try_join!(exercise, serve)
     })
     .await??;
@@ -2168,7 +2125,7 @@ async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_poo
 /// A queued collection owns its cancellation and credit, not the active native slot.
 #[tokio::test]
 async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases_work(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for expire in [false, true] {
         let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
         let mut fixture = ManagedFixture::new(client)?;
@@ -2186,28 +2143,27 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
                 Arc::clone(&fixture.point) as Arc<dyn RuntimePoint>
             ]),
         )];
-        let context_for =
-            |attempt, deadline, cancel| -> ng_gateway_sdk::error::DriverResult<CollectionContext> {
-                CollectionContext::new(
-                    CollectionIdentity {
-                        generation: IngressGeneration {
-                            config_epoch: 1,
-                            session_epoch: 1,
-                        },
-                        attempt,
+        let context_for = |attempt, deadline, cancel| -> DriverResult<CollectionContext> {
+            CollectionContext::new(
+                CollectionIdentity {
+                    generation: IngressGeneration {
+                        config_epoch: 1,
+                        session_epoch: 1,
                     },
-                    CollectionPlan::from_items(&items, budget.clone())?,
-                    deadline,
-                    cancel,
-                )
-            };
+                    attempt,
+                },
+                CollectionPlan::from_items(&items, budget.clone())?,
+                deadline,
+                cancel,
+            )
+        };
         let original = context_for(
             1,
             Instant::now() + Duration::from_secs(3),
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
         )?;
-        let (entered, active) = tokio::sync::oneshot::channel();
-        let (release, resume) = tokio::sync::oneshot::channel();
+        let (entered, active) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
         let primary = async {
             for (attempt, context, wanted) in [(1u64, Some(original), 42), (3u64, None, 43)] {
                 let context = match context {
@@ -2215,13 +2171,12 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
                     None => context_for(
                         attempt,
                         Instant::now() + Duration::from_secs(3),
-                        tokio_util::sync::CancellationToken::new(),
+                        CancellationToken::new(),
                     )?,
                 };
                 let outcome = fixture.handle.collect_data(&items, context).await?;
                 assert!(outcome.fully_observed());
-                let [ng_gateway_sdk::northward::NorthwardData::Telemetry(data)] = outcome.data()
-                else {
+                let [NorthwardData::Telemetry(data)] = outcome.data() else {
                     return Err(anyhow::anyhow!("active collection lost envelope"));
                 };
                 assert_eq!(data.values.len(), 1);
@@ -2229,13 +2184,13 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
                 assert!(fixture.pool.check().is_ok());
                 drop(outcome);
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let queued = async {
             active.await?;
             assert!(fixture.pool.clients[0].client.try_lock().is_err());
             let before = budget.used_bytes();
-            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel = CancellationToken::new();
             let waiting_context = context_for(
                 2,
                 Instant::now()
@@ -2247,10 +2202,7 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
                 cancel.clone(),
             )?;
             let mut waiting = Box::pin(fixture.handle.collect_data(&items, waiting_context));
-            let poll = std::future::Future::poll(
-                waiting.as_mut(),
-                &mut std::task::Context::from_waker(std::task::Waker::noop()),
-            );
+            let poll = Future::poll(waiting.as_mut(), &mut Context::from_waker(Waker::noop()));
             assert!(
                 poll.is_pending(),
                 "queued collection did not actually wait for its native slot"
@@ -2264,15 +2216,9 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
             }
             let result = waiting.await;
             if expire {
-                assert!(matches!(
-                    result,
-                    Err(ng_gateway_sdk::error::DriverError::Timeout(_))
-                ));
+                assert!(matches!(result, Err(DriverError::Timeout(_))));
             } else {
-                assert!(matches!(
-                    result,
-                    Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable)
-                ));
+                assert!(matches!(result, Err(DriverError::ServiceUnavailable)));
             }
             assert!(
                 fixture.pool.check().is_ok(),
@@ -2287,7 +2233,7 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
             release
                 .send(())
                 .map_err(|_| anyhow::anyhow!("active native receiver retired"))?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let serve = async {
             let request = data_request(&mut peer).await?;
@@ -2312,9 +2258,9 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
             )
             .await?;
 
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
-        tokio::time::timeout(Duration::from_secs(4), async {
+        time::timeout(Duration::from_secs(4), async {
             tokio::try_join!(primary, queued, serve)
         })
         .await??;
@@ -2324,7 +2270,7 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
             .lock()
             .await
             .as_ref()
-            .is_some_and(rust_ethernet_ip::EipClient::is_quiescent));
+            .is_some_and(EipClient::is_quiescent));
         assert_eq!(budget.used_bytes(), root);
     }
     Ok(())
@@ -2332,21 +2278,16 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
 
 #[test]
 fn original_high_bit_storage_and_explicit_packed_types_at_actual_driver_admission(
-) -> anyhow::Result<()> {
-    let high = crate::types::TagTarget::try_from((
-        serde_json::json!({"tagName":"Word.63"}),
-        DataType::Boolean,
-    ))?;
+) -> AnyhowResult<()> {
+    let high = TagTarget::try_from((serde_json::json!({"tagName":"Word.63"}), DataType::Boolean))?;
     assert_eq!(high.read_types, [0xC5, 0xC9]);
     for kind in [0xD3, 0xCB, 0xD0, 0xCE, 0xDA] {
         assert!(!high.read_types.contains(&kind));
     }
-    assert!(crate::types::TagTarget::try_from((
-        serde_json::json!({"tagName":"Word.63"}),
-        DataType::Int32,
-    ))
-    .is_err());
-    let packed = crate::types::TagTarget::try_from((
+    assert!(
+        TagTarget::try_from((serde_json::json!({"tagName":"Word.63"}), DataType::Int32,)).is_err()
+    );
+    let packed = TagTarget::try_from((
         serde_json::json!({"tagName":"Flags[32]","addressKind":"packedBooleanElement"}),
         DataType::Boolean,
     ))?;
@@ -2359,7 +2300,7 @@ fn original_high_bit_storage_and_explicit_packed_types_at_actual_driver_admissio
 
 #[tokio::test]
 async fn original_count_and_request_partitioning_keep_actual_collection_point_identity(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for mode in [MessagingMode::DirectCip, MessagingMode::UnconnectedSend] {
         for batch_size in [1, 50] {
             let (client, mut peer) = connected(mode).await?;
@@ -2374,10 +2315,8 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
                 let mut point = fixture.point.as_ref().clone();
                 point.id = id;
                 point.key = format!("original-{id}");
-                point.target = crate::types::TagTarget::try_from((
-                    serde_json::json!({"tagName":tag}),
-                    DataType::Int32,
-                ))?;
+                point.target =
+                    TagTarget::try_from((serde_json::json!({"tagName":tag}), DataType::Int32))?;
                 points.push(Arc::new(point));
             }
             let device: Arc<dyn RuntimeDevice> =
@@ -2393,7 +2332,7 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
                 },
                 CollectionPlan::from_items(&items, staging())?,
                 Instant::now() + Duration::from_secs(2),
-                tokio_util::sync::CancellationToken::new(),
+                CancellationToken::new(),
             )?;
             let target = async {
                 let mut seen = Vec::new();
@@ -2421,7 +2360,7 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
                 }
                 seen.sort_unstable();
                 assert_eq!(seen, [1, 2]);
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, AnyhowError>(())
             };
             let (result, wire) = tokio::join!(fixture.handle.collect_data(&items, context), target);
             wire?;
@@ -2431,7 +2370,7 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
                 .data()
                 .iter()
                 .filter_map(|d| match d {
-                    ng_gateway_sdk::northward::NorthwardData::Telemetry(d) => Some(&d.values),
+                    NorthwardData::Telemetry(d) => Some(&d.values),
                     _ => None,
                 })
                 .flatten()

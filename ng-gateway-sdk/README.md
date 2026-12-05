@@ -19,7 +19,7 @@ for NG Gateway.
   (`NGValue`) to avoid JSON on critical paths.
 - **Product-grade observability**: `tracing` bridge to host, runtime log level governance, and
   structured state snapshots for UI/ops.
-- **Native ABI** uses the `boot` contract, SDK `0.2.0` and one versioned C entry. Built-in components
+- **Native ABI** uses the `boot` contract, SDK `0.3.0` and one versioned C entry. Built-in components
   share the host build fingerprint. Independently built components retain their own artifact identity.
 
 ## UI enum label lookup
@@ -47,12 +47,12 @@ Union selectors reuse their existing typed field and normalize before branch fie
 
 ## Native runtime resource ownership
 
-Both factory macros export `ng_gateway_plugin_v1`. The host reads the descriptor and verifies the
+Both factory macros export `ng_gateway_plugin_v2`. The host reads the descriptor and verifies the
 component kind, target platform, SDK version, ABI fingerprint and artifact checksum before
 construction. Built-in components must belong to the exact host build cohort. Independently built
 components are installed through the authorized Custom driver or plugin path using their own
 validated artifact identity. The published header defines the entry point, handles and callback
-tables. [Native ABI header](abi/ng_gateway_plugin_v1.h)
+tables. [Native ABI header](abi/ng_gateway_plugin_v2.h)
 
 The host lends the allocation domain and its configured worker count through the native bootstrap
 table. The issuing image constructs and owns its runtime and Rust objects. Callbacks borrow data
@@ -60,6 +60,8 @@ for the duration of the call. Operations that outlive a call retain their origin
 publish one terminal result. The issuing owner releases each handle. A retired generation refuses
 new work while outstanding owners return their leases. Loaded images remain resident while code
 and callbacks can still be referenced.
+
+The factory bootstrap supplies the absolute installation directory as a borrowed byte slice of at most 4096 bytes. Unix uses native pathname bytes. The SDK retains an admitted copy in the factory binding and exposes it through `SouthwardInitContext.installation_root` and `NorthwardInitContext.installation_root`. Resolve installation-relative certificate, device and plugin files with `installation_root.resolve(path)`. Explicit absolute paths continue to name the external file. The process working directory belongs to the launcher.
 
 ## Runtime-bound actor execution
 
@@ -170,7 +172,7 @@ usual `target/` satisfies this when packages are subdirectories. Native tool
 binaries and installed libraries need separately pinned source or artifact evidence.
 
 For an independent extension, use a separate Cargo project, pin the crates published
-at `0.2.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
+at `0.3.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
 The packaged SDK derives its build identity from its own sources, ABI header,
 available package metadata and compiler settings. Build the `cdylib` for the
 host target and install it with the SHA-256 of that exact image.
@@ -200,7 +202,7 @@ Declare the library output and pin the SDK.
 crate-type = ["cdylib"]
 
 [dependencies]
-ng-gateway-sdk = "=0.2.0"
+ng-gateway-sdk = "=0.3.0"
 ```
 
 Export a driver factory via macro:
@@ -227,7 +229,7 @@ Declare the library output and pin the SDK.
 crate-type = ["cdylib"]
 
 [dependencies]
-ng-gateway-sdk = "=0.2.0"
+ng-gateway-sdk = "=0.3.0"
 ```
 
 Export a plugin factory via macro:

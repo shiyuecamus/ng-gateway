@@ -10,7 +10,11 @@ use ng_proto_iec61850::{
     engineering::{mapping::Rules, PathComponent},
     nsd::profile::{Object, Substitution, Support},
 };
-use std::{error::Error, fmt, mem::size_of};
+use std::{
+    error::Error,
+    fmt::{Display, Formatter, Result as FmtResult},
+    mem::size_of,
+};
 
 pub mod mms_capture;
 pub mod mms_input;
@@ -53,13 +57,13 @@ pub enum ApplicabilityError {
     Checkpoint(DriverError),
 }
 
-impl fmt::Display for ApplicabilityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ApplicabilityError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Work => f.write_str("documentary applicability work"),
             Self::ScratchBytes => f.write_str("documentary applicability scratch"),
             Self::InvalidContract(message) => f.write_str(message),
-            Self::Checkpoint(error) => fmt::Display::fmt(error, f),
+            Self::Checkpoint(error) => Display::fmt(error, f),
         }
     }
 }
@@ -371,10 +375,11 @@ mod tests {
         },
         AssetDigest,
     };
+    use std::error::Error as StdError;
     /// Exact immutable source and scope conversion keeps absence, resource denial and cancellation explicit.
     #[test]
     fn documentary_scope_conversion_retains_sources_and_one_complete_budget(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let source = AssetDigest::from([7; 32]);
         let contract = IedContract {
             manufacturer: None,

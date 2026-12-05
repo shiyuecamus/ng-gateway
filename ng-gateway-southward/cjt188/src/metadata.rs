@@ -1,8 +1,8 @@
 use crate::types::{SerialDataBits, SerialStopBits};
 use ng_gateway_sdk::{
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, Union,
-        UnionCase,
+        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, UiText,
+        Union, UnionCase,
     },
     ui_text,
 };
@@ -496,13 +496,7 @@ fn build_point_nodes() -> Vec<Node> {
     ]
 }
 
-fn integer_budget(
-    path: &str,
-    label: ng_gateway_sdk::ui_schema::UiText,
-    default: u64,
-    min: f64,
-    max: f64,
-) -> Node {
+fn integer_budget(path: &str, label: UiText, default: u64, min: f64, max: f64) -> Node {
     Node::Field(Box::new(Field {
         path: path.into(),
         label,

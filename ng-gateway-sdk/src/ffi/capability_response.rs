@@ -14,6 +14,7 @@ use crate::{
     allocation::Shared,
     cancellation::Authority,
     capability::Context,
+    ffi::owned::Prepared,
 };
 
 use ng_gateway_error::capability::CapabilityError;
@@ -148,7 +149,7 @@ impl HostCapabilityResponseLease {
         if !credit.is_admitted_by(original) {
             return Err(NG_STATUS_CONFIGURATION);
         }
-        let storage = owned::Prepared::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+        let storage = Prepared::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         Ok(storage.publish(Self { _credit: credit }))
     }
 

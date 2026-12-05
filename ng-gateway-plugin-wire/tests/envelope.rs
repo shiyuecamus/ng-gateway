@@ -1,10 +1,10 @@
 //! JSON contract checks through the public crate path.
 
 use ng_gateway_plugin_wire::envelope::{EnvelopeKind, WireEnvelope, WireEnvelopeRef, WirePayload};
-use serde_json::Value;
+use serde_json::{Result as JsonResult, Value};
 
 #[test]
-fn borrowing_keeps_wire_shape() -> serde_json::Result<()> {
+fn borrowing_keeps_wire_shape() -> JsonResult<()> {
     let samples = [
         (
             r#"{"boot_contract":"boot","event":{"kind":"telemetry"},"envelope":{"ts_ms":1734870900000,"app":{"id":1,"name":"app","plugin_type":"pulsar"},"device":{"id":10,"name":"point-source","type":null}},"payload":{"data":{"sample":"9007199254740993"}}}"#,

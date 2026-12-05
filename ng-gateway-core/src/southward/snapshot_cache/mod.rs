@@ -6,7 +6,6 @@
 use super::{
     ingress::ChannelSampleIngress, DeviceDataSnapshot, NGSouthwardManager, PointSnapshotEntry,
 };
-#[cfg(feature = "phase01-observation")]
 use crate::dirty_observation;
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
@@ -16,7 +15,7 @@ use ng_gateway_domain::{
         MonitorSnapshots,
     },
 };
-use ng_gateway_models::sample::{PointSample, SampleOrigin, SampleUpdateKind};
+use ng_gateway_models::sample::{Freshness, PointSample, SampleOrigin, SampleUpdateKind};
 use ng_gateway_runtime::admission::DataLease;
 use ng_gateway_sdk::{
     northward::{
@@ -183,8 +182,7 @@ impl PointSnapshotEntry {
                 // Ingress has already verified the marker's current connection generation.
                 // A new connection may supervise the previous observation of the same source,
                 // but it cannot promote that old observation to Current without a fresh baseline.
-                let same_source_in_new_session = incoming.freshness
-                    != ng_gateway_models::sample::Freshness::Current
+                let same_source_in_new_session = incoming.freshness != Freshness::Current
                     && incoming.origin.config_epoch == self.sample.origin.config_epoch
                     && incoming.origin.source_id == self.sample.origin.source_id
                     && incoming.origin.source_epoch == self.sample.origin.source_epoch
@@ -455,7 +453,6 @@ impl DeviceDataSnapshot {
                 revisions,
             });
         }
-        #[cfg(feature = "phase01-observation")]
         dirty_observation::built(
             self.device_id,
             || output.iter().map(|dispatch| dispatch.revisions.len()).sum(),
@@ -500,7 +497,7 @@ mod tests {
         value::NGValue,
     };
     use ng_gateway_sdk::southward::types::ReportType;
-    use std::{ops::ControlFlow, sync::Arc};
+    use std::{ops::ControlFlow, ptr, sync::Arc};
 
     fn sample() -> PointSample {
         let mut sample =
@@ -532,7 +529,7 @@ mod tests {
             let mut observed = 0;
             points.visit(&mut |key, sample| {
                 assert_eq!(key.map(Arc::as_ref), expected_key);
-                assert!(std::ptr::eq(sample, original));
+                assert!(ptr::eq(sample, original));
                 observed += 1;
                 ControlFlow::Break(())
             });

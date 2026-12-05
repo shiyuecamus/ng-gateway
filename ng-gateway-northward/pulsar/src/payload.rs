@@ -6,7 +6,7 @@ use ng_gateway_runtime::{
     allocation::BackingOwner,
 };
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult, Write};
 
 /// A capacity reservation covers the bounded encoded source; data retires before its credit.
 /// Native additional copies, wire backing and intermediate transformation peaks have separate gates.
@@ -22,12 +22,12 @@ impl EncodedPayload {
         let capacity_bytes = limit
             .checked_mul(2)
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let capacity = original
             .reserve(capacity_bytes)
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         Ok(Self {
             data: PayloadBuffer::new(limit),
@@ -35,12 +35,12 @@ impl EncodedPayload {
         })
     }
 }
-impl io::Write for EncodedPayload {
+impl Write for EncodedPayload {
     /// Canonical hard ceiling and fallible growth stay inside this original capacity owner.
-    fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         self.data.write(value)
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.data.flush()
     }
 }
@@ -60,7 +60,10 @@ impl From<EncodedPayload> for (Vec<u8>, Bytes) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{error::Error, io::Write};
+    use std::{
+        error::Error,
+        io::{ErrorKind as StdErrorKind, Write},
+    };
     /// Source old+new growth capacity is original-domain and survives every retained native alias.
     #[test]
     fn encoded_capacity_stays_in_original_domain_until_last_opaque_owner(
@@ -104,7 +107,7 @@ mod tests {
                 .write_all(b"too-large")
                 .err()
                 .map(|error| error.kind()),
-            Some(io::ErrorKind::InvalidData)
+            Some(StdErrorKind::InvalidData)
         );
         assert_eq!(original.used_bytes(), root + 8);
         drop(output);

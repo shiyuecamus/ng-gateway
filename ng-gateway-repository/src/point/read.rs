@@ -1,23 +1,25 @@
 //! Complete point projections retain native rows, query text, and argument receipts.
 
-use crate::persistence::integer_enum::{
-    AccessMode as StoredAccessMode, DataPointType as StoredDataPointType,
-    DataType as StoredDataType,
+use crate::persistence::{
+    integer_enum::{
+        AccessMode as StoredAccessMode, DataPointType as StoredDataPointType,
+        DataType as StoredDataType,
+    },
+    read_snapshot::ReadSnapshot,
 };
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::{
         common::{SortOrder, SortParams},
         point::PointPageQuery,
     },
-    enums::common::{AccessMode, DataPointType, DataType},
+    enums::common::{AccessMode, DataPointType},
     error::storage::StorageError,
     ports::topology::{
         PointFields, PointRows, TopologyJsonDecoder, TopologyJsonError, TopologyPageBounds,
         TopologyReadError,
     },
 };
-use ng_gateway_models::query::PageWindowError;
+use ng_gateway_models::{query::PageWindowError, value::data_type::DataType};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -26,16 +28,18 @@ use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
-        Arguments, Either, Executor, Row, Sqlite, Type, ValueRef,
+        Arguments, Row, Sqlite, Type, ValueRef,
     },
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use serde_json::{Error as JsonError, Value};
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
 use std::mem::size_of;
 
 /// The complete original PointInfo projection in declaration order.
 const SELECT: &str = "SELECT id,device_id,name,key,type,data_type,access_mode,unit,min_value,max_value,transform_data_type,transform_scale,transform_offset,transform_negate,driver_config FROM point";
-/// The count query remains independent from the subsequent row selection.
+/// The count uses the same filter and snapshot as the selected rows.
 const COUNT: &str = "SELECT COUNT(*) FROM point";
 
 /// Preserve native storage errors separately from capacity and invalid paging.
@@ -59,15 +63,15 @@ impl From<DbErr> for ReadError {
 }
 
 /// Keep SQLx query errors in the original storage category.
-fn database(error: sqlx::Error) -> ReadError {
+fn database(error: SqlxError) -> ReadError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
 
 /// Preserve acquisition failures without changing the pool error category.
-fn acquire(error: sqlx::Error) -> ReadError {
+fn acquire(error: SqlxError) -> ReadError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()
@@ -89,9 +93,9 @@ fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, ReadE
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked(column).map_err(database)
@@ -145,10 +149,7 @@ struct PointPrefix<'a> {
 
 impl<'a> PointPrefix<'a> {
     /// Resolve required NULL in original field order after the final JSON attempt.
-    fn finish(
-        self,
-        driver_config: Option<serde_json::Value>,
-    ) -> Result<PointFields<'a>, ReadError> {
+    fn finish(self, driver_config: Option<Value>) -> Result<PointFields<'a>, ReadError> {
         Ok(PointFields {
             id: required(self.id, "id")?,
             device_id: required(self.device_id, "device_id")?,
@@ -216,12 +217,10 @@ impl<'a> PointRow<'a> {
         if raw.is_null() {
             return Ok(None);
         }
-        if !<sqlx::types::Json<serde_json::Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
-            return Err(database(sqlx::Error::ColumnDecode {
+        if !<Json<Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
+            return Err(database(SqlxError::ColumnDecode {
                 index: format!("{:?}", "driver_config"),
-                source: sqlx::error::mismatched_types::<Sqlite, Option<serde_json::Value>>(
-                    &raw.type_info(),
-                ),
+                source: sqlx_error::mismatched_types::<Sqlite, Option<Value>>(&raw.type_info()),
             }));
         }
         row.try_get_unchecked("driver_config")
@@ -230,9 +229,9 @@ impl<'a> PointRow<'a> {
     }
 
     /// Keep full-slice serde diagnostics under the original SQL column error.
-    fn json_error(error: serde_json::Error) -> StorageError {
+    fn json_error(error: JsonError) -> StorageError {
         StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
-            sqlx::Error::ColumnDecode {
+            SqlxError::ColumnDecode {
                 index: format!("{:?}", "driver_config"),
                 source: Box::new(error),
             }
@@ -354,7 +353,7 @@ pub(crate) struct PointSnapshot {
 }
 
 impl PointSnapshot {
-    /// Count then read rows without a transaction, preserving all original filters.
+    /// Capture the count and filtered rows in one read transaction.
     pub(crate) async fn page(
         db: DatabaseConnection,
         params: PointPageQuery,
@@ -364,30 +363,39 @@ impl PointSnapshot {
         let page_size = window.page_size();
         Self::sqlite(&db)?;
         let original = receiving.budget();
-        let total = {
-            let sql = PointSql::page(original, &params, true)?;
-            let arguments = Self::arguments(&params, None, original)?;
-            let rows = Self::read_rows(&db, original, sql, arguments).await?;
-            if rows.len() != 1 {
-                return Err(database(sqlx::Error::Protocol(
-                    "point count snapshot is not singular".into(),
-                )));
-            }
-            let row = rows.first().ok_or_else(|| {
-                database(sqlx::Error::Protocol(
-                    "point count snapshot lost its row".into(),
-                ))
-            })?;
-            let count: i64 = row.try_get_by_index(0)?;
-            u64::try_from(count).map_err(|_| DbErr::Type("negative point count".into()))?
-        };
-        let sql = PointSql::page(original, &params, false)?;
-        let arguments = Self::arguments(
-            &params,
-            Some((i64::from(page_size), window.offset())),
-            original,
-        )?;
-        let rows = Self::read_rows(&db, original, sql, arguments).await?;
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total = {
+                let sql = PointSql::page(original, &params, true)?;
+                let arguments = Self::arguments(&params, None, original)?;
+                let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+                if rows.len() != 1 {
+                    return Err(database(SqlxError::Protocol(
+                        "point count snapshot is not singular".into(),
+                    )));
+                }
+                let row = rows.first().ok_or_else(|| {
+                    database(SqlxError::Protocol(
+                        "point count snapshot lost its row".into(),
+                    ))
+                })?;
+                let count: i64 = row.try_get_by_index(0)?;
+                u64::try_from(count).map_err(|_| DbErr::Type("negative point count".into()))?
+            };
+            let sql = PointSql::page(original, &params, false)?;
+            let arguments = Self::arguments(
+                &params,
+                Some((i64::from(page_size), window.offset())),
+                original,
+            )?;
+            let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+            Ok((total, rows))
+        })
+        .await?;
         Ok(Self {
             rows,
             pagination: Some(TopologyPageBounds {
@@ -438,7 +446,7 @@ impl PointSnapshot {
             .map_err(|_| ReadError::Capacity)?;
         arguments
             .add(id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
         let rows = Self::read_rows(&db, original, sql, arguments).await?;
         Ok((!rows.is_empty()).then_some(Self {
@@ -493,7 +501,7 @@ impl PointSnapshot {
                 }
                 arguments
                     .add(value)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(database)?;
             }
         }
@@ -511,7 +519,7 @@ impl PointSnapshot {
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         if let Some((page_size, offset)) = paging {
@@ -520,11 +528,11 @@ impl PointSnapshot {
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(page_size)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
             arguments
                 .add(offset)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(arguments)
@@ -553,59 +561,33 @@ impl PointSnapshot {
         sql: PointSql,
         arguments: SqliteArguments,
     ) -> Result<Buffer<QueryResult>, ReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut rows = Buffer::default();
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            // The stream borrows owned SQL, so it retires before that String and
-            // its local credit. Native argument copies carry their independent
-            // original-domain owner even if the accepted task is truly aborted.
-            // SQLite private statement-cache metadata remains its existing boundary.
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: PointSql,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, ReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql.text.as_str()),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if rows.len() == rows.capacity() {
-                            let capacity = rows.capacity().checked_mul(2).map(|value| value.max(4));
-                            match capacity {
-                                Some(capacity) => {
-                                    if rows.try_grow_capacity(original, capacity).is_err() {
-                                        first_error = Some(ReadError::Capacity);
-                                    }
-                                }
-                                None => first_error = Some(ReadError::Capacity),
-                            }
-                        }
-                        if first_error.is_none() && rows.try_push_with(|| row.into()).is_err() {
-                            first_error = Some(ReadError::Capacity);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        drop(sql);
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "point snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(rows)
+                || ReadError::Capacity,
+                database,
+                "point snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 

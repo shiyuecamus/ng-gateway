@@ -13,6 +13,7 @@ use ng_gateway_sdk::{
     northward::PluginConfig,
     supervision::converter::NorthwardModelConverter,
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 /// OPC UA Server default model converter.
@@ -20,10 +21,7 @@ use std::sync::Arc;
 pub struct OpcuaServerConverter;
 
 impl NorthwardModelConverter for OpcuaServerConverter {
-    fn convert_plugin_config(
-        &self,
-        config: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+    fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
         let mut config: OpcuaServerPluginConfig =
             serde_json::from_value(config).map_err(|e| NorthwardError::SerializationError {
                 reason: e.to_string(),

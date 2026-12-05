@@ -39,9 +39,7 @@ impl AppConfigurationCapacity {
         let mut usage = owner.usage.lock();
         if usage.pending >= owner.limits.max_pending {
             usage.refused_pending = usage.refused_pending.saturating_add(1);
-            return Err(NGError::ResourceExhausted(
-                "app configuration updates are full".into(),
-            ));
+            return Err(NGError::AppConfigurationBusy);
         }
         usage.pending += 1;
         usage.peak = usage.peak.max(usage.pending);

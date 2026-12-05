@@ -10,8 +10,8 @@ use crate::{
 use async_trait::async_trait;
 use ng_gateway_contracts::management::{
     channel::{
-        ChannelConfigurationView, ChannelConnectionPolicyView, ChannelPageRecord, ChannelPageView,
-        ChannelPublicationView, Sha256Digest,
+        ChannelConfigurationView, ChannelConnectionPolicyView, ChannelDetailView, ChannelListView,
+        ChannelPageView, ChannelPublicationView, Sha256Digest,
     },
     connection::DecimalU64,
 };
@@ -30,7 +30,7 @@ use ng_gateway_domain::{
     SouthwardManager,
 };
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
-use std::{fmt::Write as _, io, ops::ControlFlow};
+use std::{fmt::Write as _, io::ErrorKind as StdErrorKind, ops::ControlFlow, slice};
 
 /// Initial store errors can keep their original retained response path.
 pub(in crate::api::boot) enum ReadFailure {
@@ -168,7 +168,7 @@ fn channels(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
@@ -188,7 +188,7 @@ fn runtime_driver_type(
             value = Some(
                 scope
                     .string::<Failure>(borrowed)
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?,
+                    .map_err(|_| StdErrorKind::OutOfMemory)?,
             );
             Ok(())
         })
@@ -450,8 +450,8 @@ fn enrich(
 }
 
 /// Move fully validated channel data to the numbered wire projection.
-fn page_record(channel: ChannelInfo) -> ChannelPageRecord {
-    ChannelPageRecord {
+fn detail_view(channel: ChannelInfo) -> ChannelDetailView {
+    ChannelDetailView {
         can_activate: channel.can_activate,
         configuration: channel.configuration.map(|value| ChannelConfigurationView {
             channel_id: value.channel_id,
@@ -506,7 +506,7 @@ pub(super) fn receive_page(
     let mut parts = snapshot.records.into_parts();
     enrich(&mut parts.value, &parts.retention, manager, can_activate)?;
     let InputParts { value, retention } = parts;
-    let records = page_projection::rows(value, &retention, page_record)?;
+    let records = page_projection::rows(value, &retention, detail_view)?;
     Ok(retention.wrap(Ok(WebResponse::ok(ChannelPageView {
         records,
         total: page.total,
@@ -521,11 +521,12 @@ pub(super) fn receive_list(
     snapshot: StoredChannels,
     manager: &dyn SouthwardManager,
     can_activate: bool,
-) -> WebResult<RequestInput<WebResult<WebResponse<Vec<ChannelInfo>>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<ChannelListView>>>> {
     let mut parts = snapshot.records.into_parts();
     enrich(&mut parts.value, &parts.retention, manager, can_activate)?;
     let InputParts { value, retention } = parts;
-    Ok(retention.wrap(Ok(WebResponse::ok(value))))
+    let records = page_projection::rows(value, &retention, detail_view)?;
+    Ok(retention.wrap(Ok(WebResponse::ok(ChannelListView(records)))))
 }
 
 /// Preserve the original complete persisted-data preflight without adding runtime checks.
@@ -552,16 +553,16 @@ pub(super) fn receive_detail(
     snapshot: StoredChannels,
     manager: &dyn SouthwardManager,
     can_activate: bool,
-) -> WebResult<RequestInput<WebResult<WebResponse<ChannelInfo>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<ChannelDetailView>>>> {
     let mut parts = receive_metadata(snapshot)?.into_parts();
     enrich(
-        std::slice::from_mut(&mut parts.value),
+        slice::from_mut(&mut parts.value),
         &parts.retention,
         manager,
         can_activate,
     )?;
     let InputParts { value, retention } = parts;
-    Ok(retention.wrap(Ok(WebResponse::ok(value))))
+    Ok(retention.wrap(Ok(WebResponse::ok(detail_view(value)))))
 }
 
 #[cfg(test)]

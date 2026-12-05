@@ -1,7 +1,10 @@
 //! Data identifiers retain their complete original width and byte order.
 
 use crate::{control::Version, error::Error};
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// A native identifier; selecting 1997 must validate that no high bits are lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +55,8 @@ impl FromStr for Di {
             })
     }
 }
-impl fmt::Display for Di {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Di {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{:08X}", self.0)
     }
 }

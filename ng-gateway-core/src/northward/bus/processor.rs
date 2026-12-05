@@ -11,8 +11,6 @@ use ng_gateway_common::{
     },
     settings::resource_quotas::{configuration, SOURCE_OBSERVATION_RESERVATION_BYTES},
 };
-#[cfg(test)]
-use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_domain::{
     domain::resource_quota::{
         northward_queue::{NorthwardEventQueueLimit, NorthwardEventQueueQuotaPatch},
@@ -23,7 +21,8 @@ use ng_gateway_domain::{
     settings::Settings,
 };
 use ng_gateway_runtime::admission::blocking::BlockingWork;
-use std::{future::Future, sync::Arc};
+use oneshot::Sender;
+use std::{future::Future, mem, sync::Arc};
 use tokio::{
     sync::oneshot,
     task::JoinSet,
@@ -130,38 +129,25 @@ impl NorthwardEventsBus {
 }
 
 /// The queue only installs a policy after the selected source and authorization still agree.
-pub(crate) enum QueueCutover {
-    Operator {
-        context: QuotaApplyContext,
-        settings: Settings,
-    },
-    #[cfg(test)]
-    Fixture(RequestInput<()>),
+pub(crate) struct QueueCutover {
+    pub(crate) context: QuotaApplyContext,
+    pub(crate) settings: Settings,
 }
 
 impl QueueCutover {
     fn check(&self) -> NGResult<()> {
-        match self {
-            Self::Operator { context, .. } => context.check(),
-            #[cfg(test)]
-            Self::Fixture(request) => request.check().map_err(NGError::from),
-        }
+        self.context.check()
     }
 
     async fn confirm_source(&self, limit: NorthwardEventQueueLimit) -> NGResult<()> {
-        let (context, settings) = match self {
-            Self::Operator { context, settings } => (context, settings),
-            #[cfg(test)]
-            Self::Fixture(_) => return Ok(()),
-        };
-        let origin = context.request.origin();
+        let origin = self.context.request.origin();
         let storage = origin.allocation_budget();
         let output = origin.output_owner()?;
         let credit = storage
             .reserve(SOURCE_OBSERVATION_RESERVATION_BYTES)
             .ok_or(NGError::DataAdmission)?;
-        let settings = settings.clone();
-        let expected_hash = context.confirmed_source_hash.clone();
+        let settings = self.settings.clone();
+        let expected_hash = self.context.confirmed_source_hash.clone();
         // Use the original request's native slots. A local writer can ignore
         // the advisory lock while the prior queue is still draining.
         let (work, result) = BlockingWork::new(storage, move || {
@@ -197,7 +183,7 @@ pub(super) struct QueueReplacement {
     authority: QueueCutover,
     deadline: Instant,
     pause: EventQueuePause,
-    ack: oneshot::Sender<NGResult<u64>>,
+    ack: Sender<NGResult<u64>>,
 }
 
 impl QueueReplacement {
@@ -222,7 +208,7 @@ impl QueueReplacement {
             // The old mailbox has already drained and the actual handlers have
             // joined. No accepted payload is duplicated into the replacement.
             let (sender, receiver) = bounded(&metrics, "northward_events", limit.0)?;
-            drop(std::mem::replace(previous, receiver));
+            drop(mem::replace(previous, receiver));
             Ok(pause.publish(|| bus.swap_sender(sender)))
         })();
         // No new admission can observe the retired endpoint.

@@ -1,10 +1,14 @@
 //! Original application activation witnesses shared by actual component owners.
 
+use ng_gateway_models::lifecycle::{ProcessInspection, TaskExit, TaskSpec};
 pub mod host_build;
+pub mod installation;
+pub mod tasks;
 
 use crate::{
     authentication::AuthenticationAuthority,
     error::{lifecycle::StartupInterrupted, NGResult},
+    lifecycle::tasks::ProcessTasks,
     ports::{
         action::ActionReader,
         app::{AppQueueReader, AppReferenceReader},
@@ -39,14 +43,28 @@ use crate::{
     DriverRuntimeCmd, NorthwardManager, PluginRuntimeCmd, PointRuntimeCmd, SouthwardManager,
 };
 use ng_gateway_runtime::{
-    allocation::Shared, cancellation::Cancellation, execution::RuntimeContext,
+    allocation::Shared,
+    cancellation::Cancellation,
+    execution::{ProcessMemory, RuntimeContext},
 };
-use std::{sync::Arc, time::Instant};
+use std::{io::Result as StdResult, sync::Arc, time::Instant};
 
 /// Read-only admission observed from the original application process.
 pub trait ApplicationReadiness: Send + Sync + 'static {
     /// Whether the process currently accepts business requests.
     fn is_ready(&self) -> bool;
+}
+
+/// Diagnostics from the installed supervisor. Probes do not grant management or control access.
+pub trait ProcessInspectionSource: Send + Sync {
+    /// Whether the supervisor and critical execution loops have recently answered a challenge.
+    fn is_live(&self) -> bool;
+    /// Bound the response backing before copying any live task identity.
+    fn task_limit(&self) -> usize;
+    /// Copy bounded instance facts while each owner retains its actual task and cause.
+    fn visit_tasks(&self, visitor: &mut dyn FnMut(TaskSpec, Option<TaskExit>)) -> StdResult<()>;
+    /// Read a bounded snapshot for an authorized operator.
+    fn inspect(&self) -> ProcessInspection;
 }
 
 /// Activation cannot create a fresh cancellation source or extend its deadline.
@@ -96,6 +114,12 @@ pub struct WebStartup {
 
 /// Original process readiness, execution, and host service owners.
 pub struct WebInfrastructure {
+    /// Composition authority for separately bounded HTTP, UI, TLS and repair storage.
+    pub memory: ProcessMemory,
+    /// Admission and real join of the HTTP server component.
+    pub tasks: ProcessTasks,
+    /// Critical owner liveness and authorized run diagnostics.
+    pub inspection: Shared<dyn ProcessInspectionSource>,
     /// Observe the same process that admits HTTP requests.
     pub readiness: Shared<dyn ApplicationReadiness>,
     /// Retain the original deadline and cancellation during HTTP activation.

@@ -1,6 +1,7 @@
 //! Capability-cache behavior at real request-data and replacement storage boundaries.
 
 use super::*;
+use crate::request_input_fixture;
 use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::network::{
@@ -18,14 +19,14 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::admission::{output::Output, ByteLease};
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time};
 
 /// A finite detector fixture exposes refresh count and a controlled asynchronous return.
 struct Detector {
@@ -187,7 +188,7 @@ async fn wifi_input_refuses_before_dispatch() -> Result<(), Box<dyn Error>> {
     let root = original.used_bytes();
     let (owner, _, _) = service(&original, None);
     let request = || {
-        crate::request_input_fixture::input(&original, || WifiConnectRequest {
+        request_input_fixture::input(&original, || WifiConnectRequest {
             ssid: "fixture station".into(),
             password: None,
             bssid: None,
@@ -203,7 +204,7 @@ async fn wifi_input_refuses_before_dispatch() -> Result<(), Box<dyn Error>> {
     assert!(matches!(
         owner.connect_wifi(refused).await,
         Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(error)))
-            if error.kind() == io::ErrorKind::OutOfMemory
+            if error.kind() == StdErrorKind::OutOfMemory
     ));
     drop(pressure);
     assert_eq!(original.used_bytes(), root);
@@ -222,8 +223,8 @@ async fn scan_retains_diagnostics() -> Result<(), Box<dyn Error>> {
     let foreign = ByteBudget::try_new(64 * 1024)?;
     let (owner, calls, _) = service(&original, None);
     let root = original.used_bytes();
-    let request = || crate::request_input_fixture::input(&original, || ());
-    let wrong = crate::request_input_fixture::input(&foreign, || ())?;
+    let request = || request_input_fixture::input(&original, || ());
+    let wrong = request_input_fixture::input(&foreign, || ())?;
     assert!(matches!(
         owner.scan_wifi_result(None, wrong).await,
         Err(NGError::NetworkAdmission(
@@ -270,8 +271,8 @@ async fn concurrent_capability_misses_coalesce_and_preserve_all_nested_fields(
     let baseline = original.used_bytes();
     let release = Arc::new(Notify::new());
     let (service, calls, entered) = service(&original, Some(Arc::clone(&release)));
-    let a = crate::request_input_fixture::input(&original, || ())?;
-    let b = crate::request_input_fixture::input(&original, || ())?;
+    let a = request_input_fixture::input(&original, || ())?;
+    let b = request_input_fixture::input(&original, || ())?;
     let reads = async {
         let (a, b, ()) = tokio::join!(service.capabilities(a), service.capabilities(b), async {
             entered.notified().await;
@@ -279,7 +280,7 @@ async fn concurrent_capability_misses_coalesce_and_preserve_all_nested_fields(
         });
         Ok::<_, NGError>((a?, b?))
     };
-    let (a, b) = tokio::time::timeout(Duration::from_secs(2), reads).await??;
+    let (a, b) = time::timeout(Duration::from_secs(2), reads).await??;
     assert_eq!(calls.load(Ordering::Acquire), 1);
     let expected = serde_json::to_value(capabilities())?;
     assert_eq!(serde_json::to_value(&*a)?, expected);
@@ -288,7 +289,7 @@ async fn concurrent_capability_misses_coalesce_and_preserve_all_nested_fields(
     drop(b);
     let cache_bytes = original.used_bytes();
     assert!(cache_bytes > baseline);
-    let input = crate::request_input_fixture::input(&original, || ())?;
+    let input = request_input_fixture::input(&original, || ())?;
     let again = service.capabilities(input).await?;
     assert_eq!(calls.load(Ordering::Acquire), 1);
     drop(again);
@@ -306,13 +307,13 @@ async fn capability_reply_refusal_and_foreign_domain_keep_cache_then_same_domain
     let (service, calls, _) = service(&original, None);
     drop(
         service
-            .capabilities(crate::request_input_fixture::input(&original, || ())?)
+            .capabilities(request_input_fixture::input(&original, || ())?)
             .await?,
     );
-    let input = crate::request_input_fixture::input(&original, || ())?;
+    let input = request_input_fixture::input(&original, || ())?;
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let used = original.used_bytes();
     assert!(matches!(
         service.capabilities(input.context()).await,
@@ -334,7 +335,7 @@ async fn capability_reply_refusal_and_foreign_domain_keep_cache_then_same_domain
         serde_json::to_value(capabilities())?
     );
     let foreign = ByteBudget::try_new(256 * 1024)?;
-    let rejected = crate::request_input_fixture::input(&foreign, || ())?;
+    let rejected = request_input_fixture::input(&foreign, || ())?;
     assert!(matches!(
         service.capabilities(rejected).await,
         Err(NGError::NetworkAdmission(
@@ -353,7 +354,7 @@ async fn expired_cache_replacement_refusal_keeps_old_data_and_retry_really_refre
     let (service, calls, _) = service(&original, None);
     drop(
         service
-            .capabilities(crate::request_input_fixture::input(&original, || ())?)
+            .capabilities(request_input_fixture::input(&original, || ())?)
             .await?,
     );
     let old = serde_json::to_value(
@@ -376,10 +377,10 @@ async fn expired_cache_replacement_refusal_keeps_old_data_and_retry_really_refre
     let sample = NetworkFields::cache_capabilities(&capabilities(), &original)?;
     let body_bytes = original.used_bytes() - cache_bytes;
     drop(sample);
-    let failed_input = crate::request_input_fixture::input(&original, || ())?;
+    let failed_input = request_input_fixture::input(&original, || ())?;
     let pressure = original
         .reserve(original.limit() - original.used_bytes() - body_bytes)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         service.capabilities(failed_input).await,
         Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
@@ -396,7 +397,7 @@ async fn expired_cache_replacement_refusal_keeps_old_data_and_retry_really_refre
     assert_eq!(original.used_bytes(), cache_bytes);
     drop(
         service
-            .capabilities(crate::request_input_fixture::input(&original, || ())?)
+            .capabilities(request_input_fixture::input(&original, || ())?)
             .await?,
     );
     assert_eq!(calls.load(Ordering::Acquire), 3);
@@ -456,23 +457,20 @@ impl RequestOrigin for RevocableOrigin {
     fn deadline(&self) -> Option<Instant> {
         None
     }
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.revoked.load(Ordering::Acquire) {
-            Err(io::ErrorKind::ConnectionAborted.into())
+            Err(StdErrorKind::ConnectionAborted.into())
         } else {
             Ok(())
         }
     }
-    fn output_owner(&self) -> io::Result<Output> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
     }
 }
 
 /// Bind a controlled revocation witness to the same physical data admission domain.
-fn revocable_input(
-    original: &ByteBudget,
-    revoked: Arc<AtomicBool>,
-) -> io::Result<RequestInput<()>> {
+fn revocable_input(original: &ByteBudget, revoked: Arc<AtomicBool>) -> StdResult<RequestInput<()>> {
     let origin = Shared::try_new(original, || RevocableOrigin {
         original: original.clone(),
         revoked,

@@ -1,7 +1,7 @@
 [package]
 name = "ng-gateway-sdk"
 publish = true
-version = "0.2.0"
+version = "0.3.0"
 build = "build.rs"
 edition = "2021"
 authors = ["shiyuecamus <shiyuecamus@gmail.com>"]
@@ -23,16 +23,13 @@ include = [
   "build_identity/mod.rs",
   "build_environment.rs",
   "boot-contract",
-  "abi/ng_gateway_plugin_v1.h",
+  "abi/ng_gateway_plugin_v2.h",
   "src/**",
 ]
 
 [package.metadata.ng-plugin-build]
-inputs = ["build_identity/mod.rs", "abi/ng_gateway_plugin_v1.h"]
+inputs = ["build_identity/mod.rs", "abi/ng_gateway_plugin_v2.h"]
 env = []
-
-[features]
-phase01-observation = []
 
 [build-dependencies]
 hex = { workspace = true }

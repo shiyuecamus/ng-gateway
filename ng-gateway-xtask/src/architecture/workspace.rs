@@ -1,6 +1,6 @@
 //! Cargo-declared workspace inputs shared by repository architecture checks.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -9,7 +9,7 @@ use std::{
 };
 
 /// List tracked and nonignored paths selected by Git from this workspace.
-pub(super) fn git_paths(root: &Path, pathspecs: &[&str]) -> Result<BTreeSet<PathBuf>> {
+pub(super) fn git_paths(root: &Path, pathspecs: &[&str]) -> AnyhowResult<BTreeSet<PathBuf>> {
     let output = Command::new("git")
         .args([
             "ls-files",
@@ -121,7 +121,7 @@ pub(crate) struct Target {
 
 impl Workspace {
     /// Load declarations without permitting Cargo to alter the selected lock file.
-    pub(crate) fn load(root: &Path) -> Result<Self> {
+    pub(crate) fn load(root: &Path) -> AnyhowResult<Self> {
         let root = root
             .canonicalize()
             .context("Resolve the workspace directory")?;
@@ -139,7 +139,7 @@ impl Workspace {
     }
 
     /// Resolve metadata only when it proves complete membership in the requested workspace.
-    fn decode(root: PathBuf, bytes: &[u8]) -> Result<Self> {
+    fn decode(root: PathBuf, bytes: &[u8]) -> AnyhowResult<Self> {
         let report: Declared =
             serde_json::from_slice(bytes).context("Invalid Cargo declarations")?;
         ensure!(
@@ -247,7 +247,7 @@ impl Member {
 #[cfg(test)]
 mod tests {
     use super::Workspace;
-    use anyhow::Result;
+    use anyhow::Result as AnyhowResult;
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -263,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn ownership_uses_membership_and_path() -> Result<()> {
+    fn ownership_uses_membership_and_path() -> AnyhowResult<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().canonicalize()?;
         let source = serde_json::to_vec(&json!({
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_member_is_rejected() -> Result<()> {
+    fn missing_member_is_rejected() -> AnyhowResult<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().canonicalize()?;
         let source = serde_json::to_vec(&json!({

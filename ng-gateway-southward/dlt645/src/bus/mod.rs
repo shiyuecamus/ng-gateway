@@ -16,6 +16,7 @@ use ng_proto_dlt645::{
     address::Address,
     control::Version,
     di::Di,
+    error::Error as ErrorError,
     frame::MAX_FRAME_BYTES,
     read::{Limits, Read},
     request::Request,
@@ -26,7 +27,8 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, MutexGuard, Semaphore},
+    time,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
 use write_guard::Guarded;
@@ -56,14 +58,14 @@ impl Config {
             || self.noise_bytes == 0
             || self.noise_bytes > 65536
         {
-            return Err(ng_proto_dlt645::error::Error::Field {
+            return Err(ErrorError::Field {
                 field: "bus resource bounds",
                 value: 0,
             }
             .into());
         }
         if !self.wakeup_preamble.is_empty() && self.wakeup_preamble != [0xfe; 4] {
-            return Err(ng_proto_dlt645::error::Error::Unsupported {
+            return Err(ErrorError::Unsupported {
                 service: "wakeup preamble other than four FE octets",
             }
             .into());
@@ -132,11 +134,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> MeterBus<T> {
         &self,
         deadline: Instant,
         cancel: &Cancellation,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<Framed<Guarded<T>, Framing>>>, Error> {
+    ) -> Result<MutexGuard<'_, Option<Framed<Guarded<T>, Framing>>>, Error> {
         tokio::select! {biased;
             _=self.owner.cancelled()=>Err(Error::Cancelled),
             _=cancel.cancelled()=>Err(Error::Cancelled),
-            result=tokio::time::timeout_at(deadline.into(),self.stream.lock())=>result.map_err(|_|Error::Timeout(Duration::ZERO)),
+            result=time::timeout_at(deadline.into(),self.stream.lock())=>result.map_err(|_|Error::Timeout(Duration::ZERO)),
         }
     }
     async fn send(
@@ -186,7 +188,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         let result = tokio::select! {biased;
             _=self.owner.cancelled()=>Err(Error::Cancelled),
             _=cancel.cancelled()=>Err(Error::Cancelled),
-            result=tokio::time::timeout_at(deadline.into(),async {
+            result=time::timeout_at(deadline.into(),async {
                 loop {
                     self.send(&mut stream,read.request()).await?;read.sent(Instant::now())?;
                     let frame=stream.next().await.ok_or(Error::Transport("EOF during original read"))??;
@@ -197,13 +199,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         };
         let result = result
             .map_err(|error| error.normalize(cancel.is_cancelled() || self.owner.is_cancelled()));
-        if (result.is_ok()
-            || matches!(
-                result,
-                Err(Error::Native(
-                    ng_proto_dlt645::error::Error::Exception { .. }
-                ))
-            ))
+        if (result.is_ok() || matches!(result, Err(Error::Native(ErrorError::Exception { .. }))))
             && stream.read_buffer().is_empty()
         {
             stream.get_mut().clear();
@@ -234,7 +230,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
         let result = tokio::select! {biased;
             _=self.owner.cancelled()=>Err(Error::Cancelled),
             _=cancel.cancelled()=>Err(Error::Cancelled),
-            result=tokio::time::timeout_at(deadline.into(),async {
+            result=time::timeout_at(deadline.into(),async {
                 self.send(&mut stream,&request).await?;
                 if !request.expects_response(){return Ok(false);}
                 let frame=stream.next().await.ok_or(Error::Transport("EOF during original control"))??;
@@ -248,13 +244,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> Bus for MeterBus
             Err(error) if stream.get_ref().written == 0 => Err(not_sent(error)),
             other => other,
         };
-        if (result.is_ok()
-            || matches!(
-                result,
-                Err(Error::Native(
-                    ng_proto_dlt645::error::Error::Exception { .. }
-                ))
-            ))
+        if (result.is_ok() || matches!(result, Err(Error::Native(ErrorError::Exception { .. }))))
             && stream.read_buffer().is_empty()
         {
             stream.get_mut().clear();

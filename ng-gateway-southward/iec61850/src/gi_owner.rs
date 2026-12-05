@@ -9,42 +9,53 @@ use crate::{
     mapping,
     report_owner::{self, EarlyReports, ReportActivation},
     report_projection::{ReportProjection, StagedFields},
-    report_stream::ActiveSource,
+    report_stream::{ActiveSource, Context},
 };
+use baseline::{Gate, State};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use mms::{Limits as MmsLimits, Pdu, Response, WriteResult};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
 };
-use ng_proto_iec61850::mms::{
-    codec as mms,
-    data::Data,
-    owner::{ReceiveOutcome, Ticket, UnconfirmedFrame, WriteCompletion},
-    report::{
-        self,
-        activation::Phase,
-        baseline::{self, Observation},
-        order, segments,
+use ng_proto_iec61850::{
+    asn1::DecodeBudget,
+    mms::{
+        codec as mms,
+        data::Data,
+        owner::{ReceiveOutcome, Ticket, UnconfirmedFrame, WriteCompletion},
+        report::{
+            self,
+            activation::Phase,
+            baseline::{self, Observation},
+            order, segments,
+        },
     },
 };
+use order::{Guard, Limits as OrderLimits, Outcome};
+use report::{Limits, Report};
+use segments::{Assembler, Limits as SegmentsLimits, Outcome as SegmentsOutcome};
 use std::{
+    future,
     mem::size_of,
     ops::Range,
+    slice,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::time as tokio_time;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct GiEvidence {
     pub source_index: usize,
     pub source_epoch: u64,
-    pub gate: baseline::Gate,
+    pub gate: Gate,
     pub started: Instant,
     pub deadline: Instant,
     pub association: u64,
-    pub assembler: segments::Assembler,
-    pub order: order::Guard,
+    pub assembler: Assembler,
+    pub order: Guard,
     pub history: Vec<Bytes>,
     pub candidate: Range<usize>,
     pub resynchronized: bool,
@@ -113,8 +124,8 @@ impl GiEvidence {
 struct GiStage {
     association: u64,
     source_epoch: u64,
-    order: order::Guard,
-    gate: baseline::Gate,
+    order: Guard,
+    gate: Gate,
     history: Vec<Bytes>,
     history_bytes: usize,
     candidate: Option<Range<usize>>,
@@ -126,14 +137,14 @@ struct GiStage {
 impl GiStage {
     fn commit(
         &mut self,
-        reports: &[report::Report<'_>],
+        reports: &[Report<'_>],
         frames: Vec<Bytes>,
         now_ms: u64,
         received: DateTime<Utc>,
         projection: &ReportProjection,
         catalog: &MmsCatalog,
     ) -> DriverResult<()> {
-        let order::Outcome::Plan(plan) = self.order.plan(reports) else {
+        let Outcome::Plan(plan) = self.order.plan(reports) else {
             return Err(error("GI report ordering requires resynchronization"));
         };
         let observation = self
@@ -180,12 +191,12 @@ impl GiStage {
 }
 
 struct GiRuntime<'a> {
-    assembler: segments::Assembler,
+    assembler: Assembler,
     stage: GiStage,
     projection: &'a ReportProjection,
     catalog: &'a MmsCatalog,
-    report_limits: report::Limits,
-    codec_limits: mms::Limits,
+    report_limits: Limits,
+    codec_limits: MmsLimits,
 }
 
 impl GiRuntime<'_> {
@@ -199,7 +210,7 @@ impl GiRuntime<'_> {
 
     fn check_report_shapes(
         projection: &ReportProjection,
-        reports: &[report::Report<'_>],
+        reports: &[Report<'_>],
     ) -> DriverResult<()> {
         for report in reports {
             projection.validate_payload(report)?;
@@ -222,9 +233,9 @@ impl GiRuntime<'_> {
             .ingest(self.stage.association, frame, now_ms)
             .map_err(error)?;
         match outcome {
-            segments::Outcome::Pending => Ok(()),
-            segments::Outcome::Single(report) => {
-                Self::check_report_shapes(self.projection, std::slice::from_ref(&report))?;
+            SegmentsOutcome::Pending => Ok(()),
+            SegmentsOutcome::Single(report) => {
+                Self::check_report_shapes(self.projection, slice::from_ref(&report))?;
                 self.stage.commit(
                     &[report],
                     vec![raw.clone()],
@@ -234,7 +245,7 @@ impl GiRuntime<'_> {
                     self.catalog,
                 )
             }
-            segments::Outcome::Segments(completed) => {
+            SegmentsOutcome::Segments(completed) => {
                 let mut frames = Vec::new();
                 frames
                     .try_reserve_exact(completed.len())
@@ -271,7 +282,7 @@ impl GiRuntime<'_> {
                     self.catalog,
                 )
             }
-            segments::Outcome::ResyncRequired(cause) => Err(error(format!(
+            SegmentsOutcome::ResyncRequired(cause) => Err(error(format!(
                 "GI segment assembly requires resynchronization: {cause:?}"
             ))),
         }
@@ -291,13 +302,13 @@ fn elapsed_ms(start: Instant) -> DriverResult<u64> {
 
 async fn wait_for_segment(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-        None => std::future::pending().await,
+        Some(deadline) => tokio_time::sleep_until(deadline.into()).await,
+        None => future::pending().await,
     }
 }
 
 enum GiEvent {
-    Received(DriverResult<(Bytes, ng_proto_iec61850::asn1::DecodeBudget)>),
+    Received(DriverResult<(Bytes, DecodeBudget)>),
     Written(DriverResult<WriteStep>),
     SegmentDeadline,
 }
@@ -346,19 +357,18 @@ impl GiOwner<'_> {
         let ticket: Ticket = pending.ticket;
         let deadline_ms = u64::try_from(timeout.as_millis())
             .map_err(|_| config_error("GI deadline millisecond overflow"))?;
-        let gate =
-            baseline::Gate::new(ticket, setup.source_epoch, deadline_ms, 0).map_err(error)?;
+        let gate = Gate::new(ticket, setup.source_epoch, deadline_ms, 0).map_err(error)?;
         let binding = Arc::clone(&engineering.binding);
         let limits = &self.channel.limits;
-        let report_limits = report::Limits {
+        let report_limits = Limits {
             max_members: limits.max_dataset_members,
             max_binding_bytes: limits.max_schema_bytes,
         };
-        let assembler = segments::Assembler::new(
+        let assembler = Assembler::new(
             ticket.association,
             Arc::clone(&binding),
             report_limits,
-            segments::Limits {
+            SegmentsLimits {
                 max_pending_reports: limits.max_pending_reports,
                 max_segments_per_report: limits.max_segments_per_report,
                 max_pending_bytes: limits.max_interleaved_bytes,
@@ -367,9 +377,9 @@ impl GiOwner<'_> {
             0,
         )
         .map_err(error)?;
-        let order = order::Guard::new(
+        let order = Guard::new(
             binding,
-            order::Limits {
+            OrderLimits {
                 max_reports_per_event: limits.max_segments_per_report,
                 max_work_bytes: limits.max_batch_bytes,
             },
@@ -413,7 +423,7 @@ impl GiOwner<'_> {
             for source in self.active.iter_mut() {
                 source.expire(now)?;
             }
-            if runtime.stage.gate.state() == baseline::State::ReadyForHost
+            if runtime.stage.gate.state() == State::ReadyForHost
                 && runtime.assembler.pending_count() == 0
             {
                 let assembler = runtime.assembler;
@@ -439,7 +449,7 @@ impl GiOwner<'_> {
                 if let Some(raw) = response.take() {
                     let pdu =
                         mms::decode(&raw, runtime.codec_limits, &mut budget()?).map_err(error)?;
-                    let accepted = matches!(pdu, mms::Pdu::Response { service: mms::Response::Write { results }, .. } if results == [mms::WriteResult::Success]);
+                    let accepted = matches!(pdu, Pdu::Response { service: Response::Write { results }, .. } if results == [WriteResult::Success]);
                     runtime
                         .stage
                         .gate
@@ -462,7 +472,7 @@ impl GiOwner<'_> {
             let event = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(deadline.into()) => return Err(error("GI request deadline elapsed")),
+                _ = tokio_time::sleep_until(deadline.into()) => return Err(error("GI request deadline elapsed")),
                 _ = wait_for_segment(segment_due) => GiEvent::SegmentDeadline,
                 received = self.link.receive_mms() => GiEvent::Received(received),
                 progress = self.writer.advance(&mut pending), if !written => GiEvent::Written(progress),
@@ -493,7 +503,7 @@ impl GiOwner<'_> {
                             if actual == source_index {
                                 runtime.ingest(&raw, frame, now_ms, received)?;
                             } else if let Some(active) = self.active.get_mut(actual) {
-                                let context = crate::report_stream::Context {
+                                let context = Context {
                                     setups: self.setups,
                                     catalog: self.catalog,
                                     ingress: self.ingress,

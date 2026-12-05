@@ -8,14 +8,15 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::admission::{output::Output, ByteLease};
 use std::{
     future::{poll_fn, Future},
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     num::NonZeroUsize,
     task::Poll,
     time::{Duration, Instant},
 };
+use tokio::time;
 use zbus::{
-    message::Type, zvariant::DeserializeValue, AsyncDrop, Connection, MatchRule, Message,
-    MessageStream, ObjectPath,
+    fdo::Error as FdoError, message::Type, zvariant::DeserializeValue, AsyncDrop, Connection,
+    Error as ZbusError, MatchRule, Message, MessageStream, ObjectPath, Result as ZbusResult,
 };
 
 /// Native service/method/path identity is fixed and cannot be supplied by HTTP input.
@@ -67,7 +68,7 @@ impl<'a> Scope<'a> {
     pub(super) fn receive(
         context: &'a RequestInput<()>,
         settings: &NetworkServiceSettings,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         context.check()?;
         let owner = context.origin().output_owner()?;
         if !context
@@ -75,20 +76,20 @@ impl<'a> Scope<'a> {
             .allocation_budget()
             .is_same_domain(owner.allocation_budget())
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let deadline = context
             .origin()
             .received_at()
             .checked_add(Duration::from_millis(settings.timeout_ms))
-            .ok_or(io::ErrorKind::InvalidInput)?;
+            .ok_or(StdErrorKind::InvalidInput)?;
         let deadline = context
             .origin()
             .deadline()
             .map_or(deadline, |earlier| earlier.min(deadline));
         let cleanup_deadline = deadline
             .checked_add(Duration::from_millis(settings.cleanup_timeout_ms))
-            .ok_or(io::ErrorKind::InvalidInput)?;
+            .ok_or(StdErrorKind::InvalidInput)?;
         let value = Self {
             context,
             owner,
@@ -97,8 +98,8 @@ impl<'a> Scope<'a> {
             maximum: settings.max_response_bytes,
         };
         value.check(false).map_err(|reason| match reason {
-            Reason::Input(kind) => io::Error::from(kind),
-            _ => io::ErrorKind::TimedOut.into(),
+            Reason::Input(kind) => IoError::from(kind),
+            _ => StdErrorKind::TimedOut.into(),
         })?;
         Ok(value)
     }
@@ -143,7 +144,7 @@ impl<'a> Scope<'a> {
                 if cleanup {return Poll::Pending;}
                 match self.owner.poll_output(cx) {Ok(())=>Poll::Pending,Err(error)=>Poll::Ready(error)}
             })=>return Err(Reason::Input(stopped.kind())),
-            ()=tokio::time::sleep_until(deadline.into())=>return Err(Reason::Deadline),
+            ()=time::sleep_until(deadline.into())=>return Err(Reason::Deadline),
             value=future=>value,
         };
         self.check(cleanup)?;
@@ -165,19 +166,19 @@ impl<'a> Scope<'a> {
     }
 
     /// Native errors remain typed; a large error reply is not copied into an application diagnostic.
-    fn error(&self, error: zbus::Error) -> Reason {
-        if let zbus::Error::FDO(native) = &error {
+    fn error(&self, error: ZbusError) -> Reason {
+        if let ZbusError::FDO(native) = &error {
             return match native.as_ref() {
-                zbus::fdo::Error::AccessDenied(text) | zbus::fdo::Error::AuthFailed(text) => {
+                FdoError::AccessDenied(text) | FdoError::AuthFailed(text) => {
                     if text.len() > self.maximum {
                         Reason::OutputLimit
                     } else {
                         Reason::Denied
                     }
                 }
-                zbus::fdo::Error::NameHasNoOwner(text)
-                | zbus::fdo::Error::ServiceUnknown(text)
-                | zbus::fdo::Error::NoServer(text) => {
+                FdoError::NameHasNoOwner(text)
+                | FdoError::ServiceUnknown(text)
+                | FdoError::NoServer(text) => {
                     if text.len() > self.maximum {
                         Reason::OutputLimit
                     } else {
@@ -187,7 +188,7 @@ impl<'a> Scope<'a> {
                 _ => Reason::Bus,
             };
         }
-        if let zbus::Error::MethodError(name, _, message) = &error {
+        if let ZbusError::MethodError(name, _, message) = &error {
             if message.body().len() > self.maximum {
                 return Reason::OutputLimit;
             }
@@ -225,7 +226,7 @@ impl<'a> Bus<'a> {
         context: &'a RequestInput<()>,
         connection: &'a Connection,
         settings: &NetworkServiceSettings,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let scope = Scope::receive(context, settings)?;
         let capacity = settings
             .max_response_bytes
@@ -233,20 +234,20 @@ impl<'a> Bus<'a> {
                 settings
                     .max_pending_events
                     .checked_add(2)
-                    .ok_or(io::ErrorKind::OutOfMemory)?,
+                    .ok_or(StdErrorKind::OutOfMemory)?,
             )
             .and_then(|bytes| bytes.checked_add(255))
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let credit = context
             .origin()
             .allocation_budget()
             .reserve(capacity)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut peer = String::new();
         peer.try_reserve_exact(255)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if peer.capacity() != 255 {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         Ok(Self {
             scope,
@@ -352,7 +353,7 @@ impl<'a> Bus<'a> {
             .await?;
         match result {
             Ok(reply) => self.scope.message(&reply, Some(&self.peer), false),
-            Err(zbus::Error::MethodError(name, _, _))
+            Err(ZbusError::MethodError(name, _, _))
                 if name.as_str() == "org.freedesktop.systemd1.AlreadySubscribed" =>
             {
                 Ok(())
@@ -536,8 +537,8 @@ impl<'a> Bus<'a> {
         );
         tokio::pin!(reply);
         enum Incoming {
-            Reply(zbus::Result<Message>),
-            Event(Option<zbus::Result<Message>>),
+            Reply(ZbusResult<Message>),
+            Event(Option<ZbusResult<Message>>),
         }
         loop {
             let stream = self.stream.as_mut().ok_or(Reason::Bus)?;

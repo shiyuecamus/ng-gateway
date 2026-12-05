@@ -1,15 +1,23 @@
 //! Shared authentication and authorization authority for HTTP, streams and controls.
 
 use crate::{
-    domain::auth::{Claims, LoginAttempt, LoginOutcome},
+    domain::{
+        auth::{Claims, LoginAttempt, LoginOutcome},
+        role::{ChangeRoleStatus, NewRole, UpdateRole},
+        user::{ChangeUserStatus, NewUser, UpdateUser},
+    },
     enums::common::{EntityType, Operation},
     error::auth::AuthError,
+    rbac,
     web::input::RequestInput,
 };
 use async_trait::async_trait;
-use std::sync::Arc;
+use ng_gateway_sdk::cancellation::Authority;
+use std::{fmt::Debug, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use watch::Receiver;
 
 /// A newly seeded account has no usable password until protected bootstrap completes.
 pub const UNINITIALIZED_PASSWORD: &str = "bootstrap:uninitialized";
@@ -49,12 +57,66 @@ pub struct AuthenticatedPrincipal {
     pub bootstrap_required: bool,
 }
 
+/// Fixed authorization facts needed at a write, detached from the presentation claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionProof {
+    /// Signed session identifier bound to the durable session row.
+    pub session_id: Uuid,
+    /// Authenticated user owning the session.
+    pub user_id: i32,
+    /// Credential generation observed when the token was authenticated.
+    pub generation: i64,
+    /// Signed expiry in Unix seconds, checked again in the mutation transaction.
+    pub expires_at: i64,
+}
+
+impl TryFrom<&AuthenticatedPrincipal> for SessionProof {
+    type Error = AuthError;
+    fn try_from(principal: &AuthenticatedPrincipal) -> Result<Self, Self::Error> {
+        Ok(Self {
+            session_id: Uuid::parse_str(&principal.claims.jti)
+                .map_err(|_| AuthError::InvalidSession)?,
+            user_id: principal.user_id,
+            generation: principal.credential_generation,
+            expires_at: principal.claims.exp,
+        })
+    }
+}
+
+/// Proof of one current authorization decision for the requested initial channel state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelCreationGrant {
+    /// Durable session identity and generation checked before insertion.
+    pub session: SessionProof,
+    /// Authorization policy revision that granted the combined operation.
+    pub policy_revision: i64,
+}
+
+impl ChannelCreationGrant {
+    /// Keep only the fixed facts needed by the writer, never caller-supplied claims.
+    pub fn granted(
+        principal: &AuthenticatedPrincipal,
+        decision: AuthorizationDecision,
+    ) -> Result<Self, AuthError> {
+        if !decision.allowed
+            || principal.bootstrap_required
+            || decision.credential_generation != principal.credential_generation
+        {
+            return Err(AuthError::Forbidden);
+        }
+        Ok(Self {
+            session: SessionProof::try_from(principal)?,
+            policy_revision: decision.policy_revision,
+        })
+    }
+}
+
 /// Live transports retain the lease; the authority keeps only a weak reference.
 #[derive(Debug)]
 pub struct AuthenticatedSessionLease {
     pub principal: AuthenticatedPrincipal,
     /// Original process-domain authority retained by every live session consumer.
-    pub cancellation: ng_gateway_sdk::cancellation::Authority,
+    pub cancellation: Authority,
 }
 
 /// A registered control retains user authority, independently of login session lifetime.
@@ -69,7 +131,7 @@ pub struct ControlAuthorizationLease {
     /// Revokes future native sends; previously submitted effects remain evidence.
     pub cancellation: CancellationToken,
     // The same execution reservation survives as long as this authority is retained.
-    _execution: Box<dyn std::fmt::Debug + Send + Sync>,
+    _execution: Box<dyn Debug + Send + Sync>,
 }
 
 impl ControlAuthorizationLease {
@@ -77,7 +139,7 @@ impl ControlAuthorizationLease {
     pub fn new(
         principal: &AuthenticatedPrincipal,
         permission: Permission,
-        execution: Box<dyn std::fmt::Debug + Send + Sync>,
+        execution: Box<dyn Debug + Send + Sync>,
     ) -> Self {
         Self {
             user_id: principal.user_id,
@@ -92,7 +154,7 @@ impl ControlAuthorizationLease {
 /// The session is required until the operation's first durable registration.
 #[derive(Clone, Copy, Debug)]
 pub struct ControlRegistrationSession {
-    pub session_id: uuid::Uuid,
+    pub session_id: Uuid,
     pub user_id: i32,
     pub credential_generation: i64,
 }
@@ -100,7 +162,7 @@ impl TryFrom<&AuthenticatedPrincipal> for ControlRegistrationSession {
     type Error = AuthError;
     fn try_from(principal: &AuthenticatedPrincipal) -> Result<Self, Self::Error> {
         Ok(Self {
-            session_id: uuid::Uuid::parse_str(&principal.claims.jti)
+            session_id: Uuid::parse_str(&principal.claims.jti)
                 .map_err(|_| AuthError::InvalidSession)?,
             user_id: principal.user_id,
             credential_generation: principal.credential_generation,
@@ -118,13 +180,9 @@ pub struct DispatchAuthorization {
 
 impl Permission {
     /// Standard management/control authority shared by endpoint and dispatch checks.
-    pub fn operation(
-        resource: crate::enums::common::EntityType,
-        operation: crate::enums::common::Operation,
-        scope: &str,
-    ) -> Self {
+    pub fn operation(resource: EntityType, operation: Operation, scope: &str) -> Self {
         Self::Any(vec![
-            Self::AnyRole(vec![crate::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
+            Self::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
             Self::Resource {
                 resource: resource.to_string(),
                 operation: operation.to_string(),
@@ -137,18 +195,18 @@ impl Permission {
 /// Concrete identity changes are owned through commit, revocation and stream notification.
 /// Password-bearing variants deliberately do not implement Debug or Serialize.
 pub enum IdentityMutation {
-    CreateUser(crate::domain::user::NewUser),
-    UpdateUser(crate::domain::user::UpdateUser),
+    CreateUser(NewUser),
+    UpdateUser(UpdateUser),
     DeleteUser(i32),
     ResetPassword {
         user_id: i32,
         password: String,
     },
-    SetUserStatus(crate::domain::user::ChangeUserStatus),
-    CreateRole(crate::domain::role::NewRole),
-    UpdateRole(crate::domain::role::UpdateRole),
+    SetUserStatus(ChangeUserStatus),
+    CreateRole(NewRole),
+    UpdateRole(UpdateRole),
     DeleteRole(i32),
-    SetRoleStatus(crate::domain::role::ChangeRoleStatus),
+    SetRoleStatus(ChangeRoleStatus),
     SetUserRoles {
         user_id: i32,
         role_ids: Vec<i32>,
@@ -186,7 +244,7 @@ impl IdentityMutation {
                 Operation::ResetPassword,
                 "user:reset-password",
             ),
-            _ => Permission::AnyRole(vec![crate::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
+            _ => Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
         }
     }
 }
@@ -232,7 +290,7 @@ pub trait AuthenticationAuthority: Send + Sync {
         &self,
         principal: &AuthenticatedPrincipal,
         permission: Permission,
-        execution: Box<dyn std::fmt::Debug + Send + Sync>,
+        execution: Box<dyn Debug + Send + Sync>,
     ) -> Result<Arc<ControlAuthorizationLease>, AuthError>;
     /// Re-evaluate a registered control before a transactional native-stage grant.
     async fn dispatch_authorization(
@@ -240,7 +298,7 @@ pub trait AuthenticationAuthority: Send + Sync {
         lease: &ControlAuthorizationLease,
     ) -> Result<DispatchAuthorization, AuthError>;
     /// A policy change wakes streams so they re-evaluate their current permission.
-    fn policy_events(&self) -> watch::Receiver<i64>;
+    fn policy_events(&self) -> Receiver<i64>;
     /// Refresh and publish committed authentication changes before acknowledging a mutation.
     async fn refresh(&self) -> Result<(), AuthError>;
     /// Whether installation credentials are ready to admit new control operations.

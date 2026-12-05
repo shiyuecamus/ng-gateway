@@ -1,23 +1,34 @@
 use super::{processor::QueueCutover, NorthwardEventEnvelope, NorthwardEventSubmission};
-use crate::{northward::bus::NorthwardEventsBus, request_input_fixture::revocable_input};
+use crate::{
+    auth::tests::Fixture as AuthFixture, northward::bus::NorthwardEventsBus,
+    request_input_fixture::revocable_input_on,
+};
 use bytes::Bytes;
 use chrono::Utc;
 use futures::poll;
-use ng_gateway_common::metrics::{
-    channel::{bounded, InstrumentedReceiver},
-    NGMetricsHub,
+use ng_gateway_common::{
+    metrics::{
+        channel::{bounded, InstrumentedReceiver},
+        NGMetricsHub,
+    },
+    settings::resource_quotas::configuration,
 };
 use ng_gateway_domain::{
+    authentication::{AuthenticationAuthority, Permission},
     domain::resource_quota::{
-        northward_queue::NorthwardEventQueueLimit, QuotaAmount, QuotaPolicyWitness,
+        northward_queue::{NorthwardEventQueueLimit, NorthwardEventQueueQuotaPatch},
+        QuotaAmount, QuotaPolicyWitness,
     },
     error::{NGError, NGResult},
-    settings::{Northward, NorthwardEventQuotaLimits},
+    ports::runtime_quotas::{QuotaApplyContext, QuotaPublicationGrant},
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
+    settings::{Northward, NorthwardEventQuotaLimits, Settings},
 };
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::value::{binary::BinaryValue, NGValue};
 use ng_gateway_native::{budget::HostBudgetProvider, ingress::NorthwardIngressProvider};
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use ng_gateway_sdk::{
+    admission::{ByteBudget as AdmissionByteBudget, ByteLease, DataLease},
     allocation::Shared,
     error::NorthwardError,
     ffi::ingress::NativeNorthwardIngress,
@@ -28,20 +39,29 @@ use ng_gateway_sdk::{
         NorthwardEvent, NorthwardIngress,
     },
 };
+use serde_json::Value;
 use std::{
+    error::Error,
+    fs,
     num::NonZeroU64,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant as TimeInstant},
 };
-use tokio::time::{timeout, Instant};
+use tempfile::tempdir;
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot::error::TryRecvError, Notify},
+    time::{self, timeout, Instant},
+};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 fn write_event(value: NGValue) -> NorthwardEvent {
     NorthwardEvent::WritePoint(WritePoint {
-        received_at: std::time::Instant::now(),
+        received_at: TimeInstant::now(),
         request_id: "write-request".into(),
         idempotency_key: "write-intent".into(),
         point_id: 17,
@@ -89,10 +109,7 @@ async fn queuing_control_does_not_complete_its_durable_receipt() -> NGResult<()>
         NorthwardIngress::awaiting_durable_control(write_event(NGValue::Boolean(true)));
     let mut receipt = receipt.ok_or_else(|| NGError::Error("missing control waiter".into()))?;
     bus.submit(9, Weak::new(), &mut ingress.into()).await?;
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
     let event = receive(&mut events).await?;
     assert!(event.control_receipt.is_some());
     drop(event);
@@ -101,15 +118,15 @@ async fn queuing_control_does_not_complete_its_durable_receipt() -> NGResult<()>
 }
 
 #[tokio::test]
-async fn native_queue_retains_control_time_and_requires_its_receipt(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn native_queue_retains_control_time_and_requires_its_receipt() -> Result<(), Box<dyn Error>>
+{
     let settings = settings(2, 4096, 1024, 16)?;
     let (bus, mut events) = fixture(&settings, 1)?;
     let original = ByteBudget::try_new(128 * 1024)?;
-    let (sender, mut app_queue) = tokio::sync::mpsc::channel(1);
+    let (sender, mut app_queue) = mpsc::channel(1);
     let provider = NorthwardIngressProvider::new(
         &original,
-        tokio::runtime::Handle::current(),
+        Handle::current(),
         NonZeroU64::MIN,
         sender,
         Arc::new(move || settings.event_max_bytes()),
@@ -133,10 +150,7 @@ async fn native_queue_retains_control_time_and_requires_its_receipt(
     let mut submission = NorthwardEventSubmission::from(delivered);
     bus.submit(9, Weak::new(), &mut submission).await?;
     assert!(poll!(pending.as_mut()).is_pending());
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
+    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
     let record = receive(&mut events).await?;
     let NorthwardEvent::WritePoint(decoded) = &record.event else {
         return Err("the actual bus delivered a different event owner".into());
@@ -163,13 +177,13 @@ async fn native_queue_retains_control_time_and_requires_its_receipt(
 }
 
 #[tokio::test]
-async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn std::error::Error>> {
+async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn Error>> {
     let settings = settings(2, 4096, 1024, 16)?;
     let original = ByteBudget::try_new(128 * 1024)?;
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let (sender, mut receiver) = mpsc::channel(1);
     let provider = NorthwardIngressProvider::new(
         &original,
-        tokio::runtime::Handle::current(),
+        Handle::current(),
         NonZeroU64::MIN,
         sender.clone(),
         Arc::new(move || settings.event_max_bytes()),
@@ -222,7 +236,7 @@ async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn std::
         return Err("fixture deadline lacks a native write".into());
     };
     request.timeout_ms = Some(1);
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    time::sleep(Duration::from_millis(10)).await;
     assert!(matches!(
         expired.send(old),
         Err(NorthwardError::Timeout { timeout_ms: 1, .. })
@@ -480,7 +494,7 @@ async fn policy_changes_preserve_in_progress_events_across_senders_until_their_o
         Err(NGError::ConfigurationConflict(_))
     ));
     assert!(matches!(
-        bus.publish_quota(uuid::Uuid::new_v4(), next, limits),
+        bus.publish_quota(Uuid::new_v4(), next, limits),
         Err(NGError::ConfigurationConflict(_))
     ));
     let sample = bus.quota_snapshot();
@@ -561,8 +575,8 @@ async fn retiring_old_queue_joins_its_real_active_handler() -> NGResult<()> {
     let (bus, previous) = fixture(&settings(2, 4096, 1024, 16)?, 2)?;
     let bus = Arc::new(bus);
     let handler_bus = Arc::clone(&bus);
-    let invoked = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let invoked = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let completed = Arc::new(AtomicBool::new(false));
     let handler_invoked = Arc::clone(&invoked);
     let handler_release = Arc::clone(&release);
@@ -612,16 +626,16 @@ async fn retiring_old_queue_joins_its_real_active_handler() -> NGResult<()> {
 
 #[tokio::test]
 async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replaces_it(
-) -> NGResult<()> {
+) -> Result<(), Box<dyn Error>> {
     let (bus, receiver) = fixture(&settings(3, 4096, 1024, 16)?, 2)?;
     let bus = Arc::new(bus);
     let previous = bus.sender.load_full();
     let process = Arc::clone(&bus);
     let stop = CancellationToken::new();
     let process_stop = stop.clone();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let completion = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completion = Arc::new(Notify::new());
     let handler_entered = Arc::clone(&entered);
     let handler_release = Arc::clone(&release);
     let handler_complete = Arc::clone(&completion);
@@ -649,19 +663,62 @@ async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replace
         .await
         .map_err(timed_out)?;
     let metrics = Arc::new(NGMetricsHub::new()?);
-    let original = ByteBudget::try_new(4096)?;
+    let original = ByteBudget::try_new(20 * 1024 * 1024)?;
+    let native = NativeJoinScope::new(&Handle::current(), &original, 1)?;
+    let installation = tempdir()?;
+    let path = installation.path().join("gateway.toml");
+    let configuration_text = "[general.northward]\nqueue_capacity = 1\n";
+    fs::write(&path, configuration_text)?;
+    let source = Settings::new(path.to_string_lossy().into_owned())?;
+    let source_hash = configuration::<NorthwardEventQueueQuotaPatch>(&source)?
+        .source_hash
+        .ok_or("missing queue configuration digest")?;
+    let authentication = AuthFixture::new().await?;
+    let principal = authentication.ready().await?;
+    let authority = &authentication.service;
+    let permission = Permission::Any(vec![
+        Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
+        Permission::Scope("resource-quota:configure".into()),
+    ]);
+    let decision = authority
+        .authorize(
+            principal.user_id,
+            principal.credential_generation,
+            &permission,
+        )
+        .await?;
+    assert!(decision.allowed);
+    let grant = QuotaPublicationGrant::new(
+        authority.session_lease(&principal).await?,
+        authority.policy_events(),
+        decision.policy_revision,
+    );
+    let cutover = || {
+        let (request, withdrawal) = revocable_input_on(&native, || ())?;
+        Ok::<_, NGError>((
+            QueueCutover {
+                context: QuotaApplyContext {
+                    request,
+                    grant: grant.clone(),
+                    confirmed_source_hash: source_hash.clone(),
+                },
+                settings: source.clone(),
+            },
+            withdrawal,
+        ))
+    };
     let initial = bus.queue_quota_snapshot();
     let expected = QuotaPolicyWitness {
         owner_id: initial.owner_id,
         policy_revision: initial.policy_revision,
     };
     let limit = NorthwardEventQueueLimit(1);
-    let (request, _) = revocable_input(&original, || ())?;
+    let (request, _) = cutover()?;
     let mut expired = Box::pin(bus.replace_queue(
         Arc::clone(&metrics),
         limit,
         expected,
-        QueueCutover::Fixture(request),
+        request,
         Instant::now() + Duration::from_millis(100),
     ));
     assert!(poll!(&mut expired).is_pending());
@@ -676,12 +733,12 @@ async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replace
     assert!(!previous.is_closed());
     assert_eq!(bus.quota_snapshot().execution.used, QuotaAmount(1));
 
-    let (request, _) = revocable_input(&original, || ())?;
+    let (request, _) = cutover()?;
     let mut cancelled = Box::pin(bus.replace_queue(
         Arc::clone(&metrics),
         limit,
         expected,
-        QueueCutover::Fixture(request),
+        request,
         Instant::now() + Duration::from_secs(1),
     ));
     assert!(poll!(&mut cancelled).is_pending());
@@ -689,12 +746,12 @@ async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replace
     assert!(bus.quota_snapshot().accepting);
     assert!(!previous.is_closed());
 
-    let (request, withdrawal) = revocable_input(&original, || ())?;
+    let (request, withdrawal) = cutover()?;
     let mut withdrawn = Box::pin(bus.replace_queue(
         Arc::clone(&metrics),
         limit,
         expected,
-        QueueCutover::Fixture(request),
+        request,
         Instant::now() + Duration::from_secs(1),
     ));
     assert!(poll!(&mut withdrawn).is_pending());
@@ -712,17 +769,34 @@ async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replace
         .await
         .map_err(timed_out)?;
 
+    fs::write(&path, "[general.northward]\nqueue_capacity = 2\n")?;
+    let (request, _) = cutover()?;
+    assert!(matches!(
+        bus.replace_queue(
+            Arc::clone(&metrics),
+            limit,
+            expected,
+            request,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    assert!(bus.queue_quota_snapshot().accepting);
+    assert!(!previous.is_closed());
+    fs::write(&path, configuration_text)?;
+
     let mut towards_cutover = NorthwardEventSubmission::from(NorthwardIngress::from(event.clone()));
     bus.submit(9, Weak::new(), &mut towards_cutover).await?;
     timeout(Duration::from_secs(1), entered.notified())
         .await
         .map_err(timed_out)?;
-    let (request, _) = revocable_input(&original, || ())?;
+    let (request, _) = cutover()?;
     let mut replacement = Box::pin(bus.replace_queue(
         Arc::clone(&metrics),
         limit,
         expected,
-        QueueCutover::Fixture(request),
+        request,
         Instant::now() + Duration::from_secs(1),
     ));
     assert!(poll!(&mut replacement).is_pending());
@@ -739,13 +813,13 @@ async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replace
     timeout(Duration::from_secs(1), completion.notified())
         .await
         .map_err(timed_out)?;
-    let (request, _) = revocable_input(&original, || ())?;
+    let (request, _) = cutover()?;
     assert!(matches!(
         bus.replace_queue(
             metrics,
             NorthwardEventQueueLimit(2),
             expected,
-            QueueCutover::Fixture(request),
+            request,
             Instant::now() + Duration::from_secs(1)
         )
         .await,
@@ -766,7 +840,10 @@ async fn physical_resize_reopens_original_queue_on_expiry_then_joins_and_replace
         .await
         .map_err(timed_out)??;
     assert_eq!(bus.quota_snapshot().execution.used, QuotaAmount(0));
+    native.shutdown().await?;
+    drop(native);
     assert_eq!(original.used_bytes(), ByteBudget::control_bytes()?);
+    authentication.close_database().await?;
     Ok(())
 }
 
@@ -805,7 +882,7 @@ async fn refused_submission_retains_original_backing_until_the_source_retires() 
         dropped: Arc::clone(&dropped),
     });
     let slice = frame.slice(400..404);
-    let canonical: ng_gateway_models::value::binary::BinaryValue = slice.as_ref().into();
+    let canonical: BinaryValue = slice.as_ref().into();
     let original = canonical.as_ptr();
     assert!(!dropped.load(Ordering::Acquire));
     drop(slice);
@@ -848,10 +925,9 @@ async fn cancelled_blocked_submission_retires_backing_and_recovers_admission() -
         data: vec![0x4a; 1024 * 1024],
         dropped: Arc::clone(&dropped),
     });
-    let mut submission =
-        NorthwardEventSubmission::from(NorthwardIngress::from(write_event(NGValue::Binary(
-            ng_gateway_models::value::binary::BinaryValue::from(&frame[400..404]),
-        ))));
+    let mut submission = NorthwardEventSubmission::from(NorthwardIngress::from(write_event(
+        NGValue::Binary(BinaryValue::from(&frame[400..404])),
+    )));
     assert!(!dropped.load(Ordering::Acquire));
     drop(frame);
     assert!(dropped.load(Ordering::Acquire));
@@ -945,7 +1021,7 @@ async fn invalid_encoded_size_and_json_depth_never_consume_admission() -> NGResu
         TargetType::SubDevice,
         17,
         "device".into(),
-        serde_json::Value::Array(vec![serde_json::Value::Null; 513]),
+        Value::Array(vec![Value::Null; 513]),
     ));
     assert!(matches!(
         rejection(&bus, too_many_nodes).await?.reason,
@@ -966,13 +1042,10 @@ async fn invalid_encoded_size_and_json_depth_never_consume_admission() -> NGResu
 /// Command admission moves original decoded data and its local receipt through the actual bus.
 #[tokio::test]
 async fn admitted_command_moves_original_backing_and_receiving_through_queue() -> NGResult<()> {
-    let original = ng_gateway_sdk::admission::ByteBudget::try_new(16 * 1024)
-        .map_err(|_| NGError::DataAdmission)?;
+    let original = AdmissionByteBudget::try_new(16 * 1024).map_err(|_| NGError::DataAdmission)?;
     let baseline = original.used_bytes();
     let receiving = Shared::try_new(&original, || {
-        ng_gateway_sdk::admission::DataLease::from(ng_gateway_sdk::admission::ByteLease::new(
-            original.clone(),
-        ))
+        DataLease::from(ByteLease::new(original.clone()))
     })
     .map_err(|_| NGError::DataAdmission)?;
     receiving.grow(2048).map_err(|_| NGError::DataAdmission)?;

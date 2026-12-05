@@ -8,7 +8,10 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
 };
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -118,7 +121,7 @@ fn every_variable_sample_backing_refuses_recovers_and_survives_source_retirement
                     }),
                 })
             }
-            _ => return Err(io::Error::other("invalid finite fixture field").into()),
+            _ => return Err(IoError::other("invalid finite fixture field").into()),
         }
         sample.value_type = sample.value.as_ref().map(NGValue::data_type);
         let mut snapshot = DeviceDataSnapshot::new(7, "source device", now);
@@ -134,7 +137,7 @@ fn every_variable_sample_backing_refuses_recovers_and_survives_source_retirement
             .limit()
             .checked_sub(original.used_bytes())
             .and_then(|value| value.checked_sub(4096))
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?;
         let pressure = Buffer::try_new(&original, available, |_| 0_u8)?;
         assert!(
             matches!(

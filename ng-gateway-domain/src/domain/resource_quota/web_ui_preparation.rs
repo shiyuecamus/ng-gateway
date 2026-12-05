@@ -5,6 +5,7 @@ use super::{
     QuotaUsage,
 };
 use crate::{
+    domain::resource_quota::web_ui_response::WebUiResponseQuotaSnapshot,
     error::NGResult,
     settings::{Settings, WebUiLimits, WebUiMode},
 };
@@ -305,7 +306,5 @@ pub trait WebUiQuotaSource: Send + Sync {
     fn sample_ui_preparation(&self) -> Option<WebUiPreparationQuotaSnapshot>;
 
     /// Read the original static response bounds and measurements.
-    fn sample_ui_response(
-        &self,
-    ) -> Option<crate::domain::resource_quota::web_ui_response::WebUiResponseQuotaSnapshot>;
+    fn sample_ui_response(&self) -> Option<WebUiResponseQuotaSnapshot>;
 }

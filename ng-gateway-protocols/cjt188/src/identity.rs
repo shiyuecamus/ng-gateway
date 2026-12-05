@@ -1,7 +1,10 @@
 //! Original edition, seven-octet BCD address, meter type and identifier facts.
 
 use crate::error::Error;
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// An explicitly selected native edition; no runtime fallback is inferred.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,8 +97,8 @@ impl From<MeterType> for u8 {
         value.0
     }
 }
-impl fmt::Display for MeterType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for MeterType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{:02X}", self.0)
     }
 }
@@ -143,8 +146,8 @@ impl FromStr for Address {
         Ok(Self(raw))
     }
 }
-impl fmt::Display for Address {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Address {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         for byte in self.0.iter().rev() {
             write!(f, "{byte:02X}")?;
         }
@@ -172,8 +175,8 @@ impl FromStr for Di {
             })
     }
 }
-impl fmt::Display for Di {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Di {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{:04X}", self.0)
     }
 }

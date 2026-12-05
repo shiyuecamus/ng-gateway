@@ -1,19 +1,19 @@
 //! Independently observe real streaming allocation and physical-free boundaries.
 
 use ng_gateway_compression::native_zstd::stream::ZstdWriter;
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::admission::{ByteBudget, ByteBudgetState};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    io::{self, Write},
-    ptr,
+    io::{self, ErrorKind as StdErrorKind, Result as StdResult, Sink, Write},
+    panic as std_panic, ptr,
 };
 
 /// Only the synchronous native call on this test thread is observed.
 #[derive(Clone, Copy)]
 struct Probe {
     /// Borrowed domain remains alive throughout observe's synchronous closure.
-    budget: *const ng_gateway_runtime::admission::ByteBudgetState,
+    budget: *const ByteBudgetState,
     /// Existing fixture pressure must not hide an early native refund.
     baseline: usize,
     /// Live actual allocation request sizes, including custom headers/padding.
@@ -127,15 +127,15 @@ impl Drop for ProbeReset {
 fn observe(
     budget: &ByteBudget,
     fail_attempt: Option<usize>,
-    operation: impl FnOnce() -> io::Result<()>,
-) -> (io::Result<()>, Probe) {
+    operation: impl FnOnce() -> StdResult<()>,
+) -> (StdResult<()>, Probe) {
     PROBE.with(|cell| {
         assert!(
             cell.get().is_none(),
             "native allocation observations cannot nest"
         );
         cell.set(Some(Probe {
-            budget: std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
+            budget: ptr::from_ref::<ByteBudgetState>(
                 budget
                     .local_state()
                     .expect("allocation observation requires a local budget"),
@@ -157,8 +157,8 @@ fn observe(
 }
 
 #[test]
-fn streaming_workspace_is_admitted_before_allocation_until_physical_free() -> io::Result<()> {
-    let required = ZstdWriter::<io::Sink>::allocation_bytes()?;
+fn streaming_workspace_is_admitted_before_allocation_until_physical_free() -> StdResult<()> {
+    let required = ZstdWriter::<Sink>::allocation_bytes()?;
     let root23 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
         root23
@@ -198,8 +198,8 @@ fn streaming_workspace_is_admitted_before_allocation_until_physical_free() -> io
 }
 
 #[test]
-fn streaming_quota_refusal_makes_no_allocator_call_and_same_domain_recovers() -> io::Result<()> {
-    let required = ZstdWriter::<io::Sink>::allocation_bytes()?;
+fn streaming_quota_refusal_makes_no_allocator_call_and_same_domain_recovers() -> StdResult<()> {
+    let required = ZstdWriter::<Sink>::allocation_bytes()?;
     let root24 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
         root24
@@ -207,12 +207,12 @@ fn streaming_quota_refusal_makes_no_allocator_call_and_same_domain_recovers() ->
             .expect("test quota total"),
     )
     .expect("test budget admission");
-    let pressure = budget.reserve(4097).ok_or(io::ErrorKind::OutOfMemory)?;
+    let pressure = budget.reserve(4097).ok_or(StdErrorKind::OutOfMemory)?;
     let (result, refused) = observe(&budget, None, || {
         drop(ZstdWriter::new_admitted(io::sink(), &budget)?);
         Ok(())
     });
-    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
+    assert!(matches!(result, Err(e) if e.kind() == StdErrorKind::OutOfMemory));
     assert_eq!(refused.attempts, 0);
     assert_eq!(
         budget.used_bytes(),
@@ -235,9 +235,9 @@ fn streaming_quota_refusal_makes_no_allocator_call_and_same_domain_recovers() ->
 }
 
 #[test]
-fn streaming_allocator_null_destroys_partial_buffers_and_preserves_original_domain(
-) -> io::Result<()> {
-    let required = ZstdWriter::<io::Sink>::allocation_bytes()?;
+fn streaming_allocator_null_destroys_partial_buffers_and_preserves_original_domain() -> StdResult<()>
+{
+    let required = ZstdWriter::<Sink>::allocation_bytes()?;
     let root25 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
         root25
@@ -250,7 +250,7 @@ fn streaming_allocator_null_destroys_partial_buffers_and_preserves_original_doma
             drop(ZstdWriter::new_admitted(io::sink(), &budget)?);
             Ok(())
         });
-        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
+        assert!(matches!(result, Err(e) if e.kind() == StdErrorKind::OutOfMemory));
         assert_eq!(failed.attempts, attempt);
         assert_eq!(failed.allocations, attempt - 1);
         assert_eq!(failed.allocations, failed.deallocations);
@@ -276,9 +276,9 @@ fn streaming_allocator_null_destroys_partial_buffers_and_preserves_original_doma
 }
 
 #[test]
-fn observer_resets_on_unwind() -> io::Result<()> {
+fn observer_resets_on_unwind() -> StdResult<()> {
     let budget = ByteBudget::try_new(4096)?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std_panic::catch_unwind(std_panic::AssertUnwindSafe(|| {
         observe(&budget, None, || panic!("observer fixture unwind"))
     }));
     assert!(result.is_err());

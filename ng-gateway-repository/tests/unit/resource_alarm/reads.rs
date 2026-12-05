@@ -11,17 +11,21 @@ use ng_gateway_domain::{
         },
         resource_quota::QuotaAmount,
     },
-    error::{storage::StorageError, NGError},
+    error::{
+        storage::{StorageError, WriterError},
+        NGError,
+    },
     ports::runtime_quotas::QuotaPublicationGrant,
 };
 use ng_gateway_sdk::{admission::ByteBudget as SessionBudget, cancellation::Authority};
 use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
 use sea_orm::{ConnAcquireErr, ConnectionTrait, DbErr};
 use serde_json::json;
-use std::{slice, sync::Arc, time::Duration};
+use std::{error::Error as StdError, slice, sync::Arc, time::Duration};
+use tokio::{sync::watch, time};
 use uuid::Uuid;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 
 fn alarm_grant(revision: i64) -> TestResult<QuotaPublicationGrant> {
     let session = Arc::new(AuthenticatedSessionLease {
@@ -44,7 +48,7 @@ fn alarm_grant(revision: i64) -> TestResult<QuotaPublicationGrant> {
         },
         cancellation: Authority::new(SessionBudget::try_new(64 * 1024)?)?,
     });
-    let (_, policy) = tokio::sync::watch::channel(1);
+    let (_, policy) = watch::channel(1);
     Ok(QuotaPublicationGrant::new(session, policy, revision))
 }
 
@@ -52,20 +56,23 @@ fn alarm_grant(revision: i64) -> TestResult<QuotaPublicationGrant> {
 #[tokio::test]
 async fn archived_reads_keep_scope() -> TestResult {
     let fixture = InstalledSqlite::new().await?;
-    let (repository, db) = InstalledSqlite::open_at_with_pool(fixture.path()).await?;
+    let (repository, installed_reader) =
+        InstalledSqlite::open_at_with_reader_pool(fixture.path()).await?;
+    let db = InstalledSqlite::fixture_connection(&InstalledSqlite::config(fixture.path())?).await?;
     let reader = repository.quota_alarm_reader();
     assert!(reader.archived_apps(None).await?.scopes.is_empty());
     {
         // The owner must wait behind the actual installed pool's only member.
-        let member = db.get_sqlite_connection_pool().acquire().await?;
+        let member = installed_reader
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await?;
         let mut pending = Box::pin(reader.rules(QuotaAlarmScope::ExtensionStore));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut pending)
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(20), &mut pending)
+            .await
+            .is_err());
         drop(member);
-        let rules = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+        let rules = time::timeout(Duration::from_secs(2), pending).await??;
         assert_eq!(rules.len(), 9);
     }
     db.execute_raw(statement(
@@ -281,8 +288,9 @@ async fn archived_reads_keep_scope() -> TestResult {
     repository.close().await?;
     assert!(matches!(
         writer.edit_rule(first_scope, closed_edit, 1, &grant).await,
-        Err(NGError::StorageError(error)) if matches!(database_cause(&error),
-            Some(DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed)))
+        Err(NGError::StorageError(StorageError::Writer(
+            WriterError::Unavailable
+        )))
     ));
     assert!(matches!(
         reader.events(first_scope, id).await,

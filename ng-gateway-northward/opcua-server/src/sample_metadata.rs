@@ -11,13 +11,14 @@ use ng_gateway_models::{
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use opcua_nodes::{
-    address_space::AddressSpace, import::ImportedItem, AccessLevel, Base, ReferenceDirection,
-    VariableBuilder,
+    address_space::AddressSpace, import::ImportedItem, AccessLevel, Base, NodeType,
+    ReferenceDirection, VariableBuilder,
 };
 use opcua_types::{
     admission::{buffer::ByteBuffer, DecodeScope, Decoded},
-    DataTypeId, DataValue, EncodingResult, Error, Identifier, LocalizedText, NodeClass, NodeId,
-    QualifiedName, ReferenceTypeId, StatusCode, UAString, VariableTypeId, Variant,
+    DataTypeId, DataValue, DateTime as OpcuaTypesDateTime, EncodingResult, Error, Identifier,
+    LocalizedText, NodeClass, NodeId, QualifiedName, ReferenceTypeId, StatusCode, UAString,
+    VariableTypeId, Variant,
 };
 use serde::Serialize;
 use std::io::Write;
@@ -133,10 +134,7 @@ pub(crate) fn apply_sample(
     let budget = space.allocation_budget().clone();
     let metadata_id = metadata_node_id(point, &budget)?;
     for id in [point, metadata_id.as_ref()] {
-        if !matches!(
-            space.find_node(id),
-            Some(opcua_nodes::NodeType::Variable(_))
-        ) {
+        if !matches!(space.find_node(id), Some(NodeType::Variable(_))) {
             return Err(Error::new(
                 StatusCode::BadNodeIdUnknown,
                 "Native sample target is missing",
@@ -175,7 +173,7 @@ pub(crate) fn apply_sample(
         .map_err(|status| Error::new(status, "Native sample metadata is not UTF-8"))?
         .map(|text| DataValue {
             value: Some(Variant::String(text)),
-            server_timestamp: sample.gateway_time().map(opcua_types::DateTime::from),
+            server_timestamp: sample.gateway_time().map(OpcuaTypesDateTime::from),
             status: Some(StatusCode::Good),
             ..Default::default()
         });
@@ -213,6 +211,7 @@ mod tests {
         DataEncoding, DataTypeId, DataValue, NodeClass, NodeId, StatusCode, TimestampsToReturn,
         Variant,
     };
+    use serde_json::Value;
     use std::{error::Error, sync::Arc};
 
     fn read(space: &AddressSpace, id: &NodeId) -> Result<Decoded<DataValue>, Box<dyn Error>> {
@@ -287,7 +286,7 @@ mod tests {
             let Some(Variant::String(json)) = metadata.value.as_ref() else {
                 return Err("metadata must be JSON string".into());
             };
-            let decoded: serde_json::Value = serde_json::from_str(json.as_ref())?;
+            let decoded: Value = serde_json::from_str(json.as_ref())?;
             assert_eq!(decoded["sourceQuality"]["raw"]["bitLen"], bit_len);
             assert!(decoded["sourceQuality"]["test"].is_null());
             assert_eq!(decoded["timeQuality"]["clockFailure"], false);

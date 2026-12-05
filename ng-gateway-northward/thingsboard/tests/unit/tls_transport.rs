@@ -6,9 +6,13 @@ use crate::{
     config::{CommunicationConfig, ConnectionConfig, ProvisionMethod, ThingsBoardPluginConfig},
     identity::{tests::MemoryStore, ClientIdentities},
     mqtt::connect_mqtt_client,
-    provision::{attempt::ProvisionAttempt, ProvisionCredentials, ProvisionRequest},
+    provision::{
+        attempt::ProvisionAttempt, store::CredentialStore, ProvisionCredentials, ProvisionRequest,
+    },
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use base64::{engine::general_purpose, Engine};
+use ng_gateway_plugin_runtime::budget::native_budget;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::admission::ByteBudget as SdkBudget;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -22,24 +26,33 @@ use rumqttc::{
         },
         TlsAcceptor,
     },
-    AsyncClient, MqttOptions, PublishOptions, PublishResult, QoS,
+    AsyncClient, Event, MqttOptions, Packet, PublishOptions, PublishResult, QoS,
 };
+use rustls::{crypto::aws_lc_rs, server::WebPkiClientVerifier, RootCertStore, ServerConfig};
+use rustls_native_certs::CertificateResult;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     env,
     error::Error,
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Arc},
+    str as std_str,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     process::Command,
-    time::timeout,
+    sync::{oneshot, Notify},
+    time::{self, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -51,13 +64,13 @@ struct Fixture {
     ca: String,
     certificate: String,
     key: String,
-    server: Arc<rustls::ServerConfig>,
+    server: Arc<ServerConfig>,
 }
 
 impl Fixture {
     fn new(require_client: bool) -> TestResult<Self> {
         let directory =
-            std::env::temp_dir().join(format!("ng-mqtt-owned-tls-{}", Uuid::new_v4().simple()));
+            env::temp_dir().join(format!("ng-mqtt-owned-tls-{}", Uuid::new_v4().simple()));
         fs::create_dir(&directory)?;
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -86,17 +99,14 @@ impl Fixture {
             let mut file = options.open(path)?;
             file.write_all(text.as_bytes())?;
         }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()?;
         let builder = if require_client {
-            let mut roots = rustls::RootCertStore::empty();
+            let mut roots = RootCertStore::empty();
             roots.add(issuer.der().clone())?;
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider,
-            )
-            .build()?;
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build()?;
             builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()
@@ -118,6 +128,7 @@ impl Fixture {
         TransportInput {
             host: "127.0.0.1".into(),
             port,
+            ca_file: Some(self.ca.clone().into()),
             settings: TransportSettings {
                 tls: true,
                 ca_path: Some(self.ca.clone()),
@@ -125,8 +136,8 @@ impl Fixture {
                 ..TransportSettings::default()
             },
             identity: client.then(|| IdentityFiles {
-                certificate: self.certificate.clone(),
-                private_key: self.key.clone(),
+                certificate: self.certificate.clone().into(),
+                private_key: self.key.clone().into(),
             }),
         }
     }
@@ -174,7 +185,7 @@ async fn trust_case(
     }
     let result = timeout(Duration::from_secs(15), command.output()).await??;
     if !result.status.success() {
-        return Err(io::Error::other(format!(
+        return Err(IoError::other(format!(
             "platform trust case {mode} failed\n{}\n{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr),
@@ -185,7 +196,7 @@ async fn trust_case(
 }
 
 /// Read the platform's expected roots in the clean test subprocess.
-fn system_trust_reference() -> rustls_native_certs::CertificateResult {
+fn system_trust_reference() -> CertificateResult {
     assert!(env::var_os("SSL_CERT_FILE").is_none());
     assert!(env::var_os("SSL_CERT_DIR").is_none());
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -235,25 +246,25 @@ async fn check_trust_case(mode: &str) -> TestResult {
             };
             assert!(actual == expected);
         }
-        let mut hash = sha2::Sha256::default();
+        let mut hash = Sha256::default();
         for cert in actual {
-            sha2::Digest::update(&mut hash, (cert.len() as u64).to_be_bytes());
-            sha2::Digest::update(&mut hash, cert.as_ref());
+            Digest::update(&mut hash, (cert.len() as u64).to_be_bytes());
+            Digest::update(&mut hash, cert.as_ref());
         }
-        let fingerprint = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            sha2::Digest::finalize(hash),
-        );
+        let fingerprint = Engine::encode(&general_purpose::STANDARD, Digest::finalize(hash));
         println!("platform roots: {fingerprint}");
         drop(budget);
         assert_eq!(original.used_bytes(), baseline);
         return Ok(());
     }
-    let preparation = Arc::new(Preparation::for_native_test(original.clone())?);
+    let original = SdkBudget::try_new(32 * 1024 * 1024)?;
+    let baseline = original.used_bytes();
+    let preparation = Arc::new(Preparation::new(original.clone())?);
     let prepared = preparation
         .prepare(TransportInput {
             host: "127.0.0.1".into(),
             port: env::var("NG_THINGSBOARD_TRUST_PORT")?.parse()?,
+            ca_file: settings.ca_path.as_ref().map(PathBuf::from),
             settings,
             identity: None,
         })
@@ -275,7 +286,7 @@ async fn check_trust_case(mode: &str) -> TestResult {
         "configured" => drop(prepared?),
         "missing" => {
             let error = prepared.err().ok_or("missing explicit CA was admitted")?;
-            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(error.kind(), StdErrorKind::NotFound);
         }
         "malformed" | "aggregate" => {
             let error = prepared.err().ok_or("invalid explicit CA was admitted")?;
@@ -388,7 +399,7 @@ async fn platform_trust_file_and_system_sources() -> TestResult {
     Ok(())
 }
 
-async fn packet<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> TestResult<(u8, Vec<u8>)> {
+async fn packet<R: AsyncRead + Unpin>(stream: &mut R) -> TestResult<(u8, Vec<u8>)> {
     let kind = stream.read_u8().await?;
     let mut len = 0usize;
     let mut multiplier = 1usize;
@@ -424,8 +435,13 @@ async fn verified_tls_and_mutual_tls_use_native_mqtt_with_dns_name_override_and_
                 // Dropping native roots ends the owned stream; rustls may report EOF without close_notify.
                 let mut byte=[0;1];let end=stream.read(&mut byte).await;assert!(matches!(end,Ok(0)|Err(_)));TestResult::Ok(())
             });
-            let original=ByteBudget::try_new(32*1024*1024)?;let baseline=original.used_bytes();let preparation=Arc::new(Preparation::for_native_test(original.clone())?);
-            let plan=preparation.prepare(fixture.input(address.port(),mutual)).await?;assert!(plan.receiving.is_admitted_by(&original));assert_ne!(plan.fingerprint,[0;32]);
+            let original = SdkBudget::try_new(32 * 1024 * 1024)?;
+            let baseline = original.used_bytes();
+            let preparation = Arc::new(Preparation::new(original.clone())?);
+            let plan = preparation.prepare(fixture.input(address.port(), mutual)).await?;
+            assert!(preparation.is_admitted_by(&original));
+            assert!(original.used_bytes() > baseline);
+            assert_ne!(plan.fingerprint, [0; 32]);
             let mut options=MqttOptions::new("tls-native-fixture",("127.0.0.1",address.port()));plan.apply(&mut options, TransportPurpose::Normal);
             let held=original.used_bytes();drop(plan);assert_eq!(original.used_bytes(),held,"native connector retains admitted TLS material");
             let (client,mut events)=AsyncClient::builder(options).capacity(2).try_build()?;
@@ -463,12 +479,12 @@ async fn wrong_ca_wrong_name_and_missing_client_identity_never_reach_mqtt_connec
                     }
                 }
             });
-            let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+            let original = SdkBudget::try_new(32 * 1024 * 1024)?;
             let baseline = original.used_bytes();
-            let preparation = Arc::new(Preparation::for_native_test(original.clone())?);
+            let preparation = Arc::new(Preparation::new(original.clone())?);
             let mut input = fixture.input(address.port(), false);
             if failure == 0 {
-                input.settings.ca_path = Some(other.ca.clone());
+                input.ca_file = Some(other.ca.clone().into());
             }
             if failure == 1 {
                 input.settings.server_name = Some("wrong.fixture".into());
@@ -496,9 +512,9 @@ async fn wrong_ca_wrong_name_and_missing_client_identity_never_reach_mqtt_connec
 async fn malformed_oversized_or_mismatched_material_fails_before_a_native_socket() -> TestResult {
     let fixture = Fixture::new(false)?;
     let other = Fixture::new(false)?;
-    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let original = SdkBudget::try_new(32 * 1024 * 1024)?;
     let baseline = original.used_bytes();
-    let preparation = Arc::new(Preparation::for_native_test(original.clone())?);
+    let preparation = Arc::new(Preparation::new(original.clone())?);
     for failure in 0..4 {
         let mut input = fixture.input(1883, true);
         match failure {
@@ -510,10 +526,10 @@ async fn malformed_oversized_or_mismatched_material_fails_before_a_native_socket
                     .identity
                     .as_mut()
                     .ok_or("fixture identity missing")?
-                    .private_key = other.key.clone();
+                    .private_key = other.key.clone().into();
             }
             2 => {
-                input.settings.ca_path = Some(fixture.directory.to_string_lossy().into_owned());
+                input.ca_file = Some(fixture.directory.clone());
             }
             _ => {
                 input.settings.server_name = Some("bad name".into());
@@ -531,9 +547,9 @@ async fn malformed_oversized_or_mismatched_material_fails_before_a_native_socket
 #[tokio::test]
 async fn configured_and_provisioned_pem_must_match_the_complete_document_role() -> TestResult {
     let fixture = Fixture::new(false)?;
-    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let original = SdkBudget::try_new(32 * 1024 * 1024)?;
     let baseline = original.used_bytes();
-    let preparation = Arc::new(Preparation::for_native_test(original.clone())?);
+    let preparation = Arc::new(Preparation::new(original.clone())?);
     let certificate = fs::read_to_string(&fixture.certificate)?;
     let prepared = preparation.prepare(fixture.input(1883, true)).await?;
     prepared.verify_certificate(&certificate)?;
@@ -568,7 +584,7 @@ async fn configured_and_provisioned_pem_must_match_the_complete_document_role() 
                 .await
                 .err()
                 .map(|error| error.kind()),
-            Some(io::ErrorKind::InvalidData)
+            Some(StdErrorKind::InvalidData)
         );
         preparation.drain().await?;
         fs::write(path, clean)?;
@@ -582,9 +598,9 @@ async fn configured_and_provisioned_pem_must_match_the_complete_document_role() 
 #[tokio::test]
 async fn preparation_quota_refusal_and_dns_outputs_keep_original_domain_and_close_terminally(
 ) -> TestResult {
-    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let original = SdkBudget::try_new(32 * 1024 * 1024)?;
     let baseline = original.used_bytes();
-    let preparation = Arc::new(Preparation::for_native_test(original.clone())?);
+    let preparation = Arc::new(Preparation::new(original.clone())?);
     let pressure = original
         .reserve(original.limit() - baseline)
         .ok_or("fixture pressure admission failed")?;
@@ -592,21 +608,25 @@ async fn preparation_quota_refusal_and_dns_outputs_keep_original_domain_and_clos
         host: "localhost".into(),
         port: 1883,
         settings: TransportSettings::default(),
+        ca_file: None,
         identity: None,
     };
     assert!(preparation.prepare(input.clone()).await.is_err());
     drop(pressure);
     let plan = preparation.prepare(input).await?;
-    let addresses = preparation
-        .resolve(ng_gateway_runtime::allocation::Shared::clone(&plan.input))
-        .await?;
+    let before_dns = original.used_bytes();
+    let addresses = preparation.resolve(Shared::clone(&plan.input)).await?;
     assert!(!addresses.addresses.is_empty());
-    assert!(addresses._receiving.is_admitted_by(&original));
+    assert!(preparation.is_admitted_by(&original));
+    assert!(addresses
+        ._receiving
+        .is_admitted_by(plan.input.retained().budget()));
+    assert!(original.used_bytes() > before_dns);
     drop(addresses);
     drop(plan);
     preparation.shutdown().await?;
     assert!(
-        matches!(preparation.prepare(TransportInput {host:"127.0.0.1".into(),port:1883,settings:TransportSettings::default(),identity:None}).await,Err(error) if error.kind()==io::ErrorKind::BrokenPipe)
+        matches!(preparation.prepare(TransportInput {host:"127.0.0.1".into(),port:1883,settings:TransportSettings::default(),ca_file:None,identity:None}).await,Err(error) if error.kind()==StdErrorKind::BrokenPipe)
     );
     drop(preparation);
     assert_eq!(original.used_bytes(), baseline);
@@ -616,11 +636,11 @@ async fn preparation_quota_refusal_and_dns_outputs_keep_original_domain_and_clos
 #[tokio::test]
 async fn cancelled_preparation_waiter_keeps_actual_worker_and_original_credit_until_drain(
 ) -> TestResult {
-    let original = ByteBudget::try_new(8 * 1024 * 1024)?;
+    let original = SdkBudget::try_new(8 * 1024 * 1024)?;
     let baseline = original.used_bytes();
-    let preparation = Arc::new(Preparation::for_native_test(original.clone())?);
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let preparation = Arc::new(Preparation::new(original.clone())?);
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = mpsc::channel();
     let retained = original
         .reserve(4096)
         .ok_or("fixture original work admission")?;
@@ -630,12 +650,12 @@ async fn cancelled_preparation_waiter_keeps_actual_worker_and_original_credit_un
         let original = original.clone();
         async move {
             preparation
-                .run(original, move |cancel, _stop| {
+                .run(native_budget(&original)?, move |cancel, _stop| {
                     entered.notify_one();
                     release_rx
                         .recv()
-                        .map_err(|_| io::Error::other("fixture worker release closed"))?;
-                    assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+                        .map_err(|_| IoError::other("fixture worker release closed"))?;
+                    assert!(cancel.load(Ordering::Acquire));
                     drop(retained);
                     Ok(())
                 })
@@ -665,7 +685,7 @@ fn connect_auth(body: &[u8]) -> TestResult<(String, Option<String>, Option<Strin
             .ok_or("missing MQTT field length")?;
         let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
         *offset += 2;
-        let value = std::str::from_utf8(
+        let value = std_str::from_utf8(
             body.get(*offset..*offset + length)
                 .ok_or("missing MQTT field")?,
         )?
@@ -690,10 +710,7 @@ fn connect_auth(body: &[u8]) -> TestResult<(String, Option<String>, Option<Strin
     Ok((client, username, password))
 }
 
-async fn publish_response<W: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut W,
-    value: &serde_json::Value,
-) -> TestResult {
+async fn publish_response<W: AsyncWrite + Unpin>(stream: &mut W, value: &Value) -> TestResult {
     let topic = b"/provision/response";
     let payload = serde_json::to_vec(value)?;
     let mut remaining = 2 + topic.len() + payload.len();
@@ -843,7 +860,7 @@ async fn normal_factory_uses_verified_tls_for_token_basic_and_local_x509_and_ret
             )?;
             assert!(matches!(
                 events.poll().await?,
-                rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_))
+                Event::Incoming(Packet::ConnAck(_))
             ));
             assert!(original.used_bytes() > baseline);
             drop(client);
@@ -873,8 +890,8 @@ async fn bootstrap_tls_waits_for_suback_and_publish_ack_and_uses_only_local_x509
             let server = Arc::clone(&fixture.server);
             let certificate = fs::read_to_string(&fixture.certificate)?;
             let expected_certificate = certificate.clone();
-            let (seen_tx,seen_rx) = tokio::sync::oneshot::channel();
-            let (ack_tx,ack_rx) = tokio::sync::oneshot::channel();
+            let (seen_tx,seen_rx) = oneshot::channel();
+            let (ack_tx,ack_rx) = oneshot::channel();
             let peer = tokio::spawn(async move {
                 let (stream,_) = listener.accept().await?;
                 let mut stream = TlsAcceptor::from(server).accept(stream).await?;
@@ -891,7 +908,7 @@ async fn bootstrap_tls_waits_for_suback_and_publish_ack_and_uses_only_local_x509
                 let (kind,body)=packet(&mut stream).await?;assert_eq!(kind>>4,3);assert_eq!((kind>>1)&3,1);
                 let topic=usize::from(u16::from_be_bytes([body[0],body[1]]));assert_eq!(&body[2..2+topic],b"/provision/request");
                 let id=[body[2+topic],body[3+topic]];
-                let request:serde_json::Value=serde_json::from_slice(&body[4+topic..])?;
+                let request:Value=serde_json::from_slice(&body[4+topic..])?;
                 assert_eq!(request["deviceName"],"owned-bootstrap");
                 let value=if x509 {
                     let public=request["hash"].as_str().ok_or("missing public certificate")?;
@@ -920,13 +937,25 @@ async fn bootstrap_tls_waits_for_suback_and_publish_ack_and_uses_only_local_x509
             let local=x509.then(||Arc::clone(&transport));
             let mut request=ProvisionRequest::new("owned-bootstrap".into(),"fixture-key".into(),"fixture-secret".into(),method);
             request.hash=local.as_ref().and_then(|local|local.public_certificate()).map(str::to_owned);
-            let store=MemoryStore::shared();let uncertain=std::sync::atomic::AtomicBool::new(false);
-            let records=crate::provision::store::CredentialStore::new(&config,"owned-bootstrap",transport.fingerprint,&store,&original,&uncertain)?;
+            let store=MemoryStore::shared();let uncertain=AtomicBool::new(false);
+            let records=CredentialStore::new(&config,"owned-bootstrap",transport.fingerprint,&store,&original,&uncertain)?;
             let attempt=ProvisionAttempt::new(Arc::clone(&config),original.clone(),Arc::clone(&preparation),&transport)?;
             let cancel=CancellationToken::new();
             let credentials={ let run=attempt.run(&cancel,&request,local.as_ref(),&records);tokio::pin!(run);
-            tokio::select! {_=&mut run=>return Err("bootstrap completed before peer ACK".into()),seen=seen_rx=>seen?};
-            tokio::select! {_=&mut run=>return Err("response without request PUBACK completed".into()),_=tokio::time::sleep(Duration::from_millis(30))=>{}};
+            tokio::select! {
+                result = &mut run => {
+                    result?;
+                    return Err("bootstrap completed before peer ACK".into());
+                },
+                seen = seen_rx => seen?,
+            };
+            tokio::select! {
+                result = &mut run => {
+                    result?;
+                    return Err("response without request PUBACK completed".into());
+                },
+                _ = time::sleep(Duration::from_millis(30)) => {},
+            };
             ack_tx.send(()).map_err(|_|"ACK peer dropped")?;
             run.await? };
             if x509 {assert!(matches!(&*credentials,ProvisionCredentials::X509Certificate {certificate:returned} if returned.trim()==certificate.trim()));}

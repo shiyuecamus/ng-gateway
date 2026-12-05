@@ -1,12 +1,14 @@
+use web::{Data, ServiceConfig};
 mod policy;
 pub(super) mod receiver;
 
 use crate::{
+    api::boot::{app::receiver::Received, system::resource_quotas::app_queue},
     extractors::{query::page_window, ValidatedJson, ValidatedPath, ValidatedQuery},
     ingress::{decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::{has_any_role, has_permission, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices, ScopedLogService,
 };
 use actix_web::{http::Method, web};
@@ -69,34 +71,24 @@ impl AppReads {
     }
 
     /// Decode the installed snapshot while the physical row receipts are still retained.
-    pub(super) async fn read(
-        &self,
-        selection: AppRead,
-        input: RequestInput<()>,
-    ) -> receiver::Received {
+    pub(super) async fn read(&self, selection: AppRead, input: RequestInput<()>) -> Received {
         if !self.readiness.is_ready() {
-            return receiver::Received::failed(input, StorageError::StorageUnavailable.into());
+            return Received::failed(input, StorageError::StorageUnavailable.into());
         }
         let page = matches!(&selection, AppRead::Page(_));
         let mut result = None;
         let verdict = self
             .repository
             .read(selection, &input, &mut |rows| {
-                result = Some(receiver::Received::from_snapshot(
-                    rows,
-                    input.context(),
-                    page,
-                ));
+                result = Some(Received::from_snapshot(rows, input.context(), page));
             })
             .await;
         match verdict {
             Ok(true) => result.unwrap_or_else(|| {
-                receiver::Received::failed(input, StorageError::StorageUnavailable.into())
+                Received::failed(input, StorageError::StorageUnavailable.into())
             }),
-            Ok(false) => {
-                receiver::Received::failed(input, WebError::NotFound(EntityType::App.to_string()))
-            }
-            Err(error) => receiver::Received::failed(input, receiver::failure(error)),
+            Ok(false) => Received::failed(input, WebError::NotFound(EntityType::App.to_string())),
+            Err(error) => Received::failed(input, receiver::failure(error)),
         }
     }
 }
@@ -138,33 +130,24 @@ pub(super) fn create_permission() -> Permission {
 }
 
 /// Configure northward app routes
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
     cfg.service(
         web::resource("")
             .app_data(limits.app_configuration)
-            .route(web::post().to(crate::response::handler::RetainedHandler(create)))
-            .route(web::put().to(crate::response::handler::RetainedHandler(update))),
+            .route(web::post().to(handler::RetainedHandler(create)))
+            .route(web::put().to(handler::RetainedHandler(update))),
     )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
+    .route("/list", web::get().to(handler::RetainedHandler(list)))
+    .route("/page", web::get().to(handler::RetainedHandler(page)))
     .route(
         "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
+        web::get().to(handler::RetainedHandler(get_by_id)),
     )
     .route(
         "/change-status",
-        web::put().to(crate::response::handler::RetainedHandler(change_status)),
+        web::put().to(handler::RetainedHandler(change_status)),
     )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    )
+    .route("/{id}", web::delete().to(handler::RetainedHandler(delete)))
     .route("/{id}/log-level", web::get().to(get_app_log_level))
     .route("/{id}/log-level", web::put().to(set_app_log_level))
     .route("/{id}/log-level", web::delete().to(clear_app_log_level));
@@ -249,7 +232,7 @@ pub(crate) async fn init_rbac_rules(
 
 /// Receive the complete list before querying any runtime connection state.
 pub async fn list(
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<AppInfo>>>>> {
     let input = arrival.fixed(())?;
@@ -261,7 +244,7 @@ pub async fn list(
 /// Receive joined page rows before preserving the original runtime enrichment order.
 pub async fn page(
     params: ValidatedQuery<AppPageRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<AppPageView>>> {
     let input = params.into_inner();
     let window = match page_window(input.window(), input.storage_credit()) {
@@ -289,7 +272,7 @@ pub async fn page(
 /// Preserve NORTHWARD_APP absence while retaining all native receiving errors.
 pub async fn get_by_id(
     req: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<AppInfo>>>> {
     let input = arrival.fixed(())?;
@@ -302,7 +285,7 @@ pub async fn get_by_id(
 pub async fn create(
     app: ValidatedJson<NewApp>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = app.into_inner();
     if let Err(error) = copy_for_validation(&input).and_then(|checked| {
@@ -319,11 +302,7 @@ pub async fn create(
     let grant = if input.queue_policy == QueuePolicy::default() {
         None
     } else {
-        match crate::api::boot::system::resource_quotas::app_queue::initial_policy_grant(
-            &state, &principal,
-        )
-        .await
-        {
+        match app_queue::initial_policy_grant(&state, &principal).await {
             Ok(grant) => Some(grant),
             Err(error) => return input.map(|_| Err(error)),
         }
@@ -342,7 +321,7 @@ pub async fn create(
 /// Update northward app information
 pub async fn update(
     app: ValidatedJson<UpdateApp>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = app.into_inner();
     if let Err(error) = copy_for_validation(&input).and_then(|checked| {
@@ -364,7 +343,7 @@ pub async fn update(
 pub async fn delete(
     params: ValidatedPath<PathId>,
     request: ValidatedQuery<AppDeleteRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<AppDeleteView>>>> {
     let input = request
         .into_inner()
@@ -379,7 +358,7 @@ pub async fn delete(
 /// Change northward app status
 pub async fn change_status(
     payload: ValidatedJson<ChangeAppStatus>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
         .app_commands
@@ -414,7 +393,7 @@ async fn build_log_level_view(
 #[instrument(name = "get-app-log-level", skip_all)]
 pub async fn get_app_log_level(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<AppLogLevelView>> {
     let id = params.id;
     Ok(WebResponse::ok(
@@ -426,7 +405,7 @@ pub async fn get_app_log_level(
 pub async fn set_app_log_level(
     params: ValidatedPath<PathId>,
     req: RequestJson<SetAppLogLevelRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<AppLogLevelView>> {
     let id = params.id;
     let req = req.into_inner();
@@ -445,7 +424,7 @@ pub async fn set_app_log_level(
 #[instrument(name = "clear-app-log-level", skip_all)]
 pub async fn clear_app_log_level(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<AppLogLevelView>> {
     let id = params.id;
 

@@ -14,6 +14,7 @@ use super::{
 use crate::{
     engineering::{
         comparison::Status,
+        mapping::Rules as MappingRules,
         namespace::{
             coverage::{Limits as CoverageLimits, Position, Selection},
             observation::Evidence,
@@ -23,8 +24,15 @@ use crate::{
         PathComponent, Server,
     },
     error::ProtocolError,
+    mms::model::Limits as ModelLimits,
+    nsd::{
+        logical_node::DeviceContext,
+        namespace::{effective::Context as EffectiveContext, observed::Assessment},
+        profile::{Context, Substitution},
+        Document,
+    },
 };
-use std::mem::size_of;
+use std::{mem::size_of, ptr};
 
 /// Operation errors preserve protocol extraction and original NSD failure boundaries.
 #[derive(Debug, thiserror::Error)]
@@ -52,7 +60,7 @@ pub struct Scope<'model, 'original> {
     /// Complete independent actual type/read/selection/native-value witnesses.
     pub actual: Evidence<'model>,
     /// Exact observed namespace pin and lexical relationship, independent of inheritance.
-    pub binding: super::namespace::observed::Assessment<'original>,
+    pub binding: Assessment<'original>,
     /// Actual effective LD original owner.
     pub ld: Effective<'original>,
     /// Actual effective LN original owner.
@@ -66,7 +74,7 @@ pub struct Scope<'model, 'original> {
 /// Namespace evidence is immutable and grants no edition, physical, security or publication authority.
 pub struct Qualification<'model, 'original> {
     /// Exact immutable original owners prevent joining a proof with another namespace set.
-    originals: Vec<&'original super::Document>,
+    originals: Vec<&'original Document>,
     declaration: Device<'model, 'original>,
     types: TypeAssessment<'model>,
     observations: Vec<Scope<'model, 'original>>,
@@ -93,9 +101,9 @@ pub struct DeviceInput<'model, 'query> {
     /// Independent original presence-rule interpretation.
     pub presence_rules: RuleSet,
     /// Exact documentary substitution declarations verified by the host source owner.
-    pub substitution: &'query [super::profile::Substitution<'query>],
+    pub substitution: &'query [Substitution<'query>],
     /// Explicit per-part SCSM applicability for this selected captured domain.
-    pub mapping: Option<crate::engineering::mapping::Rules>,
+    pub mapping: Option<MappingRules>,
 }
 
 impl<'model, 'original> Qualification<'model, 'original> {
@@ -162,7 +170,7 @@ impl<'original> NamespaceSet<'original> {
                 "qualified declaration domain is absent",
             ))?;
         if let Some(actual) = observation.device(domain) {
-            super::profile::Context {
+            Context {
                 mapping,
                 declaration_server: declaration,
                 observation_server: observation,
@@ -176,7 +184,7 @@ impl<'original> NamespaceSet<'original> {
             device,
             observation,
             mapping,
-            crate::mms::model::Limits {
+            ModelLimits {
                 max_depth: limits.max_depth,
                 max_bytes: remaining_bytes(&budget)?,
                 max_array_elements: u32::MAX,
@@ -253,18 +261,16 @@ impl<'original> NamespaceSet<'original> {
         let result = self.assess_logical_device(
             device,
             &inputs,
-            super::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: rules,
                 presence_rules,
-                profile: observation
-                    .device(domain)
-                    .map(|actual| super::profile::Context {
-                        mapping,
-                        declaration_server: declaration,
-                        observation_server: observation,
-                        observation: actual,
-                        substitution,
-                    }),
+                profile: observation.device(domain).map(|actual| Context {
+                    mapping,
+                    declaration_server: declaration,
+                    observation_server: observation,
+                    observation: actual,
+                    substitution,
+                }),
             },
             Limits {
                 max_work: remaining_work(&budget)?,
@@ -374,7 +380,7 @@ impl<'original> NamespaceSet<'original> {
                     let effective = self.effective_observed_namespaces(
                         &bound,
                         &actual,
-                        super::namespace::effective::Context {
+                        EffectiveContext {
                             rules: actual_rules,
                             declaration: &scope.declarations,
                         },
@@ -396,7 +402,7 @@ impl<'original> NamespaceSet<'original> {
                             | matches!(observed, Effective::Conflict(_));
                         match (expected_owner(expected), observed) {
                             (Some(owner), Effective::Known(Value { component, .. })) => {
-                                row_conflict |= !std::ptr::eq(owner, component)
+                                row_conflict |= !ptr::eq(owner, component)
                             }
                             _ => row_unresolved = true,
                         }

@@ -4,10 +4,11 @@ use bytes::Bytes;
 use ng_proto_mc::{
     command::{pack_bits, Access, Batch},
     device::{Address, Addressing},
+    error::Error as ErrorError,
     frame::{Format, Route},
     random::{BitWrite, BitWriteItem, Item, Read, Width, Write, WriteItem},
 };
-use std::error::Error;
+use std::{error::Error, str};
 
 #[test]
 fn native_services_match_all_original_python_request_oracles() -> Result<(), Box<dyn Error>> {
@@ -76,7 +77,7 @@ fn native_services_match_all_original_python_request_oracles() -> Result<(), Box
                             value,
                         })
                     })
-                    .collect::<Result<Vec<_>, ng_proto_mc::error::Error>>()?;
+                    .collect::<Result<Vec<_>, ErrorError>>()?;
                 Write {
                     addressing,
                     words,
@@ -105,7 +106,7 @@ fn native_services_match_all_original_python_request_oracles() -> Result<(), Box
                             value,
                         })
                     })
-                    .collect::<Result<Vec<_>, ng_proto_mc::error::Error>>()?;
+                    .collect::<Result<Vec<_>, ErrorError>>()?;
                 BitWrite { addressing, items }.encode(format, route, serial, 16, 188, 4096)?
             }
             _ => return Err("unknown independent oracle service".into()),
@@ -115,7 +116,7 @@ fn native_services_match_all_original_python_request_oracles() -> Result<(), Box
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+            .map(|pair| Ok(u8::from_str_radix(str::from_utf8(pair)?, 16)?))
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         assert_eq!(
             raw.as_ref(),

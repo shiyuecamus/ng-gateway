@@ -1,13 +1,18 @@
 #[path = "../collector_concurrency.rs"]
 mod concurrency;
-#[cfg(feature = "phase01-observation")]
 pub mod preparation_observer;
-use crate::southward::{
-    ingress::ChannelSampleIngress, native_driver::RuntimeDriver, NGSouthwardManager,
+use crate::{
+    dirty_observation,
+    native_operation::ComponentBackend,
+    southward::{
+        ingress::{collection::CollectionAttempt, ChannelSampleIngress},
+        native_driver::RuntimeDriver,
+        NGSouthwardManager,
+    },
 };
 use chrono::Utc;
 use concurrency::CollectionConcurrency;
-use futures::StreamExt;
+use futures::{stream as futures_stream, StreamExt};
 use ng_gateway_common::metrics::{
     southward::{CollectBatchOutcome, SouthwardChannelMetricHandles},
     NGMetricsHub,
@@ -17,36 +22,38 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::Collector,
 };
-#[cfg(feature = "phase01-observation")]
-use ng_gateway_native::operation::CollectionPrepareCall;
-use ng_gateway_native::operation::NativeObject;
+use ng_gateway_native::{
+    collection_observation,
+    operation::{CollectionPrepareCall, NativeObject},
+};
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
-    collection::CollectionReceipt,
+    collection::{CollectionOutcome, CollectionReceipt},
+    error::DriverError,
     retry::{RetryController, RetryDecision, RetryPolicy},
     southward::{CollectItem, CollectionGroupKey, RuntimeDevice, RuntimePoint},
 };
-#[cfg(feature = "phase01-observation")]
 use preparation_observer::{FirstUse, Probe};
 use std::{
     collections::HashMap,
+    io::Result as StdResult,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::RwLock,
+    runtime::Handle,
+    sync::{Mutex, RwLock},
     task::JoinHandle,
-    time::{interval, sleep, MissedTickBehavior},
+    time::{self, interval, sleep, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, Instrument};
 
 /// Flush collection preparation and native ABI traces after the owning runtime has retired.
-#[cfg(feature = "phase01-observation")]
-pub fn write_observations() -> std::io::Result<()> {
-    preparation_observer::write()?;
-    ng_gateway_native::collection_observation::write()?;
-    crate::dirty_observation::write()
+pub fn write_observations() -> StdResult<()> {
+    preparation_observer::write()
+        .and(collection_observation::write())
+        .and(dirty_observation::write())
 }
 
 /// A flattened device entry used by the collector hot path.
@@ -70,14 +77,12 @@ type DeviceEntries = (Option<RuntimeDriver>, Vec<DeviceEntry>);
 #[derive(Clone)]
 struct GroupCall {
     items: Vec<CollectItem>,
-    #[cfg(feature = "phase01-observation")]
     preparation: Option<Probe>,
 }
 
 enum GroupOutcome {
     Native(Shared<NativeObject>),
-    #[cfg(test)]
-    Linked(ng_gateway_sdk::collection::CollectionOutcome),
+    Fixture(CollectionOutcome),
 }
 
 #[derive(Debug)]
@@ -101,7 +106,7 @@ struct GroupCollectContext {
 #[derive(Clone)]
 pub struct NGCollector {
     /// Runtime of the gateway owner; HTTP workers must never own collection tasks.
-    host_runtime: tokio::runtime::Handle,
+    host_runtime: Handle,
     /// Engine configuration
     config: Collector,
     /// Channel manager reference
@@ -111,7 +116,7 @@ pub struct NGCollector {
     /// Collection tasks by channel ID
     collection_tasks: Arc<RwLock<HashMap<i32, JoinHandle<()>>>>,
     /// Serialize replacement/removal so two callers cannot orphan an old task.
-    task_lifecycle: Arc<tokio::sync::Mutex<Option<String>>>,
+    task_lifecycle: Arc<Mutex<Option<String>>>,
     /// Master cancellation token
     master_token: CancellationToken,
     /// Channel-specific cancellation tokens
@@ -133,7 +138,7 @@ impl NGCollector {
         southward_manager: Arc<NGSouthwardManager>,
         metrics_hub: Arc<NGMetricsHub>,
         master_token: CancellationToken,
-        host_runtime: tokio::runtime::Handle,
+        host_runtime: Handle,
     ) -> Self {
         let max_concurrency = config.max_concurrent_collections();
         Self {
@@ -142,7 +147,7 @@ impl NGCollector {
             southward_manager,
             metrics_hub,
             collection_tasks: Arc::new(RwLock::new(HashMap::new())),
-            task_lifecycle: Arc::new(tokio::sync::Mutex::new(None)),
+            task_lifecycle: Arc::new(Mutex::new(None)),
             master_token,
             channel_tokens: Arc::new(RwLock::new(HashMap::new())),
             semaphore: Arc::new(CollectionConcurrency::new(max_concurrency)),
@@ -371,7 +376,6 @@ impl NGCollector {
             if !items.is_empty() {
                 groups.push(GroupCall {
                     items,
-                    #[cfg(feature = "phase01-observation")]
                     preparation: None,
                 });
             }
@@ -380,7 +384,6 @@ impl NGCollector {
         for e in singles {
             groups.push(GroupCall {
                 items: vec![(e.runtime_device, e.points)],
-                #[cfg(feature = "phase01-observation")]
                 preparation: None,
             });
         }
@@ -410,13 +413,12 @@ impl NGCollector {
         driver: RuntimeDriver,
         group: GroupCall,
         ctx: GroupCollectContext,
-        initial: crate::southward::ingress::collection::CollectionAttempt,
+        initial: CollectionAttempt,
     ) -> Result<CollectionReceipt, GroupCollectError> {
         let started = Instant::now();
         let expected = Arc::clone(initial.context().plan());
-        let native_plan = match &driver {
-            RuntimeDriver::Native(native) => {
-                #[cfg(feature = "phase01-observation")]
+        let native_plan = match driver.backend() {
+            ComponentBackend::Native(native) => {
                 let prepared = {
                     let prepare = |callback: &mut CollectionPrepareCall| {
                         native.prepare_collection(&group.items, Arc::clone(&expected), callback)
@@ -426,17 +428,13 @@ impl NGCollector {
                         None => prepare(&mut CollectionPrepareCall::default()),
                     }
                 };
-                #[cfg(not(feature = "phase01-observation"))]
-                let prepared = native.prepare_collection(&group.items, Arc::clone(&expected));
                 Some(prepared.map_err(|error| GroupCollectError {
                     error: NGError::DriverError(error.to_string()),
                     is_timeout: Instant::now() >= ctx.deadline,
                 })?)
             }
-            #[cfg(test)]
-            RuntimeDriver::Linked(_) => None,
+            ComponentBackend::Fixture(_) => None,
         };
-        #[cfg(feature = "phase01-observation")]
         let mut first_use = FirstUse::new(group.preparation, initial.context().identity());
         let mut attempt = Some(initial);
         let mut retry =
@@ -464,45 +462,40 @@ impl NGCollector {
                     if concurrency.is_none() {
                         concurrency = Some(sem.acquire().await?);
                     }
-                    match &driver {
-                        RuntimeDriver::Native(driver) => {
+                    match driver.backend() {
+                        ComponentBackend::Native(driver) => {
                             let plan = native_plan.as_ref().ok_or_else(|| {
-                                ng_gateway_sdk::error::DriverError::ConfigurationError(
+                                DriverError::ConfigurationError(
                                     "missing native collection plan".into(),
                                 )
                             })?;
-                            #[cfg(feature = "phase01-observation")]
                             first_use.observe(context.identity());
                             driver
                                 .collect(plan, &context)
                                 .await
                                 .map(GroupOutcome::Native)
                         }
-                        #[cfg(test)]
-                        RuntimeDriver::Linked(driver) => driver
+                        ComponentBackend::Fixture(driver) => driver
                             .collect_data(&group.items, context.clone())
                             .await
-                            .map(GroupOutcome::Linked),
+                            .map(GroupOutcome::Fixture),
                     }
                 })
                 .await;
-            let local_timeout =
-                matches!(&result, Err(ng_gateway_sdk::error::DriverError::Timeout(_)));
+            let local_timeout = matches!(&result, Err(DriverError::Timeout(_)));
             let result = match result {
                 Ok(outcome) => {
                     retryable = false;
                     match outcome {
                         GroupOutcome::Native(outcome) => owner.finish_native(&outcome),
-                        #[cfg(test)]
-                        GroupOutcome::Linked(outcome) => owner.finish(outcome),
+                        GroupOutcome::Fixture(outcome) => owner.finish(outcome),
                     }
                     .map_err(|error| NGError::DriverError(error.to_string()))
                 }
                 Err(error) => {
                     if matches!(
                         error,
-                        ng_gateway_sdk::error::DriverError::ValidationError(_)
-                            | ng_gateway_sdk::error::DriverError::ConfigurationError(_)
+                        DriverError::ValidationError(_) | DriverError::ConfigurationError(_)
                     ) {
                         retryable = false;
                     }
@@ -565,7 +558,7 @@ impl NGCollector {
                 }
                 tokio::select! {
                     _ = ctx.token.cancelled() => {},
-                    _ = tokio::time::sleep_until(ctx.deadline.into()) => {},
+                    _ = time::sleep_until(ctx.deadline.into()) => {},
                     _ = sleep(delay) => continue,
                 }
             }
@@ -663,18 +656,13 @@ impl NGCollector {
         let groups = groups
             .into_iter()
             .map(|group| {
-                #[cfg(feature = "phase01-observation")]
                 let group = {
                     let mut group = group;
                     group.preparation = Probe::offer();
                     group
                 };
                 let expected = ingress
-                    .collection_plan(
-                        &group.items,
-                        #[cfg(feature = "phase01-observation")]
-                        group.preparation,
-                    )
+                    .collection_plan(&group.items, group.preparation)
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
                 let attempt = ingress
                     .begin_collection(expected, deadline, cancellation_token.clone())
@@ -682,7 +670,7 @@ impl NGCollector {
                 Ok((group, attempt))
             })
             .collect::<NGResult<Vec<_>>>()?;
-        let mut stream = futures::stream::iter(groups.into_iter())
+        let mut stream = futures_stream::iter(groups.into_iter())
             .map(|(group, attempt)| {
                 let driver = driver.clone();
                 let ctx = GroupCollectContext {
@@ -836,7 +824,9 @@ mod lifecycle_tests {
     use dashmap::DashMap;
     use futures::poll;
     use ng_gateway_domain::settings::Southward;
-    use tokio::sync::oneshot;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::{engineering, revocation};
+    use tokio::{runtime::Handle, sync::oneshot};
 
     fn collector() -> NGResult<NGCollector> {
         let metrics = Arc::new(NGMetricsHub::new()?);
@@ -844,25 +834,25 @@ mod lifecycle_tests {
             Arc::new(DashMap::new()),
             Arc::clone(&metrics),
             Arc::new(Southward::default()),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            Arc::new(revocation::Unavailable),
+            Arc::new(engineering::Unavailable),
             {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
-            },
-            tokio::runtime::Handle::current(),
+            }
+            .into(),
+            Handle::current(),
         )?);
         Ok(NGCollector::new(
             Collector::default(),
             manager,
             metrics,
             CancellationToken::new(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
         ))
     }
 

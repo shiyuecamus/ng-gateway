@@ -2,6 +2,7 @@
 
 use crate::{budget::HostBudgetProvider, endpoint::Endpoint};
 use bytes::Bytes;
+use mpsc::Sender;
 use ng_gateway_runtime::{admission::ByteBudget, cancellation::Authority};
 use ng_gateway_sdk::{
     admission::{ByteBudget as SdkBudget, DataLease},
@@ -21,7 +22,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
@@ -39,7 +40,7 @@ struct Installed {
     generation: NonZeroU64,
     owner_id: NonZeroU64,
     epoch: Instant,
-    events: mpsc::Sender<NorthwardIngress>,
+    events: Sender<NorthwardIngress>,
     max_payload: Arc<dyn Fn() -> usize + Send + Sync>,
     stop: Authority,
 }
@@ -57,15 +58,15 @@ impl NorthwardIngressProvider {
         original: &ByteBudget,
         runtime: Handle,
         generation: NonZeroU64,
-        events: mpsc::Sender<NorthwardIngress>,
+        events: Sender<NorthwardIngress>,
         max_payload: Arc<dyn Fn() -> usize + Send + Sync>,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let owner_id = NEXT_OWNER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .ok()
             .and_then(NonZeroU64::new)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
-        let stop = Authority::new(original.clone()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        let stop = Authority::new(original.clone()).map_err(|_| StdErrorKind::OutOfMemory)?;
         let allocation = HostBudgetProvider::retained_sdk(original)?;
         let endpoint = Endpoint::new(original, || Installed {
             original: allocation,

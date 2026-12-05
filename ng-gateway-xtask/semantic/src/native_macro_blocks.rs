@@ -1,7 +1,8 @@
 //! Observe actual unsafe blocks from a selected macro expansion.
 
 use crate::{Definition, SourceSpan, Span};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use ast::{BlockExpr, Expr, Item, MacroCall};
 use ra_ap_hir::{
     db::HirDatabase, CallableKind, EditionedFileId, HirFileId, PathResolution, Semantics,
 };
@@ -14,16 +15,16 @@ use serde::Serialize;
 
 /// Find the unique active expansion of an authored native macro argument.
 pub(super) fn follow_attribute<DB: HirDatabase>(
-    authored: &ast::MacroCall,
+    authored: &MacroCall,
     semantic: &Semantics<'_, DB>,
-) -> Result<(ast::MacroCall, Option<Span>)> {
+) -> AnyhowResult<(MacroCall, Option<Span>)> {
     if semantic.to_def(authored).is_some() {
         return Ok((authored.clone(), None));
     }
     let attribute = authored
         .syntax()
         .ancestors()
-        .filter_map(ast::Item::cast)
+        .filter_map(Item::cast)
         .find(|item| semantic.resolve_attr_macro_call(item).is_some());
     let Some(attribute) = attribute else {
         return Ok((authored.clone(), None));
@@ -44,10 +45,7 @@ pub(super) fn follow_attribute<DB: HirDatabase>(
         .into_iter()
         .filter(|mapped| mapped.file_id.is_macro())
         .filter_map(|mapped| {
-            let call = mapped
-                .value
-                .parent_ancestors()
-                .find_map(ast::MacroCall::cast)?;
+            let call = mapped.value.parent_ancestors().find_map(MacroCall::cast)?;
             let path = call.path()?;
             if path.syntax().last_token().as_ref() != Some(&mapped.value) {
                 return None;
@@ -94,11 +92,11 @@ impl UnsafeBlock {
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
     ) -> Option<Self> {
-        let block = ast::BlockExpr::cast(node.clone())?;
+        let block = BlockExpr::cast(node.clone())?;
         let keyword = block.unsafe_token()?;
         // A syntax node alone does not establish that this expression reached
         // the body lowered in the selected Cargo context.
-        let expression = ast::Expr::BlockExpr(block);
+        let expression = Expr::BlockExpr(block);
         let lowered = semantic.type_of_expr(&expression).is_some();
         let exact_token_origin = exact_origin(node, &keyword, semantic, vfs);
         let generated_template_call = (lowered && exact_token_origin.is_none())
@@ -126,11 +124,11 @@ fn generated_template_call<DB: HirDatabase>(
     semantic: &Semantics<'_, DB>,
     vfs: &Vfs,
 ) -> Option<GeneratedTemplateCall> {
-    let block = ast::BlockExpr::cast(node.clone())?;
+    let block = BlockExpr::cast(node.clone())?;
     if block.statements().next().is_some() {
         return None;
     }
-    let ast::Expr::CallExpr(call) = block.tail_expr()? else {
+    let Expr::CallExpr(call) = block.tail_expr()? else {
         return None;
     };
     let CallableKind::Function(callee) = semantic.resolve_expr_as_callable(&call.expr()?)?.kind()
@@ -139,13 +137,13 @@ fn generated_template_call<DB: HirDatabase>(
     };
     let arguments = call.arg_list()?;
     let mut values = arguments.args();
-    let ast::Expr::RefExpr(argument) = values.next()? else {
+    let Expr::RefExpr(argument) = values.next()? else {
         return None;
     };
     if values.next().is_some() || argument.mut_token().is_none() || argument.raw_token().is_some() {
         return None;
     }
-    let ast::Expr::PathExpr(argument) = argument.expr()? else {
+    let Expr::PathExpr(argument) = argument.expr()? else {
         return None;
     };
     let path = argument.path()?;

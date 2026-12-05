@@ -1,11 +1,14 @@
 //! One installed southward driver and its original connection observations.
 
 use super::native_models::{NativeAction, NativeDevice, NativePoint};
-use crate::native_operation::OperationScope;
+use crate::native_operation::{ComponentBackend, OperationScope};
+use bytes::Bytes;
 use ng_gateway_models::value::NGValue;
 use ng_gateway_native::{
     factory::FactoryError,
-    operation::{LifecycleAction, NativeCollectionPlan, NativeObject, NativeOperation},
+    operation::{
+        CollectionPrepareCall, LifecycleAction, NativeCollectionPlan, NativeObject, NativeOperation,
+    },
     southward_control::{ControlInvocation, ControlRequest},
     southward_instance::SouthwardDeviceObjects,
 };
@@ -13,9 +16,8 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::{Buffer, Shared},
 };
-#[cfg(test)]
-use ng_gateway_sdk::{allocation::Shared as SdkShared, southward::Driver};
 use ng_gateway_sdk::{
+    allocation::Shared as SdkShared,
     capability::{Context, Reply},
     collection::{plan::CollectionPlan, CollectionContext},
     control::ControlBindingRequest,
@@ -26,30 +28,47 @@ use ng_gateway_sdk::{
         NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
     southward::{
-        concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey, RuntimeDevice,
+        concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey, Driver,
+        RuntimeDevice,
     },
     supervision::{
         observer::Observer,
         state::{ConnectionState, FailureReport, RetryBudgetSnapshot},
     },
 };
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    str as std_str,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::watch;
+use watch::{Receiver, Sender};
 
 #[derive(Clone)]
-pub(crate) enum RuntimeDriver {
-    Native(Shared<NativeDriver>),
-    #[cfg(test)]
-    Linked(SdkShared<dyn Driver>),
+pub(crate) struct RuntimeDriver {
+    backend: ComponentBackend<Shared<NativeDriver>, SdkShared<dyn Driver>>,
 }
 
 impl RuntimeDriver {
+    pub(crate) fn fixture(driver: SdkShared<dyn Driver>) -> Self {
+        Self {
+            backend: ComponentBackend::Fixture(driver),
+        }
+    }
+
+    pub(crate) fn backend(
+        &self,
+    ) -> ComponentBackend<&Shared<NativeDriver>, &SdkShared<dyn Driver>> {
+        self.backend.as_ref()
+    }
+
     pub(crate) fn collection_group_key(
         &self,
         device: &dyn RuntimeDevice,
     ) -> DriverResult<Option<CollectionGroupKey>> {
-        match self {
-            Self::Native(driver) => {
+        match self.backend() {
+            ComponentBackend::Native(driver) => {
                 let device = device
                     .downcast_ref::<NativeDevice>()
                     .ok_or_else(foreign_model)?;
@@ -59,67 +78,64 @@ impl RuntimeDriver {
                     .map(|(_, group)| group)
                     .map_err(driver_failure)
             }
-            #[cfg(test)]
-            Self::Linked(driver) => Ok(driver.collection_group_key(device)),
+            ComponentBackend::Fixture(driver) => Ok(driver.collection_group_key(device)),
         }
     }
 
     pub(crate) fn collector_concurrency_profile(
         &self,
     ) -> DriverResult<CollectorConcurrencyProfile> {
-        match self {
-            Self::Native(driver) => driver
+        match self.backend() {
+            ComponentBackend::Native(driver) => driver
                 .object
                 .southward_collection_schedule(driver.generation(), None)
                 .map(|(profile, _)| profile)
                 .map_err(driver_failure),
-            #[cfg(test)]
-            Self::Linked(driver) => Ok(driver.collector_concurrency_profile()),
+            ComponentBackend::Fixture(driver) => Ok(driver.collector_concurrency_profile()),
         }
     }
 
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Native(left), Self::Native(right)) => Shared::ptr_eq(left, right),
-            #[cfg(test)]
-            (Self::Linked(left), Self::Linked(right)) => SdkShared::ptr_eq(left, right),
-            #[cfg(test)]
+        match (self.backend(), other.backend()) {
+            (ComponentBackend::Native(left), ComponentBackend::Native(right)) => {
+                Shared::ptr_eq(left, right)
+            }
+            (ComponentBackend::Fixture(left), ComponentBackend::Fixture(right)) => {
+                SdkShared::ptr_eq(left, right)
+            }
             _ => false,
         }
     }
 
-    pub(crate) fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
-        match self {
-            Self::Native(driver) => driver.connection.clone(),
-            #[cfg(test)]
-            Self::Linked(driver) => driver.subscribe_connection_state(),
+    pub(crate) fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
+        match self.backend() {
+            ComponentBackend::Native(driver) => driver.connection.clone(),
+            ComponentBackend::Fixture(driver) => driver.subscribe_connection_state(),
         }
     }
 
     pub(crate) async fn start(&self) -> DriverResult<()> {
-        match self {
-            Self::Native(driver) => driver.lifecycle(LifecycleAction::Start).await,
-            #[cfg(test)]
-            Self::Linked(driver) => driver.start().await,
+        match self.backend() {
+            ComponentBackend::Native(driver) => driver.lifecycle(LifecycleAction::Start).await,
+            ComponentBackend::Fixture(driver) => driver.start().await,
         }
     }
 
     pub(crate) async fn stop(&self) -> DriverResult<()> {
-        match self {
-            Self::Native(driver) => driver.lifecycle(LifecycleAction::Stop).await,
-            #[cfg(test)]
-            Self::Linked(driver) => driver.stop().await,
+        match self.backend() {
+            ComponentBackend::Native(driver) => driver.lifecycle(LifecycleAction::Stop).await,
+            ComponentBackend::Fixture(driver) => driver.stop().await,
         }
     }
 
     pub(crate) async fn invoke_capability(
         &self,
         id: &str,
-        request: bytes::Bytes,
+        request: Bytes,
         context: Context,
     ) -> DriverResult<Reply> {
-        match self {
-            Self::Native(driver) => NativeOperation::invoke_capability(
+        match self.backend() {
+            ComponentBackend::Native(driver) => NativeOperation::invoke_capability(
                 &driver.object,
                 driver.key()?,
                 id,
@@ -135,8 +151,9 @@ impl RuntimeDriver {
                 }
                 error => driver_failure(error),
             }),
-            #[cfg(test)]
-            Self::Linked(driver) => driver.invoke_capability(id, request, context).await,
+            ComponentBackend::Fixture(driver) => {
+                driver.invoke_capability(id, request, context).await
+            }
         }
     }
 }
@@ -145,7 +162,7 @@ pub(crate) struct NativeDriver {
     original: ByteBudget,
     pub(crate) object: Shared<NativeObject>,
     scope: OperationScope,
-    connection: watch::Receiver<Arc<ConnectionState>>,
+    connection: Receiver<Arc<ConnectionState>>,
 }
 
 impl NativeDriver {
@@ -153,15 +170,17 @@ impl NativeDriver {
         original: &ByteBudget,
         object: Shared<NativeObject>,
         scope: OperationScope,
-        connection: watch::Receiver<Arc<ConnectionState>>,
-    ) -> io::Result<RuntimeDriver> {
+        connection: Receiver<Arc<ConnectionState>>,
+    ) -> StdResult<RuntimeDriver> {
         Shared::try_new(original, || Self {
             original: original.clone(),
             object,
             scope,
             connection,
         })
-        .map(RuntimeDriver::Native)
+        .map(|driver| RuntimeDriver {
+            backend: ComponentBackend::Native(driver),
+        })
     }
 
     pub(crate) fn key(&self) -> DriverResult<NgOperationKey> {
@@ -232,8 +251,7 @@ impl NativeDriver {
         &self,
         items: &[CollectItem],
         expected: Arc<CollectionPlan>,
-        #[cfg(feature = "phase01-observation")]
-        callback: &mut ng_gateway_native::operation::CollectionPrepareCall,
+        callback: &mut CollectionPrepareCall,
     ) -> DriverResult<Shared<NativeCollectionPlan>> {
         let original = &self.original;
         let mut devices = Buffer::try_with_capacity(original, items.len())
@@ -264,7 +282,6 @@ impl NativeDriver {
             self.generation(),
             &devices,
             expected,
-            #[cfg(feature = "phase01-observation")]
             callback,
         )
         .map_err(driver_failure)
@@ -285,7 +302,7 @@ impl NativeDriver {
             let reason = result
                 .detail
                 .as_deref()
-                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| std_str::from_utf8(value).ok())
                 .map(str::to_owned);
             return Err(status_error(result.status, reason));
         }
@@ -310,7 +327,7 @@ impl NativeDriver {
         let detail = receipt
             .detail
             .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|bytes| std_str::from_utf8(bytes).ok())
             .map(str::to_owned);
         Err(status_error(receipt.status, detail))
     }
@@ -362,7 +379,7 @@ fn foreign_model() -> DriverError {
 pub(crate) fn driver_failure(error: FactoryError) -> DriverError {
     match error {
         FactoryError::Status(status) => status_error(status, None),
-        FactoryError::Io(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+        FactoryError::Io(error) if error.kind() == StdErrorKind::OutOfMemory => {
             DriverError::DataAdmission
         }
         other => DriverError::ExecutionError(other.to_string()),
@@ -385,7 +402,7 @@ pub(crate) fn status_error(status: u32, detail: Option<String>) -> DriverError {
 
 pub(super) struct ObservedDriver {
     pub(super) observer: Arc<dyn Observer>,
-    pub(super) state: watch::Sender<Arc<ConnectionState>>,
+    pub(super) state: Sender<Arc<ConnectionState>>,
 }
 
 impl Observer for ObservedDriver {

@@ -9,14 +9,25 @@ use ng_gateway_runtime::{
 };
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use std::{alloc::Layout, net::IpAddr};
-use std::{fmt, io};
+use std::{
+    fmt::{self, Arguments, Result as FmtResult, Write},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+};
+#[cfg(any(test, target_os = "linux"))]
+use std::{
+    fmt::{Display, Formatter},
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
+#[cfg(any(test, target_os = "linux"))]
+use zbus::Array;
 
 /// Stream a native SSID with the same replacement characters as UTF-8 lossy decoding.
 #[cfg(any(test, target_os = "linux"))]
 pub(super) struct SsidBytes<'a>(pub(super) &'a [u8]);
 #[cfg(any(test, target_os = "linux"))]
-impl fmt::Display for SsidBytes<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SsidBytes<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         for chunk in self.0.utf8_chunks() {
             output.write_str(chunk.valid())?;
             if !chunk.invalid().is_empty() {
@@ -27,17 +38,34 @@ impl fmt::Display for SsidBytes<'_> {
     }
 }
 
+/// Retain the full native filename, including non-UTF-8 launch-directory components.
+#[cfg(any(test, target_os = "linux"))]
+pub(in crate::network) fn path(credit: &mut ByteLease, value: &Path) -> StdResult<PathBuf> {
+    let bytes = value.as_os_str().len();
+    if !credit.grow(bytes) {
+        return Err(StdErrorKind::OutOfMemory.into());
+    }
+    let mut path = PathBuf::new();
+    path.try_reserve_exact(bytes)
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
+    if path.capacity() != bytes {
+        return Err(StdErrorKind::OutOfMemory.into());
+    }
+    path.push(value);
+    Ok(path)
+}
+
 /// Exact text is admitted before its physical String is created.
-pub(in crate::network) fn text(credit: &mut ByteLease, value: &str) -> io::Result<String> {
+pub(in crate::network) fn text(credit: &mut ByteLease, value: &str) -> StdResult<String> {
     if !credit.grow(value.len()) {
-        return Err(io::ErrorKind::OutOfMemory.into());
+        return Err(StdErrorKind::OutOfMemory.into());
     }
     let mut result = String::new();
     result
         .try_reserve_exact(value.len())
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
     if result.capacity() != value.len() {
-        return Err(io::ErrorKind::OutOfMemory.into());
+        return Err(StdErrorKind::OutOfMemory.into());
     }
     result.push_str(value);
     Ok(result)
@@ -46,28 +74,28 @@ pub(in crate::network) fn text(credit: &mut ByteLease, value: &str) -> io::Resul
 /// Native Display is counted without building an intermediate String.
 pub(in crate::network) fn formatted(
     credit: &mut ByteLease,
-    value: fmt::Arguments<'_>,
-) -> io::Result<String> {
+    value: Arguments<'_>,
+) -> StdResult<String> {
     struct Count(usize);
-    impl fmt::Write for Count {
-        fn write_str(&mut self, value: &str) -> fmt::Result {
+    impl Write for Count {
+        fn write_str(&mut self, value: &str) -> FmtResult {
             self.0 = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
             Ok(())
         }
     }
     let mut count = Count(0);
-    fmt::write(&mut count, value).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    fmt::write(&mut count, value).map_err(|_| StdErrorKind::OutOfMemory)?;
     if !credit.grow(count.0) {
-        return Err(io::ErrorKind::OutOfMemory.into());
+        return Err(StdErrorKind::OutOfMemory.into());
     }
     let mut result = String::new();
     result
         .try_reserve_exact(count.0)
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
     if result.capacity() != count.0 {
-        return Err(io::ErrorKind::OutOfMemory.into());
+        return Err(StdErrorKind::OutOfMemory.into());
     }
-    fmt::write(&mut result, value).map_err(|_| io::ErrorKind::InvalidData)?;
+    fmt::write(&mut result, value).map_err(|_| StdErrorKind::InvalidData)?;
     Ok(result)
 }
 
@@ -88,7 +116,7 @@ impl Ipv4Fingerprint {
         method: &str,
         address: Option<(IpAddr, u8)>,
         gateway: Option<&str>,
-    ) -> io::Result<BackingOwner<Self, ByteLease>> {
+    ) -> StdResult<BackingOwner<Self, ByteLease>> {
         let mut credit = ByteLease::new(original.clone());
         let method = text(&mut credit, method)?;
         let (address, prefix) = match address {
@@ -125,68 +153,65 @@ impl SavedConnections {
         }
     }
 
-    pub(super) fn reserve_row(&mut self) -> io::Result<()> {
+    pub(super) fn reserve_row(&mut self) -> StdResult<()> {
         if self.values.len() == self.values.capacity() {
             let next = self
                 .values
                 .capacity()
                 .checked_mul(2)
-                .ok_or(io::ErrorKind::OutOfMemory)?
+                .ok_or(StdErrorKind::OutOfMemory)?
                 .max(4);
             self.values.try_grow_capacity(self.fields.budget(), next)?;
         }
         Ok(())
     }
 
-    pub(in crate::network) fn text(&mut self, value: &str) -> io::Result<String> {
+    pub(in crate::network) fn text(&mut self, value: &str) -> StdResult<String> {
         text(&mut self.fields, value)
     }
 
-    pub(in crate::network) fn formatted(
-        &mut self,
-        value: fmt::Arguments<'_>,
-    ) -> io::Result<String> {
+    pub(in crate::network) fn formatted(&mut self, value: Arguments<'_>) -> StdResult<String> {
         formatted(&mut self.fields, value)
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn lossy(&mut self, bytes: &[u8]) -> io::Result<String> {
+    pub(super) fn lossy(&mut self, bytes: &[u8]) -> StdResult<String> {
         self.formatted(format_args!("{}", SsidBytes(bytes)))
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    pub(super) fn addresses(&mut self, values: &[IpAddr]) -> io::Result<Vec<IpAddr>> {
+    pub(super) fn addresses(&mut self, values: &[IpAddr]) -> StdResult<Vec<IpAddr>> {
         let bytes = Layout::array::<IpAddr>(values.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .map_err(|_| StdErrorKind::OutOfMemory)?
             .size();
         if !self.fields.grow(bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut result = Vec::new();
         result
             .try_reserve_exact(values.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if result.capacity() != values.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         result.extend_from_slice(values);
         Ok(result)
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    pub(super) fn domains(&mut self, values: &[String]) -> io::Result<Vec<String>> {
+    pub(super) fn domains(&mut self, values: &[String]) -> StdResult<Vec<String>> {
         let bytes = Layout::array::<String>(values.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .map_err(|_| StdErrorKind::OutOfMemory)?
             .size();
         if !self.fields.grow(bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut result = Vec::new();
         result
             .try_reserve_exact(values.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if result.capacity() != values.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         for value in values {
             result.push(self.text(value)?);
@@ -195,7 +220,7 @@ impl SavedConnections {
     }
 
     #[cfg(any(test, target_os = "macos"))]
-    pub(super) fn ipv4(&mut self, value: &Ipv4Config) -> io::Result<IpConfig> {
+    pub(super) fn ipv4(&mut self, value: &Ipv4Config) -> StdResult<IpConfig> {
         match value.method {
             IpMethod::Static if value.addresses.is_empty() => Ok(IpConfig::Dhcp {
                 dns: None,
@@ -233,7 +258,7 @@ impl SavedConnections {
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn native_ssid(&mut self, values: &zbus::Array<'_>) -> io::Result<String> {
+    pub(super) fn native_ssid(&mut self, values: &Array<'_>) -> StdResult<String> {
         let mut bytes = Buffer::try_with_capacity(self.fields.budget(), values.len())?;
         for value in values
             .iter()
@@ -245,30 +270,30 @@ impl SavedConnections {
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn native_dns(&mut self, values: &zbus::Array<'_>) -> io::Result<Vec<IpAddr>> {
+    pub(super) fn native_dns(&mut self, values: &Array<'_>) -> StdResult<Vec<IpAddr>> {
         let count = values
             .iter()
             .filter(|value| value.downcast_ref::<u32>().is_ok())
             .count();
         let bytes = Layout::array::<IpAddr>(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .map_err(|_| StdErrorKind::OutOfMemory)?
             .size();
         if !self.fields.grow(bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut result = Vec::new();
         result
             .try_reserve_exact(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if result.capacity() != count {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         for value in values
             .iter()
             .filter_map(|value| value.downcast_ref::<u32>().ok())
         {
             // Preserve the original NM settings interpretation exactly on every endian host.
-            result.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_ne_bytes(
+            result.push(IpAddr::V4(Ipv4Addr::from(u32::from_ne_bytes(
                 value.to_ne_bytes(),
             ))));
         }
@@ -276,23 +301,23 @@ impl SavedConnections {
     }
 
     #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn native_domains(&mut self, values: &zbus::Array<'_>) -> io::Result<Vec<String>> {
+    pub(super) fn native_domains(&mut self, values: &Array<'_>) -> StdResult<Vec<String>> {
         let count = values
             .iter()
             .filter(|value| value.downcast_ref::<&str>().is_ok())
             .count();
         let bytes = Layout::array::<String>(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .map_err(|_| StdErrorKind::OutOfMemory)?
             .size();
         if !self.fields.grow(bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut result = Vec::new();
         result
             .try_reserve_exact(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if result.capacity() != count {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         for value in values
             .iter()
@@ -312,11 +337,11 @@ impl SavedConnections {
         });
     }
 
-    pub(super) fn push(&mut self, value: SavedWifiConnection) -> io::Result<()> {
+    pub(super) fn push(&mut self, value: SavedWifiConnection) -> StdResult<()> {
         self.values.try_push_with(move || value)
     }
 
-    pub(super) fn finish(self, receiving: &DataLease) -> io::Result<Vec<SavedWifiConnection>> {
+    pub(super) fn finish(self, receiving: &DataLease) -> StdResult<Vec<SavedWifiConnection>> {
         let values = self.values.transfer(receiving)?;
         BackingOwner::new(values, self.fields).transfer(receiving)
     }
@@ -325,14 +350,19 @@ impl SavedConnections {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use ::zbus::Array;
     use ng_gateway_domain::domain::network::{Ipv4AddressInfo, WifiSecurity};
+    use std::{
+        error::Error as StdError,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+        net::Ipv4Addr,
+    };
 
     #[test]
-    fn fingerprint_has_independent_exact_data_lifetime_and_same_domain_recovery() -> io::Result<()>
-    {
+    fn fingerprint_has_independent_exact_data_lifetime_and_same_domain_recovery() -> StdResult<()> {
         let original = ByteBudget::try_new(4096)?;
         let before = original.used_bytes();
-        let address = "192.0.2.17".parse().map_err(io::Error::other)?;
+        let address = "192.0.2.17".parse().map_err(IoError::other)?;
         let value =
             Ipv4Fingerprint::receive(&original, "manual", Some((address, 24)), Some("192.0.2.1"))?;
         assert_eq!(value.address.as_deref(), Some("192.0.2.17"));
@@ -344,7 +374,7 @@ mod native_input_tests {
         for spare in [0, 7] {
             let pressure = original
                 .reserve(original.limit() - before - spare)
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let used = original.used_bytes();
             assert!(Ipv4Fingerprint::receive(
                 &original,
@@ -364,7 +394,7 @@ mod native_input_tests {
     }
 
     #[test]
-    fn saved_rows_transfer_actual_array_and_text_receipts_to_final_receiver() -> io::Result<()> {
+    fn saved_rows_transfer_actual_array_and_text_receipts_to_final_receiver() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let receiver = DataLease::from(ByteLease::new(original.clone()));
@@ -411,12 +441,12 @@ mod native_input_tests {
     }
 
     #[test]
-    fn saved_row_refusal_does_not_publish_or_lose_partial_receiving_credit() -> io::Result<()> {
+    fn saved_row_refusal_does_not_publish_or_lose_partial_receiving_credit() -> StdResult<()> {
         let original = ByteBudget::try_new(8192)?;
         let before = original.used_bytes();
         let pressure = original
             .reserve(original.limit() - before)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let used = original.used_bytes();
         let mut values = SavedConnections::new(&original);
         assert!(values.reserve_row().is_err());
@@ -433,24 +463,24 @@ mod native_input_tests {
     }
 
     #[test]
-    fn networkmanager_settings_keep_values() -> Result<(), Box<dyn std::error::Error>> {
+    fn networkmanager_settings_keep_values() -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let mut result = SavedConnections::new(&original);
-        let bytes = zbus::Array::from(vec![0x61u8, 0xff, 0x62]);
+        let bytes = Array::from(vec![0x61u8, 0xff, 0x62]);
         assert_eq!(
             result.native_ssid(&bytes)?,
             String::from_utf8_lossy(&[0x61, 0xff, 0x62])
         );
-        let dns = zbus::Array::from(vec![0x01020304u32, 0x08080808]);
+        let dns = Array::from(vec![0x01020304u32, 0x08080808]);
         assert_eq!(
             result.native_dns(&dns)?,
             vec![
-                IpAddr::V4(std::net::Ipv4Addr::from(0x01020304u32)),
-                IpAddr::V4(std::net::Ipv4Addr::from(0x08080808u32))
+                IpAddr::V4(Ipv4Addr::from(0x01020304u32)),
+                IpAddr::V4(Ipv4Addr::from(0x08080808u32))
             ]
         );
-        let domains = zbus::Array::from(vec!["corp.local", "office 字"]);
+        let domains = Array::from(vec!["corp.local", "office 字"]);
         assert_eq!(
             result.native_domains(&domains)?,
             vec!["corp.local", "office 字"]
@@ -462,7 +492,7 @@ mod native_input_tests {
 
     #[test]
     fn mac_static_without_address_and_disabled_keep_original_default_fields(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let mut result = SavedConnections::new(&original);
         let mut value = Ipv4Config {
@@ -494,7 +524,7 @@ mod native_input_tests {
     }
 
     #[test]
-    fn foreign_receiver_refuses_buffer_transfer_without_losing_original_credit() -> io::Result<()> {
+    fn foreign_receiver_refuses_buffer_transfer_without_losing_original_credit() -> StdResult<()> {
         let original = ByteBudget::try_new(4096)?;
         let foreign = ByteBudget::try_new(4096)?;
         let before = original.used_bytes();
@@ -502,7 +532,7 @@ mod native_input_tests {
         let buffer = Buffer::try_new(&original, 4, |index| index as u64)?;
         assert!(buffer
             .transfer(&receiving)
-            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+            .is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
         assert_eq!(original.used_bytes(), before);
         assert_eq!(receiving.bytes(), 0);
         Ok(())

@@ -1,13 +1,14 @@
 use super::*;
+use crate::{ffi::owned::Prepared, northward::PluginConfig};
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tokio::{runtime::Builder, sync::oneshot};
+use tokio::{runtime::Builder, sync::oneshot, task, time};
 
 #[derive(Default)]
 struct Host {
@@ -78,14 +79,14 @@ fn request(input: &Host, receiver: &Host) -> NgOperationRequest {
 }
 
 #[test]
-fn cancellation_keeps_original_generation() -> io::Result<()> {
+fn cancellation_keeps_original_generation() -> StdResult<()> {
     let original = ByteBudget::try_new(16 * 1024)?;
     let baseline = original.used_bytes();
     let input = Host::default();
     let receiver = Host::default();
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    let called = std::sync::Arc::new(AtomicBool::new(false));
-    let observe = std::sync::Arc::clone(&called);
+    let called = Arc::new(AtomicBool::new(false));
+    let observe = Arc::clone(&called);
     let mut handle = ptr::null_mut();
     // SAFETY: Both original contexts and the output remain live through this call.
     let code = unsafe {
@@ -109,7 +110,7 @@ fn cancellation_keeps_original_generation() -> io::Result<()> {
     // SAFETY: The original issued handle is not released while either call borrows it.
     assert_eq!(unsafe { cancel(handle, stale) }, NG_STATUS_RESOURCE_RETIRED);
     assert_eq!(unsafe { cancel(handle, KEY) }, NG_STATUS_OK);
-    runtime.block_on(async { tokio::task::yield_now().await });
+    runtime.block_on(async { task::yield_now().await });
     assert!(!called.load(Ordering::Acquire));
     assert_eq!(receiver.status.load(Ordering::Acquire), NG_STATUS_CANCELLED);
     assert_eq!(receiver.finishes.load(Ordering::Acquire), 1);
@@ -122,7 +123,7 @@ fn cancellation_keeps_original_generation() -> io::Result<()> {
 }
 
 #[test]
-fn released_handle_preserves_input_until_terminal() -> io::Result<()> {
+fn released_handle_preserves_input_until_terminal() -> StdResult<()> {
     let original = ByteBudget::try_new(16 * 1024)?;
     let baseline = original.used_bytes();
     let input = Host::default();
@@ -153,7 +154,7 @@ fn released_handle_preserves_input_until_terminal() -> io::Result<()> {
         )
     };
     assert_eq!(code, NG_STATUS_OK);
-    runtime.block_on(observed).map_err(io::Error::other)?;
+    runtime.block_on(observed).map_err(IoError::other)?;
     assert_eq!(input.live.load(Ordering::Acquire), 1);
     assert_eq!(receiver.live.load(Ordering::Acquire), 1);
     assert_eq!(receiver.finishes.load(Ordering::Acquire), 0);
@@ -162,11 +163,11 @@ fn released_handle_preserves_input_until_terminal() -> io::Result<()> {
     assert!(original.used_bytes() > baseline);
     finish
         .send(())
-        .map_err(|()| io::Error::other("worker left before terminal"))?;
+        .map_err(|()| IoError::other("worker left before terminal"))?;
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        time::timeout(Duration::from_secs(5), async {
             while receiver.live.load(Ordering::Acquire) != 0 {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await
@@ -179,7 +180,7 @@ fn released_handle_preserves_input_until_terminal() -> io::Result<()> {
 }
 
 #[test]
-fn refused_dispatch_retires_partial_retention() -> io::Result<()> {
+fn refused_dispatch_retires_partial_retention() -> StdResult<()> {
     let original = ByteBudget::try_new(16 * 1024)?;
     let baseline = original.used_bytes();
     let input = Host::default();
@@ -200,7 +201,7 @@ fn refused_dispatch_retires_partial_retention() -> io::Result<()> {
     };
     let pressure = original
         .reserve(original.limit() - baseline)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
     let mut handle = ptr::null_mut();
     assert_eq!(submit(&mut handle), NG_STATUS_RESOURCE_LIMIT);
     assert!(handle.is_null());
@@ -221,7 +222,7 @@ fn refused_dispatch_retires_partial_retention() -> io::Result<()> {
 #[derive(Debug)]
 struct ObservedConfig(Arc<AtomicUsize>);
 
-impl crate::northward::PluginConfig for ObservedConfig {}
+impl PluginConfig for ObservedConfig {}
 
 impl Drop for ObservedConfig {
     fn drop(&mut self) {
@@ -230,7 +231,7 @@ impl Drop for ObservedConfig {
 }
 
 #[test]
-fn refused_result_releases_original_object() -> io::Result<()> {
+fn refused_result_releases_original_object() -> StdResult<()> {
     let original = ByteBudget::try_new(16 * 1024)?;
     let baseline = original.used_bytes();
     let input = Host::default();
@@ -249,7 +250,7 @@ fn refused_result_releases_original_object() -> io::Result<()> {
             &mut handle,
             AcknowledgementMode::Direct,
             move |_, _| async move {
-                match owned::Prepared::new(&budget) {
+                match Prepared::new(&budget) {
                     Ok(storage) => Reply::offered(OfferedObject::plugin(
                         storage,
                         Arc::new(ObservedConfig(observe)),
@@ -261,7 +262,7 @@ fn refused_result_releases_original_object() -> io::Result<()> {
     };
     assert_eq!(code, NG_STATUS_OK);
     receiver.retired.store(true, Ordering::Release);
-    runtime.block_on(async { tokio::task::yield_now().await });
+    runtime.block_on(async { task::yield_now().await });
     assert_eq!(receiver.status.load(Ordering::Acquire), NG_STATUS_OK);
     assert_eq!(receiver.finishes.load(Ordering::Acquire), 1);
     assert_eq!(dropped.load(Ordering::Acquire), 1);

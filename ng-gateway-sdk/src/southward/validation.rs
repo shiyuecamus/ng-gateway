@@ -1,18 +1,21 @@
 use crate::{
     admission::{ByteLease, DataLease},
-    allocation::BackingOwner,
+    allocation::{BackingOwner, Shared},
     error::{DriverError, DriverResult},
     ingress::scalar::JsonScalar,
     southward::RuntimeParameter,
 };
+use serde::Serialize;
+use serde_json::Value;
 
 use ng_gateway_models::value::{data_type::DataType, NGValue};
 use std::{
     alloc::Layout,
     any,
     collections::HashSet,
-    fmt,
-    io::{self, Write},
+    fmt::{Arguments, Debug, Display, Formatter, Result as FmtResult},
+    io::{Error as IoError, Result as StdResult, Write},
+    mem,
     ops::Deref,
     sync::Arc,
 };
@@ -26,8 +29,8 @@ pub struct ResolvedActionInputs<Credit = ByteLease> {
     backing: Credit,
 }
 
-impl<Credit> fmt::Debug for ResolvedActionInputs<Credit> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<Credit> Debug for ResolvedActionInputs<Credit> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("ResolvedActionInputs")
             .field("parameters", &self.parameters.len())
             .finish()
@@ -55,7 +58,7 @@ impl<Credit> ResolvedActionInputs<Credit> {
             return Err(DriverError::DataAdmission);
         }
         for ((_, logical), wire) in self.parameters.iter_mut().zip(wire) {
-            std::mem::swap(logical, wire);
+            mem::swap(logical, wire);
         }
         Ok(self)
     }
@@ -91,13 +94,13 @@ pub trait ActionInputStorage {
         &self,
         decoder: JsonScalar<'_>,
         output: &mut Self::Credit,
-    ) -> io::Result<Option<NGValue>>;
+    ) -> StdResult<Option<NGValue>>;
     /// Admit a diagnostic directly in the final receiving receipt.
-    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String>;
+    fn format(&self, arguments: Arguments<'_>) -> StdResult<String>;
     /// Admit a temporary diagnostic through its last formatting consumer.
-    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText>;
+    fn format_staged(&self, arguments: Arguments<'_>) -> StdResult<Self::StagedText>;
     /// Transfer already-live credit into the receiving owner from this domain.
-    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()>;
+    fn merge(&self, credit: &mut Self::Credit) -> StdResult<()>;
 }
 
 impl ActionInputStorage for DataLease {
@@ -112,24 +115,24 @@ impl ActionInputStorage for DataLease {
         &self,
         decoder: JsonScalar<'_>,
         output: &mut Self::Credit,
-    ) -> io::Result<Option<NGValue>> {
+    ) -> StdResult<Option<NGValue>> {
         decoder.receive_into(self.budget(), output)
     }
 
-    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
+    fn format(&self, arguments: Arguments<'_>) -> StdResult<String> {
         DataLease::format(self, arguments)
     }
 
-    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText> {
+    fn format_staged(&self, arguments: Arguments<'_>) -> StdResult<Self::StagedText> {
         self.budget().format(arguments)
     }
 
-    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()> {
+    fn merge(&self, credit: &mut Self::Credit) -> StdResult<()> {
         DataLease::merge(self, credit)
     }
 }
 
-impl ActionInputStorage for crate::allocation::Shared<DataLease> {
+impl ActionInputStorage for Shared<DataLease> {
     type Credit = ByteLease;
     type StagedText = BackingOwner<String, ByteLease>;
 
@@ -141,27 +144,27 @@ impl ActionInputStorage for crate::allocation::Shared<DataLease> {
         &self,
         decoder: JsonScalar<'_>,
         output: &mut Self::Credit,
-    ) -> io::Result<Option<NGValue>> {
+    ) -> StdResult<Option<NGValue>> {
         (**self).receive_scalar(decoder, output)
     }
 
-    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
+    fn format(&self, arguments: Arguments<'_>) -> StdResult<String> {
         (**self).format(arguments)
     }
 
-    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText> {
+    fn format_staged(&self, arguments: Arguments<'_>) -> StdResult<Self::StagedText> {
         (**self).format_staged(arguments)
     }
 
-    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()> {
+    fn merge(&self, credit: &mut Self::Credit) -> StdResult<()> {
         (**self).merge(credit)
     }
 }
 
 /// Stream the original ordered join without constructing another temporary String.
 struct RangeErrors<'a, Text>(&'a [Text]);
-impl<Text: Deref<Target = String>> fmt::Display for RangeErrors<'_, Text> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<Text: Deref<Target = String>> Display for RangeErrors<'_, Text> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         for (index, text) in self.0.iter().enumerate() {
             if index > 0 {
                 f.write_str("; ")?;
@@ -199,7 +202,7 @@ impl ActionInputLimits {
 /// One source selected exactly once from immutable runtime metadata and input.
 struct SelectedInput<'a> {
     parameter: &'a Arc<dyn RuntimeParameter>,
-    source: &'a serde_json::Value,
+    source: &'a Value,
     expected: DataType,
 }
 
@@ -213,7 +216,7 @@ impl<'a> ActionInputs<'a> {
     /// Validate shape/defaults and complete byte/count admission before conversion.
     pub fn new(
         inputs: &'a [Arc<dyn RuntimeParameter>],
-        params: Option<&'a serde_json::Value>,
+        params: Option<&'a Value>,
         limits: ActionInputLimits,
     ) -> DriverResult<Self> {
         let total = inputs.len();
@@ -239,7 +242,7 @@ impl<'a> ActionInputs<'a> {
             budget.count_json(key)?;
             budget.add(1 + usize::from(index > 0))?;
         }
-        let object = params.and_then(serde_json::Value::as_object);
+        let object = params.and_then(Value::as_object);
         let required_keys = inputs
             .iter()
             .filter(|input| input.required())
@@ -328,7 +331,7 @@ impl<'a> ActionInputs<'a> {
                     if default { " default value" } else { "" }
                 )));
             }
-            if let serde_json::Value::String(text) = source {
+            if let Value::String(text) = source {
                 budget.count_text(text)?;
             }
             budget.count_json(source)?;
@@ -466,7 +469,7 @@ impl InputBytes {
         }
         Ok(())
     }
-    fn count_json(&mut self, value: &(impl serde::Serialize + ?Sized)) -> DriverResult<()> {
+    fn count_json(&mut self, value: &(impl Serialize + ?Sized)) -> DriverResult<()> {
         match serde_json::to_writer(&mut *self, value) {
             Ok(()) => Ok(()),
             Err(_) if self.exceeded => Err(DriverError::ResourceExhausted {
@@ -479,19 +482,19 @@ impl InputBytes {
     }
 }
 impl Write for InputBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let Some(next) = self
             .used
             .checked_add(bytes.len())
             .filter(|next| *next <= self.limit)
         else {
             self.exceeded = true;
-            return Err(io::Error::other("action resolved input byte limit"));
+            return Err(IoError::other("action resolved input byte limit"));
         };
         self.used = next;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -518,7 +521,11 @@ pub fn downcast_parameters<P: RuntimeParameter + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{admission::ByteBudget, allocation::Shared, transform::Transform};
+    use crate::{
+        admission::ByteBudget, allocation::Shared, southward::codec::ValueCodec,
+        transform::Transform,
+    };
+    use std::ptr;
 
     use ng_gateway_models::value::data_type::DataType;
     use serde_json::{json, Value};
@@ -750,7 +757,7 @@ mod tests {
         configured.default_value = Some(json!("\0"));
         let inputs: Vec<Arc<dyn RuntimeParameter>> = vec![Arc::new(configured)];
         let admitted = ActionInputs::new(&inputs, None, ActionInputLimits::new(1, 21)?)?;
-        assert!(std::ptr::eq(
+        assert!(ptr::eq(
             admitted.selected[0].source,
             inputs[0].default_value().expect("configured default")
         ));
@@ -873,12 +880,12 @@ mod tests {
         let source = json!(100.0);
         let logical = ActionInputs::new(&inputs, Some(&source), ActionInputLimits::new(1, 65536)?)?
             .resolve(receiving)?;
-        let transform = crate::transform::Transform {
+        let transform = Transform {
             transform_scale: Some(2.0),
             transform_offset: Some(3.0),
             ..Default::default()
         };
-        let wire = crate::southward::codec::ValueCodec::logical_to_wire_value(
+        let wire = ValueCodec::logical_to_wire_value(
             &logical[0].1,
             DataType::Float64,
             DataType::Float64,

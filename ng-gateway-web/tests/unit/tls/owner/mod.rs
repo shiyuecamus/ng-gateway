@@ -1,8 +1,23 @@
 use super::*;
+use crate::tls::{
+    crypto::{Compiled, ManagedState},
+    store::Store,
+};
+use ::tempfile::TempDir;
+use ng_gateway_domain::domain::resource_quota::web_tls::WebTlsQuotaPolicy;
+use ng_gateway_runtime::execution::ProcessMemory;
 use std::{
     error::Error as StdError,
-    sync::atomic::{AtomicBool, Ordering},
+    panic as std_panic,
+    path::Path,
+    result::Result as GenericResult,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar,
+    },
+    thread,
 };
+use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
 #[path = "native_peer/mod.rs"]
@@ -17,8 +32,8 @@ pub(super) enum RenewalOutcome {
     Failed,
 }
 
-impl From<&Result<Option<crypto::Compiled>>> for RenewalOutcome {
-    fn from(result: &Result<Option<crypto::Compiled>>) -> Self {
+impl From<&Result<Option<Compiled>>> for RenewalOutcome {
+    fn from(result: &Result<Option<Compiled>>) -> Self {
         match result {
             Ok(Some(_)) => Self::Candidate,
             Ok(None) => Self::Unchanged,
@@ -28,17 +43,10 @@ impl From<&Result<Option<crypto::Compiled>>> for RenewalOutcome {
     }
 }
 
-/// A fixture-owned pause after the real renewal worker has returned.
-pub(super) struct RenewalPause {
-    pub(super) candidate_only: bool,
-    pub(super) reached: tokio::sync::oneshot::Sender<(Instant, RenewalOutcome)>,
-    pub(super) resume: tokio::sync::oneshot::Receiver<()>,
-}
-
 pub(super) struct NativeGate {
     entered: AtomicBool,
     open: StdMutex<bool>,
-    changed: std::sync::Condvar,
+    changed: Condvar,
 }
 impl NativeGate {
     pub(super) fn wait(&self) -> Result<()> {
@@ -64,6 +72,14 @@ impl NativeGate {
         Ok(())
     }
 }
+fn attach_native_gate(control: &Control, gate: &Arc<NativeGate>) -> Result<()> {
+    let gate = Arc::clone(gate);
+    control
+        .before_native
+        .set(Arc::new(move || gate.wait()))
+        .map_err(|_| Error::Invalid("TLS native checkpoint already attached"))
+}
+
 /// Release an artificial native hold even when a fixture assertion unwinds.
 struct NativeGateRelease<'a>(&'a NativeGate);
 
@@ -80,27 +96,26 @@ impl Drop for NativeGateRelease<'_> {
 
 /// Fixture unwind must retire the actual blocked worker before runtime teardown.
 #[test]
-fn native_gate_unwind_releases_the_actual_blocked_worker(
-) -> std::result::Result<(), Box<dyn StdError>> {
+fn native_gate_unwind_releases_the_actual_blocked_worker() -> GenericResult<(), Box<dyn StdError>> {
     let gate = Arc::new(NativeGate {
         entered: AtomicBool::new(false),
         open: StdMutex::new(false),
-        changed: std::sync::Condvar::new(),
+        changed: Condvar::new(),
     });
     let child_gate = Arc::clone(&gate);
-    let worker = std::thread::spawn(move || child_gate.wait());
+    let worker = thread::spawn(move || child_gate.wait());
     let entered_deadline = Instant::now() + Duration::from_secs(5);
     while !gate.entered.load(Ordering::Acquire) && Instant::now() < entered_deadline {
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
     let entered = gate.entered.load(Ordering::Acquire);
-    let unwound = std::panic::catch_unwind(|| {
+    let unwound = std_panic::catch_unwind(|| {
         let _release = NativeGateRelease(&gate);
         panic!("intentional fixture assertion unwind");
     });
     let retired_deadline = Instant::now() + Duration::from_secs(5);
     while !worker.is_finished() && Instant::now() < retired_deadline {
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
     let retired_after_unwind = worker.is_finished();
     // Explicit fallback keeps a broken guard regression bounded before joining.
@@ -117,7 +132,7 @@ fn native_gate_unwind_releases_the_actual_blocked_worker(
     Ok(())
 }
 
-fn setup() -> std::result::Result<(tempfile::TempDir, WebTls, StartupContext), Box<dyn StdError>> {
+fn setup() -> GenericResult<(TempDir, WebTls, StartupContext), Box<dyn StdError>> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().canonicalize()?.join("pki");
     let p: WebTls = serde_json::from_value(
@@ -133,17 +148,22 @@ fn setup() -> std::result::Result<(tempfile::TempDir, WebTls, StartupContext), B
 
 #[tokio::test]
 async fn actual_preparation_retains_the_store_lock_until_real_retirement(
-) -> std::result::Result<(), Box<dyn StdError>> {
+) -> GenericResult<(), Box<dyn StdError>> {
     let (_temp, p, startup) = setup()?;
-    let owner = TlsOwner::new(&p, &startup)?.ok_or("missing owner")?;
+    let owner = TlsOwner::new(
+        &p,
+        &startup,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("missing owner")?;
     let config = owner.prepare().await?;
     let WebTls::Managed(policy) = &p else {
         return Err("managed".into());
     };
     let ctx = owner.control.context(startup.deadline);
     assert!(matches!(
-        store::Store::open(
-            std::path::Path::new(&policy.store),
+        Store::open(
+            Path::new(&policy.store),
             policy.pem_limits.max_encoded_bytes,
             &ctx
         ),
@@ -156,8 +176,8 @@ async fn actual_preparation_retains_the_store_lock_until_real_retirement(
         cancel: Cancellation::from(CancellationToken::new()),
         process: startup.cancellation.clone(),
     };
-    let _reopened = store::Store::open(
-        std::path::Path::new(&policy.store),
+    let _reopened = Store::open(
+        Path::new(&policy.store),
         policy.pem_limits.max_encoded_bytes,
         &live,
     )?;
@@ -167,21 +187,28 @@ async fn actual_preparation_retains_the_store_lock_until_real_retirement(
 
 #[tokio::test]
 async fn lost_prepare_and_stop_waiters_do_not_release_the_actual_blocking_work(
-) -> std::result::Result<(), Box<dyn StdError>> {
+) -> GenericResult<(), Box<dyn StdError>> {
     let (_temp, p, startup) = setup()?;
-    let owner = Arc::new(TlsOwner::new(&p, &startup)?.ok_or("owner")?);
+    let owner = Arc::new(
+        TlsOwner::new(
+            &p,
+            &startup,
+            &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+        )?
+        .ok_or("owner")?,
+    );
     let gate = Arc::new(NativeGate {
         entered: AtomicBool::new(false),
         open: StdMutex::new(false),
-        changed: std::sync::Condvar::new(),
+        changed: Condvar::new(),
     });
     let _release = NativeGateRelease(&gate);
-    *owner.control.native_gate.lock().map_err(|_| "gate")? = Some(Arc::clone(&gate));
+    attach_native_gate(&owner.control, &gate)?;
     let waiter = Arc::clone(&owner);
     let waiter = tokio::spawn(async move { waiter.prepare().await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         while !gate.entered.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -191,17 +218,15 @@ async fn lost_prepare_and_stop_waiters_do_not_release_the_actual_blocking_work(
     assert_eq!(
         owner.control.retained.used_bytes(),
         owner.control.work_limits.identity_bytes
-            + ByteBudget::control_bytes().expect("root layout")
+            + ByteBudget::category_control_bytes().expect("category layout")
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), owner.stop())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(10), owner.stop())
+        .await
+        .is_err());
     assert_eq!(
         owner.control.retained.used_bytes(),
         owner.control.work_limits.identity_bytes
-            + ByteBudget::control_bytes().expect("root layout")
+            + ByteBudget::category_control_bytes().expect("category layout")
     );
     gate.release()?;
     let first = owner
@@ -215,7 +240,7 @@ async fn lost_prepare_and_stop_waiters_do_not_release_the_actual_blocking_work(
     assert_eq!(first.to_string(), repeated.to_string());
     assert_eq!(
         owner.control.retained.used_bytes(),
-        ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::category_control_bytes().expect("category layout")
     );
     assert!(!startup.cancellation.is_cancelled());
     Ok(())
@@ -223,12 +248,17 @@ async fn lost_prepare_and_stop_waiters_do_not_release_the_actual_blocking_work(
 
 #[tokio::test]
 async fn last_server_configuration_owner_keeps_the_original_retained_credit(
-) -> std::result::Result<(), Box<dyn StdError>> {
+) -> GenericResult<(), Box<dyn StdError>> {
     let (_temp, p, startup) = setup()?;
-    let owner = TlsOwner::new(&p, &startup)?.ok_or("owner")?;
+    let owner = TlsOwner::new(
+        &p,
+        &startup,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("owner")?;
     let config = owner.prepare().await?;
     let observation = owner.quota_source();
-    let policy = ng_gateway_domain::domain::resource_quota::web_tls::WebTlsQuotaPolicy::from(&p);
+    let policy = WebTlsQuotaPolicy::from(&p);
     let sample = observation.sample_tls().ok_or("published TLS quotas")?;
     assert!(sample.has_policy(&policy));
     assert!(sample.pem.accepting && sample.work.accepting);
@@ -238,7 +268,7 @@ async fn last_server_configuration_owner_keeps_the_original_retained_credit(
     let budget = owner.control.retained.clone();
     let charged = budget.used_bytes();
     assert_eq!(sample.work.retained_backing.used.0, charged as u64);
-    assert!(charged > ByteBudget::control_bytes().expect("root layout"));
+    assert!(charged > ByteBudget::category_control_bytes().expect("category layout"));
     owner.stop().await?;
     drop(owner);
     assert!(
@@ -252,14 +282,14 @@ async fn last_server_configuration_owner_keeps_the_original_retained_credit(
     drop(config);
     assert_eq!(
         budget.used_bytes(),
-        ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::category_control_bytes().expect("category layout")
     );
     Ok(())
 }
 
 #[test]
 fn last_real_native_signer_holds_identity_and_signer_credit_after_key_retirement(
-) -> std::result::Result<(), Box<dyn StdError>> {
+) -> GenericResult<(), Box<dyn StdError>> {
     let (_temp, p, startup) = setup()?;
     let WebTls::Managed(mut policy) = p else {
         return Err("managed".into());
@@ -275,7 +305,7 @@ fn last_real_native_signer_holds_identity_and_signer_credit_after_key_retirement
     let budget = ByteBudget::try_new(root81.checked_add(8192 + 4096).expect("test quota total"))
         .expect("test budget admission");
     let lease = budget.reserve(8192).ok_or("identity admission")?;
-    let (_state, compiled) = crypto::ManagedState::open(&policy, &context)?;
+    let (_state, compiled) = ManagedState::open(&policy, &context)?;
     let counter_charge = shared_bytes::<TlsCounters>()?;
     let counter_budget = ByteBudget::try_new(root81 + counter_charge)?;
     let counters = Arc::new(TlsCounters::new(
@@ -315,22 +345,29 @@ fn last_real_native_signer_holds_identity_and_signer_credit_after_key_retirement
 
 #[tokio::test]
 async fn dropping_the_last_owner_cancels_but_retains_the_real_child_until_exit(
-) -> std::result::Result<(), Box<dyn StdError>> {
+) -> GenericResult<(), Box<dyn StdError>> {
     let (_temp, p, startup) = setup()?;
-    let owner = Arc::new(TlsOwner::new(&p, &startup)?.ok_or("owner")?);
+    let owner = Arc::new(
+        TlsOwner::new(
+            &p,
+            &startup,
+            &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+        )?
+        .ok_or("owner")?,
+    );
     let control = Arc::clone(&owner.control);
     let gate = Arc::new(NativeGate {
         entered: AtomicBool::new(false),
         open: StdMutex::new(false),
-        changed: std::sync::Condvar::new(),
+        changed: Condvar::new(),
     });
     let _release = NativeGateRelease(&gate);
-    *control.native_gate.lock().map_err(|_| "gate")? = Some(Arc::clone(&gate));
+    attach_native_gate(&control, &gate)?;
     let waiter = Arc::clone(&owner);
     let waiter = tokio::spawn(async move { waiter.prepare().await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         while !gate.entered.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -341,20 +378,22 @@ async fn dropping_the_last_owner_cancels_but_retains_the_real_child_until_exit(
     assert!(!startup.cancellation.is_cancelled());
     assert_eq!(
         control.retained.used_bytes(),
-        control.work_limits.identity_bytes + ByteBudget::control_bytes().expect("root layout")
+        control.work_limits.identity_bytes
+            + ByteBudget::category_control_bytes().expect("category layout")
     );
     assert!(control.work.used_bytes() >= control.work_limits.max_work_bytes);
     gate.release()?;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         loop {
             let reported = control.ready.lock().map_err(|_| "ready")?.is_some();
-            if control.retained.used_bytes() == ByteBudget::control_bytes().expect("root layout")
+            if control.retained.used_bytes()
+                == ByteBudget::category_control_bytes().expect("category layout")
                 && control.work.used_bytes() < control.work_limits.max_work_bytes
                 && reported
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         Ok::<(), Box<dyn StdError>>(())
     })
@@ -368,19 +407,26 @@ async fn dropping_the_last_owner_cancels_but_retains_the_real_child_until_exit(
 /// The configured retained ceiling includes its root and cannot gain implicit bytes.
 #[test]
 fn retained_total_ceiling_includes_root_before_identity_admission(
-) -> std::result::Result<(), Box<dyn StdError>> {
+) -> GenericResult<(), Box<dyn StdError>> {
     let (_temp, policy, startup) = setup()?;
-    let owner = TlsOwner::new(&policy, &startup)?.ok_or("missing TLS owner")?;
+    let memory = ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?;
+    let before_owner = memory.usage().0;
+    let owner = TlsOwner::new(&policy, &startup, &memory)?.ok_or("missing TLS owner")?;
     let budget = &owner.control.retained;
     assert_eq!(budget.limit(), owner.control.work_limits.max_retained_bytes);
-    let root = ByteBudget::control_bytes()?;
+    let root = ByteBudget::category_control_bytes()?;
     assert_eq!(budget.used_bytes(), root);
-    let pressure = budget
-        .reserve(budget.limit() - root)
-        .ok_or("remaining retained quota")?;
+    let parent_before_pressure = memory.usage().0;
+    assert!(parent_before_pressure >= before_owner + root);
+    let payload = budget.limit() - root;
+    let pressure = budget.reserve(payload).ok_or("remaining retained quota")?;
     assert_eq!(budget.used_bytes(), budget.limit());
+    assert_eq!(memory.usage().0, parent_before_pressure + payload);
     assert!(budget.reserve(1).is_none());
     drop(pressure);
     assert_eq!(budget.used_bytes(), root);
+    assert_eq!(memory.usage().0, parent_before_pressure);
+    drop(owner);
+    assert_eq!(memory.usage().0, before_owner);
     Ok(())
 }

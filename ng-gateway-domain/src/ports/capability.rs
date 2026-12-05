@@ -1,13 +1,16 @@
 //! Host authority and admitted lifetime for native and local observations.
 
 use crate::{
-    authentication::AuthenticatedPrincipal,
+    authentication::{AuthenticatedPrincipal, AuthorizationDecision},
     domain::{capability::CapabilityTarget, configuration::ConfigurationRevision},
     error::NGResult,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use std::sync::Arc;
+use ng_gateway_runtime::admission::{blocking::BlockingWork, future::AdmittedFuture, ByteBudget};
+use ng_gateway_sdk::capability::{Context, Reply};
+use std::{sync::Arc, time::Instant};
+use tokio_util::sync::CancellationToken;
 
 /// Server-captured ingress authority, carried without renewing the request lifetime.
 #[derive(Clone)]
@@ -15,7 +18,7 @@ pub struct Observation {
     /// Principal authenticated by the original host ingress.
     pub principal: AuthenticatedPrincipal,
     /// Monotonic arrival before authentication, repository and body waits.
-    pub received_at: std::time::Instant,
+    pub received_at: Instant,
 }
 
 /// Admission precedes body allocation and retains the same deadline through dispatch.
@@ -24,7 +27,7 @@ pub trait CapabilityInvocation: Send {
     /// Complete JSON body boundary of the registered contract.
     fn max_request_bytes(&self) -> usize;
     /// Absolute lifetime including body ingestion and native queues.
-    fn deadline(&self) -> std::time::Instant;
+    fn deadline(&self) -> Instant;
     /// Consume once; dropping this admitted intent cancels observation.
     async fn execute(self: Box<Self>, request: Bytes) -> NGResult<CapabilityResult>;
 }
@@ -34,7 +37,7 @@ pub trait CapabilityBinding: Send + Sync {
     /// Exact installed configuration captured before the first query.
     fn configuration_revision(&self) -> u64;
     /// Recheck runtime, session, deadline and every selected permission before retaining evidence.
-    async fn verify(&self) -> NGResult<crate::authentication::AuthorizationDecision>;
+    async fn verify(&self) -> NGResult<AuthorizationDecision>;
     /// Synchronous instance/session/deadline fence for a caller-owned database transaction.
     fn check_runtime(&self) -> NGResult<()>;
     /// Admit a registered operation without changing the captured instance or total deadline.
@@ -45,22 +48,20 @@ pub trait CapabilityBinding: Send + Sync {
 #[async_trait]
 pub trait ObservationPublication: Send + Sync + 'static {
     /// Original work/response admission and absolute lifetime.
-    fn context(&self) -> &ng_gateway_sdk::capability::Context;
+    fn context(&self) -> &Context;
     /// The original host domain for native jobs, parsing and HTTP output.
-    fn host_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget;
+    fn host_budget(&self) -> &ByteBudget;
     /// Synchronous runtime/session/policy/deadline fence before another publication step.
     fn check(&self) -> NGResult<()>;
     /// Refresh authorization against the actual host authority before a new consumer starts.
     async fn verify(&self) -> NGResult<()>;
     /// Wake a blocked consumer when original authority or lifetime can no longer be used.
-    fn revoked(
-        self: Arc<Self>,
-    ) -> NGResult<ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>>;
+    fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>>;
     /// Admit registration in the existing host task registry without renewing authority or lifetime.
     fn spawn_blocking(
         self: Arc<Self>,
-        work: ng_gateway_runtime::admission::blocking::BlockingWork,
-    ) -> NGResult<ng_gateway_runtime::admission::future::AdmittedFuture<'static, NGResult<()>>>;
+        work: BlockingWork,
+    ) -> NGResult<AdmittedFuture<'static, NGResult<()>>>;
 }
 
 /// Installed native observations additionally bind an actual configuration revision.
@@ -76,10 +77,7 @@ pub struct ObservationResponse {
 }
 impl ObservationResponse {
     /// Accept only the already admitted reply produced by this exact publication context.
-    pub fn new(
-        reply: ng_gateway_sdk::capability::Reply,
-        publication: Arc<dyn ObservationPublication>,
-    ) -> NGResult<Self> {
+    pub fn new(reply: Reply, publication: Arc<dyn ObservationPublication>) -> NGResult<Self> {
         publication.check()?;
         let reply = publication.context().retain(reply)?;
         let payload = Bytes::from_owner(PublishedBacking {
@@ -119,10 +117,7 @@ pub struct CapabilityResult {
 }
 impl CapabilityResult {
     /// Capture native identity before handing the admitted output to its common consumer owner.
-    pub fn new(
-        reply: ng_gateway_sdk::capability::Reply,
-        publication: Arc<dyn CapabilityPublication>,
-    ) -> NGResult<Self> {
+    pub fn new(reply: Reply, publication: Arc<dyn CapabilityPublication>) -> NGResult<Self> {
         let configuration_revision = publication.configuration_revision();
         Ok(Self {
             configuration_revision,
@@ -175,9 +170,9 @@ pub trait Capabilities: Send + Sync + 'static {
         capability_ids: Vec<String>,
         expected_revision: ConfigurationRevision,
         principal: AuthenticatedPrincipal,
-        deadline: std::time::Instant,
-        cancelled: tokio_util::sync::CancellationToken,
-    ) -> NGResult<Box<dyn CapabilityBinding>>;
+        deadline: Instant,
+        cancelled: CancellationToken,
+    ) -> NGResult<Arc<dyn CapabilityBinding>>;
     /// Admit before reading the HTTP body or allocating JSON.
     async fn admit(
         &self,

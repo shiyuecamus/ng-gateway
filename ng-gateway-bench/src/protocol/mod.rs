@@ -4,18 +4,24 @@
 //! device/point topologies, and run collection operations across different
 //! southward protocols (e.g. Modbus, OPC UA).
 
+use tokio_util::sync::CancellationToken;
 #[cfg(feature = "modbus")]
 pub mod modbus;
 #[cfg(feature = "opcua")]
 pub mod opcua;
 
 use ng_gateway_sdk::{
-    error::DriverResult,
+    admission::ByteBudget,
+    allocation::Shared,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
+    error::{DriverError, DriverResult},
+    ingress::IngressGeneration,
     southward::{Driver, RuntimeDevice, RuntimePoint},
 };
 use std::{
-    fmt::{self, Debug, Formatter},
+    fmt::{Debug, Formatter, Result as FmtResult},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// A pre-built grouping item for `collect_data`: (device, points_of_device).
@@ -33,7 +39,7 @@ pub struct ChannelRuntime {
     /// Channel index in the benchmark scenario (0-based).
     pub channel_idx: usize,
     /// The driver instance for this channel.
-    pub driver: ng_gateway_sdk::allocation::Shared<dyn Driver>,
+    pub driver: Shared<dyn Driver>,
     /// Business devices attached to this channel.
     pub devices: Vec<Arc<dyn RuntimeDevice>>,
     /// Points grouped by device id, pre-built as Arc slices for collect calls.
@@ -41,7 +47,7 @@ pub struct ChannelRuntime {
 }
 
 impl Debug for ChannelRuntime {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("ChannelRuntime")
             .field("channel_idx", &self.channel_idx)
             .field("devices", &self.devices.len())
@@ -62,24 +68,22 @@ impl ChannelRuntime {
     }
 
     /// Perform one collection cycle for this channel.
-    pub async fn collect_once(
-        &self,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
-        let context = ng_gateway_sdk::collection::CollectionContext::new(
-            ng_gateway_sdk::collection::CollectionIdentity {
-                generation: ng_gateway_sdk::ingress::IngressGeneration {
+    pub async fn collect_once(&self) -> DriverResult<CollectionOutcome> {
+        let context = CollectionContext::new(
+            CollectionIdentity {
+                generation: IngressGeneration {
                     config_epoch: 1,
                     session_epoch: 1,
                 },
                 attempt: 1,
             },
-            ng_gateway_sdk::collection::plan::CollectionPlan::from_items(
+            CollectionPlan::from_items(
                 &self.points_by_device,
-                ng_gateway_sdk::admission::ByteBudget::try_new(16 * 1024 * 1024)
-                    .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
+                ByteBudget::try_new(16 * 1024 * 1024)
+                    .map_err(|_| DriverError::ServiceUnavailable)?,
             )?,
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-            tokio_util::sync::CancellationToken::new(),
+            Instant::now() + Duration::from_secs(30),
+            CancellationToken::new(),
         )?;
         self.driver
             .collect_data(&self.points_by_device, context)

@@ -14,7 +14,7 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::{Settings, DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
 };
-use std::{env, fs, io, path::Path};
+use std::{env, fs, io::ErrorKind as StdErrorKind, path::Path};
 use toml_edit::{value as toml_value, DocumentMut, Item};
 
 fn key_path_segments(key: RuntimeSettingKey) -> &'static [&'static str] {
@@ -138,7 +138,7 @@ fn read_gateway_toml_doc(path: &Path) -> NGResult<DocumentMut> {
         Ok(s) => s
             .parse::<DocumentMut>()
             .map_err(|e| NGError::from(format!("Failed to parse {DEFAULT_CONFIG_FILE_NAME}: {e}"))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DocumentMut::new()),
+        Err(e) if e.kind() == StdErrorKind::NotFound => Ok(DocumentMut::new()),
         Err(e) => Err(NGError::from(format!(
             "Failed to read {DEFAULT_CONFIG_FILE_NAME} {}: {e}",
             path.display()

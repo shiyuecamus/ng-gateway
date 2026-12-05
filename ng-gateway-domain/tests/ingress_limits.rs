@@ -1,7 +1,8 @@
 use ng_gateway_domain::settings::{Collector, Southward};
+use serde_json::Error as JsonError;
 
 #[test]
-fn reject_invalid_ingress_limits() -> Result<(), serde_json::Error> {
+fn reject_invalid_ingress_limits() -> Result<(), JsonError> {
     for value in [
         serde_json::json!({"ingress_max_sample_bytes": 0}),
         serde_json::json!({"ingress_max_sample_bytes": 2000, "ingress_max_channel_bytes": 1000}),

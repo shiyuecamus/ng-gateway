@@ -7,9 +7,12 @@ pub mod read;
 mod restoration;
 mod write_change;
 
-use crate::persistence::{
-    channel_configuration::{self, Column, Entity, Model},
-    configuration_state::ConfigurationState,
+use crate::{
+    persistence::{
+        channel_configuration::{ActiveModel, Column, Entity, Model},
+        configuration_state::ConfigurationState,
+    },
+    writer::SqliteWriter,
 };
 use chrono::Utc;
 use ng_gateway_domain::{
@@ -20,7 +23,7 @@ use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait,
     DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, UpdateMany,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use thiserror::Error;
 
 /// Explicit failure of a persisted configuration operation.
@@ -78,11 +81,12 @@ pub(crate) struct ChannelConfigurationRepository;
 
 pub(crate) struct SqliteChannelConfiguration {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl SqliteChannelConfiguration {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 }
 
@@ -151,7 +155,7 @@ impl ChannelConfigurationRepository {
         db: &C,
         channel_id: i32,
     ) -> Result<Model, ConfigurationError> {
-        let row = channel_configuration::ActiveModel {
+        let row = ActiveModel {
             channel_id: Set(channel_id),
             desired_revision: Set(1),
             applied_revision: Set(None),
@@ -347,3 +351,5 @@ async fn finish_update<C: ConnectionTrait>(
         requested: requested.into(),
     })
 }
+pub(crate) mod identifiers;
+mod projection;

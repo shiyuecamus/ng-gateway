@@ -9,10 +9,11 @@ mod tests {
         namespaces::NamespaceMap, numeric_range::NumericRange, AttributeId, ByteString, DateTime,
         NodeClass, ObjectTypeId, QualifiedName, Variant,
     };
+    use std::error::Error as StdError;
 
     #[test]
-    fn actual_generated_qualified_fields_select_exact_namespaces(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn actual_generated_qualified_fields_select_exact_namespaces() -> Result<(), Box<dyn StdError>>
+    {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))

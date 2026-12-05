@@ -17,7 +17,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time};
 use uuid::Uuid;
 
 // Concurrent API clients and scrapes share one bounded SQLite observation.
@@ -136,7 +136,7 @@ impl SessionQuota {
             sample: None,
         });
         let sampled_at = Utc::now();
-        let counted = tokio::time::timeout(
+        let counted = time::timeout(
             SAMPLE_DEADLINE,
             store.active_session_count(sampled_at.timestamp()),
         )

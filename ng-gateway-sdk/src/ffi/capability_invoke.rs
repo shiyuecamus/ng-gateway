@@ -23,6 +23,7 @@ use crate::{
     allocation::Shared,
     capability::{Context, Definition, Reply as ObservedReply},
     error::{DriverError, NorthwardError},
+    ffi::owned::Prepared,
 };
 
 use bytes::Bytes;
@@ -180,7 +181,7 @@ pub unsafe extern "C" fn start(
             Ok(response) => response,
             Err(error) => return capability_status(error),
         };
-        let Ok(storage) = owned::Prepared::<ObservedReply>::new(&original) else {
+        let Ok(storage) = Prepared::<ObservedReply>::new(&original) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
         let binding = target.binding().clone();

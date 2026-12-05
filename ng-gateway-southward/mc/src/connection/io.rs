@@ -8,12 +8,20 @@ use arc_swap::ArcSwapOption;
 use bytes::BytesMut;
 use chrono::Utc;
 use ng_proto_mc::{frame::Boundary, transaction::Association};
-use std::{io, sync::Arc, time::Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::JoinHandle,
+    time,
+};
 
 impl ConnectionTask {
     /// Spawn the sole actual I/O owner; the supervised attempt retains and joins this handle.
-    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
+    pub fn spawn(self) -> JoinHandle<()> {
         tokio::spawn(self.run())
     }
 
@@ -83,20 +91,20 @@ impl ConnectionTask {
                     while written < bound.bytes.len() {
                         let count = stream.write(&bound.bytes[written..]).await?;
                         if count == 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
+                            return Err(IoError::new(
+                                StdErrorKind::WriteZero,
                                 "MC send made no progress",
                             ));
                         }
                         written += count;
                     }
                     stream.flush().await?;
-                    Ok::<_, io::Error>(())
+                    Ok::<_, IoError>(())
                 };
-                tokio::time::timeout_at(send_deadline.into(), send)
+                time::timeout_at(send_deadline.into(), send)
                     .await
                     .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "MC original send budget elapsed")
+                        IoError::new(StdErrorKind::TimedOut, "MC original send budget elapsed")
                     })??;
                 association.sent(Instant::now()).map_err(native_io)?;
                 budget.store(None);
@@ -119,7 +127,7 @@ impl ConnectionTask {
                                 let status = reply.status;
                                 let payload_start = input.len() - reply.payload.len();
                                 let payload = input.freeze().slice(payload_start..);
-                                return Ok::<_, io::Error>(Reply {
+                                return Ok::<_, IoError>(Reply {
                                     status,
                                     payload,
                                     received_at: Utc::now(),
@@ -128,22 +136,19 @@ impl ConnectionTask {
                         }
                     }
                 };
-                tokio::time::timeout_at(receive_deadline.into(), receive)
+                time::timeout_at(receive_deadline.into(), receive)
                     .await
                     .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "MC original receive budget elapsed",
-                        )
+                        IoError::new(StdErrorKind::TimedOut, "MC original receive budget elapsed")
                     })?
             };
             let result = tokio::select! {
                 biased;
-                _ = self.session.cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "MC association cancelled")),
-                _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "MC original request cancelled")),
-                result = tokio::time::timeout_at(deadline.into(), exchange) => match result {
+                _ = self.session.cancel.cancelled() => Err(IoError::new(StdErrorKind::Interrupted, "MC association cancelled")),
+                _ = cancel.cancelled() => Err(IoError::new(StdErrorKind::Interrupted, "MC original request cancelled")),
+                result = time::timeout_at(deadline.into(), exchange) => match result {
                     Ok(result) => result,
-                    Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "MC original operation deadline elapsed")),
+                    Err(_) => Err(IoError::new(StdErrorKind::TimedOut, "MC original operation deadline elapsed")),
                 },
             };
             budget.store(None);

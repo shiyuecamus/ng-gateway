@@ -20,6 +20,7 @@ use ng_gateway_runtime::{
     allocation::{Buffer, Shared},
 };
 use sea_orm::{DbErr, QueryResult};
+use serde::de::value::Error as ValueError;
 use std::alloc::Layout;
 use uuid::Uuid;
 
@@ -271,7 +272,7 @@ impl<'a> Receiving<'a> {
             .ok_or(ControlError::ReceivingCapacity)
     }
 
-    fn enum_error(&self, error: serde::de::value::Error) -> ControlError {
+    fn enum_error(&self, error: ValueError) -> ControlError {
         match self.receiving.format(format_args!("{error}")) {
             Ok(text) => ControlError::Database(DbErr::Type(text)),
             Err(_) => ControlError::ReceivingCapacity,

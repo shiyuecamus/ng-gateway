@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "phase": "P01",
+  "baseline_work": "P00.6",
+  "host_profile": {
+    "cargo_profile": "release",
+    "opt_level": "s",
+    "lto": "fat",
+    "codegen_units": 1,
+    "panic": "abort",
+    "strip": "symbols"
+  },
+  "comparison": {
+    "minimum_pairs": 5,
+    "execution_order": [
+      "baseline,candidate",
+      "candidate,baseline"
+    ],
+    "throughput_retained_percent_minimum": 95,
+    "historical_zero_rules_ingress_p99_ratio_percent_maximum": 105,
+    "zero_rules_ingress_p99_optimization_target_percent": 110,
+    "keep_failed_pairs": true,
+    "recompute_from": "per-run observed accepted counts, window durations and latency samples",
+    "same_inputs": [
+      "machine",
+      "toolchain",
+      "target",
+      "cargo_profile",
+      "feature_selection",
+      "workload",
+      "observer",
+      "peer",
+      "thermal_admission",
+      "warmup_and_measurement_windows"
+    ]
+  },
+  "fixed_dirty_baseline_limits": {
+    "original_baseline_commit": "4a60f5659dea89761e947d323e8a271a7924fef1",
+    "frozen_candidate_commit": "f96e681e65d67238898affaa2caae858a83c048b",
+    "coordinates": [
+      {
+        "points": 10000,
+        "changed": 1,
+        "original_valid_pairs": 3,
+        "original_pair_subset": {
+          "throughput_ratio": 0.9987827145465612,
+          "confirmed_throughput_ratio": 0.9939393939393939
+        },
+        "original_failure": "Pair 4: P00 timed out waiting for a held-register reply and channel 1 missed the shutdown deadline."
+      },
+      {
+        "points": 100000,
+        "changed": 1,
+        "original_valid_pairs": 1,
+        "original_pair_subset": {
+          "throughput_ratio": 1.023938695239387,
+          "confirmed_throughput_ratio": 1.0413793103448277
+        },
+        "original_failure": "Pair 2: P00 channel 5 missed the shutdown deadline and the host exited 1."
+      },
+      {
+        "points": 100000,
+        "changed": 100,
+        "original_valid_pairs": 0,
+        "original_pair_subset": {
+          "throughput_ratio": null,
+          "confirmed_throughput_ratio": null
+        },
+        "original_failure": "Pair 1: the P00 host was killed after it failed to complete shutdown."
+      }
+    ]
+  },
+  "observation": {
+    "unit": "batch",
+    "clock": "process-local monotonic nanoseconds",
+    "window_anchor": "first successful complete host publication",
+    "warmup_seconds": 5,
+    "measurement_seconds": 20,
+    "window_inclusion": "successful publication times in [anchor + warmup, anchor + warmup + measurement)",
+    "throughput": "sum of committed observed point counts divided by the measured interval in seconds",
+    "ingress_latency": {
+      "start": "host receives the completed driver batch before coverage validation and budget preparation",
+      "finish": "atomic snapshot publication is complete and the publication guard has been released",
+      "source": "ng-gateway-core/src/southward/ingress/collection.rs",
+      "call": "fn finish_collection(",
+      "commit": "self.commit_batches(&runtime, batches, None)?;",
+      "percentiles": [
+        50,
+        95,
+        99,
+        100
+      ],
+      "quantile": "nearest rank"
+    },
+    "every_run": [
+      "begin_end_and_exit",
+      "source_lock_toolchain_and_profile",
+      "host_plugins_ui_config_and_peer_sha256",
+      "accepted_and_rejected_batches",
+      "raw_latency_samples",
+      "cpu_and_rss",
+      "threads_and_file_descriptors",
+      "thermal_state",
+      "allocated_and_copied_bytes",
+      "scan_counts",
+      "native_image_and_lease_residency"
+    ]
+  },
+  "workloads": {
+    "zero_rules": {
+      "driver": "Modbus TCP",
+      "peer": "independent libmodbus 3.2.0 TCP on loopback",
+      "baseline_topology": {
+        "channels": 1,
+        "devices": 1,
+        "points": 1000,
+        "period_ms": 100,
+        "rules": 0,
+        "sinks": 0,
+        "websockets": 0
+      },
+      "additional_load_points": [
+        10000,
+        100000
+      ],
+      "raw": [
+        "committed_batch_ids",
+        "point_count_per_batch",
+        "ingress_latency_ns",
+        "collector_failures",
+        "peer_reads"
+      ]
+    },
+    "sparse_dirty": {
+      "stimulus": "change one incoming value or quality within an otherwise stable batch",
+      "changed_points_per_batch": [
+        1
+      ],
+      "raw": [
+        "offered_and_committed_batch_ids",
+        "dirty_ids",
+        "actual_ready_scan_count",
+        "delivered_ids"
+      ]
+    },
+    "fixed_dirty": {
+      "stimulus": "hold changed point count and offered schedule fixed while expanding configured points",
+      "changed_points_per_batch": [
+        1,
+        100
+      ],
+      "configured_points": [
+        1000,
+        10000,
+        100000
+      ],
+      "raw": [
+        "configured_and_dirty_counts",
+        "actual_build_and_scan_counts",
+        "retry_due_count"
+      ]
+    },
+    "collection_prepare": {
+      "stimulus": "start, hold the effective configuration steady, reconnect, and apply a changed generation",
+      "raw": [
+        "generation_and_preparation_ids",
+        "plan_build_count",
+        "plan_build_latency_ns",
+        "allocated_bytes"
+      ]
+    },
+    "snapshot": {
+      "stimulus": "publish a batch across devices with concurrent snapshot readers and a retained old reader",
+      "raw": [
+        "reader_revisions",
+        "point_or_backing_clone_counts",
+        "copied_bytes",
+        "retained_budget",
+        "rss"
+      ]
+    },
+    "mapped_json": {
+      "stimulus": "compile mappings for a fixed route revision, encode a matching batch, then change revision",
+      "points": [
+        1,
+        100,
+        1000
+      ],
+      "raw": [
+        "compile_count_and_times_ns",
+        "encode_times_ns",
+        "allocation_count",
+        "copied_bytes",
+        "payload_sha256"
+      ]
+    },
+    "fan_out": {
+      "stimulus": "dispatch identical accepted batches to independent northward destinations",
+      "destinations": [
+        1,
+        4,
+        16
+      ],
+      "raw": [
+        "route_ids",
+        "queue_and_inflight_counts",
+        "encoded_bytes",
+        "destination_ack_ids_and_times"
+      ]
+    },
+    "websocket": {
+      "stimulus": "subscribe authorized clients to the same device and replay a deterministic batch stream",
+      "subscribers": [
+        0,
+        1,
+        32,
+        128
+      ],
+      "raw": [
+        "client_and_generation_ids",
+        "encoded_body_counts_and_bytes",
+        "received_batch_ids",
+        "latency_ns",
+        "disconnects"
+      ]
+    },
+    "native_abi": {
+      "stimulus": "admit and publish the same typed batch through each host's dynamic plugin interface",
+      "raw": [
+        "host_and_library_sha256",
+        "native_entry_and_callback_counts",
+        "batch_and_lease_ids",
+        "leased_and_copied_bytes",
+        "callback_times_ns",
+        "retirements"
+      ]
+    },
+    "slow_sink": {
+      "stimulus": "delay acknowledgement at one destination with a second independent destination running at normal speed",
+      "slow_ack_delay_ms": 500,
+      "raw": [
+        "per_destination_queue_and_budget",
+        "accepted_ack_and_refusal_ids",
+        "send_and_ack_times_ns",
+        "retained_and_drained_bytes"
+      ]
+    }
+  },
+  "baseline_reference": {
+    "gateway_commit": "4a60f5659dea89761e947d323e8a271a7924fef1",
+    "ui_commit": "e8791646573211ea979dce0b1c69499b19da1568",
+    "zero_rules_cancellation_repair": {
+      "points": [
+        100000
+      ],
+      "patch": "ng-gateway-xtask/verification/performance/archive/baseline-zero-rules-cancellation.patch",
+      "sha256": "3b8b90b06ce35ec3e04cc3e7f59869e04b589de3a7008ae98f963749ee040b44"
+    },
+    "observer_sources": {
+      "zero_rules": "ng-gateway-core/src/performance_observer.rs",
+      "collection_prepare": "ng-gateway-xtask/verification/performance/archive/baseline-collection-prepare-observer.patch",
+      "mapped_json": "ng-gateway-xtask/verification/performance/archive/baseline-mapped-json-observer.patch",
+      "snapshot": "ng-gateway-xtask/verification/performance/archive/baseline-snapshot-observer.patch",
+      "native_abi": "ng-gateway-xtask/verification/performance/archive/baseline-native-abi-observer.patch",
+      "sparse_dirty": "ng-gateway-xtask/verification/performance/archive/baseline-dirty-observer.patch",
+      "fixed_dirty": "ng-gateway-xtask/verification/performance/archive/baseline-dirty-observer.patch",
+      "fan_out": "ng-gateway-xtask/verification/performance/archive/baseline-fan-out-observer.patch",
+      "websocket": "ng-gateway-xtask/verification/performance/archive/baseline-websocket-observer.patch"
+    }
+  }
+}

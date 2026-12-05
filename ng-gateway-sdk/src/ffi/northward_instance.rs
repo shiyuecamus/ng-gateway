@@ -25,6 +25,7 @@ use crate::{
     allocation::{PreparedShared, Shared},
     capability::Definition,
     error::{NorthwardError, NorthwardResult},
+    ffi::owned::Prepared,
     northward::{event_ingress::NorthwardEventSender, NorthwardInitContext, Plugin, PluginFactory},
     retry::RetryPolicy,
 };
@@ -168,7 +169,7 @@ pub unsafe extern "C" fn create(
     };
     let started = catch_unwind(AssertUnwindSafe(|| {
         let original = factory.binding.budget();
-        let Ok(storage) = owned::Prepared::<Shared<Instance>>::new(original) else {
+        let Ok(storage) = Prepared::<Shared<Instance>>::new(original) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
         let Ok(instance) = PreparedShared::<Instance>::try_new(original) else {
@@ -221,6 +222,7 @@ pub unsafe extern "C" fn create(
                         );
                     }
                     let context = NorthwardInitContext {
+                        installation_root: binding.installation_root().clone(),
                         allocation_budget: original.clone(),
                         extension_store: services.extension,
                         app_id,

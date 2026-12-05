@@ -9,7 +9,7 @@ use super::{
 use ng_gateway_runtime::admission::ByteBudget;
 use sea_orm::TransactionTrait;
 use serde_json::Value;
-use std::io;
+use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult};
 
 const CREATED: &str = "2026-10-30T01:02:03.123456789+00:00";
 
@@ -25,7 +25,7 @@ fn limits() -> ControlCapacity {
         max_binding_bytes: 4096,
     }
 }
-fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -33,11 +33,11 @@ fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
 fn sql_text(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let free = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, free, |_| 0)
 }
 fn category(error: &ControlError) -> &'static str {
@@ -66,7 +66,7 @@ async fn compare_history(fixture: &Fixture, id: Uuid, receipt: &Shared<DataLease
             assert_eq!(category(actual), category(expected));
             assert_eq!(actual.to_string(), expected.to_string());
         }
-        _ => return Err(io::Error::other("history result diverged from original reader").into()),
+        _ => return Err(IoError::other("history result diverged from original reader").into()),
     }
     drop(actual);
     drop(original);
@@ -252,7 +252,7 @@ async fn event_stream_drains_before_native_field_decode_and_keeps_first_field_er
         .limit()
         .checked_sub(fixture.rows.used_bytes())
         .and_then(|free| free.checked_sub(32 * 1024))
-        .ok_or_else(|| io::Error::other("row fixture cannot leave32KiB"))?;
+        .ok_or_else(|| IoError::other("row fixture cannot leave32KiB"))?;
     let row_pressure = Buffer::try_new(&fixture.rows, free_rows, |_| 0_u8)?;
     let receipt = receiving(&original)?;
     let transaction = fixture.db.begin().await?;
@@ -409,7 +409,7 @@ async fn identity_keeps_validation_order_and_full_decode_before_releasing_tempor
                 assert_eq!(category(&actual), category(&expected));
                 assert_eq!(actual.to_string(), expected.to_string());
             }
-            _ => return Err(io::Error::other("identity result diverged").into()),
+            _ => return Err(IoError::other("identity result diverged").into()),
         }
     }
     let large = sql_text(&format!("{{\"payload\":\"{}\"}}", "界".repeat(8192)));
@@ -440,7 +440,7 @@ async fn identity_keeps_validation_order_and_full_decode_before_releasing_tempor
                 assert_eq!(category(actual), category(expected));
                 assert_eq!(actual.to_string(), expected.to_string());
             }
-            _ => return Err(io::Error::other("identity skipped original complete decode").into()),
+            _ => return Err(IoError::other("identity skipped original complete decode").into()),
         }
     }
     fixture.close().await?;

@@ -10,6 +10,7 @@ use sea_orm::{
     IntoActiveValue, Set,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "plugin")]
@@ -28,7 +29,7 @@ pub struct Model {
     pub size: i64,
     pub path: String,
     pub checksum: String,
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
     pub created_at: Option<DateTimeUtc>,
     pub updated_at: Option<DateTimeUtc>,
 }

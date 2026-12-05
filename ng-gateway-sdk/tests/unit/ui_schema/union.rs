@@ -7,7 +7,7 @@ use super::{
 };
 use crate::sdk::SDK_BOOT_CONTRACT;
 use rust_xlsxwriter::Workbook;
-use std::{error::Error, io::Cursor};
+use std::{error::Error, io::Cursor, mem};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -252,7 +252,7 @@ fn missing_and_unknown_active_tags_are_errors_without_accepting_a_partial_row() 
             .errors
             .iter()
             .any(|error| error.field == "driver_config.kind"
-                && std::mem::discriminant(&error.code) == std::mem::discriminant(&expected)));
+                && mem::discriminant(&error.code) == mem::discriminant(&expected)));
     }
     Ok(())
 }

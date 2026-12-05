@@ -4,6 +4,7 @@
 {{- $gatewayDriversHasSC := or (default "" .Values.persistence.gatewayDrivers.storageClass) $globalStorageClass }}
 {{- $gatewayPluginsHasSC := or (default "" .Values.persistence.gatewayPlugins.storageClass) $globalStorageClass }}
 {{- $gatewayDataClaim := and .Values.persistence.gatewayData.enabled $gatewayDataHasSC }}
+{{- $provision := and $gatewayDataClaim .Release.IsInstall .Values.gateway.initializeEmpty }}
 {{- $autoscaling := .Values.gateway.autoscaling }}
 {{- if $gatewayDataClaim }}
 {{- $replicaLimit := int .Values.gateway.replicaCount }}
@@ -30,7 +31,7 @@ spec:
     rollingUpdate: null
   {{- end }}
   {{- if not $autoscaling.enabled }}
-  replicas: {{ .Values.gateway.replicaCount }}
+  replicas: {{ if $provision }}0{{ else }}{{ .Values.gateway.replicaCount }}{{ end }}
   {{- end }}
   selector:
     matchLabels:
@@ -58,6 +59,26 @@ spec:
       {{- $httpPort := default .Values.gateway.service.httpPort $web.port }}
       {{- $httpsPort := default .Values.gateway.service.httpsPort $tls.port }}
       {{- $tlsEnabled := ne (default "disabled" $tls.mode) "disabled" }}
+      {{- if not $gatewayDataClaim }}
+      # Each ephemeral Pod owns a fresh emptyDir for its entire lifetime.
+      initContainers:
+        - name: install-ephemeral-database
+          image: "{{ include "ng-gateway.gateway.image" . }}"
+          imagePullPolicy: {{ include "ng-gateway.gateway.imagePullPolicy" . }}
+          command: ["/app/ng-gateway-bin", "--init-empty", "--config", "/app/gateway.toml"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "ng-gateway.fullname" . }}-config
+            {{- range .Values.gateway.envFromSecrets }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.gateway.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: gateway-data
+              mountPath: /app/data
+      {{- end }}
       containers:
         - name: gateway
           securityContext:

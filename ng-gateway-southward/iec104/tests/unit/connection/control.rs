@@ -1,17 +1,22 @@
 use super::{
-    create,
     state::{ConnectionConfig, ConnectionLifecycle},
     Connection, Error, TransportWritten,
 };
 use crate::framing::Codec;
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use ng_proto_iec104::{
-    asdu::{Address, Asdu, Cause, Identifier, Transmission, TypeId, VariableStructure},
+    asdu::{
+        Address, Asdu, Cause, Error as AsduError, Identifier, Transmission, TypeId,
+        VariableStructure,
+    },
     command::{Message, Object, OutputMode, Request, Single, Value},
-    frame::{Apdu, Function, Kind},
+    frame::{Apdu, Function, Kind, Sequence},
+    window::{Limits, Window},
 };
 use std::{
-    io,
+    io::{Error as IoError, Result as StdResult},
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -25,7 +30,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Notify,
     task::JoinHandle,
-    time::timeout,
+    time::{self, timeout},
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
@@ -62,15 +67,12 @@ pub(super) fn config() -> ConnectionConfig {
         ..ConnectionConfig::default()
     }
 }
-pub(super) async fn frame(peer: &mut Framed<TcpStream, Codec>) -> anyhow::Result<Apdu> {
+pub(super) async fn frame(peer: &mut Framed<TcpStream, Codec>) -> AnyhowResult<Apdu> {
     timeout(Duration::from_secs(2), peer.next())
         .await?
         .ok_or_else(|| anyhow::anyhow!("peer unexpectedly closed"))?
 }
-async fn handshake(
-    session: &Connection,
-    peer: &mut Framed<TcpStream, Codec>,
-) -> anyhow::Result<()> {
+async fn handshake(session: &Connection, peer: &mut Framed<TcpStream, Codec>) -> AnyhowResult<()> {
     assert!(matches!(
         frame(peer).await?.header.kind(),
         Kind::Unnumbered(Function::StartActivation)
@@ -92,10 +94,25 @@ pub(super) struct Connected {
     pub(super) cancel: CancellationToken,
     pub(super) io: JoinHandle<()>,
 }
+
+pub(super) async fn connect_socket(
+    listener: &TcpListener,
+    config: &ConnectionConfig,
+) -> AnyhowResult<TcpStream> {
+    let stream = timeout(
+        Duration::from_millis(config.t0_ms),
+        TcpStream::connect(listener.local_addr()?),
+    )
+    .await??;
+    stream.set_nodelay(config.tcp_nodelay)?;
+    Ok(stream)
+}
+
 impl Connected {
-    pub(super) async fn new(settings: ConnectionConfig) -> anyhow::Result<Self> {
+    pub(super) async fn new(settings: ConnectionConfig) -> AnyhowResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let (session, event_loop) = create(listener.local_addr()?, settings);
+        let stream = connect_socket(&listener, &settings).await?;
+        let (session, event_loop) = Connection::with_stream(settings, stream);
         let cancel = event_loop.cancel_token();
         let io = event_loop.spawn();
         let (socket, _) = timeout(Duration::from_secs(2), listener.accept()).await??;
@@ -117,7 +134,7 @@ impl Connected {
             )
             .await
     }
-    pub(super) async fn stop(self) -> anyhow::Result<()> {
+    pub(super) async fn stop(self) -> AnyhowResult<()> {
         self.cancel.cancel();
         timeout(Duration::from_secs(2), self.io).await??;
         assert!(!self.session.is_connected().await);
@@ -129,7 +146,7 @@ impl Connected {
     }
 }
 
-fn assert_command(frame: Apdu, sequence: u16, address: u16) -> anyhow::Result<()> {
+fn assert_command(frame: Apdu, sequence: u16, address: u16) -> AnyhowResult<()> {
     assert!(
         matches!(frame.header.kind(), Kind::Information {send,..} if u16::from(send) == sequence)
     );
@@ -142,12 +159,13 @@ fn assert_command(frame: Apdu, sequence: u16, address: u16) -> anyhow::Result<()
 
 /// A completed STARTDT activation waits under t1; t0 cannot extend the confirmation deadline.
 #[tokio::test]
-async fn startdt_confirmation_uses_t1_and_runtime_joins_on_expiry() -> anyhow::Result<()> {
+async fn startdt_confirmation_uses_t1_and_runtime_joins_on_expiry() -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let mut settings = config();
     settings.t0_ms = 60_000;
     settings.t1_ms = 80;
-    let (session, event_loop) = create(listener.local_addr()?, settings);
+    let stream = connect_socket(&listener, &settings).await?;
+    let (session, event_loop) = Connection::with_stream(settings, stream);
     let cancel = event_loop.cancel_token();
     let io = event_loop.spawn();
     let outcome = async {
@@ -161,7 +179,7 @@ async fn startdt_confirmation_uses_t1_and_runtime_joins_on_expiry() -> anyhow::R
             .await?
             .is_none());
         assert!(!session.wait_for_state(ConnectionLifecycle::Active).await);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     }
     .await;
     cancel.cancel();
@@ -172,7 +190,7 @@ async fn startdt_confirmation_uses_t1_and_runtime_joins_on_expiry() -> anyhow::R
 
 /// Invalid runtime bounds fail before sender publication without panicking or leaving waiters alive.
 #[tokio::test]
-async fn invalid_runtime_window_and_queue_fail_before_active_publication() -> anyhow::Result<()> {
+async fn invalid_runtime_window_and_queue_fail_before_active_publication() -> AnyhowResult<()> {
     for queue in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -207,8 +225,7 @@ async fn invalid_runtime_window_and_queue_fail_before_active_publication() -> an
 }
 
 #[tokio::test]
-async fn queued_control_expiry_never_reappears_when_peer_reopens_the_window() -> anyhow::Result<()>
-{
+async fn queued_control_expiry_never_reappears_when_peer_reopens_the_window() -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     // The peer deliberately does not send S-ACK or ACT_CON. Local transport flush
     // is real evidence, while the k=1 window prevents the next queued I-frame.
@@ -235,7 +252,7 @@ async fn queued_control_expiry_never_reappears_when_peer_reopens_the_window() ->
 }
 
 #[tokio::test]
-async fn queued_explicit_cancel_and_dropped_call_never_transmit_later() -> anyhow::Result<()> {
+async fn queued_explicit_cancel_and_dropped_call_never_transmit_later() -> AnyhowResult<()> {
     for drop_caller in [false, true] {
         let mut connected = Connected::new(config()).await?;
         connected.write(1).await?;
@@ -252,7 +269,7 @@ async fn queued_explicit_cancel_and_dropped_call_never_transmit_later() -> anyho
                 )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        time::sleep(Duration::from_millis(30)).await;
         assert!(
             !pending.is_finished(),
             "queue admission was incorrectly reported as a write"
@@ -279,11 +296,11 @@ async fn queued_explicit_cancel_and_dropped_call_never_transmit_later() -> anyho
 }
 
 #[tokio::test]
-async fn oversized_expired_and_precancelled_requests_never_enter_the_wire_queue(
-) -> anyhow::Result<()> {
+async fn oversized_expired_and_precancelled_requests_never_enter_the_wire_queue() -> AnyhowResult<()>
+{
     let mut connected = Connected::new(config()).await?;
     let mut oversized = command(1)?;
-    oversized.raw = bytes::Bytes::from(vec![0; 256]);
+    oversized.raw = Bytes::from(vec![0; 256]);
     assert!(matches!(
         connected
             .session
@@ -296,8 +313,8 @@ async fn oversized_expired_and_precancelled_requests_never_enter_the_wire_queue(
         Err(Error::ErrFrameTooLarge)
     ));
     for payload in [
-        bytes::Bytes::from_static(&[1, 0, 0]),
-        bytes::Bytes::from_static(&[1, 0, 0, 1, 0]),
+        Bytes::from_static(&[1, 0, 0]),
+        Bytes::from_static(&[1, 0, 0, 1, 0]),
     ] {
         let mut malformed = command(1)?;
         malformed.raw = payload;
@@ -310,7 +327,7 @@ async fn oversized_expired_and_precancelled_requests_never_enter_the_wire_queue(
                     CancellationToken::new()
                 )
                 .await,
-            Err(Error::Asdu(ng_proto_iec104::asdu::Error::Payload))
+            Err(Error::Asdu(AsduError::Payload))
         ));
     }
     assert!(matches!(
@@ -353,12 +370,12 @@ impl WriteGate {
             blocked: Notify::new(),
         }
     }
-    fn release(&self, bytes: usize) -> io::Result<()> {
+    fn release(&self, bytes: usize) -> StdResult<()> {
         self.remaining.store(bytes, Ordering::Release);
         if let Some(waker) = self
             .waiter
             .lock()
-            .map_err(|_| io::Error::other("test gate poisoned"))?
+            .map_err(|_| IoError::other("test gate poisoned"))?
             .take()
         {
             waker.wake();
@@ -373,7 +390,7 @@ struct GatedTcp {
 
 /// A partial U-frame write has the same t1 bound and is discarded without a shutdown flush.
 #[tokio::test]
-async fn partial_startdt_write_expires_without_late_control_octets() -> anyhow::Result<()> {
+async fn partial_startdt_write_expires_without_late_control_octets() -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let client = TcpStream::connect(address).await?;
@@ -403,7 +420,7 @@ async fn partial_startdt_write_expires_without_late_control_octets() -> anyhow::
             "abandoned STARTDT must not flush control octets"
         );
         gate.release(usize::MAX)?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     }
     .await;
     cancel.cancel();
@@ -416,7 +433,7 @@ impl AsyncRead for GatedTcp {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.socket).poll_read(cx, buffer)
     }
 }
@@ -425,12 +442,12 @@ impl AsyncWrite for GatedTcp {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         let remaining = self.gate.remaining.load(Ordering::Acquire);
         if remaining == 0 {
             match self.gate.waiter.lock() {
                 Ok(mut waiter) => *waiter = Some(cx.waker().clone()),
-                Err(_) => return Poll::Ready(Err(io::Error::other("test gate poisoned"))),
+                Err(_) => return Poll::Ready(Err(IoError::other("test gate poisoned"))),
             }
             self.gate.blocked.notify_one();
             return Poll::Pending;
@@ -444,17 +461,17 @@ impl AsyncWrite for GatedTcp {
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.socket).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
     }
 }
 
 #[tokio::test]
 async fn interrupted_partial_control_write_discards_association_without_flushing_old_bytes(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for explicit_cancel in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -518,8 +535,7 @@ async fn interrupted_partial_control_write_discards_association_without_flushing
 }
 
 #[tokio::test]
-async fn byte_and_backlog_limits_reject_with_no_sequence_or_wire_side_effect() -> anyhow::Result<()>
-{
+async fn byte_and_backlog_limits_reject_with_no_sequence_or_wire_side_effect() -> AnyhowResult<()> {
     for count_limit in [false, true] {
         let mut settings = config();
         if count_limit {
@@ -548,7 +564,7 @@ async fn byte_and_backlog_limits_reject_with_no_sequence_or_wire_side_effect() -
             None
         };
         if pending.is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            time::sleep(Duration::from_millis(20)).await;
         }
         let rejected = timeout(Duration::from_secs(1), connected.write(3)).await?;
         assert!(matches!(rejected, Err(Error::ErrControlQueueFull)));
@@ -576,10 +592,10 @@ async fn byte_and_backlog_limits_reject_with_no_sequence_or_wire_side_effect() -
 }
 
 #[test]
-fn t1_expiry_never_fabricates_acknowledgement_or_releases_pending_bytes() -> anyhow::Result<()> {
-    let zero = ng_proto_iec104::frame::Sequence::try_from(0)?;
-    let mut state = ng_proto_iec104::window::Window::new(
-        ng_proto_iec104::window::Limits {
+fn t1_expiry_never_fabricates_acknowledgement_or_releases_pending_bytes() -> AnyhowResult<()> {
+    let zero = Sequence::try_from(0)?;
+    let mut state = Window::new(
+        Limits {
             maximum_pending: 1,
             maximum_bytes: 1024,
             receive_threshold: 1,
@@ -595,14 +611,14 @@ fn t1_expiry_never_fabricates_acknowledgement_or_releases_pending_bytes() -> any
     assert_eq!(state.pending_count(), 1);
     assert_eq!(state.pending_bytes(), 16);
     assert_eq!(state.available_slots(), 0);
-    state.acknowledge(ng_proto_iec104::frame::Sequence::try_from(1)?)?;
+    state.acknowledge(Sequence::try_from(1)?)?;
     assert_eq!(state.pending_bytes(), 0);
     assert_eq!(state.pending_count(), 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn t1_expiry_closes_tcp_before_a_second_unacknowledged_command_can_send() -> anyhow::Result<()>
+async fn t1_expiry_closes_tcp_before_a_second_unacknowledged_command_can_send() -> AnyhowResult<()>
 {
     let mut settings = config();
     settings.t1_ms = 80;

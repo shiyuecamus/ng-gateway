@@ -24,7 +24,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::ErrorKind as StdErrorKind,
     mem::size_of,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice, str,
@@ -88,7 +88,7 @@ impl Converter<'_> {
             ),
         };
         let bytes = bytes.map_err(|error| match error.kind() {
-            io::ErrorKind::OutOfMemory => shortage(),
+            StdErrorKind::OutOfMemory => shortage(),
             _ => FactoryError::Io(error),
         })?;
         let scratch = bytes

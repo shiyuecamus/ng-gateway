@@ -5,16 +5,17 @@ use ng_gateway_domain::{
         channel::{encoded_connection_policy, NewChannel},
         configuration::{ConfigurationRevision, ConfigurationState},
     },
-    enums::common::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+    enums::common::{AccessMode, CollectionType, DataPointType, ReportType, Status},
     error::PolicyError,
 };
+use ng_gateway_models::value::data_type::DataType;
 use sea_orm::{
     entity::prelude::DateTimeUtc, ColIdx, ConnectionTrait, DatabaseBackend, DbErr, FromQueryResult,
     QueryResult, Statement, TryGetError, TryGetable, Value,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value as Json;
-use std::collections::BTreeSet;
+use std::{any, collections::BTreeSet};
 
 /// Build the fixture's real SQLite statement with bound parameters.
 pub fn statement(sql: &str, values: impl IntoIterator<Item = Value>) -> Statement {
@@ -32,7 +33,7 @@ impl<T: DeserializeOwned> TryGetable for SqliteInteger<T> {
         serde_json::from_value(Json::from(stored))
             .map(Self)
             .map_err(|_| {
-                let path = std::any::type_name::<T>();
+                let path = any::type_name::<T>();
                 let name = path.rsplit("::").next().unwrap_or(path);
                 DbErr::Type(format!("unexpected value for {name} enum: {stored}")).into()
             })

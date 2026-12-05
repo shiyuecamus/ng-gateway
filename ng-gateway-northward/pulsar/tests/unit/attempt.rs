@@ -1,33 +1,45 @@
 //! Native refusal semantics at the actual client-construction boundary.
 
 use super::*;
+use ::rustls::{CertificateError, Error as RustlsError};
 use prost::Message;
+use proto::{
+    AuthData, CommandAuthChallenge, CommandConnected, CommandError, CommandPong, ProtocolVersion,
+};
 use pulsar::{
     error::{AuthenticationError, ConnectionError, ServiceDiscoveryError},
     proto::{self, base_command::Type, BaseCommand, ServerError},
+    Error as PulsarError,
 };
-use std::time::Duration;
+use std::{
+    error::Error as StdError,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    path::Path,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time,
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
 /// Interrupted sockets stay retryable while explicit auth and certificate rejection stay typed.
 #[test]
 fn native_connect_refusal_keeps_auth_tls_and_transient_failures_distinct() {
     for error in [
-        pulsar::Error::Connection(ConnectionError::PulsarError(
+        PulsarError::Connection(ConnectionError::PulsarError(
             Some(ServerError::AuthenticationError),
             Some("do-not-echo-credential".into()),
         )),
-        pulsar::Error::Connection(ConnectionError::PulsarError(
+        PulsarError::Connection(ConnectionError::PulsarError(
             Some(ServerError::AuthorizationError),
             None,
         )),
-        pulsar::Error::Authentication(AuthenticationError::Custom("do-not-echo-credential".into())),
-        pulsar::Error::ServiceDiscovery(ServiceDiscoveryError::Connection(
+        PulsarError::Authentication(AuthenticationError::Custom("do-not-echo-credential".into())),
+        PulsarError::ServiceDiscovery(ServiceDiscoveryError::Connection(
             ConnectionError::Authentication(AuthenticationError::Custom(
                 "do-not-echo-credential".into(),
             )),
@@ -37,22 +49,22 @@ fn native_connect_refusal_keeps_auth_tls_and_transient_failures_distinct() {
         assert!(matches!(error, NorthwardError::AuthenticationFailed { .. }));
         assert!(!error.to_string().contains("do-not-echo-credential"));
     }
-    let tls_error = std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+    let tls_error = IoError::new(
+        StdErrorKind::InvalidData,
+        RustlsError::InvalidCertificate(CertificateError::UnknownIssuer),
     );
     assert!(matches!(
-        NorthwardError::from(NativeFailure::from(pulsar::Error::Connection(
+        NorthwardError::from(NativeFailure::from(PulsarError::Connection(
             ConnectionError::Io(tls_error)
         ))),
         NorthwardError::TlsError { .. }
     ));
     for error in [
-        ConnectionError::Io(std::io::ErrorKind::ConnectionReset.into()),
+        ConnectionError::Io(StdErrorKind::ConnectionReset.into()),
         ConnectionError::Authentication(AuthenticationError::Retriable("renew later".into())),
     ] {
         assert!(matches!(
-            NorthwardError::from(NativeFailure::from(pulsar::Error::Connection(error))),
+            NorthwardError::from(NativeFailure::from(PulsarError::Connection(error))),
             NorthwardError::RuntimeError { .. }
         ));
     }
@@ -81,10 +93,7 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
         )?;
         assert_eq!(command.r#type, Type::Connect as i32);
         let connect = command.connect.as_ref().ok_or("missing CONNECT body")?;
-        assert_eq!(
-            connect.protocol_version,
-            Some(proto::ProtocolVersion::V14 as i32)
-        );
+        assert_eq!(connect.protocol_version, Some(ProtocolVersion::V14 as i32));
         assert_eq!(
             connect
                 .feature_flags
@@ -94,7 +103,7 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
         );
         let command = BaseCommand {
             r#type: Type::Error as i32,
-            error: Some(proto::CommandError {
+            error: Some(CommandError {
                 request_id: 0,
                 error: ServerError::AuthenticationError as i32,
                 message: "owned explicit refusal".into(),
@@ -105,7 +114,7 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
         stream.write_u32((command.len() + 4).try_into()?).await?;
         stream.write_u32(command.len().try_into()?).await?;
         stream.write_all(&command).await?;
-        if tokio::time::timeout(Duration::from_millis(300), listener.accept())
+        if time::timeout(Duration::from_millis(300), listener.accept())
             .await
             .is_ok()
         {
@@ -116,9 +125,13 @@ async fn native_connect_auth_rejection_is_not_flattened_to_retryable_runtime_err
     let original = ByteBudget::try_new(1024 * 1024)?;
     let idle = original.used_bytes();
     let attempt = PulsarAttempt::new(&original, &config, CancellationToken::new()).await?;
-    let result = tokio::time::timeout(
+    let result = time::timeout(
         Duration::from_secs(5),
-        attempt.connect(&config, &PulsarProducerConfig::default()),
+        attempt.connect(
+            &config,
+            &PulsarProducerConfig::default(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        ),
     )
     .await?;
     assert!(matches!(
@@ -147,10 +160,7 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
             .await?
             .connect
             .ok_or("missing native CONNECT")?;
-        assert_eq!(
-            connect.protocol_version,
-            Some(proto::ProtocolVersion::V14 as i32)
-        );
+        assert_eq!(connect.protocol_version, Some(ProtocolVersion::V14 as i32));
         assert_eq!(
             connect
                 .feature_flags
@@ -166,9 +176,9 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
             &mut stream,
             BaseCommand {
                 r#type: Type::Connected as i32,
-                connected: Some(proto::CommandConnected {
+                connected: Some(CommandConnected {
                     server_version: "owned-peer".into(),
-                    protocol_version: Some(proto::ProtocolVersion::V14 as i32),
+                    protocol_version: Some(ProtocolVersion::V14 as i32),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -180,8 +190,8 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
                 &mut stream,
                 BaseCommand {
                     r#type: Type::AuthChallenge as i32,
-                    auth_challenge: Some(proto::CommandAuthChallenge {
-                        challenge: Some(proto::AuthData {
+                    auth_challenge: Some(CommandAuthChallenge {
+                        challenge: Some(AuthData {
                             auth_method_name: Some("token".into()),
                             auth_data: Some(Vec::new()),
                         }),
@@ -200,7 +210,7 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
                     &mut stream,
                     BaseCommand {
                         r#type: Type::Pong as i32,
-                        pong: Some(proto::CommandPong {}),
+                        pong: Some(CommandPong {}),
                         ..Default::default()
                     },
                 )
@@ -210,10 +220,7 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
             let response = command
                 .auth_response
                 .ok_or("missing native AUTH_RESPONSE")?;
-            assert_eq!(
-                response.protocol_version,
-                Some(proto::ProtocolVersion::V14 as i32)
-            );
+            assert_eq!(response.protocol_version, Some(ProtocolVersion::V14 as i32));
             assert!(response.client_version.is_some());
             let data = response
                 .response
@@ -229,12 +236,16 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
     let original = ByteBudget::try_new(1024 * 1024)?;
     let idle = original.used_bytes();
     let attempt = PulsarAttempt::new(&original, &config, CancellationToken::new()).await?;
-    let client = tokio::time::timeout(
+    let client = time::timeout(
         Duration::from_secs(3),
-        attempt.connect(&config, &PulsarProducerConfig::default()),
+        attempt.connect(
+            &config,
+            &PulsarProducerConfig::default(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        ),
     )
     .await??;
-    tokio::time::timeout(Duration::from_secs(3), peer).await???;
+    time::timeout(Duration::from_secs(3), peer).await???;
     attempt.shutdown().await?;
     drop(client);
     drop(attempt);
@@ -244,8 +255,8 @@ async fn authenticated_connect_negotiates_v14_and_answers_broker_auth_challenges
 
 /// Read one bounded native command from this test's independently owned socket.
 async fn read_command(
-    stream: &mut tokio::net::TcpStream,
-) -> Result<BaseCommand, Box<dyn std::error::Error + Send + Sync>> {
+    stream: &mut TcpStream,
+) -> Result<BaseCommand, Box<dyn StdError + Send + Sync>> {
     let size = stream.read_u32().await? as usize;
     if !(4..=65536).contains(&size) {
         return Err("fixture frame length".into());
@@ -261,7 +272,7 @@ async fn read_command(
 }
 
 /// Send one complete command, preserving the independent peer's real frame boundary.
-async fn write_command(stream: &mut tokio::net::TcpStream, command: BaseCommand) -> TestResult {
+async fn write_command(stream: &mut TcpStream, command: BaseCommand) -> TestResult {
     let bytes = command.encode_to_vec();
     stream.write_u32((bytes.len() + 4).try_into()?).await?;
     stream.write_u32(bytes.len().try_into()?).await?;
@@ -277,7 +288,7 @@ async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_h
     let config: PulsarConnectionConfig = serde_json::from_value(serde_json::json!({
         "serviceUrl": format!("pulsar://{}", listener.local_addr()?), "maxAsyncTasks": 16, "maxBlockingTasks": 2
     }))?;
-    let (accepted, observed) = tokio::sync::oneshot::channel();
+    let (accepted, observed) = oneshot::channel();
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
         let size = stream.read_u32().await? as usize;
@@ -291,7 +302,7 @@ async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_h
             .map_err(|_| "handshake observer disappeared")?;
         let mut byte = [0u8];
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await??,
+            time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await??,
             0
         );
         TestResult::Ok(())
@@ -302,7 +313,7 @@ async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_h
     let attempt = PulsarAttempt::new(&original, &config, cancel.clone()).await?;
     let producer = PulsarProducerConfig::default();
     {
-        let connected = attempt.connect(&config, &producer);
+        let connected = attempt.connect(&config, &producer, Path::new(env!("CARGO_MANIFEST_DIR")));
         tokio::pin!(connected);
         tokio::select! {
             _ = &mut connected => return Err("unfinished handshake unexpectedly returned".into()),
@@ -310,7 +321,7 @@ async fn cancelled_native_client_build_does_not_wait_for_an_unbounded_retry_or_h
         }
         cancel.cancel();
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), &mut connected).await?,
+            time::timeout(Duration::from_secs(2), &mut connected).await?,
             Err(NorthwardError::NotConnected)
         ));
         attempt.shutdown().await?;

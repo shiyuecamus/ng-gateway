@@ -5,12 +5,18 @@ use super::{
     Level, Rules,
 };
 use crate::{
-    engineering::namespace::observation::{
-        Evidence, ReadEvidence, SelectionEvidence, State as ObservedState, TypeEvidence,
+    engineering::{
+        namespace::{
+            observation::{
+                Evidence, ReadEvidence, SelectionEvidence, State as ObservedState, TypeEvidence,
+            },
+            Declarations,
+        },
+        NodeKind,
     },
     nsd::{
         set::{Limits, NamespaceSet},
-        ComponentIdentity, Error,
+        ComponentIdentity, Error, Kind,
     },
 };
 use std::mem::size_of;
@@ -68,7 +74,7 @@ pub struct Context<'context, 'model> {
     /// Independently established applicable hierarchy rule book.
     pub rules: Option<Rules>,
     /// Complete selected declaration retains the actual DO/SDO depth and CDC name.
-    pub declaration: &'context crate::engineering::namespace::Declarations<'model>,
+    pub declaration: &'context Declarations<'model>,
 }
 
 impl<'original> NamespaceSet<'original> {
@@ -86,7 +92,7 @@ impl<'original> NamespaceSet<'original> {
         let Context { rules, declaration } = context;
         let object_depth = declaration.object_depth;
         let cdc_name = match &declaration.object.kind {
-            crate::engineering::NodeKind::DataObject { cdc, .. } => cdc.as_deref(),
+            NodeKind::DataObject { cdc, .. } => cdc.as_deref(),
             _ => None,
         };
         let mut budget = self.assessment_budget(limits, checkpoint)?;
@@ -114,12 +120,7 @@ impl<'original> NamespaceSet<'original> {
                 (None, ..) => State::Unknown(Unknown::ProfileUnestablished),
                 (Some(Rules::Iec71Edition2), State::Known(value), Some(name)) => {
                     budget.spend(name.len() + 1)?;
-                    match self.bound_definition(
-                        value.component,
-                        crate::nsd::Kind::Cdc,
-                        name,
-                        &mut budget,
-                    )? {
+                    match self.bound_definition(value.component, Kind::Cdc, name, &mut budget)? {
                         Some(definition) => match definition.identity().component() {
                             Some(component) => State::Known(Value {
                                 component,

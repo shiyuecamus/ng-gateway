@@ -7,10 +7,14 @@ use ng_gateway_domain::error::network::{ProbeFault, ProbeReason};
 #[cfg(target_os = "linux")]
 use ng_gateway_runtime::admission::output::Output;
 #[cfg(target_os = "linux")]
-use nix::sys::socket::{
-    self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
+use nix::{
+    libc,
+    sys::socket::{self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType},
 };
-use std::{io, os::fd::OwnedFd};
+use std::{
+    io::{Error as IoError, Result as StdResult},
+    os::fd::OwnedFd,
+};
 #[cfg(target_os = "linux")]
 use std::{os::fd::AsRawFd, time::Instant};
 use tokio::io::unix::AsyncFd;
@@ -26,7 +30,7 @@ pub(super) struct Link {
 impl Link {
     /// Open before physical interface creation; no fresh runtime or detached task is created.
     #[cfg(target_os = "linux")]
-    pub fn open() -> io::Result<Self> {
+    pub fn open() -> StdResult<Self> {
         let socket = socket::socket(
             AddressFamily::Netlink,
             SockType::Raw,
@@ -38,12 +42,12 @@ impl Link {
     }
 
     /// Own a nonblocking descriptor from reactor registration through deregistration and close.
-    fn register(socket: OwnedFd) -> io::Result<Self> {
+    fn register(socket: OwnedFd) -> StdResult<Self> {
         // SAFETY: The exclusively owned descriptor moves into this private registration and
         // remains open and unchanged until AsyncFd deregisters it before dropping OwnedFd.
         // This adapter exposes no get_mut/into_inner/raw ownership; async_io closures only
         // borrow the same OwnedFd and never close, replace, duplicate, or forget it.
-        let socket = unsafe { AsyncFd::register(socket) }.map_err(io::Error::from)?;
+        let socket = unsafe { AsyncFd::register(socket) }.map_err(IoError::from)?;
         Ok(Self { socket })
     }
 
@@ -66,7 +70,7 @@ impl Link {
                         &NetlinkAddr::new(0, 0),
                         MsgFlags::empty(),
                     )
-                    .map_err(io::Error::from)
+                    .map_err(IoError::from)
                 })
                 .await
                 .map_err(native)?;
@@ -78,7 +82,7 @@ impl Link {
                 .socket
                 .async_io(Interest::READABLE, |socket| {
                     socket::recvfrom::<NetlinkAddr>(socket.as_raw_fd(), &mut reply)
-                        .map_err(io::Error::from)
+                        .map_err(IoError::from)
                 })
                 .await
                 .map_err(native)?;
@@ -100,20 +104,19 @@ fn request(ifindex: u32) -> Result<[u8; 32], ProbeFault> {
         .ok_or_else(|| ProbeFault::new(ProbeReason::Identity, None))?;
     let mut bytes = [0u8; 32];
     bytes[..4].copy_from_slice(&32u32.to_ne_bytes());
-    bytes[4..6].copy_from_slice(&(nix::libc::RTM_NEWLINK).to_ne_bytes());
-    bytes[6..8]
-        .copy_from_slice(&((nix::libc::NLM_F_REQUEST | nix::libc::NLM_F_ACK) as u16).to_ne_bytes());
+    bytes[4..6].copy_from_slice(&(libc::RTM_NEWLINK).to_ne_bytes());
+    bytes[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16).to_ne_bytes());
     bytes[8..12].copy_from_slice(&1u32.to_ne_bytes());
     bytes[20..24].copy_from_slice(&index.to_ne_bytes());
-    bytes[24..28].copy_from_slice(&(nix::libc::IFF_UP as u32).to_ne_bytes());
+    bytes[24..28].copy_from_slice(&(libc::IFF_UP as u32).to_ne_bytes());
     // Change only IFF_UP. No name, address, route, or unrelated interface flags are rewritten.
-    bytes[28..32].copy_from_slice(&(nix::libc::IFF_UP as u32).to_ne_bytes());
+    bytes[28..32].copy_from_slice(&(libc::IFF_UP as u32).to_ne_bytes());
     Ok(bytes)
 }
 
 /// A fixed native failure keeps errno without constructing a post-cancellation diagnostic.
 #[cfg(target_os = "linux")]
-fn native(error: io::Error) -> ProbeFault {
+fn native(error: IoError) -> ProbeFault {
     ProbeFault::new(ProbeReason::Native, error.raw_os_error())
 }
 
@@ -137,9 +140,9 @@ fn acknowledgement(bytes: &[u8]) -> Result<(), ProbeFault> {
             .map(u16::from_ne_bytes)
     };
     if word(0).is_none_or(|length| length < 36 || length as usize > bytes.len())
-        || short(4) != Some(nix::libc::NLMSG_ERROR as u16)
+        || short(4) != Some(libc::NLMSG_ERROR as u16)
         || word(8) != Some(1)
-        || short(24) != Some(nix::libc::RTM_NEWLINK)
+        || short(24) != Some(libc::RTM_NEWLINK)
         || word(28) != Some(1)
     {
         return Err(invalid());
@@ -160,15 +163,26 @@ mod registration;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::*;
+    use super::{acknowledgement, request, Link};
+    use crate::request_input_fixture;
+    use ng_gateway_domain::error::network::{ProbeFault, ProbeReason};
+    use ng_gateway_runtime::admission::ByteBudget;
+    use nix::{libc, net::if_};
+    use std::{
+        env,
+        error::Error,
+        fs,
+        num::NonZeroI32,
+        time::{Duration, Instant},
+    };
 
     /// The runner must create an isolated two-interface namespace; no user NIC is accepted.
     #[tokio::test]
     #[ignore = "requires the explicitly admitted UC20 private Linux dummy-interface namespace"]
-    async fn actual_private_route_ack_activates_confirmed_dummy_index(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(std::env::var("NG_UC20_PRIVATE_NETNS")?, "1");
-        let devices = std::fs::read_to_string("/proc/net/dev")?;
+    async fn actual_private_route_ack_activates_confirmed_dummy_index() -> Result<(), Box<dyn Error>>
+    {
+        assert_eq!(env::var("NG_UC20_PRIVATE_NETNS")?, "1");
+        let devices = fs::read_to_string("/proc/net/dev")?;
         let names: Vec<_> = devices
             .lines()
             .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim()))
@@ -179,18 +193,14 @@ mod tests {
             "only lo and the owned dummy interface may exist"
         );
         assert!(names.contains(&"lo") && names.contains(&"nguc20probe"));
-        let ifindex = nix::net::if_::if_nametoindex("nguc20probe")?;
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+        let ifindex = if_::if_nametoindex("nguc20probe")?;
+        let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
         let stage = original.reserve(8192).ok_or("native ACK staging refused")?;
-        let owner = crate::request_input_fixture::output(&original)?;
+        let owner = request_input_fixture::output(&original)?;
         let link = Link::open()?;
         let result = link
-            .up(
-                ifindex,
-                &owner,
-                Instant::now() + std::time::Duration::from_secs(2),
-            )
+            .up(ifindex, &owner, Instant::now() + Duration::from_secs(2))
             .await;
         assert_eq!(result, Ok(()), "actual private kernel route ACK");
         drop(link);
@@ -214,14 +224,14 @@ mod tests {
         );
         let mut reply = [0u8; 52];
         reply[..4].copy_from_slice(&52u32.to_ne_bytes());
-        reply[4..6].copy_from_slice(&(nix::libc::NLMSG_ERROR as u16).to_ne_bytes());
+        reply[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
         reply[8..12].copy_from_slice(&1u32.to_ne_bytes());
         reply[20..52].copy_from_slice(&packet);
         assert_eq!(acknowledgement(&reply), Ok(()));
-        reply[16..20].copy_from_slice(&(-nix::libc::EBUSY).to_ne_bytes());
+        reply[16..20].copy_from_slice(&(-libc::EBUSY).to_ne_bytes());
         assert_eq!(
-            acknowledgement(&reply).map_err(|value| value.code.map(std::num::NonZeroI32::get)),
-            Err(Some(nix::libc::EBUSY))
+            acknowledgement(&reply).map_err(|value| value.code.map(NonZeroI32::get)),
+            Err(Some(libc::EBUSY))
         );
         reply[28..32].copy_from_slice(&2u32.to_ne_bytes());
         assert_eq!(

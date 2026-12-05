@@ -5,7 +5,10 @@
 
 use crate::{
     asdu::{Address, Cause, Identifier, IDENTIFIER_BYTES},
-    command::{Message, Request, Value, MAX_BYTES},
+    command::{
+        Double, Error as CommandError, Message, Regulating, Request, SetpointQualifier, Single,
+        Value, MAX_BYTES,
+    },
 };
 
 /// Confirmation admission cannot turn another service into a process command.
@@ -13,7 +16,7 @@ use crate::{
 pub enum Error {
     /// Native request qualification preserves its exact failure.
     #[error(transparent)]
-    Command(#[from] crate::command::Error),
+    Command(#[from] CommandError),
     /// Only explicit process Select, Execute and selection Cancel requests are correlated.
     #[error("IEC104 correlated control requires a process activation or selection deactivation")]
     Operation,
@@ -83,32 +86,22 @@ impl TryFrom<(Request, Operation)> for Request {
         let selected = operation != Operation::Execute;
         let bit = if selected { 0x80 } else { 0 };
         object.value = match object.value {
-            Value::Single(value) => {
-                Value::Single(crate::command::Single::from((u8::from(value) & 0x7f) | bit))
+            Value::Single(value) => Value::Single(Single::from((u8::from(value) & 0x7f) | bit)),
+            Value::Double(value) => Value::Double(Double::from((u8::from(value) & 0x7f) | bit)),
+            Value::Regulating(value) => {
+                Value::Regulating(Regulating::from((u8::from(value) & 0x7f) | bit))
             }
-            Value::Double(value) => {
-                Value::Double(crate::command::Double::from((u8::from(value) & 0x7f) | bit))
-            }
-            Value::Regulating(value) => Value::Regulating(crate::command::Regulating::from(
-                (u8::from(value) & 0x7f) | bit,
-            )),
             Value::Normalized { value, qualifier } => Value::Normalized {
                 value,
-                qualifier: crate::command::SetpointQualifier::from(
-                    (u8::from(qualifier) & 0x7f) | bit,
-                ),
+                qualifier: SetpointQualifier::from((u8::from(qualifier) & 0x7f) | bit),
             },
             Value::Scaled { value, qualifier } => Value::Scaled {
                 value,
-                qualifier: crate::command::SetpointQualifier::from(
-                    (u8::from(qualifier) & 0x7f) | bit,
-                ),
+                qualifier: SetpointQualifier::from((u8::from(qualifier) & 0x7f) | bit),
             },
             Value::ShortFloat { bits, qualifier } => Value::ShortFloat {
                 bits,
-                qualifier: crate::command::SetpointQualifier::from(
-                    (u8::from(qualifier) & 0x7f) | bit,
-                ),
+                qualifier: SetpointQualifier::from((u8::from(qualifier) & 0x7f) | bit),
             },
             value @ Value::Bitstring(_) if !selected => value,
             _ => return Err(Error::Operation),

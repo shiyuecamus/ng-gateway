@@ -21,7 +21,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.2.0"
+version = "=0.3.0"
 
 # Actix
 [dependencies.actix-web]
@@ -99,7 +99,6 @@ version = "0.100.0"
 # - Single-binary distribution (Homebrew philosophy)
 # - Offline single-file deployments
 ui-embedded = ["dep:rust-embed"]
-phase01-observation = []
 
 [dev-dependencies]
 ng-gateway-native = { workspace = true }

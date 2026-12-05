@@ -52,7 +52,8 @@ mod tests {
     use super::*;
     use std::{
         cell::Cell,
-        future::ready,
+        future::{ready, Ready},
+        ptr,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -62,7 +63,7 @@ mod tests {
 
     #[test]
     fn future_storage_refuses_before_factory_and_recovers_exact_original_quota() {
-        let bytes = Layout::new::<std::future::Ready<[u8; 64]>>().size();
+        let bytes = Layout::new::<Ready<[u8; 64]>>().size();
         let root = ByteBudget::control_bytes().expect("root layout");
         let budget = ByteBudget::try_new(root.checked_add(bytes).expect("test quota total"))
             .expect("test budget admission");
@@ -102,7 +103,7 @@ mod tests {
         type Output = ();
         fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
             self.polled_at.store(
-                std::ptr::from_ref(self.as_ref().get_ref()) as usize,
+                ptr::from_ref(self.as_ref().get_ref()) as usize,
                 Ordering::Release,
             );
             Poll::Pending
@@ -111,7 +112,7 @@ mod tests {
     impl Drop for PendingBody {
         fn drop(&mut self) {
             self.dropped_at
-                .store(std::ptr::from_ref(self) as usize, Ordering::Release);
+                .store(ptr::from_ref(self) as usize, Ordering::Release);
             self.live_credit
                 .store(self.budget.used_bytes(), Ordering::Release);
         }
@@ -170,7 +171,7 @@ mod tests {
         fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
             let this = self.get_mut();
             this.polled_at
-                .store(std::ptr::from_ref(this) as usize, Ordering::Release);
+                .store(ptr::from_ref(this) as usize, Ordering::Release);
             this.bytes[0] = 0xa5;
             Poll::Pending
         }
@@ -180,7 +181,7 @@ mod tests {
         /// Record the real body retirement while its physical Box remains charged.
         fn drop(&mut self) {
             self.retired_at
-                .store(std::ptr::from_ref(self) as usize, Ordering::Release);
+                .store(ptr::from_ref(self) as usize, Ordering::Release);
             self.live_credit
                 .store(self.budget.used_bytes(), Ordering::Release);
             self.bytes[1] = 0x5a;

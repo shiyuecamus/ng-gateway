@@ -1,3 +1,6 @@
+use control_context::Input;
+use tokio::time;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 use ng_gateway_test_support::control_context;
@@ -10,6 +13,7 @@ use ng_driver_dlt645::{
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
+    control::ControlBindingRequest,
     southward::{
         supervised::SupervisedDriver,
         validation::{ActionInputLimits, ActionInputs},
@@ -21,14 +25,14 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
 type Dl645Driver = SupervisedDriver<Dl645Connector>;
 
 async fn wait_connected(driver: &Dl645Driver) {
     let mut conn_rx = driver.subscribe_connection_state();
-    tokio::time::timeout(Duration::from_secs(10), async move {
+    time::timeout(Duration::from_secs(10), async move {
         loop {
             let state = conn_rx.borrow().clone();
             if state.phase.is_connected() {
@@ -43,12 +47,11 @@ async fn wait_connected(driver: &Dl645Driver) {
     .expect("timeout waiting for DL/T 645-1997 driver to connect, please check simulator");
 }
 
-async fn run_single_action<F>(label: &str, make_action: F, params: serde_json::Value)
+async fn run_single_action<F>(label: &str, make_action: F, params: Value)
 where
     F: FnOnce(i32) -> Dl645Action,
 {
-    let control_input =
-        control_context::Input::new().expect("original input/context receiving fixture");
+    let control_input = Input::new().expect("original input/context receiving fixture");
     init_tracing();
 
     let host = "127.0.0.1";
@@ -68,7 +71,7 @@ where
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(supervisor_ingress),
     );
     let driver: Dl645Driver = SupervisedDriver::new(loop_);
@@ -97,7 +100,7 @@ where
     });
     let binding = driver.resolve_control_binding(
         control_context::authority_id(),
-        ng_gateway_sdk::control::ControlBindingRequest::Action {
+        ControlBindingRequest::Action {
             device: device_arc.as_ref(),
             action: &action,
             parameters: &typed,

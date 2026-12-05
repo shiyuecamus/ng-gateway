@@ -5,5 +5,6 @@ mod banner;
 mod build;
 mod bundles;
 pub mod context;
-#[cfg(feature = "phase01-observation")]
+pub mod installation;
 pub mod observations;
+mod run;

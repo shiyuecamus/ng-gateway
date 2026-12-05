@@ -2,6 +2,8 @@
 
 use super::connection::DecimalU64;
 use ng_gateway_models::change::Patch;
+#[cfg(test)]
+use schemars::{Schema, SchemaGenerator};
 use serde::{
     de::{value::MapAccessDeserializer, MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -142,7 +144,7 @@ named_object!(AppQueueEditRequest);
 named_object!(AppQueueChangeRequest);
 
 #[cfg(test)]
-fn uuid_request_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn uuid_request_schema(_: &mut SchemaGenerator) -> Schema {
     let hyphenated = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
     schemars::json_schema!({
         "type": "string",

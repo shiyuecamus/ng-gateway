@@ -1,3 +1,14 @@
+use crate::connection::{
+    application::Pending,
+    confirmation::{Batch, Budget},
+    interrogation::Budget as InterrogationBudget,
+};
+use broadcast::{Receiver as BroadcastReceiver, Sender as BroadcastSender};
+use bytes::Bytes;
+use mpsc::{Receiver, Sender as MpscSender};
+use ng_gateway_sdk::cancellation::Cancellation;
+use oneshot::Sender;
+use watch::{Receiver as WatchReceiver, Sender as WatchSender};
 mod application;
 mod confirmation;
 pub mod interrogation;
@@ -12,8 +23,6 @@ use ng_proto_iec104::{
     asdu::Asdu,
     frame::{Apdu, Function, MAX_FRAME_BYTES},
 };
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::{
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
@@ -25,10 +34,10 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{broadcast, mpsc, oneshot, watch, Mutex},
     task::JoinHandle,
-    time::sleep_until,
+    time::{sleep_until, Instant as TimeInstant},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
+use tracing::{Instrument, Span};
 
 pub trait Iec104Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> Iec104Stream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -44,7 +53,7 @@ enum Priority {
 enum Request {
     I(OutboundI),
     U(Function),
-    Batch(Box<confirmation::Batch>),
+    Batch(Box<Batch>),
 }
 
 const CONTROL_QUEUED: u8 = 0;
@@ -75,9 +84,9 @@ pub struct ReceivedAsdu {
 #[derive(Debug)]
 struct ControlWrite {
     deadline: Instant,
-    cancel: ng_gateway_sdk::cancellation::Cancellation,
+    cancel: Cancellation,
     phase: Arc<AtomicU8>,
-    reply: oneshot::Sender<Result<TransportWritten, Error>>,
+    reply: Sender<Result<TransportWritten, Error>>,
 }
 
 /// Every queued I-frame is bounded by MAX_FRAME_BYTES before admission.
@@ -86,7 +95,7 @@ struct OutboundI {
     asdu: Asdu,
     priority: Priority,
     control: Option<ControlWrite>,
-    application: Option<Box<application::Pending>>,
+    application: Option<Box<Pending>>,
 }
 
 impl OutboundI {
@@ -96,7 +105,7 @@ impl OutboundI {
         }
         asdu.identifier.validate_payload(&asdu.raw)?;
         // A small Bytes view must not keep an arbitrarily large source frame alive.
-        asdu.raw = bytes::Bytes::copy_from_slice(&asdu.raw);
+        asdu.raw = Bytes::copy_from_slice(&asdu.raw);
         Ok(Self {
             asdu,
             priority,
@@ -134,7 +143,7 @@ impl OutboundI {
 
 /// Dropping the caller future closes the same admission gate as explicit cancel.
 struct ControlWaitGuard {
-    cancel: ng_gateway_sdk::cancellation::Cancellation,
+    cancel: Cancellation,
     phase: Arc<AtomicU8>,
     /// A terminal writer reply must not revoke an enclosing read exchange.
     completed: bool,
@@ -177,15 +186,15 @@ impl Drop for ControlWaitGuard {
 }
 
 pub struct Connection {
-    control_budget: Option<confirmation::Budget>,
-    interrogation_budget: Option<interrogation::Budget>,
-    sender: Arc<ArcSwapOption<mpsc::Sender<Request>>>,
-    events_tx: broadcast::Sender<SessionEvent>,
-    asdu_tx: mpsc::Sender<ReceivedAsdu>,
-    asdu_rx: Mutex<Option<mpsc::Receiver<ReceivedAsdu>>>,
+    control_budget: Option<Budget>,
+    interrogation_budget: Option<InterrogationBudget>,
+    sender: Arc<ArcSwapOption<MpscSender<Request>>>,
+    events_tx: BroadcastSender<SessionEvent>,
+    asdu_tx: MpscSender<ReceivedAsdu>,
+    asdu_rx: Mutex<Option<Receiver<ReceivedAsdu>>>,
     asdu_drops: AtomicU64,
-    lifecycle_tx: watch::Sender<ConnectionLifecycle>,
-    lifecycle_rx: watch::Receiver<ConnectionLifecycle>,
+    lifecycle_tx: WatchSender<ConnectionLifecycle>,
+    lifecycle_rx: WatchReceiver<ConnectionLifecycle>,
 }
 
 impl Connection {
@@ -209,7 +218,7 @@ impl Connection {
         &self,
         mut request: OutboundI,
         deadline: Instant,
-        cancel: ng_gateway_sdk::cancellation::Cancellation,
+        cancel: Cancellation,
     ) -> Result<TransportWritten, Error> {
         if cancel.is_cancelled() {
             return Err(Error::ErrSendRequestCancelled);
@@ -237,7 +246,7 @@ impl Connection {
             phase,
             reply,
         });
-        let deadline = tokio::time::Instant::from_std(deadline);
+        let deadline = TimeInstant::from_std(deadline);
         tokio::select! {
             biased;
             _ = guard.cancel.cancelled() => return Err(guard.abandon(false)),
@@ -255,11 +264,11 @@ impl Connection {
         }
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
+    pub fn subscribe_events(&self) -> BroadcastReceiver<SessionEvent> {
         self.events_tx.subscribe()
     }
 
-    pub async fn take_asdu_receiver(&self) -> Option<mpsc::Receiver<ReceivedAsdu>> {
+    pub async fn take_asdu_receiver(&self) -> Option<Receiver<ReceivedAsdu>> {
         let mut guard = self.asdu_rx.lock().await;
         guard.take()
     }
@@ -269,7 +278,7 @@ impl Connection {
         self.asdu_drops.load(Ordering::Acquire)
     }
 
-    pub fn lifecycle(&self) -> watch::Receiver<ConnectionLifecycle> {
+    pub fn lifecycle(&self) -> WatchReceiver<ConnectionLifecycle> {
         self.lifecycle_rx.clone()
     }
 
@@ -393,18 +402,11 @@ impl Connection {
     }
 }
 
-/// Production owns an existing transport; only fault tests may request a lab TCP open.
-enum TransportBinding {
-    Connected(Transport),
-    #[cfg(test)]
-    Connect(SocketAddr),
-}
-
 pub struct ConnectionTask {
     session: Arc<Connection>,
     inner_cancel: CancellationToken,
     config: ConnectionConfig,
-    binding: TransportBinding,
+    transport: Transport,
 }
 
 impl ConnectionTask {
@@ -419,20 +421,17 @@ impl ConnectionTask {
 
     /// Own the real transport loop; completion proves the writer was dropped.
     pub async fn run(self) {
-        match self.binding {
-            TransportBinding::Connected(stream) => {
-                io::run_connection_with_stream(self.session, stream, self.config, self.inner_cancel)
-                    .await
-            }
-            #[cfg(test)]
-            TransportBinding::Connect(address) => {
-                io::run_connection(self.session, address, self.config, self.inner_cancel).await
-            }
-        }
+        io::run_connection_with_stream(
+            self.session,
+            self.transport,
+            self.config,
+            self.inner_cancel,
+        )
+        .await;
     }
 
     pub fn spawn(self) -> JoinHandle<()> {
-        let span = tracing::Span::current();
+        let span = Span::current();
         tokio::spawn(async move { self.run().await }.instrument(span))
     }
 
@@ -442,16 +441,19 @@ impl ConnectionTask {
 }
 
 impl Connection {
-    /// Bind queues, native budgets and a single task owner to an already owned transport.
-    fn bind(config: ConnectionConfig, binding: TransportBinding) -> (Arc<Self>, ConnectionTask) {
+    /// Transfer an owned metered transport into exactly one connection/task pair.
+    pub fn with_stream(
+        config: ConnectionConfig,
+        stream: impl Iec104Stream + 'static,
+    ) -> (Arc<Self>, ConnectionTask) {
         let (events_tx, _rx) = broadcast::channel::<SessionEvent>(1024);
         let (lifecycle_tx, lifecycle_rx) = watch::channel(ConnectionLifecycle::Idle);
         let (asdu_tx, asdu_rx) = mpsc::channel::<ReceivedAsdu>(1024);
-        let sender: Arc<ArcSwapOption<mpsc::Sender<Request>>> = Arc::new(ArcSwapOption::from(None));
+        let sender: Arc<ArcSwapOption<MpscSender<Request>>> = Arc::new(ArcSwapOption::from(None));
 
         let session = Arc::new(Connection {
-            control_budget: confirmation::Budget::new(&config),
-            interrogation_budget: interrogation::Budget::new(&config),
+            control_budget: Budget::new(&config),
+            interrogation_budget: InterrogationBudget::new(&config),
             sender,
             events_tx,
             asdu_tx,
@@ -464,24 +466,10 @@ impl Connection {
             session: Arc::clone(&session),
             inner_cancel: CancellationToken::new(),
             config,
-            binding,
+            transport: Box::new(stream),
         };
         (session, event_loop)
     }
-
-    /// Transfer an owned metered transport into exactly one connection/task pair.
-    pub fn with_stream(
-        config: ConnectionConfig,
-        stream: impl Iec104Stream + 'static,
-    ) -> (Arc<Self>, ConnectionTask) {
-        Self::bind(config, TransportBinding::Connected(Box::new(stream)))
-    }
-}
-
-/// Only fault-injection tests exercise a task that opens its own unmetered lab socket.
-#[cfg(test)]
-fn create(socket_addr: SocketAddr, config: ConnectionConfig) -> (Arc<Connection>, ConnectionTask) {
-    Connection::bind(config, TransportBinding::Connect(socket_addr))
 }
 
 #[cfg(test)]

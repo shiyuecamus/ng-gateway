@@ -1,5 +1,7 @@
 //! Actual supervised data/control paths against an independently encoded manual peer.
 
+use control_context::Input;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 use common::{build_init_context, build_versioned_topology, init_tracing};
@@ -12,9 +14,12 @@ use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
-    ingress::IngressGeneration,
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
+        TimedIngressReceipt,
+    },
     northward::NorthwardData,
-    southward::{supervised::SupervisedDriver, types::AccessMode, Driver},
+    southward::{supervised::SupervisedDriver, types::AccessMode, Driver, RuntimeParameter},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
@@ -25,6 +30,7 @@ use ng_gateway_sdk::{
 use ng_gateway_test_support::control_context;
 use serde_json::Value;
 use std::{
+    env,
     error::Error,
     process::Stdio,
     sync::{
@@ -33,7 +39,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+    time,
+};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -41,7 +51,7 @@ use tokio_util::sync::CancellationToken;
 async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let path = std::env::var("NG_DLT645_REFERENCE_PEER")?;
+    let path = env::var("NG_DLT645_REFERENCE_PEER")?;
     for (edition, version, fault) in [
         (1997, Dl645Version::V1997, "normal"),
         (2007, Dl645Version::V2007, "normal"),
@@ -51,7 +61,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
         (2007, Dl645Version::V2007, "nonempty"),
         (2007, Dl645Version::V2007, "silent"),
     ] {
-        let mut peer = tokio::process::Command::new("python3")
+        let mut peer = Command::new("python3")
             .args([
                 path.as_str(),
                 "--version",
@@ -64,7 +74,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
             .kill_on_drop(true)
             .spawn()?;
         let mut lines = BufReader::new(peer.stdout.take().ok_or("no peer output")?).lines();
-        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        let ready = time::timeout(Duration::from_secs(5), lines.next_line())
             .await??
             .ok_or("peer not ready")?;
         let ready: Value = serde_json::from_str(&ready)?;
@@ -83,13 +93,13 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
         let (owner, _) = SupervisorLoop::new_noop_with_span(
             connector,
             SupervisorParams::default(),
-            tracing::Span::current(),
+            Span::current(),
             Some(ingress),
         );
         let driver = SupervisedDriver::new(owner);
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        time::timeout(Duration::from_secs(5), async {
             while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
@@ -141,10 +151,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
                 command: "native-control".into(),
                 input_parameters: vec![Arc::new(parameter.clone())],
             };
-            let inputs = [(
-                Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>,
-                value,
-            )];
+            let inputs = [(Arc::new(parameter) as Arc<dyn RuntimeParameter>, value)];
             let binding = driver.resolve_control_binding(
                 control_context::authority_id(),
                 ControlBindingRequest::Action {
@@ -158,7 +165,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
                     Arc::clone(&device),
                     Arc::new(action),
                     inputs.to_vec(),
-                    control_context::Input::new()
+                    Input::new()
                         .expect("standalone original control input")
                         .context(device.as_ref(), binding, Duration::from_millis(250), None),
                 )
@@ -172,7 +179,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
             }
             // Send-only is deliberately uncertain; wait for independent wire observation
             // before terminating this lab peer, without changing the driver outcome.
-            tokio::time::timeout(Duration::from_secs(2), async {
+            time::timeout(Duration::from_secs(2), async {
                 loop {
                     let line = lines
                         .next_line()
@@ -191,7 +198,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
             })
             .await??;
         }
-        tokio::time::timeout(Duration::from_secs(2), driver.stop()).await??;
+        time::timeout(Duration::from_secs(2), driver.stop()).await??;
         peer.start_kill()?;
         peer.wait().await?;
         while let Some(line) = lines.next_line().await? {
@@ -219,28 +226,25 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
 /// This direct driver fixture owns a visibility token, not a Core storage receipt.
 #[derive(Debug)]
 struct FixtureGeneration(AtomicBool);
-impl ng_gateway_sdk::ingress::SampleIngress for FixtureGeneration {
-    fn generation(&self) -> Result<IngressGeneration, ng_gateway_sdk::ingress::IngressError> {
+impl SampleIngress for FixtureGeneration {
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
         if self.0.load(Ordering::Acquire) {
             Ok(IngressGeneration {
                 config_epoch: 1,
                 session_epoch: 1,
             })
         } else {
-            Err(ng_gateway_sdk::ingress::IngressError::RetirementUnconfirmed)
+            Err(IngressError::RetirementUnconfirmed)
         }
     }
-    fn retire_generation(
-        &self,
-        generation: IngressGeneration,
-    ) -> Result<(), ng_gateway_sdk::ingress::IngressError> {
+    fn retire_generation(&self, generation: IngressGeneration) -> Result<(), IngressError> {
         if generation
             != (IngressGeneration {
                 config_epoch: 1,
                 session_epoch: 1,
             })
         {
-            return Err(ng_gateway_sdk::ingress::IngressError::RetirementUnconfirmed);
+            return Err(IngressError::RetirementUnconfirmed);
         }
         self.0.store(false, Ordering::Release);
         Ok(())
@@ -249,46 +253,42 @@ impl ng_gateway_sdk::ingress::SampleIngress for FixtureGeneration {
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
-    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
     fn accept_before(
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
         _: Instant,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+    ) -> Result<TimedIngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
     fn accept_patches(
         &self,
         _: IngressGeneration,
-        _: &[ng_gateway_sdk::ingress::PointPatch],
-    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
 }
 
@@ -297,12 +297,12 @@ impl ng_gateway_sdk::ingress::SampleIngress for FixtureGeneration {
 async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_real_tcp(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let peer = std::env::var("NG_DLT645_REFERENCE_PEER")?;
+    let peer = env::var("NG_DLT645_REFERENCE_PEER")?;
     for (version, number, di) in [
         (Dl645Version::V1997, 1997, "9010"),
         (Dl645Version::V2007, 2007, "00000100"),
     ] {
-        let mut child = tokio::process::Command::new("python3")
+        let mut child = Command::new("python3")
             .args([peer.as_str(), "--version", &number.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -310,7 +310,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
             .spawn()?;
         let stdout = child.stdout.take().ok_or("missing reference output")?;
         let mut lines = BufReader::new(stdout).lines();
-        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        let ready = time::timeout(Duration::from_secs(5), lines.next_line())
             .await??
             .ok_or("no ready record")?;
         let ready: Value = serde_json::from_str(&ready)?;
@@ -328,13 +328,13 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
         let (owner, _) = SupervisorLoop::new_noop_with_span(
             connector,
             SupervisorParams::default(),
-            tracing::Span::current(),
+            Span::current(),
             Some(ingress),
         );
         let driver = SupervisedDriver::new(owner);
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        time::timeout(Duration::from_secs(5), async {
             while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
@@ -388,7 +388,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                 Arc::clone(&device),
                 Arc::clone(&points[0]),
                 &wire_value,
-                control_context::Input::new()
+                Input::new()
                     .expect("standalone original control input")
                     .context(device.as_ref(), binding, Duration::from_secs(2), None),
             )
@@ -431,7 +431,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                 Arc::clone(&device),
                 Arc::new(action),
                 parameters.to_vec(),
-                control_context::Input::new()
+                Input::new()
                     .expect("standalone original control input")
                     .context(device.as_ref(), binding, Duration::from_secs(2), None),
             )
@@ -447,7 +447,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
             })
             .ok_or("missing actual readback")?;
         assert_eq!(sample.value.as_ref(), Some(&NGValue::Float64(15.0)));
-        tokio::time::timeout(Duration::from_secs(2), driver.stop()).await??;
+        time::timeout(Duration::from_secs(2), driver.stop()).await??;
         child.start_kill()?;
         child.wait().await?;
         let mut records = Vec::new();

@@ -1,3 +1,4 @@
+use std::error::Error as StdError;
 use thiserror::Error;
 
 /// Failure to initialize an application component.
@@ -10,7 +11,7 @@ pub enum InitContextError {
         stage: &'static str,
         /// Original typed failure, without formatting away its identity.
         #[source]
-        cause: Box<dyn std::error::Error + Send + Sync>,
+        cause: Box<dyn StdError + Send + Sync>,
     },
     /// A bundled artifact could not be prepared during initialization.
     #[error("primitive error: {0}")]

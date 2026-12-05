@@ -3,7 +3,7 @@
 本目录用于管理 NG Gateway 的 **Homebrew（macOS）发布** 相关资源，目标是实现：
 
 - **用户侧安装简单**：`brew install <tap>/ng-gateway`
-- **运行即用**：默认提供 `gateway.toml`、内置 drivers/plugins；SQLite DB 在首次启动时按 `boot` 基线一次性初始化
+- **运行即用**：默认提供 `gateway.toml`、内置 drivers/plugins；首次安装时执行 `ng-gateway --init-empty` 建立 SQLite 库
 - **单机分发友好**：支持 `ui-embedded`（将 `ui-dist/` 内嵌到二进制），避免用户装 Node/pnpm
 
 ---
@@ -99,7 +99,7 @@ brew install ng-gateway
 并把如下文件/目录放到这个运行目录（或建立符号链接）：
 
 - `gateway.toml`
-- `data/`（数据库文件会在首次启动时生成到 `./data/ng-gateway.db`）
+- `data/`（显式初始化后数据库位于 `./data/ng-gateway.db`）
 - `drivers/`、`plugins/`
 - `certs/`、`pki/`（运行时生成/写入）
 
@@ -146,7 +146,7 @@ ng-gateway --version || true
 健康检查：
 
 ```bash
-curl -fsS "http://127.0.0.1:8978/health"
+curl -fsS "http://127.0.0.1:8978/health/ready"
 ```
 
 ### 3) brew services 管理
@@ -160,6 +160,7 @@ brew tap homebrew/services
 启动/查看/停止：
 
 ```bash
+ng-gateway --init-empty   # 仅首次安装空库时执行
 brew services start ng-gateway
 brew services list
 brew services stop ng-gateway

@@ -6,7 +6,7 @@ use super::{
     integer, invalid,
     native::AuditArguments,
     nonnegative, uuid, ControlError, IdentityFingerprint, JsonLimits, RegistrationOutcome,
-    SqliteControlOperations, StoredOperation,
+    SqliteControlOperations, StoredOperation, WriteClass, WriteCommand, WriteCommit,
 };
 use crate::{
     control_authority::ControlAuthorityRepository,
@@ -28,19 +28,279 @@ use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
-use sea_orm::{DatabaseTransaction, QueryResult};
+use sea_orm::{DatabaseConnection, DatabaseTransaction, DbErr, QueryResult};
+use std::mem;
 use uuid::Uuid;
 
 impl SqliteControlOperations {
-    /// Borrow the authenticated input; identity replay remains inside the original writer transaction.
-    /// Every returned operation owns its own original-domain receipt through its actual consumer.
+    /// Schedule authenticated registration under its original input and receiving owners.
     pub async fn register(
         &self,
-        registration: &ControlRegistration,
+        registration: Shared<ControlRegistration>,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
     ) -> Result<RegistrationOutcome, ControlError> {
-        let db = &self.db;
+        let bytes = registration
+            .principal
+            .capacity()
+            .saturating_add(registration.scope.capacity())
+            .saturating_add(registration.idempotency_key.capacity());
+        let mut admission = Self::write_admission(WriteClass::Control, bytes);
+        let work = self.writer.application_work_limit();
+        admission.charge_json(&registration.client_request, work)?;
+        admission.charge_json(&registration.target_snapshot, work)?;
+        admission.charge_bytes(
+            registration
+                .binding
+                .footprints
+                .capacity()
+                .checked_mul(mem::size_of::<ControlFootprint>())
+                .ok_or(ControlError::CapacityExhausted)?,
+        )?;
+        for footprint in &registration.binding.footprints {
+            admission.work = admission
+                .work
+                .checked_add(1)
+                .filter(|next| *next <= work)
+                .ok_or(ControlError::CapacityExhausted)?;
+            match footprint {
+                ControlFootprint::Object { space, key } => {
+                    admission.charge_bytes(space.capacity())?;
+                    admission.charge_bytes(key.capacity())?;
+                }
+                ControlFootprint::Range { space, .. } => {
+                    admission.charge_bytes(space.capacity())?
+                }
+                ControlFootprint::WholeAuthority => {}
+            }
+        }
+        self.writer
+            .submit(admission, || {
+                Ok(Register {
+                    registration,
+                    limits: *limits,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
+    }
+
+    /// Decode the original complete row before returning or comparing any projected field.
+    fn receive_registration_row(
+        row: QueryResult,
+        receiving: &Shared<DataLease>,
+    ) -> Result<BackingOwner<ControlOperation, ByteLease>, ControlError> {
+        let mut output = ByteLease::new(receiving.budget().clone());
+        let operation = Receiving::new(&mut output, receiving).operation(&row)?;
+        drop(row);
+        Ok(BackingOwner::new(operation, output))
+    }
+
+    /// Keep the exact original by-ID SELECT on this writer, including all stored limit checks.
+    async fn registration_operation(
+        transaction: &DatabaseTransaction,
+        id: Uuid,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<BackingOwner<ControlOperation, ByteLease>>, ControlError> {
+        let mut arguments = AuditArguments::new(receiving)?;
+        arguments.display(format_args!("{id}"))?;
+        arguments
+            .one(
+                transaction,
+                "SELECT * FROM control_operation WHERE operation_id=?",
+            )
+            .await?
+            .map(|row| Self::receive_registration_row(row, receiving))
+            .transpose()
+    }
+}
+
+impl AuditArguments {
+    /// Build the original31 parameters in order, with native ownership before every copy.
+    pub(super) fn registration(
+        stored: &StoredOperation,
+        client_request: BackingOwner<String, ByteLease>,
+        target_snapshot: BackingOwner<String, ByteLease>,
+        limits: &ControlCapacity,
+        retained_bytes: u64,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Self, ControlError> {
+        let operation = &stored.operation;
+        let max_events = stored.max_events;
+        let remaining_bytes = stored.remaining_bytes;
+        let mut args = AuditArguments::new(receiving)?;
+        args.display(format_args!("{}", operation.operation_id))?;
+        args.text(&operation.principal)?;
+        args.text(&operation.scope)?;
+        args.text(&operation.idempotency_key)?;
+        args.retained(client_request)?;
+        args.text(&operation.fingerprint)?;
+        args.retained(target_snapshot)?;
+        args.int(operation.channel_id)?;
+        args.int(operation.device_id)?;
+        args.display(format_args!("{}", operation.binding.authority_id))?;
+        args.long(integer(operation.authority_binding_revision)?)?;
+        args.binding(&operation.binding, limits.max_binding_bytes)?;
+        args.long(limits.max_footprints as i64)?;
+        args.long(integer(limits.max_binding_bytes)?)?;
+        args.long(integer(operation.configuration_revision)?)?;
+        args.int(i32::from(operation.binding.requires_termination))?;
+        args.int(i32::from(operation.binding.requires_release))?;
+        args.timestamp(operation.deadline)?;
+        args.display(format_args!("{}", operation.state))?;
+        args.nullable_text(None)?;
+        args.int(0)?;
+        args.int(0)?;
+        args.long(integer(max_events)?)?;
+        args.long(integer(limits.max_event_bytes)?)?;
+        args.long(limits.max_json_depth as i64)?;
+        args.long(limits.max_json_nodes as i64)?;
+        args.long(integer(limits.max_request_bytes)?)?;
+        args.long(integer(retained_bytes)?)?;
+        args.long(integer(remaining_bytes)?)?;
+        args.timestamp(operation.created_at)?;
+        args.timestamp(operation.updated_at)?;
+        Ok(args)
+    }
+}
+
+/// Borrow the original footprint without constructing duplicate String columns.
+struct FootprintColumns<'a> {
+    /// Original native discriminator.
+    kind: &'static str,
+    /// Original optional coordinate space.
+    space: Option<&'a str>,
+    /// Original optional object address.
+    key: Option<&'a str>,
+    /// Original optional signed half-open start.
+    start: Option<i64>,
+    /// Original optional signed half-open end.
+    end: Option<i64>,
+}
+impl<'a> From<&'a ControlFootprint> for FootprintColumns<'a> {
+    fn from(value: &'a ControlFootprint) -> Self {
+        match value {
+            ControlFootprint::Object { space, key } => Self {
+                kind: "object",
+                space: Some(space),
+                key: Some(key),
+                start: None,
+                end: None,
+            },
+            ControlFootprint::Range {
+                space,
+                start,
+                end_exclusive,
+            } => Self {
+                kind: "range",
+                space: Some(space),
+                key: None,
+                start: Some(*start as i64),
+                end: Some(*end_exclusive as i64),
+            },
+            ControlFootprint::WholeAuthority => Self {
+                kind: "wholeAuthority",
+                space: None,
+                key: None,
+                start: None,
+                end: None,
+            },
+        }
+    }
+}
+impl FootprintColumns<'_> {
+    /// Preserve all original exclusion predicates and parameter positions on this writer.
+    async fn conflict(
+        &self,
+        transaction: &DatabaseTransaction,
+        authority: PhysicalAuthorityId,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<Uuid>, ControlError> {
+        let mut args = AuditArguments::new(receiving)?;
+        args.display(format_args!("{authority}"))?;
+        args.text(self.kind)?;
+        args.nullable_text(self.space)?;
+        args.text(self.kind)?;
+        args.nullable_text(self.key)?;
+        args.text(self.kind)?;
+        args.nullable_long(self.end)?;
+        args.nullable_long(self.start)?;
+        let row = args.one(transaction,
+            "SELECT operation_id FROM control_operation_occupancy WHERE authority_id=? AND (kind='wholeAuthority' OR ?='wholeAuthority' OR (space=? AND ((kind='object' AND ?='object' AND object_key=?) OR (kind='range' AND ?='range' AND range_start<? AND ?<range_end)))) LIMIT 1"
+        ).await?;
+        row.map(|row| {
+            let text = native_text::text(&row, "operation_id")
+                .map_err(|error| match error {
+                    TextError::Database(error) => ControlError::Database(error),
+                    TextError::Capacity => ControlError::ReceivingCapacity,
+                })?
+                .ok_or_else(|| {
+                    ControlError::Database(DbErr::Type(
+                        "A null value was encountered while decoding \"operation_id\"".into(),
+                    ))
+                })?;
+            uuid(text)
+        })
+        .transpose()
+    }
+
+    /// Insert claim before occupancy with the original two distinct native completions.
+    async fn insert(
+        &self,
+        transaction: &DatabaseTransaction,
+        operation: &ControlOperation,
+        ordinal: usize,
+        receiving: &Shared<DataLease>,
+    ) -> Result<(), ControlError> {
+        let mut args = AuditArguments::new(receiving)?;
+        args.display(format_args!("{}", operation.operation_id))?;
+        args.int(ordinal as i32)?;
+        args.display(format_args!("{}", operation.binding.authority_id))?;
+        args.text(self.kind)?;
+        args.nullable_text(self.space)?;
+        args.nullable_text(self.key)?;
+        args.nullable_long(self.start)?;
+        args.nullable_long(self.end)?;
+        args.execute(transaction,
+            "INSERT INTO control_operation_claim(operation_id,ordinal,authority_id,kind,space,object_key,range_start,range_end) VALUES(?,?,?,?,?,?,?,?)"
+        ).await?;
+        let mut args = AuditArguments::new(receiving)?;
+        args.display(format_args!("{}", operation.operation_id))?;
+        args.int(ordinal as i32)?;
+        args.display(format_args!("{}", operation.binding.authority_id))?;
+        args.int(operation.channel_id)?;
+        args.int(operation.device_id)?;
+        args.text(self.kind)?;
+        args.nullable_text(self.space)?;
+        args.nullable_text(self.key)?;
+        args.nullable_long(self.start)?;
+        args.nullable_long(self.end)?;
+        args.execute(transaction,
+            "INSERT INTO control_operation_occupancy(operation_id,ordinal,authority_id,channel_id,device_id,kind,space,object_key,range_start,range_end) VALUES(?,?,?,?,?,?,?,?,?,?)"
+        ).await?;
+        Ok(())
+    }
+}
+
+/// The already authenticated registration stays owned until its SQLite transaction resolves.
+struct Register {
+    registration: Shared<ControlRegistration>,
+    limits: ControlCapacity,
+    receiving: Shared<DataLease>,
+}
+
+#[async_trait::async_trait]
+impl WriteCommand for Register {
+    type Output = RegistrationOutcome;
+    type Error = ControlError;
+    async fn execute(
+        self,
+        db: &DatabaseConnection,
+        commit: WriteCommit,
+    ) -> Result<Self::Output, Self::Error> {
+        let registration = &*self.registration;
+        let limits = &self.limits;
+        let receiving = &self.receiving;
         let IdentityFingerprint {
             client_request,
             fingerprint,
@@ -56,6 +316,7 @@ impl SqliteControlOperations {
             return Err(invalid("operation UUID must not be nil"));
         }
         let transaction = begin_write(db).await?;
+        let result: Result<_, ControlError> = async {
         let mut arguments = AuditArguments::new(receiving)?;
         arguments.text(&registration.principal)?;
         arguments.text(&registration.scope)?;
@@ -63,23 +324,31 @@ impl SqliteControlOperations {
         let existing = arguments.one(&transaction,
             "SELECT * FROM control_operation WHERE principal=? AND scope=? AND idempotency_key=?").await?;
         if let Some(row) = existing {
-            let existing = Self::receive_registration_row(row, receiving)?;
+            let existing = SqliteControlOperations::receive_registration_row(row, receiving)?;
             if existing.fingerprint != *fingerprint {
                 return Err(ControlError::IdempotencyConflict);
             }
             if registration.operation_id != existing.operation_id
-                && Self::registration_operation(&transaction, registration.operation_id, receiving)
-                    .await?
-                    .is_some()
+                && SqliteControlOperations::registration_operation(
+                    &transaction,
+                    registration.operation_id,
+                    receiving,
+                )
+                .await?
+                .is_some()
             {
                 return Err(ControlError::OperationIdConflict(registration.operation_id));
             }
-            transaction.commit().await?;
+
             return Ok(RegistrationOutcome::Existing(existing));
         }
-        if Self::registration_operation(&transaction, registration.operation_id, receiving)
-            .await?
-            .is_some()
+        if SqliteControlOperations::registration_operation(
+            &transaction,
+            registration.operation_id,
+            receiving,
+        )
+        .await?
+        .is_some()
         {
             return Err(ControlError::OperationIdConflict(registration.operation_id));
         }
@@ -312,209 +581,18 @@ impl SqliteControlOperations {
             receiving,
         )
         .await?;
-        let operation =
-            Self::registration_operation(&transaction, stored.operation.operation_id, receiving)
-                .await?
-                .ok_or(ControlError::Missing(stored.operation.operation_id))?;
-        transaction.commit().await?;
+        let operation = SqliteControlOperations::registration_operation(
+            &transaction,
+            stored.operation.operation_id,
+            receiving,
+        )
+        .await?
+        .ok_or(ControlError::Missing(stored.operation.operation_id))?;
+
         drop(stored);
         drop(storage);
         Ok(RegistrationOutcome::Created(operation))
-    }
-
-    /// Decode the original complete row before returning or comparing any projected field.
-    fn receive_registration_row(
-        row: QueryResult,
-        receiving: &Shared<DataLease>,
-    ) -> Result<BackingOwner<ControlOperation, ByteLease>, ControlError> {
-        let mut output = ByteLease::new(receiving.budget().clone());
-        let operation = Receiving::new(&mut output, receiving).operation(&row)?;
-        drop(row);
-        Ok(BackingOwner::new(operation, output))
-    }
-
-    /// Keep the exact original by-ID SELECT on this writer, including all stored limit checks.
-    async fn registration_operation(
-        transaction: &DatabaseTransaction,
-        id: Uuid,
-        receiving: &Shared<DataLease>,
-    ) -> Result<Option<BackingOwner<ControlOperation, ByteLease>>, ControlError> {
-        let mut arguments = AuditArguments::new(receiving)?;
-        arguments.display(format_args!("{id}"))?;
-        arguments
-            .one(
-                transaction,
-                "SELECT * FROM control_operation WHERE operation_id=?",
-            )
-            .await?
-            .map(|row| Self::receive_registration_row(row, receiving))
-            .transpose()
-    }
-}
-
-impl AuditArguments {
-    /// Build the original31 parameters in order, with native ownership before every copy.
-    pub(super) fn registration(
-        stored: &StoredOperation,
-        client_request: BackingOwner<String, ByteLease>,
-        target_snapshot: BackingOwner<String, ByteLease>,
-        limits: &ControlCapacity,
-        retained_bytes: u64,
-        receiving: &Shared<DataLease>,
-    ) -> Result<Self, ControlError> {
-        let operation = &stored.operation;
-        let max_events = stored.max_events;
-        let remaining_bytes = stored.remaining_bytes;
-        let mut args = AuditArguments::new(receiving)?;
-        args.display(format_args!("{}", operation.operation_id))?;
-        args.text(&operation.principal)?;
-        args.text(&operation.scope)?;
-        args.text(&operation.idempotency_key)?;
-        args.retained(client_request)?;
-        args.text(&operation.fingerprint)?;
-        args.retained(target_snapshot)?;
-        args.int(operation.channel_id)?;
-        args.int(operation.device_id)?;
-        args.display(format_args!("{}", operation.binding.authority_id))?;
-        args.long(integer(operation.authority_binding_revision)?)?;
-        args.binding(&operation.binding, limits.max_binding_bytes)?;
-        args.long(limits.max_footprints as i64)?;
-        args.long(integer(limits.max_binding_bytes)?)?;
-        args.long(integer(operation.configuration_revision)?)?;
-        args.int(i32::from(operation.binding.requires_termination))?;
-        args.int(i32::from(operation.binding.requires_release))?;
-        args.timestamp(operation.deadline)?;
-        args.display(format_args!("{}", operation.state))?;
-        args.nullable_text(None)?;
-        args.int(0)?;
-        args.int(0)?;
-        args.long(integer(max_events)?)?;
-        args.long(integer(limits.max_event_bytes)?)?;
-        args.long(limits.max_json_depth as i64)?;
-        args.long(limits.max_json_nodes as i64)?;
-        args.long(integer(limits.max_request_bytes)?)?;
-        args.long(integer(retained_bytes)?)?;
-        args.long(integer(remaining_bytes)?)?;
-        args.timestamp(operation.created_at)?;
-        args.timestamp(operation.updated_at)?;
-        Ok(args)
-    }
-}
-
-/// Borrow the original footprint without constructing duplicate String columns.
-struct FootprintColumns<'a> {
-    /// Original native discriminator.
-    kind: &'static str,
-    /// Original optional coordinate space.
-    space: Option<&'a str>,
-    /// Original optional object address.
-    key: Option<&'a str>,
-    /// Original optional signed half-open start.
-    start: Option<i64>,
-    /// Original optional signed half-open end.
-    end: Option<i64>,
-}
-impl<'a> From<&'a ControlFootprint> for FootprintColumns<'a> {
-    fn from(value: &'a ControlFootprint) -> Self {
-        match value {
-            ControlFootprint::Object { space, key } => Self {
-                kind: "object",
-                space: Some(space),
-                key: Some(key),
-                start: None,
-                end: None,
-            },
-            ControlFootprint::Range {
-                space,
-                start,
-                end_exclusive,
-            } => Self {
-                kind: "range",
-                space: Some(space),
-                key: None,
-                start: Some(*start as i64),
-                end: Some(*end_exclusive as i64),
-            },
-            ControlFootprint::WholeAuthority => Self {
-                kind: "wholeAuthority",
-                space: None,
-                key: None,
-                start: None,
-                end: None,
-            },
-        }
-    }
-}
-impl FootprintColumns<'_> {
-    /// Preserve all original exclusion predicates and parameter positions on this writer.
-    async fn conflict(
-        &self,
-        transaction: &DatabaseTransaction,
-        authority: PhysicalAuthorityId,
-        receiving: &Shared<DataLease>,
-    ) -> Result<Option<Uuid>, ControlError> {
-        let mut args = AuditArguments::new(receiving)?;
-        args.display(format_args!("{authority}"))?;
-        args.text(self.kind)?;
-        args.nullable_text(self.space)?;
-        args.text(self.kind)?;
-        args.nullable_text(self.key)?;
-        args.text(self.kind)?;
-        args.nullable_long(self.end)?;
-        args.nullable_long(self.start)?;
-        let row = args.one(transaction,
-            "SELECT operation_id FROM control_operation_occupancy WHERE authority_id=? AND (kind='wholeAuthority' OR ?='wholeAuthority' OR (space=? AND ((kind='object' AND ?='object' AND object_key=?) OR (kind='range' AND ?='range' AND range_start<? AND ?<range_end)))) LIMIT 1"
-        ).await?;
-        row.map(|row| {
-            let text = native_text::text(&row, "operation_id")
-                .map_err(|error| match error {
-                    TextError::Database(error) => ControlError::Database(error),
-                    TextError::Capacity => ControlError::ReceivingCapacity,
-                })?
-                .ok_or_else(|| {
-                    ControlError::Database(sea_orm::DbErr::Type(
-                        "A null value was encountered while decoding \"operation_id\"".into(),
-                    ))
-                })?;
-            uuid(text)
-        })
-        .transpose()
-    }
-
-    /// Insert claim before occupancy with the original two distinct native completions.
-    async fn insert(
-        &self,
-        transaction: &DatabaseTransaction,
-        operation: &ControlOperation,
-        ordinal: usize,
-        receiving: &Shared<DataLease>,
-    ) -> Result<(), ControlError> {
-        let mut args = AuditArguments::new(receiving)?;
-        args.display(format_args!("{}", operation.operation_id))?;
-        args.int(ordinal as i32)?;
-        args.display(format_args!("{}", operation.binding.authority_id))?;
-        args.text(self.kind)?;
-        args.nullable_text(self.space)?;
-        args.nullable_text(self.key)?;
-        args.nullable_long(self.start)?;
-        args.nullable_long(self.end)?;
-        args.execute(transaction,
-            "INSERT INTO control_operation_claim(operation_id,ordinal,authority_id,kind,space,object_key,range_start,range_end) VALUES(?,?,?,?,?,?,?,?)"
-        ).await?;
-        let mut args = AuditArguments::new(receiving)?;
-        args.display(format_args!("{}", operation.operation_id))?;
-        args.int(ordinal as i32)?;
-        args.display(format_args!("{}", operation.binding.authority_id))?;
-        args.int(operation.channel_id)?;
-        args.int(operation.device_id)?;
-        args.text(self.kind)?;
-        args.nullable_text(self.space)?;
-        args.nullable_text(self.key)?;
-        args.nullable_long(self.start)?;
-        args.nullable_long(self.end)?;
-        args.execute(transaction,
-            "INSERT INTO control_operation_occupancy(operation_id,ordinal,authority_id,channel_id,device_id,kind,space,object_key,range_start,range_end) VALUES(?,?,?,?,?,?,?,?,?,?)"
-        ).await?;
-        Ok(())
+        }.await;
+        commit.conclude(transaction, result).await
     }
 }

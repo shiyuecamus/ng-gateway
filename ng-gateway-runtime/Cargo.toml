@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Aggregate byte admission and owned cancellation for gateway runtime I/O"
 
 [dependencies]
+ng-gateway-models.workspace = true
 bytes = { workspace = true }
 fallible_collections = { version = "=0.5.2", default-features = false }
 maitake-sync.workspace = true

@@ -1,5 +1,6 @@
 //! Independent ordered/selected data-set evidence and malformed AlternateAccess boundaries.
 
+use codec::{InformationReport, Limits};
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as BudgetLimits},
     ber::EncodeLimits,
@@ -8,12 +9,12 @@ use ng_proto_iec61850::{
         alternate::{AlternateAccess, Entry, Selection},
         codec::{self, ObjectName, Pdu, Request, Response, VariableAccess, VariableDefinition},
         control,
-        data::{AccessResult, Data, FloatingPoint},
+        data::{AccessResult, Data, FloatingPoint, Limits as DataLimits},
     },
 };
-use std::{borrow::Cow, error::Error};
+use std::{borrow::Cow, error::Error, result::Result as GenericResult, str as std_str};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = GenericResult<T, Box<dyn Error>>;
 const CAPTURE: &str = include_str!("fixtures/mms_peer_alternate_vectors.txt");
 
 fn fixture(key: &str) -> Result<Vec<u8>> {
@@ -25,7 +26,7 @@ fn fixture(key: &str) -> Result<Vec<u8>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
         .collect()
 }
 
@@ -38,7 +39,7 @@ fn independent_three_editions_preserve_duplicate_positions_and_array_zero() -> R
             ..
         } = codec::decode(
             &bytes,
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(BudgetLimits::default())?,
         )?
         else {
@@ -75,7 +76,7 @@ fn independent_three_editions_preserve_duplicate_positions_and_array_zero() -> R
             ..
         } = codec::decode(
             &bytes,
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(BudgetLimits::default())?,
         )?
         else {
@@ -131,14 +132,14 @@ fn alternate_tags_aggregates_ranges_and_limits_remain_distinct() -> Result<()> {
     let bytes = codec::encode_request(
         7,
         &request,
-        codec::Limits::default(),
+        Limits::default(),
         EncodeLimits::default(),
         &mut DecodeBudget::new(BudgetLimits::default())?,
     )?;
     assert_eq!(
         codec::decode(
             &bytes,
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(BudgetLimits::default())?
         )?,
         Pdu::Request {
@@ -149,9 +150,9 @@ fn alternate_tags_aggregates_ranges_and_limits_remain_distinct() -> Result<()> {
     assert!(matches!(
         codec::decode(
             &bytes,
-            codec::Limits {
+            Limits {
                 max_alternate_selections: 1,
-                ..codec::Limits::default()
+                ..Limits::default()
             },
             &mut DecodeBudget::new(BudgetLimits::default())?
         ),
@@ -160,8 +161,8 @@ fn alternate_tags_aggregates_ranges_and_limits_remain_distinct() -> Result<()> {
             ..
         })
     ));
-    let limits = codec::Limits {
-        data: ng_proto_iec61850::mms::data::Limits {
+    let limits = Limits {
+        data: DataLimits {
             max_depth: 1,
             ..Default::default()
         },
@@ -181,7 +182,7 @@ fn alternate_tags_aggregates_ranges_and_limits_remain_distinct() -> Result<()> {
     for length in 0..bytes.len() {
         assert!(codec::decode(
             &bytes[..length],
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(BudgetLimits::default())?
         )
         .is_err());
@@ -194,7 +195,7 @@ fn alternate_tags_aggregates_ranges_and_limits_remain_distinct() -> Result<()> {
     malformed[tail] = 0x80;
     assert!(codec::decode(
         &malformed,
-        codec::Limits::default(),
+        Limits::default(),
         &mut DecodeBudget::new(BudgetLimits::default())?
     )
     .is_err());
@@ -203,7 +204,7 @@ fn alternate_tags_aggregates_ranges_and_limits_remain_distinct() -> Result<()> {
 
 #[test]
 fn selected_variables_cannot_masquerade_as_control_diagnostics() -> Result<()> {
-    let information = codec::InformationReport {
+    let information = InformationReport {
         access: VariableAccess::Explicit(vec![VariableDefinition {
             name: ObjectName::Vmd(Cow::Borrowed("LastApplError")),
             alternate_access: Some(AlternateAccess {

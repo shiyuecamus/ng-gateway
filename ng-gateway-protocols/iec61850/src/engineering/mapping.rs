@@ -1,5 +1,6 @@
 //! Explicit inspected SCSM applicability, independent of SCL format and namespace coordinates.
 
+use std::iter;
 /// Mapping facts remain representation evidence, not service capability or reference-target proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rules {
@@ -318,7 +319,7 @@ impl<'value> Component<'value> {
     /// Exact validated indices, in original outer-to-inner order, without a heap allocation.
     pub fn indices(self) -> impl Iterator<Item = u32> + 'value {
         let mut rest = self.selectors;
-        std::iter::from_fn(move || {
+        iter::from_fn(move || {
             let selected = rest.strip_prefix('(')?;
             let (index, remaining) = selected.split_once(')')?;
             rest = remaining;

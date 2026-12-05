@@ -174,7 +174,7 @@ impl SeedableTrait for NewPlugin {
     type ActiveModel = ActiveModel;
     type Entity = NorthwardPluginEntity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(ActiveModel::from(self.clone()))
     }
 }

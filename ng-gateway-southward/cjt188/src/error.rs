@@ -2,7 +2,10 @@
 
 use ng_gateway_sdk::error::DriverError;
 use ng_proto_cjt188::error::Error as NativeError;
-use std::{io, time::Duration};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    time::Duration,
+};
 
 /// One original bus operation failed without an unowned transport or hidden retry.
 #[derive(Debug, thiserror::Error)]
@@ -12,7 +15,7 @@ pub enum Error {
     Native(#[from] NativeError),
     /// Actual metered transport failure.
     #[error("CJ/T188 I/O: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] IoError),
     /// Queue or quiet-window expiry transferred no native transport authority.
     #[error("CJ/T188 admission deadline expired")]
     AdmissionExpired,
@@ -42,10 +45,10 @@ impl From<Error> for DriverError {
                 Self::ExecutionError(format!("CJ/T188 peer ST=0x{status:04x}"))
             }
             Error::Native(error) => Self::CodecError(error.to_string()),
-            Error::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+            Error::Io(error) if error.kind() == StdErrorKind::TimedOut => {
                 Self::Timeout(Duration::ZERO)
             }
-            Error::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
+            Error::Io(error) if error.kind() == StdErrorKind::Interrupted => {
                 Self::ServiceUnavailable
             }
             Error::Io(error) => Self::SessionError(error.to_string()),

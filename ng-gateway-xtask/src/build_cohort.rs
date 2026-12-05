@@ -1,15 +1,15 @@
 //! Publish Cargo images as an immutable, selected gateway build.
 
 use crate::build_artifacts::{is_sha256, open_regular, read_options, BuildManifest, BuildOutput};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context, Result as AnyhowResult};
 use cap_fs_ext::DirExt;
 use cap_std::{ambient_authority, fs::Dir};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    fs::{self, File, TryLockError},
-    io::{self, ErrorKind, Read, Write},
+    fs::{self, File, Permissions, TryLockError},
+    io::{self, ErrorKind as StdErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use tempfile::{Builder, NamedTempFile};
@@ -46,7 +46,7 @@ impl CohortKind {
         }
     }
 
-    fn validate(self, manifest: &BuildManifest) -> Result<()> {
+    fn validate(self, manifest: &BuildManifest) -> AnyhowResult<()> {
         let matches = match self {
             Self::Full => manifest.artifacts.len() > 1,
             Self::Host => manifest.artifacts.len() == 1,
@@ -96,7 +96,7 @@ pub(super) struct PublishedBuild {
 
 impl BuildPublication {
     /// Hold the producer lock before running Cargo, including for Cross builds.
-    pub(super) fn begin(target: &Path) -> Result<Self> {
+    pub(super) fn begin(target: &Path) -> AnyhowResult<Self> {
         fs::create_dir_all(target)?;
         let target = target.canonicalize()?;
         let root = Dir::open_ambient_dir(&target, ambient_authority())?;
@@ -117,7 +117,11 @@ impl BuildPublication {
     }
 
     /// Install the complete object before changing the selected identity.
-    pub(super) fn publish(self, output: BuildOutput, kind: CohortKind) -> Result<PublishedBuild> {
+    pub(super) fn publish(
+        self,
+        output: BuildOutput,
+        kind: CohortKind,
+    ) -> AnyhowResult<PublishedBuild> {
         let BuildOutput {
             directory,
             manifest,
@@ -143,7 +147,7 @@ impl BuildPublication {
                 read_object(&object, &id, kind)?;
                 sync_directory(&object)?;
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 let pending = Builder::new()
                     .prefix(".pending-")
                     .tempdir_in(slot_base.join(OBJECTS))?;
@@ -221,7 +225,7 @@ impl PublishedBuild {
         profile: &str,
         target: Option<&str>,
         kind: CohortKind,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         if !matches!(profile, "debug" | "release") {
             bail!("Supported build profiles are debug and release");
         }
@@ -256,7 +260,7 @@ impl PublishedBuild {
     }
 
     /// Offer an invocation-specific path to the caller without overwriting an earlier result.
-    pub(super) fn write_path(&self, path: &Path) -> Result<()> {
+    pub(super) fn write_path(&self, path: &Path) -> AnyhowResult<()> {
         let value = self
             .directory
             .to_str()
@@ -285,7 +289,7 @@ impl PublishedBuild {
 }
 
 /// Resolve each store component without following symlinks.
-fn open_slot(store: &Dir, path: &Path, create: bool) -> Result<Dir> {
+fn open_slot(store: &Dir, path: &Path, create: bool) -> AnyhowResult<Dir> {
     let mut directory = store.try_clone()?;
     for component in path.components() {
         let Component::Normal(name) = component else {
@@ -297,13 +301,13 @@ fn open_slot(store: &Dir, path: &Path, create: bool) -> Result<Dir> {
 }
 
 /// Create a missing owned directory without touching a previously published one.
-fn child_dir(parent: &Dir, name: &Path, create: bool) -> Result<Dir> {
+fn child_dir(parent: &Dir, name: &Path, create: bool) -> AnyhowResult<Dir> {
     match parent.open_dir_nofollow(name) {
         Ok(directory) => Ok(directory),
-        Err(error) if create && error.kind() == ErrorKind::NotFound => {
+        Err(error) if create && error.kind() == StdErrorKind::NotFound => {
             match parent.create_dir(name) {
                 Ok(()) => sync_directory(parent)?,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == StdErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
             Ok(parent.open_dir_nofollow(name)?)
@@ -315,7 +319,7 @@ fn child_dir(parent: &Dir, name: &Path, create: bool) -> Result<Dir> {
 }
 
 /// Read one bounded regular metadata file.
-fn control_bytes(directory: &Dir, name: &str, limit: usize) -> Result<Vec<u8>> {
+fn control_bytes(directory: &Dir, name: &str, limit: usize) -> AnyhowResult<Vec<u8>> {
     let file = open_regular(directory, name, &read_options())?;
     let mut bytes = Vec::new();
     file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
@@ -326,9 +330,9 @@ fn control_bytes(directory: &Dir, name: &str, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// Select only a complete cohort under this slot.
-fn selection(slot: &Dir) -> Result<Option<String>> {
+fn selection(slot: &Dir) -> AnyhowResult<Option<String>> {
     match slot.symlink_metadata(CURRENT) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
@@ -341,7 +345,7 @@ fn selection(slot: &Dir) -> Result<Option<String>> {
 }
 
 /// Verify manifest identity, kind and content from an opened immutable object.
-fn read_object(object: &Dir, id: &str, kind: CohortKind) -> Result<BuildManifest> {
+fn read_object(object: &Dir, id: &str, kind: CohortKind) -> AnyhowResult<BuildManifest> {
     let bytes = control_bytes(object, BuildManifest::FILENAME, MANIFEST_LIMIT)?;
     if hex::encode(Sha256::digest(&bytes)) != id {
         bail!("Build cohort manifest does not match object {id}");
@@ -354,9 +358,9 @@ fn read_object(object: &Dir, id: &str, kind: CohortKind) -> Result<BuildManifest
 }
 
 /// Persist a newly staged file before its directory becomes visible.
-fn seal_file(file: &File, mode: u32) -> Result<()> {
+fn seal_file(file: &File, mode: u32) -> AnyhowResult<()> {
     #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.set_permissions(Permissions::from_mode(mode))?;
     #[cfg(not(unix))]
     let _ = mode;
     file.sync_all()?;
@@ -364,7 +368,7 @@ fn seal_file(file: &File, mode: u32) -> Result<()> {
 }
 
 /// Flush directory entries through the retained capability.
-fn sync_directory(directory: &Dir) -> Result<()> {
+fn sync_directory(directory: &Dir) -> AnyhowResult<()> {
     #[cfg(unix)]
     directory.open(".")?.sync_all()?;
     #[cfg(not(unix))]
@@ -376,13 +380,13 @@ fn sync_directory(directory: &Dir) -> Result<()> {
 mod tests {
     use super::{BuildManifest, BuildOutput, BuildPublication, CohortKind, PublishedBuild};
     use crate::build_artifacts::ArtifactReceipt;
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result as AnyhowResult};
     use cap_std::{ambient_authority, fs::Dir};
     use std::{ffi::OsStr, fs};
 
     /// A duplicated OS handle must not extend the lifetime of a retired publisher.
     #[test]
-    fn retires_publication_lock_despite_duplicated_handle() -> Result<()> {
+    fn retires_publication_lock_despite_duplicated_handle() -> AnyhowResult<()> {
         let target = tempfile::tempdir()?;
         let publisher = BuildPublication::begin(target.path())?;
         let inherited = publisher.lock.try_clone()?;
@@ -400,7 +404,7 @@ mod tests {
 
     /// Only the two published reference module roles may enter this payload.
     #[test]
-    fn sdk_reference_selects_modbus_and_thingsboard() -> Result<()> {
+    fn sdk_reference_selects_modbus_and_thingsboard() -> AnyhowResult<()> {
         let receipt = |name: &str| ArtifactReceipt {
             filename: name.into(),
             sha256: "a".repeat(64),
@@ -423,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn publishes_sdk_reference_cohort() -> Result<()> {
+    fn publishes_sdk_reference_cohort() -> AnyhowResult<()> {
         let workspace = tempfile::tempdir()?;
         let target = workspace.path().canonicalize()?;
         let release = target.join("release");
@@ -437,11 +441,11 @@ mod tests {
         for name in names {
             fs::write(release.join(name), name.as_bytes())?;
         }
-        let publish = || -> Result<PublishedBuild> {
+        let publish = || -> AnyhowResult<PublishedBuild> {
             let captured = names
                 .iter()
                 .map(|name| ArtifactReceipt::capture(&inputs, OsStr::new(name)))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<AnyhowResult<Vec<_>>>()?;
             let (artifacts, images) = captured.into_iter().unzip();
             BuildPublication::begin(&target)?.publish(
                 BuildOutput {

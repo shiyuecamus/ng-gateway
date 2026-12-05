@@ -1,19 +1,23 @@
 //! Bind authored native boundaries to current ABI, manual review and test evidence.
 
 use super::{SourceFinding, NATIVE_SAFETY};
-use crate::architecture::semantic_receipt::Span as SemanticSpan;
-use anyhow::{ensure, Context, Result};
+use crate::architecture::{dependency_graph, semantic_receipt::Span as SemanticSpan};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     fs::File,
-    io::{self, Read},
+    io::{ErrorKind as StdErrorKind, Read},
     path::{Component, Path, PathBuf},
     process::Command,
+    str as std_str,
 };
+use toml_edit::{DocumentMut, Item};
 
-const REGISTRY: &str = "ng-gateway-xtask/policy/phase-01/native-boundary-reviews.json";
+const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/native-boundary-reviews.json";
 const MAXIMUM_INPUT: u64 = 64 * 1024 * 1024;
 const CURRENT_CARGO_INPUTS: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
 
@@ -161,7 +165,7 @@ pub(super) fn apply(
     root: &Path,
     findings: &mut [SourceFinding<'_>],
     pending_macro_items: &BTreeSet<(&Path, SemanticSpan)>,
-) -> Result<Summary> {
+) -> AnyhowResult<Summary> {
     let mut summary = Summary {
         unreviewed_sites: findings
             .iter()
@@ -175,7 +179,7 @@ pub(super) fn apply(
             stat.is_file(),
             "Native review registry is not a regular file"
         ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(summary),
+        Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(summary),
         Err(error) => return Err(error).context("Read native review registry metadata"),
     }
     let registry: Registry = checked_json(&checked_path(root, Path::new(REGISTRY))?)?;
@@ -219,7 +223,7 @@ pub(super) fn apply(
                 .get(&key)
                 .context("Review has no current authored item")?;
             review.verify(root, &compiler, findings, observed, &witnesses)?;
-            Ok::<_, anyhow::Error>(observed)
+            Ok::<_, AnyhowError>(observed)
         })();
         match checked {
             Ok(indices) => {
@@ -247,15 +251,14 @@ pub(super) fn apply(
     Ok(summary)
 }
 
-pub(super) fn current_tests(root: &Path) -> Result<BTreeMap<CargoCase, TestWitness>> {
+pub(super) fn current_tests(root: &Path) -> AnyhowResult<BTreeMap<CargoCase, TestWitness>> {
     let default = root.join("target/phase-01/current/native-tests.json");
-    let path =
-        std::env::var_os("NG_GATEWAY_P01_CURRENT_NATIVE_TESTS").map_or(default, PathBuf::from);
+    let path = env::var_os("NG_GATEWAY_P01_CURRENT_NATIVE_TESTS").map_or(default, PathBuf::from);
     let relative = path
         .strip_prefix(root)
         .context("Current native tests must use this checkout")?;
     match path.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(BTreeMap::new()),
         result => result.context("Read the current native test catalogue")?,
     };
     let run: CurrentTests = checked_json(&checked_path(root, relative)?)?;
@@ -264,18 +267,15 @@ pub(super) fn current_tests(root: &Path) -> Result<BTreeMap<CargoCase, TestWitne
         "Unsupported current native test catalogue version"
     );
     let manifest = checked_bytes(&checked_path(root, Path::new("Cargo.toml"))?)?;
-    let manifest = std::str::from_utf8(&manifest)?.parse::<toml_edit::DocumentMut>()?;
+    let manifest = std_str::from_utf8(&manifest)?.parse::<DocumentMut>()?;
     let release = manifest
         .get("profile")
         .and_then(|profile| profile.get("release"))
         .context("Current native tests have no workspace Release profile")?;
     ensure!(
-        release.get("panic").and_then(toml_edit::Item::as_str) == Some("abort")
-            && release.get("opt-level").and_then(toml_edit::Item::as_str) == Some("s")
-            && release
-                .get("codegen-units")
-                .and_then(toml_edit::Item::as_integer)
-                == Some(1)
+        release.get("panic").and_then(Item::as_str) == Some("abort")
+            && release.get("opt-level").and_then(Item::as_str) == Some("s")
+            && release.get("codegen-units").and_then(Item::as_integer) == Some(1)
             && release
                 .get("lto")
                 .is_some_and(|lto| { lto.as_bool() == Some(true) || lto.as_str() == Some("fat") }),
@@ -284,9 +284,9 @@ pub(super) fn current_tests(root: &Path) -> Result<BTreeMap<CargoCase, TestWitne
     let raw = checked_bytes(&run.cargo_events.verified_path(root)?)?;
     let mut products = BTreeMap::new();
     let mut finished = false;
-    for line in std::str::from_utf8(&raw)?.lines() {
+    for line in std_str::from_utf8(&raw)?.lines() {
         ensure!(!finished, "Unexpected output after Cargo build completion");
-        let event: serde_json::Value = serde_json::from_str(line)?;
+        let event: Value = serde_json::from_str(line)?;
         if event["reason"] == "build-finished" {
             ensure!(event["success"] == true, "The current Cargo build failed");
             finished = true;
@@ -317,7 +317,7 @@ pub(super) fn current_tests(root: &Path) -> Result<BTreeMap<CargoCase, TestWitne
             .strip_prefix(root)
             .context("The current Cargo manifest escaped the checkout")?;
         let manifest = checked_bytes(&checked_path(root, relative_manifest)?)?;
-        let package = std::str::from_utf8(&manifest)?.parse::<toml_edit::DocumentMut>()?;
+        let package = std_str::from_utf8(&manifest)?.parse::<DocumentMut>()?;
         let target = if product
             .target
             .kind
@@ -345,7 +345,7 @@ pub(super) fn current_tests(root: &Path) -> Result<BTreeMap<CargoCase, TestWitne
     Ok(verified)
 }
 
-pub(super) fn current_compiler(root: &Path) -> Result<String> {
+pub(super) fn current_compiler(root: &Path) -> AnyhowResult<String> {
     let output = Command::new("rustc")
         .arg("-vV")
         .current_dir(root)
@@ -362,7 +362,7 @@ impl Review {
         findings: &[SourceFinding<'_>],
         observed: &[usize],
         witnesses: &BTreeMap<CargoCase, TestWitness>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         ensure!(
             [
                 self.protocol.as_str(),
@@ -387,7 +387,7 @@ impl Review {
             "Review names another Cargo package"
         );
         ensure!(
-            !super::super::dependency_graph::is_pure_layer(&self.package),
+            !dependency_graph::is_pure_layer(&self.package),
             "Pure layer cannot admit a native boundary"
         );
         let published: BTreeSet<_> = self.sites.iter().copied().collect();
@@ -450,7 +450,7 @@ impl TestWitness {
         root: &Path,
         compiler: &str,
         inputs: &BTreeMap<&Path, &str>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         ensure!(
             !self.case.trim().is_empty() && !self.case.contains(['\r', '\n']),
             "Invalid test case"
@@ -473,11 +473,8 @@ impl TestWitness {
             "Witness ran another executable or test"
         );
         let output = terminal.log.verified_log(root)?;
-        let line = format!("test {} ... ok", self.case);
         ensure!(
-            std::str::from_utf8(&output)?
-                .lines()
-                .any(|test| test.trim() == line),
+            exact_case_passed(std_str::from_utf8(&output)?, &self.case),
             "Witness did not report passing the exact named test"
         );
         if self.case == "southward::ingress::tests::native_driver::actual_core_southward_collector_owns_native_channel_and_transported_value" {
@@ -489,7 +486,7 @@ impl TestWitness {
             ensure!(
                 path.parent() == terminal_path.parent()
                     && path.file_name().is_some_and(|name| name == "preparation-image.tsv")
-                    && std::str::from_utf8(&output)?.lines()
+                    && std_str::from_utf8(&output)?.lines()
                         .any(|line| line.trim_start().starts_with("OBSERVED_NATIVE_IMAGE_ALLOCATIONS\t")),
                 "Witness allocator trace is outside its native Modbus execution"
             );
@@ -553,8 +550,55 @@ impl TestWitness {
     }
 }
 
+fn exact_case_passed(output: &str, name: &str) -> bool {
+    let lines: Vec<_> = output.lines().collect();
+    let label = format!("test {name} ... ");
+    let panic_label = format!("test {name} - should panic ... ");
+    let starts: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| (*line == "running 1 test").then_some(index))
+        .collect();
+    let completed: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; ")
+                .then_some(index)
+        })
+        .collect();
+    let named: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            line.strip_prefix(&label)
+                .or_else(|| line.strip_prefix(&panic_label))
+                .map(|status| (index, status))
+        })
+        .collect();
+    let ([start], [(position, status)], [end]) =
+        (starts.as_slice(), named.as_slice(), completed.as_slice())
+    else {
+        return false;
+    };
+    if !(start < position && position < end) {
+        return false;
+    }
+    if *status == "ok" {
+        return true;
+    }
+    // Native writers can emit a line between libtest's exact label and standalone result.
+    let intervening = &lines[*position + 1..*end];
+    !status.starts_with("FAILED")
+        && !status.starts_with("ignored")
+        && !intervening
+            .iter()
+            .any(|line| *line == "FAILED" || line.starts_with("ignored"))
+        && intervening.iter().filter(|line| **line == "ok").count() == 1
+}
+
 impl Artifact {
-    pub(super) fn verified_path(&self, root: &Path) -> Result<PathBuf> {
+    pub(super) fn verified_path(&self, root: &Path) -> AnyhowResult<PathBuf> {
         let path = checked_path(root, &self.path)?;
         let mut file = File::open(&path)?;
         let mut state = Sha256::new();
@@ -575,7 +619,7 @@ impl Artifact {
         Ok(path)
     }
 
-    pub(super) fn verified_log(&self, root: &Path) -> Result<Vec<u8>> {
+    pub(super) fn verified_log(&self, root: &Path) -> AnyhowResult<Vec<u8>> {
         let relative = self
             .path
             .strip_prefix(root)
@@ -586,7 +630,7 @@ impl Artifact {
     }
 }
 
-fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+fn checked_path(root: &Path, relative: &Path) -> AnyhowResult<PathBuf> {
     ensure!(
         !relative.as_os_str().is_empty()
             && relative
@@ -602,7 +646,7 @@ fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn checked_bytes(path: &Path) -> Result<Vec<u8>> {
+fn checked_bytes(path: &Path) -> AnyhowResult<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(MAXIMUM_INPUT + 1)
@@ -614,11 +658,11 @@ fn checked_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn checked_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+fn checked_json<T: DeserializeOwned>(path: &Path) -> AnyhowResult<T> {
     serde_json::from_slice(&checked_bytes(path)?).context("Decode native review or witness")
 }
 
-fn expect_digest(bytes: &[u8], digest: &str) -> Result<()> {
+fn expect_digest(bytes: &[u8], digest: &str) -> AnyhowResult<()> {
     ensure!(
         hex::encode(Sha256::digest(bytes)) == digest,
         "Checksum differs"
@@ -628,30 +672,67 @@ fn expect_digest(bytes: &[u8], digest: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::architecture::authored::inspect_imports;
+    use super::{apply, current_compiler, exact_case_passed, Span, REGISTRY};
+    use crate::architecture::{
+        authored::{inspect_imports, SourceFinding},
+        semantic_receipt::Span as SemanticSpan,
+    };
+    use anyhow::{ensure, Context, Result as AnyhowResult};
     use serde_json::json;
-    use std::fs;
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+    use tempfile::TempDir;
+
+    #[test]
+    fn verifies_named_test_output() {
+        let name = "native_callback";
+        let header = "running 1 test\ntest native_callback ... ";
+        let summary =
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;";
+        for (status, expected) in [
+            ("ok", true),
+            ("native sink closed\nok", true),
+            ("native sink closed\nFAILED\nok", false),
+            ("FAILED\nok", false),
+            ("native sink closed\nok\nok", false),
+        ] {
+            let log = format!("{header}{status}{summary}");
+            assert_eq!(exact_case_passed(&log, name), expected, "{log}");
+            assert!(!exact_case_passed(&log, "some_other_case"));
+        }
+    }
 
     /// A real compiled case binds both sites of its native item, and ABI drift revokes that review.
     #[test]
-    fn rejects_stale_native_review() -> Result<()> {
-        let folder = tempfile::TempDir::new()?;
+    fn rejects_stale_native_review() -> AnyhowResult<()> {
+        let folder = TempDir::new()?;
         let root = folder.path().canonicalize()?;
         let source_path = root.join("native.rs");
         let source = r#"
+use std::{
+    io::{self, Result as StdResult, Write},
+    ptr,
+};
+
 unsafe extern "C" fn observe(value: *const u8) -> u8 {
     unsafe { value.read() }
 }
 
 fn unreviewed_identity(value: &u8) -> u8 {
-    unsafe { std::ptr::from_ref(value).read() }
+    unsafe { ptr::from_ref(value).read() }
 }
 
 #[test]
-fn observe_valid_pointer() {
+fn observe_valid_pointer() -> StdResult<()> {
+    io::stdout().write_all(b"native witness inspected one borrowed value\n")?;
     let value = 17;
     assert_eq!(unsafe { observe(&value) }, unreviewed_identity(&value));
+    Ok(())
 }
 "#;
         fs::write(&source_path, source)?;
@@ -690,7 +771,7 @@ fn observe_valid_pointer() {
             .args(["observe_valid_pointer", "--exact", "--test-threads=1"])
             .output()?;
         ensure!(witnessed.status.success(), "Run named native witness");
-        let fingerprint = |path: &str| -> Result<String> {
+        let fingerprint = |path: &str| -> AnyhowResult<String> {
             Ok(hex::encode(Sha256::digest(fs::read(root.join(path))?)))
         };
         fs::write(root.join("case.log"), witnessed.stdout)?;
@@ -738,7 +819,7 @@ fn observe_valid_pointer() {
                 }
             }))?,
         )?;
-        let observations = || -> Result<Vec<_>> {
+        let observations = || -> AnyhowResult<Vec<_>> {
             Ok(inspect_imports(source)?
                 .into_iter()
                 .map(|finding| SourceFinding {

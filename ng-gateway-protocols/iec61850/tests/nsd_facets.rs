@@ -1,7 +1,7 @@
 //! Independent XSD whitespace and literal identity facts must match bounded kernel semantics.
 
 use ng_proto_iec61850::nsd::{schema::Format, Document, Error, Identity, Kind, Limits, Role};
-use std::{error::Error as StdError, fs, process::Command};
+use std::{env, error::Error as StdError, fs, process::Command};
 
 /// Each original supplies its own grammar tuple; no root component chooses a schema.
 fn source(format: Format, role: Role, attributes: &str, body: &str) -> String {
@@ -304,8 +304,8 @@ fn facet_allocations_work_and_final_cancellation_are_bounded() -> Result<(), Box
 fn original_xsd_and_kernel_agree_on_whitespace_and_deprecation_vectors(
 ) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let validator = std::env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
-        .unwrap_or_else(|| "xmllint".into());
+    let validator =
+        env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH").unwrap_or_else(|| "xmllint".into());
     for format in Format::ALL {
         let schemas = directory.path().join(format.identifier());
         fs::create_dir(&schemas)?;

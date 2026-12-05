@@ -9,6 +9,7 @@ use actix_web::{
     HttpRequest, HttpResponse, Responder,
 };
 use bytes::Bytes;
+use header::HeaderValue;
 use ng_gateway_domain::{
     domain::menu::{MenuInfo, MenuMeta},
     DEFAULT_ROOT_TREE_ID,
@@ -21,7 +22,7 @@ use ng_gateway_runtime::{
     allocation::Buffer,
 };
 use serde::Serialize;
-use std::io::{self, Write as _};
+use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write as _};
 
 #[derive(Clone, Copy, Default)]
 struct Range {
@@ -187,18 +188,18 @@ impl MenuResponse {
             stack,
         })
     }
-    fn node(&self, index: usize) -> io::Result<&Node> {
+    fn node(&self, index: usize) -> StdResult<&Node> {
         self.nodes
             .get(index)
             .and_then(Option::as_ref)
-            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+            .ok_or_else(|| StdErrorKind::InvalidData.into())
     }
-    fn value<T: Serialize>(output: &mut OutputBuffer, value: &T) -> io::Result<()> {
+    fn value<T: Serialize>(output: &mut OutputBuffer, value: &T) -> StdResult<()> {
         serde_json::to_writer(output, value).map_err(|error| {
-            io::Error::from(error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData))
+            IoError::from(error.io_error_kind().unwrap_or(StdErrorKind::InvalidData))
         })
     }
-    fn begin(output: &mut OutputBuffer, node: &Node) -> io::Result<()> {
+    fn begin(output: &mut OutputBuffer, node: &Node) -> StdResult<()> {
         output.write_all(b"{\"id\":")?;
         Self::value(output, &node.id)?;
         output.write_all(b",\"parent_id\":")?;
@@ -213,7 +214,7 @@ impl MenuResponse {
         Self::value(output, &node.meta)?;
         output.write_all(b",\"children\":[")
     }
-    fn write(&mut self, output: &mut OutputBuffer) -> io::Result<()> {
+    fn write(&mut self, output: &mut OutputBuffer) -> StdResult<()> {
         let envelope = WebResponse::ok(());
         output.write_all(b"{\"code\":")?;
         Self::value(output, &envelope.code)?;
@@ -244,7 +245,7 @@ impl MenuResponse {
                     self.stack[top].next += 1;
                     Self::begin(output, self.node(child)?)?;
                     if depth >= self.stack.len() {
-                        return Err(io::ErrorKind::InvalidData.into());
+                        return Err(StdErrorKind::InvalidData.into());
                     }
                     let range = self.ranges[child];
                     self.stack[depth] = Frame {
@@ -266,7 +267,7 @@ impl MenuResponse {
         }
         output.write_all(b"]}")
     }
-    fn render(mut self) -> io::Result<HttpResponse> {
+    fn render(mut self) -> StdResult<HttpResponse> {
         let owner = Output::current()?;
         let mut bytes = OutputBuffer::new(owner.clone())?;
         self.write(&mut bytes)?;
@@ -274,7 +275,7 @@ impl MenuResponse {
         let mut response = HttpResponse::with_body(StatusCode::OK, body);
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/json"),
+            HeaderValue::from_static("application/json"),
         );
         response.head_mut().output_owner = Some(owner);
         Ok(response)

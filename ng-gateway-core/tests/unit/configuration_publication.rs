@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::{
-    configuration::publication::PreparedPublication, engineering::service::EngineeringService,
+    auth::tests::Fixture as TestsFixture, configuration::publication::PreparedPublication,
+    engineering::service::EngineeringService, request_input_fixture,
+    southward::loader::SouthwardRegistration,
 };
+use ::tempfile::TempDir;
 use ng_gateway_domain::{
     authentication::{
         AuthenticatedPrincipal, AuthenticationAuthority, AuthorizationDecision, Permission,
@@ -18,18 +21,31 @@ use ng_gateway_domain::{
         },
     },
     enums::common::DataPointType,
-    error::storage::StorageError,
+    error::{
+        auth::AuthError, engineering::EngineeringError, material::MaterialError,
+        storage::StorageError, NGError as ErrorNGError, NGResult,
+    },
     ports::engineering::Engineering,
+    rbac,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::{
-    declarations::{
-        DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_sdk::{
+    engineering::{
+        declarations::{
+            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+        },
+        AssetDigest, NsdRole, Originals,
     },
-    AssetDigest, NsdRole,
+    southward::DriverFactory,
 };
 use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows::ActionRow};
 use sea_orm::{DbErr, RuntimeErr};
+use std::{env, error::Error as StdError, fs, path::PathBuf, time::Duration as TimeDuration};
+use tokio::{
+    runtime::Handle,
+    time::{self, Instant},
+};
 
 const SOURCE: &str =
     include_str!("../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd");
@@ -42,10 +58,7 @@ struct ObservedTopology {
 }
 
 /// Observe persisted topology independently of the publication transaction.
-async fn topology_fixture(
-    db: &DatabaseConnection,
-    id: i32,
-) -> ng_gateway_domain::error::NGResult<ObservedTopology> {
+async fn topology_fixture(db: &DatabaseConnection, id: i32) -> NGResult<ObservedTopology> {
     let channel = ChannelRow::read(db, id)
         .await
         .map_err(StorageError::database)?
@@ -68,15 +81,14 @@ async fn topology_fixture(
 
 #[tokio::test]
 async fn publication_material_original_reads_complete_with_one_host_job(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::with_jobs(16, 1).await?;
     fixture
         .topology
         .controls
         .material_required
         .store(true, Ordering::Release);
-    let originals: Arc<dyn ng_gateway_sdk::engineering::Originals> =
-        Arc::clone(&fixture.service) as Arc<dyn ng_gateway_sdk::engineering::Originals>;
+    let originals: Arc<dyn Originals> = Arc::clone(&fixture.service) as Arc<dyn Originals>;
     *fixture
         .topology
         .controls
@@ -116,7 +128,7 @@ async fn publication_material_original_reads_complete_with_one_host_job(
 /// Neither source syntax nor TCP fields can infer a protocol before an atomic publication.
 #[tokio::test]
 async fn publication_rejects_missing_or_unknown_protocol_without_mutating_desired_topology(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let before = ConfigurationRow::read(&fixture.topology.db, 1).await?;
     for protocol in [None, Some(""), Some("MMS"), Some("goose")] {
@@ -146,7 +158,7 @@ async fn publication_rejects_missing_or_unknown_protocol_without_mutating_desire
 
 #[tokio::test]
 async fn report_publication_uses_allocated_ids_and_preserves_duplicate_member_slots(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let db = &fixture.topology.db;
     db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(99,1,'obsolete','obsolete',1,NULL)")).await?;
@@ -198,7 +210,7 @@ async fn report_publication_uses_allocated_ids_and_preserves_duplicate_member_sl
 
 #[tokio::test]
 async fn publication_insert_failure_rolls_back_new_channel_topology_revision_and_capacity(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let proposal = fixture.admitted(fixture.request("create")?).await?;
     fixture.topology.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_publication_failure BEFORE INSERT ON engineering_publication BEGIN SELECT RAISE(ABORT,'injected storage failure'); END")).await?;
@@ -237,11 +249,11 @@ struct PublicationFixture {
     digest: AssetDigest,
     principal: AuthenticatedPrincipal,
     decision: AuthorizationDecision,
-    directory: tempfile::TempDir,
-    auth: crate::auth::tests::Fixture,
+    directory: TempDir,
+    auth: TestsFixture,
 }
 impl PublicationFixture {
-    async fn new(maximum_publications: usize) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn new(maximum_publications: usize) -> Result<Self, Box<dyn StdError>> {
         Self::with_jobs(maximum_publications, 2).await
     }
 
@@ -249,8 +261,8 @@ impl PublicationFixture {
     async fn with_jobs(
         maximum_publications: usize,
         jobs: usize,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+    ) -> Result<Self, Box<dyn StdError>> {
+        let auth = TestsFixture::new().await?;
         let principal = auth.ready().await?;
         let publication_limits = EngineeringPublicationQuotaLimits {
             max_publications: maximum_publications,
@@ -259,8 +271,8 @@ impl PublicationFixture {
         let directory = tempfile::tempdir()?;
         let settings = EngineeringSettings {
             max_jobs: jobs,
-            validator_path: std::env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
-                .map(std::path::PathBuf::from)
+            validator_path: env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
+                .map(PathBuf::from)
                 .unwrap_or_else(|| EngineeringSettings::default().validator_path),
             asset_dir: directory.path().join("assets"),
             ..EngineeringSettings::default()
@@ -269,7 +281,7 @@ impl PublicationFixture {
             settings,
             auth.asset_reader(),
             auth.capture_store(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
             auth.original_runtime.clone(),
         )
@@ -298,19 +310,16 @@ impl PublicationFixture {
         let identity = (*installed.identity).clone();
         topology.coordinator.runtime.southward_registry.insert(
             1,
-            crate::southward::loader::SouthwardRegistration::fixture(
-                ng_gateway_runtime::allocation::Shared::try_new(
-                    &topology.coordinator.runtime.allocation_budget,
-                    || TestFactory {
+            SouthwardRegistration::fixture(
+                Shared::try_new(&topology.coordinator.runtime.allocation_budget, || {
+                    TestFactory {
                         controls: Arc::clone(&topology.controls),
-                    },
-                )
+                    }
+                })
                 .map_err(|error| {
-                    ng_gateway_domain::error::NGError::Error(format!(
-                        "fixture factory admission refused: {error}"
-                    ))
+                    ErrorNGError::Error(format!("fixture factory admission refused: {error}"))
                 })?
-                .map(|value| value as &dyn ng_gateway_sdk::southward::DriverFactory),
+                .map(|value| value as &dyn DriverFactory),
                 identity,
             ),
         );
@@ -319,7 +328,7 @@ impl PublicationFixture {
             .authorize(
                 principal.user_id,
                 principal.credential_generation,
-                &Permission::AnyRole(vec![ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
+                &Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
             )
             .await?;
         let asset = service
@@ -405,7 +414,7 @@ impl PublicationFixture {
     async fn admitted(
         &self,
         request: PublicationRequest,
-    ) -> Result<PreparedPublication, Box<dyn std::error::Error>> {
+    ) -> Result<PreparedPublication, Box<dyn StdError>> {
         let preview = self
             .service
             .prepare_publication_fixture(
@@ -429,7 +438,7 @@ impl PublicationFixture {
         Ok(proposal)
     }
 
-    async fn count(&self, table: &str) -> Result<i64, Box<dyn std::error::Error>> {
+    async fn count(&self, table: &str) -> Result<i64, Box<dyn StdError>> {
         let row = self
             .topology
             .db
@@ -441,14 +450,14 @@ impl PublicationFixture {
             .ok_or("no count row")?;
         Ok(row.try_get("", "count")?)
     }
-    async fn close(self) -> Result<(), Box<dyn std::error::Error>> {
+    async fn close(self) -> Result<(), Box<dyn StdError>> {
         self.service.shutdown().await?;
         self.topology.coordinator.shutdown().await?;
         self.topology.coordinator.collector.stop().await?;
         self.topology
             .coordinator
             .runtime
-            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .shutdown(Instant::now() + TimeDuration::from_secs(10))
             .await?;
         self.auth.service.stop().await?;
         self.topology.db.clone().close().await?;
@@ -474,7 +483,7 @@ fn field(parts: &[(&str, Option<u32>)]) -> FieldTarget {
 
 #[tokio::test]
 async fn complete_publication_preserves_ids_provenance_and_exact_attribute_role(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let proposal = fixture.admitted(fixture.request("1")?).await?;
     let receipt = fixture
@@ -530,7 +539,7 @@ async fn complete_publication_preserves_ids_provenance_and_exact_attribute_role(
 
 /// A reviewed Action on a kept device is deleted before durable publication evidence is inserted.
 #[tokio::test]
-async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn std::error::Error>> {
+async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let coordinator = &fixture.topology.coordinator;
     let db = &fixture.topology.db;
@@ -648,7 +657,7 @@ async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 async fn final_validation_rejection_rolls_back_every_row_and_source_reference(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let proposal = fixture.admitted(fixture.request("1")?).await?;
     fixture
@@ -670,7 +679,7 @@ async fn final_validation_rejection_rolls_back_every_row_and_source_reference(
 
 #[tokio::test]
 async fn stale_revision_policy_or_logout_cannot_commit_a_prepared_publication(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for scenario in ["revision", "policy", "logout"] {
         let fixture = PublicationFixture::new(16).await?;
         let proposal = fixture.admitted(fixture.request("1")?).await?;
@@ -688,9 +697,7 @@ async fn stale_revision_policy_or_logout_cannot_commit_a_prepared_publication(
         } else {
             assert!(matches!(
                 result,
-                Err(NGError::Authentication(
-                    ng_gateway_domain::error::auth::AuthError::Forbidden
-                ))
+                Err(NGError::Authentication(AuthError::Forbidden))
             ));
         }
         assert_eq!(fixture.count("device").await?, 0);
@@ -703,7 +710,7 @@ async fn stale_revision_policy_or_logout_cannot_commit_a_prepared_publication(
 
 #[tokio::test]
 async fn durable_quota_rejects_the_entire_next_revision_and_cascade_releases_it(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(1).await?;
     let first = fixture.admitted(fixture.request("1")?).await?;
     fixture.topology.coordinator.publish_fixture(first).await?;
@@ -726,8 +733,7 @@ async fn durable_quota_rejects_the_entire_next_revision_and_cascade_releases_it(
         .ok_or("durable publication usage is missing")?;
     assert_eq!(before_release.used_count.0, 1);
     assert!(before_release.used_bytes.0 > 0);
-    let deletion =
-        crate::request_input_fixture::input(&fixture.topology.coordinator.original, || 1)?;
+    let deletion = request_input_fixture::input(&fixture.topology.coordinator.original, || 1)?;
     fixture
         .topology
         .coordinator
@@ -758,7 +764,7 @@ async fn durable_quota_rejects_the_entire_next_revision_and_cascade_releases_it(
 
 #[tokio::test]
 async fn unconfirmed_old_stop_keeps_historical_applied_and_prevents_a_second_driver(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     fixture.topology.coordinator.reactivate(1, 1).await?;
     fixture
@@ -796,8 +802,8 @@ async fn unconfirmed_old_stop_keeps_historical_applied_and_prevents_a_second_dri
 }
 
 #[tokio::test]
-async fn committed_publication_survives_its_http_observer_leaving(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn committed_publication_survives_its_http_observer_leaving() -> Result<(), Box<dyn StdError>>
+{
     let fixture = PublicationFixture::new(16).await?;
     fixture
         .topology
@@ -807,7 +813,7 @@ async fn committed_publication_survives_its_http_observer_leaving(
     let proposal = fixture.admitted(fixture.request("1")?).await?;
     let coordinator = Arc::clone(&fixture.topology.coordinator);
     let waiter = tokio::spawn(async move { coordinator.publish_fixture(proposal).await });
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_secs(3),
         fixture.topology.controls.entering_factory.notified(),
     )
@@ -827,7 +833,7 @@ async fn committed_publication_survives_its_http_observer_leaving(
 
 #[tokio::test]
 async fn corrupt_original_cannot_be_published_from_a_cached_declaration(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     fixture
         .service
@@ -846,7 +852,7 @@ async fn corrupt_original_cannot_be_published_from_a_cached_declaration(
         original.is_file(),
         "publication must verify the actual digest source"
     );
-    std::fs::write(original, b"changed")?;
+    fs::write(original, b"changed")?;
     assert!(matches!(
         fixture
             .service
@@ -864,8 +870,7 @@ async fn corrupt_original_cannot_be_published_from_a_cached_declaration(
 }
 
 #[tokio::test]
-async fn global_device_name_is_checked_at_preview_and_writer(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn global_device_name_is_checked_at_preview_and_writer() -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let mut first = fixture.request("create")?;
     first.channel.status = Status::Enabled;
@@ -905,7 +910,7 @@ async fn global_device_name_is_checked_at_preview_and_writer(
 
 #[tokio::test]
 async fn exact_reactivation_verifies_published_source_and_supporting_originals(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let mut request = declared_request(&fixture, "1").await?;
     request.channel.status = Status::Enabled;
@@ -933,18 +938,16 @@ async fn exact_reactivation_verifies_published_source_and_supporting_originals(
             .path()
             .join("assets")
             .join(format!("{digest}.source"));
-        let original = std::fs::read(&path)?;
+        let original = fs::read(&path)?;
         let mut changed = original.clone();
         changed[0] ^= 1;
-        std::fs::write(&path, changed)?;
+        fs::write(&path, changed)?;
         let created = fixture.topology.controls.created.load(Ordering::Acquire);
         assert!(matches!(
             fixture.topology.coordinator.reactivate(1, 2).await,
-            Err(NGError::Engineering(
-                ng_gateway_domain::error::engineering::EngineeringError::Integrity(
-                    "source SHA-256 differs from catalog"
-                )
-            ))
+            Err(NGError::Engineering(EngineeringError::Integrity(
+                "source SHA-256 differs from catalog"
+            )))
         ));
         assert_eq!(
             fixture.topology.controls.created.load(Ordering::Acquire),
@@ -954,7 +957,7 @@ async fn exact_reactivation_verifies_published_source_and_supporting_originals(
         assert_eq!(state.state, ConfigurationState::Active);
         assert_eq!(state.desired_revision, 2);
         assert_eq!(state.applied_revision, Some(2));
-        std::fs::write(&path, original)?;
+        fs::write(&path, original)?;
     }
 
     fixture.topology.coordinator.reactivate(1, 2).await?;
@@ -969,7 +972,7 @@ async fn exact_reactivation_verifies_published_source_and_supporting_originals(
 /// A complete declaration set is revised with topology, without becoming native configuration.
 #[tokio::test]
 async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_grants(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let mut request = declared_request(&fixture, "1").await?;
     let preview = fixture
@@ -1121,7 +1124,7 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
 async fn declared_request(
     fixture: &PublicationFixture,
     base: &str,
-) -> Result<PublicationRequest, Box<dyn std::error::Error>> {
+) -> Result<PublicationRequest, Box<dyn StdError>> {
     let bytes = [
         b"Laboratory combined PICS/PIXIT\0".as_slice(),
         &vec![0xff; 65_539],
@@ -1165,7 +1168,7 @@ async fn declared_request(
 
 #[tokio::test]
 async fn missing_corrupt_wrong_role_or_unbound_ied_evidence_cannot_prepare_publication(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for scenario in ["missing", "corrupt", "wrongRole", "unboundLD"] {
         let fixture = PublicationFixture::new(16).await?;
         let mut request = declared_request(&fixture, "1").await?;
@@ -1193,9 +1196,9 @@ async fn missing_corrupt_wrong_role_or_unbound_ied_evidence_cannot_prepare_publi
                     .path()
                     .join("assets")
                     .join(format!("{digest}.source"));
-                let mut bytes = std::fs::read(&path)?;
+                let mut bytes = fs::read(&path)?;
                 bytes[65_536] ^= 1;
-                std::fs::write(path, bytes)?;
+                fs::write(path, bytes)?;
             }
             "wrongRole" => {
                 mms_mut(&mut request)?.1.documents[0].digest = fixture.digest;
@@ -1227,7 +1230,7 @@ async fn missing_corrupt_wrong_role_or_unbound_ied_evidence_cannot_prepare_publi
 /// Actual NSD originals can support namespace citations without becoming vendor statements.
 #[tokio::test]
 async fn namespace_standard_references_publish_atomically_without_acquiring_pics_roles(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let namespace = fixture
         .service
@@ -1309,7 +1312,7 @@ async fn namespace_standard_references_publish_atomically_without_acquiring_pics
 
 #[tokio::test]
 async fn source_disappearing_after_review_rolls_back_contract_and_topology_in_writer(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let request = declared_request(&fixture, "1").await?;
     let digest = request
@@ -1340,7 +1343,7 @@ async fn source_disappearing_after_review_rolls_back_contract_and_topology_in_wr
 
 #[tokio::test]
 async fn failed_contract_reference_insert_rolls_back_whole_publication_and_quota(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let proposal = fixture
         .admitted(declared_request(&fixture, "create").await?)
@@ -1377,7 +1380,7 @@ async fn failed_contract_reference_insert_rolls_back_whole_publication_and_quota
 
 #[tokio::test]
 async fn publication_material_rejection_never_writes_review_or_desired_references(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     fixture
         .topology
@@ -1392,7 +1395,7 @@ async fn publication_material_rejection_never_writes_review_or_desired_reference
     let before = fixture.topology.state(1).await?;
     assert!(
         matches!(fixture.service.prepare_publication_fixture(fixture.digest, fixture.request("1")?, Arc::clone(&fixture.topology.coordinator)).await,
-        Err(NGError::Material(ng_gateway_domain::error::material::MaterialError::Invalid(message))) if message.contains("material rejected"))
+        Err(NGError::Material(MaterialError::Invalid(message))) if message.contains("material rejected"))
     );
     assert_eq!(fixture.topology.state(1).await?, before);
     for table in ["engineering_publication", "device", "point"] {
@@ -1404,7 +1407,7 @@ async fn publication_material_rejection_never_writes_review_or_desired_reference
 
 #[tokio::test]
 async fn publication_writer_rechecks_originals_before_advancing_desired_revision(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     fixture
         .topology
@@ -1420,7 +1423,7 @@ async fn publication_writer_rechecks_originals_before_advancing_desired_revision
         .store(true, Ordering::Release);
     assert!(
         matches!(fixture.topology.coordinator.publish_fixture(proposal).await,
-        Err(NGError::Material(ng_gateway_domain::error::material::MaterialError::Invalid(message))) if message.contains("writer verification"))
+        Err(NGError::Material(MaterialError::Invalid(message))) if message.contains("writer verification"))
     );
     assert_eq!(fixture.topology.state(1).await?, before);
     assert_eq!(

@@ -1,10 +1,11 @@
-use crate::{enums::common::Status, error::PolicyError};
+use crate::{domain::configuration::ConfigurationState, enums::common::Status, error::PolicyError};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindow;
 use ng_gateway_sdk::{
     northward::model::QueuePolicy, retry::RetryPolicy, supervision::state::ConnectionState,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use validator::{Validate, ValidationError};
 
 /// Checked numbered northward selection consumed by persistence.
@@ -39,7 +40,7 @@ pub struct AppInfo {
     /// App description
     pub description: Option<String>,
     /// App config
-    pub config: serde_json::Value,
+    pub config: Value,
     /// App retry policy
     pub retry_policy: RetryPolicy,
     /// App queue policy
@@ -53,7 +54,7 @@ pub struct AppInfo {
     /// Persisted desired revision as a lossless decimal string.
     pub desired_revision: String,
     pub applied_revision: Option<String>,
-    pub configuration_state: crate::domain::configuration::ConfigurationState,
+    pub configuration_state: ConfigurationState,
     pub activation_error: Option<String>,
     pub configuration_updated_at: DateTime<Utc>,
     /// Connection state from runtime manager (optional, not from database)
@@ -70,11 +71,11 @@ pub struct AppActivation {
     /// Original app name.
     pub name: String,
     /// Raw plugin config converted only at the original activation stage.
-    pub config: serde_json::Value,
+    pub config: Value,
     /// Raw retry policy decoded at actor creation.
-    pub retry_policy: serde_json::Value,
+    pub retry_policy: Value,
     /// Raw delivery policy decoded at actor creation.
-    pub queue_policy: serde_json::Value,
+    pub queue_policy: Value,
     /// Persisted enabled or disabled status.
     pub status: Status,
     /// Validated CAS revision from the exact returned row.
@@ -92,10 +93,7 @@ pub struct AppPolicies {
 
 impl AppPolicies {
     /// Decode the original stored policies in the actor's activation order.
-    pub fn decode(
-        retry: &serde_json::Value,
-        queue: &serde_json::Value,
-    ) -> Result<Self, PolicyError> {
+    pub fn decode(retry: &Value, queue: &Value) -> Result<Self, PolicyError> {
         let retry = RetryPolicy::deserialize(retry)?;
         let queue = QueuePolicy::deserialize(queue)?;
         Self::validate(&retry, Some(&queue))?;
@@ -122,7 +120,7 @@ pub struct NewApp {
     pub plugin_id: i32,
     pub name: String,
     pub description: Option<String>,
-    pub config: serde_json::Value,
+    pub config: Value,
     #[validate(custom(function = "validate_retry_policy"))]
     pub retry_policy: RetryPolicy,
     #[validate(custom(function = "validate_queue_policy"))]
@@ -131,7 +129,7 @@ pub struct NewApp {
 
 impl NewApp {
     /// Validate and encode the selected retry and initial delivery policies in order.
-    pub fn encoded_policies(&self) -> Result<(serde_json::Value, serde_json::Value), PolicyError> {
+    pub fn encoded_policies(&self) -> Result<(Value, Value), PolicyError> {
         AppPolicies::validate(&self.retry_policy, Some(&self.queue_policy))?;
         Ok((
             serde_json::to_value(self.retry_policy)?,
@@ -151,7 +149,7 @@ pub struct UpdateApp {
     /// App description
     pub description: Option<Option<String>>,
     /// App config
-    pub config: serde_json::Value,
+    pub config: Value,
     /// App retry policy
     #[validate(custom(function = "validate_retry_policy"))]
     pub retry_policy: RetryPolicy,
@@ -165,7 +163,7 @@ pub struct UpdateApp {
 
 impl UpdateApp {
     /// Validate the optional queue echo and encode only the updated retry policy.
-    pub fn encoded_retry_policy(&self) -> Result<serde_json::Value, PolicyError> {
+    pub fn encoded_retry_policy(&self) -> Result<Value, PolicyError> {
         AppPolicies::validate(&self.retry_policy, self.queue_policy.as_ref())?;
         Ok(serde_json::to_value(self.retry_policy)?)
     }

@@ -1,16 +1,16 @@
 //! Host-owned validation of a retained native collection result.
 
-#[cfg(feature = "phase01-observation")]
-use crate::collection_observation::{self, Event as CollectionEvent};
 use crate::{
+    collection_observation::{self, Event as CollectionEvent},
     plugin_identity::resident::ResidentImage,
-    sample_batch::{ReceivedBatch, ReceivedSampleEnvelope},
+    sample_batch::{PendingIngress, ReceivedBatch, ReceivedSampleEnvelope},
 };
 use ng_gateway_models::sample::SampleUpdateKind;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use ng_gateway_sdk::{
     collection::{
-        CollectionContext, CollectionIdentity, PointCollectionResult, PointCollectionStatus,
+        plan::CollectionPlan, CollectionContext, CollectionIdentity, PointCollectionResult,
+        PointCollectionStatus,
     },
     ffi::abi::{
         NgCollectionCoverage, NgCollectionReceiver, NgCollectionResult, NgNativeObject,
@@ -25,10 +25,9 @@ use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
+    sync::Arc,
+    time::Instant,
 };
-
-#[cfg(feature = "phase01-observation")]
-use std::time::Instant;
 
 pub(crate) type VisitCollection = unsafe extern "C" fn(NgNativeObject, NgCollectionReceiver) -> u32;
 
@@ -48,6 +47,8 @@ pub(crate) struct CollectionCallbacks {
 pub struct ReceivedCollection {
     coverage: Buffer<PointCollectionResult>,
     batch: ReceivedBatch,
+    /// Keep all shared keys in their original admitted domain until the decoded samples are dropped.
+    _plan: Arc<CollectionPlan>,
 }
 
 struct Receiver<'a> {
@@ -55,8 +56,7 @@ struct Receiver<'a> {
     context: &'a CollectionContext,
     pending: &'a ByteBudget,
     result: Option<ReceivedCollection>,
-    #[cfg(feature = "phase01-observation")]
-    callbacks: usize,
+    callbacks: Option<usize>,
 }
 
 impl ReceivedCollection {
@@ -71,7 +71,6 @@ impl ReceivedCollection {
     }
 
     /// Retained point-key bytes copied by the actual C sample decoder.
-    #[cfg(feature = "phase01-observation")]
     pub fn point_key_copy_bytes(&self) -> u64 {
         self.batch.point_key_copy_bytes
     }
@@ -83,7 +82,7 @@ impl ReceivedCollection {
         visit: VisitCollection,
         image: &ResidentImage,
         context: &CollectionContext,
-        pending: &crate::sample_batch::PendingIngress,
+        pending: &PendingIngress,
     ) -> Result<Self, u32> {
         if !context.plan().is_admitted_by(pending.sdk()) {
             return Err(NG_STATUS_INVALID_BUFFER);
@@ -93,10 +92,8 @@ impl ReceivedCollection {
             context,
             pending: pending.host(),
             result: None,
-            #[cfg(feature = "phase01-observation")]
-            callbacks: 0,
+            callbacks: collection_observation::enabled().then_some(0),
         };
-        #[cfg(feature = "phase01-observation")]
         let started = collection_observation::start();
         // SAFETY: The verified visitor borrows the exact object and exclusive synchronous receiver.
         let status = unsafe {
@@ -112,20 +109,21 @@ impl ReceivedCollection {
             return Err(status);
         }
         let result = receiver.result.ok_or(NG_STATUS_INVALID_BUFFER)?;
-        #[cfg(feature = "phase01-observation")]
-        if let Some(started) = started {
+        if let Some((started, callbacks)) = started.zip(receiver.callbacks) {
             let finished = Instant::now();
             let entries = result.batch.entries();
             CollectionEvent::Receive {
                 ns: finished.duration_since(started).as_nanos(),
-                callbacks: receiver.callbacks,
+                callbacks,
                 envelopes: entries.len(),
                 points: entries
                     .iter()
                     .flat_map(ReceivedSampleEnvelope::groups)
                     .map(<[_]>::len)
                     .sum(),
-                lease_bytes: result.batch.lease_bytes(),
+                // Reusing plan keys can leave no new string or value lease. The physical
+                // receiving still owns its admitted coverage, envelope and sample arrays.
+                lease_bytes: result.coverage.admitted_bytes() + result.batch.admitted_bytes(),
                 key_copy_bytes: result.batch.point_key_copy_bytes,
             }
             .record(context.identity(), finished);
@@ -196,7 +194,7 @@ impl ReceivedCollection {
         }
         drop(offered);
         // SAFETY: Both sample callbacks remain borrowed within the original visitor.
-        let batch = unsafe { ReceivedBatch::decode(raw.samples, budget) }?;
+        let batch = unsafe { ReceivedBatch::decode(raw.samples, budget, Some(context.plan())) }?;
         let mut seen = Buffer::try_new(budget, expected.len(), |_| false)
             .map_err(|_| NG_STATUS_SAMPLE_CAPACITY)?;
         for entry in batch.entries() {
@@ -206,9 +204,10 @@ impl ReceivedCollection {
                 DataPointType::Attribute
             };
             for sample in entry.groups().into_iter().flatten() {
-                let index = expected
-                    .binary_search_by_key(&sample.point_id, |point| point.point_id)
-                    .map_err(|_| NG_STATUS_INVALID_BUFFER)?;
+                let index = context
+                    .plan()
+                    .point_index(sample.point_id)
+                    .ok_or(NG_STATUS_INVALID_BUFFER)?;
                 let point = &expected[index];
                 let sample_status = match sample.update_kind {
                     SampleUpdateKind::Observation => PointCollectionStatus::Observed,
@@ -217,7 +216,7 @@ impl ReceivedCollection {
                 if seen[index]
                     || point.device_id != entry.device_id
                     || point.kind != kind
-                    || point.point_key != sample.point_key
+                    || !Arc::ptr_eq(&point.point_key, &sample.point_key)
                     || coverage[index].status != sample_status
                 {
                     return Err(NG_STATUS_INVALID_BUFFER);
@@ -232,7 +231,11 @@ impl ReceivedCollection {
         {
             return Err(NG_STATUS_INVALID_BUFFER);
         }
-        Ok(Self { coverage, batch })
+        Ok(Self {
+            coverage,
+            batch,
+            _plan: Arc::clone(context.plan()),
+        })
     }
 }
 
@@ -241,9 +244,8 @@ unsafe extern "C" fn receive(context: *mut c_void, raw: NgCollectionResult) -> u
     let Some(receiver) = (unsafe { context.cast::<Receiver<'_>>().as_mut() }) else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    #[cfg(feature = "phase01-observation")]
-    {
-        receiver.callbacks = receiver.callbacks.saturating_add(1);
+    if let Some(callbacks) = &mut receiver.callbacks {
+        *callbacks = callbacks.saturating_add(1);
     }
     if receiver.result.is_some() {
         return NG_STATUS_RESOURCE_RETIRED;

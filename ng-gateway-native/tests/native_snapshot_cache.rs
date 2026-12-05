@@ -1,6 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use ng_gateway_domain::domain::native_artifact::NativeImageLimits;
+use ng_gateway_domain::{
+    domain::native_artifact::NativeImageLimits, lifecycle::installation::RuntimePaths,
+};
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use ng_gateway_sdk::{
     ffi::abi::NG_PLUGIN_SOUTHWARD,
@@ -8,16 +10,18 @@ use ng_gateway_sdk::{
 };
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
 use std::{
-    fs::{self, OpenOptions},
+    env,
+    error::Error as StdError,
+    fs::{self, OpenOptions, Permissions},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
 };
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn StdError>>;
 
 fn run_child(temporary_root: &Path, source: &Path) -> TestResult {
-    let result = Command::new(std::env::current_exe()?)
+    let result = Command::new(env::current_exe()?)
         .args(["--ignored", "--exact", "snapshot_cache_child"])
         .env("TMPDIR", temporary_root)
         .env("NG_TEST_NATIVE_CACHE_SOURCE", source)
@@ -36,6 +40,7 @@ fn stale_snapshot_cleanup_never_removes_another_live_process_lease() -> TestResu
     let temporary_root = tempfile::tempdir()?;
     let fixture = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -47,7 +52,7 @@ fn stale_snapshot_cleanup_never_removes_another_live_process_lease() -> TestResu
             libc::geteuid()
         }));
     fs::create_dir(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&cache, Permissions::from_mode(0o700))?;
     let active = cache.join("load-live");
     let stale = cache.join("load-abandoned");
     let partial = cache.join("load-interrupted-before-lease");
@@ -86,7 +91,7 @@ fn stale_snapshot_cleanup_never_removes_another_live_process_lease() -> TestResu
 #[ignore = "launched by the parent test with an isolated snapshot directory"]
 async fn snapshot_cache_child() -> TestResult {
     let source =
-        std::env::var_os("NG_TEST_NATIVE_CACHE_SOURCE").ok_or("test source was not provided")?;
+        env::var_os("NG_TEST_NATIVE_CACHE_SOURCE").ok_or("test source was not provided")?;
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: 1,
@@ -95,7 +100,8 @@ async fn snapshot_cache_child() -> TestResult {
             max_concurrent_loads: 1,
         },
         &native_budget::original(),
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     images
         .with_image(Path::new(&source), None, |_| Ok(()))

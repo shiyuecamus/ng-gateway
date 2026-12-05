@@ -7,6 +7,7 @@ use super::{
     BasicType, DataNode, FunctionalConstraint, MmsScalar, NodeKind, Server, ValueType,
 };
 use crate::{
+    engineering::{mapping::Rules, ArrayDimension},
     error::ProtocolError,
     mms::{
         alternate::Selection,
@@ -26,7 +27,7 @@ struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     /// SCL axes are declaration evidence; no observed FC projection is synthesized.
-    fn dimensions(self, work: &mut Work<'_>) -> Result<&'a [super::ArrayDimension], ProtocolError> {
+    fn dimensions(self, work: &mut Work<'_>) -> Result<&'a [ArrayDimension], ProtocolError> {
         work.visit(1)?;
         if !self.node.has_constraint(self.fc) {
             return Err(invalid("declared member lacks its FC"));
@@ -76,7 +77,7 @@ pub(super) fn assess(
     variable: &VariableDefinition<'_>,
     server: &Server,
     shape: &Shape,
-    mapping: Option<super::mapping::Rules>,
+    mapping: Option<Rules>,
     maximum_depth: usize,
     work: &mut Work<'_>,
 ) -> Result<Relationship, ProtocolError> {
@@ -169,7 +170,7 @@ impl Relationship {
         node: &DataNode,
         functional_constraint: FunctionalConstraint,
         shape: &Shape,
-        mapping: Option<super::mapping::Rules>,
+        mapping: Option<Rules>,
         maximum_depth: usize,
         work: &mut Work<'_>,
     ) -> Result<Self, ProtocolError> {
@@ -220,7 +221,7 @@ impl Relationship {
 fn compare(
     cursor: Cursor<'_>,
     shape: &Shape,
-    mapping: Option<super::mapping::Rules>,
+    mapping: Option<Rules>,
     depth: usize,
     maximum_depth: usize,
     result: &mut Relationship,

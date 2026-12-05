@@ -1,11 +1,21 @@
 //! Physical text sharing, independent logical transforms and failed-group fencing.
 
 use super::*;
+use crate::association;
+use ::anyhow::Result as AnyhowResult;
+use data::AccessResult;
+use mms::Limits;
 use ng_gateway_sdk::admission::ByteBudget;
+use report::{
+    order::{Decision, Disposition},
+    Limits as ReportLimits,
+};
 use std::alloc::Layout;
 
 /// A real configured private VisibleString member supports both text and numeric views.
-fn text_projection(transforms: &[Transform]) -> Result<(MmsCatalog, ReportProjection, ByteBudget)> {
+fn text_projection(
+    transforms: &[Transform],
+) -> AnyhowResult<(MmsCatalog, ReportProjection, ByteBudget)> {
     let mut configured = Vec::new();
     for (index, transform) in transforms.iter().enumerate() {
         let id = 3 + i32::try_from(index)?;
@@ -35,7 +45,7 @@ fn text_projection(transforms: &[Transform]) -> Result<(MmsCatalog, ReportProjec
                 time_member: None,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     let channel = MmsChannel {
         id: previous.id,
         name: previous.name.clone(),
@@ -69,21 +79,17 @@ fn stage_text(
     catalog: &MmsCatalog,
     staged: &mut StagedFields,
     text: &str,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let raw = captured_report_vector("information_report_urcb_ed2")?;
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut report = report::decode(frame.into_report(), 3, report::Limits::default())?;
+    let frame = UnconfirmedFrame::decode(&raw, Limits::default(), &mut association::budget()?)?;
+    let mut report = report::decode(frame.into_report(), 3, ReportLimits::default())?;
     report.members.retain(|member| member.index == 0);
-    report.members[0].value = data::AccessResult::Success(Data::VisibleString(text.into()));
+    report.members[0].value = AccessResult::Success(Data::VisibleString(text.into()));
     projection.stage(
         &[report],
-        &[report::order::Decision {
+        &[Decision {
             member_index: 0,
-            disposition: report::order::Disposition::Use,
+            disposition: Disposition::Use,
         }],
         Utc::now(),
         staged,
@@ -93,13 +99,13 @@ fn stage_text(
 }
 
 /// Observe retained backing layout independently of the producer's group counter.
-fn text_bytes(length: usize) -> Result<usize> {
+fn text_bytes(length: usize) -> AnyhowResult<usize> {
     let (layout, _) = Layout::new::<[usize; 2]>().extend(Layout::array::<u8>(length)?)?;
     Ok(layout.pad_to_align().size())
 }
 
 #[test]
-fn aliases_keep_one_text_body_while_applying_distinct_numeric_views() -> Result<()> {
+fn aliases_keep_one_text_body_while_applying_distinct_numeric_views() -> AnyhowResult<()> {
     let (catalog, projection, budget) = text_projection(&[
         Transform::default(),
         Transform {
@@ -128,7 +134,7 @@ fn aliases_keep_one_text_body_while_applying_distinct_numeric_views() -> Result<
 }
 
 #[test]
-fn scalar_only_views_drop_the_unused_physical_text_backing() -> Result<()> {
+fn scalar_only_views_drop_the_unused_physical_text_backing() -> AnyhowResult<()> {
     let (catalog, projection, budget) = text_projection(&[
         Transform {
             transform_data_type: Some(DataType::Float64),
@@ -163,7 +169,7 @@ fn scalar_only_views_drop_the_unused_physical_text_backing() -> Result<()> {
 }
 
 #[test]
-fn denied_replacement_preserves_all_aliases_then_reuses_one_new_body() -> Result<()> {
+fn denied_replacement_preserves_all_aliases_then_reuses_one_new_body() -> AnyhowResult<()> {
     let (catalog, projection, budget) =
         text_projection(&[Transform::default(), Transform::default()])?;
     let mut staged = StagedFields::new(&projection)?;
@@ -214,7 +220,7 @@ fn denied_replacement_preserves_all_aliases_then_reuses_one_new_body() -> Result
 }
 
 #[test]
-fn a_later_invalid_alias_cannot_publish_a_partial_physical_group() -> Result<()> {
+fn a_later_invalid_alias_cannot_publish_a_partial_physical_group() -> AnyhowResult<()> {
     let (catalog, projection, budget) = text_projection(&[
         Transform::default(),
         Transform {
@@ -239,7 +245,7 @@ fn a_later_invalid_alias_cannot_publish_a_partial_physical_group() -> Result<()>
 }
 
 #[test]
-fn repeated_patch_receipts_retire_the_shared_body_and_reuse_descriptors() -> Result<()> {
+fn repeated_patch_receipts_retire_the_shared_body_and_reuse_descriptors() -> AnyhowResult<()> {
     let (catalog, projection, budget) =
         text_projection(&[Transform::default(), Transform::default()])?;
     let mut staged = StagedFields::new(&projection)?;

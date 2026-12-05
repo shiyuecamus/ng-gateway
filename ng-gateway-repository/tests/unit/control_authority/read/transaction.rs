@@ -5,6 +5,7 @@ use super::{
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use sea_orm::TransactionTrait;
+use std::mem;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writer_reads_match_complete_raw_fields_and_retire_their_own_results() -> TestResult {
@@ -106,10 +107,7 @@ async fn writer_read_refusal_recovers_and_keeps_original_complete_field_errors()
                 .await
                 .err()
                 .ok_or("owned route accepted corrupt fields")?;
-        assert_eq!(
-            std::mem::discriminant(&actual),
-            std::mem::discriminant(&expected)
-        );
+        assert_eq!(mem::discriminant(&actual), mem::discriminant(&expected));
         assert_eq!(actual.to_string(), expected.to_string());
         transaction.rollback().await?;
         drop(expected);

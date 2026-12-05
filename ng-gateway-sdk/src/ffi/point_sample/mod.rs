@@ -128,7 +128,7 @@ impl NgPointSample {
         let mut pending = ByteLease::new(credit.budget().clone());
         let limit = pending.budget().limit();
         // SAFETY: The source remains borrowed through this synchronous copy.
-        let point = unsafe { self.copy_with(limit, &mut |bytes| pending.grow(bytes)) }?;
+        let point = unsafe { self.copy_with(limit, None, &mut |bytes| pending.grow(bytes)) }?;
         if !credit.merge(&mut pending) {
             return Err(NG_STATUS_INVALID_BUFFER);
         }
@@ -136,6 +136,7 @@ impl NgPointSample {
     }
 
     /// Copy one sample using the caller's unpublished receiving charge.
+    /// An exact registered key shares the receiver's existing backing. Other payloads use new credit.
     /// The caller releases staged credit if decoding fails.
     ///
     /// # Safety
@@ -143,6 +144,7 @@ impl NgPointSample {
     pub unsafe fn copy_with(
         &self,
         limit: usize,
+        registered_key: Option<&Arc<str>>,
         reserve: &mut impl FnMut(usize) -> bool,
     ) -> Result<PointSample, u32> {
         let protocol_time = copy_protocol_time(self.protocol_time_kind, self.protocol_time)?;
@@ -151,7 +153,7 @@ impl NgPointSample {
             let value = copy_optional_value(&self.value, limit, reserve)?;
             PointSample {
                 point_id: self.point_id,
-                point_key: copy_text(self.point_key, limit, reserve)?,
+                point_key: copy_text(self.point_key, limit, registered_key, reserve)?,
                 value_type: value.as_ref().map(|value| value.data_type()),
                 value,
                 source_quality: self.source_quality.copy(limit, reserve)?,
@@ -292,7 +294,7 @@ impl NgPointPatch {
             PointPatch {
                 device_id: self.device_id,
                 point_id: self.point_id,
-                point_key: copy_text(self.point_key, limit, reserve)?,
+                point_key: copy_text(self.point_key, limit, None, reserve)?,
                 value: copy_optional_value(&self.value, limit, reserve)?,
                 source_quality,
                 source_time,
@@ -411,7 +413,7 @@ impl NgSampleRawQuality {
         }
         // SAFETY: Both original fields remain live through the copy.
         let (protocol, bytes) = unsafe {
-            let protocol = copy_text(self.protocol, limit, reserve)?;
+            let protocol = copy_text(self.protocol, limit, None, reserve)?;
             let bytes = borrowed(self.bytes, limit)?;
             arc_charge(bytes.len(), reserve)?;
             (protocol, Arc::from(bytes))
@@ -590,7 +592,7 @@ impl NgSampleOrigin {
             None
         } else {
             // SAFETY: This exact original source slice remains live during transfer.
-            Some(unsafe { copy_text(self.source_id, limit, reserve) }?)
+            Some(unsafe { copy_text(self.source_id, limit, None, reserve) }?)
         };
         Ok(SampleOrigin {
             source_id,
@@ -657,10 +659,17 @@ unsafe fn borrowed<'a>(raw: NgByteSlice, limit: usize) -> Result<&'a [u8], u32> 
 unsafe fn copy_text(
     raw: NgByteSlice,
     limit: usize,
+    registered: Option<&Arc<str>>,
     reserve: &mut impl FnMut(usize) -> bool,
 ) -> Result<Arc<str>, u32> {
     // SAFETY: The original caller guarantees this exact byte range through the copy.
     let bytes = unsafe { borrowed(raw, limit) }?;
+    if let Some(key) = registered {
+        // Compare the borrowed bytes before sharing the receiving host's existing allocation.
+        if key.as_bytes() == bytes {
+            return Ok(Arc::clone(key));
+        }
+    }
     let text = str::from_utf8(bytes).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
     arc_charge(text.len(), reserve)?;
     Ok(Arc::from(text))

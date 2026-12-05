@@ -1,7 +1,8 @@
 //! Inventory authored glob imports using the active modules and lexical cfg.
 
 use crate::{ModuleContext, Span};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use ast::{AnyHasAttrs, BlockExpr, CfgPredicate, Meta, Module as AstModule, Use, UseTree};
 use ra_ap_hir::{db::HirDatabase, CfgAtom, CfgExpr, CfgOptions, Module, Semantics};
 use ra_ap_syntax::{
     ast::{self, HasAttrs, HasName},
@@ -30,7 +31,7 @@ pub(super) fn authored_globs<DB: HirDatabase>(
     vfs: &Vfs,
     file: FileId,
     modules: &[Module],
-) -> Result<Vec<ModuleGlobs>> {
+) -> AnyhowResult<Vec<ModuleGlobs>> {
     let mut contexts = Vec::with_capacity(modules.len());
     for &module in modules {
         let source = semantic.module_definition_node(module);
@@ -43,7 +44,7 @@ pub(super) fn authored_globs<DB: HirDatabase>(
         );
         let cfg = module.krate(semantic.db).cfg(semantic.db);
         let mut globs = Vec::new();
-        for import in source.value.descendants().filter_map(ast::Use::cast) {
+        for import in source.value.descendants().filter_map(Use::cast) {
             let tokens = glob_leaves(&import)?;
             if tokens.is_empty() {
                 continue;
@@ -52,7 +53,7 @@ pub(super) fn authored_globs<DB: HirDatabase>(
             let mut inside_block = false;
             let mut enabled = true;
             for ancestor in import.syntax().ancestors() {
-                if let Some(owner) = ast::AnyHasAttrs::cast(ancestor.clone()) {
+                if let Some(owner) = AnyHasAttrs::cast(ancestor.clone()) {
                     for attribute in owner.attrs() {
                         let meta = attribute
                             .meta()
@@ -63,8 +64,8 @@ pub(super) fn authored_globs<DB: HirDatabase>(
                 if ancestor == source.value {
                     break;
                 }
-                inside_block |= ast::BlockExpr::can_cast(ancestor.kind());
-                if let Some(inline) = ast::Module::cast(ancestor) {
+                inside_block |= BlockExpr::can_cast(ancestor.kind());
+                if let Some(inline) = AstModule::cast(ancestor) {
                     let name = inline.name().context("Missing inline module name")?;
                     inline_modules.push(name.text().to_string());
                 }
@@ -95,20 +96,20 @@ pub(super) fn authored_globs<DB: HirDatabase>(
 }
 
 /// Retain each glob leaf and its precise star token for source or expansion attribution.
-pub(super) fn glob_leaves(import: &ast::Use) -> Result<Vec<(ast::UseTree, SyntaxToken)>> {
+pub(super) fn glob_leaves(import: &Use) -> AnyhowResult<Vec<(UseTree, SyntaxToken)>> {
     let tree = import.use_tree().context("Missing use tree")?;
     Ok(tree
         .syntax()
         .descendants()
-        .filter_map(ast::UseTree::cast)
+        .filter_map(UseTree::cast)
         .filter_map(|tree| tree.star_token().map(|star| (tree, star)))
         .collect())
 }
 
-fn is_configured(meta: ast::Meta, cfg: &CfgOptions) -> Result<bool> {
+pub(super) fn is_configured(meta: Meta, cfg: &CfgOptions) -> AnyhowResult<bool> {
     match meta {
-        ast::Meta::CfgMeta(attribute) => predicate_enabled(attribute.cfg_predicate(), cfg),
-        ast::Meta::CfgAttrMeta(attribute) => {
+        Meta::CfgMeta(attribute) => predicate_enabled(attribute.cfg_predicate(), cfg),
+        Meta::CfgAttrMeta(attribute) => {
             if predicate_enabled(attribute.cfg_predicate(), cfg)? {
                 for branch in attribute.metas() {
                     if !is_configured(branch, cfg)? {
@@ -126,7 +127,7 @@ fn is_configured(meta: ast::Meta, cfg: &CfgOptions) -> Result<bool> {
     }
 }
 
-fn predicate_enabled(predicate: Option<ast::CfgPredicate>, cfg: &CfgOptions) -> Result<bool> {
+fn predicate_enabled(predicate: Option<CfgPredicate>, cfg: &CfgOptions) -> AnyhowResult<bool> {
     let predicate = CfgExpr::parse_from_ast(predicate.context("Missing cfg predicate")?);
     cfg.check(&predicate)
         .context("Cannot evaluate authored cfg predicate")

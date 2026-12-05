@@ -150,6 +150,7 @@ impl Drop for LoopPublisher {
 mod tests {
     use super::*;
     use futures::FutureExt;
+    use std::future;
 
     /// Keep-alive activity and producer destruction cannot revive a failed baseline.
     #[tokio::test]
@@ -310,7 +311,7 @@ mod tests {
         };
         let task = async move {
             let _publisher = publisher;
-            std::future::pending::<()>().await
+            future::pending::<()>().await
         };
         drop(task);
         assert!(status

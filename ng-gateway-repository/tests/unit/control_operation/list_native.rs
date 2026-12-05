@@ -5,13 +5,15 @@ use super::{
     fixture::{Fixture, TestResult},
     ControlOperationSearch, SqliteControlOperations,
 };
+use mpsc::Sender;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
 use sea_orm::sqlx;
+use sqlx::Error as SqlxError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     mem::size_of,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -24,7 +26,7 @@ use tokio::{sync::Notify, time::timeout};
 const DEADLOCK_GUARD: Duration = Duration::from_secs(10);
 
 /// Dropping the sender releases the actual native callback on every exit path.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -131,7 +133,7 @@ async fn list_principal_receipt_survives_waiter_abort_until_native_reset_and_joi
             .await?;
         let mut handle = connection.lock_handle().await?;
         handle.remove_progress_handler();
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), SqlxError>(())
     })
     .await;
     let after_reset = original.used_bytes();
@@ -139,8 +141,8 @@ async fn list_principal_receipt_survives_waiter_abort_until_native_reset_and_joi
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "production list did not reach its native progress gate",
         )
     })?;
@@ -149,15 +151,14 @@ async fn list_principal_receipt_survives_waiter_abort_until_native_reset_and_joi
         "the real waiter must abort and join while its native SELECT remains gated"
     );
     if let Some(result) = callback_retired {
-        result.map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "native list gate did not retire")
-        })?;
+        result
+            .map_err(|_| IoError::new(StdErrorKind::TimedOut, "native list gate did not retire"))?;
     }
     if let Some(result) = late_join {
         result
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
+                IoError::new(
+                    StdErrorKind::TimedOut,
                     "list waiter did not drain after native gate release",
                 )
             })?
@@ -165,14 +166,14 @@ async fn list_principal_receipt_survives_waiter_abort_until_native_reset_and_joi
             .ok_or("aborted list waiter unexpectedly completed")?;
     }
     reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "list native reset barrier did not finish",
         )
     })??;
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "list pool/native scope did not close and join",
         )
     })??;

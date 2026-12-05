@@ -4,9 +4,12 @@ use super::{
     instance::{DataObject, Enumeration, EnumerationRelationship},
     presence::{Assessment, RuleSet, Scope, Usage},
     set::{Limits, NamespaceSet},
-    structure, Definition, Error, Kind,
+    Definition, Error, Kind,
 };
-use crate::engineering::{BasicType, DataNode, NodeKind, ValueType};
+use crate::{
+    engineering::{BasicType, DataNode, NodeKind, ValueType},
+    nsd::{instance::Context, set::Budget, structure::Declaration as StructureDeclaration},
+};
 use std::mem::size_of;
 
 /// Actual declared object and its expected original CDC before complete field assessment.
@@ -39,7 +42,7 @@ pub struct Declaration<'declaration, 'original> {
     /// Root and every actual SDO container, without dropping mandatory field obligations.
     pub containers: Vec<Container<'declaration, 'original>>,
     /// Complete constructed descendants, including their own enum/presence evidence.
-    pub structures: Vec<structure::Declaration<'declaration, 'original>>,
+    pub structures: Vec<StructureDeclaration<'declaration, 'original>>,
     /// Direct CDC enum fields retain full/subset/conflict/ambiguity relationships.
     pub enumerations: Vec<Enumeration<'declaration, 'original>>,
     /// A known primitive/FC/array/presence/enum/CDC relationship conflicts.
@@ -72,8 +75,8 @@ impl<'original> NamespaceSet<'original> {
         original: Definition<'original>,
         object: &'declaration DataNode,
         rules: RuleSet,
-        context: Option<super::instance::Context<'_, 'declaration, 'original>>,
-        budget: &mut super::set::Budget<'_>,
+        context: Option<Context<'_, 'declaration, 'original>>,
+        budget: &mut Budget<'_>,
     ) -> Result<Declaration<'declaration, 'original>, Error> {
         let limits = budget.limits;
         let mut frames = Vec::new();
@@ -181,7 +184,7 @@ impl<'original> NamespaceSet<'original> {
                         }
                         ("CONSTRUCTED", Some(target), NodeKind::Structure) => {
                             budget.charge(size_of::<
-                                structure::Declaration<'declaration, 'original>,
+                                StructureDeclaration<'declaration, 'original>,
                             >())?;
                             let result = self.assess_structure_with_budget(
                                 target,

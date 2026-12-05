@@ -140,35 +140,43 @@ fn invalid(reason: &str) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{
-        fixture::ManagedFixture,
-        native::read_physical,
-        wire::{data_request, reply},
+    use crate::{
+        test_support::{
+            fixture::{self as test_support_fixture, ManagedFixture},
+            native::{self as test_support_native, read_physical},
+            wire::{self as test_support_wire, data_request, reply},
+        },
+        types::TagTarget,
+    };
+    use ::anyhow::{Error as AnyhowError, Result as AnyhowResult};
+    use ::rust_ethernet_ip::{
+        batch::BatchError, client::MessagingMode, udt::UdtManager, EipClient,
     };
     use ng_gateway_sdk::{
         admission::ByteBudget,
         collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
         ingress::IngressGeneration,
+        northward::NorthwardData,
         southward::{supervised::SouthwardHandle, RuntimeDevice, RuntimePoint},
     };
+    use rust_ethernet_ip_protocol::values::{TextEncoding, ValueCodec};
+    use serde_json::Value;
+    use tokio::time;
 
-    use rust_ethernet_ip::client::MessagingMode;
+    use chrono::{DateTime, Utc};
     use std::{
+        str as std_str,
         sync::atomic::{AtomicUsize, Ordering},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
-    async fn numeric_wire_mismatch_cannot_exceed_real_collection_text_credit() -> anyhow::Result<()>
-    {
+    async fn numeric_wire_mismatch_cannot_exceed_real_collection_text_credit() -> AnyhowResult<()> {
         for (wire, pending) in [(DataType::String, 512_000), (DataType::Int32, 240_000)] {
-            let (client, mut peer) = crate::test_support::fixture::connected_with_codec(
+            let (client, mut peer) = test_support_fixture::connected_with_codec(
                 MessagingMode::UnconnectedSend,
-                rust_ethernet_ip_protocol::values::ValueCodec::new(
-                    rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
-                    usize::from(u16::MAX),
-                )?,
+                ValueCodec::new(TextEncoding::Latin1, usize::from(u16::MAX))?,
             )
             .await?;
             let mut fixture = ManagedFixture::new(client)?;
@@ -181,10 +189,7 @@ mod tests {
             let point = Arc::get_mut(&mut fixture.point)
                 .ok_or_else(|| anyhow::anyhow!("shared fixture point"))?;
             point.data_type = wire;
-            point.target = crate::types::TagTarget::try_from((
-                serde_json::json!({"tagName":"Counter"}),
-                wire,
-            ))?;
+            point.target = TagTarget::try_from((serde_json::json!({"tagName":"Counter"}), wire))?;
             let budget = {
                 let root = ByteBudget::control_bytes().expect("test root layout");
                 ByteBudget::try_new(root.checked_add(2 * 1024 * 1024).expect("test quota total"))
@@ -215,8 +220,7 @@ mod tests {
             let receiver = async {
                 for index in 0..if wire == DataType::String { 3 } else { 2 } {
                     let request =
-                        tokio::time::timeout(Duration::from_secs(5), data_request(&mut peer))
-                            .await??;
+                        time::timeout(Duration::from_secs(5), data_request(&mut peer)).await??;
                     if index == 0 {
                         admitted.store(budget.used_bytes(), Ordering::Release);
                     }
@@ -231,7 +235,7 @@ mod tests {
                     reply(&mut peer, &request, Some(&payload)).await?;
                 }
 
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, AnyhowError>(())
             };
             let collect_and_inspect = async {
                 let outcome = fixture.handle.collect_data(&items, context).await?;
@@ -240,9 +244,7 @@ mod tests {
                     .data()
                     .iter()
                     .filter_map(|data| match data {
-                        ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => {
-                            Some(data.values.as_slice())
-                        }
+                        NorthwardData::Telemetry(data) => Some(data.values.as_slice()),
                         _ => None,
                     })
                     .flatten()
@@ -258,7 +260,7 @@ mod tests {
                     .await
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("native client was not returned quiescent"))?;
-                let options = crate::test_support::native::operation(
+                let options = test_support_native::operation(
                     Instant::now() + Duration::from_secs(2),
                     CancellationToken::new(),
                     CancellationToken::new(),
@@ -281,10 +283,7 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("missing scalar"))?
                     .value;
                 let native = if wire == DataType::Int32 {
-                    assert!(matches!(
-                        result,
-                        Err(rust_ethernet_ip::batch::BatchError::DataTypeMismatch { .. })
-                    ));
+                    assert!(matches!(result, Err(BatchError::DataTypeMismatch { .. })));
                     return Ok((0, 0));
                 } else {
                     result.map_err(|error| anyhow::anyhow!(error.to_string()))?
@@ -295,7 +294,7 @@ mod tests {
                 assert_eq!(text.len(), 128_000);
                 let prepared = NativeValue::try_from(&native)?;
                 assert!(matches!(prepared, NativeValue::Text(_)));
-                Ok::<_, anyhow::Error>((text.capacity(), host_owned))
+                Ok::<_, AnyhowError>((text.capacity(), host_owned))
             };
             let (owned, receiver) = tokio::join!(collect_and_inspect, receiver);
             let (native, host) = owned?;
@@ -317,13 +316,10 @@ mod tests {
 
     #[tokio::test]
     async fn large_fragmented_text_aliases_keep_original_credit_final_time_and_release(
-    ) -> anyhow::Result<()> {
-        let (client, mut peer) = crate::test_support::fixture::connected_with_codec(
+    ) -> AnyhowResult<()> {
+        let (client, mut peer) = test_support_fixture::connected_with_codec(
             MessagingMode::DirectCip,
-            rust_ethernet_ip_protocol::values::ValueCodec::new(
-                rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
-                usize::from(u16::MAX),
-            )?,
+            ValueCodec::new(TextEncoding::Latin1, usize::from(u16::MAX))?,
         )
         .await?;
         let mut fixture = ManagedFixture::new(client)?;
@@ -336,10 +332,8 @@ mod tests {
         let point = Arc::get_mut(&mut fixture.point)
             .ok_or_else(|| anyhow::anyhow!("shared fixture point"))?;
         point.data_type = DataType::String;
-        point.target = crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"Counter"}),
-            DataType::String,
-        ))?;
+        point.target =
+            TagTarget::try_from((serde_json::json!({"tagName":"Counter"}), DataType::String))?;
         let mut alias = point.clone();
         alias.id = 2;
         alias.key = "text-alias".into();
@@ -397,18 +391,18 @@ mod tests {
                     vec![if offset == 0 { 0xCC } else { 0xD2 }, 0, status, 0, 0xD0, 0];
                 response.extend_from_slice(&raw[offset..end]);
                 if status == 0 {
-                    final_send = Some(std::time::SystemTime::now());
+                    final_send = Some(SystemTime::now());
                 }
                 reply(&mut peer, &request, Some(&response)).await?;
                 exchanges += 1;
                 offset = end;
             }
-            Ok::<_, anyhow::Error>((
+            Ok::<_, AnyhowError>((
                 exchanges,
                 final_send.ok_or_else(|| anyhow::anyhow!("final fragment absent"))?,
             ))
         };
-        let (outcome, served) = tokio::time::timeout(Duration::from_secs(4), async {
+        let (outcome, served) = time::timeout(Duration::from_secs(4), async {
             tokio::join!(fixture.handle.collect_data(&items, context), serve)
         })
         .await?;
@@ -416,7 +410,7 @@ mod tests {
         let outcome = outcome?;
         assert_eq!(exchanges, 17);
         assert!(outcome.fully_observed());
-        let [ng_gateway_sdk::northward::NorthwardData::Telemetry(data)] = outcome.data() else {
+        let [NorthwardData::Telemetry(data)] = outcome.data() else {
             return Err(anyhow::anyhow!("fragmented text lost its device envelope"));
         };
         assert_eq!(data.values.len(), 2);
@@ -427,14 +421,14 @@ mod tests {
                 Some(NGValue::String(text)) => Ok(text),
                 _ => Err(anyhow::anyhow!("fragmented text changed representation")),
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<AnyhowResult<Vec<_>>>()?;
         assert_eq!(texts[0].len(), 128_000);
         assert!(texts[0].chars().all(|character| character == 'ÿ'));
         assert!(Arc::ptr_eq(texts[0], texts[1]));
         let received = data.values[0]
             .received_time
             .ok_or_else(|| anyhow::anyhow!("fragmented text receive time absent"))?;
-        assert!(received >= chrono::DateTime::<chrono::Utc>::from(final_send));
+        assert!(received >= DateTime::<Utc>::from(final_send));
         assert_eq!(data.values[1].received_time, Some(received));
         assert!(outcome.retained_bytes() >= 128_000);
         assert!(budget.used_bytes() >= root + outcome.retained_bytes());
@@ -446,9 +440,7 @@ mod tests {
         );
         assert!(fixture.pool.check().is_ok());
         let slot = fixture.pool.clients[0].client.lock().await;
-        assert!(slot
-            .as_ref()
-            .is_some_and(rust_ethernet_ip::EipClient::is_quiescent));
+        assert!(slot.as_ref().is_some_and(EipClient::is_quiescent));
         drop(slot);
         drop(texts);
         drop(outcome);
@@ -462,19 +454,16 @@ mod tests {
 
     #[tokio::test]
     async fn independent_pycomm3_text_vectors_keep_native_bytes_through_actual_collection(
-    ) -> anyhow::Result<()> {
-        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+    ) -> AnyhowResult<()> {
+        let vectors: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/native-vectors/pycomm3-strings.json"
         ))?;
         let vectors = vectors["vectors"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("independent text vector list absent"))?;
-        let (client, mut peer) = crate::test_support::fixture::connected_with_codec(
+        let (client, mut peer) = test_support_fixture::connected_with_codec(
             MessagingMode::DirectCip,
-            rust_ethernet_ip_protocol::values::ValueCodec::new(
-                rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
-                255,
-            )?,
+            ValueCodec::new(TextEncoding::Latin1, 255)?,
         )
         .await?;
         let mut fixture = ManagedFixture::new(client)?;
@@ -487,10 +476,8 @@ mod tests {
         let point = Arc::get_mut(&mut fixture.point)
             .ok_or_else(|| anyhow::anyhow!("shared fixture point"))?;
         point.data_type = DataType::String;
-        point.target = crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"Counter"}),
-            DataType::String,
-        ))?;
+        point.target =
+            TagTarget::try_from((serde_json::json!({"tagName":"Counter"}), DataType::String))?;
         let items = [(
             Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>,
             Arc::<[Arc<dyn RuntimePoint>]>::from([
@@ -527,8 +514,8 @@ mod tests {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
-                .collect::<anyhow::Result<Vec<_>>>()?;
+                .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
+                .collect::<AnyhowResult<Vec<_>>>()?;
             let expected = vector["text"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("independent text absent"))?;
@@ -555,16 +542,16 @@ mod tests {
                 assert_eq!(application[40], 0x4C);
                 assert_eq!(&application[42..], &request[42..]);
                 reply(&mut peer, &application, Some(&response)).await?;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, AnyhowError>(())
             };
-            let (outcome, served) = tokio::time::timeout(Duration::from_secs(4), async {
+            let (outcome, served) = time::timeout(Duration::from_secs(4), async {
                 tokio::join!(fixture.handle.collect_data(&items, context), serve)
             })
             .await?;
             served?;
             let outcome = outcome?;
             assert!(outcome.fully_observed());
-            let [ng_gateway_sdk::northward::NorthwardData::Telemetry(data)] = outcome.data() else {
+            let [NorthwardData::Telemetry(data)] = outcome.data() else {
                 return Err(anyhow::anyhow!("independent text lost device envelope"));
             };
             assert_eq!(data.values.len(), 1);
@@ -578,7 +565,7 @@ mod tests {
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(rust_ethernet_ip::EipClient::is_quiescent));
+                .is_some_and(EipClient::is_quiescent));
             drop(outcome);
             assert_eq!(
                 budget.used_bytes(),
@@ -591,11 +578,11 @@ mod tests {
 
     #[tokio::test]
     async fn published_struct_b_template_rejects_text_without_losing_actual_binary_collection(
-    ) -> anyhow::Result<()> {
-        let vector: serde_json::Value = serde_json::from_str(include_str!(
+    ) -> AnyhowResult<()> {
+        let vector: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/native-vectors/rockwell-template.json"
         ))?;
-        let octets = |field: &str| -> anyhow::Result<Vec<u8>> {
+        let octets = |field: &str| -> AnyhowResult<Vec<u8>> {
             let hex = vector[field]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("published {field} absent"))?;
@@ -607,7 +594,7 @@ mod tests {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+                .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
                 .collect()
         };
         let definition = octets("definition")?;
@@ -624,12 +611,8 @@ mod tests {
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("published Template handle absent"))?,
         )?;
-        let parsed = rust_ethernet_ip::udt::UdtManager::new().parse_udt_template(
-            u32::from(instance),
-            4,
-            32,
-            &definition,
-        )?;
+        let parsed =
+            UdtManager::new().parse_udt_template(u32::from(instance), 4, 32, &definition)?;
         assert_eq!(parsed.name, "STRUCT_B");
         assert_eq!(parsed.members.len(), 3);
         for (member, (name, kind, offset, size)) in parsed.members.iter().zip([
@@ -647,8 +630,7 @@ mod tests {
                 (name, kind, offset, size)
             );
         }
-        let (client, mut peer) =
-            crate::test_support::fixture::connected(MessagingMode::DirectCip).await?;
+        let (client, mut peer) = test_support_fixture::connected(MessagingMode::DirectCip).await?;
         let mut fixture = ManagedFixture::new(client)?;
         let config = &mut Arc::get_mut(&mut fixture.handle.inner)
             .ok_or_else(|| anyhow::anyhow!("shared fixture channel"))?
@@ -659,18 +641,14 @@ mod tests {
         let text = Arc::get_mut(&mut fixture.point)
             .ok_or_else(|| anyhow::anyhow!("shared fixture point"))?;
         text.data_type = DataType::String;
-        text.target = crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"StructB"}),
-            DataType::String,
-        ))?;
+        text.target =
+            TagTarget::try_from((serde_json::json!({"tagName":"StructB"}), DataType::String))?;
         let mut binary = text.clone();
         binary.id = 2;
         binary.key = "binary".into();
         binary.data_type = DataType::Binary;
-        binary.target = crate::types::TagTarget::try_from((
-            serde_json::json!({"tagName":"StructB"}),
-            DataType::Binary,
-        ))?;
+        binary.target =
+            TagTarget::try_from((serde_json::json!({"tagName":"StructB"}), DataType::Binary))?;
         let items = [(
             Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>,
             Arc::<[Arc<dyn RuntimePoint>]>::from([
@@ -733,17 +711,17 @@ mod tests {
             let mut response = vec![0xCC, 0, 0, 0];
             response.extend_from_slice(&definition);
             reply(&mut peer, &request, Some(&response)).await?;
-            crate::test_support::wire::controller_guard(&mut peer).await?;
-            Ok::<_, anyhow::Error>(())
+            test_support_wire::controller_guard(&mut peer).await?;
+            Ok::<_, AnyhowError>(())
         };
-        let (outcome, served) = tokio::time::timeout(Duration::from_secs(4), async {
+        let (outcome, served) = time::timeout(Duration::from_secs(4), async {
             tokio::join!(fixture.handle.collect_data(&items, context), serve)
         })
         .await?;
         served?;
         let outcome = outcome?;
         assert!(!outcome.fully_observed());
-        let [ng_gateway_sdk::northward::NorthwardData::Telemetry(data)] = outcome.data() else {
+        let [NorthwardData::Telemetry(data)] = outcome.data() else {
             return Err(anyhow::anyhow!("published UDT lost its envelope"));
         };
         assert_eq!(data.values.len(), 1);
@@ -760,7 +738,7 @@ mod tests {
             .lock()
             .await
             .as_ref()
-            .is_some_and(rust_ethernet_ip::EipClient::is_quiescent));
+            .is_some_and(EipClient::is_quiescent));
         assert!(budget.used_bytes() >= root + outcome.retained_bytes());
         drop(outcome);
         assert_eq!(budget.used_bytes(), root);
@@ -769,10 +747,10 @@ mod tests {
 
     #[tokio::test]
     async fn cached_structured_collection_uses_fresh_operation_and_retires_work_credit(
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         for large in [false, true] {
             let (client, mut peer) =
-                crate::test_support::fixture::connected(MessagingMode::DirectCip).await?;
+                test_support_fixture::connected(MessagingMode::DirectCip).await?;
             let mut fixture = ManagedFixture::new(client)?;
             let config = &mut Arc::get_mut(&mut fixture.handle.inner)
                 .ok_or_else(|| anyhow::anyhow!("shared fixture channel"))?
@@ -783,18 +761,14 @@ mod tests {
             let text = Arc::get_mut(&mut fixture.point)
                 .ok_or_else(|| anyhow::anyhow!("shared fixture point"))?;
             text.data_type = DataType::String;
-            text.target = crate::types::TagTarget::try_from((
-                serde_json::json!({"tagName":"Text"}),
-                DataType::String,
-            ))?;
+            text.target =
+                TagTarget::try_from((serde_json::json!({"tagName":"Text"}), DataType::String))?;
             let mut binary = text.clone();
             binary.id = 2;
             binary.key = "binary".into();
             binary.data_type = DataType::Binary;
-            binary.target = crate::types::TagTarget::try_from((
-                serde_json::json!({"tagName":"Text"}),
-                DataType::Binary,
-            ))?;
+            binary.target =
+                TagTarget::try_from((serde_json::json!({"tagName":"Text"}), DataType::Binary))?;
             let items = [(
                 Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>,
                 Arc::<[Arc<dyn RuntimePoint>]>::from([
@@ -828,7 +802,7 @@ mod tests {
                     value.extend_from_slice(&(text.len() as u32).to_le_bytes());
                     value.extend_from_slice(text);
                     value.resize(8 + structure, 0);
-                    let mut final_sent = std::time::SystemTime::now();
+                    let mut final_sent = SystemTime::now();
                     if large {
                         let mut partial = value[..108].to_vec();
                         partial[2] = 6;
@@ -844,7 +818,7 @@ mod tests {
                             fragment.extend_from_slice(&value[4..8]);
                             fragment.extend_from_slice(&value[8 + offset..8 + end]);
                             if status == 0 {
-                                final_sent = std::time::SystemTime::now();
+                                final_sent = SystemTime::now();
                             }
                             assert!(16 + fragment.len() <= 512);
                             reply(&mut peer, &request, Some(&fragment)).await?;
@@ -901,19 +875,18 @@ mod tests {
                         reply(&mut peer, &request, Some(&response)).await?;
                     }
                     if !large || attempt == 1 {
-                        crate::test_support::wire::controller_guard(&mut peer).await?;
+                        test_support_wire::controller_guard(&mut peer).await?;
                     }
-                    Ok::<_, anyhow::Error>(final_sent)
+                    Ok::<_, AnyhowError>(final_sent)
                 };
-                let (outcome, served) = tokio::time::timeout(Duration::from_secs(4), async {
+                let (outcome, served) = time::timeout(Duration::from_secs(4), async {
                     tokio::join!(fixture.handle.collect_data(&items, context), serve)
                 })
                 .await?;
                 let final_sent = served?;
                 let outcome = outcome?;
                 assert_eq!(outcome.fully_observed(), !large);
-                let [ng_gateway_sdk::northward::NorthwardData::Telemetry(data)] = outcome.data()
-                else {
+                let [NorthwardData::Telemetry(data)] = outcome.data() else {
                     return Err(anyhow::anyhow!("cached collection lost envelope"));
                 };
                 if large {
@@ -930,7 +903,7 @@ mod tests {
                         data.values[0]
                             .received_time
                             .ok_or_else(|| anyhow::anyhow!("binary final time absent"))?
-                            >= chrono::DateTime::<chrono::Utc>::from(final_sent)
+                            >= DateTime::<Utc>::from(final_sent)
                     );
                     assert!(outcome.retained_bytes() >= 606);
                     assert!(budget.used_bytes() >= root + outcome.retained_bytes());
@@ -953,7 +926,7 @@ mod tests {
                     .lock()
                     .await
                     .as_ref()
-                    .is_some_and(rust_ethernet_ip::EipClient::is_quiescent));
+                    .is_some_and(EipClient::is_quiescent));
             }
         }
         Ok(())

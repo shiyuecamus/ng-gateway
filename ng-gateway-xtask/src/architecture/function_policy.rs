@@ -4,7 +4,7 @@ use super::{
     semantic_receipt::{standard_library_source, Assembly, Callee, Receipt, Span},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -218,7 +218,7 @@ impl Report {
         root: &Path,
         workspace: &Workspace,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(semantic) = Receipt::<Query>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -466,7 +466,7 @@ impl Report {
         .filter_map(|(rule, inspected)| inspected.then_some(rule))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for row in &self.factory_findings {
             writeln!(
                 output,
@@ -565,7 +565,7 @@ fn conversion_disposition(
 }
 
 impl MultipleInputs {
-    fn verify(&self, span: Span, source: &str) -> Result<()> {
+    fn verify(&self, span: Span, source: &str) -> AnyhowResult<()> {
         ensure!(
             self.parameter_count > 1,
             "Invalid multiple-input parameter count"
@@ -634,7 +634,7 @@ impl Construction {
 #[cfg(test)]
 mod tests {
     use super::{conversion_disposition, is_standard_conversion, Association};
-    use anyhow::Result;
+    use anyhow::Result as AnyhowResult;
     use serde::Deserialize;
     use std::path::Path;
 
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn conversion_cases_preserve_contracts() -> Result<()> {
+    fn conversion_cases_preserve_contracts() -> AnyhowResult<()> {
         let cases: Vec<ConversionCase> = serde_json::from_str(include_str!(
             "../../tests/fixtures/policy/FD006/conversion_traits/expected.json"
         ))?;

@@ -14,7 +14,7 @@ use ng_gateway_sdk::{
         NgRetainedContext, NgSouthwardMaterialRequest,
     },
 };
-use std::{io, num::NonZeroU64, sync::Arc, time::Instant};
+use std::{io::Result as StdResult, num::NonZeroU64, sync::Arc, time::Instant};
 use tokio::runtime::Handle;
 
 pub(crate) type RetainedBytes = unsafe extern "C" fn(NgNativeObject, *mut u64) -> u32;
@@ -36,7 +36,7 @@ pub struct MaterialReservationProvider {
 
 impl MaterialReservationProvider {
     /// Hold the original permit through the native resource's last actual owner.
-    pub fn new(original: &ByteBudget, permit: Arc<dyn Send + Sync>) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget, permit: Arc<dyn Send + Sync>) -> StdResult<Self> {
         let reserved = Endpoint::new(original, || permit)?;
         Ok(Self { reserved })
     }
@@ -81,7 +81,7 @@ impl MaterialServices {
         original: &ByteBudget,
         generation: NonZeroU64,
         image: Arc<ResidentImage>,
-    ) -> io::Result<InstalledMaterialServices> {
+    ) -> StdResult<InstalledMaterialServices> {
         let reads = EngineeringOriginalProvider::new(
             original,
             self.host_runtime.clone(),

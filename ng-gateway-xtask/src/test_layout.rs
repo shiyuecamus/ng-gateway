@@ -1,11 +1,11 @@
 //! Verify that first-party fixtures and integration targets belong to the test tree.
 
 use crate::architecture::workspace::Workspace;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use std::{fs, path::Path};
 
 /// Check the exact target, dependency, and physical file rules of the first-party test layout.
-pub(crate) fn inspect(metadata: &Workspace) -> Result<usize> {
+pub(crate) fn inspect(metadata: &Workspace) -> AnyhowResult<usize> {
     let mut integration_targets = 0;
     for (directory, target) in metadata.test_targets() {
         let target = target
@@ -44,7 +44,7 @@ pub(crate) fn inspect(metadata: &Workspace) -> Result<usize> {
 }
 
 /// Check package build entrypoints and Rust modules in the source and test trees.
-fn check_names(directory: &Path, recursive: bool) -> Result<()> {
+fn check_names(directory: &Path, recursive: bool) -> AnyhowResult<()> {
     for entry in
         fs::read_dir(directory).with_context(|| format!("Cannot read {}", directory.display()))?
     {

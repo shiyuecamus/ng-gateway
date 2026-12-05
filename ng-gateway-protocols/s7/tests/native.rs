@@ -16,6 +16,7 @@ use ng_proto_s7::{
 };
 use std::{
     error::Error as StdError,
+    ptr,
     time::{Duration, Instant},
 };
 
@@ -199,7 +200,7 @@ fn same_address_aliases_share_one_planned_observation() -> TestResult {
     let first = merged.iter().next().ok_or("missing projected alias")?;
     assert_eq!(first.0.value, Some(Value::Word(7)));
     assert_eq!(first.1, [0]);
-    assert!(merged.iter().all(|alias| std::ptr::eq(first, alias)));
+    assert!(merged.iter().all(|alias| ptr::eq(first, alias)));
     limits.maximum_items = 20;
     assert!(matches!(
         ReadPlan::new(&limits, &originals),

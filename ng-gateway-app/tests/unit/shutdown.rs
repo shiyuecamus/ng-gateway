@@ -1,13 +1,30 @@
-use super::*;
+use super::{LoggingDrain, ShutdownProgress};
+use ng_gateway_domain::{
+    error::{
+        lifecycle::{
+            ApplicationShutdownFailure, ShutdownComponent, ShutdownFailure, ShutdownStageFailure,
+        },
+        NGError, NGResult,
+    },
+    lifecycle::{DatabaseUse, RetirementReport},
+};
+use ng_gateway_runtime::admission::ByteBudget;
 use std::{
     cell::{Cell, RefCell},
     error::Error,
-    future::{pending, poll_fn, ready, Ready},
-    io,
+    future::{pending, poll_fn, ready, Future, Ready},
+    io::ErrorKind as StdErrorKind,
+    ptr,
     task::Poll,
     time::Duration,
 };
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{
+    sync::oneshot,
+    task::{self as tokio_task, JoinHandle},
+    time::{self, error::Elapsed, Instant},
+};
+
+type CompletedLogStage<T> = Ready<NGResult<T>>;
 
 fn failure(result: NGResult<()>) -> Result<ApplicationShutdownFailure, Box<dyn Error>> {
     match result {
@@ -30,8 +47,15 @@ fn progress() -> NGResult<ShutdownProgress> {
 /// Supply no native log ingress work for cases exercising only other stages.
 fn cleanup_only<Cleanup: Future<Output = NGResult<()>>>(
     cleanup: Cleanup,
-) -> LoggingDrain<impl FnOnce(), Cleanup, Ready<NGResult<bool>>, Ready<NGResult<bool>>> {
+) -> LoggingDrain<
+    impl FnOnce(),
+    Cleanup,
+    CompletedLogStage<bool>,
+    CompletedLogStage<bool>,
+    CompletedLogStage<bool>,
+> {
     LoggingDrain {
+        file: ready(Ok(false)),
         close_ingress: || {},
         cleanup,
         driver: ready(Ok(false)),
@@ -114,7 +138,7 @@ async fn failed_control_cleanup_keeps_journal_open_and_never_reports_success(
     assert!(matches!(evidence(&first)?.gateway.as_ref(),
         Some(ShutdownStageFailure::Failed { component: ShutdownComponent::Gateway,
             cause: NGError::ShutdownError(reason) }) if reason.contains("native write")));
-    assert!(std::ptr::eq(evidence(&first)?, evidence(&second)?));
+    assert!(ptr::eq(evidence(&first)?, evidence(&second)?));
     assert!(!*closed.borrow());
     Ok(())
 }
@@ -124,7 +148,7 @@ async fn cancelled_shutdown_does_not_renew_its_deadline_or_close_the_journal_ear
 ) -> Result<(), Box<dyn Error>> {
     let closed = RefCell::new(false);
     let mut progress = progress()?;
-    assert!(tokio::time::timeout(
+    assert!(time::timeout(
         Duration::from_millis(10),
         progress.drain(
             Instant::now() + Duration::from_millis(30),
@@ -173,7 +197,7 @@ async fn failed_ingress_retains_database_even_after_gateway_success() -> Result<
             .drain(
                 Instant::now() + Duration::from_secs(1),
                 async {
-                    RetirementReport::from(Err(NGError::IoError(io::ErrorKind::BrokenPipe.into())))
+                    RetirementReport::from(Err(NGError::IoError(StdErrorKind::BrokenPipe.into())))
                 },
                 async {
                     *gateway_stopped.borrow_mut() = true;
@@ -189,7 +213,7 @@ async fn failed_ingress_retains_database_even_after_gateway_success() -> Result<
     )?;
     assert!(matches!(evidence(&result)?.web.as_ref(),
         Some(ShutdownStageFailure::Failed { component: ShutdownComponent::Web,
-            cause: NGError::IoError(cause) }) if cause.kind() == io::ErrorKind::BrokenPipe));
+            cause: NGError::IoError(cause) }) if cause.kind() == StdErrorKind::BrokenPipe));
     assert!(evidence(&result)?.gateway.is_none() && evidence(&result)?.database.is_none());
     assert!(*gateway_stopped.borrow());
     assert!(!*closed.borrow());
@@ -206,7 +230,7 @@ async fn both_original_causes_and_shared_failure_survive_repeated_drain(
                 Instant::now() + Duration::from_secs(1),
                 async {
                     RetirementReport::from(Err(NGError::IoError(
-                        io::ErrorKind::PermissionDenied.into(),
+                        StdErrorKind::PermissionDenied.into(),
                     )))
                 },
                 async {
@@ -230,10 +254,10 @@ async fn both_original_causes_and_shared_failure_survive_repeated_drain(
             )
             .await,
     )?;
-    assert!(std::ptr::eq(evidence(&first)?, evidence(&again)?));
+    assert!(ptr::eq(evidence(&first)?, evidence(&again)?));
     assert!(
         matches!(evidence(&first)?.web.as_ref(), Some(ShutdownStageFailure::Failed {
-        cause: NGError::IoError(cause), .. }) if cause.kind() == io::ErrorKind::PermissionDenied)
+        cause: NGError::IoError(cause), .. }) if cause.kind() == StdErrorKind::PermissionDenied)
     );
     assert!(
         matches!(evidence(&first)?.gateway.as_ref(), Some(ShutdownStageFailure::Failed {
@@ -244,7 +268,7 @@ async fn both_original_causes_and_shared_failure_survive_repeated_drain(
     assert!(stage.downcast_ref::<ShutdownStageFailure>().is_some());
     assert!(
         matches!(stage.source().and_then(|cause| cause.downcast_ref::<NGError>()),
-        Some(NGError::IoError(cause)) if cause.kind() == io::ErrorKind::PermissionDenied)
+        Some(NGError::IoError(cause)) if cause.kind() == StdErrorKind::PermissionDenied)
     );
     Ok(())
 }
@@ -262,7 +286,7 @@ async fn database_failure_retains_original_error_and_is_not_retried() -> Result<
                 async { Ok(()) },
                 async {
                     *closes.borrow_mut() += 1;
-                    Err(NGError::IoError(io::ErrorKind::WouldBlock.into()))
+                    Err(NGError::IoError(StdErrorKind::WouldBlock.into()))
                 },
                 cleanup_only(async { Ok(()) }),
             )
@@ -283,11 +307,11 @@ async fn database_failure_retains_original_error_and_is_not_retried() -> Result<
             .await,
     )?;
     assert_eq!(*closes.borrow(), 1);
-    assert!(std::ptr::eq(evidence(&first)?, evidence(&second)?));
+    assert!(ptr::eq(evidence(&first)?, evidence(&second)?));
     assert!(
         matches!(evidence(&first)?.database.as_ref(), Some(ShutdownStageFailure::Failed {
         component: ShutdownComponent::Database, cause: NGError::IoError(cause) })
-        if cause.kind() == io::ErrorKind::WouldBlock)
+        if cause.kind() == StdErrorKind::WouldBlock)
     );
     Ok(())
 }
@@ -339,14 +363,14 @@ async fn logging_join_failure_is_retained_after_successful_database_retirement(
                     *closed.borrow_mut() = true;
                     Ok(())
                 },
-                cleanup_only(async { Err(NGError::IoError(io::ErrorKind::BrokenPipe.into())) }),
+                cleanup_only(async { Err(NGError::IoError(StdErrorKind::BrokenPipe.into())) }),
             )
             .await,
     )?;
     assert!(*closed.borrow());
     assert!(
         matches!(evidence(&first)?.logging.as_ref(), Some(ShutdownStageFailure::Failed {
-        component: ShutdownComponent::Logging, cause: NGError::IoError(error) }) if error.kind() == io::ErrorKind::BrokenPipe)
+        component: ShutdownComponent::Logging, cause: NGError::IoError(error) }) if error.kind() == StdErrorKind::BrokenPipe)
     );
     let again = failure(
         progress
@@ -359,7 +383,7 @@ async fn logging_join_failure_is_retained_after_successful_database_retirement(
             )
             .await,
     )?;
-    assert!(std::ptr::eq(evidence(&first)?, evidence(&again)?));
+    assert!(ptr::eq(evidence(&first)?, evidence(&again)?));
     Ok(())
 }
 
@@ -374,7 +398,7 @@ async fn retired_ingress_keeps_prior_failure_but_releases_database_users(
                 Instant::now() + Duration::from_secs(1),
                 async {
                     RetirementReport {
-                        result: Err(NGError::IoError(io::ErrorKind::NotFound.into())),
+                        result: Err(NGError::IoError(StdErrorKind::NotFound.into())),
                         database_use: DatabaseUse::Retired,
                     }
                 },
@@ -389,7 +413,7 @@ async fn retired_ingress_keeps_prior_failure_but_releases_database_users(
     )?;
     assert!(*closed.borrow());
     assert!(
-        matches!(evidence(&first)?.web.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == io::ErrorKind::NotFound)
+        matches!(evidence(&first)?.web.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == StdErrorKind::NotFound)
     );
     let again = failure(
         progress
@@ -402,7 +426,7 @@ async fn retired_ingress_keeps_prior_failure_but_releases_database_users(
             )
             .await,
     )?;
-    assert!(std::ptr::eq(evidence(&first)?, evidence(&again)?));
+    assert!(ptr::eq(evidence(&first)?, evidence(&again)?));
     Ok(())
 }
 
@@ -413,14 +437,14 @@ async fn cancelled_drain_retains_completed_failure_without_repolling_its_compone
     let mut progress = progress()?;
     let web_calls = RefCell::new(0);
     let deadline = Instant::now() + Duration::from_secs(1);
-    assert!(tokio::time::timeout(
+    assert!(time::timeout(
         Duration::from_millis(5),
         progress.drain(
             deadline,
             async {
                 *web_calls.borrow_mut() += 1;
                 RetirementReport {
-                    result: Err(NGError::IoError(io::ErrorKind::PermissionDenied.into())),
+                    result: Err(NGError::IoError(StdErrorKind::PermissionDenied.into())),
                     database_use: DatabaseUse::Retired,
                 }
             },
@@ -432,7 +456,7 @@ async fn cancelled_drain_retains_completed_failure_without_repolling_its_compone
     .await
     .is_err());
     assert!(
-        matches!(&progress.web, Some(Err(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. })) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(&progress.web, Some(Err(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. })) if error.kind() == StdErrorKind::PermissionDenied)
     );
     let result = failure(
         progress
@@ -451,7 +475,7 @@ async fn cancelled_drain_retains_completed_failure_without_repolling_its_compone
     assert_eq!(*web_calls.borrow(), 1);
     assert_eq!(progress.deadline, Some(deadline));
     assert!(
-        matches!(evidence(&result)?.web.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(evidence(&result)?.web.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == StdErrorKind::PermissionDenied)
     );
     Ok(())
 }
@@ -466,7 +490,7 @@ async fn shutdown_failure_publishes_at_full_quota_and_outlives_progress(
             .expect("test budget admission")
     };
     assert!(
-        matches!(ShutdownProgress::new(&zero), Err(NGError::IoError(error)) if error.kind() == io::ErrorKind::OutOfMemory)
+        matches!(ShutdownProgress::new(&zero), Err(NGError::IoError(error)) if error.kind() == StdErrorKind::OutOfMemory)
     );
     assert_eq!(
         zero.used_bytes(),
@@ -489,17 +513,18 @@ async fn shutdown_failure_publishes_at_full_quota_and_outlives_progress(
                 Instant::now() + Duration::from_secs(1),
                 async {
                     RetirementReport {
-                        result: Err(NGError::IoError(io::ErrorKind::PermissionDenied.into())),
+                        result: Err(NGError::IoError(StdErrorKind::PermissionDenied.into())),
                         database_use: DatabaseUse::Retired,
                     }
                 },
                 async { Ok(()) },
-                async { Err(NGError::IoError(io::ErrorKind::WouldBlock.into())) },
+                async { Err(NGError::IoError(StdErrorKind::WouldBlock.into())) },
                 LoggingDrain {
+                    file: async { Ok(false) },
                     close_ingress: || {},
-                    cleanup: async { Err(NGError::IoError(io::ErrorKind::BrokenPipe.into())) },
-                    driver: async { Err(NGError::IoError(io::ErrorKind::ConnectionReset.into())) },
-                    plugin: async { Err(NGError::IoError(io::ErrorKind::Interrupted.into())) },
+                    cleanup: async { Err(NGError::IoError(StdErrorKind::BrokenPipe.into())) },
+                    driver: async { Err(NGError::IoError(StdErrorKind::ConnectionReset.into())) },
+                    plugin: async { Err(NGError::IoError(StdErrorKind::Interrupted.into())) },
                 },
             )
             .await,
@@ -515,21 +540,21 @@ async fn shutdown_failure_publishes_at_full_quota_and_outlives_progress(
             )
             .await,
     )?;
-    assert!(std::ptr::eq(evidence(&first)?, evidence(&again)?));
+    assert!(ptr::eq(evidence(&first)?, evidence(&again)?));
     assert!(
-        matches!(evidence(&first)?.web.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == io::ErrorKind::PermissionDenied)
+        matches!(evidence(&first)?.web.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == StdErrorKind::PermissionDenied)
     );
     assert!(
-        matches!(evidence(&first)?.database.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == io::ErrorKind::WouldBlock)
+        matches!(evidence(&first)?.database.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == StdErrorKind::WouldBlock)
     );
     assert!(
-        matches!(evidence(&first)?.logging.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == io::ErrorKind::BrokenPipe)
+        matches!(evidence(&first)?.logging.as_ref(), Some(ShutdownStageFailure::Failed { cause: NGError::IoError(error), .. }) if error.kind() == StdErrorKind::BrokenPipe)
     );
     assert!(
-        matches!(evidence(&first)?.driver_log_ingress.as_ref(), Some(ShutdownStageFailure::Failed { component: ShutdownComponent::DriverLogIngress, cause: NGError::IoError(error) }) if error.kind() == io::ErrorKind::ConnectionReset)
+        matches!(evidence(&first)?.driver_log_ingress.as_ref(), Some(ShutdownStageFailure::Failed { component: ShutdownComponent::DriverLogIngress, cause: NGError::IoError(error) }) if error.kind() == StdErrorKind::ConnectionReset)
     );
     assert!(
-        matches!(evidence(&first)?.plugin_log_ingress.as_ref(), Some(ShutdownStageFailure::Failed { component: ShutdownComponent::PluginLogIngress, cause: NGError::IoError(error) }) if error.kind() == io::ErrorKind::Interrupted)
+        matches!(evidence(&first)?.plugin_log_ingress.as_ref(), Some(ShutdownStageFailure::Failed { component: ShutdownComponent::PluginLogIngress, cause: NGError::IoError(error) }) if error.kind() == StdErrorKind::Interrupted)
     );
     drop(progress);
     assert_eq!(budget.used_bytes(), budget.limit());
@@ -551,12 +576,12 @@ async fn shutdown_failure_publishes_at_full_quota_and_outlives_progress(
 }
 
 /// Wait for a real cancelled task to become terminal without consuming its join result.
-async fn cancelled_worker() -> Result<JoinHandle<()>, tokio::time::error::Elapsed> {
+async fn cancelled_worker() -> Result<JoinHandle<()>, Elapsed> {
     let task = tokio::spawn(pending::<()>());
     task.abort();
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         while !task.is_finished() {
-            tokio::task::yield_now().await;
+            tokio_task::yield_now().await;
         }
     })
     .await?;
@@ -586,6 +611,7 @@ async fn cancelled_wait_keeps_joins() -> Result<(), Box<dyn Error>> {
                 Ok(())
             },
             LoggingDrain {
+                file: async { Ok(false) },
                 close_ingress: || {
                     assert_eq!(database_calls.get(), 1);
                     closes.set(closes.get() + 1);
@@ -643,6 +669,7 @@ async fn cancelled_wait_keeps_joins() -> Result<(), Box<dyn Error>> {
                     Ok(())
                 },
                 LoggingDrain {
+                    file: async { Ok(false) },
                     close_ingress: || closes.set(closes.get() + 1),
                     cleanup: async {
                         cleanup_calls.set(cleanup_calls.get() + 1);
@@ -710,6 +737,7 @@ async fn timeout_keeps_sibling_error() -> Result<(), Box<dyn Error>> {
                 pending(),
                 pending(),
                 LoggingDrain {
+                    file: async { Ok(false) },
                     close_ingress: || closes.set(closes.get() + 1),
                     cleanup: pending(),
                     driver: async {
@@ -758,6 +786,7 @@ async fn timeout_keeps_sibling_error() -> Result<(), Box<dyn Error>> {
                 pending(),
                 pending(),
                 LoggingDrain {
+                    file: async { Ok(false) },
                     close_ingress: || closes.set(closes.get() + 1),
                     cleanup: pending(),
                     driver: pending(),
@@ -767,7 +796,7 @@ async fn timeout_keeps_sibling_error() -> Result<(), Box<dyn Error>> {
             .await,
     )?;
     assert_eq!(closes.get(), 1);
-    assert!(std::ptr::eq(recorded, evidence(&repeated)?));
+    assert!(ptr::eq(recorded, evidence(&repeated)?));
     let display = repeated.to_string();
     assert!(display.contains("driver log ingress shutdown failed"));
     assert!(display.contains("plugin log ingress shutdown deadline exceeded"));
@@ -805,5 +834,49 @@ async fn cold_roles_after_deadline() -> NGResult<()> {
         .await?;
     assert_eq!(progress.deadline, Some(deadline));
     assert!(progress.log_ingress_closed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_file_writer_retirement_keeps_the_original_deadline() -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() - Duration::from_secs(1);
+    let closed = Cell::new(false);
+    let mut progress = ShutdownProgress {
+        deadline: Some(deadline),
+        web: Some(Ok(())),
+        web_database_users_retired: true,
+        gateway: Some(Ok(())),
+        database: Some(Ok(())),
+        logging: Some(Ok(())),
+        ..progress()?
+    };
+    let result = failure(
+        progress
+            .drain(
+                Instant::now() + Duration::from_secs(60),
+                pending(),
+                pending(),
+                pending(),
+                LoggingDrain {
+                    file: async {
+                        closed.set(true);
+                        Ok(true)
+                    },
+                    close_ingress: || {},
+                    cleanup: pending(),
+                    driver: ready(Ok(false)),
+                    plugin: ready(Ok(false)),
+                },
+            )
+            .await,
+    )?;
+    assert!(closed.get());
+    assert!(matches!(
+        evidence(&result)?.file_writer,
+        Some(ShutdownStageFailure::Deadline {
+            component: ShutdownComponent::LogFileWriter,
+            deadline: retained,
+        }) if retained == deadline
+    ));
     Ok(())
 }

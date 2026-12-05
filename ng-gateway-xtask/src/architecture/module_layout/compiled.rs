@@ -7,12 +7,13 @@ use super::{
     },
     Finding,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
+    io::{Result as StdResult, Write},
     path::{Component, Path, PathBuf},
+    result::Result as GenericResult,
 };
 
 const SCOPE_FILE: &str = "module-layout.json";
@@ -83,7 +84,7 @@ impl Report {
         workspace: &Workspace,
         assembly: &mut Assembly,
         test_units: Option<&BTreeMap<PathBuf, Vec<String>>>,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let scope_file = test_units.map_or(SCOPE_FILE, |_| TEST_SCOPE_FILE);
         let Some(receipt) = Receipt::<Query>::read_optional(root, scope_file, assembly)? else {
             return Ok(None);
@@ -189,7 +190,7 @@ impl Report {
         report.missing_target_roots = expected
             .into_iter()
             .map(|path| path.strip_prefix(root).map(Path::to_path_buf))
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<GenericResult<_, _>>()?;
         Ok(Some(report))
     }
 
@@ -207,7 +208,7 @@ impl Report {
         })
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> io::Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> StdResult<()> {
         let parents: usize = self
             .contexts
             .iter()
@@ -222,7 +223,7 @@ impl CrateLayout {
         &self,
         workspace: &Path,
         is_bound: impl Fn(&Path) -> bool,
-    ) -> Result<(Vec<Parent>, usize)> {
+    ) -> AnyhowResult<(Vec<Parent>, usize)> {
         let mut modules = BTreeMap::new();
         for module in &self.modules {
             ensure!(
@@ -307,10 +308,12 @@ impl CrateLayout {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use anyhow::Result as AnyhowResult;
     use serde_json::json;
 
-    fn fixture() -> Result<CrateLayout> {
+    fn fixture() -> AnyhowResult<CrateLayout> {
         Ok(serde_json::from_value(json!({
             "crate_root": "/project/src/lib.rs", "crate_name": "fixture", "edition": "2021",
             "cfg_flags": [], "cfg_values": {}, "modules": [
@@ -330,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn compiled_named_parent_edges() -> Result<()> {
+    fn compiled_named_parent_edges() -> AnyhowResult<()> {
         let (parents, ignored) = fixture()?.parents(Path::new("/project"), |_| true)?;
         assert_eq!(ignored, 0);
         assert_eq!(parents.len(), 2);
@@ -350,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unbound_forged_edges() -> Result<()> {
+    fn rejects_unbound_forged_edges() -> AnyhowResult<()> {
         let mut graph = fixture()?;
         let (parents, ignored) = graph.parents(Path::new("/project"), |source| {
             source != Path::new("src/flat/child.rs")

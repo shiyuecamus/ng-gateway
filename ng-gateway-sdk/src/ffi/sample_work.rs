@@ -11,13 +11,14 @@ use super::{
 };
 use crate::{
     admission::ByteBudget,
+    ffi::owned::Prepared,
     ingress::{IngressError, IngressGeneration, IngressWork},
 };
 
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::{self, NonNull},
@@ -157,8 +158,8 @@ impl HostSampleWork {
         pending: &ByteBudget,
         generation: IngressGeneration,
         scope: NonZeroU64,
-    ) -> io::Result<NgSampleWorkHandle> {
-        let slot = owned::Prepared::new(control)?;
+    ) -> StdResult<NgSampleWorkHandle> {
+        let slot = Prepared::new(control)?;
         Ok(slot.publish(Self {
             scope,
             generation,

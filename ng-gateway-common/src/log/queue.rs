@@ -1,7 +1,13 @@
 //! The host log FIFO retains its actual backing in the original byte domain.
 
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use std::{alloc::Layout, collections::VecDeque, io, mem, num::NonZeroUsize};
+use std::{
+    alloc::Layout,
+    collections::VecDeque,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
+    num::NonZeroUsize,
+};
 
 /// A role-local FIFO whose count limit is sampled for each incoming payload.
 pub(super) struct Queue<T> {
@@ -27,13 +33,13 @@ impl<T> Queue<T> {
         original: &ByteBudget,
         limit: NonZeroUsize,
         item: T,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         if self
             .backing
             .as_ref()
             .is_some_and(|backing| !backing.is_admitted_by(original))
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
 
         let limit = limit.get();
@@ -50,7 +56,7 @@ impl<T> Queue<T> {
     }
 
     /// Admit a complete replacement while the prior allocation is still live and charged.
-    fn grow(&mut self, original: &ByteBudget, required: usize, limit: usize) -> io::Result<()> {
+    fn grow(&mut self, original: &ByteBudget, required: usize, limit: usize) -> StdResult<()> {
         let preferred = required
             .max(self.items.capacity().saturating_mul(2))
             .min(limit);
@@ -60,22 +66,21 @@ impl<T> Queue<T> {
         let (capacity, backing) = match reservation {
             Some(backing) => (preferred, backing),
             None if preferred > required => {
-                let layout =
-                    Layout::array::<T>(required).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                let layout = Layout::array::<T>(required).map_err(|_| StdErrorKind::OutOfMemory)?;
                 let backing = original
                     .reserve(layout.size())
-                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                    .ok_or(StdErrorKind::OutOfMemory)?;
                 (required, backing)
             }
-            None => return Err(io::ErrorKind::OutOfMemory.into()),
+            None => return Err(StdErrorKind::OutOfMemory.into()),
         };
 
         let mut items = VecDeque::new();
         items
             .try_reserve_exact(capacity)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if items.capacity() != capacity {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         // Growth requires an extra slot, so append fits the admitted replacement without growing.
         items.append(&mut self.items);
@@ -116,7 +121,11 @@ impl<T> Queue<T> {
 mod tests {
     use super::Queue;
     use ng_gateway_runtime::admission::ByteBudget;
-    use std::{io, mem::size_of, num::NonZeroUsize};
+    use std::{
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+        mem::size_of,
+        num::NonZeroUsize,
+    };
 
     const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("positive queue limit");
     const THREE: NonZeroUsize = NonZeroUsize::new(3).expect("positive queue limit");
@@ -124,7 +133,7 @@ mod tests {
     const SLOT: usize = size_of::<u32>();
 
     #[test]
-    fn growth_preserves_fifo() -> io::Result<()> {
+    fn growth_preserves_fifo() -> StdResult<()> {
         let root = ByteBudget::control_bytes()?;
         let original = ByteBudget::try_new(root + (2 + 3) * SLOT)?;
         let mut queue = Queue::default();
@@ -134,10 +143,10 @@ mod tests {
         let (front, wrapped) = queue.items.as_slices();
         assert_eq!((front, wrapped), (&[2][..], &[3][..]));
         let old_slots = front.as_ptr();
-        let held = original.reserve(1).ok_or(io::ErrorKind::OutOfMemory)?;
+        let held = original.reserve(1).ok_or(StdErrorKind::OutOfMemory)?;
 
         let refused = queue.enqueue(&original, THREE, 4);
-        assert!(matches!(refused, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        assert!(matches!(refused, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
         assert_eq!(queue.items.capacity(), 2);
         assert_eq!(queue.items.as_slices().0.as_ptr(), old_slots);
         assert!(queue.items.iter().copied().eq([2, 3]));
@@ -155,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn growth_falls_back() -> io::Result<()> {
+    fn growth_falls_back() -> StdResult<()> {
         let root = ByteBudget::control_bytes()?;
         let original = ByteBudget::try_new(root + (2 + 3) * SLOT)?;
         let mut queue = Queue::default();
@@ -170,13 +179,13 @@ mod tests {
     }
 
     #[test]
-    fn full_queue_reuses_backing() -> io::Result<()> {
+    fn full_queue_reuses_backing() -> StdResult<()> {
         let root = ByteBudget::control_bytes()?;
         let original = ByteBudget::try_new(root + (1 + 2) * SLOT)?;
         let mut queue = Queue::default();
         queue.enqueue(&original, TWO, 1u32)?;
         queue.enqueue(&original, TWO, 2)?;
-        let held = original.reserve(SLOT).ok_or(io::ErrorKind::OutOfMemory)?;
+        let held = original.reserve(SLOT).ok_or(StdErrorKind::OutOfMemory)?;
         assert_eq!(original.used_bytes(), original.limit());
 
         queue.enqueue(&original, TWO, 3)?;
@@ -193,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn shrink_keeps_newest() -> io::Result<()> {
+    fn shrink_keeps_newest() -> StdResult<()> {
         let root = ByteBudget::control_bytes()?;
         let original = ByteBudget::try_new(root + (2 + 3) * SLOT)?;
         let mut queue = Queue::default();
@@ -212,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_budget_is_refused() -> io::Result<()> {
+    fn foreign_budget_is_refused() -> StdResult<()> {
         let root = ByteBudget::control_bytes()?;
         let original = ByteBudget::try_new(root + (1 + 2) * SLOT)?;
         let foreign = ByteBudget::try_new(original.limit())?;
@@ -222,7 +231,7 @@ mod tests {
         assert_eq!(queue.pop_front(), Some(1));
 
         let refused = queue.enqueue(&foreign, TWO, 3);
-        assert!(matches!(refused, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(matches!(refused, Err(error) if error.kind() == StdErrorKind::InvalidInput));
         assert_eq!(queue.pop_front(), Some(2));
         assert!(queue.is_empty());
         assert_eq!(original.used_bytes(), root + 2 * SLOT);

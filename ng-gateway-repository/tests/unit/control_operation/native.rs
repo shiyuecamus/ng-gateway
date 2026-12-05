@@ -2,6 +2,8 @@
 //! No route, authority, Session, registration, or physical protocol case is invoked.
 
 use super::*;
+use crate::control_operation;
+use mpsc::Sender;
 use ng_gateway_runtime::admission::{native::NativeJoinScope, task::TaskSet, ByteBudget};
 use sea_orm::{
     sqlx::{
@@ -13,7 +15,8 @@ use sea_orm::{
 };
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
@@ -65,7 +68,7 @@ impl Fixture {
         let native = NativeJoinScope::new(runtime, native_budget, CAPACITY)?;
         let native_scope_bytes = native_budget
             .used_bytes()
-            .checked_sub(TaskSet::<io::Result<()>>::storage_bytes(CAPACITY)?)
+            .checked_sub(TaskSet::<StdResult<()>>::storage_bytes(CAPACITY)?)
             .ok_or("native scope receipt is smaller than its admitted registry")?;
         let rows = ByteBudget::try_new(2 * 1024 * 1024)?;
         let options = "sqlite::memory:"
@@ -223,7 +226,7 @@ async fn verify_transaction_audit(fixture: Fixture) -> TestResult {
 }
 
 /// Disconnecting the sender releases the real native callback on every exit.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -344,8 +347,8 @@ async fn verify_aborted_audit(fixture: Fixture) -> TestResult {
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "audit query did not reach native progress gate",
         )
     })?;
@@ -355,14 +358,14 @@ async fn verify_aborted_audit(fixture: Fixture) -> TestResult {
     );
     if let Some(result) = callback_retired {
         result.map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "native audit gate did not retire")
+            IoError::new(StdErrorKind::TimedOut, "native audit gate did not retire")
         })?;
     }
     if let Some(result) = late_join {
         result
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
+                IoError::new(
+                    StdErrorKind::TimedOut,
                     "audit waiter did not drain after gate release",
                 )
             })?
@@ -370,22 +373,22 @@ async fn verify_aborted_audit(fixture: Fixture) -> TestResult {
             .ok_or("aborted audit waiter unexpectedly completed")?;
     }
     reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "audit native reset barrier did not finish",
         )
     })??;
     rollback
         .ok_or("cancelled audit callback retained the transaction")?
         .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "audit transaction rollback did not finish",
             )
         })??;
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "audit pool/native scope did not close and join",
         )
     })??;
@@ -544,8 +547,8 @@ async fn read_arguments_abort(fixture: Fixture, all: bool, owned: bool) -> TestR
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "audit query did not reach native progress gate",
         )
     })?;
@@ -555,14 +558,14 @@ async fn read_arguments_abort(fixture: Fixture, all: bool, owned: bool) -> TestR
     );
     if let Some(result) = callback_retired {
         result.map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "native audit gate did not retire")
+            IoError::new(StdErrorKind::TimedOut, "native audit gate did not retire")
         })?;
     }
     if let Some(result) = late_join {
         result
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
+                IoError::new(
+                    StdErrorKind::TimedOut,
                     "audit waiter did not drain after gate release",
                 )
             })?
@@ -570,22 +573,22 @@ async fn read_arguments_abort(fixture: Fixture, all: bool, owned: bool) -> TestR
             .ok_or("aborted audit waiter unexpectedly completed")?;
     }
     reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "audit native reset barrier did not finish",
         )
     })??;
     rollback
         .ok_or("cancelled audit callback retained the transaction")?
         .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "audit transaction rollback did not finish",
             )
         })??;
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "audit pool/native scope did not close and join",
         )
     })??;
@@ -623,7 +626,7 @@ async fn verify_read_error(fixture: Fixture) -> TestResult {
     drop(rows);
     assert_eq!(original.used_bytes(), stable);
     let expected = transaction
-        .query_all_raw(super::super::statement(
+        .query_all_raw(control_operation::statement(
             "SELECT 1 AS value; SELECT missing_column FROM audit_values",
             vec![],
         ))
@@ -640,13 +643,10 @@ async fn verify_read_error(fixture: Fixture) -> TestResult {
         .ok_or("received query accepted missing column")?;
     match actual {
         ControlError::Database(actual) => {
-            assert_eq!(
-                std::mem::discriminant(&actual),
-                std::mem::discriminant(&expected)
-            );
+            assert_eq!(mem::discriminant(&actual), mem::discriminant(&expected));
             assert_eq!(actual.to_string(), expected.to_string());
         }
-        other => return Err(io::Error::other(format!("query error changed: {other}")).into()),
+        other => return Err(IoError::other(format!("query error changed: {other}")).into()),
     }
     transaction.rollback().await?;
     fixture.close().await?;

@@ -17,35 +17,37 @@ use ng_gateway_runtime::{
     },
     allocation::{BackingOwner, Buffer, Shared},
 };
-use ng_gateway_sdk::admission::ByteBudget as SdkBudget;
+use ng_gateway_sdk::{admission::ByteBudget as SdkBudget, installation::InstallationRoot};
 use rumqttc::{
     tokio_rustls::{
-        self,
+        client::TlsStream,
         rustls::{
-            self,
+            crypto::aws_lc_rs::{self, sign as aws_lc_sign},
             pki_types::{CertificateDer, PrivateKeyDer, ServerName},
             sign::{CertifiedKey, SigningKey, SingleCertAndKey},
             ClientConfig, RootCertStore,
         },
+        TlsConnector,
     },
-    MqttOptions, NetworkOptions, Transport,
+    ConnectAuth, MqttOptions, NetworkOptions, Transport,
 };
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{File, Metadata, OpenOptions},
-    io::{self, Read},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult},
     mem::size_of,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
+    str,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     task::{Context, Poll},
-    thread,
+    thread::Builder as ThreadBuilder,
     time::Duration,
 };
 use tokio::{
@@ -53,6 +55,7 @@ use tokio::{
     net::TcpStream,
     runtime::Handle,
     sync::OnceCell,
+    time,
 };
 use zeroize::Zeroizing;
 
@@ -60,8 +63,8 @@ mod trust;
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdentityFiles {
-    pub certificate: String,
-    pub private_key: String,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -69,15 +72,31 @@ pub(crate) struct TransportInput {
     pub host: String,
     pub port: u16,
     pub settings: TransportSettings,
+    pub ca_file: Option<PathBuf>,
     pub identity: Option<IdentityFiles>,
 }
 
 impl TransportInput {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn for_installation(mut self, root: &InstallationRoot) -> Self {
+        if let Some(path) = self.ca_file.as_mut() {
+            *path = root.resolve(&*path);
+        }
+        if let Some(identity) = self.identity.as_mut() {
+            identity.certificate = root.resolve(&identity.certificate);
+            identity.private_key = root.resolve(&identity.private_key);
+        }
+        self
+    }
+    fn validate(&self) -> StdResult<()> {
         self.settings.validate()?;
-        if !self.settings.tls
-            && (self.settings.ca_path.is_some() || self.settings.server_name.is_some())
+        if self
+            .ca_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty() || path.as_os_str().len() > 4096)
         {
+            return Err(invalid("invalid MQTT CA filename"));
+        }
+        if !self.settings.tls && (self.ca_file.is_some() || self.settings.server_name.is_some()) {
             return Err(invalid("MQTT TLS settings require TLS"));
         }
         if self.host.is_empty() || self.host.len() > 253 || self.port == 0 {
@@ -97,16 +116,10 @@ impl TransportInput {
 
 /// Same original fixed registry owns every preparation and resolver OS-thread join.
 pub(crate) struct Preparation {
-    original: Original,
+    original: SdkBudget,
     runtime: Handle,
     native: OnceCell<NativeJoinScope>,
     stopping: Arc<AtomicBool>,
-}
-
-enum Original {
-    Sdk(SdkBudget),
-    #[cfg(test)]
-    Native(ByteBudget),
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -117,42 +130,33 @@ impl Drop for CancelOnDrop {
 }
 
 impl Preparation {
-    pub(crate) fn new(original: SdkBudget) -> io::Result<Self> {
-        Self::with_original(Original::Sdk(original))
-    }
-
-    #[cfg(test)]
-    fn for_native_test(original: ByteBudget) -> io::Result<Self> {
-        Self::with_original(Original::Native(original))
-    }
-
-    fn with_original(original: Original) -> io::Result<Self> {
+    pub(crate) fn new(original: SdkBudget) -> StdResult<Self> {
         Ok(Self {
             original,
-            runtime: Handle::try_current().map_err(|_| io::ErrorKind::NotConnected)?,
+            runtime: Handle::try_current().map_err(|_| StdErrorKind::NotConnected)?,
             native: OnceCell::new(),
             stopping: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub(crate) fn is_admitted_by(&self, original: &SdkBudget) -> bool {
-        matches!(&self.original, Original::Sdk(owner) if owner.is_same_domain(original))
+        self.original.is_same_domain(original)
     }
 
-    async fn run<T, F>(&self, original: ByteBudget, operation: F) -> io::Result<T>
+    async fn run<T, F>(&self, original: ByteBudget, operation: F) -> StdResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<AtomicBool>, Arc<AtomicBool>) -> io::Result<T> + Send + 'static,
+        F: FnOnce(Arc<AtomicBool>, Arc<AtomicBool>) -> StdResult<T> + Send + 'static,
     {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let native = self
             .native
             .get_or_try_init(|| async { NativeJoinScope::new(&self.runtime, &original, 1) })
             .await?;
         if self.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let _waiter = CancelOnDrop(Arc::clone(&cancel));
@@ -163,14 +167,14 @@ impl Preparation {
         let (job, completion): (BlockingJob, BlockingCompletion) = work.into();
         let done = native
             .spawn(
-                thread::Builder::new().name("mqtt-prepare".into()),
+                ThreadBuilder::new().name("mqtt-prepare".into()),
                 move || cancel.store(true, Ordering::Release),
                 move || job.run_to_completion(),
             )
             .await?;
         let joined = match done.await {
             Ok(result) => result,
-            Err(_) => Err(io::Error::other("MQTT native preparation owner failed")),
+            Err(_) => Err(IoError::other("MQTT native preparation owner failed")),
         };
         let drained = native.drain().await;
         match joined.and(drained) {
@@ -183,26 +187,19 @@ impl Preparation {
     pub(crate) async fn prepare(
         self: &Arc<Self>,
         input: TransportInput,
-    ) -> io::Result<Arc<PreparedTransport>> {
+    ) -> StdResult<Arc<PreparedTransport>> {
         if self.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         input.validate()?;
         // Prepared material and any registered native join pay only while live.
-        let original = match &self.original {
-            Original::Sdk(original) => native_budget(original)?,
-            #[cfg(test)]
-            Original::Native(original) => original.clone(),
-        };
+        let original = native_budget(&self.original)?;
         let mut bytes = input.host.capacity();
-        for value in [
-            input.settings.ca_path.as_ref(),
-            input.settings.server_name.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for value in [input.settings.server_name.as_ref()].into_iter().flatten() {
             bytes = bytes.checked_add(value.capacity()).ok_or_else(admission)?;
+        }
+        if let Some(path) = &input.ca_file {
+            bytes = bytes.checked_add(path.capacity()).ok_or_else(admission)?;
         }
         if let Some(identity) = &input.identity {
             bytes = bytes
@@ -221,7 +218,7 @@ impl Preparation {
             .await?
         };
         if self.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         Ok(Arc::new(PreparedTransport {
             input: prepared.input,
@@ -235,14 +232,14 @@ impl Preparation {
         }))
     }
 
-    pub(crate) async fn drain(&self) -> io::Result<()> {
+    pub(crate) async fn drain(&self) -> StdResult<()> {
         match self.native.get() {
             Some(native) => native.drain().await,
             None => Ok(()),
         }
     }
 
-    pub(crate) async fn shutdown(&self) -> io::Result<()> {
+    pub(crate) async fn shutdown(&self) -> StdResult<()> {
         self.stopping.store(true, Ordering::Release);
         match self.native.get() {
             Some(native) => native.shutdown().await,
@@ -253,7 +250,7 @@ impl Preparation {
     async fn resolve(
         &self,
         input: Shared<BackingOwner<TransportInput, ByteLease>>,
-    ) -> io::Result<Resolved> {
+    ) -> StdResult<Resolved> {
         let original = input.retained().budget().clone();
         self.run(original.clone(), move |cancel, stop| {
             check(&cancel, &stop)?;
@@ -335,7 +332,7 @@ impl PreparedTransport {
             .map(|identity| identity.pem.as_str())
     }
 
-    pub(crate) fn verify_certificate(&self, certificate: &str) -> io::Result<()> {
+    pub(crate) fn verify_certificate(&self, certificate: &str) -> StdResult<()> {
         let identity = self
             .public_identity
             .as_ref()
@@ -380,7 +377,7 @@ impl PreparedTransport {
         &self,
         options: &mut MqttOptions,
         credentials: &ProvisionCredentials,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let (username, password) = match credentials {
             ProvisionCredentials::None => return Ok(()),
             ProvisionCredentials::AccessToken { token } => (token.as_str(), ""),
@@ -418,7 +415,7 @@ impl PreparedTransport {
             Zeroizing::new(secret),
             Shared::clone(&self.receiving),
         ));
-        options.set_auth(rumqttc::ConnectAuth::UsernamePassword { username, password });
+        options.set_auth(ConnectAuth::UsernamePassword { username, password });
         Ok(())
     }
 
@@ -436,9 +433,9 @@ impl PreparedTransport {
         self: Arc<Self>,
         network: NetworkOptions,
         purpose: TransportPurpose,
-    ) -> io::Result<OwnedStream> {
+    ) -> StdResult<OwnedStream> {
         if self.preparation.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let resolved = if let Ok(ip) = self.input.host.parse::<IpAddr>() {
             Resolved {
@@ -449,7 +446,7 @@ impl PreparedTransport {
             self.preparation.resolve(Shared::clone(&self.input)).await?
         };
         if self.preparation.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let tcp = if network
             .bind_addr()
@@ -473,7 +470,7 @@ impl PreparedTransport {
             for (index, address) in resolved.addresses.iter().copied().enumerate() {
                 let network = network.clone();
                 attempts.push(async move {
-                    tokio::time::sleep(Duration::from_millis(100).saturating_mul(
+                    time::sleep(Duration::from_millis(100).saturating_mul(
                         u32::try_from(index).map_err(|_| invalid("MQTT address index overflow"))?,
                     ))
                     .await;
@@ -492,7 +489,7 @@ impl PreparedTransport {
             stream
         };
         if self.preparation.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let config = match purpose {
             TransportPurpose::Normal => &self.config,
@@ -504,7 +501,7 @@ impl PreparedTransport {
                 .as_ref()
                 .ok_or_else(|| invalid("missing verified TLS server name"))?
                 .clone();
-            let connector = tokio_rustls::TlsConnector::from(Arc::clone(config));
+            let connector = TlsConnector::from(Arc::clone(config));
             let limit = self.input.settings.tls_buffer_bytes;
             let mut storage = Buffer::try_with_capacity(self.receiving.budget(), 1)?;
             let stream = connector
@@ -526,7 +523,7 @@ impl PreparedTransport {
 
 enum ConnectionIo {
     Tcp(TcpStream),
-    Tls(Buffer<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Buffer<TlsStream<TcpStream>>),
 }
 
 /// Field order retires actual socket/TLS state before configuration and original work capacity.
@@ -539,7 +536,7 @@ impl AsyncRead for OwnedStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         match &mut self.stream {
             ConnectionIo::Tcp(stream) => Pin::new(stream).poll_read(cx, buffer),
             ConnectionIo::Tls(storage) => match storage.first_mut() {
@@ -554,7 +551,7 @@ impl AsyncWrite for OwnedStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         match &mut self.stream {
             ConnectionIo::Tcp(stream) => Pin::new(stream).poll_write(cx, bytes),
             ConnectionIo::Tls(storage) => match storage.first_mut() {
@@ -563,7 +560,7 @@ impl AsyncWrite for OwnedStream {
             },
         }
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         match &mut self.stream {
             ConnectionIo::Tcp(stream) => Pin::new(stream).poll_flush(cx),
             ConnectionIo::Tls(storage) => match storage.first_mut() {
@@ -572,7 +569,7 @@ impl AsyncWrite for OwnedStream {
             },
         }
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         match &mut self.stream {
             ConnectionIo::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
             ConnectionIo::Tls(storage) => match storage.first_mut() {
@@ -588,7 +585,7 @@ fn prepare_blocking(
     input: Shared<BackingOwner<TransportInput, ByteLease>>,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Prepared> {
+) -> StdResult<Prepared> {
     check(cancel, stop)?;
     let receiving = receipt(
         original,
@@ -602,7 +599,7 @@ fn prepare_blocking(
     let mut public_identity = None;
     let (config, bootstrap_config, server_name) = if input.settings.tls {
         let mut roots = RootCertStore::empty();
-        if let Some(path) = &input.settings.ca_path {
+        if let Some(path) = &input.ca_file {
             let material = read_material(path, &input.settings, &receiving, cancel, stop)?;
             digest.update(&material[..]);
             for cert in certificates(&material, &input.settings, input.settings.max_certificates)? {
@@ -622,7 +619,7 @@ fn prepare_blocking(
             return Err(invalid("TLS trust store is empty"));
         }
         check(cancel, stop)?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|_| invalid("TLS protocol configuration failed"))?
@@ -652,7 +649,7 @@ fn prepare_blocking(
             let leaf = certificates
                 .first()
                 .ok_or_else(|| invalid("local client certificate is empty"))?;
-            let text = std::str::from_utf8(&certificate)
+            let text = str::from_utf8(&certificate)
                 .map_err(|_| invalid("invalid public certificate PEM"))?;
             let begin = text
                 .find("-----BEGIN CERTIFICATE-----")
@@ -715,7 +712,7 @@ fn certificates(
     pem: &[u8],
     settings: &TransportSettings,
     limit: usize,
-) -> io::Result<Vec<CertificateDer<'static>>> {
+) -> StdResult<Vec<CertificateDer<'static>>> {
     let invalid_pem = |_| invalid("invalid TLS certificate PEM");
     let document = Document::parse(pem, Role::Certificates, pem_limits(settings, limit))
         .map_err(invalid_pem)?;
@@ -735,7 +732,7 @@ fn certificates(
     Ok(certificates)
 }
 
-fn private_key_signer(pem: &[u8], settings: &TransportSettings) -> io::Result<Arc<dyn SigningKey>> {
+fn private_key_signer(pem: &[u8], settings: &TransportSettings) -> StdResult<Arc<dyn SigningKey>> {
     let invalid_key = || invalid("invalid TLS client private key");
     let document = Document::parse(pem, Role::PrivateKey, pem_limits(settings, 1))
         .map_err(|_| invalid_key())?;
@@ -756,25 +753,25 @@ fn private_key_signer(pem: &[u8], settings: &TransportSettings) -> io::Result<Ar
         Kind::Sec1PrivateKey => PrivateKeyDer::Sec1(bytes.into()),
         _ => return Err(invalid_key()),
     };
-    rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|_| invalid_key())
+    aws_lc_sign::any_supported_type(&key).map_err(|_| invalid_key())
 }
 
 fn read_material(
-    path: &str,
+    path: &Path,
     settings: &TransportSettings,
     receiving: &DataLease,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Zeroizing<Vec<u8>>> {
+) -> StdResult<Zeroizing<Vec<u8>>> {
     check(cancel, stop)?;
-    let input = open_material(Path::new(path))?;
+    let input = open_material(path)?;
     let length = material_length(&input.metadata()?, settings.max_material_bytes)?;
     receiving.grow(length.checked_mul(16).ok_or_else(admission)?)?;
     read_material_bytes(input, length, cancel, stop)
 }
 
 /// Open the same handle that will be checked for its length and regular-file type.
-fn open_material(path: &Path) -> io::Result<File> {
+fn open_material(path: &Path) -> StdResult<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -783,7 +780,7 @@ fn open_material(path: &Path) -> io::Result<File> {
 }
 
 /// Admit a file by its opened descriptor before allocating its input buffer.
-fn material_length(metadata: &Metadata, limit: usize) -> io::Result<usize> {
+fn material_length(metadata: &Metadata, limit: usize) -> StdResult<usize> {
     if !metadata.is_file() {
         return Err(invalid("TLS material must be a regular file"));
     }
@@ -801,7 +798,7 @@ fn read_material_bytes(
     length: usize,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Zeroizing<Vec<u8>>> {
+) -> StdResult<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
     bytes.try_reserve_exact(length).map_err(|_| admission())?;
     let mut block = Zeroizing::new([0u8; 4096]);
@@ -826,25 +823,25 @@ fn read_material_bytes(
     Ok(bytes)
 }
 
-fn receipt(original: &ByteBudget, bytes: usize) -> io::Result<Shared<DataLease>> {
+fn receipt(original: &ByteBudget, bytes: usize) -> StdResult<Shared<DataLease>> {
     let receiving = Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })?;
     receiving.grow(bytes)?;
     Ok(receiving)
 }
-fn check(cancel: &AtomicBool, stop: &AtomicBool) -> io::Result<()> {
+fn check(cancel: &AtomicBool, stop: &AtomicBool) -> StdResult<()> {
     if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
-        Err(io::ErrorKind::Interrupted.into())
+        Err(StdErrorKind::Interrupted.into())
     } else {
         Ok(())
     }
 }
-fn invalid(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason)
+fn invalid(reason: &'static str) -> IoError {
+    IoError::new(StdErrorKind::InvalidData, reason)
 }
-fn admission() -> io::Error {
-    io::ErrorKind::OutOfMemory.into()
+fn admission() -> IoError {
+    StdErrorKind::OutOfMemory.into()
 }
 
 #[cfg(test)]

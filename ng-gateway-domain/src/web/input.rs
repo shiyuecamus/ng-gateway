@@ -6,12 +6,20 @@ use ng_gateway_runtime::{
     allocation::{PreparedShared, Shared},
 };
 use serde::{Serialize, Serializer};
-use std::{fmt, future::Future, io, ops::Deref, time::Instant};
+use std::{
+    alloc::Layout,
+    fmt::Debug,
+    future::Future,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
+    ops::Deref,
+    time::Instant,
+};
 
 /// Original application input and checked process domain, independent of a waiter.
 /// HTTP origins preserve pre-authentication arrival; genuine startup origins retain the
 /// actual activation entry, original startup deadline/cancellation, and existing host owner.
-pub trait RequestOrigin: fmt::Debug + Send + Sync + 'static {
+pub trait RequestOrigin: Debug + Send + Sync + 'static {
     /// Return the original process domain, never an equivalent numeric quota.
     fn allocation_budget(&self) -> &ByteBudget;
     /// Preserve HTTP reception before authentication/extraction, or actual startup activation entry.
@@ -20,9 +28,9 @@ pub trait RequestOrigin: fmt::Debug + Send + Sync + 'static {
     /// Services still derive their configured deadlines from the original reception.
     fn deadline(&self) -> Option<Instant>;
     /// Fence new work and publication without extending the original lifetime.
-    fn check(&self) -> io::Result<()>;
+    fn check(&self) -> StdResult<()>;
     /// Create native response ownership using the deadline bound by extraction.
-    fn output_owner(&self) -> io::Result<Output>;
+    fn output_owner(&self) -> StdResult<Output>;
 }
 
 /// Typed data and its actual backing receipt travel together through consumers.
@@ -38,9 +46,9 @@ pub struct RequestInput<T> {
 
 impl<T> RequestInput<T> {
     /// Admit the receipt's physical shared storage before invoking the decoder.
-    pub fn new<F>(origin: Shared<dyn RequestOrigin>, make: F) -> io::Result<Self>
+    pub fn new<F>(origin: Shared<dyn RequestOrigin>, make: F) -> StdResult<Self>
     where
-        F: FnOnce() -> io::Result<(T, ByteLease)>,
+        F: FnOnce() -> StdResult<(T, ByteLease)>,
     {
         origin.check()?;
         let budget = origin.allocation_budget().clone();
@@ -49,7 +57,7 @@ impl<T> RequestInput<T> {
         if !credit.is_admitted_by(&budget) {
             drop(value);
             drop(credit);
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         if let Err(error) = origin.check() {
             drop(value);
@@ -92,7 +100,7 @@ impl<T> RequestInput<T> {
     }
 
     /// Reserve receiving-owner backing before a Box, batch or conversion is constructed.
-    pub fn reserve(&self, bytes: usize) -> io::Result<()> {
+    pub fn reserve(&self, bytes: usize) -> StdResult<()> {
         self.check()?;
         self.credit.grow(bytes)
     }
@@ -100,8 +108,8 @@ impl<T> RequestInput<T> {
     /// Copy or derive real receiving storage while retaining its charge in this data owner.
     pub fn derive<U>(
         &self,
-        make: impl FnOnce() -> io::Result<(U, ByteLease)>,
-    ) -> io::Result<RequestInput<U>> {
+        make: impl FnOnce() -> StdResult<(U, ByteLease)>,
+    ) -> StdResult<RequestInput<U>> {
         self.check()?;
         let (value, mut credit) = make()?;
         if let Err(error) = self.credit.merge(&mut credit).and_then(|()| self.check()) {
@@ -125,26 +133,25 @@ impl<T> RequestInput<T> {
     }
 
     /// Admit a receiving owner's concrete Box before invoking its physical allocator.
-    pub fn boxed(self) -> RequestInput<io::Result<Box<T>>> {
-        if let Err(error) = self.reserve(std::alloc::Layout::new::<T>().size()) {
+    pub fn boxed(self) -> RequestInput<StdResult<Box<T>>> {
+        if let Err(error) = self.reserve(Layout::new::<T>().size()) {
             return self.map(|_| Err(error));
         }
         self.map(|value| {
-            <Box<T> as FallibleBox<T>>::try_new(value)
-                .map_err(|_| io::ErrorKind::OutOfMemory.into())
+            <Box<T> as FallibleBox<T>>::try_new(value).map_err(|_| StdErrorKind::OutOfMemory.into())
         })
     }
 
     /// Build the existing batch API's one-element backing before moving its DTO.
-    pub fn singleton(self) -> RequestInput<io::Result<Vec<T>>> {
-        if let Err(error) = self.reserve(std::alloc::Layout::new::<T>().size()) {
+    pub fn singleton(self) -> RequestInput<StdResult<Vec<T>>> {
+        if let Err(error) = self.reserve(Layout::new::<T>().size()) {
             return self.map(|_| Err(error));
         }
         let mut values = Vec::new();
         if values.try_reserve_exact(1).is_err()
-            || (std::mem::size_of::<T>() != 0 && values.capacity() != 1)
+            || (mem::size_of::<T>() != 0 && values.capacity() != 1)
         {
-            return self.map(|_| Err(io::ErrorKind::OutOfMemory.into()));
+            return self.map(|_| Err(StdErrorKind::OutOfMemory.into()));
         }
         self.map(|value| {
             values.push(value);
@@ -153,7 +160,7 @@ impl<T> RequestInput<T> {
     }
 
     /// Recheck the captured business authority and explicit deadline before effects.
-    pub fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> StdResult<()> {
         self.origin.check()
     }
 

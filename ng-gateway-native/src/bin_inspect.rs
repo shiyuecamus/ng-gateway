@@ -1,3 +1,4 @@
+use elf::Elf;
 use goblin::{
     elf::{
         self,
@@ -5,7 +6,9 @@ use goblin::{
     },
     mach, Object,
 };
+use mach::{cputype, Mach};
 use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
+use ng_gateway_sdk::error::{DriverError, DriverResult};
 use std::{ffi::OsStr, fs, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +32,7 @@ pub fn inspect_binary(bytes: &[u8]) -> BinaryInfo {
     }
 }
 
-fn map_elf(elf_obj: &elf::Elf) -> BinaryInfo {
+fn map_elf(elf_obj: &Elf) -> BinaryInfo {
     let arch = match elf_obj.header.e_machine {
         EM_X86_64 => BinaryArch::X86_64,
         EM_AARCH64 => BinaryArch::Arm64,
@@ -42,13 +45,13 @@ fn map_elf(elf_obj: &elf::Elf) -> BinaryInfo {
     }
 }
 
-fn map_mach(mach_obj: &mach::Mach) -> BinaryInfo {
+fn map_mach(mach_obj: &Mach) -> BinaryInfo {
     match mach_obj {
-        mach::Mach::Binary(single) => BinaryInfo {
+        Mach::Binary(single) => BinaryInfo {
             os_type: BinaryOsType::Mac,
             arch: map_mach_arch(single.header.cputype()),
         },
-        mach::Mach::Fat(fat) => {
+        Mach::Fat(fat) => {
             // iterate arches and choose priority: Arm64 > Arm
             let mut found_arm64 = false;
             let mut found_arm = false;
@@ -79,55 +82,49 @@ fn map_mach(mach_obj: &mach::Mach) -> BinaryInfo {
 
 fn map_mach_arch(cpu_type: u32) -> BinaryArch {
     match cpu_type {
-        mach::cputype::CPU_TYPE_X86_64 => BinaryArch::X86_64,
-        mach::cputype::CPU_TYPE_ARM64 => BinaryArch::Arm64,
-        mach::cputype::CPU_TYPE_ARM => BinaryArch::Arm,
+        cputype::CPU_TYPE_X86_64 => BinaryArch::X86_64,
+        cputype::CPU_TYPE_ARM64 => BinaryArch::Arm64,
+        cputype::CPU_TYPE_ARM => BinaryArch::Arm,
         _ => BinaryArch::Unknown,
     }
 }
 
-pub fn check_platform_bytes(bytes: &[u8]) -> ng_gateway_sdk::error::DriverResult<()> {
+pub fn check_platform_bytes(bytes: &[u8]) -> DriverResult<()> {
     let info = inspect_binary(bytes);
 
     let expect_os = BinaryOsType::current();
     let expect_arch = BinaryArch::current();
 
     if info.os_type != expect_os {
-        return Err(ng_gateway_sdk::error::DriverError::ValidationError(
-            format!(
-                "Driver OS mismatch: binary={:?}, gateway={:?}",
-                info.os_type, expect_os
-            ),
-        ));
+        return Err(DriverError::ValidationError(format!(
+            "Driver OS mismatch: binary={:?}, gateway={:?}",
+            info.os_type, expect_os
+        )));
     }
     if info.arch != expect_arch {
-        return Err(ng_gateway_sdk::error::DriverError::ValidationError(
-            format!(
-                "Driver CPU arch mismatch: binary={:?}, gateway={:?}",
-                info.arch, expect_arch
-            ),
-        ));
+        return Err(DriverError::ValidationError(format!(
+            "Driver CPU arch mismatch: binary={:?}, gateway={:?}",
+            info.arch, expect_arch
+        )));
     }
 
     Ok(())
 }
 
-pub fn check_platform_file(path: &Path) -> ng_gateway_sdk::error::DriverResult<()> {
+pub fn check_platform_file(path: &Path) -> DriverResult<()> {
     // Extension gate first to avoid loading clearly incompatible binaries.
     let current_os = BinaryOsType::current();
     let expected_ext = current_os.expected_driver_ext();
     match path.extension().and_then(OsStr::to_str) {
         Some(ext) if expected_ext.is_empty() || ext == expected_ext => {}
         Some(ext) => {
-            return Err(ng_gateway_sdk::error::DriverError::ValidationError(
-                format!(
-                    "Driver file extension mismatch: file ext='{}', expect='{}'",
-                    ext, expected_ext
-                ),
-            ))
+            return Err(DriverError::ValidationError(format!(
+                "Driver file extension mismatch: file ext='{}', expect='{}'",
+                ext, expected_ext
+            )))
         }
         None => {
-            return Err(ng_gateway_sdk::error::DriverError::ValidationError(
+            return Err(DriverError::ValidationError(
                 "Driver path has no file extension".to_string(),
             ))
         }
@@ -135,11 +132,7 @@ pub fn check_platform_file(path: &Path) -> ng_gateway_sdk::error::DriverResult<(
 
     // Read bytes once and validate OS/Arch strictly.
     let bytes = fs::read(path).map_err(|e| {
-        ng_gateway_sdk::error::DriverError::LoadError(format!(
-            "Failed to read library {}: {}",
-            path.display(),
-            e
-        ))
+        DriverError::LoadError(format!("Failed to read library {}: {}", path.display(), e))
     })?;
     check_platform_bytes(&bytes)
 }

@@ -1,6 +1,7 @@
 //! Pure reply receiving ownership; no control execution or Session is started.
 
 use super::*;
+use crate::northward::latest_delivery;
 use ng_gateway_domain::json_copy;
 use ng_gateway_models::control::state::ControlOperationState;
 use ng_gateway_native::budget::HostBudgetProvider;
@@ -8,9 +9,14 @@ use ng_gateway_runtime::admission::ByteLease as HostLease;
 use ng_gateway_sdk::{
     control_operation::ControlReceipt, northward::model::WritePointResponseTarget,
 };
-use std::{alloc::Layout, io};
+use std::{
+    alloc::Layout,
+    error::Error as StdError,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+};
+use tokio::time;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 /// Receive actual typed graph, text and both Arc layers before constructing a native reply.
 fn received_reply(
@@ -27,7 +33,7 @@ fn received_reply(
                 .pad_to_align();
             total.checked_add(layout.size())
         })
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let envelope = Layout::new::<[usize; 2]>()
         .extend(Layout::new::<NorthwardData>())?
         .0
@@ -35,7 +41,7 @@ fn received_reply(
     receiving.grow(
         labels
             .checked_add(envelope.size())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?,
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?,
     )?;
     // This is fixture source text. The actual resulting Value graph is admitted by production json_copy.
     let text = format!("[{}]", vec!["0"; 512].join(","));
@@ -59,7 +65,7 @@ fn received_reply(
     )))
 }
 
-fn host_receiving(original: &HostBudget) -> io::Result<HostShared<HostDataLease>> {
+fn host_receiving(original: &HostBudget) -> StdResult<HostShared<HostDataLease>> {
     HostShared::try_new(original, || {
         HostDataLease::from(HostLease::new(original.clone()))
     })
@@ -77,7 +83,7 @@ async fn real_event_queue_retains_received_reply_until_last_arc() -> TestResult 
     let baseline = original.used_bytes();
     let receiving = host_receiving(&original)?;
     let data = received_reply(&receiving, actor.retain_control_reply(receiving.clone())?)?;
-    let encoded = crate::northward::latest_delivery::encoded_size(data.as_ref(), 16 * 1024)?;
+    let encoded = latest_delivery::encoded_size(data.as_ref(), 16 * 1024)?;
     assert!(
         receiving.bytes() > encoded,
         "encoded bytes cannot stand in for the real Value graph"
@@ -92,7 +98,7 @@ async fn real_event_queue_retains_received_reply_until_last_arc() -> TestResult 
         .map_err(|_| "fixture receiver poisoned")?
         .take()
         .ok_or("fixture receiver missing")?;
-    let queued = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+    let queued = time::timeout(Duration::from_secs(3), receiver.recv())
         .await?
         .ok_or("accepted reply was not queued")?;
     assert_eq!(Arc::as_ptr(&queued), pointer);
@@ -212,9 +218,9 @@ async fn received_actor_and_terminal_errors_keep_owner_display_and_retry_classif
     // Admission classification serves every payload. Preserve each native cause
     // and the previous Transient Display without constructing its String in production.
     for kind in [
-        io::ErrorKind::OutOfMemory,
-        io::ErrorKind::InvalidInput,
-        io::ErrorKind::InvalidData,
+        StdErrorKind::OutOfMemory,
+        StdErrorKind::InvalidInput,
+        StdErrorKind::InvalidData,
     ] {
         let native = NorthwardError::MemoryAdmission { kind };
         let previous_display = DeliveryError::Transient(native.to_string()).to_string();
@@ -242,31 +248,31 @@ async fn received_actor_and_terminal_errors_keep_owner_display_and_retry_classif
     let error = NorthwardError::ReceivedGatewayError(BackingOwner::new(text, receiving.clone()));
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let terminal = classify_admission(error);
     assert!(matches!(
         &terminal.error,
         DeliveryError::ReceivingCapacity {
-            kind: io::ErrorKind::OutOfMemory
+            kind: StdErrorKind::OutOfMemory
         }
     ));
     assert_eq!(
         terminal.to_string(),
         DeliveryError::Transient(
             NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             }
             .to_string()
         )
         .to_string()
     );
     let fixed = classify_admission(NorthwardError::MemoryAdmission {
-        kind: io::ErrorKind::OutOfMemory,
+        kind: StdErrorKind::OutOfMemory,
     });
     assert!(matches!(
         &fixed.error,
         DeliveryError::ReceivingCapacity {
-            kind: io::ErrorKind::OutOfMemory
+            kind: StdErrorKind::OutOfMemory
         }
     ));
     drop(fixed);

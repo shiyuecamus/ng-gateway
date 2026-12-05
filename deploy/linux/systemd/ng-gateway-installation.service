@@ -1,0 +1,22 @@
+[Unit]
+Description=Initialize the explicitly provisioned stock Gateway installation
+ConditionPathExists=/var/lib/ng-gateway/.installation-pending
+After=local-fs.target ng-gateway-first-boot.service
+Before=ng-gateway.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/var/lib/ng-gateway
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=-/etc/ng-gateway/env
+ExecStartPre=/bin/bash /opt/ng-gateway/scripts/verify-builtin.sh
+# A committed installation survives interruption before the pending flag is cleared.
+# The normal Gateway independently verifies the full catalogue before becoming ready.
+ExecStart=/bin/sh -ec 'if ! test -s data/ng-gateway.db; then exec /opt/ng-gateway/bin/ng-gateway-bin --init-empty --config /var/lib/ng-gateway/config/gateway.toml; fi'
+ExecStartPost=/bin/rm -f /var/lib/ng-gateway/.installation-pending
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/ng-gateway

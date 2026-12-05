@@ -1,9 +1,15 @@
 //! Complete engineering publication through the sole desired/activation owner.
 
 use super::{stopping, topology_validation_error, CommittedChange, ConfigurationCoordinator};
-use crate::southward::topology::ValidatedChannelConfiguration;
+use crate::{
+    configuration::{DesiredActivation, HeldTopology, UnconfirmedConfiguration},
+    southward::{
+        native_material::PreparedChannelMaterial, topology::ValidatedChannelConfiguration,
+    },
+};
+use chrono::Utc;
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, AuthorizationDecision},
+    authentication::{AuthenticatedPrincipal, AuthorizationDecision, SessionProof},
     domain::{
         configuration::ConfigurationView,
         driver::DriverArtifactIdentity,
@@ -18,10 +24,12 @@ use ng_gateway_domain::{
             QuotaAmount,
         },
     },
-    error::{NGError, NGResult},
+    error::{auth::AuthError, NGError, NGResult},
     ports::{
         engineering::EngineeringOutput,
-        engineering_publication::{PublicationRefusal, PublicationRuntime, PublicationSnapshot},
+        engineering_publication::{
+            PublicationCommitFence, PublicationRefusal, PublicationRuntime, PublicationSnapshot,
+        },
         topology::ChannelTopologyInput,
     },
     settings::EngineeringSettings,
@@ -32,10 +40,11 @@ use ng_gateway_sdk::engineering::AssetDigest;
 use serde::Serialize;
 use std::{
     collections::BTreeSet,
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
+    sync::{atomic::Ordering, Arc, OnceLock},
+    time::{Duration, Instant},
 };
-use tokio::sync::OwnedRwLockWriteGuard;
+use tokio::{sync::OwnedRwLockWriteGuard, time};
+use tokio_util::sync::CancellationToken;
 
 /// Only host compilation can construct this admitted payload; HTTP never submits compiled JSON.
 #[derive(Serialize)]
@@ -58,7 +67,7 @@ pub(crate) struct PreparedPublication {
     #[serde(skip)]
     authorization: Option<(AuthenticatedPrincipal, i64)>,
     #[serde(skip)]
-    prepared: Option<crate::southward::native_material::PreparedChannelMaterial>,
+    prepared: Option<PreparedChannelMaterial>,
 }
 
 impl PreparedPublication {
@@ -87,7 +96,7 @@ impl PreparedPublication {
             ));
         }
         if !decision.allowed || decision.credential_generation != principal.credential_generation {
-            return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
+            return Err(AuthError::Forbidden.into());
         }
         self.published_by = format!("user:{}", principal.user_id);
         self.authorization = Some((principal, decision.policy_revision));
@@ -202,8 +211,8 @@ impl ConfigurationCoordinator {
     pub(crate) async fn prepare_publication_materials(
         &self,
         proposal: &mut PreparedPublication,
-        deadline: std::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
+        deadline: Instant,
+        cancel: CancellationToken,
     ) -> NGResult<()> {
         let devices = (1..=proposal.mapping.page.devices.len())
             .map(|index| i32::try_from(index).map_err(|_| invalid("device ordinal overflow")))
@@ -237,7 +246,7 @@ impl ConfigurationCoordinator {
         EngineeringPublicationQuotaSnapshot {
             owner_id: self.admission.owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting: !self.stopping.load(Ordering::Acquire),
             max_publications: self.publication_limits.max_publications.into(),
             max_publication_bytes: QuotaAmount(self.publication_limits.max_publication_bytes),
@@ -254,12 +263,12 @@ impl ConfigurationCoordinator {
     /// Sample the actual SQLite count/charge using a bounded, read-only lookup.
     pub(crate) async fn publication_usage(&self) -> Option<EngineeringPublicationUsage> {
         let (count, bytes) =
-            tokio::time::timeout(Duration::from_millis(250), self.publication_store.usage())
+            time::timeout(Duration::from_millis(250), self.publication_store.usage())
                 .await
                 .ok()?
                 .ok()?;
         Some(EngineeringPublicationUsage {
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             used_count: QuotaAmount(count),
             used_bytes: QuotaAmount(bytes),
         })
@@ -268,7 +277,7 @@ impl ConfigurationCoordinator {
     pub(super) async fn commit_publication(
         &self,
         mut proposal: PreparedPublication,
-        context: Option<&ng_gateway_domain::web::input::RequestInput<()>>,
+        context: Option<&RequestInput<()>>,
     ) -> NGResult<(CommittedChange, EngineeringPublicationRecord)> {
         super::check_input(context)?;
         let receiving = context.ok_or(NGError::DataAdmission)?.storage_credit();
@@ -298,31 +307,60 @@ impl ConfigurationCoordinator {
             coordinator: self,
             permits: &mut permits,
             context,
-            proposal: &proposal,
+            material: proposal.prepared.take(),
             validated: None,
             desired: Vec::new(),
         };
+        let (principal, policy_revision) = proposal
+            .authorization
+            .as_ref()
+            .ok_or_else(|| invalid("engineering publication has no authorization witness"))?;
+        let authorization = (SessionProof::try_from(principal)?, *policy_revision);
         let publication = self
             .publication_store
             .commit(
                 PublicationWrite {
-                    request: &proposal.request,
-                    mapping: &proposal.mapping.page,
-                    identity: &proposal.identity,
+                    request: proposal.request,
+                    mapping: proposal.mapping,
+                    identity: proposal.identity,
                     preview_digest: proposal.preview_digest,
-                    settings: &proposal.settings,
-                    request_json: &proposal.request_json,
-                    published_by: &proposal.published_by,
-                    authorization: proposal.authorization.as_ref(),
-                    old_channels: &original,
-                    publication_limits: &self.publication_limits,
-                    control_capacity: &self.control_capacity,
-                    receiving,
+                    settings: proposal.settings,
+                    request_json: proposal.request_json,
+                    published_by: proposal.published_by,
+                    authorization,
+                    old_channels: original,
+                    publication_limits: self.publication_limits,
+                    control_capacity: self.control_capacity,
+                    receiving: receiving.clone(),
                 },
                 &mut runtime,
             )
-            .await?;
-        let desired = std::mem::take(&mut runtime.desired);
+            .await;
+        let RuntimeWrite {
+            desired,
+            validated,
+            material,
+            ..
+        } = runtime;
+        let publication = match publication {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some(receipt) = error.unconfirmed_write() {
+                    self.quarantine(UnconfirmedConfiguration {
+                        receipt,
+                        _topology: HeldTopology::Publication {
+                            _desired: desired,
+                            _validated: validated,
+                            _material: material,
+                        },
+                        _channel_guards: permits,
+                        _input: Some(receiving.clone()),
+                        permit: OnceLock::new(),
+                    });
+                }
+                return Err(error);
+            }
+        };
         let affected = vec![publication.channel_id];
         let revoke_errors = self.revoke_all(&affected);
         drop(commit);
@@ -343,12 +381,18 @@ struct RuntimeWrite<'a> {
     coordinator: &'a ConfigurationCoordinator,
     permits: &'a mut Vec<OwnedRwLockWriteGuard<()>>,
     context: Option<&'a RequestInput<()>>,
-    proposal: &'a PreparedPublication,
+    material: Option<PreparedChannelMaterial>,
     validated: Option<ValidatedChannelConfiguration>,
-    desired: Vec<super::DesiredActivation>,
+    desired: Vec<DesiredActivation>,
 }
 
 impl PublicationRuntime for RuntimeWrite<'_> {
+    fn commit_fence(&self) -> PublicationCommitFence {
+        PublicationCommitFence {
+            stopping: self.coordinator.before_commit_stop.clone(),
+            origin: self.context.map(|input| input.origin().clone()),
+        }
+    }
     fn driver_identity(&mut self, id: i32) -> NGResult<DriverArtifactIdentity> {
         self.coordinator.loaded_driver(id)
     }
@@ -370,7 +414,7 @@ impl PublicationRuntime for RuntimeWrite<'_> {
             .runtime
             .validate_staged_topology(topology)
             .map_err(topology_validation_error)?;
-        validated.attach_materials(self.proposal.prepared.clone())?;
+        validated.attach_materials(self.material.take())?;
         let id = validated.channel_id();
         self.validated = Some(validated);
         self.desired = Vec::with_capacity(1);
@@ -405,7 +449,7 @@ impl PublicationRuntime for RuntimeWrite<'_> {
             .validated
             .take()
             .ok_or_else(|| invalid("publication has no validated desired topology"))?;
-        self.desired.push(super::DesiredActivation {
+        self.desired.push(DesiredActivation {
             configuration,
             revision,
         });

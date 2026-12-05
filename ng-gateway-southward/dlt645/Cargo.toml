@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ng-gateway-models.workspace = true
 ng-proto-dlt645 = { path = "../../ng-gateway-protocols/dlt645" }
-ng-gateway-sdk = "=0.2.0"
+ng-gateway-sdk = "=0.3.0"
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_repr = { version = "0.1.21" }

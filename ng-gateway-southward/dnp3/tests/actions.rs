@@ -1,14 +1,19 @@
+use control_context::Input;
+use tokio::time;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 #[path = "common/control.rs"]
 mod control;
 use ng_gateway_test_support::control_context;
 
-use anyhow::Context;
+use anyhow::{Context, Result as AnyhowResult};
 use common::{build_init_context, build_test_topology, init_tracing, CapturingIngress};
 use control::build_test_actions;
-use ng_driver_dnp3::connector::Dnp3Connector;
+use ng_driver_dnp3::{connector::Dnp3Connector, types::ControlCode};
 use ng_gateway_sdk::{
+    control::ControlBindingRequest,
+    ingress::SampleIngress,
     southward::{
         supervised::SupervisedDriver,
         validation::{ActionInputLimits, ActionInputs},
@@ -20,7 +25,7 @@ use ng_gateway_sdk::{
     },
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 /// Integration test for DNP3 actions (Control).
 ///
@@ -31,12 +36,11 @@ use std::{sync::Arc, time::Duration};
 /// - Analog Input (Group 30, Index 0)
 #[tokio::test]
 #[ignore]
-async fn dnp3_execute_actions() -> anyhow::Result<()> {
-    let control_input =
-        control_context::Input::new().expect("original input/context receiving fixture");
+async fn dnp3_execute_actions() -> AnyhowResult<()> {
+    let control_input = Input::new().expect("original input/context receiving fixture");
     init_tracing();
 
-    let host = std::env::var("NG_DNP3_MANUAL_HOST")
+    let host = env::var("NG_DNP3_MANUAL_HOST")
         .context("Set NG_DNP3_MANUAL_HOST to an explicitly owned manual simulator")?;
     let port = 20000;
     let master_addr = 2;
@@ -47,7 +51,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     let ingress = Arc::new(CapturingIngress::new());
 
     // We cast to the trait object type expected by build_init_context
-    let pub_trait: Arc<dyn ng_gateway_sdk::ingress::SampleIngress> = ingress.clone();
+    let pub_trait: Arc<dyn SampleIngress> = ingress.clone();
 
     let (ctx, device_arc, _runtime_points) = build_init_context(channel, device, points, pub_trait);
 
@@ -58,7 +62,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<Dnp3Connector> = SupervisedDriver::new(loop_);
@@ -67,7 +71,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
 
     // Wait for connection
     let mut conn_rx = driver.subscribe_connection_state();
-    let wait_connect = tokio::time::timeout(Duration::from_secs(10), async {
+    let wait_connect = time::timeout(Duration::from_secs(10), async {
         loop {
             if conn_rx.borrow().phase.is_connected() {
                 break;
@@ -110,7 +114,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     // assert!(result.is_ok(), "CROB LatchOn failed: {:?}", result.err());
 
     // 2. Test CROB (Pulse Off / Open) via string (scalar-only path)
-    let params_off = json!(u8::from(ng_driver_dnp3::types::ControlCode::PulseOffNul));
+    let params_off = json!(u8::from(ControlCode::PulseOffNul));
 
     tracing::info!("Executing CROB PulseOff...");
     let inputs = crob_action.input_parameters();
@@ -122,7 +126,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     .resolve(control_input.receiving())?;
     let binding = driver.resolve_control_binding(
         control_context::authority_id(),
-        ng_gateway_sdk::control::ControlBindingRequest::Action {
+        ControlBindingRequest::Action {
             device: device_arc.as_ref(),
             action: crob_action,
             parameters: &typed,
@@ -159,7 +163,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     .resolve(control_input.receiving())?;
     let binding = driver.resolve_control_binding(
         control_context::authority_id(),
-        ng_gateway_sdk::control::ControlBindingRequest::Action {
+        ControlBindingRequest::Action {
             device: device_arc.as_ref(),
             action: &ao_action,
             parameters: &typed,

@@ -1,5 +1,6 @@
 //! Typed subscription-ID receiving in the original request byte domain.
 use crate::{
+    api::boot::app_sub::ids as app_sub_ids,
     ingress::{
         decode::{Decode, Failure, Scope},
         input_error,
@@ -12,7 +13,8 @@ use ng_gateway_domain::{
     ports::app_sub::{AppSubJsonError, AppSubReadError, AppSubRows},
     web::input::RequestInput,
 };
-use std::io;
+use serde_json::Deserializer;
+use std::{convert, io::ErrorKind as StdErrorKind};
 
 /// Preserve native storage errors separately from capacity and invalid paging.
 pub(super) fn failure(error: AppSubReadError) -> WebError {
@@ -43,11 +45,11 @@ fn records<T>(
             for index in 0.. {
                 let Some(record) = snapshot.fields_at(index, &mut |bytes| {
                     let bytes_work =
-                        super::ids::working_bytes(bytes.len()).ok_or(AppSubJsonError::Capacity)?;
+                        app_sub_ids::working_bytes(bytes.len()).ok_or(AppSubJsonError::Capacity)?;
                     let mut working = original
                         .reserve(bytes_work)
                         .ok_or(AppSubJsonError::Capacity)?;
-                    let mut parser = serde_json::Deserializer::from_slice(bytes);
+                    let mut parser = Deserializer::from_slice(bytes);
                     let decoded = Vec::<i32>::decode(&mut scope, &mut parser)
                         .and_then(|ids| parser.end().map(|()| ids));
                     match decoded {
@@ -78,7 +80,7 @@ fn records<T>(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
@@ -90,7 +92,7 @@ pub(super) fn receive_list(
     snapshot: &dyn AppSubRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<Vec<AppSubInfo>>>> {
-    match records(snapshot, &input, std::convert::identity) {
+    match records(snapshot, &input, convert::identity) {
         Ok(records) => records.map(|rows| Ok(WebResponse::ok(rows))),
         Err(error) => input.map(|()| Err(error)),
     }

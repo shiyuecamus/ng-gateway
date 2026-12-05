@@ -3,6 +3,7 @@
 use ng_gateway_domain::{
     domain::native_artifact::{NativeImageError, NativeImageLimits, PluginKind},
     enums::common::SourceType,
+    lifecycle::installation::RuntimePaths,
 };
 use ng_gateway_native::{
     budget::HostBudgetProvider,
@@ -11,17 +12,24 @@ use ng_gateway_native::{
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{ffi::abi::NG_STATUS_RESOURCE_LIMIT, northward::opcua_server::CAPABILITIES};
-use std::{num::NonZeroU32, path::PathBuf};
+use ng_gateway_test_support::native_logging;
+use std::{
+    env,
+    error::Error as StdError,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[tokio::test]
 #[ignore = "requires separately compiled OPC UA Server and ThingsBoard product images"]
 async fn factory_manifest_uses_original_definitions_and_host_storage(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
     let opcua = PathBuf::from(
-        std::env::var_os("NG_PHASE01_OPCUA_SERVER_IMAGE").ok_or("missing OPC UA Server image")?,
+        env::var_os("NG_PHASE01_OPCUA_SERVER_IMAGE").ok_or("missing OPC UA Server image")?,
     );
     let thingsboard = PathBuf::from(
-        std::env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
+        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
     );
     let opcua_bytes = opcua.metadata()?.len();
     let thingsboard_bytes = thingsboard.metadata()?.len();
@@ -36,27 +44,47 @@ async fn factory_manifest_uses_original_definitions_and_host_storage(
             max_concurrent_loads: 1,
         },
         &original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
-    for (path, expected) in [(opcua, CAPABILITIES), (thingsboard, &[][..])] {
+    let mut providers = Vec::new();
+    for (id, (path, expected)) in (1..).zip([(opcua, CAPABILITIES), (thingsboard, &[][..])]) {
         let mapped = images.with_image(&path, None, Ok).await?;
         let artifact = ExpectedImage::try_from((mapped.checksum(), i64::try_from(mapped.size())?))?;
         let original = original.clone();
+        let owner = Arc::clone(&images);
         let (factory, budget) = images
             .with_image(&path, Some(artifact), {
                 let original = original.clone();
                 move |image| {
                     let budget = HostBudgetProvider::new(&original)
                         .map_err(|error| NativeImageError::Resource(error.kind()))?;
-                    let factory = NativeFactory::create(
-                        image,
+                    let mut factory = None;
+                    owner.initialize(
+                        &image,
                         PluginKind::Northward,
                         SourceType::BuiltIn,
-                        &budget,
-                        NonZeroU32::MIN,
-                        false,
-                    )
-                    .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                        id,
+                        |grant, _| {
+                            let callbacks = grant.log_callbacks()?;
+                            // SAFETY: This fixture retains the original verified image and a static sink.
+                            unsafe {
+                                native_logging::install_counting_sink(callbacks.set_log_sink)
+                            }
+                            .map_err(|status| {
+                                NativeImageError::Initialization(format!(
+                                    "test log sink rejected by original image: {status}"
+                                ))
+                            })?;
+                            factory = Some(NativeFactory::create(grant, &budget, false).map_err(
+                                |error| NativeImageError::Initialization(error.to_string()),
+                            )?);
+                            Ok(())
+                        },
+                    )?;
+                    let factory = factory.ok_or_else(|| {
+                        NativeImageError::Owner("fixture reused an already issued factory".into())
+                    })?;
                     Ok((factory, budget))
                 }
             })
@@ -76,7 +104,7 @@ async fn factory_manifest_uses_original_definitions_and_host_storage(
         drop(full);
         let manifest = factory.capability_manifest()?;
         factory.retire()?;
-        assert!(budget.drained());
+        providers.push(budget);
         let definitions: Vec<_> = manifest.iter().collect();
         assert_eq!(
             serde_json::to_value(&definitions)?,
@@ -97,5 +125,9 @@ async fn factory_manifest_uses_original_definitions_and_host_storage(
             path.display()
         );
     }
+    images
+        .retire_log_producers((Instant::now() + Duration::from_secs(4)).into())
+        .await?;
+    assert!(providers.iter().all(HostBudgetProvider::drained));
     Ok(())
 }

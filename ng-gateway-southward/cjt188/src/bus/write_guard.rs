@@ -2,7 +2,7 @@
 
 use ng_gateway_sdk::cancellation::Cancellation;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     task::{Context, Poll},
     time::Instant,
@@ -40,22 +40,22 @@ impl<T> Guarded<T> {
         self.deadline = None;
         self.cancel = None;
     }
-    fn admit(&self) -> io::Result<()> {
+    fn admit(&self) -> StdResult<()> {
         if self.cancel.as_ref().is_some_and(Cancellation::is_cancelled) || self.owner.is_cancelled()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+            return Err(IoError::new(
+                StdErrorKind::Interrupted,
                 "original CJ/T188 send cancelled",
             ));
         }
         match self.deadline {
             Some(deadline) if Instant::now() < deadline => Ok(()),
-            Some(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
+            Some(_) => Err(IoError::new(
+                StdErrorKind::TimedOut,
                 "original CJ/T188 send expired",
             )),
-            None => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            None => Err(IoError::new(
+                StdErrorKind::PermissionDenied,
                 "CJ/T188 write has no current authority",
             )),
         }
@@ -66,7 +66,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
 }
@@ -75,7 +75,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if let Err(error) = self.admit() {
             return Poll::Ready(Err(error));
         }
@@ -85,13 +85,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         if let Err(error) = self.admit() {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -100,7 +100,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
 mod tests {
     use super::*;
     use std::{
+        error::Error as StdError,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
         sync::{Arc, Mutex},
+        thread,
         time::Duration,
     };
     use tokio::io::AsyncWriteExt;
@@ -115,33 +118,33 @@ mod tests {
             self: Pin<&mut Self>,
             _: &mut Context<'_>,
             input: &[u8],
-        ) -> Poll<io::Result<usize>> {
+        ) -> Poll<StdResult<usize>> {
             let mut accepted = match self.accepted.lock() {
                 Ok(accepted) => accepted,
-                Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
+                Err(error) => return Poll::Ready(Err(IoError::other(error.to_string()))),
             };
             if input.is_empty() {
                 return Poll::Ready(Ok(0));
             }
             accepted.push(input[0]);
             if self.delay {
-                std::thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(40));
             }
             if let Some(revoke) = &self.revoke {
                 revoke.cancel();
             }
             Poll::Ready(Ok(1))
         }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
             Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
             Poll::Ready(Ok(()))
         }
     }
     #[tokio::test]
     async fn ready_partial_writes_cannot_bypass_original_deadline_or_caller_owner_cancellation(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for mode in 0..3 {
             let accepted = Arc::new(Mutex::new(Vec::new()));
             let cancel = CancellationToken::new();
@@ -170,15 +173,15 @@ mod tests {
             assert_eq!(
                 error.kind(),
                 if mode == 0 {
-                    io::ErrorKind::TimedOut
+                    StdErrorKind::TimedOut
                 } else {
-                    io::ErrorKind::Interrupted
+                    StdErrorKind::Interrupted
                 }
             );
             assert_eq!(
                 accepted
                     .lock()
-                    .map_err(|error| io::Error::other(error.to_string()))?
+                    .map_err(|error| IoError::other(error.to_string()))?
                     .as_slice(),
                 &[1]
             );

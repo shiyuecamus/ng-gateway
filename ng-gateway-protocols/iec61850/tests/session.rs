@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use ng_proto_iec61850::{
     error::ProtocolError,
     session::{
@@ -5,7 +6,7 @@ use ng_proto_iec61850::{
             decode_tsdu, encode_tsdu, Abort, Connection, DecodeBudget, EncodeBudget, EncodeLimits,
             Limits, Refusal, Spdu,
         },
-        machine::{Indication, Input, Role, Session, State},
+        machine::{Indication, Input, Outcome, Role, Session, State},
     },
 };
 
@@ -24,14 +25,14 @@ const AA: &[u8] = &[0x1a, 0x00];
 fn decode(input: &[u8]) -> Result<Spdu<'_>, ProtocolError> {
     decode_tsdu(input, &mut DecodeBudget::new(Limits::default())?)
 }
-fn encode(spdu: Spdu<'_>) -> Result<bytes::Bytes, ProtocolError> {
+fn encode(spdu: Spdu<'_>) -> Result<Bytes, ProtocolError> {
     encode_tsdu(spdu, &mut EncodeBudget::new(EncodeLimits::default())?)
 }
 fn receive<'a>(
     session: &mut Session,
     now: u64,
     bytes: &'a [u8],
-) -> Result<ng_proto_iec61850::session::machine::Outcome<'a>, ProtocolError> {
+) -> Result<Outcome<'a>, ProtocolError> {
     session.receive(now, bytes, &mut DecodeBudget::new(Limits::default())?)
 }
 fn connected() -> Result<(Session, Session), ProtocolError> {

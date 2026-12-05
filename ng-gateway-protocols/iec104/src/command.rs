@@ -1,7 +1,7 @@
 //! Process and system ASDUs retain received facts; side-effecting requests require separate admission.
 
 use crate::{
-    asdu::{Address, Cause, Identifier, TypeId, IDENTIFIER_BYTES},
+    asdu::{Address, Cause, Error as AsduError, Identifier, TypeId, IDENTIFIER_BYTES},
     information::NormalizedValue,
     time::{Elapsed, Full},
 };
@@ -16,7 +16,7 @@ pub enum Error {
     Type(TypeId),
     /// Identifier/cardinality/length errors remain owned by the ASDU envelope.
     #[error(transparent)]
-    Asdu(#[from] crate::asdu::Error),
+    Asdu(#[from] AsduError),
     /// Value or time shape disagrees with the exact identity.
     #[error("IEC104 object value or time disagrees with {0:?}")]
     Object(TypeId),

@@ -7,7 +7,12 @@ use super::{
     },
     ied_contract::CapturedDeclarations,
 };
-use ng_gateway_sdk::engineering::{declarations::Edition, namespaces::NamespaceBasis, AssetDigest};
+use crate::domain::engineering::ArrayDimension as EngineeringArrayDimension;
+use ng_gateway_sdk::engineering::{
+    declarations::{Edition, SupportDeclaration},
+    namespaces::NamespaceBasis,
+    AssetDigest,
+};
 use serde::{Deserialize, Serialize};
 
 /// Source-bound declaration qualification diagnostics do not certify actual device namespaces.
@@ -190,7 +195,7 @@ pub enum NamespaceSubstitution {
         /// Exact clause/page/table locator of this assertion.
         locator: String,
         /// Explicit original support statement, never an observed grant.
-        support: ng_gateway_sdk::engineering::declarations::SupportDeclaration,
+        support: SupportDeclaration,
         /// Whether the complete captured object has an SV projection.
         observed_sv: bool,
     },
@@ -534,7 +539,7 @@ pub struct NamespacePathPart {
     /// Exact original object name, independently of every array index.
     pub name: String,
     /// Compact cardinality, packing and symbolic count provenance.
-    pub dimensions: Vec<super::engineering::ArrayDimension>,
+    pub dimensions: Vec<EngineeringArrayDimension>,
 }
 
 /// Template scope and a concrete source position are different kinds of evidence.
@@ -814,10 +819,11 @@ pub struct SourcePlan {
 #[cfg(test)]
 mod namespace_contract_tests {
     use super::SourceRequest;
+    use std::error::Error as StdError;
 
     /// Namespace selections are explicit and unknown fields cannot substitute a legacy contract.
     #[test]
-    fn original_basis_is_required_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+    fn original_basis_is_required_on_the_wire() -> Result<(), Box<dyn StdError>> {
         let digest = "00".repeat(32);
         let old = serde_json::json!({"declaration":{"digest":digest,"server":0},"observation":{"digest":digest,"server":0},"domain":"D","control":"g","accessPoint":"AP","subnetwork":"S"});
         assert!(serde_json::from_value::<SourceRequest>(old.clone()).is_err());

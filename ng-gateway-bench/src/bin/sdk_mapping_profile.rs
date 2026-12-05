@@ -10,6 +10,7 @@ use std::{
     error::Error,
     hint::black_box,
     io::{self, BufWriter, Write},
+    num::TryFromIntError,
     sync::Arc,
     time::Instant,
 };
@@ -42,7 +43,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     Default::default(),
                 ))
             })
-            .collect::<Result<Vec<_>, std::num::TryFromIntError>>()?;
+            .collect::<Result<Vec<_>, TryFromIntError>>()?;
         let data = NorthwardData::Telemetry(TelemetryData::new_with_ts(
             1,
             "mapping-peer",

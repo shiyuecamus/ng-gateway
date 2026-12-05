@@ -1,21 +1,25 @@
 //! Canonical global environment declaration shared by SDK fingerprinting and xtask admission.
 
 use serde_json::Value;
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{btree_set::IntoIter, BTreeSet},
+    error::Error as StdError,
+    fmt::{Display, Formatter, Result as FmtResult},
+};
 
 /// Invalid declarations cannot become Cargo watch directives or diagnostic variable names.
 #[derive(Debug)]
 pub struct InvalidEnvironmentNames;
 
-impl fmt::Display for InvalidEnvironmentNames {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for InvalidEnvironmentNames {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(
             "Build environment inputs must be an explicit array of distinct global variable names",
         )
     }
 }
 
-impl std::error::Error for InvalidEnvironmentNames {}
+impl StdError for InvalidEnvironmentNames {}
 
 /// Sorted exact global names, with no Cargo-derived aliases or unvalidated log content.
 pub struct EnvironmentNames<'a>(BTreeSet<&'a str>);
@@ -51,7 +55,7 @@ impl<'a> TryFrom<&'a Value> for EnvironmentNames<'a> {
 
 impl<'a> IntoIterator for EnvironmentNames<'a> {
     type Item = &'a str;
-    type IntoIter = std::collections::btree_set::IntoIter<&'a str>;
+    type IntoIter = IntoIter<&'a str>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()

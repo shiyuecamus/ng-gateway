@@ -1,5 +1,7 @@
+use anyhow::Result as AnyhowResult;
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
+use tokio::time;
 
 /// A snapshot of system/process metrics used by benchmark reports.
 #[derive(Debug, Clone)]
@@ -47,7 +49,7 @@ pub struct MetricsSampler {
 
 impl MetricsSampler {
     /// Create a new sampler for the current process.
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new() -> AnyhowResult<Self> {
         let pid = sysinfo::get_current_pid()
             .map_err(|e| anyhow::anyhow!("get_current_pid failed: {e}"))?;
         let mut system = System::new();
@@ -117,13 +119,13 @@ impl MetricsSampler {
 }
 
 /// Run a sampler loop for the given duration.
-pub async fn sample_for(duration: Duration, interval: Duration) -> anyhow::Result<MetricsSummary> {
+pub async fn sample_for(duration: Duration, interval: Duration) -> AnyhowResult<MetricsSummary> {
     let mut sampler = MetricsSampler::new()?;
     let start = Instant::now();
 
     while start.elapsed() < duration {
         sampler.sample();
-        tokio::time::sleep(interval).await;
+        time::sleep(interval).await;
     }
 
     Ok(sampler.finish())

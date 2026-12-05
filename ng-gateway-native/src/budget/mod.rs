@@ -17,7 +17,8 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io, ptr,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -47,12 +48,12 @@ pub struct HostBudgetProvider {
 
 impl HostBudgetProvider {
     /// Admit the actual Shared control before preparing its C callbacks.
-    pub fn new(original: &ByteBudget) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget) -> StdResult<Self> {
         let generation = NEXT_GENERATION
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         let account = Shared::try_new(original, || {
             Mutex::new_with_raw_mutex(
                 Balance {
@@ -90,16 +91,16 @@ impl HostBudgetProvider {
     }
 
     /// Charge SDK operation storage to the host through its final retained budget handle.
-    pub fn retained_sdk(original: &ByteBudget) -> io::Result<SdkBudget> {
+    pub fn retained_sdk(original: &ByteBudget) -> StdResult<SdkBudget> {
         let provider = Self::new(original)?;
         // SAFETY: This unpublished provider stays live through the initial native retention.
         let native = unsafe { HostBudget::from_abi(provider.callbacks()) }.map_err(|error| {
             let kind = match error {
-                BudgetError::Capacity => io::ErrorKind::OutOfMemory,
-                BudgetError::Retired => io::ErrorKind::BrokenPipe,
-                _ => io::ErrorKind::InvalidData,
+                BudgetError::Capacity => StdErrorKind::OutOfMemory,
+                BudgetError::Retired => StdErrorKind::BrokenPipe,
+                _ => StdErrorKind::InvalidData,
             };
-            io::Error::from(kind)
+            IoError::from(kind)
         })?;
         let budget = SdkBudget::from_host(native)?;
         provider.retire_on_last_reference();

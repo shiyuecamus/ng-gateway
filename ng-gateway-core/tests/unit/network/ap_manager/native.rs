@@ -10,8 +10,15 @@ use ng_gateway_runtime::{
     admission::ByteBudget,
     cancellation::{Authority, Cancellation},
 };
-use std::{env, error::Error, fs, num::NonZeroUsize, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs,
+    num::NonZeroUsize,
+    time::{Duration, Instant as StdInstant},
+};
 use tempfile::TempDir;
+use tokio::time::{self, Instant as TokioInstant};
 use zbus::Address;
 
 /// Real private native peer inputs never fall back to the system bus.
@@ -57,7 +64,7 @@ async fn fixture(scenario: &str) -> Result<Fixture, Box<dyn Error>> {
     let original = ByteBudget::try_new(64 * 1024 * 1024)?;
     let authority = Authority::new(original.clone())?;
     let startup = StartupContext {
-        deadline: std::time::Instant::now() + Duration::from_secs(10),
+        deadline: StdInstant::now() + Duration::from_secs(10),
         cancellation: Cancellation::from(authority),
     };
     let connection = NativeBus::connect(
@@ -213,7 +220,7 @@ async fn original_arrival_expiry_refuses_before_any_control_enqueue() -> Result<
 {
     let mut f = fixture("expired").await?;
     f.settings.timeout_ms = 10;
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    time::sleep(Duration::from_millis(25)).await;
     assert!(f.manager().is_err());
     assert_eq!(f.count("Accepted").await?, 0);
     assert!(!f.pending());
@@ -228,17 +235,17 @@ async fn cancelled_acknowledged_job_is_not_published_or_followed_by_new_start(
     let f = fixture("cancel_no_followup").await?;
     let mut manager = f.manager()?;
     let cancel = async {
-        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        let until = TokioInstant::now() + Duration::from_secs(1);
         loop {
             if let Ok(bytes) = fs::read(&f.settings.intent_path) {
                 if bytes.len() == 256 && u32::from_le_bytes(bytes[40..44].try_into()?) != 0 {
                     break;
                 }
             }
-            if tokio::time::Instant::now() >= until {
+            if TokioInstant::now() >= until {
                 return Err::<(), Box<dyn Error>>("actual job acknowledgement not observed".into());
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            time::sleep(Duration::from_millis(2)).await;
         }
         f.control.cancel();
         Ok(())

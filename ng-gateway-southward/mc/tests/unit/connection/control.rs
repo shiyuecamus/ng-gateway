@@ -1,19 +1,25 @@
 //! Fault-injected real binary frames preserve original deadlines and write certainty.
 
 use super::*;
+use crate::control;
+use ng_gateway_sdk::control::ControlOutcome;
 use ng_proto_mc::{
     device::{Address, Addressing},
     frame::Format,
-    planner::WriteSpec,
+    planner::{ReadStatus, WriteSpec},
 };
 use std::{
     error::Error,
-    io,
+    io::Result as StdResult,
     pin::Pin,
     str::FromStr,
     task::{Context, Poll},
+    thread,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{self as tokio_io, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf},
+    task, time,
+};
 
 fn config(format: Format) -> Arc<ConnectionConfig> {
     Arc::new(ConnectionConfig {
@@ -61,7 +67,7 @@ fn writes(session: &Connection, heads: &[u32]) -> DriverResult<PreparedWrites> {
     session.prepare_writes(&specs)
 }
 
-async fn request_bytes(peer: &mut tokio::io::DuplexStream, format: Format) -> io::Result<Vec<u8>> {
+async fn request_bytes(peer: &mut DuplexStream, format: Format) -> StdResult<Vec<u8>> {
     let mut bytes = vec![
         0;
         match format {
@@ -113,7 +119,7 @@ fn ack(format: Format, request: &[u8], status: u16) -> Vec<u8> {
 #[tokio::test]
 async fn a_control_expiring_behind_a_pending_response_never_reaches_the_transport(
 ) -> Result<(), Box<dyn Error>> {
-    let (transport, mut peer) = tokio::io::duplex(1024);
+    let (transport, mut peer) = tokio_io::duplex(1024);
     let (session, event_loop) = Connection::with_stream(config(Format::ThreeE), transport)?;
     let runner = event_loop.spawn();
     assert!(session.wait_for_active().await);
@@ -150,12 +156,12 @@ async fn a_control_expiring_behind_a_pending_response_never_reaches_the_transpor
         [WriteFrameResult::Acknowledged]
     ));
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
+        time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
             .await
             .is_err()
     );
     session.shutdown();
-    tokio::time::timeout(Duration::from_secs(1), runner).await??;
+    time::timeout(Duration::from_secs(1), runner).await??;
     assert_eq!(peer.read(&mut [0; 1]).await?, 0);
     assert_eq!(session.slots.available_permits(), 2);
     assert_eq!(session.bytes.available_permits(), 8192);
@@ -165,7 +171,7 @@ async fn a_control_expiring_behind_a_pending_response_never_reaches_the_transpor
 #[tokio::test]
 async fn cancelled_partial_control_send_drops_transport_without_flushing_the_remainder(
 ) -> Result<(), Box<dyn Error>> {
-    let (transport, mut peer) = tokio::io::duplex(1);
+    let (transport, mut peer) = tokio_io::duplex(1);
     let (session, event_loop) = Connection::with_stream(config(Format::ThreeE), transport)?;
     let runner = event_loop.spawn();
     assert!(session.wait_for_active().await);
@@ -191,7 +197,7 @@ async fn cancelled_partial_control_send_drops_transport_without_flushing_the_rem
 async fn accepted_frame_prefix_survives_rejection_or_missing_reply() -> Result<(), Box<dyn Error>> {
     for format in [Format::OneE, Format::ThreeE, Format::FourE] {
         for reject in [true, false] {
-            let (transport, mut peer) = tokio::io::duplex(1024);
+            let (transport, mut peer) = tokio_io::duplex(1024);
             let (session, event_loop) = Connection::with_stream(config(format), transport)?;
             let runner = event_loop.spawn();
             assert!(session.wait_for_active().await);
@@ -224,24 +230,21 @@ async fn accepted_frame_prefix_survives_rejection_or_missing_reply() -> Result<(
                 ))
                 .await?;
             }
-            let outcome = crate::control::outcome(operation.await??)?;
-            let evidence =
-                match outcome {
-                    ng_gateway_sdk::control::ControlOutcome::PartialServiceAcceptance {
-                        evidence,
-                    } if reject => evidence,
-                    ng_gateway_sdk::control::ControlOutcome::Indeterminate {
-                        evidence: Some(evidence),
-                        ..
-                    } if !reject => evidence,
-                    _ => return Err("incorrect MC batch certainty".into()),
-                };
+            let outcome = control::outcome(operation.await??)?;
+            let evidence = match outcome {
+                ControlOutcome::PartialServiceAcceptance { evidence } if reject => evidence,
+                ControlOutcome::Indeterminate {
+                    evidence: Some(evidence),
+                    ..
+                } if !reject => evidence,
+                _ => return Err("incorrect MC batch certainty".into()),
+            };
             assert_eq!(evidence["acceptedRequests"], 1);
             assert_eq!(evidence["notAttemptedRequests"], 1);
             assert_eq!(evidence["indeterminateRequests"], usize::from(!reject));
             if reject {
                 assert!(
-                    tokio::time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
+                    time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
                         .await
                         .is_err()
                 );
@@ -256,7 +259,7 @@ async fn accepted_frame_prefix_survives_rejection_or_missing_reply() -> Result<(
 #[tokio::test]
 async fn legacy_abnormal_code_completes_without_waiting_for_success_data(
 ) -> Result<(), Box<dyn Error>> {
-    let (transport, mut peer) = tokio::io::duplex(1024);
+    let (transport, mut peer) = tokio_io::duplex(1024);
     let (session, event_loop) = Connection::with_stream(config(Format::OneE), transport)?;
     let runner = event_loop.spawn();
     assert!(session.wait_for_active().await);
@@ -280,10 +283,10 @@ async fn legacy_abnormal_code_completes_without_waiting_for_success_data(
     peer.read_exact(&mut request).await?;
     assert_eq!(request[0], 1);
     peer.write_all(&[0x81, 0x5b, 0x51]).await?;
-    let result = tokio::time::timeout(Duration::from_millis(200), operation).await???;
+    let result = time::timeout(Duration::from_millis(200), operation).await???;
     assert_eq!(
         result[0].0.status,
-        ng_proto_mc::planner::ReadStatus::Rejected(Status {
+        ReadStatus::Rejected(Status {
             code: 0x5b,
             abnormal: Some(0x51)
         })
@@ -299,7 +302,7 @@ async fn legacy_abnormal_code_completes_without_waiting_for_success_data(
 async fn foreign_route_serial_or_command_never_accepts_an_original_control(
 ) -> Result<(), Box<dyn Error>> {
     for format in [Format::OneE, Format::ThreeE, Format::FourE] {
-        let (transport, mut peer) = tokio::io::duplex(1024);
+        let (transport, mut peer) = tokio_io::duplex(1024);
         let (session, event_loop) = Connection::with_stream(config(format), transport)?;
         let runner = event_loop.spawn();
         assert!(session.wait_for_active().await);
@@ -343,7 +346,7 @@ async fn foreign_route_serial_or_command_never_accepts_an_original_control(
 #[tokio::test]
 async fn aborting_the_awaiting_caller_revokes_a_partially_sent_native_request(
 ) -> Result<(), Box<dyn Error>> {
-    let (transport, mut peer) = tokio::io::duplex(1);
+    let (transport, mut peer) = tokio_io::duplex(1);
     let (session, event_loop) = Connection::with_stream(config(Format::ThreeE), transport)?;
     let runner = event_loop.spawn();
     assert!(session.wait_for_active().await);
@@ -363,9 +366,9 @@ async fn aborting_the_awaiting_caller_revokes_a_partially_sent_native_request(
         }
     });
     // The first octet proves the actual owner entered the send boundary.
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         while session.window.available_permits() != 0 {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -380,7 +383,7 @@ async fn aborting_the_awaiting_caller_revokes_a_partially_sent_native_request(
 
 /// A deterministic scheduler preemption inside an otherwise-ready write poll.
 struct Preempted {
-    inner: tokio::io::DuplexStream,
+    inner: DuplexStream,
     slept: bool,
 }
 impl AsyncRead for Preempted {
@@ -388,7 +391,7 @@ impl AsyncRead for Preempted {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
 }
@@ -397,25 +400,25 @@ impl AsyncWrite for Preempted {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         let result = Pin::new(&mut self.inner).poll_write(cx, &bytes[..bytes.len().min(1)]);
         if matches!(result, Poll::Ready(Ok(1))) && !self.slept {
             self.slept = true;
-            std::thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 #[tokio::test]
 async fn original_deadline_fences_every_ready_transport_write_poll() -> Result<(), Box<dyn Error>> {
-    let (transport, mut peer) = tokio::io::duplex(1024);
+    let (transport, mut peer) = tokio_io::duplex(1024);
     let (session, event_loop) = Connection::with_stream(
         config(Format::ThreeE),
         Preempted {

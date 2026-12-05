@@ -16,6 +16,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
+use mpsc::{Receiver, Sender};
 use ng_gateway_sdk::cancellation::Cancellation;
 use ng_proto_s7::{
     error::Error as NativeError,
@@ -31,36 +32,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(test)]
-use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, watch, Semaphore},
+    time,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
-
-/// Optional TCP-opening path retained for the explicitly ignored device tests.
-#[cfg(test)]
-pub(super) async fn run_connection(
-    session: Arc<Connection>,
-    config: Arc<ConnectionConfig>,
-    cancel: CancellationToken,
-) {
-    match tokio::time::timeout(
-        config.connect_timeout,
-        TcpStream::connect(config.socket_addr),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => {
-            if let Err(error) = stream.set_nodelay(config.tcp_nodelay) {
-                tracing::warn!(%error, "S7 TCP_NODELAY configuration failed");
-            }
-            run_connection_with_stream(session, Box::new(stream), config, cancel).await;
-        }
-        _ => publish_lifecycle(&session.lifecycle_tx, ConnectionLifecycle::Failed),
-    }
-}
+use watch::Sender as WatchSender;
 
 /// Run one exact association and always clear publication, close permits and finish lifecycle.
 pub(super) async fn run_connection_with_stream(
@@ -194,8 +172,8 @@ async fn run_transport(
 /// Serialize actual sends while the independent read future continues to progress.
 async fn write_loop<T: AsyncRead + AsyncWrite + Unpin>(
     mut writer: SplitSink<Framed<Guarded<T>, Codec>, Bytes>,
-    mut jobs: mpsc::Receiver<WriteJob>,
-    receipts: mpsc::Sender<WriteReceipt>,
+    mut jobs: Receiver<WriteJob>,
+    receipts: Sender<WriteReceipt>,
     budget: &Arc<ArcSwapOption<WriteBudget>>,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -226,7 +204,7 @@ async fn write_loop<T: AsyncRead + AsyncWrite + Unpin>(
             biased;
             _ = cancel.cancelled() => false,
             _ = job.cancel.cancelled() => false,
-            result = tokio::time::timeout_at(job.deadline.into(), writer.send(job.packets)) => matches!(result, Ok(Ok(()))),
+            result = time::timeout_at(job.deadline.into(), writer.send(job.packets)) => matches!(result, Ok(Ok(()))),
         };
         budget.store(None);
         receipts
@@ -251,11 +229,11 @@ struct ReadOwner<'a, T> {
     /// This exact association's read half.
     reader: SplitStream<Framed<Guarded<T>, Codec>>,
     /// Count-bounded admitted adapter requests.
-    requests: mpsc::Receiver<SessionRequest>,
+    requests: Receiver<SessionRequest>,
     /// Window-bounded owned encoded sends.
-    writer: mpsc::Sender<WriteJob>,
+    writer: Sender<WriteJob>,
     /// Actual transport events, bounded by the same window.
-    receipts: mpsc::Receiver<WriteReceipt>,
+    receipts: Receiver<WriteReceipt>,
     /// Unique native correlation and timer facts.
     transactions: Transactions,
     /// One bounded native TSDU assembly.
@@ -336,7 +314,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> ReadOwner<'_, T> {
                         }
                     }
                 }
-                _ = tokio::time::sleep_until(next_deadline.into()) => {},
+                _ = time::sleep_until(next_deadline.into()) => {},
                 request = requests.recv() => {
                     let Some(request) = request else { return Ok(()); };
                     if let Some((reference, payload, deadline, request_cancel)) = register_inflight_request(request, &mut transactions, &mut inflight, &session.inflight_gauge) {
@@ -419,7 +397,7 @@ pub(super) fn register_inflight_request(
 
 /// Publish only adapter lifecycle; protocol acceptance is carried by the actual reply.
 pub(super) fn publish_lifecycle(
-    lifecycle: &watch::Sender<ConnectionLifecycle>,
+    lifecycle: &WatchSender<ConnectionLifecycle>,
     state: ConnectionLifecycle,
 ) {
     lifecycle.send_replace(state);

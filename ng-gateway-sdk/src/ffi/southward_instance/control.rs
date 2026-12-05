@@ -26,6 +26,7 @@ use crate::{
     },
     southward::{Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint},
 };
+use tokio::time;
 
 use ng_gateway_models::{
     control::binding::{ControlFootprint, PhysicalAuthorityId},
@@ -33,7 +34,7 @@ use ng_gateway_models::{
 };
 use std::{
     alloc::Layout,
-    io,
+    io::ErrorKind as StdErrorKind,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, str,
     sync::Arc,
@@ -378,7 +379,7 @@ pub unsafe extern "C" fn start(
                     let _running = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
-                        _ = tokio::time::sleep_until(deadline.into()) => return Reply::status(NG_STATUS_EXPIRED),
+                        _ = time::sleep_until(deadline.into()) => return Reply::status(NG_STATUS_EXPIRED),
                         gate = installed.lifecycle.running() => match gate {
                             Some(gate) => gate,
                             None => return Reply::status(NG_STATUS_RESOURCE_RETIRED),
@@ -400,7 +401,7 @@ pub unsafe extern "C" fn start(
                         Ok(outcome) => {
                             match wire::bounded_json(receiving.budget(), maximum, &outcome) {
                                 Ok(data) => Reply::bytes(NG_STATUS_OK, data),
-                                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                                Err(error) if error.kind() == StdErrorKind::OutOfMemory => {
                                     Reply::status(NG_STATUS_RESOURCE_LIMIT)
                                 }
                                 Err(_) => Reply::status(NG_STATUS_CONTROL_STATE),

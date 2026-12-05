@@ -13,10 +13,13 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     error::Error,
+    io::ErrorKind as StdErrorKind,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
+    time::Duration,
 };
 use tokio::sync::Mutex;
 
@@ -30,7 +33,7 @@ pub(crate) struct MemoryStore {
     writes: AtomicUsize,
     pub(crate) refuse_write: AtomicBool,
     pub(crate) unknown_after_commit: AtomicBool,
-    pub(crate) stall_next_ms: std::sync::atomic::AtomicU64,
+    pub(crate) stall_next_ms: AtomicU64,
 }
 
 impl MemoryStore {
@@ -47,6 +50,10 @@ impl MemoryStore {
 impl ExtensionStore for MemoryStore {
     async fn delete(&self, key: &str) -> NorthwardResult<bool> {
         Ok(self.values.lock().await.remove(key).is_some())
+    }
+    async fn delete_many(&self, keys: &[&str]) -> NorthwardResult<u64> {
+        let mut values = self.values.lock().await;
+        Ok(keys.iter().filter_map(|key| values.remove(*key)).count() as u64)
     }
     async fn exists(&self, _: &str) -> NorthwardResult<bool> {
         Err(NorthwardError::NotConnected)
@@ -76,7 +83,7 @@ impl ExtensionStore for MemoryStore {
         // Controlled non-yielding completion fault, never a production storage path.
         let stall = self.stall_next_ms.swap(0, Ordering::AcqRel);
         if stall > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(stall));
+            thread::sleep(Duration::from_millis(stall));
         }
         if self.unknown_after_commit.swap(false, Ordering::AcqRel) {
             return Err(NorthwardError::Timeout {
@@ -209,7 +216,7 @@ async fn default_identity_survives_attempt_and_resolver_recreation_and_native_ow
             .resolve(&other, &config, &ProvisionCredentials::None, &store)
             .await,
         Err(NorthwardError::MemoryAdmission {
-            kind: std::io::ErrorKind::InvalidInput
+            kind: StdErrorKind::InvalidInput
         })
     ));
     let identity = manager

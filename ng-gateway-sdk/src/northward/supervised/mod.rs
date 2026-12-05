@@ -9,6 +9,7 @@
 //! - State subscription is the single authoritative `watch<Arc<ConnectionState>>`.
 
 use crate::{
+    capability::{Context, Reply},
     delivery::{DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::Plugin,
@@ -19,9 +20,11 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+use bytes::Bytes;
 use downcast_rs::{impl_downcast, DowncastSync};
-use std::{sync::Arc, time::Duration};
+use std::{mem, sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex};
+use watch::Receiver;
 
 /// Data-plane handle contract for supervised northward plugins.
 #[async_trait]
@@ -98,7 +101,7 @@ where
         Ok(())
     }
 
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.supervisor.subscribe_state()
     }
 
@@ -110,9 +113,9 @@ where
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> NorthwardResult<crate::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
         self.supervisor
             .invoke_capability(capability_id, request, context)
             .await
@@ -120,7 +123,7 @@ where
 
     async fn stop(&self) -> NorthwardResult<()> {
         let mut lifecycle = self.lifecycle.lock().await;
-        let previous = std::mem::replace(&mut *lifecycle, PluginLifecycle::Stopped(None));
+        let previous = mem::replace(&mut *lifecycle, PluginLifecycle::Stopped(None));
         *lifecycle = match previous {
             PluginLifecycle::Running(handle) => PluginLifecycle::Stopped(Some(handle)),
             PluginLifecycle::Stopped(handle) => PluginLifecycle::Stopped(handle),

@@ -21,7 +21,7 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use serde_json::Value;
-use std::{io, ops::ControlFlow};
+use std::{io::ErrorKind as StdErrorKind, ops::ControlFlow, slice};
 
 /// Preserve original storage categories while separating receiving and paging failures.
 pub(super) fn failure(error: AppReadError) -> WebError {
@@ -157,7 +157,7 @@ fn records(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
@@ -242,7 +242,7 @@ pub(super) fn receive_detail(
 ) -> RequestInput<WebResult<WebResponse<AppInfo>>> {
     receive_metadata(received).map(|result| {
         let mut app = result?;
-        enrich(std::slice::from_mut(&mut app), manager);
+        enrich(slice::from_mut(&mut app), manager);
         Ok(WebResponse::ok(app))
     })
 }

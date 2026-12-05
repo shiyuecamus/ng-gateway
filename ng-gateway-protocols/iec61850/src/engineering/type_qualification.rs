@@ -5,6 +5,7 @@ use super::{
     LogicalDevice, Server,
 };
 use crate::{
+    engineering::mapping::Rules,
     error::ProtocolError,
     mms::model::{Limits, Shape},
 };
@@ -37,7 +38,7 @@ impl<'model> Assessment<'model> {
     pub fn compile(
         declaration: &'model LogicalDevice,
         observation: &'model Server,
-        mapping: Option<super::mapping::Rules>,
+        mapping: Option<Rules>,
         limits: Limits,
         maximum_work: usize,
         checkpoint: &mut dyn FnMut() -> Result<(), ProtocolError>,

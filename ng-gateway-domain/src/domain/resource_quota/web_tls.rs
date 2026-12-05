@@ -455,13 +455,14 @@ impl GlobalQuotaPatch for WebTlsWorkQuotaPatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::NGError;
     use ng_gateway_runtime::admission::ByteBudget;
+    use std::error::Error as StdError;
 
     #[test]
-    fn work_quota_patch_counts_the_retained_budget_root() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn work_quota_patch_counts_the_retained_budget_root() -> Result<(), Box<dyn StdError>> {
         let current = WebTlsQuotaPolicy::default();
-        let root = ByteBudget::control_bytes()?;
+        let root = ByteBudget::category_control_bytes()?;
         let minimum = current.work.identity_bytes * 2 + root;
         let change = |limit: usize| {
             WebTlsWorkQuotaPatch {
@@ -474,7 +475,7 @@ mod tests {
         };
         assert!(matches!(
             change(minimum - 1),
-            Err(crate::error::NGError::ConfigurationError(reason))
+            Err(NGError::ConfigurationError(reason))
                 if reason.contains(&minimum.to_string())
         ));
         assert_eq!(change(minimum)?.work.max_retained_bytes, minimum);

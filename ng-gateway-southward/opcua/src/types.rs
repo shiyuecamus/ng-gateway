@@ -9,10 +9,16 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use opcua_client::{IdentityToken, IssuedTokenWrapper};
-use opcua_crypto::{rsa_key::PrivateKey, X509};
-use opcua_types::{admission::DecodeScope, NodeId, StatusCode};
+use opcua_client::{
+    services::subscriptions::PublishLimits, transport::admission::RequestSend, IdentityToken,
+    IssuedTokenWrapper,
+};
+use opcua_crypto::{
+    rsa_key::PrivateKey, secret::SecretBytes, SecurityPolicy as OpcuaCryptoSecurityPolicy, X509,
+};
+use opcua_types::{admission::DecodeScope, MessageSecurityMode, NodeId, StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 use zeroize::Zeroizing;
@@ -118,11 +124,11 @@ impl OpcUaChannelConfig {
     }
 
     fn default_service_queue_limit() -> NonZeroUsize {
-        opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT
+        RequestSend::DEFAULT_SERVICE_LIMIT
     }
 
     fn default_publish_queue_limit() -> NonZeroUsize {
-        opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS
+        PublishLimits::DEFAULT_MAX_PENDING_REQUESTS
     }
 
     fn default_max_concurrent_reads() -> usize {
@@ -300,7 +306,7 @@ pub struct OpcUaParameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -325,7 +331,7 @@ impl RuntimeParameter for OpcUaParameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
 
@@ -403,10 +409,9 @@ impl OpcUaAuth {
                 password.as_str(),
             )),
             Self::IssuedToken { token } => {
-                let bytes =
-                    opcua_crypto::secret::SecretBytes::from_base64(token, scope).map_err(|e| {
-                        DriverError::ConfigurationError(format!("Invalid issued token: {e}"))
-                    })?;
+                let bytes = SecretBytes::from_base64(token, scope).map_err(|e| {
+                    DriverError::ConfigurationError(format!("Invalid issued token: {e}"))
+                })?;
                 Ok(IdentityToken::IssuedToken(IssuedTokenWrapper::new_source(
                     bytes,
                 )))
@@ -446,18 +451,16 @@ pub enum SecurityPolicy {
     Unknown = 6,
 }
 
-impl From<SecurityPolicy> for opcua_crypto::SecurityPolicy {
+impl From<SecurityPolicy> for OpcuaCryptoSecurityPolicy {
     fn from(policy: SecurityPolicy) -> Self {
         match policy {
-            SecurityPolicy::None => opcua_crypto::SecurityPolicy::None,
-            SecurityPolicy::Basic128Rsa15 => opcua_crypto::SecurityPolicy::Basic128Rsa15,
-            SecurityPolicy::Basic256 => opcua_crypto::SecurityPolicy::Basic256,
-            SecurityPolicy::Basic256Sha256 => opcua_crypto::SecurityPolicy::Basic256Sha256,
-            SecurityPolicy::Aes128Sha256RsaOaep => {
-                opcua_crypto::SecurityPolicy::Aes128Sha256RsaOaep
-            }
-            SecurityPolicy::Aes256Sha256RsaPss => opcua_crypto::SecurityPolicy::Aes256Sha256RsaPss,
-            SecurityPolicy::Unknown => opcua_crypto::SecurityPolicy::Unknown,
+            SecurityPolicy::None => OpcuaCryptoSecurityPolicy::None,
+            SecurityPolicy::Basic128Rsa15 => OpcuaCryptoSecurityPolicy::Basic128Rsa15,
+            SecurityPolicy::Basic256 => OpcuaCryptoSecurityPolicy::Basic256,
+            SecurityPolicy::Basic256Sha256 => OpcuaCryptoSecurityPolicy::Basic256Sha256,
+            SecurityPolicy::Aes128Sha256RsaOaep => OpcuaCryptoSecurityPolicy::Aes128Sha256RsaOaep,
+            SecurityPolicy::Aes256Sha256RsaPss => OpcuaCryptoSecurityPolicy::Aes256Sha256RsaPss,
+            SecurityPolicy::Unknown => OpcuaCryptoSecurityPolicy::Unknown,
         }
     }
 }
@@ -472,13 +475,13 @@ pub enum SecurityMode {
     SignAndEncrypt = 3,
 }
 
-impl From<SecurityMode> for opcua_types::MessageSecurityMode {
+impl From<SecurityMode> for MessageSecurityMode {
     fn from(mode: SecurityMode) -> Self {
         match mode {
-            SecurityMode::Invalid => opcua_types::MessageSecurityMode::Invalid,
-            SecurityMode::None => opcua_types::MessageSecurityMode::None,
-            SecurityMode::Sign => opcua_types::MessageSecurityMode::Sign,
-            SecurityMode::SignAndEncrypt => opcua_types::MessageSecurityMode::SignAndEncrypt,
+            SecurityMode::Invalid => MessageSecurityMode::Invalid,
+            SecurityMode::None => MessageSecurityMode::None,
+            SecurityMode::Sign => MessageSecurityMode::Sign,
+            SecurityMode::SignAndEncrypt => MessageSecurityMode::SignAndEncrypt,
         }
     }
 }

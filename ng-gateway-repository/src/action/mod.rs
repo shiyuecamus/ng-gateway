@@ -12,7 +12,7 @@ use ng_gateway_domain::error::{storage::StorageError, StorageResult};
 use sea_orm::{
     prelude::Expr,
     sea_query::{ExprTrait, Query},
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter,
 };
 
 /// Repository for action operations
@@ -53,7 +53,7 @@ impl ActionRepository {
     /// Insert the declared rows in the caller's transaction and verify every affected-row footprint.
     pub(crate) async fn create_many(
         actions: Vec<ActionActiveModel>,
-        transaction: &sea_orm::DatabaseTransaction,
+        transaction: &DatabaseTransaction,
     ) -> StorageResult<u64> {
         let batch_rows =
             Self::insert_batch_rows_for_backend(transaction.get_database_backend()).max(1);
@@ -61,24 +61,22 @@ impl ActionRepository {
         let mut total = 0_u64;
         while !actions.as_slice().is_empty() {
             let expected = u64::try_from(actions.len().min(batch_rows))
-                .map_err(|_| sea_orm::DbErr::Custom("bulk insert count overflow".into()))
+                .map_err(|_| DbErr::Custom("bulk insert count overflow".into()))
                 .map_err(StorageError::database)?;
             let affected = Action::insert_many(actions.by_ref().take(batch_rows))
                 .exec_without_returning(transaction)
                 .await
                 .map_err(StorageError::database)?;
             if affected != expected {
-                return Err(
-                    ng_gateway_domain::error::storage::StorageError::UnexpectedMutationCount {
-                        entity: "action",
-                        expected,
-                        affected,
-                    },
-                );
+                return Err(StorageError::UnexpectedMutationCount {
+                    entity: "action",
+                    expected,
+                    affected,
+                });
             }
             total = total
                 .checked_add(affected)
-                .ok_or_else(|| sea_orm::DbErr::Custom("bulk affected count overflow".into()))
+                .ok_or_else(|| DbErr::Custom("bulk affected count overflow".into()))
                 .map_err(StorageError::database)?;
         }
         Ok(total)

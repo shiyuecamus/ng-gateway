@@ -9,6 +9,7 @@ use ::brotli::enc::{
         BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
         BrotliEncoderStateStruct,
     },
+    interface::{InputPair, InputReferenceMut, PredictionModeContextMap, StaticCommand},
     StandardAlloc,
 };
 use std::mem::size_of;
@@ -108,11 +109,9 @@ pub(super) fn encode<E>(
     let mut source = 0usize;
     let mut total = Some(0);
     let mut scratch = [0u8; BLOCK];
-    let mut callback = |_: &mut ::brotli::enc::interface::PredictionModeContextMap<
-        ::brotli::enc::interface::InputReferenceMut,
-    >,
-                        _: &mut [::brotli::enc::interface::StaticCommand],
-                        _: ::brotli::enc::interface::InputPair,
+    let mut callback = |_: &mut PredictionModeContextMap<InputReferenceMut>,
+                        _: &mut [StaticCommand],
+                        _: InputPair,
                         _: &mut StandardAlloc| {};
     while source < input.len() {
         let end = source.saturating_add(BLOCK).min(input.len());

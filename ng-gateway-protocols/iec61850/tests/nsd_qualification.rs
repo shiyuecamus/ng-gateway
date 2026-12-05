@@ -1,22 +1,30 @@
 use ng_proto_iec61850::{
     engineering::{
         comparison::Status,
-        observation::{Fcd, Input, Limits as ObservationLimits},
+        directory::{Page, Stream},
+        namespace::coverage::Position,
+        observation::{Fcd, Input, Limits as ObservationLimits, Variables},
         type_qualification::Assessment,
-        FunctionalConstraint, Model,
+        work::Work,
+        FunctionalConstraint, Model, PathComponent,
     },
     error::ProtocolError,
     mms::{
         codec::{TypeComponent, TypeSpecification},
         data::{AccessResult, Data},
+        model::Limits as ModelLimits,
     },
     nsd::{
-        namespace::Rules,
-        presence::RuleSet,
-        profile::{
-            Conflict as OwnerConflict, Edition as OwnerEdition, Originals as OwnerOriginals,
+        namespace::{
+            effective::{Origin, State},
+            Rules,
         },
-        qualification::DeviceInput,
+        presence::{Assessment as PresenceAssessment, RuleSet, Violation},
+        profile::{
+            Conflict as OwnerConflict, Edition as OwnerEdition, Object,
+            Originals as OwnerOriginals, Substitution, SubstitutionEvidence, Support,
+        },
+        qualification::{DeviceInput, QualificationError},
         set::{Limits as SetLimits, NamespaceSet},
         Document, Error, Limits, Role,
     },
@@ -101,16 +109,15 @@ fn root_logical_device_presence_requires_closed_actual_and_declared_hierarchy() 
             match (closed, missing, with_parent) {
                 (false, _, _) | (_, _, true) => assert!(matches!(
                     membership.presence,
-                    ng_proto_iec61850::nsd::presence::Assessment::Indeterminate
+                    PresenceAssessment::Indeterminate
                 )),
-                (true, false, false) => assert!(matches!(
-                    membership.presence,
-                    ng_proto_iec61850::nsd::presence::Assessment::Satisfied
-                )),
+                (true, false, false) => {
+                    assert!(matches!(membership.presence, PresenceAssessment::Satisfied))
+                }
                 (true, true, false) => assert!(matches!(
                     membership.presence,
-                    ng_proto_iec61850::nsd::presence::Assessment::Violated {
-                        violation: ng_proto_iec61850::nsd::presence::Violation::Missing,
+                    PresenceAssessment::Violated {
+                        violation: Violation::Missing,
                         ..
                     }
                 )),
@@ -165,11 +172,7 @@ fn root_logical_device_presence_requires_closed_actual_and_declared_hierarchy() 
                         }
                     }
                 ),
-                Err(
-                    ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(
-                        Error::Cancelled
-                    )
-                )
+                Err(QualificationError::Namespace(Error::Cancelled))
             ));
         }
     }
@@ -201,16 +204,16 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
         Ok(())
     })?;
     let declared = declaration(false)?;
-    let path = [ng_proto_iec61850::engineering::PathComponent {
+    let path = [PathComponent {
         name: "NamPlt".into(),
         indices: vec![],
     }];
-    let scopes = ["LLN0", "GGIO1"].map(|logical_node| ng_proto_iec61850::nsd::profile::Object {
+    let scopes = ["LLN0", "GGIO1"].map(|logical_node| Object {
         domain: "ILD",
         logical_node,
         path: path
             .iter()
-            .map(|part| ng_proto_iec61850::engineering::PathComponent {
+            .map(|part| PathComponent {
                 name: part.name.clone(),
                 indices: part.indices.clone(),
             })
@@ -218,34 +221,10 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
             .into_boxed_slice(),
     });
     for (closed, support, present, conflict, unknown) in [
-        (
-            true,
-            ng_proto_iec61850::nsd::profile::Support::Unsupported,
-            true,
-            false,
-            false,
-        ),
-        (
-            true,
-            ng_proto_iec61850::nsd::profile::Support::Supported,
-            true,
-            true,
-            false,
-        ),
-        (
-            false,
-            ng_proto_iec61850::nsd::profile::Support::Unsupported,
-            true,
-            false,
-            true,
-        ),
-        (
-            true,
-            ng_proto_iec61850::nsd::profile::Support::Unsupported,
-            false,
-            false,
-            true,
-        ),
+        (true, Support::Unsupported, true, false, false),
+        (true, Support::Supported, true, true, false),
+        (false, Support::Unsupported, true, false, true),
+        (true, Support::Unsupported, false, false, true),
     ] {
         let observed = observation_values(
             "Vendor:2020A",
@@ -256,19 +235,19 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
             "GGIO1",
             closed,
         )?;
-        let declarations = [ng_proto_iec61850::nsd::profile::Substitution {
+        let declarations = [Substitution {
             support,
             source: [4; 32],
             locator: "PICS S17; server",
             objects: scopes
                 .iter()
-                .map(|object| ng_proto_iec61850::nsd::profile::Object {
+                .map(|object| Object {
                     domain: object.domain,
                     logical_node: object.logical_node,
                     path: object
                         .path
                         .iter()
-                        .map(|part| ng_proto_iec61850::engineering::PathComponent {
+                        .map(|part| PathComponent {
                             name: part.name.clone(),
                             indices: part.indices.clone(),
                         })
@@ -308,19 +287,19 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
             observed_sv: true,
         },
     )?;
-    let declarations = [ng_proto_iec61850::nsd::profile::Substitution {
-        support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
+    let declarations = [Substitution {
+        support: Support::Unsupported,
         source: [4; 32],
         locator: "PICS S17/server",
         objects: scopes
             .iter()
-            .map(|object| ng_proto_iec61850::nsd::profile::Object {
+            .map(|object| Object {
                 domain: object.domain,
                 logical_node: object.logical_node,
                 path: object
                     .path
                     .iter()
-                    .map(|part| ng_proto_iec61850::engineering::PathComponent {
+                    .map(|part| PathComponent {
                         name: part.name.clone(),
                         indices: part.indices.clone(),
                     })
@@ -353,8 +332,8 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
         .flat_map(|object| &object.scopes)
         .any(|scope| matches!(
             scope.substitution,
-            ng_proto_iec61850::nsd::profile::SubstitutionEvidence::Declared {
-                support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
+            SubstitutionEvidence::Declared {
+                support: Support::Unsupported,
                 observed_sv: true,
                 ..
             }
@@ -371,28 +350,25 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
             observed_sv: false,
         },
     )?;
-    let declarations =
-        ["LLN0", "GGIO1"].map(
-            |logical_node| ng_proto_iec61850::nsd::profile::Substitution {
-                support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
-                source: [4; 32],
-                locator: if logical_node == "LLN0" {
-                    "PICS/LLN0"
-                } else {
-                    "PICS/GGIO1"
-                },
-                objects: vec![ng_proto_iec61850::nsd::profile::Object {
-                    domain: "ILD",
-                    logical_node,
-                    path: vec![ng_proto_iec61850::engineering::PathComponent {
-                        name: "NamPlt".into(),
-                        indices: vec![],
-                    }]
-                    .into_boxed_slice(),
-                }]
-                .into_boxed_slice(),
-            },
-        );
+    let declarations = ["LLN0", "GGIO1"].map(|logical_node| Substitution {
+        support: Support::Unsupported,
+        source: [4; 32],
+        locator: if logical_node == "LLN0" {
+            "PICS/LLN0"
+        } else {
+            "PICS/GGIO1"
+        },
+        objects: vec![Object {
+            domain: "ILD",
+            logical_node,
+            path: vec![PathComponent {
+                name: "NamPlt".into(),
+                indices: vec![],
+            }]
+            .into_boxed_slice(),
+        }]
+        .into_boxed_slice(),
+    });
     let qualified = set.qualify_logical_device(
         DeviceInput {
             mapping: None,
@@ -443,11 +419,7 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
     ] {
         assert!(matches!(
             set.qualify_logical_device(input(), limits, &mut || Ok(())),
-            Err(
-                ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(
-                    Error::Capacity { .. }
-                )
-            )
+            Err(QualificationError::Namespace(Error::Capacity { .. }))
         ));
     }
     let mut count = 0;
@@ -465,19 +437,19 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
                 Ok(())
             }
         }),
-        Err(ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(Error::Cancelled))
+        Err(QualificationError::Namespace(Error::Cancelled))
     ));
     for name in ["ForeignObject", "NamPlt.dataNs"] {
-        let path = vec![ng_proto_iec61850::engineering::PathComponent {
+        let path = vec![PathComponent {
             name: name.into(),
             indices: vec![],
         }]
         .into_boxed_slice();
-        let wrong = [ng_proto_iec61850::nsd::profile::Substitution {
-            support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
+        let wrong = [Substitution {
+            support: Support::Unsupported,
             source: [4; 32],
             locator: "PICS/wrong",
-            objects: vec![ng_proto_iec61850::nsd::profile::Object {
+            objects: vec![Object {
                 domain: "ILD",
                 logical_node: "GGIO1",
                 path,
@@ -500,11 +472,7 @@ fn pics_substitution_presence_never_defaults_from_absent_fields_or_unrecorded_su
         );
         assert!(matches!(
             result,
-            Err(
-                ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(
-                    Error::Reference { .. }
-                )
-            )
+            Err(QualificationError::Namespace(Error::Reference { .. }))
         ));
     }
     Ok(())
@@ -585,11 +553,11 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
             read: None,
         },
     ];
-    let mut directory = ng_proto_iec61850::engineering::directory::Stream::new(16, 4096)?;
+    let mut directory = Stream::new(16, 4096)?;
     let mut checkpoint = || Ok(());
-    let mut work = ng_proto_iec61850::engineering::work::Work::new(4096, &mut checkpoint)?;
+    let mut work = Work::new(4096, &mut checkpoint)?;
     directory.accept(
-        ng_proto_iec61850::engineering::directory::Page {
+        Page {
             requested_after: None,
             names: &["GGIO1$EX$NamPlt", "GGIO1$ST$NamPlt"],
             more_follows: false,
@@ -598,7 +566,7 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
         &mut work,
     )?;
     directory.finish(&mut work)?;
-    let variables = [ng_proto_iec61850::engineering::observation::Variables {
+    let variables = [Variables {
         domain: "ILD",
         stream: &directory,
     }];
@@ -615,19 +583,19 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
     )?;
     for count in [1, 2] {
         let claims = (0..count)
-            .map(|index| ng_proto_iec61850::nsd::profile::Substitution {
-                support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
+            .map(|index| Substitution {
+                support: Support::Unsupported,
                 source: [8; 32],
                 locator: if index == 0 { "PICS/sub0" } else { "PICS/sub1" },
-                objects: vec![ng_proto_iec61850::nsd::profile::Object {
+                objects: vec![Object {
                     domain: "ILD",
                     logical_node: "GGIO1",
                     path: vec![
-                        ng_proto_iec61850::engineering::PathComponent {
+                        PathComponent {
                             name: "NamPlt".into(),
                             indices: vec![],
                         },
-                        ng_proto_iec61850::engineering::PathComponent {
+                        PathComponent {
                             name: "sub".into(),
                             indices: vec![index],
                         },
@@ -655,19 +623,13 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
         let concrete = object
             .scopes
             .iter()
-            .filter(|scope| {
-                matches!(
-                    scope.position,
-                    ng_proto_iec61850::engineering::namespace::coverage::Position::Instance { .. }
-                )
-            })
+            .filter(|scope| matches!(scope.position, Position::Instance { .. }))
             .collect::<Vec<_>>();
         assert_eq!(concrete.len(), count as usize);
-        assert!(concrete.iter().all(|scope| matches!(
-            scope.presence,
-            Some(ng_proto_iec61850::nsd::presence::Assessment::Satisfied)
-        )));
-        assert!(object.scopes.iter().any(|scope| matches!(scope.position, ng_proto_iec61850::engineering::namespace::coverage::Position::Template { remaining_instances:Some(remaining) } if remaining == u64::from(2-count))));
+        assert!(concrete
+            .iter()
+            .all(|scope| matches!(scope.presence, Some(PresenceAssessment::Satisfied))));
+        assert!(object.scopes.iter().any(|scope| matches!(scope.position, Position::Template { remaining_instances:Some(remaining) } if remaining == u64::from(2-count))));
         assert!(concrete.iter().all(|scope| scope
             .substitution_locator
             .as_deref()
@@ -676,29 +638,23 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
             .scopes
             .iter()
             .filter(|scope| scope.path.len() == 2)
-            .filter(|scope| matches!(
-                scope.position,
-                ng_proto_iec61850::engineering::namespace::coverage::Position::Template { .. }
-            ))
-            .all(|scope| matches!(
-                scope.presence,
-                Some(ng_proto_iec61850::nsd::presence::Assessment::Indeterminate)
-            )));
+            .filter(|scope| matches!(scope.position, Position::Template { .. }))
+            .all(|scope| matches!(scope.presence, Some(PresenceAssessment::Indeterminate))));
     }
     for indices in [vec![2], vec![0, 1]] {
-        let claims = [ng_proto_iec61850::nsd::profile::Substitution {
-            support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
+        let claims = [Substitution {
+            support: Support::Unsupported,
             source: [8; 32],
             locator: "PICS/invalid",
-            objects: vec![ng_proto_iec61850::nsd::profile::Object {
+            objects: vec![Object {
                 domain: "ILD",
                 logical_node: "GGIO1",
                 path: vec![
-                    ng_proto_iec61850::engineering::PathComponent {
+                    PathComponent {
                         name: "NamPlt".into(),
                         indices: vec![],
                     },
-                    ng_proto_iec61850::engineering::PathComponent {
+                    PathComponent {
                         name: "sub".into(),
                         indices,
                     },
@@ -723,28 +679,24 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
         );
         assert!(matches!(
             result,
-            Err(
-                ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(
-                    Error::Reference { .. }
-                )
-            )
+            Err(QualificationError::Namespace(Error::Reference { .. }))
         ));
     }
     let claims = [vec![], vec![0]]
         .into_iter()
-        .map(|indices| ng_proto_iec61850::nsd::profile::Substitution {
-            support: ng_proto_iec61850::nsd::profile::Support::Unsupported,
+        .map(|indices| Substitution {
+            support: Support::Unsupported,
             source: [8; 32],
             locator: "PICS/overlap",
-            objects: vec![ng_proto_iec61850::nsd::profile::Object {
+            objects: vec![Object {
                 domain: "ILD",
                 logical_node: "GGIO1",
                 path: vec![
-                    ng_proto_iec61850::engineering::PathComponent {
+                    PathComponent {
                         name: "NamPlt".into(),
                         indices: vec![],
                     },
-                    ng_proto_iec61850::engineering::PathComponent {
+                    PathComponent {
                         name: "sub".into(),
                         indices,
                     },
@@ -769,11 +721,7 @@ fn pics_array_positions_preserve_uncovered_templates_and_reject_overlapping_scop
             SetLimits::default(),
             &mut || Ok(())
         ),
-        Err(
-            ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(
-                Error::Duplicate { .. }
-            )
-        )
+        Err(QualificationError::Namespace(Error::Duplicate { .. }))
     ));
     Ok(())
 }
@@ -1194,11 +1142,11 @@ fn observation_profile(
     } else {
         vec!["GGIO1$EX$NamPlt", "LLN0$EX$NamPlt"]
     };
-    let mut directory = ng_proto_iec61850::engineering::directory::Stream::new(32, 4096)?;
+    let mut directory = Stream::new(32, 4096)?;
     let mut checkpoint = || Ok(());
-    let mut work = ng_proto_iec61850::engineering::work::Work::new(4096, &mut checkpoint)?;
+    let mut work = Work::new(4096, &mut checkpoint)?;
     directory.accept(
-        ng_proto_iec61850::engineering::directory::Page {
+        Page {
             requested_after: None,
             names: &names,
             more_follows: false,
@@ -1207,7 +1155,7 @@ fn observation_profile(
         &mut work,
     )?;
     directory.finish(&mut work)?;
-    let variables = [ng_proto_iec61850::engineering::observation::Variables {
+    let variables = [Variables {
         domain: "ILD",
         stream: &directory,
     }];
@@ -1389,7 +1337,7 @@ fn complete_device_defaults_require_successful_reads_exact_definitions_and_rule_
         assert_eq!(qualified.complete(), complete);
         assert!(!qualified.conflict());
         if complete {
-            assert!(qualified.observations().iter().all(|scope| matches!(scope.cdc, ng_proto_iec61850::nsd::namespace::effective::State::Known(value) if matches!(value.origin, ng_proto_iec61850::nsd::namespace::effective::Origin::Definition { .. }))));
+            assert!(qualified.observations().iter().all(|scope| matches!(scope.cdc, State::Known(value) if matches!(value.origin, Origin::Definition { .. }))));
             assert!(qualified
                 .observations()
                 .iter()
@@ -1505,7 +1453,7 @@ fn complete_fcd_relationship_keeps_missing_extra_and_unselected_sibling_conflict
     let declared = declaration(false)?;
     let device = &declared.servers()[0].logical_devices[0];
     let expected = observation("Vendor:2020A", true, -255, None)?;
-    let limits = ng_proto_iec61850::mms::model::Limits {
+    let limits = ModelLimits {
         max_depth: 64,
         max_array_elements: u32::MAX,
         max_bytes: 1024 * 1024,
@@ -1536,7 +1484,7 @@ fn complete_fcd_relationship_keeps_missing_extra_and_unselected_sibling_conflict
                 device,
                 &expected.servers()[0],
                 None,
-                ng_proto_iec61850::mms::model::Limits {
+                ModelLimits {
                     max_bytes: bytes,
                     ..limits
                 },

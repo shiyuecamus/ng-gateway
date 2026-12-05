@@ -1,7 +1,7 @@
 //! Action page request and response roots.
 
 use super::query::{self, PageQueryError, SortDirection};
-use ng_gateway_models::query::PageWindow;
+use ng_gateway_models::{query::PageWindow, value::data_type::DataType};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::deserialize_option_number_from_string;
 use serde_json::Value;
@@ -37,32 +37,36 @@ impl ActionPageRequest {
     }
 }
 
-/// One configured input decoded from the persisted action parameters.
-#[derive(Debug, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct ActionPageParameter {
+/// A configured action input on the management wire.
+#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionParameter {
     /// Parameter display name.
     pub name: String,
     /// Parameter key.
     pub key: String,
     /// Original numeric wire data type.
-    pub data_type: i16,
+    #[cfg_attr(test, schemars(with = "super::schema::DataTypeCode"))]
+    pub data_type: DataType,
     /// Whether callers must supply the parameter.
     pub required: bool,
     /// Optional configured JSON value.
-    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
     pub default_value: Option<Value>,
     /// Optional upper bound.
     pub max_value: Option<f64>,
     /// Optional lower bound.
     pub min_value: Option<f64>,
     /// Optional logical data type after transformation.
-    pub transform_data_type: Option<i16>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
+    pub transform_data_type: Option<DataType>,
     /// Optional affine scale.
     pub transform_scale: Option<f64>,
     /// Optional affine offset.
     pub transform_offset: Option<f64>,
     /// Whether to negate the transformed value.
+    #[serde(default)]
     pub transform_negate: bool,
     /// Driver-specific configuration JSON.
     #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
@@ -72,7 +76,7 @@ pub struct ActionPageParameter {
 /// One complete action in the management list.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct ActionPageRecord {
+pub struct ActionDetailView {
     /// Action identifier.
     pub id: i32,
     /// Owning device identifier.
@@ -82,15 +86,97 @@ pub struct ActionPageRecord {
     /// Driver command.
     pub command: String,
     /// Persisted input parameters in declaration order.
-    pub inputs: Vec<ActionPageParameter>,
+    pub inputs: Vec<ActionParameter>,
 }
+
+/// Path to a configured action.
+#[derive(Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionDetailRequest {
+    /// Action identifier.
+    pub id: i32,
+}
+
+/// Sorting for actions selected beneath the device identified by the route.
+#[derive(Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionListRequest {
+    /// Field used to order the action records.
+    pub sort_by: Option<String>,
+    /// Direction of the requested ordering.
+    pub sort_order: Option<SortDirection>,
+}
+
+/// Configured actions in repository order.
+#[derive(Debug, Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ActionListView")
+)]
+#[serde(transparent)]
+pub struct ActionListView(pub Vec<ActionDetailView>);
+
+/// Create the action configuration and ordered parameters.
+#[derive(Debug, Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionCreateRequest {
+    /// Owning device.
+    pub device_id: i32,
+    /// Display name.
+    pub name: String,
+    /// Driver command.
+    pub command: String,
+    /// Complete configured input parameters in their declared order.
+    pub inputs: Vec<ActionParameter>,
+}
+
+/// Acknowledgment after the action configuration commits.
+#[derive(Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ActionCreateView")
+)]
+#[serde(transparent)]
+pub struct ActionCreateView(pub bool);
+
+/// Update the action configuration and ordered parameters.
+#[derive(Debug, Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ActionUpdateRequest {
+    /// Existing action identifier.
+    pub id: i32,
+    /// Owning device.
+    pub device_id: i32,
+    /// Display name.
+    pub name: String,
+    /// Driver command.
+    pub command: String,
+    /// Complete configured input parameters in their declared order.
+    pub inputs: Vec<ActionParameter>,
+}
+
+/// Acknowledgment after the action configuration commits.
+#[derive(Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ActionUpdateView")
+)]
+#[serde(transparent)]
+pub struct ActionUpdateView(pub bool);
 
 /// The `data` payload of a successful action page response.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct ActionPageView {
     /// Complete rows in the selected window.
-    pub records: Vec<ActionPageRecord>,
+    pub records: Vec<ActionDetailView>,
     /// Total matching rows, encoded as an unsigned decimal string.
     #[serde(serialize_with = "query::serialize_count")]
     #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
@@ -106,12 +192,136 @@ pub struct ActionPageView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPageParameter, ActionPageRecord, ActionPageRequest, ActionPageView, SortDirection,
+        ActionCreateRequest, ActionCreateView, ActionDetailRequest, ActionDetailView,
+        ActionListRequest, ActionListView, ActionPageRequest, ActionPageView, ActionParameter,
+        ActionUpdateRequest, ActionUpdateView, DataType, SortDirection,
     };
     use crate::management::schema;
     use serde_json::json;
     use std::{env, error::Error, path::Path};
 
+    fn sample_action() -> ActionDetailView {
+        ActionDetailView {
+            id: 7,
+            device_id: 42,
+            name: "Set threshold".into(),
+            command: "set".into(),
+            inputs: vec![ActionParameter {
+                name: "Threshold".into(),
+                key: "threshold".into(),
+                data_type: DataType::Int32,
+                required: true,
+                default_value: Some(json!(12)),
+                max_value: Some(200.5),
+                min_value: Some(-1.25),
+                transform_data_type: Some(DataType::Int64),
+                transform_scale: Some(0.125),
+                transform_offset: None,
+                transform_negate: false,
+                driver_config: json!({"register":[5,6]}),
+            }],
+        }
+    }
+    #[test]
+    fn action_create_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (mut input, output) = schema::roots::<ActionCreateRequest, ActionCreateView>()?;
+        let fields = ["device_id", "name", "command", "inputs"];
+        schema::allow_positional(&mut input, &fields, fields.len())?;
+        let parameters = [
+            "name",
+            "key",
+            "data_type",
+            "required",
+            "default_value",
+            "max_value",
+            "min_value",
+            "transform_data_type",
+            "transform_scale",
+            "transform_offset",
+            "transform_negate",
+            "driver_config",
+        ];
+        schema::allow_positional(
+            &mut input["$defs"]["ActionParameter"],
+            &parameters,
+            parameters.len(),
+        )?;
+        let mut original = serde_json::to_value(sample_action())?;
+        original
+            .as_object_mut()
+            .ok_or("expected action")?
+            .remove("id");
+        let received: ActionCreateRequest = serde_json::from_value(original.clone())?;
+        assert_eq!(received.inputs[0].data_type, DataType::Int32);
+        original["inputs"][0]["defaultValue"] = json!(7);
+        assert!(serde_json::from_value::<ActionCreateRequest>(original).is_err());
+        if let Some(dir) = env::var_os("NG_GATEWAY_ACTION_CREATE_SCHEMA_OUTPUT") {
+            schema::write(
+                Path::new(&dir),
+                &input,
+                &output,
+                &serde_json::to_value(ActionCreateView(true))?,
+            )?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn action_update_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (mut input, output) = schema::roots::<ActionUpdateRequest, ActionUpdateView>()?;
+        let fields = ["id", "device_id", "name", "command", "inputs"];
+        schema::allow_positional(&mut input, &fields, fields.len())?;
+        let parameters = [
+            "name",
+            "key",
+            "data_type",
+            "required",
+            "default_value",
+            "max_value",
+            "min_value",
+            "transform_data_type",
+            "transform_scale",
+            "transform_offset",
+            "transform_negate",
+            "driver_config",
+        ];
+        schema::allow_positional(
+            &mut input["$defs"]["ActionParameter"],
+            &parameters,
+            parameters.len(),
+        )?;
+        let mut original = serde_json::to_value(sample_action())?;
+        let received: ActionUpdateRequest = serde_json::from_value(original.clone())?;
+        assert_eq!(received.inputs[0].data_type, DataType::Int32);
+        original["inputs"][0]["defaultValue"] = json!(7);
+        assert!(serde_json::from_value::<ActionUpdateRequest>(original).is_err());
+        if let Some(dir) = env::var_os("NG_GATEWAY_ACTION_UPDATE_SCHEMA_OUTPUT") {
+            schema::write(
+                Path::new(&dir),
+                &input,
+                &output,
+                &serde_json::to_value(ActionUpdateView(true))?,
+            )?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn action_detail_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (input, output) = schema::roots::<ActionDetailRequest, ActionDetailView>()?;
+        let response = serde_json::to_value(sample_action())?;
+        if let Some(dir) = env::var_os("NG_GATEWAY_ACTION_DETAIL_SCHEMA_OUTPUT") {
+            schema::write(Path::new(&dir), &input, &output, &response)?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn action_list_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (input, output) = schema::roots::<ActionListRequest, ActionListView>()?;
+        let response = serde_json::to_value(ActionListView(vec![sample_action()]))?;
+        if let Some(dir) = env::var_os("NG_GATEWAY_ACTION_LIST_SCHEMA_OUTPUT") {
+            schema::write(Path::new(&dir), &input, &output, &response)?;
+        }
+        Ok(())
+    }
     #[test]
     fn action_page_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
         let request: ActionPageRequest = serde_json::from_str(
@@ -129,26 +339,7 @@ mod tests {
             assert!(serde_json::from_str::<ActionPageRequest>(query).is_err());
         }
         let response = serde_json::to_value(ActionPageView {
-            records: vec![ActionPageRecord {
-                id: 7,
-                device_id: 42,
-                name: "Set threshold".into(),
-                command: "set".into(),
-                inputs: vec![ActionPageParameter {
-                    name: "Threshold".into(),
-                    key: "threshold".into(),
-                    data_type: 5,
-                    required: true,
-                    default_value: Some(json!(12)),
-                    max_value: Some(200.5),
-                    min_value: Some(-1.25),
-                    transform_data_type: Some(7),
-                    transform_scale: Some(0.125),
-                    transform_offset: None,
-                    transform_negate: false,
-                    driver_config: json!({"register":[5,6]}),
-                }],
-            }],
+            records: vec![sample_action()],
             total: u64::MAX,
             pages: 1,
             page: 1,
@@ -164,7 +355,7 @@ mod tests {
         assert!(input["properties"]["deviceId"].is_null());
         assert_eq!(output["additionalProperties"], false);
         assert_eq!(
-            output["$defs"]["ActionPageParameter"]["additionalProperties"],
+            output["$defs"]["ActionParameter"]["additionalProperties"],
             false
         );
         assert_eq!(output["properties"]["total"]["type"], "string");

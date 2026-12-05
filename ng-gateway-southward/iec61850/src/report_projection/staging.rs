@@ -4,6 +4,7 @@ use super::{
     config_error, error, FieldKind, FieldTarget, Material, ReportProjection, StagedFields,
     StagedPoint,
 };
+use crate::model::Point;
 use ng_gateway_models::{
     sample::{RawQuality, SourceQuality},
     value::{data_type::DataType, NGValue},
@@ -280,11 +281,7 @@ pub(super) fn report_capacity() -> DriverError {
 
 impl FieldTarget {
     /// Bound the native-to-logical factory before it allocates any variable data.
-    pub(super) fn working_bytes(
-        &self,
-        point: &crate::model::Point,
-        data: &Data<'_>,
-    ) -> DriverResult<usize> {
+    pub(super) fn working_bytes(&self, point: &Point, data: &Data<'_>) -> DriverResult<usize> {
         match self.kind {
             FieldKind::Value => match data {
                 Data::VisibleString(value) | Data::MmsString(value) => {
@@ -338,10 +335,14 @@ fn report_binary_working_bytes(length: usize) -> DriverResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report_projection::PointTarget;
     use ng_gateway_sdk::admission::ByteBudget;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+    use std::{
+        error::Error as StdError,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
     };
 
     /// Configuration descriptors are outside the report's variable staging scope.
@@ -349,7 +350,7 @@ mod tests {
         ReportProjection {
             member_shapes: Vec::new(),
             by_member: Vec::new(),
-            points: vec![super::super::PointTarget {
+            points: vec![PointTarget {
                 point_index: 0,
                 quality_required: false,
                 time_required: false,
@@ -381,7 +382,7 @@ mod tests {
     /// Replacement needs simultaneous old and new credit, not merely the net delta.
     #[test]
     fn denied_and_failed_field_factories_preserve_old_value_and_exact_credit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))

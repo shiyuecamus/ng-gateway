@@ -10,7 +10,9 @@ use ng_engineering_iec61850::{
 use ng_gateway_sdk::{
     engineering::{
         declarations::{Edition, StandardPart},
-        namespaces::{MappingPrimitive, NamespaceBasis, NamespaceRules, PresenceRules},
+        namespaces::{
+            MappingPrimitive, NamespaceBasis, NamespaceRules, NamespaceService, PresenceRules,
+        },
         AssetDigest, Compilation, CompilationOutput, CompilationValue, CompileContext, Compiled,
         DeclarationSource, NsdRole, Originals, Provenance, ReadContext,
     },
@@ -18,15 +20,16 @@ use ng_gateway_sdk::{
 };
 use ng_proto_iec61850::{
     engineering::GooseSecurity,
+    error::ProtocolError,
     nsd::{
         namespace::Rules,
         presence::RuleSet,
-        qualification::DeviceInput,
+        qualification::{DeviceInput, QualificationError},
         set::{Limits, MappingPrimitive as Primitive, NamespaceSet, ServiceBinding},
-        Document,
+        Document, Error as NsdError,
     },
 };
-use std::{mem::size_of, sync::Arc, time::Instant};
+use std::{iter, mem::size_of, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 /// No serialized member/type/qualification booleans enter this source preparation operation.
@@ -62,7 +65,7 @@ impl PreparedSource {
             .value::<Catalog>()
             .ok_or_else(|| config_error("foreign retained source catalogue"))?;
         let reference = source.view()?.reference;
-        for digest in std::iter::once(reference.declaration.digest)
+        for digest in iter::once(reference.declaration.digest)
             .chain(self._originals.iter().map(|original| original.digest))
         {
             let actual = originals.read(digest, read.clone()).await?;
@@ -315,8 +318,7 @@ impl Compilation for Job {
             + size_of::<Job>()
             + originals.capacity() * size_of::<Original>()
             + basis.data.capacity() * size_of::<AssetDigest>()
-            + basis.services.capacity()
-                * size_of::<ng_gateway_sdk::engineering::namespaces::NamespaceService>()
+            + basis.services.capacity() * size_of::<NamespaceService>()
             + basis
                 .services
                 .iter()
@@ -381,11 +383,7 @@ impl Compilation for Job {
             max_depth: bounds.max_depth,
             ..Limits::default()
         };
-        let mut checkpoint = || {
-            context
-                .check()
-                .map_err(|_| ng_proto_iec61850::nsd::Error::Cancelled)
-        };
+        let mut checkpoint = || context.check().map_err(|_| NsdError::Cancelled);
         let set = NamespaceSet::resolve(data.iter().copied(), services, limits, &mut checkpoint)
             .map_err(|error| {
                 context
@@ -426,20 +424,15 @@ impl Compilation for Job {
             )
             .map_err(|error| {
                 context.check().err().unwrap_or_else(|| match error {
-                    ng_proto_iec61850::nsd::qualification::QualificationError::Namespace(error) => {
-                        namespace_error(error)
-                    }
-                    ng_proto_iec61850::nsd::qualification::QualificationError::Model(error) => {
-                        match error {
-                            ng_proto_iec61850::error::ProtocolError::LimitExceeded { .. }
-                            | ng_proto_iec61850::error::ProtocolError::AllocationFailed => {
-                                DriverError::ResourceExhausted {
-                                    resource: error.to_string(),
-                                }
+                    QualificationError::Namespace(error) => namespace_error(error),
+                    QualificationError::Model(error) => match error {
+                        ProtocolError::LimitExceeded { .. } | ProtocolError::AllocationFailed => {
+                            DriverError::ResourceExhausted {
+                                resource: error.to_string(),
                             }
-                            _ => config_error(error.to_string()),
                         }
-                    }
+                        _ => config_error(error.to_string()),
+                    },
                 })
             })?;
         if result.conflict() {
@@ -547,9 +540,9 @@ fn validate_basis(request: &Request) -> DriverResult<()> {
     }
     Ok(())
 }
-fn namespace_error(error: ng_proto_iec61850::nsd::Error) -> DriverError {
+fn namespace_error(error: NsdError) -> DriverError {
     match error {
-        ng_proto_iec61850::nsd::Error::Capacity { .. } => DriverError::ResourceExhausted {
+        NsdError::Capacity { .. } => DriverError::ResourceExhausted {
             resource: error.to_string(),
         },
         _ => config_error(error.to_string()),

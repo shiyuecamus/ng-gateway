@@ -7,17 +7,29 @@
 //! - Real-time data processing capabilities
 //! - Comprehensive monitoring and diagnostics
 
+use allocation::Shared as AllocationShared;
+use log_control::{LogControlRuntime, SinkRegistration};
+use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
+use oneshot::Sender;
+use serde_json::Value;
 pub mod persistence;
+
+mod forwarding;
 
 use self::persistence::GatewayPersistence;
 use crate::{
+    artifacts::BuiltinArtifacts,
+    auth::AuthenticationService,
+    capability::CapabilityOwner,
     collector::NGCollector,
     configuration::{
         ChannelOperationGates, ConfigurationCoordinator, ConfigurationCoordinatorParams,
     },
     control::ControlCoordinator,
     control_runtime::{ControlPersistence, ControlRuntime},
-    engineering::service::EngineeringService,
+    engineering::{publication::PublicationService, service::EngineeringService},
+    gateway::forwarding::Forwarder,
+    network::service::NetworkService,
     northward::{
         actor::AppActor,
         bus::{processor::QueueCutover, NorthwardEventEnvelope, NorthwardEventsBus},
@@ -25,12 +37,14 @@ use crate::{
         loader::NorthwardLoader,
         manager::NGNorthwardManager,
     },
+    quota_recovery,
+    revocation::Revocations,
     southward::{
         bus::SouthwardDataBus, index::RuntimeIndex, loader::SouthwardLoader, NGSouthwardManager,
     },
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::{
     log::control::{self as log_control, LogOverrideChangeSink},
@@ -40,7 +54,7 @@ use ng_gateway_common::{
     },
 };
 use ng_gateway_domain::{
-    authentication::AuthenticationAuthority,
+    authentication::{AuthenticatedPrincipal, AuthenticationAuthority},
     core::metrics::{
         AppActorState, ChannelStatsSnapshot, DeviceStatsSnapshot, GatewayStatusSnapshot,
         NorthwardAppStatsSnapshot,
@@ -49,12 +63,17 @@ use ng_gateway_domain::{
         action::{NewAction, UpdateAction},
         app::{ChangeAppStatus, NewApp, UpdateApp},
         app_sub::{AppSubUpdate, NewAppSub},
-        channel::{ChangeChannelStatus, NewChannel, UpdateChannel},
+        channel::{ChangeChannelStatus, ChannelCreation, UpdateChannel},
         configuration::ConfigurationChange,
-        control::ControlOperation,
-        control_request::{ControlCaller, ControlOperationDetails, ControlRequest, ControlValue},
+        control::{ControlAuthority, ControlCapacity, ControlOperation, ControlRouteBinding},
+        control_request::{
+            CancelControlRequest, ControlCaller, ControlOperationDetails, ControlRequest,
+            ControlServiceStatus, ControlValue, CreateControlAuthority, ProposeControlRoute,
+            ReconcileControlRequest, VerifyControlAuthority,
+        },
         device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
         import::ImportedDevicePoints,
+        native_artifact::{DriverProbeInfo, NorthwardProbeInfo},
         point::{NewPoint, UpdatePoint},
         resource_quota::{
             app_configuration::{AppConfigurationQuotaPatch, AppConfigurationQuotaSnapshot},
@@ -133,17 +152,24 @@ use ng_gateway_domain::{
         common::{OsArch, OsType, SourceType},
         core::GatewayState,
     },
-    error::{init::InitContextError, NGError, NGResult},
-    lifecycle::StartupContext,
+    error::{
+        init::InitContextError,
+        lifecycle::{GatewayShutdownFailure, ShutdownComponent, ShutdownStageFailure},
+        NGError, NGResult,
+    },
+    lifecycle::{tasks::ProcessTasks, StartupContext},
     ports::{
-        app::AppReferenceReader,
+        capability::Capabilities,
         control_operations::ControlOperations,
         driver_registration::{DriverArtifactReader, DriverInstallation, DriverRegistrationStore},
+        engineering::Engineering,
+        engineering_publication::EngineeringPublication,
         logging::LogOverrideScope,
         metrics::MetricsSource,
         monitor::MonitorSnapshots,
         network::{NetworkManagement, NetworkStart, NetworkStarter},
         plugin_read::PluginArtifactReader,
+        quota_journal::QuotaChanges,
         runtime_quotas::{QuotaApplyContext, QuotaPublicationGrant, RuntimeQuotas},
     },
     settings::{
@@ -154,16 +180,24 @@ use ng_gateway_domain::{
     ActionRuntimeCmd, AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DeviceRuntimeCmd,
     DriverRuntimeCmd, NorthwardManager, PluginRuntimeCmd, PointRuntimeCmd, SouthwardManager,
 };
-use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
+use ng_gateway_models::{
+    artifact_platform::{BinaryArch, BinaryOsType},
+    control::binding::PhysicalAuthorityId,
+    lifecycle::{BusinessReadiness, DeliveryDrain, ForwardingWatermark, StartupStage, TaskRole},
+};
 use ng_gateway_repository::{
     control_operation::SqliteControlHistoryReader, resource_alarm::SqliteQuotaAlarms,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
-    allocation::{self, BackingOwner},
+    allocation::{self, BackingOwner, Shared as NgGatewayRuntimeAllocationShared},
+    cpu::CpuPool,
+    execution::{ProcessMemory, RuntimeContext},
+    supervision::TaskTicket,
 };
 use ng_gateway_sdk::{
     control_operation::ControlReceipt,
+    engineering::Originals,
     error::{DriverError, NorthwardError},
     northward::{
         model::{
@@ -173,19 +207,24 @@ use ng_gateway_sdk::{
         types::TargetType,
         NorthwardData, NorthwardEvent,
     },
+    revocation::Authority,
     southward::types::Status,
 };
 use serde::Deserialize;
 use std::{
+    alloc::Layout,
     collections::HashMap,
+    future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     path::Path,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Mutex as SyncMutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use tokio::{
     fs,
-    sync::{oneshot, RwLock},
-    time::timeout_at,
+    runtime::Handle,
+    sync::{oneshot, Mutex, RwLock},
+    time::{timeout_at, Instant as TimeInstant},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, instrument, warn, Instrument};
@@ -195,7 +234,7 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RpcPointWriteParameters {
     point_key: String,
-    value: serde_json::Value,
+    value: Value,
 }
 
 // --- Type aliases to reduce type complexity and improve readability ---
@@ -210,6 +249,7 @@ type SharedEventsReceiver = Shared<Option<EventsReceiver>>;
 /// - This is best-effort and MUST be non-blocking.
 /// - It closes the semantics loop for "lease expiry" (cleanup loop) without requiring web handlers.
 struct CdyLibLogOverrideSink {
+    logging: Arc<LogControlRuntime>,
     driver_loader: SouthwardLoader,
     index: Arc<RuntimeIndex>,
     plugin_loader: Arc<NorthwardLoader>,
@@ -225,10 +265,7 @@ impl LogOverrideChangeSink for CdyLibLogOverrideSink {
         // - Then rely on host-side per-channel filtering (via `channel_id` spans) to decide what is shown.
         //
         // This avoids "last writer wins" bugs when multiple channels share the same driver library.
-        let Some(rt) = log_control::global() else {
-            return;
-        };
-        let overrides = rt.overrides();
+        let overrides = self.logging.overrides();
 
         match scope {
             LogOverrideScope::Global => {
@@ -321,18 +358,28 @@ impl LogOverrideChangeSink for CdyLibLogOverrideSink {
     }
 }
 
+/// Process-owned execution and observability resources transferred during application composition.
+pub struct GatewayResources<'a> {
+    pub execution: RuntimeContext,
+    pub cpu: Arc<CpuPool>,
+    pub supervised: ProcessTasks,
+    pub memory: &'a ProcessMemory,
+    pub logging: Arc<LogControlRuntime>,
+}
+
 /// Next-generation gateway implementation with high-performance architecture
 pub struct NGGateway {
+    logging: Arc<LogControlRuntime>,
     /// One persisted revocation authority survives native connector replacement.
-    revocations: Arc<crate::revocation::Revocations>,
+    revocations: Arc<Revocations>,
     /// One authority serves all transports and is initialized before native control owners.
-    authentication: Arc<crate::auth::AuthenticationService>,
+    authentication: Arc<AuthenticationService>,
     /// Owns every offline schema job, source catalog and immutable model lease.
     engineering: Arc<EngineeringService>,
-    capabilities: Arc<crate::capability::CapabilityOwner>,
-    engineering_publication: Arc<crate::engineering::publication::PublicationService>,
+    capabilities: Arc<CapabilityOwner>,
+    engineering_publication: Arc<PublicationService>,
     /// Component tasks outlive HTTP workers and bind to this process runtime.
-    host_runtime: tokio::runtime::Handle,
+    host_runtime: Handle,
     /// Native network work is admitted on the original process data domain.
     network_budget: ByteBudget,
     driver_artifacts: Arc<dyn DriverArtifactReader>,
@@ -340,18 +387,17 @@ pub struct NGGateway {
     /// Original startup source for scoped policy drift observations.
     quota_settings: Settings,
     quota_alarms: Arc<SqliteQuotaAlarms>,
-    quota_changes: ng_gateway_domain::ports::quota_journal::QuotaChanges,
-    native_images: Arc<ng_gateway_native::plugin_identity::resident::NativeImageRegistry>,
+    quota_changes: QuotaChanges,
+    native_images: Arc<NativeImageRegistry>,
     configuration: Arc<ConfigurationCoordinator>,
     app_configuration: Arc<AppConfigurationOwner>,
     /// Durable plugin usage from the same application pool as configuration.
-    app_references: Arc<dyn AppReferenceReader>,
     /// Persisted image identities for this installation's registration owner.
     plugin_artifacts: Arc<dyn PluginArtifactReader>,
     control: Arc<ControlRuntime>,
     control_history: Arc<SqliteControlHistoryReader>,
     /// The process startup retains the exact Web quota owner after listener activation.
-    http_ingress: OnceLock<allocation::Shared<dyn HttpIngressQuotaSource>>,
+    http_ingress: OnceLock<AllocationShared<dyn HttpIngressQuotaSource>>,
     websocket_admission: OnceLock<Arc<dyn WebSocketQuotaSource>>,
     web_ui_preparation: OnceLock<Arc<dyn WebUiQuotaSource>>,
     web_tls: OnceLock<Arc<dyn WebTlsQuotaSource>>,
@@ -381,7 +427,7 @@ pub struct NGGateway {
     /// Gateway state management
     state: Arc<RwLock<GatewayState>>,
     /// The lock serializes stop; the value preserves any unconfirmed cleanup evidence.
-    retirement: tokio::sync::Mutex<GatewayRetirement>,
+    retirement: Mutex<GatewayRetirement>,
 
     /// Data batch channel (bounded, single consumer)
     southward_data_bus: Arc<SouthwardDataBus>,
@@ -396,9 +442,11 @@ pub struct NGGateway {
     start_time: Option<DateTime<Utc>>,
 
     /// Forwarding task handle for graceful shutdown
-    forwarding_tasks: Arc<RwLock<Vec<tokio::task::JoinHandle<()>>>>,
+    forwarding: Forwarder,
+    supervised: ProcessTasks,
+    log_sink: SyncMutex<Option<SinkRegistration>>,
     /// Northward events task handle for graceful shutdown
-    northward_events_tasks: Arc<RwLock<Vec<tokio::task::JoinHandle<()>>>>,
+    northward_events_task: Mutex<Option<TaskTicket<NGError>>>,
     /// Cancellation token for tasks
     shutdown_token: CancellationToken,
 }
@@ -416,8 +464,16 @@ impl NGGateway {
     pub async fn prepare(
         settings: &Settings,
         persistence: GatewayPersistence,
-        execution: ng_gateway_runtime::execution::RuntimeContext,
+        startup: &StartupContext,
+        resources: GatewayResources<'_>,
     ) -> NGResult<Arc<Self>, InitContextError> {
+        let GatewayResources {
+            execution,
+            cpu,
+            supervised,
+            memory,
+            logging,
+        } = resources;
         info!("Initializing NGGateway with enhanced architecture");
 
         execution
@@ -429,11 +485,13 @@ impl NGGateway {
         let host_runtime = execution.handle().clone();
         let original_runtime = execution.allocation_budget().clone();
 
-        let authentication = crate::auth::AuthenticationService::new(
+        let authentication = AuthenticationService::new(
             persistence.authentication,
             settings,
             host_runtime.clone(),
             original_runtime.clone(),
+            cpu,
+            startup.deadline,
         )
         .await
         .map_err(|cause| InitContextError::Component {
@@ -445,8 +503,7 @@ impl NGGateway {
             persistence.engineering_assets,
             persistence.engineering_capture,
             host_runtime.clone(),
-            Arc::clone(&authentication)
-                as Arc<dyn ng_gateway_domain::authentication::AuthenticationAuthority>,
+            Arc::clone(&authentication) as Arc<dyn AuthenticationAuthority>,
             original_runtime.clone(),
         )
         .await
@@ -487,16 +544,16 @@ impl NGGateway {
             )?,
         );
 
-        let native_images =
-            ng_gateway_native::plugin_identity::resident::NativeImageRegistry::process(
-                (&settings.general.native_libraries).into(),
-                &original_runtime,
-                execution.worker_threads().get(),
-            )
-            .map_err(|cause| InitContextError::Component {
-                stage: "gateway preparation",
-                cause: Box::new(cause),
-            })?;
+        let native_images = NativeImageRegistry::process(
+            (&settings.general.native_libraries).into(),
+            &original_runtime,
+            (&settings.general.runtime).into(),
+            settings.paths(),
+        )
+        .map_err(|cause| InitContextError::Component {
+            stage: "gateway preparation",
+            cause: Box::new(cause),
+        })?;
         // Initialize driver system
         // Recover old intentions before artifact refresh can inspect their physical claims.
         let coordinator = ControlCoordinator::new(
@@ -511,10 +568,8 @@ impl NGGateway {
         // One startup receipt covers recovery and builtin synchronization. Returned
         // recovery errors retain it; successful synchronization logs before it retires.
         let artifact_receiving =
-            ng_gateway_runtime::allocation::Shared::try_new(&original_runtime, || {
-                ng_gateway_runtime::admission::DataLease::from(
-                    ng_gateway_runtime::admission::ByteLease::new(original_runtime.clone()),
-                )
+            NgGatewayRuntimeAllocationShared::try_new(&original_runtime, || {
+                DataLease::from(ByteLease::new(original_runtime.clone()))
             })
             .map_err(|_| InitContextError::Component {
                 stage: "builtin fingerprint data admission",
@@ -528,7 +583,7 @@ impl NGGateway {
                 stage: "gateway preparation",
                 cause: Box::new(BackingOwner::new(cause, artifact_receiving.clone())),
             })?;
-        if let Err(error) = crate::artifacts::BuiltinArtifacts::sync(
+        if let Err(error) = BuiltinArtifacts::sync(
             persistence.builtin_artifacts.as_ref(),
             Arc::clone(&native_images),
             coordinator.capacity(),
@@ -548,6 +603,7 @@ impl NGGateway {
             Arc::clone(&southward_registry),
             Arc::clone(&native_images),
             host_runtime.clone(),
+            Arc::clone(&logging),
         );
 
         let drivers = persistence
@@ -579,7 +635,7 @@ impl NGGateway {
         // Initialize southward manager (owns snapshot GC config).
         // Use Arc to avoid repeated multi-Arc clones for hot-reloadable settings.
         let southward_cfg = Arc::new(settings.general.southward.clone());
-        let revocations = crate::revocation::Revocations::new(
+        let revocations = Revocations::new(
             persistence.revocations,
             settings.general.revocation.clone(),
             host_runtime.clone(),
@@ -594,9 +650,9 @@ impl NGGateway {
                 southward_registry,
                 Arc::clone(&metrics_hub),
                 Arc::clone(&southward_cfg),
-                Arc::clone(&revocations) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
-                Arc::clone(&engineering) as Arc<dyn ng_gateway_sdk::engineering::Originals>,
-                original_runtime.clone(),
+                Arc::clone(&revocations) as Arc<dyn Authority>,
+                Arc::clone(&engineering) as Arc<dyn Originals>,
+                memory.clone(),
                 host_runtime.clone(),
             )
             .map_err(|cause| InitContextError::Component {
@@ -611,6 +667,7 @@ impl NGGateway {
             Arc::clone(&northward_registry),
             Arc::clone(&native_images),
             host_runtime.clone(),
+            Arc::clone(&logging),
         ));
 
         let plugin_artifacts = persistence.plugin_artifacts;
@@ -645,12 +702,11 @@ impl NGGateway {
             cause: Box::new(cause),
         })?;
 
-        let capabilities = crate::capability::CapabilityOwner::new(
+        let capabilities = CapabilityOwner::new(
             host_runtime.clone(),
             Arc::clone(&southward_manager),
             Arc::clone(&northward_manager),
-            Arc::clone(&authentication)
-                as Arc<dyn ng_gateway_domain::authentication::AuthenticationAuthority>,
+            Arc::clone(&authentication) as Arc<dyn AuthenticationAuthority>,
             settings.general.capabilities,
             Duration::from_millis(settings.web.json_body_timeout_ms),
         )
@@ -680,9 +736,7 @@ impl NGGateway {
             settings: Arc::clone(&southward_cfg),
             engineering: Some(Arc::clone(&engineering)),
             publication_limits: (&settings.general.engineering).into(),
-            control_capacity: ng_gateway_domain::domain::control::ControlCapacity::from(
-                &settings.general.control,
-            ),
+            control_capacity: ControlCapacity::from(&settings.general.control),
             host_runtime: host_runtime.clone(),
             original: original_runtime.clone(),
         })
@@ -692,17 +746,15 @@ impl NGGateway {
         })?;
         let control_authentication = Arc::clone(&authentication);
         engineering
-            .bind_capabilities(Arc::clone(&capabilities)
-                as Arc<dyn ng_gateway_domain::ports::capability::Capabilities>)
+            .bind_capabilities(Arc::clone(&capabilities) as Arc<dyn Capabilities>)
             .map_err(|cause| InitContextError::Component {
                 stage: "gateway preparation",
                 cause: Box::new(cause),
             })?;
-        let engineering_publication = crate::engineering::publication::PublicationService::new(
+        let engineering_publication = PublicationService::new(
             Arc::clone(&engineering),
             Arc::clone(&configuration),
-            Arc::clone(&authentication)
-                as Arc<dyn ng_gateway_domain::authentication::AuthenticationAuthority>,
+            Arc::clone(&authentication) as Arc<dyn AuthenticationAuthority>,
         );
         let control = ControlRuntime::new(
             control_authentication,
@@ -749,9 +801,9 @@ impl NGGateway {
             quota_alarms: persistence.quota_alarms,
             quota_changes: persistence.quota_changes,
             native_images,
+            logging,
             configuration,
             app_configuration,
-            app_references: persistence.app_references,
             plugin_artifacts,
             control,
             control_history: persistence.control_history,
@@ -767,13 +819,15 @@ impl NGGateway {
             southward_manager: Arc::clone(&southward_manager),
             collector,
             state: Arc::new(RwLock::new(GatewayState::Uninitialized)),
-            retirement: tokio::sync::Mutex::new(GatewayRetirement::default()),
+            retirement: Mutex::new(GatewayRetirement::default()),
             southward_data_bus: Arc::clone(&southward_data_bus),
             northward_events_bus: Arc::clone(&northward_events_bus),
             northward_events_rx: Arc::new(RwLock::new(Some(northward_events_rx))),
             start_time: Some(Utc::now()),
-            forwarding_tasks: Arc::new(RwLock::new(Vec::new())),
-            northward_events_tasks: Arc::new(RwLock::new(Vec::new())),
+            log_sink: SyncMutex::new(None),
+            forwarding: Forwarder::new(),
+            supervised,
+            northward_events_task: Mutex::new(None),
             shutdown_token,
         });
 
@@ -784,8 +838,8 @@ impl NGGateway {
     /// Bind the receiving quota owners prepared by the installed Web server.
     pub fn bind_http_quotas(
         &self,
-        ingress: Option<allocation::Shared<dyn HttpIngressQuotaSource>>,
-        management: Option<allocation::Shared<dyn QuotaManagementSource>>,
+        ingress: Option<AllocationShared<dyn HttpIngressQuotaSource>>,
+        management: Option<AllocationShared<dyn QuotaManagementSource>>,
     ) -> NGResult<()> {
         if let Some(source) = ingress {
             self.http_ingress.set(source).map_err(|_| {
@@ -803,46 +857,37 @@ impl NGGateway {
 
 impl NetworkStarter for NGGateway {
     fn start_network(&self, input: NetworkStart<'_>) -> NGResult<Arc<dyn NetworkManagement>> {
-        let service = self
-            .host_runtime
-            .block_on(crate::network::service::NetworkService::new(
-                self.network_budget.clone(),
-                input.startup,
-                input.probe,
-                input.status,
-                input.services,
-                input.bus,
-            ))?;
+        let service = self.host_runtime.block_on(NetworkService::new(
+            self.network_budget.clone(),
+            input.startup,
+            input.probe,
+            input.status,
+            input.services,
+            input.bus,
+        ))?;
         Ok(Arc::new(service))
     }
 }
 
 impl NGGateway {
     /// Registered observations share host authorization, admission and lifecycle ownership.
-    pub fn capabilities(&self) -> Arc<dyn ng_gateway_domain::ports::capability::Capabilities> {
-        Arc::clone(&self.capabilities)
-            as Arc<dyn ng_gateway_domain::ports::capability::Capabilities>
+    pub fn capabilities(&self) -> Arc<dyn Capabilities> {
+        Arc::clone(&self.capabilities) as Arc<dyn Capabilities>
     }
 
     /// Reviewed source publication uses the sole desired/activation authority.
-    pub fn engineering_publication(
-        &self,
-    ) -> Arc<dyn ng_gateway_domain::ports::engineering_publication::EngineeringPublication> {
-        Arc::clone(&self.engineering_publication)
-            as Arc<dyn ng_gateway_domain::ports::engineering_publication::EngineeringPublication>
+    pub fn engineering_publication(&self) -> Arc<dyn EngineeringPublication> {
+        Arc::clone(&self.engineering_publication) as Arc<dyn EngineeringPublication>
     }
 
     /// Offline engineering has its own resource/lifetime owner and needs no live driver.
-    pub fn engineering(&self) -> Arc<dyn ng_gateway_domain::ports::engineering::Engineering> {
-        Arc::clone(&self.engineering) as Arc<dyn ng_gateway_domain::ports::engineering::Engineering>
+    pub fn engineering(&self) -> Arc<dyn Engineering> {
+        Arc::clone(&self.engineering) as Arc<dyn Engineering>
     }
 
     /// Shared host authority; transports cannot construct independent authorization caches.
-    pub fn authentication(
-        &self,
-    ) -> Arc<dyn ng_gateway_domain::authentication::AuthenticationAuthority> {
-        Arc::clone(&self.authentication)
-            as Arc<dyn ng_gateway_domain::authentication::AuthenticationAuthority>
+    pub fn authentication(&self) -> Arc<dyn AuthenticationAuthority> {
+        Arc::clone(&self.authentication) as Arc<dyn AuthenticationAuthority>
     }
 
     /// Activate only after the application retains this exact owner.
@@ -873,16 +918,22 @@ impl NGGateway {
         // lease/override changes (including expiry) => `ng_driver_set_max_level` / `ng_plugin_set_max_level`.
         //
         // Best-effort: install once and align all loaded libs to current effective global level.
-        if let Some(rt) = log_control::global() {
-            let installed = log_control::set_change_sink(Arc::new(CdyLibLogOverrideSink {
-                driver_loader: self.southward_loader.clone(),
-                index: self.southward_manager.runtime_index(),
-                plugin_loader: Arc::clone(&self.northward_loader),
-                northward_manager: Arc::clone(&self.northward_manager),
-            }));
-            if !installed {
-                warn!("Log override change sink already installed; skipping");
-            }
+        {
+            let rt = &self.logging;
+            let sink = SinkRegistration::install(
+                rt.overrides(),
+                Arc::new(CdyLibLogOverrideSink {
+                    logging: Arc::clone(rt),
+                    driver_loader: self.southward_loader.clone(),
+                    index: self.southward_manager.runtime_index(),
+                    plugin_loader: Arc::clone(&self.northward_loader),
+                    northward_manager: Arc::clone(&self.northward_manager),
+                }),
+            )?;
+            *self
+                .log_sink
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)? = Some(sink);
             let desired: u8 = rt.overrides().effective_global_level().into();
             let _ = self.southward_loader.set_max_level_all(desired);
             let _ = self.northward_loader.set_max_level_all(desired);
@@ -891,7 +942,14 @@ impl NGGateway {
         context.check()?;
         self.collector.start().await?;
         context.check()?;
-        self.setup_data_forwarding().await?;
+        self.forwarding
+            .start(
+                &self.supervised,
+                Arc::clone(&self.northward_manager),
+                Arc::clone(&self.southward_manager),
+                Arc::clone(&self.southward_data_bus),
+            )
+            .await?;
         context.check()?;
         self.start_northward_event_processor().await?;
         context.check()?;
@@ -921,7 +979,7 @@ impl NGGateway {
         let result =
             match scope {
                 GlobalQuotaResource::ExtensionStore => {
-                    crate::quota_recovery::reconcile::<ExtensionStoreQuotaPatch>(
+                    quota_recovery::reconcile::<ExtensionStoreQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -939,7 +997,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::NorthwardEvents => {
-                    crate::quota_recovery::reconcile::<NorthwardEventsQuotaPatch>(
+                    quota_recovery::reconcile::<NorthwardEventsQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -957,7 +1015,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::NorthwardEventQueue => {
-                    crate::quota_recovery::reconcile::<NorthwardEventQueueQuotaPatch>(
+                    quota_recovery::reconcile::<NorthwardEventQueueQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -977,7 +1035,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::NorthwardAppConfiguration => {
-                    crate::quota_recovery::reconcile::<AppConfigurationQuotaPatch>(
+                    quota_recovery::reconcile::<AppConfigurationQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -995,7 +1053,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::SouthwardRetainedState => {
-                    crate::quota_recovery::reconcile::<SouthwardRetainedStateQuotaPatch>(
+                    quota_recovery::reconcile::<SouthwardRetainedStateQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1013,7 +1071,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::SouthwardConfiguration => {
-                    crate::quota_recovery::reconcile::<SouthwardConfigurationQuotaPatch>(
+                    quota_recovery::reconcile::<SouthwardConfigurationQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1031,7 +1089,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::SouthwardMaterials => {
-                    crate::quota_recovery::reconcile::<SouthwardMaterialQuotaPatch>(
+                    quota_recovery::reconcile::<SouthwardMaterialQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1049,7 +1107,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EthernetCapture => {
-                    crate::quota_recovery::reconcile::<EthernetCaptureQuotaPatch>(
+                    quota_recovery::reconcile::<EthernetCaptureQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1067,7 +1125,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::ControlAdmission => {
-                    crate::quota_recovery::reconcile::<ControlAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<ControlAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1085,7 +1143,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::NativeLibraries => {
-                    crate::quota_recovery::reconcile::<NativeLibraryQuotaPatch>(
+                    quota_recovery::reconcile::<NativeLibraryQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1103,7 +1161,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringAdmission => {
-                    crate::quota_recovery::reconcile::<EngineeringAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1121,7 +1179,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringAssets => {
-                    crate::quota_recovery::reconcile::<EngineeringAssetQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringAssetQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1140,7 +1198,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringBrowse => {
-                    crate::quota_recovery::reconcile::<EngineeringBrowseQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringBrowseQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1160,7 +1218,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringComparison => {
-                    crate::quota_recovery::reconcile::<EngineeringComparisonQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringComparisonQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1177,7 +1235,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringMapping => {
-                    crate::quota_recovery::reconcile::<EngineeringMappingQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringMappingQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1197,7 +1255,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringPublication => {
-                    crate::quota_recovery::reconcile::<EngineeringPublicationQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringPublicationQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1215,7 +1273,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringSource => {
-                    crate::quota_recovery::reconcile::<EngineeringSourceQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringSourceQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1235,7 +1293,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::EngineeringValidator => {
-                    crate::quota_recovery::reconcile::<EngineeringValidatorQuotaPatch>(
+                    quota_recovery::reconcile::<EngineeringValidatorQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1253,7 +1311,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::AuthAdmission => {
-                    crate::quota_recovery::reconcile::<AuthAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<AuthAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1271,7 +1329,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::LoginAdmission => {
-                    crate::quota_recovery::reconcile::<LoginAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<LoginAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1289,7 +1347,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::SessionAdmission => {
-                    crate::quota_recovery::reconcile::<SessionAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<SessionAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1307,7 +1365,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::AuthorizationPolicy => {
-                    crate::quota_recovery::reconcile::<AuthorizationPolicyQuotaPatch>(
+                    quota_recovery::reconcile::<AuthorizationPolicyQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1325,7 +1383,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::HttpIngress => {
-                    crate::quota_recovery::reconcile::<HttpIngressQuotaPatch>(
+                    quota_recovery::reconcile::<HttpIngressQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1343,7 +1401,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebSocketAdmission => {
-                    crate::quota_recovery::reconcile::<WebSocketAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<WebSocketAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1361,7 +1419,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebSocketTraffic => {
-                    crate::quota_recovery::reconcile::<WebSocketTrafficQuotaPatch>(
+                    quota_recovery::reconcile::<WebSocketTrafficQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1379,7 +1437,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebUiPreparation => {
-                    crate::quota_recovery::reconcile::<WebUiPreparationQuotaPatch>(
+                    quota_recovery::reconcile::<WebUiPreparationQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1397,7 +1455,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebUiResponse => {
-                    crate::quota_recovery::reconcile::<WebUiResponseQuotaPatch>(
+                    quota_recovery::reconcile::<WebUiResponseQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1415,7 +1473,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebTlsPem => {
-                    crate::quota_recovery::reconcile::<WebTlsPemQuotaPatch>(
+                    quota_recovery::reconcile::<WebTlsPemQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1433,7 +1491,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebTlsWork => {
-                    crate::quota_recovery::reconcile::<WebTlsWorkQuotaPatch>(
+                    quota_recovery::reconcile::<WebTlsWorkQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1451,7 +1509,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebTemplateTransport => {
-                    crate::quota_recovery::reconcile::<WebTemplateTransportQuotaPatch>(
+                    quota_recovery::reconcile::<WebTemplateTransportQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1469,7 +1527,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::CapabilityAdmission => {
-                    crate::quota_recovery::reconcile::<CapabilityAdmissionQuotaPatch>(
+                    quota_recovery::reconcile::<CapabilityAdmissionQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1487,7 +1545,7 @@ impl NGGateway {
                     .await
                 }
                 GlobalQuotaResource::WebTemplateWorkbook => {
-                    crate::quota_recovery::reconcile::<WebTemplateWorkbookQuotaPatch>(
+                    quota_recovery::reconcile::<WebTemplateWorkbookQuotaPatch>(
                         &self.quota_changes,
                         &self.quota_settings,
                         budget,
@@ -1510,91 +1568,154 @@ impl NGGateway {
         }
     }
 
+    /// Use the same control and configuration authorities consulted by real operations.
+    pub fn business_readiness(&self) -> BusinessReadiness {
+        let field = self.metrics_hub.snapshot_southward_manager();
+        BusinessReadiness {
+            control: self.control.coordinator.execution_available()
+                && self.authentication.control_ready(),
+            configuration: self
+                .configuration
+                .quota_snapshot()
+                .is_ok_and(|snapshot| snapshot.accepting)
+                && self.app_configuration.quota_snapshot().accepting,
+            channels: field.total_channels,
+            connected_channels: field.connected_channels,
+        }
+    }
+
+    /// Observe the forwarding owner independently of device and broker connectivity.
+    pub async fn check_forwarding(&self, until: TimeInstant) -> StdResult<()> {
+        self.forwarding.check_responsive(until).await
+    }
+
+    /// Observe issued delivery outcomes after the northward retirement pass.
+    pub fn delivery_drain(&self) -> Option<DeliveryDrain> {
+        self.northward_manager.delivery_drain()
+    }
+
+    /// Read the final local watermark only after this gateway confirmed full retirement.
+    pub async fn forwarding_watermark(&self) -> Option<ForwardingWatermark> {
+        if *self.state.read().await != GatewayState::Stopped {
+            return None;
+        }
+        self.forwarding.watermark().await
+    }
+
     /// Drain under the original process shutdown deadline; never renew it.
     #[instrument(name = "gateway-stop", skip_all)]
-    pub async fn stop(&self, requested: tokio::time::Instant) -> NGResult<()> {
+    pub async fn stop(&self, requested: TimeInstant) -> NGResult<()> {
         let mut retirement = self.retirement.lock().await;
         if *self.state.read().await == GatewayState::Stopped {
             return Ok(());
         }
         let deadline = *retirement.deadline.get_or_insert(requested);
         *self.state.write().await = GatewayState::Stopping;
+        if let Some(task) = self.northward_events_task.lock().await.as_ref() {
+            task.expect_stop();
+        }
+        drop(
+            self.log_sink
+                .lock()
+                .map_err(|_| NGError::ServiceUnavailable)?
+                .take(),
+        );
         self.shutdown_token.cancel();
         // Continue observing actual owners on repeated waits, while old failure
         // evidence and the original deadline remain unchanged.
         retire_gateway_stage(
             &mut retirement.failures[0],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayCapabilities,
+            ShutdownComponent::GatewayCapabilities,
             deadline,
             self.capabilities.shutdown(),
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[1],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayEngineering,
+            ShutdownComponent::GatewayEngineering,
             deadline,
             self.engineering.shutdown(),
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[2],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayAuthentication,
+            ShutdownComponent::GatewayAuthentication,
             deadline,
             async { self.authentication.stop().await.map_err(NGError::from) },
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[3],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayControl,
+            ShutdownComponent::GatewayControl,
             deadline,
             self.control.coordinator.shutdown(),
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[4],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayConfiguration,
+            ShutdownComponent::GatewayConfiguration,
             deadline,
             self.configuration.shutdown(),
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[5],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayApps,
+            ShutdownComponent::GatewayApps,
             deadline,
             self.app_configuration.shutdown(),
         )
         .await;
         retire_gateway_stage(
-            &mut retirement.failures[6],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayForwarding,
-            deadline,
-            join_shutdown_tasks(&self.forwarding_tasks, deadline),
-        )
-        .await;
-        retire_gateway_stage(
             &mut retirement.failures[7],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayNorthwardEvents,
+            ShutdownComponent::GatewayNorthwardEvents,
             deadline,
-            join_shutdown_tasks(&self.northward_events_tasks, deadline),
+            async {
+                let task = self.northward_events_task.lock().await;
+                if let Some(task) = task.as_ref() {
+                    task.wait()
+                        .await
+                        .map_err(|error| NGError::StdError(Box::new(error)))?;
+                }
+                Ok(())
+            },
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[8],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayCollector,
+            ShutdownComponent::GatewayCollector,
             deadline,
             self.collector.stop(),
         )
         .await;
         retire_gateway_stage(
             &mut retirement.failures[9],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewaySouthward,
+            ShutdownComponent::GatewaySouthward,
             deadline,
-            self.southward_manager.shutdown(deadline),
+            self.southward_manager.quiesce(deadline),
         )
         .await;
         retire_gateway_stage(
+            &mut retirement.failures[6],
+            ShutdownComponent::GatewayForwarding,
+            deadline,
+            self.forwarding.finish(),
+        )
+        .await;
+        if retirement.failures[8].is_none()
+            && retirement.failures[9].is_none()
+            && retirement.failures[6].is_none()
+        {
+            retire_gateway_stage(
+                &mut retirement.failures[9],
+                ShutdownComponent::GatewaySouthward,
+                deadline,
+                async { self.southward_manager.release_quiescent_channels() },
+            )
+            .await;
+        }
+        retire_gateway_stage(
             &mut retirement.failures[10],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayRevocations,
+            ShutdownComponent::GatewayRevocations,
             deadline,
             async {
                 self.revocations
@@ -1606,17 +1727,27 @@ impl NGGateway {
         .await;
         retire_gateway_stage(
             &mut retirement.failures[11],
-            ng_gateway_domain::error::lifecycle::ShutdownComponent::GatewayNorthward,
+            ShutdownComponent::GatewayNorthward,
             deadline,
-            self.northward_manager.shutdown(),
+            self.northward_manager.shutdown(deadline),
+        )
+        .await;
+        retire_gateway_stage(
+            &mut retirement.failures[12],
+            ShutdownComponent::GatewayNativeLogs,
+            deadline,
+            async {
+                self.native_images
+                    .retire_log_producers(deadline)
+                    .await
+                    .map_err(|cause| NGError::StdError(Box::new(cause)))
+            },
         )
         .await;
         if retirement.failures.iter().any(Option::is_some) {
-            let failure = Arc::new(
-                ng_gateway_domain::error::lifecycle::GatewayShutdownFailure {
-                    failures: retirement.failures.clone(),
-                },
-            );
+            let failure = Arc::new(GatewayShutdownFailure {
+                failures: retirement.failures.clone(),
+            });
             *self.state.write().await = GatewayState::Error {
                 message: failure.to_string(),
                 recoverable: false,
@@ -1679,8 +1810,7 @@ impl ControlOperations for NGGateway {
     fn control_status(
         &self,
         input: RequestInput<()>,
-    ) -> RequestInput<NGResult<ng_gateway_domain::domain::control_request::ControlServiceStatus>>
-    {
+    ) -> RequestInput<NGResult<ControlServiceStatus>> {
         let result = self
             .control
             .coordinator
@@ -1699,7 +1829,7 @@ impl ControlOperations for NGGateway {
 
     async fn control_operation(
         &self,
-        input: RequestInput<uuid::Uuid>,
+        input: RequestInput<Uuid>,
     ) -> RequestInput<NGResult<Option<ControlOperationDetails>>> {
         let retention = input.context().into_parts().retention;
         input
@@ -1713,9 +1843,9 @@ impl ControlOperations for NGGateway {
 
     async fn cancel_control_operation(
         &self,
-        id: uuid::Uuid,
-        request: RequestInput<ng_gateway_domain::domain::control_request::CancelControlRequest>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
+        id: Uuid,
+        request: RequestInput<CancelControlRequest>,
+        principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
         self.control.cancel_operation(id, request, principal).await
     }
@@ -1743,27 +1873,27 @@ impl ControlOperations for NGGateway {
 
     async fn reconcile_control(
         &self,
-        id: uuid::Uuid,
-        request: RequestInput<ng_gateway_domain::domain::control_request::ReconcileControlRequest>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
+        id: Uuid,
+        request: RequestInput<ReconcileControlRequest>,
+        principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
         self.control.reconcile(id, request, principal).await
     }
 
     async fn create_control_authority(
         &self,
-        request: RequestInput<ng_gateway_domain::domain::control_request::CreateControlAuthority>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
-    ) -> RequestInput<NGResult<ng_gateway_domain::domain::control::ControlAuthority>> {
+        request: RequestInput<CreateControlAuthority>,
+        principal: AuthenticatedPrincipal,
+    ) -> RequestInput<NGResult<ControlAuthority>> {
         self.control.create_authority(request, principal).await
     }
 
     async fn verify_control_authority(
         &self,
-        id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: RequestInput<ng_gateway_domain::domain::control_request::VerifyControlAuthority>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
-    ) -> RequestInput<NGResult<ng_gateway_domain::domain::control::ControlAuthority>> {
+        id: PhysicalAuthorityId,
+        request: RequestInput<VerifyControlAuthority>,
+        principal: AuthenticatedPrincipal,
+    ) -> RequestInput<NGResult<ControlAuthority>> {
         self.control
             .verify_authority(id, request, principal, false)
             .await
@@ -1771,10 +1901,10 @@ impl ControlOperations for NGGateway {
 
     async fn invalidate_control_authority(
         &self,
-        id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: RequestInput<ng_gateway_domain::domain::control_request::VerifyControlAuthority>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
-    ) -> RequestInput<NGResult<ng_gateway_domain::domain::control::ControlAuthority>> {
+        id: PhysicalAuthorityId,
+        request: RequestInput<VerifyControlAuthority>,
+        principal: AuthenticatedPrincipal,
+    ) -> RequestInput<NGResult<ControlAuthority>> {
         self.control
             .verify_authority(id, request, principal, true)
             .await
@@ -1783,18 +1913,18 @@ impl ControlOperations for NGGateway {
     async fn propose_control_route(
         &self,
         id: i32,
-        request: RequestInput<ng_gateway_domain::domain::control_request::ProposeControlRoute>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
-    ) -> RequestInput<NGResult<ng_gateway_domain::domain::control::ControlRouteBinding>> {
+        request: RequestInput<ProposeControlRoute>,
+        principal: AuthenticatedPrincipal,
+    ) -> RequestInput<NGResult<ControlRouteBinding>> {
         self.control.propose_route(id, request, principal).await
     }
 
     async fn verify_control_route(
         &self,
         id: i32,
-        request: RequestInput<ng_gateway_domain::domain::control_request::VerifyControlAuthority>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
-    ) -> RequestInput<NGResult<ng_gateway_domain::domain::control::ControlRouteBinding>> {
+        request: RequestInput<VerifyControlAuthority>,
+        principal: AuthenticatedPrincipal,
+    ) -> RequestInput<NGResult<ControlRouteBinding>> {
         self.control.verify_route(id, request, principal).await
     }
 }
@@ -2060,6 +2190,14 @@ impl RuntimeQuotas for NGGateway {
                 available: (limits.max_concurrent_loads - sample.active.active_loads).into(),
             },
             max_image_bytes: QuotaAmount(limits.max_image_bytes),
+            runtimes: QuotaUsage::new(
+                QuotaAmount(u64::from(sample.runtime_limits.max_runtimes)),
+                sample.active.bound_runtimes.into(),
+                sample.active.bound_runtimes.into(),
+            ),
+            plugin_worker_threads: sample.runtime_limits.worker_threads,
+            plugin_max_blocking_threads: sample.runtime_limits.max_blocking_threads,
+            refused_runtimes: QuotaAmount(sample.refused_runtimes),
             refused_count: QuotaAmount(sample.refused_count),
             refused_total_bytes: QuotaAmount(sample.refused_total_bytes),
             refused_image_bytes: QuotaAmount(sample.refused_image_bytes),
@@ -2171,7 +2309,7 @@ impl RuntimeQuotas for NGGateway {
                 Arc::clone(&self.metrics_hub),
                 limit,
                 expected,
-                QueueCutover::Operator {
+                QueueCutover {
                     context,
                     settings: self.quota_settings.clone(),
                 },
@@ -2221,7 +2359,7 @@ impl MetricsSource for NGGateway {
         let uptime = self
             .start_time
             .map(|t| Utc::now() - t)
-            .unwrap_or(chrono::Duration::zero());
+            .unwrap_or(ChronoDuration::zero());
 
         self.metrics_hub.build_gateway_snapshot(
             state,
@@ -2260,7 +2398,7 @@ impl MetricsSource for NGGateway {
 impl ChannelRuntimeCmd for NGGateway {
     async fn create_channel(
         &self,
-        channel: RequestInput<NewChannel>,
+        channel: RequestInput<ChannelCreation>,
     ) -> RequestInput<NGResult<()>> {
         self.configuration.create_channel(channel).await
     }
@@ -2299,15 +2437,13 @@ impl ChannelRuntimeCmd for NGGateway {
         if devices.is_empty() {
             return devices.map(|_| Ok(()));
         }
-        #[cfg(feature = "phase01-observation")]
         let original = devices.origin().allocation_budget().clone();
         let result = self
             .configuration
             .apply(devices.map(ConfigurationChange::ImportDevicePoints))
             .await;
-        #[cfg(feature = "phase01-observation")]
         if matches!(&*result, Err(NGError::DataAdmission))
-            || matches!(&*result, Err(NGError::IoError(error)) if error.kind() == std::io::ErrorKind::OutOfMemory)
+            || matches!(&*result, Err(NGError::IoError(error)) if error.kind() == StdErrorKind::OutOfMemory)
         {
             tracing::warn!(
                 used_bytes = original.used_bytes(),
@@ -2436,10 +2572,7 @@ impl ActionRuntimeCmd for NGGateway {
 
 #[async_trait]
 impl DriverRuntimeCmd for NGGateway {
-    async fn probe_driver(
-        &self,
-        file_path: &Path,
-    ) -> NGResult<ng_gateway_domain::domain::native_artifact::DriverProbeInfo> {
+    async fn probe_driver(&self, file_path: &Path) -> NGResult<DriverProbeInfo> {
         self.native_images
             .probe_driver(file_path, SourceType::Custom)
             .await
@@ -2473,11 +2606,14 @@ impl DriverRuntimeCmd for NGGateway {
                         &expected,
                     )
                     .await
-                    .map_err(|error| {
-                        receiving
+                    .map_err(|error| match error {
+                        DriverError::ResourceExhausted { resource } => {
+                            NGError::NativeRuntimeCapacity(resource)
+                        }
+                        error => receiving
                             .format(format_args!("{error}"))
                             .map(NGError::DriverError)
-                            .unwrap_or(NGError::DataAdmission)
+                            .unwrap_or(NGError::DataAdmission),
                     })?;
                 Ok(())
             })
@@ -2493,9 +2629,9 @@ impl DriverRuntimeCmd for NGGateway {
                 .ok_or_else(|| NGError::ConfigurationError("Driver registration does not exist".into()))?;
             // The process image/sink owner outlives every external native trait object.
             self.southward_loader.unregister(driver_id).await;
-            fs::remove_file(artifact.as_str()).await.map_err(|error| {
+            fs::remove_file(self.native_images.paths().resolve(artifact.as_str())).await.map_err(|error| {
                 match receiving.format(format_args!("Driver registration {driver_id} was removed, but its original artifact could not be removed: {error}")) {
-                    Ok(message) => NGError::IoError(std::io::Error::new(error.kind(), message)),
+                    Ok(message) => NGError::IoError(IoError::new(error.kind(), message)),
                     Err(_) => NGError::DataAdmission,
                 }
             })?;
@@ -2506,10 +2642,7 @@ impl DriverRuntimeCmd for NGGateway {
 
 #[async_trait]
 impl PluginRuntimeCmd for NGGateway {
-    async fn probe_plugin(
-        &self,
-        file_path: &Path,
-    ) -> NGResult<ng_gateway_domain::domain::native_artifact::NorthwardProbeInfo> {
+    async fn probe_plugin(&self, file_path: &Path) -> NGResult<NorthwardProbeInfo> {
         self.native_images
             .probe_plugin(file_path, SourceType::Custom)
             .await
@@ -2532,22 +2665,23 @@ impl PluginRuntimeCmd for NGGateway {
         self.northward_loader
             .load_library(file_path, plugin_id, &expected)
             .await
-            .map_err(|error| NGError::DriverError(error.to_string()))?;
+            .map_err(|error| match error {
+                NorthwardError::ResourceExhausted { resource } => {
+                    NGError::NativeRuntimeCapacity(resource)
+                }
+                error => NGError::DriverError(error.to_string()),
+            })?;
         Ok(())
     }
 
-    async fn uninstall_plugin(&self, plugin_id: i32, _file_path: &Path) -> NGResult<()> {
-        // Check if plugin is referenced by any apps
-        if self.app_references.references_plugin(plugin_id).await? {
-            return Err(NGError::Error(
-                "Associated northward apps exist, uninstallation not supported".to_string(),
-            ));
-        }
-
-        // Unregister registry entry if exists
+    async fn uninstall_plugin(&self, plugin_id: i32, file_path: &Path) -> NGResult<()> {
+        // The catalog writer has atomically checked references and returned this exact artifact path.
         self.northward_loader.unregister(plugin_id).await;
-        // Remove file best-effort
-        let _ = fs::remove_file(_file_path).await;
+        match fs::remove_file(self.native_images.paths().resolve(file_path)).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == StdErrorKind::NotFound => {}
+            Err(error) => return Err(NGError::IoError(error)),
+        }
         Ok(())
     }
 }
@@ -2604,86 +2738,27 @@ impl AppSubRuntimeCmd for NGGateway {
 }
 
 impl NGGateway {
-    fn spawn_data_forwarder_task(
-        host_runtime: &tokio::runtime::Handle,
-        northward_manager: Arc<NGNorthwardManager>,
-        southward_manager: Arc<NGSouthwardManager>,
-        bus: Arc<SouthwardDataBus>,
-        token: CancellationToken,
-    ) -> tokio::task::JoinHandle<()> {
-        host_runtime.spawn(
-            async move {
-                // A failed destination admission stays dirty even without another
-                // source observation. Notify carries no values or lifecycle events.
-                let retry_ms = southward_manager
-                    .runtime
-                    .snapshot_gc
-                    .cfg
-                    .ingress_retry_interval_ms();
-                let mut retry = tokio::time::interval(Duration::from_millis(retry_ms));
-                retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    let periodic = tokio::select! {
-                        _ = token.cancelled() => break,
-                        _ = bus.notified() => false,
-                        _ = retry.tick() => true,
-                    };
-                    if bus.take_lifecycle_dirty() || periodic {
-                        northward_manager.reconcile_device_lifecycle().await;
-                    }
-                    for dispatch in southward_manager.take_pending_snapshot_dispatches() {
-                        let device_id = dispatch.data.device_id();
-                        if !northward_manager.route_snapshot(dispatch).await {
-                            southward_manager.retry_snapshot_dispatch(device_id);
-                        }
-                    }
-                }
-            }
-            .in_current_span(),
-        )
-    }
-
-    fn spawn_northward_event_processor(
-        host_runtime: &tokio::runtime::Handle,
-        handler: allocation::Shared<NorthwardEventHandler>,
+    fn northward_event_processor(
+        handler: AllocationShared<NorthwardEventHandler>,
         token: CancellationToken,
         events_bus: Arc<NorthwardEventsBus>,
         events_rx: EventsReceiver,
-    ) -> tokio::task::JoinHandle<()> {
-        host_runtime.spawn(
-            async move {
-                info!("Unified northward event processor started");
-                events_bus
-                    .process(events_rx, token, move |envelope| {
-                        let handler = handler.clone();
-                        async move {
-                            Self::handle_northward_event(envelope, &handler).await;
-                        }
-                    })
-                    .await;
+    ) -> impl Future<Output = NGResult<()>> {
+        async move {
+            info!("Unified northward event processor started");
+            events_bus
+                .process(events_rx, token, move |envelope| {
+                    let handler = handler.clone();
+                    async move {
+                        Self::handle_northward_event(envelope, &handler).await;
+                    }
+                })
+                .await;
 
-                info!("✅ Northward event processor stopped");
-            }
-            .in_current_span(),
-        )
-    }
-
-    /// Start the sole authoritative-state forwarder.
-    async fn setup_data_forwarding(&self) -> NGResult<()> {
-        let mut tasks = self.forwarding_tasks.write().await;
-        if !tasks.is_empty() {
-            return Err(NGError::InvalidStateError(
-                "Data forwarding already started".to_string(),
-            ));
+            info!("✅ Northward event processor stopped");
+            Ok(())
         }
-        tasks.push(Self::spawn_data_forwarder_task(
-            &self.host_runtime,
-            Arc::clone(&self.northward_manager),
-            Arc::clone(&self.southward_manager),
-            Arc::clone(&self.southward_data_bus),
-            self.shutdown_token.clone(),
-        ));
-        Ok(())
+        .in_current_span()
     }
 
     /// Start unified northward event processor
@@ -2701,7 +2776,7 @@ impl NGGateway {
         let events_rx = events_rx_guard.take().ok_or(NGError::InvalidStateError(
             "Northward events processor already started".to_string(),
         ))?;
-        let handler = match allocation::Shared::try_new(&self.control.coordinator.original, || {
+        let handler = match AllocationShared::try_new(&self.control.coordinator.original, || {
             NorthwardEventHandler {
                 northward_manager: Arc::clone(&self.northward_manager),
                 control: Arc::clone(&self.control),
@@ -2717,15 +2792,20 @@ impl NGGateway {
         };
         drop(events_rx_guard);
 
-        let handle = Self::spawn_northward_event_processor(
-            &self.host_runtime,
-            handler,
-            self.shutdown_token.clone(),
-            Arc::clone(&self.northward_events_bus),
-            events_rx,
-        );
-
-        self.northward_events_tasks.write().await.push(handle);
+        let mut slot = self.northward_events_task.lock().await;
+        let handle = self.supervised.resident(
+            TaskRole::NorthwardIngress,
+            StartupStage::GatewayStart,
+            || {
+                Self::northward_event_processor(
+                    handler,
+                    self.shutdown_token.clone(),
+                    Arc::clone(&self.northward_events_bus),
+                    events_rx,
+                )
+            },
+        )?;
+        *slot = Some(handle);
 
         Ok(())
     }
@@ -2739,7 +2819,7 @@ impl NGGateway {
     /// # Event Types (Business Events Only)
     /// - `CommandReceived`: Platform sends command to device (route to southbound)
     /// - `WritePoint`: Platform/plugin requests a point write (validate + per-channel serialize + dispatch + async reply)
-    /// - `RpcResponseReceived`: Platform responds to RPC request (route to originator)
+    /// - `RpcResponseReceived`: Platform RPC response received for observation
     ///
     /// # Arguments
     /// * `envelope` - The admitted event and its originating application.
@@ -2796,7 +2876,7 @@ impl NGGateway {
                     TargetType::SubDevice => {
                         let original = &control.coordinator.original;
                         let receiving =
-                            match ng_gateway_runtime::allocation::Shared::try_new(original, || {
+                            match NgGatewayRuntimeAllocationShared::try_new(original, || {
                                 DataLease::from(ByteLease::new(original.clone()))
                             }) {
                                 Ok(receiving) => receiving,
@@ -2842,12 +2922,9 @@ impl NGGateway {
                 info!(
                     app_id = app_id,
                     request_id = %response.request_id,
-                    success = response.result.is_some(),
+                    response_has_result = response.result.is_some(),
                     "RPC response received from northward app"
                 );
-                // TODO: Implement RPC response handling
-                // This could be used for request-response patterns
-                // where the gateway sends RPC to the platform and waits for response
             }
         }
     }
@@ -2858,11 +2935,11 @@ impl NGGateway {
         source: &Arc<AppActor>,
         handler: &NorthwardEventHandler,
         received_at: Instant,
-        control_receipt: Option<oneshot::Sender<Uuid>>,
+        control_receipt: Option<Sender<Uuid>>,
     ) {
         let control = &handler.control;
         let original = &control.coordinator.original;
-        let receiving = match ng_gateway_runtime::allocation::Shared::try_new(original, || {
+        let receiving = match NgGatewayRuntimeAllocationShared::try_new(original, || {
             DataLease::from(ByteLease::new(original.clone()))
         }) {
             Ok(receiving) => receiving,
@@ -2953,7 +3030,7 @@ impl NGGateway {
                             operation
                                 .target_snapshot
                                 .get("deviceName")
-                                .and_then(serde_json::Value::as_str)
+                                .and_then(Value::as_str)
                                 .unwrap_or(""),
                             &receiving,
                         )?,
@@ -2961,7 +3038,7 @@ impl NGGateway {
                             operation
                                 .target_snapshot
                                 .get("pointKey")
-                                .and_then(serde_json::Value::as_str)
+                                .and_then(Value::as_str)
                                 .unwrap_or(""),
                             &receiving,
                         )?,
@@ -3008,10 +3085,8 @@ impl NGGateway {
 
     /// Admit the complete immutable label before constructing its reply allocation.
     fn control_response_label(text: &str, receiving: &DataLease) -> NGResult<Arc<str>> {
-        let bytes = std::alloc::Layout::new::<[usize; 2]>()
-            .extend(
-                std::alloc::Layout::array::<u8>(text.len()).map_err(|_| NGError::DataAdmission)?,
-            )
+        let bytes = Layout::new::<[usize; 2]>()
+            .extend(Layout::array::<u8>(text.len()).map_err(|_| NGError::DataAdmission)?)
             .map_err(|_| NGError::DataAdmission)?
             .0
             .pad_to_align()
@@ -3030,8 +3105,8 @@ impl NGGateway {
                 );
                 return;
             };
-            let Some(bytes) = std::alloc::Layout::new::<[usize; 2]>()
-                .extend(std::alloc::Layout::new::<NorthwardData>())
+            let Some(bytes) = Layout::new::<[usize; 2]>()
+                .extend(Layout::new::<NorthwardData>())
                 .ok()
                 .map(|(layout, _)| layout.pad_to_align().size())
             else {
@@ -3108,9 +3183,9 @@ impl NGGateway {
         control: &Arc<ControlRuntime>,
         source: &Arc<AppActor>,
         received_at: Instant,
-        receiving: ng_gateway_runtime::allocation::Shared<DataLease>,
-        control_receipt: Option<oneshot::Sender<Uuid>>,
-    ) -> BackingOwner<NGResult<ClientRpcResponse>, ng_gateway_runtime::allocation::Shared<DataLease>>
+        receiving: NgGatewayRuntimeAllocationShared<DataLease>,
+        control_receipt: Option<Sender<Uuid>>,
+    ) -> BackingOwner<NGResult<ClientRpcResponse>, NgGatewayRuntimeAllocationShared<DataLease>>
     {
         let Some(idempotency_key) = cmd.idempotency_key else {
             return BackingOwner::new(Ok(ClientRpcResponse::error(cmd.correlation_id,cmd.target_type,cmd.device_id.unwrap_or_default(),cmd.device_name,
@@ -3159,9 +3234,7 @@ impl NGGateway {
                 || point.point_key.chars().any(char::is_control)
                 || !matches!(
                     point.value,
-                    serde_json::Value::Bool(_)
-                        | serde_json::Value::Number(_)
-                        | serde_json::Value::String(_)
+                    Value::Bool(_) | Value::Number(_) | Value::String(_)
                 )
             {
                 return BackingOwner::new(
@@ -3232,67 +3305,37 @@ impl NGGateway {
 #[path = "../../tests/unit/northward/gateway_command.rs"]
 mod gateway_command_cases;
 
-async fn join_shutdown_tasks(
-    tasks: &RwLock<Vec<tokio::task::JoinHandle<()>>>,
-    deadline: tokio::time::Instant,
-) -> NGResult<()> {
-    let mut tasks = tasks.write().await;
-    while let Some(task) = tasks.last_mut() {
-        let result = timeout_at(deadline, task).await.map_err(|_| {
-            NGError::ShutdownError("gateway task deadline exceeded; owner retained".into())
-        })?;
-        tasks.pop();
-        result.map_err(|error| {
-            NGError::ShutdownError(format!("gateway task did not exit safely: {error}"))
-        })?;
-    }
-    Ok(())
-}
-
 /// One retained absolute deadline and fixed evidence slots; no growing error list.
 #[derive(Default)]
 struct GatewayRetirement {
-    deadline: Option<tokio::time::Instant>,
-    failures: [Option<Arc<ng_gateway_domain::error::lifecycle::ShutdownStageFailure>>; 12],
+    deadline: Option<TimeInstant>,
+    failures: [Option<Arc<ShutdownStageFailure>>; 13],
 }
 
 /// A cancelled caller leaves each component's real handles owned by that component.
 async fn retire_gateway_stage(
-    retained: &mut Option<Arc<ng_gateway_domain::error::lifecycle::ShutdownStageFailure>>,
-    component: ng_gateway_domain::error::lifecycle::ShutdownComponent,
-    deadline: tokio::time::Instant,
-    future: impl std::future::Future<Output = NGResult<()>>,
+    retained: &mut Option<Arc<ShutdownStageFailure>>,
+    component: ShutdownComponent,
+    deadline: TimeInstant,
+    future: impl Future<Output = NGResult<()>>,
 ) {
     let failure = match timeout_at(deadline, future).await {
-        Ok(Ok(())) if tokio::time::Instant::now() < deadline => None,
-        Ok(Err(cause)) => Some(
-            ng_gateway_domain::error::lifecycle::ShutdownStageFailure::Failed { component, cause },
-        ),
-        Ok(Ok(())) | Err(_) => Some(
-            ng_gateway_domain::error::lifecycle::ShutdownStageFailure::Deadline {
-                component,
-                deadline,
-            },
-        ),
+        Ok(Ok(())) if TimeInstant::now() < deadline => None,
+        Ok(Err(cause)) => Some(ShutdownStageFailure::Failed { component, cause }),
+        Ok(Ok(())) | Err(_) => Some(ShutdownStageFailure::Deadline {
+            component,
+            deadline,
+        }),
     };
     match (retained.as_ref(), failure) {
         (None, Some(failure)) => *retained = Some(Arc::new(failure)),
-        (
-            Some(original),
-            Some(ng_gateway_domain::error::lifecycle::ShutdownStageFailure::Failed {
-                cause, ..
-            }),
-        ) if matches!(
-            original.as_ref(),
-            ng_gateway_domain::error::lifecycle::ShutdownStageFailure::Deadline { .. }
-        ) =>
+        (Some(original), Some(ShutdownStageFailure::Failed { cause, .. }))
+            if matches!(original.as_ref(), ShutdownStageFailure::Deadline { .. }) =>
         {
-            *retained = Some(Arc::new(
-                ng_gateway_domain::error::lifecycle::ShutdownStageFailure::Retirement {
-                    primary: Arc::clone(original),
-                    retirement: cause,
-                },
-            ));
+            *retained = Some(Arc::new(ShutdownStageFailure::Retirement {
+                primary: Arc::clone(original),
+                retirement: cause,
+            }));
         }
         _ => {}
     }

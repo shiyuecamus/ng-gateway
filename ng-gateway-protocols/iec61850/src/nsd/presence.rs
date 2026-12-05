@@ -4,7 +4,11 @@ use super::{
     set::{Budget, Limits},
     Definition, Error, Kind, PublicationStage,
 };
-use std::mem::size_of;
+use crate::nsd::facets;
+use std::{
+    mem::{self, size_of},
+    ptr,
+};
 
 /// An inspected presence table publication is explicitly selected, never inferred from NSD grammar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,7 +422,7 @@ impl<'original> Scope<'original> {
             });
         }
         budget.charge(
-            size_of::<Assessment<'original>>().saturating_add(std::mem::size_of_val(observations)),
+            size_of::<Assessment<'original>>().saturating_add(mem::size_of_val(observations)),
         )?;
         let mut violated = None;
         let mut pending = false;
@@ -426,7 +430,7 @@ impl<'original> Scope<'original> {
             self.conditions.iter().zip(observations).enumerate()
         {
             budget.spend(1)?;
-            if !std::ptr::eq(condition.member.document, observation.member.document)
+            if !ptr::eq(condition.member.document, observation.member.document)
                 || condition.member.index != observation.member.index
             {
                 return Err(Error::Reference {
@@ -479,7 +483,7 @@ impl<'original> Scope<'original> {
             let outcome = condition.evaluate(evidence)?;
             let mut local = None;
             if let Instances::Numbered(numbers) = observation.instances {
-                budget.charge(std::mem::size_of_val(numbers))?;
+                budget.charge(mem::size_of_val(numbers))?;
                 let mut previous = 0;
                 for &number in numbers {
                     budget.spend(1)?;
@@ -659,7 +663,7 @@ impl<'original> TryFrom<(Definition<'original>, Definition<'original>, Usage, Ru
                 })
         };
         let number = |value: &str| -> Result<u32, Error> {
-            let value = value.trim_matches(super::facets::whitespace);
+            let value = value.trim_matches(facets::whitespace);
             if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(Error::Reference {
                     offset: member.offset(),

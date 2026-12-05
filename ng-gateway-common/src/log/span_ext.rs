@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use tracing::{
     field::{Field, Visit},
     span::{Attributes, Id, Record},
+    Subscriber,
 };
 use tracing_subscriber::{layer::Context as FilterContext, registry::LookupSpan, Layer};
 
@@ -32,7 +33,7 @@ pub struct ChannelIdLayer;
 
 impl<S> Layer<S> for ChannelIdLayer
 where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: FilterContext<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
@@ -86,7 +87,7 @@ pub struct AppIdLayer;
 
 impl<S> Layer<S> for AppIdLayer
 where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: FilterContext<'_, S>) {
         let Some(span) = ctx.span(id) else { return };

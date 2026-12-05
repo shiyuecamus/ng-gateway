@@ -1,10 +1,12 @@
 //! Owned native client and runtime configuration shared by private unit tests.
 use crate::{
     handle::EthernetIpHandle,
+    material::CatalogCapacity,
     pool::EipSessionPool,
-    test_support::wire::handshake,
-    types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint},
+    test_support::{native, wire::handshake},
+    types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint, TagAddressKind, TagTarget},
 };
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     admission::ByteBudget,
@@ -16,50 +18,52 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use rust_ethernet_ip_protocol::values::{TextEncoding, ValueCodec};
+use tokio_util::sync::CancellationToken;
 
-use rust_ethernet_ip::EipClient;
-use std::{io, sync::Arc};
-use tokio::net::{TcpListener, TcpStream};
+use rust_ethernet_ip::{
+    client::{
+        controller::SymbolicModel, schema::SchemaLimits,
+        ConnectionPolicy as ClientConnectionPolicy, MessagingMode,
+    },
+    EipClient,
+};
+use std::{io::Error as IoError, sync::Arc};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
 
 /// Test host performs the same byte admission before publishing native resources.
 pub(crate) fn prepared(channel: &EthernetIpChannel) -> DriverResult<Prepared> {
     let bytes = channel.config.catalog_capacity_bytes()?;
     let count = u32::try_from(bytes)
         .map_err(|_| DriverError::ConfigurationError("fixture quota overflow".into()))?;
-    let permit = Arc::new(tokio::sync::Semaphore::new(bytes))
+    let permit = Arc::new(Semaphore::new(bytes))
         .try_acquire_many_owned(count)
         .map_err(|_| DriverError::ResourceExhausted {
             resource: "fixture catalog quota".into(),
         })?;
-    let resources: Arc<dyn Resources> = Arc::new(crate::material::CatalogCapacity::new(channel)?);
+    let resources: Arc<dyn Resources> = Arc::new(CatalogCapacity::new(channel)?);
     Ok(Prepared::new(resources, Arc::new(permit)))
 }
 
 pub(crate) fn pool(
     clients: Vec<EipClient>,
-    cancellation: tokio_util::sync::CancellationToken,
+    cancellation: CancellationToken,
     channel: &EthernetIpChannel,
 ) -> DriverResult<EipSessionPool> {
     let prepared = prepared(channel)?;
-    let permit = crate::material::CatalogCapacity::claim(&prepared, channel)?;
+    let permit = CatalogCapacity::claim(&prepared, channel)?;
     EipSessionPool::new(clients, cancellation, permit)
 }
-pub(crate) async fn connected(
-    mode: rust_ethernet_ip::client::MessagingMode,
-) -> anyhow::Result<(EipClient, TcpStream)> {
-    connected_with_codec(
-        mode,
-        rust_ethernet_ip_protocol::values::ValueCodec::new(
-            rust_ethernet_ip_protocol::values::TextEncoding::Latin1,
-            255,
-        )?,
-    )
-    .await
+pub(crate) async fn connected(mode: MessagingMode) -> AnyhowResult<(EipClient, TcpStream)> {
+    connected_with_codec(mode, ValueCodec::new(TextEncoding::Latin1, 255)?).await
 }
 pub(crate) async fn connected_with_codec(
-    mode: rust_ethernet_ip::client::MessagingMode,
-    codec: rust_ethernet_ip_protocol::values::ValueCodec,
-) -> anyhow::Result<(EipClient, TcpStream)> {
+    mode: MessagingMode,
+    codec: ValueCodec,
+) -> AnyhowResult<(EipClient, TcpStream)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let address = address.to_string();
@@ -67,29 +71,27 @@ pub(crate) async fn connected_with_codec(
         let stream = TcpStream::connect(&address).await?;
         let mut client = EipClient::connect_with_stream_policy(
             stream,
-            rust_ethernet_ip::client::ConnectionPolicy {
+            ClientConnectionPolicy {
                 route: None,
                 messaging_mode: mode,
                 value_codec: codec,
-                schema_limits: rust_ethernet_ip::client::schema::SchemaLimits::default(),
+                schema_limits: SchemaLimits::default(),
             },
-            crate::test_support::native::setup_operation()?,
+            native::setup_operation()?,
         )
         .await?;
         client
-            .admit_controller(crate::test_support::native::controller_policy(
-                rust_ethernet_ip::client::controller::SymbolicModel::Logix,
-            ))
+            .admit_controller(native::controller_policy(SymbolicModel::Logix))
             .await?;
-        Ok::<_, anyhow::Error>(client)
+        Ok::<_, AnyhowError>(client)
     };
     let accept = async {
         let (mut stream, _) = listener.accept().await?;
         handshake(&mut stream).await?;
-        Ok::<_, io::Error>(stream)
+        Ok::<_, IoError>(stream)
     };
     let (client, stream) =
-        tokio::try_join!(connect, async { Ok::<_, anyhow::Error>(accept.await?) })?;
+        tokio::try_join!(connect, async { Ok::<_, AnyhowError>(accept.await?) })?;
     Ok((client, stream))
 }
 
@@ -102,7 +104,7 @@ pub(crate) struct ManagedFixture {
 }
 
 impl ManagedFixture {
-    pub(crate) fn new(client: EipClient) -> anyhow::Result<Self> {
+    pub(crate) fn new(client: EipClient) -> AnyhowResult<Self> {
         let handle = EthernetIpHandle::new(
             Arc::new(EthernetIpChannel {
                 id: 1,
@@ -125,7 +127,7 @@ impl ManagedFixture {
         );
         let pool = Arc::new(pool(
             vec![client],
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
             handle.inner.as_ref(),
         )?);
         handle.attach_pool(Arc::clone(&pool));
@@ -151,8 +153,8 @@ impl ManagedFixture {
                 min_value: None,
                 max_value: None,
                 transform: Transform::default(),
-                target: crate::types::TagTarget::try_from((
-                    serde_json::json!({"tagName":"Counter","addressKind":crate::types::TagAddressKind::Scalar}),
+                target: TagTarget::try_from((
+                    serde_json::json!({"tagName":"Counter","addressKind":TagAddressKind::Scalar}),
                     DataType::Int32,
                 ))?,
             }),

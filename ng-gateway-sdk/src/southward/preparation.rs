@@ -3,20 +3,24 @@
 use super::RuntimeChannel;
 use crate::{
     allocation::Shared,
+    engineering::Originals,
     error::{DriverError, DriverResult},
     ffi::operation::Retained,
     revocation::Authority,
 };
 
 use downcast_rs::{impl_downcast, DowncastSync};
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 /// One host-owned preparation, without network access or acquisition leases.
 #[derive(Clone)]
 pub struct Context {
     /// Host-owned digest-verified originals; callers cannot supply forged source roles.
-    pub originals: Arc<dyn crate::engineering::Originals>,
+    pub originals: Arc<dyn Originals>,
     /// Converted channel; preparation must not depend on disposable database identifiers.
     pub channel: Arc<dyn RuntimeChannel>,
     /// Read-only floor comparison; compilation must not admit new revocation knowledge.
@@ -34,7 +38,7 @@ impl Context {
             return Err(DriverError::ServiceUnavailable);
         }
         if Instant::now() >= self.deadline {
-            return Err(DriverError::Timeout(std::time::Duration::ZERO));
+            return Err(DriverError::Timeout(Duration::ZERO));
         }
         Ok(())
     }

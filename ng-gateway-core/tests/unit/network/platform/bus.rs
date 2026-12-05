@@ -6,29 +6,46 @@ use super::{
     NativeBus,
 };
 use async_trait::async_trait;
-use ng_gateway_domain::{lifecycle::StartupContext, settings::NetworkBusSettings};
+use ng_gateway_domain::{error::NGError, lifecycle::StartupContext, settings::NetworkBusSettings};
 use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::Shared,
     cancellation::{Authority, Cancellation},
 };
 #[cfg(target_os = "linux")]
-use std::os::linux::net::SocketAddrExt;
+use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use std::{
+    env,
     error::Error,
-    io,
+    fs::File,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     os::fd::{AsFd, OwnedFd},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::read_dir,
+    io::IoSlice,
+    mem::MaybeUninit,
+    os::{linux::net::SocketAddrExt, unix::net::SocketAddr},
+    process,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
 };
+#[cfg(target_os = "linux")]
+use zbus::Error as ZbusError;
 use zbus::{
+    address::{
+        transport::{Unix, UnixSocket},
+        Transport,
+    },
     connection::socket::{ReadHalf, Socket, WriteHalf},
-    wire::Endian,
-    Address, Message,
+    wire::{Endian, Fd},
+    Address, Guid, Message,
 };
 
 /// Independent fixed-header producer never sends the advertised body.
@@ -64,10 +81,10 @@ struct Spy {
 
 #[async_trait]
 impl ReadHalf for Spy {
-    async fn recvmsg(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    async fn recvmsg(&mut self, buffer: &mut [u8]) -> StdResult<(usize, Vec<OwnedFd>)> {
         self.requests
             .lock()
-            .map_err(|_| io::ErrorKind::Other)?
+            .map_err(|_| StdErrorKind::Other)?
             .push(buffer.len());
         let read = (self.bytes.len() - self.offset)
             .min(buffer.len())
@@ -253,7 +270,7 @@ async fn authentication_cumulative_limit_refuses_the_next_read() -> Result<(), B
             .err()
             .ok_or("authentication limit missing")?
             .kind(),
-        io::ErrorKind::InvalidData
+        StdErrorKind::InvalidData
     );
     control.close()?;
     writer.close().await?;
@@ -297,11 +314,11 @@ async fn native_fd_roundtrip_and_descriptor_limit() -> Result<(), Box<dyn Error>
     };
     let (left_reader, mut left_writer) = left.split().take();
     let (mut right_reader, mut right_writer) = right.split().take();
-    let file = std::fs::File::open("/dev/null")?;
+    let file = File::open("/dev/null")?;
     let second = file.try_clone()?;
     let third = file.try_clone()?;
     let message = Message::signal("/org/nggateway/Test", "org.nggateway.Test", "Changed")
-        .build(&(zbus::wire::Fd::from(file.as_fd()),))?;
+        .build(&(Fd::from(file.as_fd()),))?;
     left_writer.send_message(&message).await?;
     let result = right_reader
         .receive_message(1, &mut Vec::new(), &mut Vec::new())
@@ -309,9 +326,9 @@ async fn native_fd_roundtrip_and_descriptor_limit() -> Result<(), Box<dyn Error>
     assert_eq!(result.data().fds().len(), 1);
     let message =
         Message::signal("/org/nggateway/Test", "org.nggateway.Test", "Changed").build(&(
-            zbus::wire::Fd::from(second.as_fd()),
-            zbus::wire::Fd::from(third.as_fd()),
-            zbus::wire::Fd::from(file.as_fd()),
+            Fd::from(second.as_fd()),
+            Fd::from(third.as_fd()),
+            Fd::from(file.as_fd()),
         ))?;
     left_writer.send_message(&message).await?;
     assert!(right_reader
@@ -366,9 +383,7 @@ async fn cancelled_startup_handshake_closes_the_real_socket() -> Result<(), Box<
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("bus.sock");
     let listener = UnixListener::bind(&path)?;
-    let address = Address::new(zbus::address::Transport::Unix(
-        zbus::address::transport::Unix::new(zbus::address::transport::UnixSocket::File(path)),
-    ));
+    let address = Address::new(Transport::Unix(Unix::new(UnixSocket::File(path))));
     let baseline = original.used_bytes();
     let peer = async {
         let (mut stream, _) = listener.accept().await?;
@@ -376,7 +391,7 @@ async fn cancelled_startup_handshake_closes_the_real_socket() -> Result<(), Box<
         assert!(stream.read(&mut bytes).await? > 0);
         authority.cancel();
         assert_eq!(stream.read(&mut bytes).await?, 0);
-        Ok::<_, io::Error>(())
+        Ok::<_, IoError>(())
     };
     let (result, peer) = tokio::join!(
         NativeBus::connect(&original, &startup, NetworkBusSettings::default(), address),
@@ -400,15 +415,13 @@ async fn original_startup_deadline_bounds_a_silent_handshake() -> Result<(), Box
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("bus.sock");
     let listener = UnixListener::bind(&path)?;
-    let address = Address::new(zbus::address::Transport::Unix(
-        zbus::address::transport::Unix::new(zbus::address::transport::UnixSocket::File(path)),
-    ));
+    let address = Address::new(Transport::Unix(Unix::new(UnixSocket::File(path))));
     let baseline = original.used_bytes();
     let peer = async {
         let (mut stream, _) = listener.accept().await?;
         let mut bytes = [0; 512];
         while stream.read(&mut bytes).await? != 0 {}
-        Ok::<_, io::Error>(())
+        Ok::<_, IoError>(())
     };
     let (result, peer) = tokio::join!(
         NativeBus::connect(&original, &startup, NetworkBusSettings::default(), address),
@@ -416,7 +429,7 @@ async fn original_startup_deadline_bounds_a_silent_handshake() -> Result<(), Box
     );
     peer?;
     assert!(
-        matches!(result, Err(ng_gateway_domain::error::NGError::IoError(error)) if error.kind() == io::ErrorKind::TimedOut)
+        matches!(result, Err(NGError::IoError(error)) if error.kind() == StdErrorKind::TimedOut)
     );
     assert_eq!(original.used_bytes(), baseline);
     Ok(())
@@ -471,32 +484,30 @@ async fn native_kernel_fd_truncation_retires_all_received_descriptors() -> Resul
             &original,
         )?;
         let (mut reader, mut writer) = socket.split().take();
-        let file = std::fs::File::open("/dev/null")?;
+        let file = File::open("/dev/null")?;
         let fds = [file.as_fd(); 72];
-        let mut storage = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(72))];
-        let mut ancillary = rustix::net::SendAncillaryBuffer::new(&mut storage);
-        assert!(ancillary.push(rustix::net::SendAncillaryMessage::ScmRights(
-            &fds[..maximum + 8]
-        )));
-        let before = std::fs::read_dir("/proc/self/fd")?.count();
+        let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(72))];
+        let mut ancillary = SendAncillaryBuffer::new(&mut storage);
+        assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds[..maximum + 8])));
+        let before = read_dir("/proc/self/fd")?.count();
         let bytes = header(0, 0, false);
         assert_eq!(
-            rustix::net::sendmsg(
+            sendmsg(
                 &peer,
-                &[io::IoSlice::new(&bytes)],
+                &[IoSlice::new(&bytes)],
                 &mut ancillary,
-                rustix::net::SendFlags::NOSIGNAL
+                SendFlags::NOSIGNAL
             )?,
             16
         );
-        let Err(zbus::Error::InputOutput(error)) = reader
+        let Err(ZbusError::InputOutput(error)) = reader
             .receive_message(1, &mut Vec::new(), &mut Vec::new())
             .await
         else {
             return Err("expected native ancillary truncation".into());
         };
         assert!(error.to_string().contains("ancillary data was truncated"));
-        assert_eq!(std::fs::read_dir("/proc/self/fd")?.count(), before);
+        assert_eq!(read_dir("/proc/self/fd")?.count(), before);
         control.close()?;
         writer.close().await?;
         drop(reader);
@@ -521,18 +532,14 @@ async fn native_abstract_system_bus_endpoint_keeps_original_startup_ownership(
     };
     let name = format!(
         "ng-UC20-bus-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
+        process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    let socket_address = std::os::unix::net::SocketAddr::from_abstract_name(&name)?;
+    let socket_address = SocketAddr::from_abstract_name(&name)?;
     let listener = UnixListener::bind_addr(&socket_address.into())?;
-    let address = Address::new(zbus::address::Transport::Unix(
-        zbus::address::transport::Unix::new(zbus::address::transport::UnixSocket::Abstract(
-            name.into(),
-        )),
-    ));
+    let address = Address::new(Transport::Unix(Unix::new(UnixSocket::Abstract(
+        name.into(),
+    ))));
     let baseline = original.used_bytes();
     let peer = async {
         let (mut stream, _) = listener.accept().await?;
@@ -540,7 +547,7 @@ async fn native_abstract_system_bus_endpoint_keeps_original_startup_ownership(
         assert!(stream.read(&mut bytes).await? > 0);
         authority.cancel();
         while stream.read(&mut bytes).await? != 0 {}
-        Ok::<_, io::Error>(())
+        Ok::<_, IoError>(())
     };
     let (result, peer) = tokio::join!(
         NativeBus::connect(&original, &startup, NetworkBusSettings::default(), address),
@@ -556,7 +563,7 @@ async fn native_abstract_system_bus_endpoint_keeps_original_startup_ownership(
 #[tokio::test]
 #[ignore = "requires the specifically admitted private Gio systemd job peer"]
 async fn private_bus_authentication_and_actual_socket_retirement() -> Result<(), Box<dyn Error>> {
-    let address = std::env::var("NG_UC20_AP_SERVICE_PEER_ADDRESS")?;
+    let address = env::var("NG_UC20_AP_SERVICE_PEER_ADDRESS")?;
     if !address.starts_with("unix:path=") || !address.contains("ng-UC20-AP-service-") {
         return Err("private bus required".into());
     }
@@ -602,7 +609,7 @@ async fn private_bus_authentication_and_actual_socket_retirement() -> Result<(),
         .await?;
     let baseline = original.used_bytes();
     let wrong_guid = Address::try_from(address.as_str())?
-        .set_guid(zbus::Guid::try_from("00000000000000000000000000000000")?)?;
+        .set_guid(Guid::try_from("00000000000000000000000000000000")?)?;
     assert!(NativeBus::connect(
         &original,
         &startup,

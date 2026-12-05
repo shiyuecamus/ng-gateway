@@ -6,6 +6,8 @@
 //! - Even without audit logs, we still enforce basic SSRF safety checks to avoid turning the
 //!   gateway into an internal scanning tool.
 
+use reqwest::{redirect::Policy, Client, Method as ReqwestMethod};
+use web::ServiceConfig;
 mod target;
 
 use self::target::resolve_and_validate_host;
@@ -14,7 +16,7 @@ use crate::{
     ingress::RequestArrival,
     middleware::RequestContext,
     rbac::has_any_role,
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
 };
 use actix_web::{http::Method, web};
 use futures_util::StreamExt;
@@ -39,19 +41,16 @@ use url::Url;
 pub(super) const ROUTER_PREFIX: &str = "/net-debug";
 
 /// Configure net-debug routes.
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/ping",
-        web::post().to(crate::response::handler::RetainedHandler(ping)),
-    )
-    .route(
-        "/tcp",
-        web::post().to(crate::response::handler::RetainedHandler(tcp_connect)),
-    )
-    .route(
-        "/http",
-        web::post().to(crate::response::handler::RetainedHandler(http_request)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
+    cfg.route("/ping", web::post().to(handler::RetainedHandler(ping)))
+        .route(
+            "/tcp",
+            web::post().to(handler::RetainedHandler(tcp_connect)),
+        )
+        .route(
+            "/http",
+            web::post().to(handler::RetainedHandler(http_request)),
+        );
 }
 
 /// Initialize RBAC rules for net-debug module (admin only for now).
@@ -88,15 +87,15 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 
-fn to_reqwest_method(method: HttpMethod) -> reqwest::Method {
+fn to_reqwest_method(method: HttpMethod) -> ReqwestMethod {
     match method {
-        HttpMethod::GET => reqwest::Method::GET,
-        HttpMethod::POST => reqwest::Method::POST,
-        HttpMethod::PUT => reqwest::Method::PUT,
-        HttpMethod::PATCH => reqwest::Method::PATCH,
-        HttpMethod::DELETE => reqwest::Method::DELETE,
-        HttpMethod::HEAD => reqwest::Method::HEAD,
-        HttpMethod::OPTIONS => reqwest::Method::OPTIONS,
+        HttpMethod::GET => ReqwestMethod::GET,
+        HttpMethod::POST => ReqwestMethod::POST,
+        HttpMethod::PUT => ReqwestMethod::PUT,
+        HttpMethod::PATCH => ReqwestMethod::PATCH,
+        HttpMethod::DELETE => ReqwestMethod::DELETE,
+        HttpMethod::HEAD => ReqwestMethod::HEAD,
+        HttpMethod::OPTIONS => ReqwestMethod::OPTIONS,
     }
 }
 
@@ -346,12 +345,12 @@ async fn http_request(
             let start = Instant::now();
 
             let redirect_policy = if follow_redirects {
-                reqwest::redirect::Policy::limited(5)
+                Policy::limited(5)
             } else {
-                reqwest::redirect::Policy::none()
+                Policy::none()
             };
 
-            let client = reqwest::Client::builder()
+            let client = Client::builder()
                 .timeout(Duration::from_millis(timeout_ms))
                 .redirect(redirect_policy)
                 .danger_accept_invalid_certs(insecure_tls)

@@ -1,5 +1,6 @@
 //! Installed SQLite ownership for the gateway TOML quota journal.
 
+use crate::writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit};
 use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::resource_quota::{
@@ -12,11 +13,19 @@ use ng_gateway_domain::{
         QuotaJournalIntent, QuotaJournalRow, QuotaJournalStep, QuotaSelection,
     },
 };
+use ng_gateway_runtime::admission::ByteLease;
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, QueryResult,
-    Statement, Value,
+    Statement, TransactionTrait, Value,
 };
-use serde::{de::IntoDeserializer as _, Deserialize, Serialize};
+use serde::{
+    de::{
+        value::{Error as ValueError, StrDeserializer},
+        IntoDeserializer as _,
+    },
+    Deserialize, Serialize,
+};
+use std::{mem, sync::Arc};
 use uuid::Uuid;
 
 /// Bound initial change history while preserving every unresolved intent and receipt.
@@ -81,11 +90,12 @@ fn decode_intent<P: GlobalQuotaPatch>(encoded: &str) -> NGResult<QuotaIntent<P>>
 
 pub(crate) struct SqliteQuotaJournal {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl SqliteQuotaJournal {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 }
 
@@ -139,8 +149,7 @@ impl QuotaJournal for SqliteQuotaJournal {
                 let value: String = row
                     .try_get("", "resource")
                     .map_err(StorageError::database)?;
-                let name: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
-                    value.as_str().into_deserializer();
+                let name: StrDeserializer<'_, ValueError> = value.as_str().into_deserializer();
                 GlobalQuotaResource::deserialize(name)
                     .map(Some)
                     .map_err(|_| journal_invalid())
@@ -167,89 +176,39 @@ impl QuotaJournal for SqliteQuotaJournal {
         .transpose()
     }
 
-    async fn insert(&self, change: PreparedQuotaChange<'_>) -> NGResult<()> {
-        let PreparedQuotaChange {
-            operation_id,
-            actor_id,
-            request_id,
-            intent,
-            at_ms: at,
-        } = change;
-        let (stored, authorization_revision) =
-            QuotaJournalIntent::dispatch(intent.resource(), EncodeIntent(intent))?;
-        let graph_guard = if authorization_revision.is_some() {
-            "AND EXISTS(SELECT 1 FROM auth_policy_state WHERE id=1 AND revision=?)"
-        } else {
-            ""
-        };
-        let inserted = self.db
-            .execute_raw(statement(
-                &format!("INSERT INTO resource_quota_change
-                    (operation_id, actor_id, request_id, phase, intent, created_at_ms, updated_at_ms)
-                 SELECT ?, ?, ?, ?, ?, ?, ?
-                 WHERE (SELECT count(*) FROM resource_quota_change) < ?
-                   AND NOT EXISTS (SELECT 1 FROM resource_quota_change WHERE phase IN (1,2,5))
-                   {graph_guard}
-                 ON CONFLICT DO NOTHING"),
-                [
-                    operation_id.to_string().into(),
-                    actor_id.into(),
-                    request_id.to_string().into(),
-                    (QuotaChangePhase::Prepared as i32).into(),
-                    stored.into(),
-                    at.into(),
-                    at.into(),
-                    MAX_RECORDS.into(),
-                ]
-                .into_iter()
-                .chain(authorization_revision.map(Value::from)),
-            ))
-            .await.map_err(StorageError::database)?;
-        if inserted.rows_affected() == 0 {
-            let reason = if authorization_revision.is_some() {
-                "Configuration journal is unavailable or the authorization graph revision changed"
-            } else {
-                "Configuration journal is at capacity or a prior operation still needs recovery"
-            };
-            return Err(NGError::ConfigurationConflict(reason.into()));
-        }
-        Ok(())
+    async fn insert(&self, change: PreparedQuotaChange) -> NGResult<QuotaJournalIntent> {
+        let bytes =
+            QuotaJournalIntent::dispatch(change.intent.resource(), MeasureIntent(&change.intent))?;
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes,
+                    work: MAX_RECORDS as usize,
+                    deadline: None,
+                },
+                || {
+                    Ok(Prepare {
+                        change,
+                        _credit: self.writer.retain_input(bytes)?,
+                    })
+                },
+            )
+            .await
     }
 
     async fn advance(&self, step: QuotaJournalStep) -> NGResult<()> {
-        let QuotaJournalStep {
-            operation_id,
-            previous_phase,
-            phase,
-            applied,
-            at_ms: at,
-        } = step;
-        let result = self
-            .db
-            .execute_raw(statement(
-                "UPDATE resource_quota_change
-                 SET phase=?, applied_owner=?, applied_revision=?,
-                     updated_at_ms=max(updated_at_ms,?)
-                 WHERE operation_id=? AND phase=?",
-                [
-                    (phase as i32).into(),
-                    applied.map(|value| value.owner_id.to_string()).into(),
-                    applied
-                        .map(|value| value.policy_revision.0.to_string())
-                        .into(),
-                    at.into(),
-                    operation_id.to_string().into(),
-                    (previous_phase as i32).into(),
-                ],
-            ))
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Completion,
+                    bytes: 0,
+                    work: 1,
+                    deadline: None,
+                },
+                || Ok(Advance(step)),
+            )
             .await
-            .map_err(StorageError::database)?;
-        if result.rows_affected() != 1 {
-            return Err(NGError::ConfigurationConflict(
-                "Quota change phase was updated by another writer".into(),
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -373,9 +332,136 @@ fn journal_invalid() -> NGError {
     NGError::InvalidStateError("Resource quota journal facts are invalid".into())
 }
 
+struct MeasureIntent<'a>(&'a QuotaJournalIntent);
+impl QuotaIntentOperation for MeasureIntent<'_> {
+    type Output = NGResult<usize>;
+    fn run<P: QuotaIntentFamily>(self) -> Self::Output {
+        let value = P::borrow(self.0)?;
+        Ok(mem::size_of::<QuotaIntent<P>>()
+            .saturating_add(value.source_id.capacity())
+            .saturating_add(value.source_after.capacity())
+            .saturating_add(
+                value
+                    .edit
+                    .expected_source_hash
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            ))
+    }
+}
+struct Prepare {
+    change: PreparedQuotaChange,
+    _credit: ByteLease,
+}
+#[async_trait]
+impl WriteCommand for Prepare {
+    type Output = QuotaJournalIntent;
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
+        let tx = db.begin().await.map_err(StorageError::database)?;
+        let result:NGResult<QuotaJournalIntent>=async {
+        let PreparedQuotaChange {
+            operation_id,
+            actor_id,
+            request_id,
+            intent,
+            at_ms: at,
+        } = self.change;
+        let (stored, authorization_revision) =
+            QuotaJournalIntent::dispatch(intent.resource(), EncodeIntent(&intent))?;
+        let graph_guard = if authorization_revision.is_some() {
+            "AND EXISTS(SELECT 1 FROM auth_policy_state WHERE id=1 AND revision=?)"
+        } else {
+            ""
+        };
+        let inserted = tx
+            .execute_raw(statement(
+                &format!("INSERT INTO resource_quota_change
+                    (operation_id, actor_id, request_id, phase, intent, created_at_ms, updated_at_ms)
+                 SELECT ?, ?, ?, ?, ?, ?, ?
+                 WHERE (SELECT count(*) FROM resource_quota_change) < ?
+                   AND NOT EXISTS (SELECT 1 FROM resource_quota_change WHERE phase IN (1,2,5))
+                   {graph_guard}
+                 ON CONFLICT DO NOTHING"),
+                [
+                    operation_id.to_string().into(),
+                    actor_id.into(),
+                    request_id.to_string().into(),
+                    (QuotaChangePhase::Prepared as i32).into(),
+                    stored.into(),
+                    at.into(),
+                    at.into(),
+                    MAX_RECORDS.into(),
+                ]
+                .into_iter()
+                .chain(authorization_revision.map(Value::from)),
+            ))
+            .await.map_err(StorageError::database)?;
+        if inserted.rows_affected() == 0 {
+            let reason = if authorization_revision.is_some() {
+                "Configuration journal is unavailable or the authorization graph revision changed"
+            } else {
+                "Configuration journal is at capacity or a prior operation still needs recovery"
+            };
+            return Err(NGError::ConfigurationConflict(reason.into()));
+        }
+        Ok(intent)
+        }.await;
+        commit.conclude(tx, result).await
+    }
+}
+struct Advance(QuotaJournalStep);
+#[async_trait]
+impl WriteCommand for Advance {
+    type Output = ();
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<()> {
+        let tx = db.begin().await.map_err(StorageError::database)?;
+        let result: NGResult<()> = async {
+            let QuotaJournalStep {
+                operation_id,
+                previous_phase,
+                phase,
+                applied,
+                at_ms: at,
+            } = self.0;
+            let result = tx
+                .execute_raw(statement(
+                    "UPDATE resource_quota_change
+                 SET phase=?, applied_owner=?, applied_revision=?,
+                     updated_at_ms=max(updated_at_ms,?)
+                 WHERE operation_id=? AND phase=?",
+                    [
+                        (phase as i32).into(),
+                        applied.map(|value| value.owner_id.to_string()).into(),
+                        applied
+                            .map(|value| value.policy_revision.0.to_string())
+                            .into(),
+                        at.into(),
+                        operation_id.to_string().into(),
+                        (previous_phase as i32).into(),
+                    ],
+                ))
+                .await
+                .map_err(StorageError::database)?;
+            if result.rows_affected() != 1 {
+                return Err(NGError::ConfigurationConflict(
+                    "Quota change phase was updated by another writer".into(),
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        commit.conclude(tx, result).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        persistence::auth_session::SqliteAuthentication, writer::SqliteWriter as WriterSqliteWriter,
+    };
     use ng_gateway_domain::{
         domain::resource_quota::{
             app_configuration::AppConfigurationQuotaPatch,
@@ -385,15 +471,17 @@ mod tests {
             QuotaChangePhase::{Applied, DesiredCommitted, Prepared, SourceConflict},
             QuotaEdit, QuotaPendingActivation,
         },
-        ports::quota_journal::QuotaChanges,
+        ports::{authentication::AuthenticationStore, quota_journal::QuotaChanges},
         settings::{
             AppConfigurationSettings, Authentication, AuthorizationPolicyQuotaLimits,
             ExtensionStoreSettings, Northward, NorthwardEventQuotaLimits,
         },
     };
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_test_support::sqlite::InstalledSqlite;
     use sea_orm::{ConnectOptions, Database, TransactionTrait};
-    use std::{error::Error, path::Path, sync::Arc};
+    use std::{error::Error, path::Path, sync::Arc, time::Duration};
+    use tokio::time;
 
     async fn open(path: &Path) -> Result<(DatabaseConnection, QuotaChanges), Box<dyn Error>> {
         InstalledSqlite::initialize_at(path).await?;
@@ -401,7 +489,15 @@ mod tests {
         options.max_connections(1).sqlx_logging(false);
         let db = Database::connect(options).await?;
         db.execute_unprepared("PRAGMA synchronous=EXTRA").await?;
-        let changes = QuotaChanges::new(Arc::new(SqliteQuotaJournal::new(db.clone())));
+        let changes = QuotaChanges::new(Arc::new(SqliteQuotaJournal::new(
+            db.clone(),
+            SqliteWriter::start(
+                db.clone(),
+                db.clone(),
+                Default::default(),
+                &ByteBudget::try_new(4 * 1024 * 1024)?,
+            )?,
+        )));
         Ok((db, changes))
     }
 
@@ -460,12 +556,11 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         let root = tempfile::tempdir()?;
         let (db, changes) = open(&root.path().join("boot.sqlite")).await?;
-        let authentication = super::super::auth_session::SqliteAuthentication::new(db.clone());
-        let revision =
-            ng_gateway_domain::ports::authentication::AuthenticationStore::policy_revision(
-                &authentication,
-            )
-            .await?;
+        let budget = ByteBudget::try_new(1024 * 1024)?;
+        let writer =
+            WriterSqliteWriter::start(db.clone(), db.clone(), Default::default(), &budget)?;
+        let authentication = SqliteAuthentication::new(db.clone(), Arc::clone(&writer));
+        let revision = AuthenticationStore::policy_revision(&authentication).await?;
         let previous = AuthorizationPolicyQuotaLimits::from(&Authentication::default());
         let patch = AuthorizationPolicyQuotaPatch {
             max_policy_entries: Some(QuotaAmount(1024)),
@@ -517,6 +612,7 @@ mod tests {
             registered.receipt().operation_id
         );
         assert_eq!(pending.intent.desired.max_policy_entries, 1024);
+        writer.shutdown().await?;
         db.close().await?;
         Ok(())
     }
@@ -805,8 +901,8 @@ mod tests {
                 ],
             ))
             .await?;
-        let staged = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+        let staged = time::timeout(
+            Duration::from_secs(2),
             unresolved_in::<ExtensionStoreQuotaPatch>(&transaction),
         )
         .await??

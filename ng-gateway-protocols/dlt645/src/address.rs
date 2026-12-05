@@ -1,7 +1,10 @@
 //! Six native BCD octets; textual and wire identities have one checked conversion.
 
 use crate::error::Error;
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// A validated wire address, including explicit wildcard or broadcast addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,8 +57,8 @@ impl FromStr for Address {
     }
 }
 
-impl fmt::Display for Address {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Address {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         for byte in self.0.iter().rev() {
             write!(f, "{byte:02X}")?;
         }

@@ -1,3 +1,5 @@
+use ::anyhow::Result as AnyhowResult;
+use serde_json::Value;
 #[path = "../collection.rs"]
 mod collection;
 
@@ -6,6 +8,7 @@ mod native_peer;
 
 use super::*;
 use crate::{
+    handle::control_tests::native_peer::ControlPeer,
     node_ref::namespace_map,
     types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy},
 };
@@ -14,8 +17,13 @@ use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     admission::{ByteBudget as SdkBudget, ByteLease, DataLease},
     allocation::Shared,
-    control::{ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
-    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch},
+    control::{
+        ControlIdentity, ControlOutcome, ControlProgress, ControlTarget, ProtocolCompletion,
+    },
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch,
+        TimedIngressReceipt,
+    },
     northward::NorthwardData,
     southward::{
         model::ConnectionPolicy,
@@ -23,12 +31,18 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use opcua_client::{services::Read, ClientBuilder, IdentityToken, UARequest};
+use opcua_client::{
+    services::{subscriptions::PublishLimits, Read},
+    transport::admission::RequestSend,
+    ClientBuilder, IdentityToken, UARequest,
+};
 use opcua_types::{
-    admission::shared::SharedDecoded, array::Array, EndpointDescription, MessageSecurityMode,
-    UserTokenPolicy, Variant,
+    admission::shared::SharedDecoded, array::Array, ContextOwned, EndpointDescription,
+    MessageSecurityMode, UserTokenPolicy, Variant,
 };
 use std::{
+    num::NonZeroUsize,
+    path::Path,
     sync::atomic::AtomicUsize,
     time::{Duration, Instant},
 };
@@ -56,27 +70,26 @@ impl SampleIngress for InactiveIngress {
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
-        _: std::time::Instant,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        _: Instant,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::Inactive)
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
@@ -112,10 +125,8 @@ fn handle() -> OpcUaHandle {
             max_failed_keep_alive_count: 3,
             subscribe_batch_size: 10,
             max_concurrent_reads: 4,
-            max_pending_service_requests:
-                opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT,
-            max_pending_publish_requests:
-                opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
+            max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
+            max_pending_publish_requests: PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
             max_timeouts: 3,
         },
     };
@@ -142,7 +153,7 @@ fn handle() -> OpcUaHandle {
 }
 
 #[test]
-fn retired_driver_read_mode_is_rejected_before_activation() -> anyhow::Result<()> {
+fn retired_driver_read_mode_is_rejected_before_activation() -> AnyhowResult<()> {
     let mut configuration = serde_json::to_value(&handle().inner.config)?;
     configuration["readMode"] = serde_json::json!(1);
     assert!(serde_json::from_value::<OpcUaChannelConfig>(configuration).is_err());
@@ -150,7 +161,7 @@ fn retired_driver_read_mode_is_rejected_before_activation() -> anyhow::Result<()
 }
 
 #[test]
-fn collection_read_window_is_finite_in_typed_and_serialized_configuration() -> anyhow::Result<()> {
+fn collection_read_window_is_finite_in_typed_and_serialized_configuration() -> AnyhowResult<()> {
     let mut configuration = serde_json::to_value(&handle().inner.config)?;
     configuration
         .as_object_mut()
@@ -175,7 +186,7 @@ fn collection_read_window_is_finite_in_typed_and_serialized_configuration() -> a
     Ok(())
 }
 #[test]
-fn native_request_lanes_reject_zero_and_out_of_range_configurations() -> anyhow::Result<()> {
+fn native_request_lanes_reject_zero_and_out_of_range_configurations() -> AnyhowResult<()> {
     for (field, expected) in [
         ("maxPendingPublishRequests", 16),
         ("maxPendingServiceRequests", 64),
@@ -271,12 +282,11 @@ fn namespaces(session: &Session, reordered: bool) -> DriverResult<()> {
         .map_err(|error| DriverError::SessionError(error.to_string()))?;
     Ok(())
 }
-fn session(path: &std::path::Path) -> anyhow::Result<SharedDecoded<Session>> {
+fn session(path: &Path) -> AnyhowResult<SharedDecoded<Session>> {
     let mut client = ClientBuilder::new(path, {
-        let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
-            root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(
+            root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                 .expect("test quota total"),
         )
         .expect("test budget admission")
@@ -303,7 +313,7 @@ fn session(path: &std::path::Path) -> anyhow::Result<SharedDecoded<Session>> {
 }
 
 #[test]
-fn aliases_and_reindexed_namespaces_share_the_same_physical_binding() -> anyhow::Result<()> {
+fn aliases_and_reindexed_namespaces_share_the_same_physical_binding() -> AnyhowResult<()> {
     let dir = tempfile::tempdir()?;
     let session = session(dir.path())?;
     let handle = handle();
@@ -396,7 +406,7 @@ struct DispatchProbe {
 }
 #[async_trait]
 impl ControlProgress for DispatchProbe {
-    async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ValidationError(
             "unexpected audit-budget preflight".into(),
         ))
@@ -415,19 +425,15 @@ impl ControlProgress for DispatchProbe {
             }
         }
     }
-    async fn record_selected(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selected(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::InvalidStateError("unexpected select".into()))
     }
-    async fn record_awaiting_termination(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_awaiting_termination(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::InvalidStateError(
             "unexpected enhanced acceptance".into(),
         ))
     }
-    async fn record_termination(
-        &self,
-        _: ng_gateway_sdk::control::ProtocolCompletion,
-        _: serde_json::Value,
-    ) -> DriverResult<()> {
+    async fn record_termination(&self, _: ProtocolCompletion, _: Value) -> DriverResult<()> {
         Err(DriverError::InvalidStateError(
             "unexpected termination".into(),
         ))
@@ -437,13 +443,13 @@ impl ControlProgress for DispatchProbe {
             "unexpected retained selection".into(),
         ))
     }
-    async fn record_selection_released(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_released(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::InvalidStateError(
             "unexpected selection release".into(),
         ))
     }
 
-    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::InvalidStateError(
             "unexpected selection cancellation".into(),
@@ -455,7 +461,7 @@ fn control_context(
     writes: &[ResolvedWrite],
     progress: Arc<dyn ControlProgress>,
     cancellation: CancellationToken,
-) -> anyhow::Result<ControlContext> {
+) -> AnyhowResult<ControlContext> {
     // This standalone fixture owns its receiving domain; it is not a host identity witness.
     let fixture_original = SdkBudget::try_new(1024 * 1024)?;
     let receiving = Shared::try_new(&fixture_original, || {
@@ -490,9 +496,9 @@ fn control_context(
 }
 
 #[tokio::test]
-async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch(
-) -> anyhow::Result<()> {
-    let peer = native_peer::ControlPeer::connect().await?;
+async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch() -> AnyhowResult<()>
+{
+    let peer = ControlPeer::connect().await?;
     let session = peer.session.clone();
     let handle = handle();
     handle.attach_session(session.clone());
@@ -528,8 +534,8 @@ async fn namespace_change_during_host_grant_is_rejected_before_native_dispatch(
 
 #[tokio::test]
 async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_writes(
-) -> anyhow::Result<()> {
-    let peer = native_peer::ControlPeer::connect().await?;
+) -> AnyhowResult<()> {
+    let peer = ControlPeer::connect().await?;
     let session = peer.session.clone();
     let handle = handle();
     handle.attach_session(session.clone());
@@ -542,7 +548,7 @@ async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_
         dispatch_calls: AtomicUsize::new(0),
     });
     let mut owners = Vec::new();
-    for _ in 0..opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT.get() {
+    for _ in 0..RequestSend::DEFAULT_SERVICE_LIMIT.get() {
         owners.push(
             Write::new(&session)
                 .node(WriteValue::value_attr(
@@ -633,9 +639,9 @@ async fn saturated_native_admission_rejects_before_host_grant_and_recovers_real_
 
 #[tokio::test]
 async fn denied_or_cancelled_host_permission_never_submits_the_prepared_native_write(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for cancelled in [false, true] {
-        let peer = native_peer::ControlPeer::connect().await?;
+        let peer = ControlPeer::connect().await?;
         let session = peer.session.clone();
         let handle = handle();
         handle.attach_session(session.clone());
@@ -689,12 +695,12 @@ async fn denied_or_cancelled_host_permission_never_submits_the_prepared_native_w
 }
 
 #[test]
-fn ordinary_service_budget_covers_the_declared_read_window_and_keepalive() -> anyhow::Result<()> {
+fn ordinary_service_budget_covers_the_declared_read_window_and_keepalive() -> AnyhowResult<()> {
     for reads in [1_usize, 4, 64] {
         let mut configuration = handle().inner.config.clone();
         configuration.max_concurrent_reads = reads;
-        configuration.max_pending_service_requests = std::num::NonZeroUsize::new(reads)
-            .ok_or_else(|| anyhow::anyhow!("nonzero read window"))?;
+        configuration.max_pending_service_requests =
+            NonZeroUsize::new(reads).ok_or_else(|| anyhow::anyhow!("nonzero read window"))?;
         assert!(
             matches!(
                 configuration.validate(),
@@ -702,15 +708,15 @@ fn ordinary_service_budget_covers_the_declared_read_window_and_keepalive() -> an
             ),
             "declared Read concurrency leaves no Session KeepAlive capacity"
         );
-        configuration.max_pending_service_requests = std::num::NonZeroUsize::new(reads + 1)
-            .ok_or_else(|| anyhow::anyhow!("nonzero service limit"))?;
+        configuration.max_pending_service_requests =
+            NonZeroUsize::new(reads + 1).ok_or_else(|| anyhow::anyhow!("nonzero service limit"))?;
         configuration.validate()?;
     }
     Ok(())
 }
 
 #[test]
-fn delayed_native_loop_cleanup_cannot_detach_the_new_attempt_session() -> anyhow::Result<()> {
+fn delayed_native_loop_cleanup_cannot_detach_the_new_attempt_session() -> AnyhowResult<()> {
     let first_path = tempfile::tempdir()?;
     let next_path = tempfile::tempdir()?;
     let first = session(first_path.path())?;

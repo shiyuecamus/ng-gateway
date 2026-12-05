@@ -1,20 +1,27 @@
 use super::{SupervisorLoop, SupervisorParams};
 use crate::{
-    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress},
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
+        TimedIngressReceipt,
+    },
     northward::NorthwardData,
     supervision::{
         protocol::{Connector, RunOutcome, Session, SessionContext},
-        state::{FailureKind, FailurePhase},
+        state::{FailureKind, FailurePhase, Phase},
     },
 };
 use std::{
+    error::Error as StdError,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{watch::error::RecvError, Semaphore},
+    time::timeout,
+};
 
 struct Fixture {
     started: Semaphore,
@@ -55,7 +62,7 @@ struct FixtureSession(Arc<Fixture>);
 
 #[tokio::test]
 async fn invalid_retry_policy_fails_before_any_native_connect_and_joins_connector_cleanup(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(false, false);
     let mut params = SupervisorParams::default();
     params.retry_policy.multiplier = f64::NAN;
@@ -63,10 +70,10 @@ async fn invalid_retry_policy_fails_before_any_native_connect_and_joins_connecto
         SupervisorLoop::new_noop(FixtureConnector(Arc::clone(&fixture)), params, None);
     let handle = Arc::new(supervisor).start();
     timeout(Duration::from_secs(1), async {
-        while state.borrow().phase != crate::supervision::state::Phase::Failed {
+        while state.borrow().phase != Phase::Failed {
             state.changed().await?;
         }
-        Ok::<_, tokio::sync::watch::error::RecvError>(())
+        Ok::<_, RecvError>(())
     })
     .await??;
     {
@@ -88,8 +95,7 @@ async fn invalid_retry_policy_fails_before_any_native_connect_and_joins_connecto
 }
 
 #[tokio::test]
-async fn stopped_state_is_retained_after_all_subscribers_leave(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn stopped_state_is_retained_after_all_subscribers_leave() -> Result<(), Box<dyn StdError>> {
     for failed in [false, true] {
         let fixture = Fixture::new(failed, false);
         let (supervisor, state) = SupervisorLoop::new_noop(
@@ -100,10 +106,7 @@ async fn stopped_state_is_retained_after_all_subscribers_leave(
         let supervisor = Arc::new(supervisor);
         let handle = Arc::clone(&supervisor).start();
         fixture.started.acquire().await?.forget();
-        assert_eq!(
-            state.borrow().phase,
-            crate::supervision::state::Phase::Connected
-        );
+        assert_eq!(state.borrow().phase, Phase::Connected);
         drop(state);
         fixture.release.add_permits(1);
         let result = handle.stop().await;
@@ -112,9 +115,9 @@ async fn stopped_state_is_retained_after_all_subscribers_leave(
         assert_eq!(
             final_state.borrow().phase,
             if failed {
-                crate::supervision::state::Phase::Failed
+                Phase::Failed
             } else {
-                crate::supervision::state::Phase::Disconnected
+                Phase::Disconnected
             }
         );
     }
@@ -123,7 +126,7 @@ async fn stopped_state_is_retained_after_all_subscribers_leave(
 
 #[tokio::test]
 async fn first_subscriber_observes_connection_established_before_it_subscribed(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(false, false);
     let (supervisor, state) = SupervisorLoop::new_noop(
         FixtureConnector(Arc::clone(&fixture)),
@@ -138,7 +141,7 @@ async fn first_subscriber_observes_connection_established_before_it_subscribed(
     let phase = current.borrow().phase;
     fixture.release.add_permits(1);
     handle.stop().await?;
-    assert_eq!(phase, crate::supervision::state::Phase::Connected);
+    assert_eq!(phase, Phase::Connected);
     Ok(())
 }
 
@@ -226,7 +229,7 @@ impl Session for FixtureSession {
 }
 
 #[tokio::test]
-async fn cancelled_stop_caller_preserves_the_owner() -> Result<(), Box<dyn std::error::Error>> {
+async fn cancelled_stop_caller_preserves_the_owner() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(false, false);
     let (supervisor, _) = SupervisorLoop::new_noop(
         FixtureConnector(Arc::clone(&fixture)),
@@ -250,8 +253,7 @@ async fn cancelled_stop_caller_preserves_the_owner() -> Result<(), Box<dyn std::
 }
 
 #[tokio::test]
-async fn shutdown_timeout_retains_task_and_blocks_early_success(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn shutdown_timeout_retains_task_and_blocks_early_success() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(false, false);
     let (supervisor, _) = SupervisorLoop::new_noop(
         FixtureConnector(Arc::clone(&fixture)),
@@ -273,7 +275,7 @@ async fn shutdown_timeout_retains_task_and_blocks_early_success(
 
 #[tokio::test]
 async fn connector_shutdown_is_joined_after_session_and_retained_after_waiter_cancellation(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(false, false);
     fixture
         .connector_shutdown_block
@@ -307,7 +309,7 @@ async fn connector_shutdown_is_joined_after_session_and_retained_after_waiter_ca
 }
 
 #[tokio::test]
-async fn failed_close_is_sticky_and_never_reconnects() -> Result<(), Box<dyn std::error::Error>> {
+async fn failed_close_is_sticky_and_never_reconnects() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(true, true);
     let (supervisor, mut state) = SupervisorLoop::new_noop(
         FixtureConnector(Arc::clone(&fixture)),
@@ -319,7 +321,7 @@ async fn failed_close_is_sticky_and_never_reconnects() -> Result<(), Box<dyn std
     fixture.release.add_permits(1);
     timeout(
         Duration::from_secs(1),
-        state.wait_for(|state| state.phase == crate::supervision::state::Phase::Failed),
+        state.wait_for(|state| state.phase == Phase::Failed),
     )
     .await??;
     let first = handle
@@ -336,8 +338,7 @@ async fn failed_close_is_sticky_and_never_reconnects() -> Result<(), Box<dyn std
 }
 
 #[tokio::test]
-async fn failed_initialization_always_awaits_native_shutdown(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn failed_initialization_always_awaits_native_shutdown() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(true, false);
     fixture.fail_init.store(true, Ordering::Release);
     let (supervisor, _) = SupervisorLoop::new_noop(
@@ -385,27 +386,26 @@ impl SampleIngress for GenerationIngress {
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
-        _: std::time::Instant,
-    ) -> Result<crate::ingress::TimedIngressReceipt, IngressError> {
+        _: Instant,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::UnsupportedEnvelope)
     }
     fn accept_with_work(
         &self,
-        generation: crate::ingress::IngressGeneration,
-        data: &[crate::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut crate::ingress::IngressWork,
-    ) -> Result<crate::ingress::TimedIngressReceipt, crate::ingress::IngressError> {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => {
-                self.accept(generation, data)
-                    .map(|receipt| crate::ingress::TimedIngressReceipt {
-                        receipt,
-                        admitted_no_later_than: std::time::Instant::now(),
-                    })
-            }
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
+                    receipt,
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
@@ -420,7 +420,7 @@ impl SampleIngress for GenerationIngress {
 
 #[tokio::test]
 async fn publication_uses_host_generation_and_rejects_replaced_authority(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(false, false);
     let ingress = Arc::new(GenerationIngress(AtomicU64::new(93)));
     let (supervisor, _) = SupervisorLoop::new_noop(

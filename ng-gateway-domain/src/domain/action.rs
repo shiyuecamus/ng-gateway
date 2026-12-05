@@ -1,13 +1,13 @@
 use super::common::SortParams;
-use crate::enums::common::DataType as ConfigDataType;
 use ng_gateway_models::{query::PageWindow, value::data_type::DataType};
 use ng_gateway_sdk::{
     error::DriverError,
+    southward::model::Parameter as ModelParameter,
     transform::Transform,
     ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value as Json;
+use serde_json::{Map, Value as Json};
 use validator::Validate;
 
 /// Validated action filters, sorting and numbered window for persistence.
@@ -41,7 +41,7 @@ pub struct Parameter {
     /// Required
     pub required: bool,
     /// Default value
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Json>,
     /// Max value
     pub max_value: Option<f64>,
     /// Min value
@@ -56,10 +56,10 @@ pub struct Parameter {
     #[serde(default)]
     pub transform_negate: bool,
     /// Driver configuration
-    pub driver_config: serde_json::Value,
+    pub driver_config: Json,
 }
 
-impl From<Parameter> for ng_gateway_sdk::southward::model::Parameter {
+impl From<Parameter> for ModelParameter {
     fn from(value: Parameter) -> Self {
         Self {
             name: value.name,
@@ -119,7 +119,7 @@ impl FromValidatedRow for NewAction {
         context: &RowMappingContext,
     ) -> Result<Self, DriverError> {
         fn ensure_str(
-            map: &serde_json::Map<String, serde_json::Value>,
+            map: &Map<String, Json>,
             key: &str,
             row_idx: usize,
         ) -> Result<String, DriverError> {
@@ -133,18 +133,15 @@ impl FromValidatedRow for NewAction {
                 )))
         }
 
-        fn as_i64(v: &serde_json::Value) -> Option<i64> {
+        fn as_i64(v: &Json) -> Option<i64> {
             match v {
-                serde_json::Value::Number(n) => n.as_i64(),
-                serde_json::Value::String(s) => s.parse::<i64>().ok(),
+                Json::Number(n) => n.as_i64(),
+                Json::String(s) => s.parse::<i64>().ok(),
                 _ => None,
             }
         }
 
-        fn get_enum_i16(
-            map: &serde_json::Map<String, serde_json::Value>,
-            key: &str,
-        ) -> Option<i16> {
+        fn get_enum_i16(map: &Map<String, Json>, key: &str) -> Option<i16> {
             map.get(key)
                 .and_then(as_i64)
                 .and_then(|n| i16::try_from(n).ok())
@@ -160,9 +157,12 @@ impl FromValidatedRow for NewAction {
         let dt_code = get_enum_i16(&row.values, "param_data_type").ok_or(
             DriverError::ExecutionError(format!("row {}: invalid param_data_type", row.row_index)),
         )?;
-        let data_type = ConfigDataType::try_from(dt_code)
-            .map_err(|e| DriverError::ExecutionError(format!("row {}: {}", row.row_index, e)))?
-            .into();
+        let data_type = DataType::try_from(dt_code).map_err(|code| {
+            DriverError::ExecutionError(format!(
+                "row {}: Unsupported data type: {code}",
+                row.row_index
+            ))
+        })?;
 
         let required = row
             .values
@@ -177,8 +177,7 @@ impl FromValidatedRow for NewAction {
             .get("param_transform_data_type")
             .and_then(|v| v.as_i64())
             .and_then(|n| i16::try_from(n).ok())
-            .and_then(|n| ConfigDataType::try_from(n).ok())
-            .map(Into::into);
+            .and_then(|n| DataType::try_from(n).ok());
         let transform_scale = row
             .values
             .get("param_transform_scale")
@@ -196,7 +195,7 @@ impl FromValidatedRow for NewAction {
             .values
             .get("driver_config")
             .cloned()
-            .unwrap_or(Json::Object(serde_json::Map::new()));
+            .unwrap_or(Json::Object(Map::new()));
 
         Ok(NewAction {
             device_id,

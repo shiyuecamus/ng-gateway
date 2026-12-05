@@ -1,5 +1,6 @@
 //! Real full-boot SQLite with inert authority metadata and read-only route projections.
 
+use crate::control_operation;
 use ng_gateway_models::control::binding::PhysicalAuthorityId;
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use ng_gateway_test_support::sqlite::InstalledSqlite;
@@ -11,13 +12,13 @@ use sea_orm::{
     },
     ConnectionTrait, DatabaseConnection, QueryResult, SqlxSqliteConnector,
 };
-use std::io;
+use std::{error::Error as StdError, io::Error as IoError};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 /// Fallible test setup preserves original diagnostic detail.
 pub(in crate::control_authority) type TestResult<T = ()> =
-    Result<T, Box<dyn std::error::Error + Send + Sync>>;
+    Result<T, Box<dyn StdError + Send + Sync>>;
 
 const AUTHORITY_COLUMNS: &[&str] = &[
     "authority_id",
@@ -167,9 +168,9 @@ impl Fixture {
             "SELECT * FROM control_authority_route_binding LIMIT 1"
         };
         self.db
-            .query_one_raw(crate::control_operation::statement(sql, vec![]))
+            .query_one_raw(control_operation::statement(sql, vec![]))
             .await?
-            .ok_or_else(|| io::Error::other("inert projection unexpectedly lacks its row").into())
+            .ok_or_else(|| IoError::other("inert projection unexpectedly lacks its row").into())
     }
 
     /// Close the actual pool, then join its native worker and check row credit retirement.
@@ -194,7 +195,7 @@ fn columns(names: &[&str], overrides: &[(&str, &str)], omitted: &[&str]) -> Test
     if overrides.iter().any(|(name, _)| !names.contains(name))
         || omitted.iter().any(|name| !names.contains(name))
     {
-        return Err(io::Error::other("unknown authority/route fixture column").into());
+        return Err(IoError::other("unknown authority/route fixture column").into());
     }
     Ok(names
         .iter()

@@ -1,5 +1,7 @@
 //! Inspect authored Rust rules with exact source provenance.
 
+use serde_json::Value;
+mod body_test_cfg;
 mod coverage;
 mod native_macro_inputs;
 mod native_macro_policy;
@@ -8,32 +10,61 @@ mod native_macro_test;
 mod native_review;
 
 use super::{
-    ambient_policy, contract_policy, dependency_graph, error_policy, fallible_policy,
+    ambient_policy, dependency_graph, error_policy, fallible_policy,
     fixture_inputs::FixtureInputs,
-    function_policy, glob_policy, lint_inputs, macro_policy, module_layout, public_surface_policy,
-    resource_policy, semantic_receipt, serde_flow_policy, vendor_provenance,
+    glob_policy, macro_policy, module_layout, resource_policy, serde_flow_policy,
+    vendor_provenance,
     workspace::{git_paths, Workspace},
 };
-use crate::{protocol_boundary, sdk_public_paths, test_layout};
-use anyhow::{anyhow, ensure, Context, Result};
+use crate::{
+    architecture::{
+        ambient_policy::Report as AmbientPolicyReport,
+        authored::{
+            coverage::SelectedReadback, native_macro_inputs::Candidate,
+            native_macro_policy::Report as NativeMacroPolicyReport, native_macro_test::Scope,
+            native_review::Summary,
+        },
+        contract_policy::Report as ContractPolicyReport,
+        dependency_graph::Report as DependencyGraphReport,
+        error_policy::Report as ErrorPolicyReport,
+        fallible_policy::Report as FalliblePolicyReport,
+        function_policy::Report as FunctionPolicyReport,
+        glob_policy::Report as GlobPolicyReport,
+        lint_inputs::Report as LintInputsReport,
+        macro_policy::Report as MacroPolicyReport,
+        module_layout::Report as ModuleLayoutReport,
+        public_surface_policy::Report as PublicSurfacePolicyReport,
+        resource_policy::Report as ResourcePolicyReport,
+        semantic_receipt::{Assembly, Identity},
+        serde_flow_policy::Report as SerdeFlowPolicyReport,
+        use_site_policy::Report as UseSitePolicyReport,
+        vendor_provenance::Report as VendorProvenanceReport,
+    },
+    protocol_boundary::{self, Overview},
+    sdk_public_paths, test_layout,
+};
+use anyhow::{anyhow, ensure, Context, Result as AnyhowResult};
 use heck::ToSnakeCase;
-use proc_macro2::{Span, TokenTree};
+use proc_macro2::{extra, Span, TokenTree};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
+    io::{self, ErrorKind as StdErrorKind, Write},
+    mem,
     path::{Component, Path, PathBuf},
     process::Command,
 };
 use syn::{
+    parse::ParseStream,
     punctuated::Punctuated,
     spanned::Spanned,
     visit::{self, Visit},
-    Attribute, Block, ExprUnsafe, ForeignItem, ForeignItemFn, ImplItem, ImplItemFn, Item, ItemFn,
-    ItemForeignMod, ItemImpl, ItemMod, ItemTrait, ItemUse, Meta, Safety, Signature,
-    StaticMutability, Token, TraitItem, TraitItemFn, TypeFnPtr, UseRename, UseTree, Visibility,
+    Attribute, Block, Error as SynError, ExprUnsafe, File, ForeignItem, ForeignItemFn, Ident,
+    ImplItem, ImplItemFn, Item, ItemFn, ItemForeignMod, ItemImpl, ItemMod, ItemTrait, ItemUse,
+    Macro, Meta, Result as SynResult, Safety, Signature, StaticMutability, Token, TraitItem,
+    TraitItemFn, TypeFnPtr, UseRename, UseTree, Visibility,
 };
 
 pub(crate) const FORWARDING_IMPORT: &str = "AR005";
@@ -90,12 +121,21 @@ struct SourceFailure {
     message: String,
 }
 
+/// Original source coordinates for a test selector in an executable body.
+#[derive(Serialize)]
+struct SourceTestConfiguration<'a> {
+    package: &'a str,
+    file: PathBuf,
+    #[serde(flatten)]
+    position: Position,
+}
+
 #[derive(Serialize)]
 struct SourceNativeMacroCandidate<'a> {
     package: &'a str,
     file: PathBuf,
     #[serde(flatten)]
-    candidate: native_macro_inputs::Candidate,
+    candidate: Candidate,
 }
 
 /// A name-based review candidate anchored to the complete authored definition.
@@ -141,9 +181,9 @@ struct FunctionNameResults<'report, 'source> {
     expired: Vec<&'report FunctionNameDecision>,
 }
 
-fn function_name_decisions(root: &Path) -> Result<Vec<FunctionNameDecision>> {
-    let ledger = root.join("ng-gateway-xtask/policy/phase-01/ledger.json");
-    let ledger: serde_json::Value =
+fn function_name_decisions(root: &Path) -> AnyhowResult<Vec<FunctionNameDecision>> {
+    let ledger = root.join("ng-gateway-xtask/verification/ledger.json");
+    let ledger: Value =
         serde_json::from_slice(&fs::read(&ledger).context("Read Phase-01 review ledger")?)?;
     let groups = ledger["decisions"]
         .as_array()
@@ -161,7 +201,7 @@ fn function_name_decisions(root: &Path) -> Result<Vec<FunctionNameDecision>> {
 fn review_function_names<'report, 'source>(
     current: &'report [SourceFunctionReview<'source>],
     decisions: &'report [FunctionNameDecision],
-) -> Result<FunctionNameResults<'report, 'source>> {
+) -> AnyhowResult<FunctionNameResults<'report, 'source>> {
     let mut indexed = BTreeMap::new();
     for entry in decisions {
         ensure!(
@@ -248,34 +288,36 @@ struct Report<'a> {
     files_scanned: usize,
     fixture_rust_inputs: &'a BTreeMap<PathBuf, String>,
     vendor_sources_pending: usize,
-    vendor_provenance: vendor_provenance::Report,
+    vendor_provenance: VendorProvenanceReport,
     absent_git_sources: Vec<PathBuf>,
-    module_layout: module_layout::Report,
+    module_layout: ModuleLayoutReport,
     findings: Vec<SourceFinding<'a>>,
     verified_observations: Vec<SourceFinding<'a>>,
-    compiled_native_macros: Option<native_macro_policy::Report>,
+    compiled_native_macros: Option<NativeMacroPolicyReport>,
     native_macro_candidates: Vec<SourceNativeMacroCandidate<'a>>,
     function_reviews: Vec<SourceFunctionReview<'a>>,
     source_failures: Vec<SourceFailure>,
-    dependency_graph: dependency_graph::Report,
-    semantic_identity: Option<semantic_receipt::Identity>,
+    function_body_test_configuration: Vec<SourceTestConfiguration<'a>>,
+    dependency_graph: DependencyGraphReport,
+    semantic_identity: Option<Identity>,
     missing_semantic_scopes: Vec<&'static str>,
-    compiled_public_surface: Option<public_surface_policy::Report>,
-    compiled_ambient_calls: Option<ambient_policy::Report>,
-    compiled_function_bodies: Option<function_policy::Report>,
-    compiled_macro_dependencies: Option<macro_policy::Report>,
-    compiled_resources: Option<resource_policy::Report>,
-    compiled_imports: Option<glob_policy::Report>,
-    compiled_fallible_methods: Option<fallible_policy::Report>,
-    compiled_error_conversions: Option<error_policy::Report>,
+    compiled_public_surface: Option<PublicSurfacePolicyReport>,
+    compiled_ambient_calls: Option<AmbientPolicyReport>,
+    compiled_function_bodies: Option<FunctionPolicyReport>,
+    compiled_macro_dependencies: Option<MacroPolicyReport>,
+    compiled_resources: Option<ResourcePolicyReport>,
+    compiled_imports: Option<GlobPolicyReport>,
+    compiled_use_sites: Option<UseSitePolicyReport>,
+    compiled_fallible_methods: Option<FalliblePolicyReport>,
+    compiled_error_conversions: Option<ErrorPolicyReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    verified_contract_rules: Option<contract_policy::Report>,
-    compiled_serde_flows: Option<serde_flow_policy::Report>,
-    lint_inputs: lint_inputs::Report,
+    verified_contract_rules: Option<ContractPolicyReport>,
+    compiled_serde_flows: Option<SerdeFlowPolicyReport>,
+    lint_inputs: LintInputsReport,
     protocol_boundaries: ProtocolBoundaries,
     public_paths: SourceCheck,
     test_layout: SourceCheck,
-    native_reviews: native_review::Summary,
+    native_reviews: Summary,
 }
 
 #[derive(Serialize)]
@@ -283,7 +325,7 @@ struct ArchitectureOutput<'report, 'source> {
     #[serde(flatten)]
     report: &'report Report<'source>,
     #[serde(flatten)]
-    selected: &'report coverage::SelectedReadback,
+    selected: &'report SelectedReadback,
 }
 
 #[derive(Serialize)]
@@ -294,37 +336,39 @@ struct FunctionAudit<'report, 'source> {
     require_reviewed: bool,
     authored_source_sha256: &'report str,
     fixture_rust_inputs: &'report BTreeMap<PathBuf, String>,
-    vendor_provenance: &'report vendor_provenance::Report,
+    vendor_provenance: &'report VendorProvenanceReport,
     required_family_reports: [&'static str; 4],
     #[serde(flatten)]
-    selected: &'report coverage::SelectedReadback,
+    selected: &'report SelectedReadback,
     verified_observations: &'report [SourceFinding<'source>],
-    compiled_native_macros: Option<&'report native_macro_policy::Report>,
+    compiled_native_macros: Option<&'report NativeMacroPolicyReport>,
     native_macro_candidates: &'report [SourceNativeMacroCandidate<'source>],
     source_failures: &'report [SourceFailure],
+    function_body_test_configuration: &'report [SourceTestConfiguration<'source>],
     rules_inspected: &'report [&'static str],
     findings: &'report [SourceFinding<'source>],
-    dependency_graph: &'report dependency_graph::Report,
-    compiled_public_surface: Option<&'report public_surface_policy::Report>,
-    compiled_ambient_calls: Option<&'report ambient_policy::Report>,
-    compiled_resources: Option<&'report resource_policy::Report>,
-    compiled_imports: Option<&'report glob_policy::Report>,
-    lint_inputs: &'report lint_inputs::Report,
+    dependency_graph: &'report DependencyGraphReport,
+    compiled_public_surface: Option<&'report PublicSurfacePolicyReport>,
+    compiled_ambient_calls: Option<&'report AmbientPolicyReport>,
+    compiled_resources: Option<&'report ResourcePolicyReport>,
+    compiled_imports: Option<&'report GlobPolicyReport>,
+    compiled_use_sites: Option<&'report UseSitePolicyReport>,
+    lint_inputs: &'report LintInputsReport,
     unreviewed: Vec<&'report SourceFunctionReview<'source>>,
     approved_function_names: Vec<&'report FunctionNameDecision>,
     expired_function_names: Vec<&'report FunctionNameDecision>,
     authored_reviews: Vec<&'report SourceFinding<'source>>,
-    compiled_function_bodies: Option<&'report function_policy::Report>,
-    compiled_macro_dependencies: Option<&'report macro_policy::Report>,
-    compiled_fallible_methods: Option<&'report fallible_policy::Report>,
-    compiled_error_conversions: Option<&'report error_policy::Report>,
+    compiled_function_bodies: Option<&'report FunctionPolicyReport>,
+    compiled_macro_dependencies: Option<&'report MacroPolicyReport>,
+    compiled_fallible_methods: Option<&'report FalliblePolicyReport>,
+    compiled_error_conversions: Option<&'report ErrorPolicyReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    verified_contract_rules: Option<&'report contract_policy::Report>,
-    compiled_serde_flows: Option<&'report serde_flow_policy::Report>,
-    semantic_identity: Option<&'report semantic_receipt::Identity>,
+    verified_contract_rules: Option<&'report ContractPolicyReport>,
+    compiled_serde_flows: Option<&'report SerdeFlowPolicyReport>,
+    semantic_identity: Option<&'report Identity>,
     missing_semantic_scopes: &'report [&'static str],
-    native_reviews: &'report native_review::Summary,
-    module_layout: &'report module_layout::Report,
+    native_reviews: &'report Summary,
+    module_layout: &'report ModuleLayoutReport,
     protocol_boundaries: &'report ProtocolBoundaries,
     public_paths: &'report SourceCheck,
     test_layout: &'report SourceCheck,
@@ -334,7 +378,7 @@ struct FunctionAudit<'report, 'source> {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ProtocolBoundaries {
     Checked {
-        overview: protocol_boundary::Overview,
+        overview: Overview,
     },
     Violation {
         rule_id: &'static str,
@@ -350,8 +394,8 @@ enum SourceCheck {
     Violation { reason: String },
 }
 
-impl From<Result<usize>> for SourceCheck {
-    fn from(outcome: Result<usize>) -> Self {
+impl From<AnyhowResult<usize>> for SourceCheck {
+    fn from(outcome: AnyhowResult<usize>) -> Self {
         match outcome {
             Ok(count) => Self::Checked { count },
             Err(error) => Self::Violation {
@@ -362,7 +406,7 @@ impl From<Result<usize>> for SourceCheck {
 }
 
 impl SourceCheck {
-    fn write_text(&self, name: &str, output: &mut impl Write) -> Result<()> {
+    fn write_text(&self, name: &str, output: &mut impl Write) -> AnyhowResult<()> {
         match self {
             Self::Checked { count } => writeln!(output, "{name} checked: {count}")?,
             Self::Violation { reason } => writeln!(output, "{name} violation: {reason}")?,
@@ -373,14 +417,15 @@ impl SourceCheck {
 
 struct InspectedSource {
     findings: Vec<Finding>,
-    native_macro_candidates: Vec<native_macro_inputs::Candidate>,
+    native_macro_candidates: Vec<Candidate>,
     function_reviews: Vec<FunctionReview>,
+    test_configuration: Vec<Position>,
 }
 
 #[derive(Default)]
 struct Rules<'a> {
     findings: Vec<Finding>,
-    native_macro_candidates: Vec<native_macro_inputs::Candidate>,
+    native_macro_candidates: Vec<Candidate>,
     function_reviews: Vec<FunctionReview>,
     collect_function_names: bool,
     modules: Vec<String>,
@@ -389,7 +434,7 @@ struct Rules<'a> {
     enclosing_module_function: bool,
     prefix_bytes: usize,
     unused_lints: Option<&'a BTreeSet<String>>,
-    attribute_error: Option<syn::Error>,
+    attribute_error: Option<SynError>,
 }
 
 impl Rules<'_> {
@@ -498,13 +543,13 @@ impl Rules<'_> {
             for name in identifiers {
                 let key = (import.leading_colon.is_some(), name);
                 match roots.entry(key) {
-                    std::collections::btree_map::Entry::Occupied(previous) => self.record_related(
+                    Entry::Occupied(previous) => self.record_related(
                         IMPORT_HEADER,
                         import.use_token.span,
                         "Imports with the same plain root belong in a single use tree",
                         Some(*previous.get()),
                     ),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
+                    Entry::Vacant(entry) => {
                         entry.insert(import.use_token.span);
                     }
                 }
@@ -520,7 +565,7 @@ impl Rules<'_> {
         );
     }
 
-    fn attribute(&mut self, meta: &Meta, unused_lints: &BTreeSet<String>) -> syn::Result<()> {
+    fn attribute(&mut self, meta: &Meta, unused_lints: &BTreeSet<String>) -> SynResult<()> {
         if native_attribute(meta) {
             self.native_boundary(meta.path().span());
             return Ok(());
@@ -545,7 +590,7 @@ impl Rules<'_> {
             };
             self.native_boundary(span);
         } else if list.path.is_ident("cfg_attr") {
-            let conditional = list.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+            let conditional = list.parse_args_with(|input: ParseStream<'_>| {
                 // The predicate is one top-level argument. Token-tree groups keep
                 // the commas of all()/any()/not() inside that argument.
                 let _: TokenTree = input.parse()?;
@@ -580,10 +625,9 @@ impl Rules<'_> {
                 }
             }
         } else if list.path.is_ident("inline") {
-            let modes =
-                list.parse_args_with(Punctuated::<syn::Ident, Token![,]>::parse_terminated)?;
+            let modes = list.parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated)?;
             let mode = modes.first().filter(|_| modes.len() == 1).ok_or_else(|| {
-                syn::Error::new(list.path.span(), "Expected one Rust inlining mode")
+                SynError::new(list.path.span(), "Expected one Rust inlining mode")
             })?;
             if mode == "always" {
                 self.record(
@@ -600,10 +644,7 @@ impl Rules<'_> {
                     "review",
                 );
             } else {
-                return Err(syn::Error::new(
-                    mode.span(),
-                    "Unsupported Rust inlining mode",
-                ));
+                return Err(SynError::new(mode.span(), "Unsupported Rust inlining mode"));
             }
         }
         Ok(())
@@ -659,7 +700,7 @@ fn native_attribute(meta: &Meta) -> bool {
 }
 
 impl<'ast> Visit<'ast> for Rules<'_> {
-    fn visit_file(&mut self, file: &'ast syn::File) {
+    fn visit_file(&mut self, file: &'ast File) {
         self.inspect_header(&file.items);
         visit::visit_file(self, file);
     }
@@ -679,8 +720,7 @@ impl<'ast> Visit<'ast> for Rules<'_> {
         let position = self.position(item.span());
         let original = self.enclosing_item.replace(position);
         let module_function = self.block_depth == 0 && matches!(item, Item::Fn(_));
-        let outer_function =
-            std::mem::replace(&mut self.enclosing_module_function, module_function);
+        let outer_function = mem::replace(&mut self.enclosing_module_function, module_function);
         visit::visit_item(self, item);
         self.enclosing_item = original;
         self.enclosing_module_function = outer_function;
@@ -796,8 +836,8 @@ impl<'ast> Visit<'ast> for Rules<'_> {
         }
     }
 
-    fn visit_macro(&mut self, call: &'ast syn::Macro) {
-        if let Some(candidate) = native_macro_inputs::Candidate::inspect(self, call) {
+    fn visit_macro(&mut self, call: &'ast Macro) {
+        if let Some(candidate) = Candidate::inspect(self, call) {
             self.native_macro_candidates.push(candidate);
         }
         visit::visit_macro(self, call);
@@ -840,7 +880,7 @@ impl<'ast> Visit<'ast> for Rules<'_> {
 }
 
 /// Return findings without retaining any parser spans between source files.
-pub(crate) fn inspect_imports(source: &str) -> Result<Vec<Finding>> {
+pub(crate) fn inspect_imports(source: &str) -> AnyhowResult<Vec<Finding>> {
     Ok(inspect(source, None, false, None)?.findings)
 }
 
@@ -849,7 +889,7 @@ fn inspect(
     unused_lints: Option<&BTreeSet<String>>,
     collect_function_names: bool,
     fixture_context: Option<(&FixtureInputs, &Path, &Path, bool)>,
-) -> Result<InspectedSource> {
+) -> AnyhowResult<InspectedSource> {
     let result = syn::parse_file(source)
         .map_err(|error| anyhow!("Invalid Rust syntax: {error}"))
         .and_then(|syntax| {
@@ -869,25 +909,30 @@ fn inspect(
             if let Some(error) = rules.attribute_error {
                 return Err(anyhow!("Unsupported rule attribute: {error}"));
             }
+            let test_configuration = body_test_cfg::inspect(&syntax)
+                .into_iter()
+                .map(|span| rules.position(span))
+                .collect();
             Ok(InspectedSource {
                 findings: rules.findings,
                 native_macro_candidates: rules.native_macro_candidates,
                 function_reviews: rules.function_reviews,
+                test_configuration,
             })
         });
     // This analyzer has copied all coordinates into ordinary integers. Dropping the
     // fallback map avoids accumulating every source file on the analysis thread.
-    proc_macro2::extra::invalidate_current_thread_spans();
+    extra::invalidate_current_thread_spans();
     result
 }
 
 /// Read all current first-party Cargo sources, including edited and untracked files.
-pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
+pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     let root = root.canonicalize().context("Resolve architecture root")?;
     let bindings = Command::new("python3.13")
         .args([
             "-B",
-            "ng-gateway-xtask/policy/phase-01/check.py",
+            "ng-gateway-xtask/verification/check.py",
             "--verify-bindings",
         ])
         .current_dir(&root)
@@ -928,23 +973,25 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
     let dependency_graph = dependency_graph::inspect(&root)?;
     let vendor_provenance =
         vendor_provenance::inspect(&root, &paths, &dependency_graph.vendor_packages)?;
-    let mut assembly = semantic_receipt::Assembly::discover(&root)?;
+    let mut assembly = Assembly::discover(&root)?;
     let compiled_public_surface =
-        public_surface_policy::Report::read(&root, &product, &dependency_graph, &mut assembly)?;
-    let compiled_ambient_calls = ambient_policy::Report::read(&root, &product, &mut assembly)?;
-    let compiled_function_bodies = function_policy::Report::read(&root, &product, &mut assembly)?;
+        PublicSurfacePolicyReport::read(&root, &product, &dependency_graph, &mut assembly)?;
+    let compiled_ambient_calls = AmbientPolicyReport::read(&root, &product, &mut assembly)?;
+    let compiled_function_bodies = FunctionPolicyReport::read(&root, &product, &mut assembly)?;
     let compiled_macro_dependencies =
-        macro_policy::Report::read(&root, &product, &dependency_graph, &mut assembly)?;
+        MacroPolicyReport::read(&root, &product, &dependency_graph, &mut assembly)?;
     let compiled_resources =
-        resource_policy::Report::read(&root, &product, &dependency_graph, &mut assembly)?;
-    let compiled_imports = glob_policy::Report::read(&root, &product, &mut assembly)?;
-    let compiled_fallible_methods = fallible_policy::Report::read(&root, &product, &mut assembly)?;
-    let compiled_error_conversions = error_policy::Report::read(&root, &product, &mut assembly)?;
-    let verified_contract_rules = contract_policy::Report::read(&root)?;
+        ResourcePolicyReport::read(&root, &product, &dependency_graph, &mut assembly)?;
+    let compiled_imports = GlobPolicyReport::read(&root, &product, &mut assembly)?;
+    let compiled_use_sites =
+        UseSitePolicyReport::read(&root, &product, &semantic, &mut assembly, None)?;
+    let compiled_fallible_methods = FalliblePolicyReport::read(&root, &product, &mut assembly)?;
+    let compiled_error_conversions = ErrorPolicyReport::read(&root, &product, &mut assembly)?;
+    let verified_contract_rules = ContractPolicyReport::read(&root)?;
     let compiled_serde_flows =
-        serde_flow_policy::Report::read(&root, &product, &dependency_graph, &mut assembly)?;
+        SerdeFlowPolicyReport::read(&root, &product, &dependency_graph, &mut assembly)?;
     let mut layout = module_layout::inspect(&root, &layout_roots);
-    layout.bind_compiled(&root, &product, &mut assembly)?;
+    layout.bind_compiled(&root, &product, &semantic, &mut assembly)?;
     let mut report = Report {
         schema_version: 1,
         phase: "P01",
@@ -977,6 +1024,7 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
         native_macro_candidates: Vec::new(),
         function_reviews: Vec::new(),
         source_failures: Vec::new(),
+        function_body_test_configuration: Vec::new(),
         dependency_graph,
         semantic_identity: assembly.identity(),
         missing_semantic_scopes: assembly.missing_scopes().to_vec(),
@@ -986,12 +1034,13 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
         compiled_macro_dependencies,
         compiled_resources,
         compiled_imports,
+        compiled_use_sites,
         compiled_fallible_methods,
         compiled_error_conversions,
         verified_contract_rules,
         compiled_serde_flows,
-        lint_inputs: lint_inputs::Report::inspect(&root, &product, &semantic, &unused_lints)?,
-        native_reviews: native_review::Summary::default(),
+        lint_inputs: LintInputsReport::inspect(&root, &product, &semantic, &unused_lints)?,
+        native_reviews: Summary::default(),
         public_paths: sdk_public_paths::inspect(&product).into(),
         test_layout: test_layout::inspect(&product).into(),
         protocol_boundaries: match protocol_boundary::inspect(&root, &product) {
@@ -1074,6 +1123,15 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
                     Ok(inspected) => {
                         report.files_scanned += 1;
                         report.module_layout.include_authored_source(&relative);
+                        report.function_body_test_configuration.extend(
+                            inspected.test_configuration.into_iter().map(|position| {
+                                SourceTestConfiguration {
+                                    package,
+                                    file: relative.clone(),
+                                    position,
+                                }
+                            }),
+                        );
                         report
                             .findings
                             .extend(inspected.findings.into_iter().map(|finding| SourceFinding {
@@ -1121,8 +1179,8 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
     report.module_layout.classify_non_module_sources(&root)?;
     report.module_layout.finish();
     report.authored_source_sha256 = hex::encode(source_digest.finalize());
-    let mut test_macros = native_macro_test::Scope::discover(&root, &product)?;
-    let native_macros = native_macro_policy::Report::bind(
+    let mut test_macros = Scope::discover(&root, &product)?;
+    let native_macros = NativeMacroPolicyReport::bind(
         &root,
         &mut assembly,
         test_macros.as_mut(),
@@ -1144,8 +1202,14 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
     if let Some(contracts) = &report.verified_contract_rules {
         qualified_rules.extend(contracts.rules().map(str::to_owned));
     }
-    let selected = coverage::SelectedReadback::new(&root, &report, &names, qualified_rules)?;
+    let selected = SelectedReadback::new(&root, &report, &names, qualified_rules)?;
     report.required_coverage = selected.missing_full_coverage_proofs.clone();
+    if report.compiled_use_sites.is_none() {
+        report.required_coverage.push("rust-use-sites-default");
+    }
+    if report.module_layout.compiled_test_use_sites.is_none() {
+        report.required_coverage.push("rust-use-sites-tests");
+    }
     if report.required_coverage.is_empty() {
         report.coverage = "complete";
     }
@@ -1174,6 +1238,21 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
         }
     }
     ensure!(
+        report.function_body_test_configuration.is_empty(),
+        "First-party Rust contains {} test configuration sites inside executable bodies",
+        report.function_body_test_configuration.len()
+    );
+    let use_site_findings = report
+        .compiled_use_sites
+        .iter()
+        .chain(&report.module_layout.compiled_test_use_sites)
+        .map(UseSitePolicyReport::findings_count)
+        .sum::<usize>();
+    ensure!(
+        use_site_findings == 0,
+        "Rust use-site inspection has {use_site_findings} unresolved findings"
+    );
+    ensure!(
         report.required_coverage.is_empty(),
         "Phase-01 architecture coverage incomplete: {}",
         report.required_coverage.join(", ")
@@ -1190,7 +1269,7 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> Result<()> {
 }
 
 /// Resolve Rust's actual unused lint group from the pinned workspace compiler.
-fn unused_lints(root: &Path) -> Result<BTreeSet<String>> {
+fn unused_lints(root: &Path) -> AnyhowResult<BTreeSet<String>> {
     let output = Command::new("rustc")
         .args(["-W", "help"])
         .current_dir(root)
@@ -1204,7 +1283,7 @@ fn unused_lints(root: &Path) -> Result<BTreeSet<String>> {
     protected_lints(&help)
 }
 
-pub(super) fn protected_lints(help: &str) -> Result<BTreeSet<String>> {
+pub(super) fn protected_lints(help: &str) -> AnyhowResult<BTreeSet<String>> {
     let mut groups = help.lines().filter_map(|line| {
         let (name, members) = line.trim_start().split_once(char::is_whitespace)?;
         (name == "unused").then_some(members.trim())
@@ -1226,7 +1305,7 @@ pub(super) fn protected_lints(help: &str) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn read_source(path: &Path, declared_target: bool) -> Result<Option<String>> {
+fn read_source(path: &Path, declared_target: bool) -> AnyhowResult<Option<String>> {
     match path.symlink_metadata() {
         Ok(stat) => {
             ensure!(stat.is_file(), "Authored source is not a regular file");
@@ -1238,7 +1317,7 @@ fn read_source(path: &Path, declared_target: bool) -> Result<Option<String>> {
                 .context("Read authored Rust source")
                 .map(Some)
         }
-        Err(error) if !declared_target && error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if !declared_target && error.kind() == StdErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("Read authored Rust source metadata"),
     }
 }
@@ -1250,8 +1329,8 @@ impl Report<'_> {
         json_output: bool,
         require_reviewed: bool,
         names: FunctionNameResults<'_, '_>,
-        selected: &coverage::SelectedReadback,
-    ) -> Result<()> {
+        selected: &SelectedReadback,
+    ) -> AnyhowResult<()> {
         let audit = FunctionAudit {
             phase: self.phase,
             scope: "function_review_audit",
@@ -1266,6 +1345,7 @@ impl Report<'_> {
             compiled_native_macros: self.compiled_native_macros.as_ref(),
             native_macro_candidates: &self.native_macro_candidates,
             source_failures: &self.source_failures,
+            function_body_test_configuration: &self.function_body_test_configuration,
             rules_inspected: &self.rules_inspected,
             findings: &self.findings,
             dependency_graph: &self.dependency_graph,
@@ -1273,6 +1353,7 @@ impl Report<'_> {
             compiled_ambient_calls: self.compiled_ambient_calls.as_ref(),
             compiled_resources: self.compiled_resources.as_ref(),
             compiled_imports: self.compiled_imports.as_ref(),
+            compiled_use_sites: self.compiled_use_sites.as_ref(),
             lint_inputs: &self.lint_inputs,
             unreviewed: names.unreviewed,
             approved_function_names: names.approved,
@@ -1351,8 +1432,8 @@ impl Report<'_> {
         &self,
         mut output: impl Write,
         json_output: bool,
-        selected: &coverage::SelectedReadback,
-    ) -> Result<()> {
+        selected: &SelectedReadback,
+    ) -> AnyhowResult<()> {
         if json_output {
             serde_json::to_writer(
                 &mut output,
@@ -1437,7 +1518,7 @@ impl Report<'_> {
 }
 
 impl SourceFinding<'_> {
-    fn write_text(&self, mut output: impl Write) -> Result<()> {
+    fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         let result = &self.finding;
         writeln!(
             output,
@@ -1454,7 +1535,7 @@ impl SourceFinding<'_> {
 }
 
 impl SourceFunctionReview<'_> {
-    fn write_text(&self, mut output: impl Write) -> Result<()> {
+    fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         writeln!(
             output,
             "{}:{}:{} {} {} {} ({} words)",
@@ -1476,7 +1557,7 @@ mod tests {
         inspect, inspect_imports, review_function_names, unused_lints, FunctionNameDecision,
         SourceFunctionReview,
     };
-    use anyhow::{ensure, Context, Result};
+    use anyhow::{ensure, Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{
@@ -1486,7 +1567,7 @@ mod tests {
     };
 
     #[test]
-    fn reviews_expire_on_drift() -> Result<()> {
+    fn reviews_expire_on_drift() -> AnyhowResult<()> {
         let file = PathBuf::from("src/lib.rs");
         let original = "fn kept_to_describe_the_failure() -> u32 { 7 }";
         let updated = "fn kept_to_describe_the_failure() -> u32 { 8 }";
@@ -1527,7 +1608,7 @@ mod tests {
     }
 
     #[test]
-    fn function_names_bind_exact_items() -> Result<()> {
+    fn function_names_bind_exact_items() -> AnyhowResult<()> {
         let source = include_str!("../../../tests/fixtures/policy/FD001/names/source.rs");
         let expected = include_str!("../../../tests/fixtures/policy/FD001/names/expected.json");
         let expected: Vec<(String, String, usize, String)> = serde_json::from_str(expected)?;
@@ -1574,7 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn independent_rule_fixtures_report_exact_positions() -> Result<()> {
+    fn independent_rule_fixtures_report_exact_positions() -> AnyhowResult<()> {
         let unused_lints = unused_lints(Path::new(env!("CARGO_MANIFEST_DIR")))?;
         let fixtures = [
             (
@@ -1685,7 +1766,7 @@ mod tests {
                     }
                     Ok(summary)
                 })
-                .collect::<Result<Vec<Value>>>()?;
+                .collect::<AnyhowResult<Vec<Value>>>()?;
             assert_eq!(
                 json!({"findings": actual}),
                 serde_json::from_str::<Value>(expected)?
@@ -1711,7 +1792,7 @@ mod tests {
     }
 
     #[test]
-    fn positions_include_shebang_bom_unicode_and_crlf() -> Result<()> {
+    fn positions_include_shebang_bom_unicode_and_crlf() -> AnyhowResult<()> {
         let source =
             "\u{feff}#!/usr/bin/env rustx\r\nmod 模块 { pub(crate) use std::mem::size_of; }\r\n";
         let findings = inspect_imports(source)?;
@@ -1731,7 +1812,7 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn native_tokens_keep_their_innermost_item_span() -> Result<()> {
+fn native_tokens_keep_their_innermost_item_span() -> AnyhowResult<()> {
     let source = r#"
 mod sample {
     unsafe trait Contract {}
@@ -1758,7 +1839,7 @@ mod sample {
                 .get(owner.byte_start..owner.byte_end)
                 .context("native item escaped the original file")
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
 
     assert_eq!(owners.len(), 4);
     assert!(owners[0].starts_with("unsafe trait Contract"));

@@ -1,6 +1,9 @@
 //! Heap-free preparation of bounded protocol text before output byte admission.
 
-use std::{fmt, str};
+use std::{
+    fmt::{self, Arguments, Error, Result as FmtResult, Write},
+    str::{self, Utf8Error},
+};
 
 /// Fixed-capacity UTF-8 formatting storage; the selected Display implementation
 /// must itself be allocation-free when this is used before admission.
@@ -27,7 +30,7 @@ impl<const N: usize> BoundedText<N> {
     }
 
     /// Render checked protocol fields without constructing a temporary String.
-    pub fn format(arguments: fmt::Arguments<'_>) -> Result<Self, fmt::Error> {
+    pub fn format(arguments: Arguments<'_>) -> Result<Self, Error> {
         let mut text = Self::default();
         fmt::write(&mut text, arguments)?;
         Ok(text)
@@ -35,7 +38,7 @@ impl<const N: usize> BoundedText<N> {
 
     /// Render only the first Unicode scalar values without allocating the complete diagnostic.
     /// Capacity must hold the worst-case UTF-8 width of the requested prefix.
-    pub fn prefix(arguments: fmt::Arguments<'_>, characters: usize) -> Result<Self, fmt::Error> {
+    pub fn prefix(arguments: Arguments<'_>, characters: usize) -> Result<Self, Error> {
         if characters.checked_mul(4).is_none_or(|bytes| bytes > N) {
             return Err(fmt::Error);
         }
@@ -44,14 +47,14 @@ impl<const N: usize> BoundedText<N> {
             remaining: usize,
             truncated: bool,
         }
-        impl<const N: usize> fmt::Write for Prefix<'_, N> {
-            fn write_str(&mut self, value: &str) -> fmt::Result {
+        impl<const N: usize> Write for Prefix<'_, N> {
+            fn write_str(&mut self, value: &str) -> FmtResult {
                 let end = value
                     .char_indices()
                     .nth(self.remaining)
                     .map_or(value.len(), |(index, _)| index);
                 let prefix = &value[..end];
-                fmt::Write::write_str(self.text, prefix)?;
+                Write::write_str(self.text, prefix)?;
                 self.remaining -= prefix.chars().count();
                 if end < value.len() {
                     self.truncated = true;
@@ -86,8 +89,8 @@ impl<const N: usize> BoundedText<N> {
     }
 }
 
-impl<const N: usize> fmt::Write for BoundedText<N> {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+impl<const N: usize> Write for BoundedText<N> {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         let end = self
             .length
             .checked_add(value.len())
@@ -100,7 +103,7 @@ impl<const N: usize> fmt::Write for BoundedText<N> {
 }
 
 impl<'a, const N: usize> TryFrom<&'a BoundedText<N>> for &'a str {
-    type Error = str::Utf8Error;
+    type Error = Utf8Error;
 
     fn try_from(value: &'a BoundedText<N>) -> Result<Self, Self::Error> {
         str::from_utf8(&value.bytes[..value.length])

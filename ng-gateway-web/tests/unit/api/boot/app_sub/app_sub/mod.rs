@@ -1,4 +1,6 @@
 //! Actual SQLite, typed device lists, admission and final response aliases.
+use sqlx::{sqlite::SqliteResultLimitError, Error as SqlxError};
+use test::TestRequest;
 #[path = "../baseline.rs"]
 mod baseline;
 #[path = "../owned_system.rs"]
@@ -8,6 +10,7 @@ mod installed_reader;
 
 use super::receiver;
 use crate::{
+    api::boot::app_sub::{ids as app_sub_ids, receiving_tests::baseline::OriginalIds},
     ingress::{
         decode::{Decode, Scope},
         input_error,
@@ -35,8 +38,12 @@ use ng_gateway_runtime::{
 use ng_gateway_test_support::sqlite::{database_cause, sqlite_row_limit};
 use sea_orm::{sqlx, DbErr, RuntimeErr};
 use serde::Serialize;
-use serde_json::{json, Value};
-use std::{any::type_name, io, mem::discriminant};
+use serde_json::{json, Deserializer, Error as JsonError, Value};
+use std::{
+    any::type_name,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::discriminant,
+};
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
 fn params(page: u32, size: u32, filters: &[(&str, Value)]) -> TestResult<AppSubPageRequest> {
@@ -97,59 +104,58 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(value) => value
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("subscription data absent").into()),
-        Err(error) => Err(io::Error::other(format!("unexpected receiving error: {error}")).into()),
+            .ok_or_else(|| IoError::other("subscription data absent").into()),
+        Err(error) => Err(IoError::other(format!("unexpected receiving error: {error}")).into()),
     }
 }
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid typed projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid typed projection was accepted").into()),
     }
 }
 fn database_error<T>(reply: &Reply<T>) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        error => Err(io::Error::other(format!("wrong database adaptation: {error}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        error => Err(IoError::other(format!("wrong database adaptation: {error}")).into()),
     }
 }
 fn outer_error<T>(result: WebResult<T>) -> TestResult<WebError> {
     match result {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid paging succeeded").into()),
+        Ok(_) => Err(IoError::other("invalid paging succeeded").into()),
     }
 }
 fn json_position(error: &DbErr) -> TestResult<(usize, usize)> {
     let DbErr::Query(RuntimeErr::SqlxError(error)) = error else {
         return Err("expected native SQLx query error".into());
     };
-    let sqlx::Error::ColumnDecode { index, source } = error.as_ref() else {
+    let SqlxError::ColumnDecode { index, source } = error.as_ref() else {
         return Err("expected native column decode error".into());
     };
     assert_eq!(index, "\"device_ids\"");
     let json = source
-        .downcast_ref::<serde_json::Error>()
+        .downcast_ref::<JsonError>()
         .ok_or("typed serde source was replaced")?;
     Ok((json.line(), json.column()))
 }
 fn wire<T: Serialize>(reply: Reply<T>, expected: StatusCode) -> TestResult<Bytes> {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), expected);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("subscription response is not owned Bytes").into())
+        .map_err(|_| IoError::other("subscription response is not owned Bytes").into())
 }
-fn occupy_leaving(original: &ByteBudget, leave: usize) -> io::Result<Buffer<u8>> {
+fn occupy_leaving(original: &ByteBudget, leave: usize) -> StdResult<Buffer<u8>> {
     let bytes = original
         .limit()
         .checked_sub(original.used_bytes())
         .and_then(|available| available.checked_sub(leave))
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, bytes, |_| 0)
 }
 fn ids(values: &[AppSubInfo]) -> Vec<i32> {
@@ -160,17 +166,16 @@ fn ids(values: &[AppSubInfo]) -> Vec<i32> {
 async fn subscription_update_distinguishes_clear_from_omission() -> TestResult {
     let budget = ByteBudget::try_new(1024 * 1024)?;
     let mut scope = Scope::new(&budget);
-    let mut omitted = serde_json::Deserializer::from_str(r#"{"id":7}"#);
+    let mut omitted = Deserializer::from_str(r#"{"id":7}"#);
     let keep = AppSubUpdateRequest::decode(&mut scope, &mut omitted)?;
     assert_eq!(keep.all_devices, Patch::Keep);
     assert_eq!(keep.device_ids, NullablePatch::Keep);
     assert_eq!(keep.priority, Patch::Keep);
-    let mut null = serde_json::Deserializer::from_str(r#"{"id":7,"device_ids":null}"#);
+    let mut null = Deserializer::from_str(r#"{"id":7,"device_ids":null}"#);
     let clear = AppSubUpdateRequest::decode(&mut scope, &mut null)?;
     assert_eq!(clear.device_ids, NullablePatch::Clear);
-    let mut present = serde_json::Deserializer::from_str(
-        r#"{"id":7,"all_devices":false,"device_ids":[9,3,9],"priority":0}"#,
-    );
+    let mut present =
+        Deserializer::from_str(r#"{"id":7,"all_devices":false,"device_ids":[9,3,9],"priority":0}"#);
     let assigned = AppSubUpdateRequest::decode(&mut scope, &mut present)?;
     assert_eq!(assigned.all_devices, Patch::Set(false));
     assert_eq!(assigned.device_ids, NullablePatch::Set(vec![9, 3, 9]));
@@ -179,7 +184,7 @@ async fn subscription_update_distinguishes_clear_from_omission() -> TestResult {
         r#"{"id":7,"priority":null}"#,
         r#"{"id":7,"deviceIds":null}"#,
     ] {
-        let mut invalid = serde_json::Deserializer::from_str(body);
+        let mut invalid = Deserializer::from_str(body);
         assert!(AppSubUpdateRequest::decode(&mut scope, &mut invalid).is_err());
     }
     Ok(())
@@ -314,7 +319,7 @@ async fn typed_json_precedes_priority_and_required_null_is_resolved_last() -> Te
         let reply = list(&fixture, &owner).await?;
         let actual = database_error(&reply)?;
         assert_eq!(discriminant(actual), discriminant(&expected));
-        let oracle_type = type_name::<baseline::OriginalIds>();
+        let oracle_type = type_name::<OriginalIds>();
         let reference = expected.to_string();
         let mut observed = actual.to_string();
         if reference.contains(oracle_type) {
@@ -611,7 +616,7 @@ async fn both_shapes_refuse_row_working_typed_vec_and_output_then_recover_same_o
             .err()
             .ok_or("native row quota bypassed")?;
         assert!(matches!(&refused, AppSubReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
         drop(refused);
         drop(pressure);
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -637,7 +642,7 @@ async fn both_shapes_refuse_row_working_typed_vec_and_output_then_recover_same_o
         // errors and from the earlier pre-parse working-admission refusal.
         let input = same_origin.context();
         let working =
-            super::ids::working_bytes(b"[1]".len()).ok_or("fixture working bound overflow")?;
+            app_sub_ids::working_bytes(b"[1]".len()).ok_or("fixture working bound overflow")?;
         with_rows(
             &fixture,
             shape.selection(&input)?,

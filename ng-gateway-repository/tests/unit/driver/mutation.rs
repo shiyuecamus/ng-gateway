@@ -1,22 +1,45 @@
 //! Only ordinary Driver table model writes; no guard, installation, authority or control runs.
 use super::*;
-use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
+use ::chrono::DateTime;
+use ng_gateway_runtime::{
+    admission::{native::NativeJoinScope, ByteBudget},
+    allocation::Buffer,
+};
 use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteConnectOptions, SqlitePoolOptions},
         ConnectOptions,
     },
-    ActiveModelTrait, SqlxSqliteConnector, TransactionTrait,
+    ActiveModelTrait, DatabaseConnection, SqlxSqliteConnector, TransactionTrait,
 };
-use std::{error::Error, mem::discriminant};
+use std::{error::Error, io::Result as StdResult, mem::discriminant};
 use tokio::runtime::Handle;
+
+/// Exercise the same single-connection transaction boundary as installed registration.
+async fn insert(
+    driver: ActiveModel,
+    db: &DatabaseConnection,
+    receiving: &Shared<DataLease>,
+) -> Result<BackingOwner<Model, ByteLease>, DriverMutationError> {
+    let tx = db.begin().await?;
+    match create(driver, &tx, receiving).await {
+        Ok(row) => {
+            tx.commit().await?;
+            Ok(row)
+        }
+        Err(cause) => {
+            tx.rollback().await?;
+            Err(cause)
+        }
+    }
+}
 
 /// Every setup failure preserves its native source.
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 /// Independent real pools keep ORM baseline and received writes on separate native rows.
 struct Fixture {
-    db: sea_orm::DatabaseConnection,
+    db: DatabaseConnection,
     rows: ByteBudget,
     native: NativeJoinScope,
 }
@@ -61,7 +84,7 @@ impl Fixture {
     }
 }
 /// Return one actual receiving capability without a second or reconstructed budget.
-fn receiving(original: &ByteBudget) -> std::io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -85,7 +108,7 @@ fn change(case: usize) -> ActiveModel {
         }
         3 => {
             value.updated_at = ActiveValue::Set(Some(
-                chrono::DateTime::from_timestamp(1793600000, 123456789).expect("fixed calendar"),
+                DateTime::from_timestamp(1793600000, 123456789).expect("fixed calendar"),
             ))
         }
         _ => {
@@ -184,7 +207,7 @@ async fn original_create_defaults_json_and_full_returned_model_match() -> TestRe
             }
         };
         let expected = value.clone().insert(&baseline.db).await?;
-        let received = create(value, &actual.db, &receipt).await?;
+        let received = insert(value, &actual.db, &receipt).await?;
         assert_eq!(&*received, &expected);
     }
     baseline.close().await?;
@@ -192,21 +215,23 @@ async fn original_create_defaults_json_and_full_returned_model_match() -> TestRe
     Ok(())
 }
 
-/// A model-admission failure after original autocommit retains its durable row and explicit status.
+/// Receiving the complete model is part of the same registration transaction.
 #[tokio::test]
-async fn create_result_refusal_after_commit_keeps_row_and_never_replays() -> TestResult {
+async fn create_result_refusal_rolls_back_without_publishing_a_row() -> TestResult {
     let fixture = Fixture::new(true).await?;
     let original = ByteBudget::try_new(48 * 1024)?;
     let receipt = receiving(&original)?;
-    let result = create(<ActiveModel as Default>::default(), &fixture.db, &receipt).await;
+    let result = insert(<ActiveModel as Default>::default(), &fixture.db, &receipt).await;
     assert!(matches!(
         result,
-        Err(DriverMutationError::CommittedResultReceiving(1))
+        Err(DriverMutationError::Control(
+            ControlError::ReceivingCapacity
+        ))
     ));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM driver")
         .fetch_one(fixture.db.get_sqlite_connection_pool())
         .await?;
-    assert_eq!(count, 1);
+    assert_eq!(count, 0);
     fixture.close().await?;
     Ok(())
 }
@@ -218,19 +243,17 @@ async fn driver_statement_refusal_recovers_and_complete_result_outlives_pool() -
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let baseline = original.used_bytes();
     let receipt = receiving(&original)?;
-    let occupied = ng_gateway_runtime::allocation::Buffer::try_new(
-        &original,
-        original.limit() - original.used_bytes(),
-        |_| 0_u8,
-    )?;
+    let occupied = Buffer::try_new(&original, original.limit() - original.used_bytes(), |_| {
+        0_u8
+    })?;
     assert!(matches!(
-        create(<ActiveModel as Default>::default(), &fixture.db, &receipt).await,
+        insert(<ActiveModel as Default>::default(), &fixture.db, &receipt).await,
         Err(DriverMutationError::Control(
             ControlError::ReceivingCapacity
         ))
     ));
     drop(occupied);
-    let value = create(<ActiveModel as Default>::default(), &fixture.db, &receipt).await?;
+    let value = insert(<ActiveModel as Default>::default(), &fixture.db, &receipt).await?;
     assert_eq!(value.id, 1);
     drop(receipt);
     fixture.close().await?;

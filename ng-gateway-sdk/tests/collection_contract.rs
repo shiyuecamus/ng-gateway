@@ -1,3 +1,4 @@
+use chrono::Utc;
 use ng_gateway_models::{sample::PointSample, value::NGValue};
 use ng_gateway_sdk::{
     admission::ByteBudget,
@@ -13,10 +14,12 @@ use ng_gateway_sdk::{
 
 use std::{
     error::Error,
+    iter, mem,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
@@ -41,9 +44,8 @@ fn context(deadline: Instant) -> Result<CollectionContext, DriverError> {
             .iter()
             .map(CollectionPointSpec::from),
             {
-                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_sdk::admission::ByteBudget::try_new(
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
                     root.checked_add(16 * 1024 * 1024)
                         .expect("test quota total"),
                 )
@@ -78,17 +80,17 @@ fn retained_results_share_a_budget_until_their_owner_is_dropped() -> Result<(), 
     );
     let allocations = AtomicUsize::new(0);
     let payload = || {
-        let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
-        output.project(7, 2048 + 4 * std::mem::size_of::<usize>(), |point| {
+        let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
+        output.project(7, 2048 + 4 * mem::size_of::<usize>(), |point| {
             allocations.fetch_add(1, Ordering::Relaxed);
             Ok(Some(PointSample::observed(
                 point.point_id,
                 Arc::clone(&point.point_key),
                 NGValue::Binary(vec![0u8; 2048].into()),
-                chrono::Utc::now(),
+                Utc::now(),
             )))
         })?;
-        output.finish(chrono::Utc::now())
+        output.finish(Utc::now())
     };
     let first = payload()?;
     assert!(budget.used_bytes() > 2048 + ByteBudget::control_bytes().expect("root layout"));
@@ -139,22 +141,22 @@ fn pending_ingress_lease_growth_is_shared_and_released_exactly() -> Result<(), B
 fn missing_points_are_explicit_and_output_permits_survive_driver_return(
 ) -> Result<(), Box<dyn Error>> {
     let context = context(Instant::now() + Duration::from_secs(1))?;
-    let missing = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?
-        .finish(chrono::Utc::now())?;
+    let missing =
+        CollectionOutput::new(&context, iter::once((10, "device")), 0)?.finish(Utc::now())?;
     assert_eq!(missing.coverage()[0].status, PointCollectionStatus::Missing);
     let quota = Arc::new(Semaphore::new(1));
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 1)?
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 1)?
         .with_permit(Arc::clone(&quota).try_acquire_owned()?)?;
     output.project(7, 0, |point| {
         Ok(Some(PointSample::observed(
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::UInt16(42),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
     assert_eq!(quota.available_permits(), 0);
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     assert_eq!(
         outcome.coverage()[0].status,
         PointCollectionStatus::Observed
@@ -170,7 +172,7 @@ fn missing_points_are_explicit_and_output_permits_survive_driver_return(
 fn unplanned_and_duplicate_results_are_rejected_before_their_factories_run(
 ) -> Result<(), Box<dyn Error>> {
     let context = context(Instant::now() + Duration::from_secs(1))?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let called = AtomicBool::new(false);
     assert!(matches!(
         output.project(8, 0, |_| {
@@ -185,7 +187,7 @@ fn unplanned_and_duplicate_results_are_rejected_before_their_factories_run(
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::UInt16(42),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
     assert!(matches!(
@@ -232,7 +234,7 @@ async fn completion_after_a_non_yielding_decode_does_not_extend_the_deadline(
     let result = context
         .run(async {
             // Model a bounded but non-yielding protocol decode that crosses its deadline.
-            std::thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(20));
             Ok(())
         })
         .await;
@@ -298,16 +300,16 @@ fn coverage_metadata_admission_survives_context_clones_and_result_transfer(
     );
     drop(original);
     assert_eq!(budget.used_bytes(), context_charge);
-    let mut output = CollectionOutput::new(&queued, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&queued, iter::once((10, "device")), 0)?;
     output.project(7, 0, |point| {
         Ok(Some(PointSample::observed(
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::Int32(42),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     drop(queued);
     assert_eq!(
         budget.used_bytes(),

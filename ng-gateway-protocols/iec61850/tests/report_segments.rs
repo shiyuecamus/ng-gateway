@@ -2,7 +2,9 @@
 //! The peer did not transmit these segmented variants; wire interoperability
 //! for segmentation remains an external R2 gate.
 
+use ber::{DecodeBudget as BerDecodeBudget, Limits as BerLimits};
 use bytes::Bytes;
+use codec::Limits as CodecLimits;
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as BudgetLimits},
     ber::{self, BitString, Class, EncodeLimits, LengthForm, Reader, Tag, Value, Writer},
@@ -19,7 +21,9 @@ use ng_proto_iec61850::{
         },
     },
 };
-use std::sync::Arc;
+use order::{Guard, Limits as OrderLimits};
+use report::Limits as ReportLimits;
+use std::{str as std_str, sync::Arc};
 
 const CAPTURE: &str = include_str!("fixtures/mms_peer_r1_vectors.txt");
 
@@ -35,7 +39,7 @@ fn vector(name: &str) -> Bytes {
             .0
             .iter()
             .map(|pair| {
-                u8::from_str_radix(std::str::from_utf8(pair).expect("fixture ASCII"), 16)
+                u8::from_str_radix(std_str::from_utf8(pair).expect("fixture ASCII"), 16)
                     .expect("fixture hex")
             })
             .collect::<Vec<_>>(),
@@ -57,7 +61,7 @@ fn encoded_fragment(
     if sub_sequence.is_some() != more.is_some() {
         return Err(ProtocolError::InvalidMms("test segment fields disagree"));
     }
-    let mut decode = ber::DecodeBudget::new(ber::Limits::default())?;
+    let mut decode = BerDecodeBudget::new(BerLimits::default())?;
     let mut reader = Reader::new(source, &mut decode)?;
     let root = reader
         .read()?
@@ -146,18 +150,12 @@ fn binding() -> Result<Binding, ProtocolError> {
         1,
         vec!["a".into(), "b".into(), "c".into()],
         true,
-        report::Limits::default(),
+        ReportLimits::default(),
     )
 }
 
 fn assembler(limits: Limits) -> Result<Assembler, ProtocolError> {
-    Assembler::new(
-        17,
-        Arc::new(binding()?),
-        report::Limits::default(),
-        limits,
-        0,
-    )
+    Assembler::new(17, Arc::new(binding()?), ReportLimits::default(), limits, 0)
 }
 
 fn ingest<'owner, 'wire>(
@@ -167,14 +165,14 @@ fn ingest<'owner, 'wire>(
     now_ms: u64,
 ) -> Result<Outcome<'owner, 'wire>, ProtocolError> {
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let decoded = UnconfirmedFrame::decode(frame, codec::Limits::default(), &mut budget)?;
+    let decoded = UnconfirmedFrame::decode(frame, CodecLimits::default(), &mut budget)?;
     owner.ingest(association, decoded, now_ms)
 }
 
 fn parsed_report(raw: &[u8]) -> Result<Report<'_>, ProtocolError> {
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let frame = UnconfirmedFrame::decode(raw, codec::Limits::default(), &mut budget)?;
-    report::decode(frame.into_report(), 3, report::Limits::default())
+    let frame = UnconfirmedFrame::decode(raw, CodecLimits::default(), &mut budget)?;
+    report::decode(frame.into_report(), 3, ReportLimits::default())
 }
 
 #[test]
@@ -278,11 +276,11 @@ fn newer_change_wins_when_an_older_segmented_gi_finishes_later() -> Result<(), P
     let mut segments = Assembler::new(
         17,
         Arc::clone(&binding),
-        report::Limits::default(),
+        ReportLimits::default(),
         Limits::default(),
         0,
     )?;
-    let mut order = order::Guard::new(binding, order::Limits::default())?;
+    let mut order = Guard::new(binding, OrderLimits::default())?;
     assert!(matches!(
         ingest(&mut segments, 17, &gi_first, 1)?,
         Outcome::Pending

@@ -1,8 +1,10 @@
 //! One Web lifecycle for original-domain HTTP arrivals and native task retirement.
 #![forbid(unsafe_code)]
 
+use crate::ingress::{JsonFailure, JsonPolicy};
 use chrono::Utc;
 use maitake_sync::{blocking::Mutex as InlineMutex, spin::Spinlock};
+use ng_gateway_common::settings::resource_quotas;
 use ng_gateway_domain::{
     domain::resource_quota::{
         web_http_ingress::{
@@ -20,16 +22,17 @@ use ng_gateway_runtime::{
         future::AdmittedFuture,
         output::{Output, OutputOwner},
         task::TaskSet,
-        ByteBudget,
+        ByteBudget, ByteLease,
     },
     allocation::Shared,
     cancellation::Cancellation,
-    execution::RuntimeContext,
+    execution::{ProcessMemory, RuntimeContext},
 };
+use oneshot::{Receiver, Sender};
 use std::{
-    fmt,
+    fmt::{Debug, Formatter, Result as FmtResult},
     future::{poll_fn, Future},
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -41,6 +44,7 @@ use std::{
 use tokio::{
     runtime::{Handle, PreparedBlockingTask},
     sync::{oneshot, Notify},
+    time,
 };
 use uuid::Uuid;
 
@@ -75,7 +79,7 @@ fn record_refusal(counter: &AtomicU64) {
 pub(crate) struct Owner {
     owner_id: Uuid,
     created_at: Instant,
-    management_policy: OnceLock<super::JsonPolicy>,
+    management_policy: OnceLock<JsonPolicy>,
     measured: Measurements,
     original: ByteBudget,
     runtime: Handle,
@@ -102,21 +106,21 @@ enum NativeStage {
 }
 
 impl NativeStage {
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         match self {
             Self::Request { origin, direction } => origin.check_for(*direction),
             Self::Startup(startup) => {
                 if startup.cancellation.is_cancelled() {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
+                    return Err(StdErrorKind::ConnectionAborted.into());
                 }
                 if Instant::now() >= startup.deadline {
-                    return Err(io::ErrorKind::TimedOut.into());
+                    return Err(StdErrorKind::TimedOut.into());
                 }
                 Ok(())
             }
         }
     }
-    fn check_publication(&self) -> io::Result<()> {
+    fn check_publication(&self) -> StdResult<()> {
         match self {
             Self::Startup(_) => self.check(),
             Self::Request { .. } => Ok(()),
@@ -142,7 +146,7 @@ impl Owner {
         process: Cancellation,
         maximum: usize,
         native_maximum: usize,
-    ) -> io::Result<Shared<Self>> {
+    ) -> StdResult<Shared<Self>> {
         execution.check_image()?;
         Self::new_in_domain(
             execution.handle().clone(),
@@ -157,17 +161,17 @@ impl Owner {
     pub(crate) fn new_quota_management(
         execution: &RuntimeContext,
         process: Cancellation,
-    ) -> io::Result<Shared<Self>> {
+        memory: &ProcessMemory,
+    ) -> StdResult<Shared<Self>> {
         execution.ensure_current()?;
         // Admit one complete original TOML operation and the actual request/reply
         // work of two management arrivals; Web JSON already has a 1 MiB per-input ceiling.
         const BACKING: usize =
-            ng_gateway_common::settings::resource_quotas::SOURCE_OBSERVATION_RESERVATION_BYTES
-                + 4 * 1024 * 1024;
+            resource_quotas::SOURCE_OBSERVATION_RESERVATION_BYTES + 4 * 1024 * 1024;
         Self::new_in_domain(
             execution.handle().clone(),
             process,
-            ByteBudget::try_new(BACKING)?,
+            memory.reserved_category(BACKING)?,
             2,
             1,
         )
@@ -179,13 +183,13 @@ impl Owner {
         original: ByteBudget,
         maximum: usize,
         native_maximum: usize,
-    ) -> io::Result<Shared<Self>> {
+    ) -> StdResult<Shared<Self>> {
         if maximum == 0 || native_maximum == 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let capacity = maximum
             .checked_add(native_maximum)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let tasks = TaskSet::new(&original, capacity)?;
         Shared::try_new(&original.clone(), move || Self {
             owner_id: Uuid::new_v4(),
@@ -209,10 +213,10 @@ impl Owner {
     }
 
     /// Bind the immutable ordinary JSON policy also installed in the listener factory.
-    pub(crate) fn bind_management_policy(&self, policy: super::JsonPolicy) -> io::Result<()> {
+    pub(crate) fn bind_management_policy(&self, policy: JsonPolicy) -> StdResult<()> {
         self.management_policy.set(policy).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
+            IoError::new(
+                StdErrorKind::AlreadyExists,
                 "HTTP management policy already installed",
             )
         })
@@ -222,16 +226,16 @@ impl Owner {
         self.stopping.load(Ordering::Acquire) || self.process.is_cancelled()
     }
 
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.stopping() || self.failed.load(Ordering::Acquire) {
-            Err(io::ErrorKind::BrokenPipe.into())
+            Err(StdErrorKind::BrokenPipe.into())
         } else {
             Ok(())
         }
     }
 
     /// Count admission precedes the actual arrival-state allocation and body factory.
-    pub(crate) fn arrive(this: &Shared<Self>, received_at: Instant) -> io::Result<Shared<Origin>> {
+    pub(crate) fn arrive(this: &Shared<Self>, received_at: Instant) -> StdResult<Shared<Origin>> {
         this.check()?;
         let previous = this
             .active
@@ -239,13 +243,14 @@ impl Owner {
                 active.checked_add(1).filter(|next| *next <= this.maximum)
             })
             .inspect_err(|_| record_refusal(&this.measured.request_refused))
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+            .map_err(|_| StdErrorKind::WouldBlock)?;
         record_peak(&this.measured.request_peak, previous + 1);
         let slot = ArrivalSlot(this.clone());
         Shared::try_new(&this.original, move || Origin {
             slot,
             received_at,
             read_deadline: OnceLock::new(),
+            business_deadline: OnceLock::new(),
             input_cancelled: AtomicBool::new(false),
             output_cancelled: AtomicBool::new(false),
             work_active: AtomicBool::new(false),
@@ -265,7 +270,7 @@ impl Owner {
     }
 
     /// A cancelled waiter leaves actual task handles and all request slots owned.
-    pub(crate) async fn stop(&self) -> io::Result<()> {
+    pub(crate) async fn stop(&self) -> StdResult<()> {
         self.begin_stop();
         // Every poll registers the actual stop waker, then releases the registry.
         // Accepted business work may still finish or reject its native child registration.
@@ -294,7 +299,7 @@ impl Owner {
         }
         self.retired.store(true, Ordering::Release);
         if self.failed.load(Ordering::Acquire) {
-            Err(io::ErrorKind::Other.into())
+            Err(StdErrorKind::Other.into())
         } else {
             Ok(())
         }
@@ -306,10 +311,10 @@ impl Owner {
         this: &Shared<Self>,
         startup: StartupContext,
         make: F,
-    ) -> io::Result<T>
+    ) -> StdResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(StartupContext, Handle) -> io::Result<T> + Send + 'static,
+        F: FnOnce(StartupContext, Handle) -> StdResult<T> + Send + 'static,
     {
         this.check()?;
         NativeStage::Startup(startup.clone()).check()?;
@@ -330,7 +335,7 @@ impl Owner {
     pub(crate) fn startup_input(
         this: &Shared<Self>,
         startup: StartupContext,
-    ) -> io::Result<RequestInput<()>> {
+    ) -> StdResult<RequestInput<()>> {
         this.check()?;
         NativeStage::Startup(startup.clone()).check()?;
         let deadline = startup.deadline;
@@ -342,10 +347,10 @@ impl Owner {
                 _ = owner.process.cancelled() => {}
                 _ = owner.stopped.notified() => {}
                 _ = witness.cancellation.cancelled() => {}
-                _ = tokio::time::sleep_until(witness.deadline.into()) => {}
+                _ = time::sleep_until(witness.deadline.into()) => {}
             }
         })
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
         let output = Output::new(StartupOutput {
             owner: this.clone(),
             startup,
@@ -358,12 +363,7 @@ impl Owner {
             deadline,
         })?;
         let origin = Shared::map(origin, |origin| origin as &dyn RequestOrigin);
-        RequestInput::new(origin, || {
-            Ok((
-                (),
-                ng_gateway_runtime::admission::ByteLease::new(this.original.clone()),
-            ))
-        })
+        RequestInput::new(origin, || Ok(((), ByteLease::new(this.original.clone()))))
     }
 
     /// Register one bounded native stage with the same Web shutdown owner.
@@ -371,10 +371,10 @@ impl Owner {
         this: &Shared<Self>,
         stage: NativeStage,
         work: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
         stage.check()?;
         if !work.is_admitted_by(&this.original) || !stage.is_admitted_by(&this.original) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let previous = this
             .native_active
@@ -384,7 +384,7 @@ impl Owner {
                     .filter(|next| *next <= this.native_maximum)
             })
             .inspect_err(|_| record_refusal(&this.measured.native_refused))
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+            .map_err(|_| StdErrorKind::WouldBlock)?;
         record_peak(&this.measured.native_peak, previous + 1);
         let permit = NativeSlot(this.clone());
         let (job, completed): (BlockingJob, BlockingCompletion) = work.into();
@@ -426,7 +426,7 @@ impl Owner {
                                 "HTTP native callback failed"
                             );
                             worker_owner.failed.store(true, Ordering::Release);
-                            completed.reject(io::ErrorKind::Other.into());
+                            completed.reject(StdErrorKind::Other.into());
                         }
                     },
                     Err((error, refused)) => {
@@ -437,7 +437,7 @@ impl Owner {
             })?;
             Ok(())
         })
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
     }
 }
 
@@ -545,6 +545,7 @@ pub(crate) struct Origin {
     slot: ArrivalSlot,
     received_at: Instant,
     read_deadline: OnceLock<Instant>,
+    business_deadline: OnceLock<Instant>,
     input_cancelled: AtomicBool,
     output_cancelled: AtomicBool,
     /// One actual business tier per admitted original request, not a separate quota root.
@@ -557,7 +558,7 @@ impl Origin {
         this: &Shared<Self>,
         input: RequestInput<T>,
         make: Make,
-    ) -> RequestInput<io::Result<U>>
+    ) -> RequestInput<StdResult<U>>
     where
         T: Send + 'static,
         U: Send + 'static,
@@ -569,17 +570,21 @@ impl Origin {
             .origin()
             .allocation_budget()
             .is_same_domain(this.allocation_budget())
-            || input.check().is_err()
-            || this.check_for(Direction::Output).is_err()
         {
-            return input.map(|_| Err(io::ErrorKind::BrokenPipe.into()));
+            return input.map(|_| Err(StdErrorKind::BrokenPipe.into()));
+        }
+        if let Err(error) = input
+            .check()
+            .and_then(|()| this.check_for(Direction::Output))
+        {
+            return input.map(|_| Err(error));
         }
         if this
             .work_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return input.map(|_| Err(io::ErrorKind::WouldBlock.into()));
+            return input.map(|_| Err(StdErrorKind::WouldBlock.into()));
         }
         let slot = WorkSlot(this.clone());
         let (reply, receive) = oneshot::channel();
@@ -610,7 +615,7 @@ impl Origin {
         }
         match receive.await {
             Ok(result) => result,
-            Err(_) => failed.map(|()| Err(io::ErrorKind::Other.into())),
+            Err(_) => failed.map(|()| Err(StdErrorKind::Other.into())),
         }
     }
 
@@ -620,22 +625,32 @@ impl Origin {
     }
 
     /// A nested extractor may verify the original read deadline, never renew it.
-    pub(crate) fn bind_read_deadline(&self, deadline: Instant) -> io::Result<()> {
+    pub(crate) fn bind_read_deadline(&self, deadline: Instant) -> StdResult<()> {
         if self.read_deadline.set(deadline).is_err() && self.read_deadline.get() != Some(&deadline)
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         self.check_for(Direction::Input)
     }
 
+    /// Bind service admission to one absolute deadline at this original arrival.
+    pub(crate) fn bind_business_deadline(&self, deadline: Instant) -> StdResult<()> {
+        if self.business_deadline.set(deadline).is_err()
+            && self.business_deadline.get() != Some(&deadline)
+        {
+            return Err(StdErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
     /// Preserve the same admitted allocation while exposing the business origin view.
-    pub(crate) fn business(this: &Shared<Self>) -> io::Result<Shared<dyn RequestOrigin>> {
+    pub(crate) fn business(this: &Shared<Self>) -> StdResult<Shared<dyn RequestOrigin>> {
         let view = Shared::try_new(this.allocation_budget(), || BusinessOrigin(this.clone()))?;
         Ok(Shared::map(view, |origin| origin as &dyn RequestOrigin))
     }
 
     /// Construct a checked native output adapter before codec or serializer allocation.
-    pub(crate) fn output(this: &Shared<Self>, direction: Direction) -> io::Result<Output> {
+    pub(crate) fn output(this: &Shared<Self>, direction: Direction) -> StdResult<Output> {
         this.check_for(direction)?;
         let origin = this.clone();
         let budget = this.allocation_budget().clone();
@@ -653,7 +668,7 @@ impl Origin {
                     biased;
                     _ = owner.process.cancelled() => {}
                     _ = owner.stopped.notified() => {}
-                    _ = tokio::time::sleep_until(deadline.into()) => {}
+                    _ = time::sleep_until(deadline.into()) => {}
                 }
             } else {
                 tokio::select! {
@@ -663,7 +678,7 @@ impl Origin {
                 }
             }
         })
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
         Output::new(BodyOutput {
             revoked: InlineMutex::new_with_raw_mutex(Some(revoked), Spinlock::new()),
             origin,
@@ -672,7 +687,7 @@ impl Origin {
     }
 
     /// A successful upgrade retains the original slot through actual transport retirement.
-    pub(crate) fn upgrade_output(this: &Shared<Self>, timeout: Duration) -> io::Result<Upgrade> {
+    pub(crate) fn upgrade_output(this: &Shared<Self>, timeout: Duration) -> StdResult<Upgrade> {
         this.check_for(Direction::Output)?;
         let original = this.allocation_budget();
         let drain = Shared::try_new(original, || UpgradeDrain {
@@ -694,10 +709,10 @@ impl Origin {
                 }
             }
             if let Some(deadline) = watched.deadline() {
-                tokio::time::sleep_until(deadline.into()).await;
+                time::sleep_until(deadline.into()).await;
             }
         })
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
         let (retire, retired) = oneshot::channel();
         let output = Output::new(UpgradeOutput {
             expiry: InlineMutex::new_with_raw_mutex(expiry, Spinlock::new()),
@@ -713,19 +728,19 @@ impl Origin {
     }
 }
 
-impl fmt::Debug for Origin {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Origin {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.debug_struct("HttpOrigin").finish_non_exhaustive()
     }
 }
 
 impl Origin {
-    pub(super) fn record_json_refusal(&self, failure: &super::JsonFailure) {
+    pub(super) fn record_json_refusal(&self, failure: &JsonFailure) {
         let measured = &self.slot.0.measured;
         match failure {
-            super::JsonFailure::TooLarge => record_refusal(&measured.json_bytes_refused),
-            super::JsonFailure::Deadline => record_refusal(&measured.json_deadline_refused),
-            super::JsonFailure::RequestCapacity => record_refusal(&measured.json_capacity_refused),
+            JsonFailure::TooLarge => record_refusal(&measured.json_bytes_refused),
+            JsonFailure::Deadline => record_refusal(&measured.json_deadline_refused),
+            JsonFailure::RequestCapacity => record_refusal(&measured.json_capacity_refused),
             _ => {}
         }
     }
@@ -742,14 +757,14 @@ impl Origin {
         );
     }
 
-    pub(crate) fn observe_quota_source_reservation(&self, result: &io::Result<()>) {
+    pub(crate) fn observe_quota_source_reservation(&self, result: &StdResult<()>) {
         let owner = &self.slot.0;
         match result {
             Ok(()) => record_peak(
                 &owner.measured.quota_backing_peak,
                 owner.original.used_bytes(),
             ),
-            Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory => {
                 record_refusal(&owner.measured.quota_source_backing_refused);
             }
             Err(_) => {}
@@ -759,14 +774,14 @@ impl Origin {
         self.read_deadline.get().copied()
     }
     /// Read expiry fences input; process retirement fences every actual stage.
-    pub(crate) fn check_for(&self, direction: Direction) -> io::Result<()> {
+    pub(crate) fn check_for(&self, direction: Direction) -> StdResult<()> {
         self.slot.0.check()?;
         if matches!(direction, Direction::Input)
             && self
                 .read_deadline()
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(StdErrorKind::TimedOut.into());
         }
         Ok(())
     }
@@ -782,8 +797,8 @@ struct StartupInputOrigin {
     deadline: Instant,
 }
 
-impl fmt::Debug for StartupInputOrigin {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for StartupInputOrigin {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("StartupInputOrigin")
             .finish_non_exhaustive()
@@ -800,10 +815,10 @@ impl RequestOrigin for StartupInputOrigin {
     fn deadline(&self) -> Option<Instant> {
         Some(self.deadline)
     }
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         self.output.check_output()
     }
-    fn output_owner(&self) -> io::Result<Output> {
+    fn output_owner(&self) -> StdResult<Output> {
         self.check()?;
         Ok(self.output.clone())
     }
@@ -821,22 +836,22 @@ struct StartupOutput {
     revoked: InlineMutex<Option<AdmittedFuture<'static, ()>>, Spinlock>,
 }
 
-impl fmt::Debug for StartupOutput {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for StartupOutput {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.debug_struct("StartupOutput").finish_non_exhaustive()
     }
 }
 
 impl OutputOwner for StartupOutput {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_output(&self) -> StdResult<()> {
         self.owner.check()?;
         NativeStage::Startup(self.startup.clone()).check()?;
         if self.abandoned.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+            return Err(StdErrorKind::ConnectionAborted.into());
         }
         Ok(())
     }
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.check_output()?;
         let mut revoked = self.revoked.lock();
         if let Some(future) = revoked.as_mut() {
@@ -846,7 +861,7 @@ impl OutputOwner for StartupOutput {
         }
         revoked.take();
         self.check_output()?;
-        Err(io::ErrorKind::ConnectionAborted.into())
+        Err(StdErrorKind::ConnectionAborted.into())
     }
     fn allocation_budget(&self) -> &ByteBudget {
         &self.owner.original
@@ -854,7 +869,7 @@ impl OutputOwner for StartupOutput {
     fn spawn_blocking(
         &self,
         work: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
         self.check_output()?;
         Owner::spawn(
             &self.owner,
@@ -870,8 +885,8 @@ impl OutputOwner for StartupOutput {
 /// A business view retains the exact arrival while native output binds later policy.
 struct BusinessOrigin(Shared<Origin>);
 
-impl fmt::Debug for BusinessOrigin {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for BusinessOrigin {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("HttpBusinessOrigin")
             .finish_non_exhaustive()
@@ -886,13 +901,19 @@ impl RequestOrigin for BusinessOrigin {
         self.0.received_at
     }
     fn deadline(&self) -> Option<Instant> {
-        // HTTP reading cannot replace a service's configured or explicit clock.
-        None
+        self.0.business_deadline.get().copied()
     }
-    fn check(&self) -> io::Result<()> {
-        self.0.check_for(Direction::Output)
+    fn check(&self) -> StdResult<()> {
+        self.0.check_for(Direction::Output)?;
+        if self
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(StdErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
-    fn output_owner(&self) -> io::Result<Output> {
+    fn output_owner(&self) -> StdResult<Output> {
         Origin::output(&self.0, Direction::Output)
     }
 }
@@ -911,8 +932,8 @@ struct BodyOutput {
     direction: Direction,
 }
 
-impl fmt::Debug for BodyOutput {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for BodyOutput {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("HttpBodyOutput")
             .finish_non_exhaustive()
@@ -920,19 +941,19 @@ impl fmt::Debug for BodyOutput {
 }
 
 impl OutputOwner for BodyOutput {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_output(&self) -> StdResult<()> {
         self.origin.check_for(self.direction)?;
         let cancelled = match self.direction {
             Direction::Input => &self.origin.input_cancelled,
             Direction::Output => &self.origin.output_cancelled,
         };
         if cancelled.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+            return Err(StdErrorKind::ConnectionAborted.into());
         }
         Ok(())
     }
 
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.check_output()?;
         let mut revoked = self.revoked.lock();
         if let Some(future) = revoked.as_mut() {
@@ -941,7 +962,7 @@ impl OutputOwner for BodyOutput {
             }
         }
         revoked.take();
-        Err(io::ErrorKind::ConnectionAborted.into())
+        Err(StdErrorKind::ConnectionAborted.into())
     }
 
     fn allocation_budget(&self) -> &ByteBudget {
@@ -951,7 +972,7 @@ impl OutputOwner for BodyOutput {
     fn spawn_blocking(
         &self,
         work: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
         self.check_output()?;
         Owner::spawn(
             &self.origin.slot.0,
@@ -975,7 +996,7 @@ impl OutputOwner for BodyOutput {
 pub(crate) struct Upgrade {
     pub(crate) output: Output,
     pub(crate) process: Cancellation,
-    pub(crate) retired: oneshot::Receiver<()>,
+    pub(crate) retired: Receiver<()>,
 }
 
 struct UpgradeDrain {
@@ -997,11 +1018,11 @@ struct UpgradeOutput {
     origin: Shared<Origin>,
     drain: Shared<UpgradeDrain>,
     // This observer wakes after the native output owner releases the original slot.
-    _retire: oneshot::Sender<()>,
+    _retire: Sender<()>,
 }
 
-impl fmt::Debug for UpgradeOutput {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for UpgradeOutput {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("WebSocketOutput")
             .finish_non_exhaustive()
@@ -1009,12 +1030,12 @@ impl fmt::Debug for UpgradeOutput {
 }
 
 impl OutputOwner for UpgradeOutput {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_output(&self) -> StdResult<()> {
         let owner = &self.origin.slot.0;
         if self.origin.output_cancelled.load(Ordering::Acquire)
             || owner.failed.load(Ordering::Acquire)
         {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+            return Err(StdErrorKind::ConnectionAborted.into());
         }
         if owner.stopping()
             && self
@@ -1022,15 +1043,15 @@ impl OutputOwner for UpgradeOutput {
                 .deadline()
                 .is_none_or(|deadline| Instant::now() >= deadline)
         {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(StdErrorKind::TimedOut.into());
         }
         Ok(())
     }
 
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.check_output()?;
         if Pin::new(&mut *self.expiry.lock()).poll(context).is_ready() {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(StdErrorKind::TimedOut.into());
         }
         self.check_output()
     }
@@ -1039,11 +1060,8 @@ impl OutputOwner for UpgradeOutput {
         self.origin.allocation_budget()
     }
 
-    fn spawn_blocking(
-        &self,
-        _: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn spawn_blocking(&self, _: BlockingWork) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+        Err(StdErrorKind::Unsupported.into())
     }
 
     fn cancel_output(&self) {
@@ -1054,29 +1072,50 @@ impl OutputOwner for UpgradeOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingress::RequestArrival;
+    use crate::{
+        ingress::{JsonPolicy, RequestArrival},
+        response::error::WebError,
+    };
     use bytes::Bytes;
+    use ng_gateway_common::settings::resource_quotas;
     use ng_gateway_runtime::{
+        admission::ByteLease,
+        allocation::BackingOwner,
         cancellation::Authority,
         execution::{RuntimeContext, RuntimeOwner},
     };
     use ng_gateway_utils::zip_stream;
-    use std::{error::Error, sync::Arc, time::Duration};
+    use oneshot::error::TryRecvError;
+    use std::{
+        error::Error,
+        fs::{self, File},
+        io::{Error as IoError, ErrorKind as StdErrorKind, Read},
+        mem,
+        sync::{mpsc, Arc},
+        task::{Poll, Waker},
+        thread,
+        time::Duration,
+    };
+    use tokio::{
+        runtime::{Builder, Runtime},
+        time,
+    };
 
     /// The independent quota origin can retain source work when the data owner is full.
     #[test]
     fn quota_management_admits_and_joins_while_original_data_admission_is_full(
     ) -> Result<(), Box<dyn Error>> {
         let budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            budget.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), budget.clone())?.into();
         let process = Authority::new(budget.clone())?;
         runtime.block_on(async {
-            let quota = Owner::new_quota_management(&execution, process.clone().into())?;
-            quota.bind_management_policy(crate::ingress::JsonPolicy::MANAGEMENT)?;
+            let quota = Owner::new_quota_management(
+                &execution,
+                process.clone().into(),
+                &budget.clone().into(),
+            )?;
+            quota.bind_management_policy(JsonPolicy::MANAGEMENT)?;
             let data = Owner::new(execution, process.into(), 1, 1)?;
             let start = Instant::now();
             let ordinary = Owner::arrive(&data, start)?;
@@ -1086,7 +1125,7 @@ mod tests {
                 .ok_or("original data reservation")?;
             assert!(matches!(
                 Owner::arrive(&data, start),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                Err(error) if error.kind() == StdErrorKind::WouldBlock
             ));
             let origin = Owner::arrive(&quota, start)?;
             let arrival = RequestArrival {
@@ -1109,22 +1148,20 @@ mod tests {
             let second_request = second.fixed(())?;
             assert!(matches!(
                 second.reserve_quota_source(&second_request),
-                Err(crate::response::error::WebError::TooManyRequests)
+                Err(WebError::TooManyRequests)
             ));
             let held = quota
                 .sample_quota_management()
                 .ok_or("original management snapshot")?;
             assert_eq!(held.ingress.requests.used.0, 2);
             assert_eq!(held.refused_source_backing.0, 1);
-            let file =
-                ng_gateway_common::settings::resource_quotas::SOURCE_OBSERVATION_RESERVATION_BYTES
-                    as u64;
+            let file = resource_quotas::SOURCE_OBSERVATION_RESERVATION_BYTES as u64;
             assert!(held.backing.used.0 >= file);
             assert!(held.backing.peak.0 >= file);
             drop(second_request);
             assert!(matches!(
                 Owner::arrive(&quota, start),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                Err(error) if error.kind() == StdErrorKind::WouldBlock
             ));
             assert_eq!(arrival.blocking(request.context(), 17, Ok).await?, 17);
             assert_eq!(quota.native_active.load(Ordering::Acquire), 0);
@@ -1159,11 +1196,9 @@ mod tests {
     fn startup_input_reuses_one_native_slot_without_fabricating_an_http_arrival(
     ) -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution, process.clone().into(), 1, 1)?;
         let startup = StartupContext {
@@ -1185,8 +1220,8 @@ mod tests {
         let (work, result) = BlockingWork::new(&original, move || {
             move || {
                 input.check()?;
-                if Handle::try_current().map_err(io::Error::other)?.id() != expected_runtime {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                if Handle::try_current().map_err(IoError::other)?.id() != expected_runtime {
+                    return Err(StdErrorKind::InvalidInput.into());
                 }
                 Ok(input.map(|()| 17u64))
             }
@@ -1210,12 +1245,9 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         for cancelled in [false, true] {
             let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-            let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) =
-                RuntimeOwner::build(
-                    tokio::runtime::Builder::new_current_thread().enable_all(),
-                    original.clone(),
-                )?
-                .into();
+            let (runtime, execution): (Runtime, RuntimeContext) =
+                RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                    .into();
             let process = Authority::new(original.clone())?;
             let owner = Owner::new(execution, process.clone().into(), 1, 1)?;
             let startup = StartupContext {
@@ -1235,11 +1267,9 @@ mod tests {
             runtime.block_on(owner.stop())?;
         }
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution, process.clone().into(), 1, 1)?;
         let startup = StartupContext {
@@ -1264,11 +1294,9 @@ mod tests {
     fn startup_input_abandoned_waiter_keeps_native_join_and_rejects_late_result(
     ) -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution, process.clone().into(), 1, 1)?;
         let startup = StartupContext {
@@ -1278,17 +1306,17 @@ mod tests {
         let input = Owner::startup_input(&owner, startup)?;
         let output = input.origin().output_owner()?;
         let (entered, entering) = oneshot::channel();
-        let (release, releasing) = std::sync::mpsc::sync_channel(0);
+        let (release, releasing) = mpsc::sync_channel(0);
         let published = Arc::new(AtomicBool::new(false));
         let publication = Arc::clone(&published);
         let (work, result) = BlockingWork::new(&original, move || {
             move || {
                 entered
                     .send(())
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|_| StdErrorKind::ConnectionAborted)?;
                 releasing
                     .recv_timeout(Duration::from_secs(2))
-                    .map_err(io::Error::other)?;
+                    .map_err(IoError::other)?;
                 input.check()?;
                 publication.store(true, Ordering::Release);
                 Ok(input.map(|()| 19u64))
@@ -1298,8 +1326,8 @@ mod tests {
         let mut observed = Box::pin(result);
         runtime.block_on(async {
             tokio::select! {
-                result = observed.as_mut() => { result?; Err(io::Error::other("native completed before release")) },
-                entered = tokio::time::timeout(Duration::from_secs(1), entering) => { entered.map_err(io::Error::other)?.map_err(io::Error::other)?; Ok(()) },
+                result = observed.as_mut() => { result?; Err(IoError::other("native completed before release")) },
+                entered = time::timeout(Duration::from_secs(1), entering) => { entered.map_err(IoError::other)?.map_err(IoError::other)?; Ok(()) },
             }
         })?;
         drop(observed);
@@ -1308,11 +1336,9 @@ mod tests {
         assert_eq!(owner.active.load(Ordering::Acquire), 0);
         let mut stopping = Box::pin(owner.stop());
         runtime.block_on(async {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), stopping.as_mut())
-                    .await
-                    .is_err()
-            );
+            assert!(time::timeout(Duration::from_millis(20), stopping.as_mut())
+                .await
+                .is_err());
         });
         release.send(())?;
         runtime.block_on(stopping)?;
@@ -1325,11 +1351,9 @@ mod tests {
     fn upgraded_output_retains_the_original_slot_during_bounded_stop() -> Result<(), Box<dyn Error>>
     {
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution, process.into(), 1, 1)?;
         let origin = Owner::arrive(&owner, Instant::now())?;
@@ -1343,29 +1367,23 @@ mod tests {
         drop(origin);
 
         owner.begin_stop();
-        let mut context = Context::from_waker(std::task::Waker::noop());
+        let mut context = Context::from_waker(Waker::noop());
         assert!(ordinary.check_output().is_err());
         assert!(output.allocation_budget().is_same_domain(&original));
         runtime.block_on(async {
             output.poll_output(&mut context)?;
-            Ok::<_, io::Error>(())
+            Ok::<_, IoError>(())
         })?;
         assert!(matches!(
             expired.output.check_output(),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut
+            Err(error) if error.kind() == StdErrorKind::TimedOut
         ));
-        assert!(matches!(
-            retired.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(retired.try_recv(), Err(TryRecvError::Empty)));
         drop(ordinary);
         drop(expired);
         assert_eq!(owner.active.load(Ordering::Acquire), 1);
         drop(output);
-        assert!(matches!(
-            retired.try_recv(),
-            Err(oneshot::error::TryRecvError::Closed)
-        ));
+        assert!(matches!(retired.try_recv(), Err(TryRecvError::Closed)));
         assert_eq!(owner.active.load(Ordering::Acquire), 0);
         runtime.block_on(owner.stop())?;
         Ok(())
@@ -1375,42 +1393,40 @@ mod tests {
     #[test]
     fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.into(), 1, 1)?;
         let origin = Owner::arrive(&owner, Instant::now())?;
         let output = Origin::output(&origin, Direction::Output)?;
         let (entered, entering) = oneshot::channel();
-        let (release, releasing) = std::sync::mpsc::sync_channel(0);
+        let (release, releasing) = mpsc::sync_channel(0);
         let (work, mut result) = BlockingWork::new(&original, move || {
             move || {
                 entered
                     .send(())
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|_| StdErrorKind::ConnectionAborted)?;
                 releasing
                     .recv()
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|_| StdErrorKind::ConnectionAborted)?;
                 Ok(())
             }
         })?;
         runtime.block_on(async {
             output.spawn_blocking(work)?.await?;
-            tokio::time::timeout(Duration::from_secs(2), entering)
+            time::timeout(Duration::from_secs(2), entering)
                 .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)
+                .map_err(IoError::other)?
+                .map_err(IoError::other)
         })?;
         drop(output);
         drop(origin);
         runtime.shutdown_background();
         let held_while_running = owner.native_active.load(Ordering::Acquire) == 1;
-        let mut context = Context::from_waker(std::task::Waker::noop());
+        let mut context = Context::from_waker(Waker::noop());
         let completion_failed = matches!(Pin::new(&mut result).poll(&mut context),
-            std::task::Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted);
+            Poll::Ready(Err(error)) if error.kind() == StdErrorKind::ConnectionAborted);
         drop(result);
         release.send(())?;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1418,19 +1434,14 @@ mod tests {
             || owner.active.load(Ordering::Acquire) != 0
         {
             if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "native callback did not retire",
-                )
-                .into());
+                return Err(
+                    IoError::new(StdErrorKind::TimedOut, "native callback did not retire").into(),
+                );
             }
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
         let mut stop = Box::pin(owner.stop());
-        let stop_reported_failure = matches!(
-            stop.as_mut().poll(&mut context),
-            std::task::Poll::Ready(Err(_))
-        );
+        let stop_reported_failure = matches!(stop.as_mut().poll(&mut context), Poll::Ready(Err(_)));
         drop(stop);
         assert!(
             held_while_running,
@@ -1456,7 +1467,7 @@ mod tests {
     impl Drop for NativeInput {
         fn drop(&mut self) {
             assert!(self.original.used_bytes() >= self.bytes.capacity());
-            drop(std::mem::take(&mut self.bytes));
+            drop(mem::take(&mut self.bytes));
             self.retired.store(true, Ordering::Release);
         }
     }
@@ -1465,11 +1476,9 @@ mod tests {
     #[test]
     fn deferred_native_input_keeps_the_original_read_deadline() -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.into(), 1, 1)?;
         let received_at = Instant::now();
@@ -1486,10 +1495,10 @@ mod tests {
         })?;
         let submitted = output.spawn_blocking(work)?;
         runtime.block_on(async {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            time::sleep(Duration::from_millis(150)).await;
             assert!(submitted
                 .await
-                .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut));
+                .is_err_and(|error| error.kind() == StdErrorKind::TimedOut));
         });
         assert!(!called.load(Ordering::Acquire));
         drop(result);
@@ -1505,11 +1514,9 @@ mod tests {
     #[test]
     fn cancelled_http_and_stop_waiters_retain_real_native_input() -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.into(), 1, 1)?;
         let baseline = original.used_bytes();
@@ -1522,7 +1529,7 @@ mod tests {
             let input = RequestInput::new(business.clone(), || {
                 let credit = original
                     .reserve(32 * 1024)
-                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                    .ok_or(StdErrorKind::OutOfMemory)?;
                 let mut bytes = Vec::new();
                 bytes.try_reserve_exact(32 * 1024)?;
                 bytes.resize(32 * 1024, 7);
@@ -1542,29 +1549,27 @@ mod tests {
             };
             let native = arrival.clone();
             let (entered, entering) = oneshot::channel();
-            let (release, releasing) = std::sync::mpsc::channel();
+            let (release, releasing) = mpsc::channel();
             let caller = tokio::spawn(async move {
                 arrival
                     .run_input(input, move |input, context| async move {
                         native
                             .blocking(context, input, move |input| {
                                 let _ = entered.send(());
-                                releasing.recv().map_err(|_| {
-                                    crate::response::error::WebError::ServiceUnavailable
-                                })?;
+                                releasing.recv().map_err(|_| WebError::ServiceUnavailable)?;
                                 Ok(input.bytes.len())
                             })
                             .await
                     })
                     .await
             });
-            tokio::time::timeout(Duration::from_secs(1), entering).await??;
+            time::timeout(Duration::from_secs(1), entering).await??;
             caller.abort();
             assert!(caller.await.is_err_and(|error| error.is_cancelled()));
             assert!(!retired.load(Ordering::Acquire));
             assert!(original.used_bytes() >= baseline + 32 * 1024);
             let mut stop = Box::pin(owner.stop());
-            assert!(tokio::time::timeout(Duration::from_millis(20), &mut stop)
+            assert!(time::timeout(Duration::from_millis(20), &mut stop)
                 .await
                 .is_err());
             drop(stop);
@@ -1573,7 +1578,7 @@ mod tests {
             assert_eq!(owner.active.load(Ordering::Acquire), 1);
             assert!(!retired.load(Ordering::Acquire));
             release.send(())?;
-            tokio::time::timeout(Duration::from_secs(1), owner.stop()).await??;
+            time::timeout(Duration::from_secs(1), owner.stop()).await??;
             assert!(owner.is_retired());
             assert!(retired.load(Ordering::Acquire));
             assert_eq!(owner.native_active.load(Ordering::Acquire), 0);
@@ -1590,11 +1595,9 @@ mod tests {
     fn stop_poll_releases_registry_before_parent_native_registration() -> Result<(), Box<dyn Error>>
     {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.into(), 1, 1)?;
         let called = Arc::new(AtomicBool::new(false));
@@ -1631,11 +1634,11 @@ mod tests {
             caller.abort();
             assert!(caller.await.is_err_and(|error| error.is_cancelled()));
             let mut stop = Box::pin(owner.stop());
-            assert!(tokio::time::timeout(Duration::from_millis(20), &mut stop)
+            assert!(time::timeout(Duration::from_millis(20), &mut stop)
                 .await
                 .is_err());
             let _ = release.send(());
-            tokio::time::timeout(Duration::from_secs(1), &mut stop).await??;
+            time::timeout(Duration::from_secs(1), &mut stop).await??;
             assert!(owner.is_retired());
             assert!(!called.load(Ordering::Acquire));
             Ok::<_, Box<dyn Error>>(())
@@ -1651,12 +1654,9 @@ mod tests {
     {
         for process_cancel in [false, true] {
             let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-            let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) =
-                RuntimeOwner::build(
-                    tokio::runtime::Builder::new_current_thread().enable_all(),
-                    original.clone(),
-                )?
-                .into();
+            let (runtime, execution): (Runtime, RuntimeContext) =
+                RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                    .into();
             let process = Authority::new(original.clone())?;
             let owner = Owner::new(execution.clone(), process.clone().into(), 1, 1)?;
             let origin = Owner::arrive(&owner, Instant::now())?;
@@ -1675,14 +1675,14 @@ mod tests {
             runtime.block_on(async {
                 output.spawn_blocking(work)?.await?;
                 entering.await?;
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                time::sleep(Duration::from_millis(20)).await;
                 if process_cancel {
                     process.cancel();
                 } else {
                     owner.begin_stop();
                 }
-                let result = tokio::time::timeout(Duration::from_secs(1), completed).await?;
-                assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
+                let result = time::timeout(Duration::from_secs(1), completed).await?;
+                assert!(result.is_err_and(|error| error.kind() == StdErrorKind::BrokenPipe));
                 assert_eq!(owner.native_active.load(Ordering::Acquire), 0);
                 assert_eq!(owner.active.load(Ordering::Acquire), 1);
                 assert!(!owner.is_retired());
@@ -1690,7 +1690,7 @@ mod tests {
                 drop(rx);
                 drop(output);
                 drop(origin);
-                tokio::time::timeout(Duration::from_secs(1), owner.stop()).await??;
+                time::timeout(Duration::from_secs(1), owner.stop()).await??;
                 assert!(owner.is_retired());
                 Ok::<_, Box<dyn Error>>(())
             })?;
@@ -1705,17 +1705,15 @@ mod tests {
     #[test]
     fn full_original_domain_refuses_input_before_its_factory() -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.into(), 1, 1)?;
-        owner.bind_management_policy(crate::ingress::JsonPolicy::MANAGEMENT)?;
+        owner.bind_management_policy(JsonPolicy::MANAGEMENT)?;
         let origin = Owner::arrive(&owner, Instant::now())?;
         assert!(Owner::arrive(&owner, Instant::now())
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
+            .is_err_and(|error| error.kind() == StdErrorKind::WouldBlock));
         let measured = owner
             .sample_http_ingress()
             .ok_or("original HTTP policy unavailable")?;
@@ -1726,16 +1724,13 @@ mod tests {
         let remaining = original.limit() - original.used_bytes();
         let full = original
             .reserve(remaining)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let called = AtomicBool::new(false);
         let input = RequestInput::new(business.clone(), || {
             called.store(true, Ordering::Release);
-            Ok((
-                (),
-                ng_gateway_runtime::admission::ByteLease::new(original.clone()),
-            ))
+            Ok(((), ByteLease::new(original.clone())))
         });
-        assert!(input.is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory));
+        assert!(input.is_err_and(|error| error.kind() == StdErrorKind::OutOfMemory));
         assert!(!called.load(Ordering::Acquire));
         assert_eq!(original.used_bytes(), original.limit());
         drop(full);
@@ -1757,11 +1752,9 @@ mod tests {
     fn startup_native_cold_file_uses_original_runtime_domain_and_real_join(
     ) -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.clone().into(), 1, 1)?;
         let startup = StartupContext {
@@ -1770,26 +1763,24 @@ mod tests {
         };
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("cold-state");
-        std::fs::write(&path, b"original startup data")?;
+        fs::write(&path, b"original startup data")?;
         let budget = owner.allocation_budget().clone();
         let value = runtime.block_on(Owner::startup_native(
             &owner,
             startup,
             move |witness, actual| {
                 NativeStage::Startup(witness).check()?;
-                if Handle::try_current().map_err(io::Error::other)?.id() != actual.id() {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                if Handle::try_current().map_err(IoError::other)?.id() != actual.id() {
+                    return Err(StdErrorKind::InvalidInput.into());
                 }
-                let mut file = std::fs::File::open(path)?;
-                let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-                let credit = budget.reserve(len).ok_or(io::ErrorKind::OutOfMemory)?;
+                let mut file = File::open(path)?;
+                let len = usize::try_from(file.metadata()?.len()).map_err(IoError::other)?;
+                let credit = budget.reserve(len).ok_or(StdErrorKind::OutOfMemory)?;
                 let mut bytes = Vec::new();
-                bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+                bytes.try_reserve_exact(len).map_err(IoError::other)?;
                 bytes.resize(len, 0);
-                std::io::Read::read_exact(&mut file, &mut bytes)?;
-                Ok(ng_gateway_runtime::allocation::BackingOwner::new(
-                    bytes, credit,
-                ))
+                Read::read_exact(&mut file, &mut bytes)?;
+                Ok(BackingOwner::new(bytes, credit))
             },
         ))?;
         assert_eq!(value.as_slice(), b"original startup data");
@@ -1810,12 +1801,9 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         for cancelled in [false, true] {
             let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-            let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) =
-                RuntimeOwner::build(
-                    tokio::runtime::Builder::new_current_thread().enable_all(),
-                    original.clone(),
-                )?
-                .into();
+            let (runtime, execution): (Runtime, RuntimeContext) =
+                RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                    .into();
             let process = Authority::new(original.clone())?;
             let owner = Owner::new(execution.clone(), process.clone().into(), 1, 1)?;
             let startup = StartupContext {
@@ -1852,11 +1840,9 @@ mod tests {
     fn startup_native_abandoned_waiter_keeps_registered_callback_and_stop_pending(
     ) -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.clone().into(), 1, 1)?;
         let startup = StartupContext {
@@ -1864,30 +1850,28 @@ mod tests {
             cancellation: process.clone().into(),
         };
         let (entered, entering) = oneshot::channel();
-        let (release, releasing) = std::sync::mpsc::sync_channel(0);
+        let (release, releasing) = mpsc::sync_channel(0);
         let mut pending = Box::pin(Owner::startup_native(&owner, startup, move |_, _| {
             entered
                 .send(())
-                .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                .map_err(|_| StdErrorKind::ConnectionAborted)?;
             releasing
                 .recv_timeout(Duration::from_secs(2))
-                .map_err(io::Error::other)?;
+                .map_err(IoError::other)?;
             Ok(())
         }));
         runtime.block_on(async {
             tokio::select! {
-                result = pending.as_mut() => { result?; Err(io::Error::other("startup published before callback release")) },
-                entered = tokio::time::timeout(Duration::from_secs(1), entering) => { entered.map_err(io::Error::other)?.map_err(io::Error::other)?; Ok(()) },
+                result = pending.as_mut() => { result?; Err(IoError::other("startup published before callback release")) },
+                entered = time::timeout(Duration::from_secs(1), entering) => { entered.map_err(IoError::other)?.map_err(IoError::other)?; Ok(()) },
             }
         })?;
         drop(pending);
         assert_eq!(owner.native_active.load(Ordering::Acquire), 1);
         runtime.block_on(async {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), owner.stop())
-                    .await
-                    .is_err()
-            );
+            assert!(time::timeout(Duration::from_millis(20), owner.stop())
+                .await
+                .is_err());
         });
         assert!(!owner.is_retired());
         release.send(())?;
@@ -1907,12 +1891,9 @@ mod tests {
     ) -> Result<(), Box<dyn Error>> {
         for cancelled in [false, true] {
             let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-            let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) =
-                RuntimeOwner::build(
-                    tokio::runtime::Builder::new_current_thread().enable_all(),
-                    original.clone(),
-                )?
-                .into();
+            let (runtime, execution): (Runtime, RuntimeContext) =
+                RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                    .into();
             let process = Authority::new(original.clone())?;
             let owner = Owner::new(execution.clone(), process.clone().into(), 1, 1)?;
             let startup = StartupContext {
@@ -1925,44 +1906,42 @@ mod tests {
                 cancellation: process.clone().into(),
             };
             let (entered, entering) = oneshot::channel();
-            let (release, releasing) = std::sync::mpsc::sync_channel(0);
+            let (release, releasing) = mpsc::sync_channel(0);
             let mut pending = Box::pin(Owner::startup_native(&owner, startup, move |_, _| {
                 entered
                     .send(())
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|_| StdErrorKind::ConnectionAborted)?;
                 releasing
                     .recv_timeout(Duration::from_secs(2))
-                    .map_err(io::Error::other)?;
+                    .map_err(IoError::other)?;
                 Ok(17u64)
             }));
             runtime.block_on(async {
                 tokio::select! {
-                    result = pending.as_mut() => { result?; Err(io::Error::other("startup completed before release")) },
-                    entered = tokio::time::timeout(Duration::from_secs(1), entering) => { entered.map_err(io::Error::other)?.map_err(io::Error::other)?; Ok(()) },
+                    result = pending.as_mut() => { result?; Err(IoError::other("startup completed before release")) },
+                    entered = time::timeout(Duration::from_secs(1), entering) => { entered.map_err(IoError::other)?.map_err(IoError::other)?; Ok(()) },
                 }
             })?;
             if cancelled {
                 process.cancel();
             } else {
                 runtime.block_on(async {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    time::sleep(Duration::from_millis(120)).await;
                 });
             }
             runtime.block_on(async {
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(20), pending.as_mut())
-                        .await
-                        .is_err()
-                );
+                assert!(time::timeout(Duration::from_millis(20), pending.as_mut())
+                    .await
+                    .is_err());
             });
             assert_eq!(owner.native_active.load(Ordering::Acquire), 1);
             release.send(())?;
             let result = runtime.block_on(pending);
             assert!(result.is_err_and(|error| error.kind()
                 == if cancelled {
-                    io::ErrorKind::ConnectionAborted
+                    StdErrorKind::ConnectionAborted
                 } else {
-                    io::ErrorKind::TimedOut
+                    StdErrorKind::TimedOut
                 }));
             assert_eq!(owner.native_active.load(Ordering::Acquire), 0);
             runtime.block_on(owner.stop())?;
@@ -1978,11 +1957,9 @@ mod tests {
     fn startup_native_count_and_bytes_refuse_before_callback_then_recover(
     ) -> Result<(), Box<dyn Error>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into();
         let process = Authority::new(original.clone())?;
         let owner = Owner::new(execution.clone(), process.clone().into(), 1, 1)?;
         let startup = StartupContext {
@@ -2008,24 +1985,24 @@ mod tests {
         assert_eq!(owner.native_active.load(Ordering::Acquire), 0);
         drop(pressure);
         let (entered, entering) = oneshot::channel();
-        let (release, releasing) = std::sync::mpsc::sync_channel(0);
+        let (release, releasing) = mpsc::sync_channel(0);
         let mut first = Box::pin(Owner::startup_native(
             &owner,
             startup.clone(),
             move |_, _| {
                 entered
                     .send(())
-                    .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+                    .map_err(|_| StdErrorKind::ConnectionAborted)?;
                 releasing
                     .recv_timeout(Duration::from_secs(2))
-                    .map_err(io::Error::other)?;
+                    .map_err(IoError::other)?;
                 Ok(())
             },
         ));
         runtime.block_on(async {
             tokio::select! {
-                result = first.as_mut() => { result?; Err(io::Error::other("startup completed before release")) },
-                entered = tokio::time::timeout(Duration::from_secs(1), entering) => { entered.map_err(io::Error::other)?.map_err(io::Error::other)?; Ok(()) },
+                result = first.as_mut() => { result?; Err(IoError::other("startup completed before release")) },
+                entered = time::timeout(Duration::from_secs(1), entering) => { entered.map_err(IoError::other)?.map_err(IoError::other)?; Ok(()) },
             }
         })?;
         let invoked = Arc::clone(&called);
@@ -2037,7 +2014,7 @@ mod tests {
                 Ok(())
             },
         ));
-        assert!(refused.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
+        assert!(refused.is_err_and(|error| error.kind() == StdErrorKind::WouldBlock));
         assert!(!called.load(Ordering::Acquire));
         release.send(())?;
         runtime.block_on(first)?;

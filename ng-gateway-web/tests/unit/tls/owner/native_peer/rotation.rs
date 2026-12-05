@@ -1,10 +1,18 @@
 //! Bind real managed renewal and independent TLS peers to the original retained domain.
 
 use super::*;
-use crate::tls::owner_tests::{RenewalOutcome, RenewalPause};
-use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+use crate::tls::{owner_tests::RenewalOutcome, Error as TlsError, RenewalWait};
+use ::aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+use ::chrono::Utc;
+use ::rustls::Error as RustlsError;
+use ng_gateway_runtime::execution::ProcessMemory;
+use oneshot::{Receiver, Sender};
 use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
-use tokio::sync::oneshot;
+use std::{env, io::Result as StdResult, net::Ipv4Addr, sync::Mutex as StdMutex};
+use tokio::{
+    sync::oneshot,
+    time::{self, Instant as TimeInstant},
+};
 use x509_parser::parse_x509_certificate;
 
 type Peer = StreamOwned<ServerConnection, TcpStream>;
@@ -20,7 +28,7 @@ fn exchange(peer: &mut Peer) -> ProbeResult<()> {
 }
 
 /// Finish one verified fixture TLS connection normally.
-fn finish(mut peer: Peer) -> io::Result<()> {
+fn finish(mut peer: Peer) -> StdResult<()> {
     peer.conn.send_close_notify();
     peer.flush()
 }
@@ -48,8 +56,8 @@ fn reject_handshake(listener: &TcpListener, config: &Arc<ServerConfig>) -> Probe
         return Err("expired certificate admitted a new TLS handshake".into());
     };
     assert!(matches!(
-        error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()),
-        Some(rustls::Error::General(reason)) if reason == "no server certificate chain resolved"
+        error.get_ref().and_then(|inner| inner.downcast_ref::<RustlsError>()),
+        Some(RustlsError::General(reason)) if reason == "no server certificate chain resolved"
     ));
     Ok(())
 }
@@ -65,7 +73,12 @@ async fn managed_renewal_overlaps_the_original_signer_and_recovers_the_committed
     };
     let identity_bytes = managed.work_limits.identity_bytes;
     let signer_bytes = managed.work_limits.signer_bytes;
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("managed TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("managed TLS owner")?;
     let used = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     assert_eq!(used.used_bytes(), root);
@@ -92,7 +105,7 @@ async fn managed_renewal_overlaps_the_original_signer_and_recovers_the_committed
     let mut peer_config = config.as_ref().clone();
     peer_config.cert_resolver = Arc::clone(&observed) as Arc<dyn ResolvesServerCert>;
     let peer_config = Arc::new(peer_config);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = usize::from(listener.local_addr()?.port());
     checkpoint("old-ready", port)?;
@@ -125,10 +138,7 @@ async fn managed_renewal_overlaps_the_original_signer_and_recovers_the_committed
         .checked_sub(old_charge + signer_bytes)
         .ok_or("competing owner size")?;
     let competitor = used.reserve(occupied).ok_or("competing retained owner")?;
-    wait_for("renewal becomes due", || {
-        Ok(chrono::Utc::now().timestamp() >= due)
-    })
-    .await?;
+    wait_for("renewal becomes due", || Ok(Utc::now().timestamp() >= due)).await?;
     let refusals = || -> ProbeResult<u64> {
         quota
             .sample_tls()
@@ -182,7 +192,7 @@ async fn managed_renewal_overlaps_the_original_signer_and_recovers_the_committed
     assert_eq!(used.used_bytes(), both);
     checkpoint("held-old-peer", both)?;
     exchange(&mut old_peer)?;
-    assert!(chrono::Utc::now().timestamp() < old_expiry);
+    assert!(Utc::now().timestamp() < old_expiry);
     let message = b"Web TLS retained generation fixture";
     let signature = old_signer.sign(message)?;
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &old_public)
@@ -208,7 +218,12 @@ async fn managed_renewal_overlaps_the_original_signer_and_recovers_the_committed
     assert_eq!(used.used_bytes(), root);
     checkpoint("owner-retired", root)?;
 
-    let reopened = TlsOwner::new(&policy, &fixture_startup())?.ok_or("reopened managed owner")?;
+    let reopened = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("reopened managed owner")?;
     let reopened_config = reopened.prepare().await?;
     assert_eq!(reopened.control.quota.installed_expiry(), Some(new_expiry));
     assert_ne!(
@@ -239,7 +254,12 @@ async fn managed_leaf_expiry_refuses_new_handshakes_until_same_owner_recovers() 
     let WebTls::Managed(managed) = &policy else {
         return Err("expected managed TLS policy".into());
     };
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("managed TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("managed TLS owner")?;
     let retained = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let active = root + managed.work_limits.identity_bytes;
@@ -266,7 +286,7 @@ async fn managed_leaf_expiry_refuses_new_handshakes_until_same_owner_recovers() 
     let mut peer_config = config.as_ref().clone();
     peer_config.cert_resolver = Arc::clone(&observed) as Arc<dyn ResolvesServerCert>;
     let peer_config = Arc::new(peer_config);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = usize::from(listener.local_addr()?.port());
 
@@ -288,10 +308,7 @@ async fn managed_leaf_expiry_refuses_new_handshakes_until_same_owner_recovers() 
         .is_some());
     assert_eq!(retained.used_bytes(), active + occupied);
 
-    wait_for("renewal becomes due", || {
-        Ok(chrono::Utc::now().timestamp() >= due)
-    })
-    .await?;
+    wait_for("renewal becomes due", || Ok(Utc::now().timestamp() >= due)).await?;
     let before = sample()?.work.refused_identity.0;
     wait_for("renewal refused inside the validity window", || {
         let current = sample()?;
@@ -306,7 +323,7 @@ async fn managed_leaf_expiry_refuses_new_handshakes_until_same_owner_recovers() 
     )?;
 
     wait_for("installed leaf expires", || {
-        Ok(chrono::Utc::now().timestamp() >= old_expiry)
+        Ok(Utc::now().timestamp() >= old_expiry)
     })
     .await?;
     let expired = sample()?;
@@ -329,16 +346,10 @@ async fn managed_leaf_expiry_refuses_new_handshakes_until_same_owner_recovers() 
         expired.work.refused_signer.0
     );
     assert_eq!(retained.used_bytes(), active + occupied);
-    checkpoint(
-        "expired-rejected",
-        usize::try_from(chrono::Utc::now().timestamp())?,
-    )?;
+    checkpoint("expired-rejected", usize::try_from(Utc::now().timestamp())?)?;
 
     // The already established connection can still exchange application data.
-    checkpoint(
-        "existing-peer",
-        usize::try_from(chrono::Utc::now().timestamp())?,
-    )?;
+    checkpoint("existing-peer", usize::try_from(Utc::now().timestamp())?)?;
     exchange(&mut old_peer)?;
     finish(old_peer)?;
     drop(competitor);
@@ -382,7 +393,12 @@ async fn managed_renewal_at_exact_retained_boundary() -> ProbeResult<()> {
     };
     let identity = managed.work_limits.identity_bytes;
     let two_identities = identity.checked_mul(2).ok_or("two identity leases")?;
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("managed TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("managed TLS owner")?;
     let budget = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let complete = two_identities
@@ -402,7 +418,7 @@ async fn managed_renewal_at_exact_retained_boundary() -> ProbeResult<()> {
     let renewal = expiry
         .checked_sub(i64::try_from(managed.renew_before_seconds)?)
         .ok_or("renewal due")?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = usize::from(listener.local_addr()?.port());
     checkpoint("old-peer", port)?;
@@ -415,7 +431,7 @@ async fn managed_renewal_at_exact_retained_boundary() -> ProbeResult<()> {
 
     if limit < complete {
         wait_for("legacy renewal becomes due", || {
-            Ok(chrono::Utc::now().timestamp() >= renewal)
+            Ok(Utc::now().timestamp() >= renewal)
         })
         .await?;
         let refused = || -> ProbeResult<u64> {
@@ -466,24 +482,36 @@ async fn managed_renewal_at_exact_retained_boundary() -> ProbeResult<()> {
 }
 
 struct PausedRenewal {
-    reached: oneshot::Receiver<(Instant, RenewalOutcome)>,
-    resume: oneshot::Sender<()>,
+    reached: Receiver<(Instant, RenewalOutcome)>,
+    resume: Sender<()>,
 }
 
 fn pause_renewal(owner: &TlsOwner, candidate_only: bool) -> ProbeResult<PausedRenewal> {
     let (signal, reached) = oneshot::channel();
     let (resume, waiting) = oneshot::channel();
-    let mut slot = owner
+    let signal = StdMutex::new(Some((signal, waiting)));
+    let mut checkpoint = owner
         .control
-        .renewal_pause
+        .after_renewal
         .lock()
-        .map_err(|_| "test renewal pause")?;
-    assert!(slot.is_none());
-    *slot = Some(RenewalPause {
-        candidate_only,
-        reached: signal,
-        resume: waiting,
-    });
+        .map_err(|_| "TLS renewal checkpoint")?;
+    assert!(checkpoint.is_none());
+    *checkpoint = Some(Arc::new(move |deadline, result| {
+        let outcome = RenewalOutcome::from(result);
+        if candidate_only && outcome != RenewalOutcome::Candidate {
+            return Ok(None);
+        }
+        let (notice, waiter) = signal
+            .lock()
+            .map_err(|_| TlsError::Invalid("TLS renewal observation"))?
+            .take()
+            .ok_or(TlsError::Invalid("TLS renewal checkpoint ran twice"))?;
+        let wait: RenewalWait = Box::pin(async move {
+            let _ = notice.send((deadline, outcome));
+            let _ = time::timeout(Duration::from_secs(8), waiter).await;
+        });
+        Ok(Some(wait))
+    }));
     Ok(PausedRenewal { reached, resume })
 }
 
@@ -495,7 +523,12 @@ async fn managed_authority_expiry_stops_scheduled_signing() -> ProbeResult<()> {
     let WebTls::Managed(managed) = &policy else {
         return Err("expected managed TLS policy".into());
     };
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("managed TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("managed TLS owner")?;
     let retained = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let active = root + managed.work_limits.identity_bytes;
@@ -507,7 +540,7 @@ async fn managed_authority_expiry_stops_scheduled_signing() -> ProbeResult<()> {
         .quota
         .installed_expiry()
         .ok_or("initial leaf expiry")?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = usize::from(listener.local_addr()?.port());
     for (version, phase) in [(TLSv1_2, "initial-tls12"), (TLSv1_3, "initial-tls13")] {
@@ -537,7 +570,7 @@ async fn managed_authority_expiry_stops_scheduled_signing() -> ProbeResult<()> {
     }
 
     wait_for("installed chain reaches expiry", || {
-        Ok(chrono::Utc::now().timestamp() >= capped_expiry)
+        Ok(Utc::now().timestamp() >= capped_expiry)
     })
     .await?;
     let expired = quota.sample_tls().ok_or("expired TLS quota witness")?;
@@ -553,20 +586,20 @@ async fn managed_authority_expiry_stops_scheduled_signing() -> ProbeResult<()> {
 
     // Let any worker started in the last valid second retire before observing failures.
     wait_for("expiry has passed", || {
-        Ok(chrono::Utc::now().timestamp() > capped_expiry)
+        Ok(Utc::now().timestamp() > capped_expiry)
     })
     .await?;
     for phase in ["renewal-denied-first", "renewal-denied-next"] {
         let observer = pause_renewal(&owner, false)?;
         let (deadline, outcome) =
-            tokio::time::timeout(Duration::from_secs(10), observer.reached).await??;
+            time::timeout(Duration::from_secs(10), observer.reached).await??;
         assert_eq!(outcome, RenewalOutcome::Invalid("authority time admission"));
         assert!(Instant::now() < deadline);
         observer
             .resume
             .send(())
             .map_err(|_| "expired renewal worker ended before release")?;
-        checkpoint(phase, usize::try_from(chrono::Utc::now().timestamp())?)?;
+        checkpoint(phase, usize::try_from(Utc::now().timestamp())?)?;
     }
     let after = quota.sample_tls().ok_or("post-renewal TLS quota witness")?;
     assert!(!after.pem.accepting && !after.work.accepting);
@@ -593,7 +626,12 @@ async fn managed_authority_expiry_stops_scheduled_signing() -> ProbeResult<()> {
 #[ignore = "requires the store left by the managed authority expiry probe"]
 async fn managed_authority_expiry_refuses_fresh_owner() -> ProbeResult<()> {
     let policy = fixture_policy()?;
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("managed TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("managed TLS owner")?;
     let retained = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let Err(refusal) = owner.prepare().await else {
@@ -608,10 +646,7 @@ async fn managed_authority_expiry_refuses_fresh_owner() -> ProbeResult<()> {
         owner.stop().await,
         Err(error) if Arc::ptr_eq(&error, &refusal)
     ));
-    checkpoint(
-        "reopen-rejected",
-        usize::try_from(chrono::Utc::now().timestamp())?,
-    )?;
+    checkpoint("reopen-rejected", usize::try_from(Utc::now().timestamp())?)?;
     drop(owner);
     assert_eq!(retained.used_bytes(), root);
     checkpoint("reopen-released", root)?;
@@ -626,8 +661,13 @@ async fn managed_leaf_committed_late_is_selected_on_the_following_cycle() -> Pro
     let WebTls::Managed(managed) = &policy else {
         return Err("expected managed TLS policy".into());
     };
-    let expect_recovery = std::env::var_os("NG_WEB_TLS_EXPECT_LATE_RECOVERY").is_some();
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("managed TLS owner")?;
+    let expect_recovery = env::var_os("NG_WEB_TLS_EXPECT_LATE_RECOVERY").is_some();
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("managed TLS owner")?;
     let retained = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let identity = managed.work_limits.identity_bytes;
@@ -639,14 +679,13 @@ async fn managed_leaf_committed_late_is_selected_on_the_following_cycle() -> Pro
         .installed_expiry()
         .ok_or("initial active expiry")?;
     let first = pause_renewal(&owner, true)?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = usize::from(listener.local_addr()?.port());
     checkpoint("initial-peer", port)?;
     finish(connect(&listener, &config, TLSv1_3)?)?;
 
-    let (deadline, first_result) =
-        tokio::time::timeout(Duration::from_secs(40), first.reached).await??;
+    let (deadline, first_result) = time::timeout(Duration::from_secs(40), first.reached).await??;
     assert_eq!(first_result, RenewalOutcome::Candidate);
     assert_eq!(owner.control.quota.installed_expiry(), Some(initial));
     let both = root + 2 * identity;
@@ -656,15 +695,14 @@ async fn managed_leaf_committed_late_is_selected_on_the_following_cycle() -> Pro
     finish(connect(&listener, &config, TLSv1_3)?)?;
 
     let next = pause_renewal(&owner, false)?;
-    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline) + Duration::from_millis(10))
-        .await;
+    time::sleep_until(TimeInstant::from_std(deadline) + Duration::from_millis(10)).await;
     assert!(Instant::now() >= deadline);
     checkpoint("publish-deadline-crossed", 1)?;
     first
         .resume
         .send(())
         .map_err(|_| "first renewal ended before release")?;
-    let (_, following) = tokio::time::timeout(Duration::from_secs(16), next.reached).await??;
+    let (_, following) = time::timeout(Duration::from_secs(16), next.reached).await??;
     let expected = if expect_recovery {
         RenewalOutcome::Candidate
     } else {

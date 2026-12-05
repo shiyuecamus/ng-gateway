@@ -9,7 +9,7 @@ use ng_gateway_sdk::{
 };
 
 use serde_json::Value;
-use std::{mem::size_of, time::Instant};
+use std::{io::ErrorKind as StdErrorKind, mem::size_of, time::Instant};
 
 /// One admitted raw input; its decoded-work reservation transfers to Command and replies.
 pub(crate) struct MessageInput {
@@ -68,7 +68,7 @@ impl MessageInput {
                 )
             })
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let receiving = Shared::try_new(original, || {
             DataLease::from(ByteLease::new(original.clone()))
@@ -88,7 +88,7 @@ impl MessageInput {
         let mut owned_topic = String::new();
         owned_topic.try_reserve_exact(topic.len()).map_err(|_| {
             NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             }
         })?;
         owned_topic.push_str(topic);
@@ -96,7 +96,7 @@ impl MessageInput {
         payload
             .try_reserve_exact(bytes.len())
             .map_err(|_| NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         payload.extend_from_slice(bytes);
         Ok(Self {

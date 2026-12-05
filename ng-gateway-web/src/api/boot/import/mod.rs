@@ -1,12 +1,16 @@
 //! Complete workbook validation before any configuration command is submitted.
 
+mod retained;
 pub(crate) mod transport;
 mod transport_quota;
 
 use crate::response::{error::WebError, WebResult};
 use ng_gateway_domain::{error::storage::StorageError, web::input::RequestInput};
-use ng_gateway_sdk::ui_schema::{
-    workbook::TemplateReadLimits, DriverEntityTemplate, FieldError, TemplateRow, ValidatedRow,
+use ng_gateway_sdk::{
+    error::DriverError,
+    ui_schema::{
+        workbook::TemplateReadLimits, DriverEntityTemplate, FieldError, TemplateRow, ValidatedRow,
+    },
 };
 
 /// Encoded bytes keep the exact original capacity receipt until their last response alias retires.
@@ -38,7 +42,7 @@ pub(super) fn validate_for_commit(
     rows: Vec<TemplateRow>,
     locale: &str,
     limits: &TemplateReadLimits,
-    check: &mut dyn FnMut() -> Result<(), ng_gateway_sdk::error::DriverError>,
+    check: &mut dyn FnMut() -> Result<(), DriverError>,
 ) -> WebResult<(Vec<ValidatedRow>, Vec<FieldError>, usize)> {
     let total = rows.len();
     let validation = template

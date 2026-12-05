@@ -5,16 +5,23 @@ use crate::{
     types::{Dl645ChannelConfig, Dl645Connection, Dl645Version},
 };
 use bytes::Bytes;
+use control_context::Input;
 use futures::{SinkExt, StreamExt};
 use ng_gateway_models::{
     control::binding::{ControlBinding, ControlFootprint},
     value::data_type::DataType,
 };
-use ng_gateway_sdk::southward::{
-    model::ConnectionPolicy,
-    types::{CollectionType, ReportType, Status},
-    validation::{ActionInputLimits, ActionInputs},
-    RuntimeParameter,
+use ng_gateway_sdk::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+    error::DriverResult,
+    southward::{
+        model::ConnectionPolicy,
+        types::{CollectionType, ReportType, Status},
+        validation::{ActionInputLimits, ActionInputs},
+        RuntimeParameter,
+    },
+    transform::Transform,
 };
 use ng_proto_dlt645::{
     address::Address,
@@ -25,19 +32,17 @@ use ng_proto_dlt645::{
     request::{Request, Security},
 };
 use std::error::Error;
+use tokio::{io, time};
 use tokio_util::codec::Framed;
 
 use ng_gateway_test_support::control_context;
 
 #[test]
-fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(
-) -> ng_gateway_sdk::error::DriverResult<()> {
-    let original = ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024)
-        .map_err(|_| DriverError::DataAdmission)?;
-    let receiving = ng_gateway_sdk::allocation::Shared::try_new(&original, || {
-        ng_gateway_sdk::admission::DataLease::from(ng_gateway_sdk::admission::ByteLease::new(
-            original.clone(),
-        ))
+fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation() -> DriverResult<()>
+{
+    let original = ByteBudget::try_new(1024 * 1024).map_err(|_| DriverError::DataAdmission)?;
+    let receiving = Shared::try_new(&original, || {
+        DataLease::from(ByteLease::new(original.clone()))
     })
     .map_err(|_| DriverError::DataAdmission)?;
     let handle = Dl645Handle::new(Arc::new(Dl645Channel {
@@ -84,7 +89,7 @@ fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(
             decimals: None,
             bcd_bytes: None,
             bcd_signed: false,
-            transform: ng_gateway_sdk::transform::Transform::default(),
+            transform: Transform::default(),
             function_code,
             di: None,
         };
@@ -189,7 +194,7 @@ async fn accepted_meter_request_survives_later_exception_or_missing_response(
             password: "00000000".into(),
             operator_code: Some("00000000".into()),
         };
-        let (transport, peer) = tokio::io::duplex(2048);
+        let (transport, peer) = io::duplex(2048);
         let session: Arc<dyn Bus> = Arc::new(MeterBus::with_stream(
             transport,
             Config {
@@ -219,7 +224,7 @@ async fn accepted_meter_request_survives_later_exception_or_missing_response(
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let context = control_context::Input::new()
+        let context = Input::new()
             .expect("standalone original control input")
             .context(
                 &device,
@@ -271,7 +276,7 @@ async fn accepted_meter_request_survives_later_exception_or_missing_response(
         assert_eq!(evidence["notAttemptedRequests"], 1);
         assert_eq!(evidence["indeterminateRequests"], usize::from(!reject));
         if reject {
-            assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
+            assert!(time::timeout(Duration::from_millis(20), peer.next())
                 .await
                 .is_err());
         }

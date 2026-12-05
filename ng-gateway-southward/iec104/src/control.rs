@@ -5,7 +5,7 @@ use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_iec104::{
     asdu::{Asdu, TypeId},
     command::{Message, Request},
-    confirmation::Operation,
+    confirmation::{Operation, Transaction},
 };
 
 /// CA and the actual three-octet IOA share one coordinate space regardless of
@@ -54,7 +54,7 @@ pub(crate) fn binding_for_commands(
                 "IEC104 control intent must begin with Select or Execute, never Cancel".into(),
             ));
         }
-        ng_proto_iec104::confirmation::Transaction::try_from(request)
+        Transaction::try_from(request)
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
         let ca = command.identifier.common_address;
         if ca == 0 || ca == u16::MAX {
@@ -88,11 +88,13 @@ pub(crate) fn binding_for_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::anyhow::Result as AnyhowResult;
+    use ::bytes::Bytes;
     use ng_proto_iec104::{
         asdu::{Address, Cause, Identifier, Transmission, VariableStructure},
         command::{Double, Object, OutputMode, Single, SwitchState, Value},
     };
-    use std::str::FromStr;
+    use std::{error::Error as StdError, slice, str::FromStr};
 
     /// An exact single-object request passes through the actual native-to-runtime adapter.
     fn request(
@@ -101,7 +103,7 @@ mod tests {
         ca: u16,
         address: Address,
         value: Value,
-    ) -> anyhow::Result<Asdu> {
+    ) -> AnyhowResult<Asdu> {
         let message = Message::try_from((
             Identifier {
                 type_id,
@@ -121,11 +123,8 @@ mod tests {
 
     /// COI cause and local-parameter-change facts cannot trade bit positions.
     #[test]
-    fn initialization_facts_keep_the_original_cause_and_parameter_change_bit() -> anyhow::Result<()>
-    {
-        let asdu = Asdu::try_from(bytes::Bytes::from_static(&[
-            70, 1, 4, 0, 1, 0, 0, 0, 0, 0x82,
-        ]))?;
+    fn initialization_facts_keep_the_original_cause_and_parameter_change_bit() -> AnyhowResult<()> {
+        let asdu = Asdu::try_from(Bytes::from_static(&[70, 1, 4, 0, 1, 0, 0, 0, 0, 0x82]))?;
         let facts = Message::try_from((asdu.identifier, asdu.raw.as_ref()))?;
         let Value::Initialization(cause) = facts.object().value else {
             anyhow::bail!("COI absent");
@@ -137,7 +136,7 @@ mod tests {
 
     /// A received confirmation is not an outgoing read request.
     #[test]
-    fn system_request_causes_cannot_be_silently_rewritten() -> anyhow::Result<()> {
+    fn system_request_causes_cannot_be_silently_rewritten() -> AnyhowResult<()> {
         let cause = Transmission {
             test: false,
             negative: false,
@@ -156,7 +155,7 @@ mod tests {
 
     /// Raw reserved states remain facts but cannot become another outgoing operation.
     #[test]
-    fn invalid_control_state_is_not_reduced_modulo_four() -> anyhow::Result<()> {
+    fn invalid_control_state_is_not_reduced_modulo_four() -> AnyhowResult<()> {
         let cause = Transmission {
             test: false,
             negative: false,
@@ -175,8 +174,8 @@ mod tests {
     }
 
     #[test]
-    fn command_variants_and_aliases_lock_the_same_physical_object(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn command_variants_and_aliases_lock_the_same_physical_object() -> Result<(), Box<dyn StdError>>
+    {
         let authority = PhysicalAuthorityId::from_str("00000000-0000-0000-0000-000000000001")?;
         let cause = Transmission {
             test: false,
@@ -201,7 +200,7 @@ mod tests {
                 OutputMode::DeviceDefault,
             )),
         )?;
-        let first = binding_for_commands(authority, std::slice::from_ref(&single))?;
+        let first = binding_for_commands(authority, slice::from_ref(&single))?;
         assert_eq!(first, binding_for_commands(authority, &[double])?);
         assert_eq!(
             first.footprints,
@@ -240,7 +239,7 @@ mod tests {
         ));
         for cause in [Cause::Activation, Cause::Deactivation] {
             let mut selection = single.clone();
-            selection.raw = bytes::Bytes::from(vec![255, 255, 0, 0x81]);
+            selection.raw = Bytes::from(vec![255, 255, 0, 0x81]);
             selection.identifier.transmission.cause = cause;
             let result = binding_for_commands(authority, &[selection]);
             if cause == Cause::Activation {
@@ -250,7 +249,7 @@ mod tests {
             }
         }
         let mut missing = single.clone();
-        missing.raw = bytes::Bytes::from_static(&[0, 0]);
+        missing.raw = Bytes::from_static(&[0, 0]);
         assert!(matches!(
             binding_for_commands(authority, &[missing]),
             Err(DriverError::ValidationError(_))

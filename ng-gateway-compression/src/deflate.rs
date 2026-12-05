@@ -1,6 +1,7 @@
 //! Exact miniz0.8.9 state admission with explicit RFC gzip/zlib finalization.
 
 use crate::{Compression, CompressionFailure, Encoded, EncodingError};
+use crc32fast::Hasher;
 use miniz_oxide::{
     deflate::{core::CompressorOxide, stream::deflate},
     DataFormat, MZFlush, MZStatus,
@@ -35,7 +36,7 @@ pub(super) fn encode<E>(
         },
         1,
     );
-    let mut crc = crc32fast::Hasher::new();
+    let mut crc = Hasher::new();
     if gzip {
         // RFC1952: no optional fields, MTIME=0, fastest algorithm, unknown OS.
         output.append(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255], checkpoint)?;

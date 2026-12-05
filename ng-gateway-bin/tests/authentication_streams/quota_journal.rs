@@ -4,7 +4,7 @@ use super::{field, GatewayProcess, TestResult};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::{process::Command, time};
 use uuid::Uuid;
 
 const QUOTAS: &str = "/system/resource-quotas";
@@ -47,7 +47,7 @@ impl GatewayProcess {
             .args(["-I", "-B", "-c", READ_QUOTA_FILES])
             .arg(database)
             .arg(&self.config);
-        let output = tokio::time::timeout(Duration::from_secs(5), command.output()).await??;
+        let output = time::timeout(Duration::from_secs(5), command.output()).await??;
         if !output.status.success() {
             return Err(format!(
                 "Reading the owned SQLite journal failed: {}",
@@ -71,11 +71,11 @@ impl GatewayProcess {
             Method::PUT,
             "/auth/password",
             field(&bootstrap, "token")?,
-            Some(json!({"oldPassword": INITIAL, "newPassword": CURRENT})),
+            Some(json!({"old_password": INITIAL, "new_password": CURRENT})),
         )
         .await?;
         let login = self.login(VIEWER, CURRENT, Uuid::new_v4()).await?;
-        assert_eq!(login["mustChangePassword"], false);
+        assert_eq!(login["must_change_password"], false);
         let token = field(&login, "token")?;
         let user = self.ok(Method::GET, "/user/userinfo", token, None).await?;
         assert_eq!(user["username"], VIEWER);

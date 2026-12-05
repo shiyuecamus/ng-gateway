@@ -1,3 +1,5 @@
+use asn1::Limits as Asn1Limits;
+use data::Limits as DataLimits;
 use ng_proto_iec61850::{
     asn1::{
         self,
@@ -27,8 +29,8 @@ fn retained_value_survives_capture_reuse_with_quality_time_and_oid_intact() -> T
             0x9f, 0x8f, 1, 42,
         ];
         captured[1] = u8::try_from(captured.len() - 2)?;
-        let mut decode = DecodeBudget::new(asn1::Limits::default())?;
-        let value = data::decode(&captured, data::Limits::default(), &mut decode)?;
+        let mut decode = DecodeBudget::new(Asn1Limits::default())?;
+        let value = data::decode(&captured, DataLimits::default(), &mut decode)?;
         let mut budget = Budget::new(policy())?;
         let retained = value.retain(&mut budget)?;
         assert!(

@@ -1,5 +1,6 @@
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
+    error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
@@ -7,13 +8,29 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use serde_json::Value;
+use tokio_serial::{
+    DataBits as TokioSerialDataBits, Parity as TokioSerialParity, StopBits as TokioSerialStopBits,
+};
 
-use dnp3::app::control::{
-    ControlCode as Dnp3ControlCode, OpType as Dnp3OpType, TripCloseCode as Dnp3TripCloseCode,
+use dnp3::{
+    app::{
+        control::{
+            ControlCode as Dnp3ControlCode, OpType as Dnp3OpType,
+            TripCloseCode as Dnp3TripCloseCode,
+        },
+        Timeout,
+    },
+    link::EndpointAddress,
+    master::CommandMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// DNP3 CROB Trip/Close Code (TCC) subset supported by the gateway.
 ///
@@ -534,17 +551,12 @@ pub struct Dnp3ChannelConfig {
 
 impl Dnp3ChannelConfig {
     /// Admit all original response/timer/point/fragment budgets before native allocation or I/O.
-    pub fn validate(&self) -> ng_gateway_sdk::error::DriverResult<()> {
-        let invalid = |reason: &str| {
-            ng_gateway_sdk::error::DriverError::ConfigurationError(format!(
-                "DNP3 channel: {reason}"
-            ))
-        };
-        dnp3::link::EndpointAddress::try_new(self.local_addr)
-            .map_err(|error| invalid(&error.to_string()))?;
-        dnp3::link::EndpointAddress::try_new(self.remote_addr)
-            .map_err(|error| invalid(&error.to_string()))?;
-        dnp3::app::Timeout::from_millis(self.response_timeout_ms)
+    pub fn validate(&self) -> DriverResult<()> {
+        let invalid =
+            |reason: &str| DriverError::ConfigurationError(format!("DNP3 channel: {reason}"));
+        EndpointAddress::try_new(self.local_addr).map_err(|error| invalid(&error.to_string()))?;
+        EndpointAddress::try_new(self.remote_addr).map_err(|error| invalid(&error.to_string()))?;
+        Timeout::from_millis(self.response_timeout_ms)
             .map_err(|error| invalid(&error.to_string()))?;
         if self.local_addr == self.remote_addr
             || self.integrity_scan_interval_ms == 0
@@ -564,8 +576,8 @@ impl Dnp3ChannelConfig {
             self.integrity_scan_interval_ms,
             self.event_scan_interval_ms,
         ] {
-            if std::time::Instant::now()
-                .checked_add(std::time::Duration::from_millis(timeout))
+            if Instant::now()
+                .checked_add(Duration::from_millis(timeout))
                 .is_none()
             {
                 return Err(invalid("monotonic deadline overflow"));
@@ -703,13 +715,13 @@ pub enum DataBits {
     Eight = 8,
 }
 
-impl From<DataBits> for tokio_serial::DataBits {
+impl From<DataBits> for TokioSerialDataBits {
     fn from(bits: DataBits) -> Self {
         match bits {
-            DataBits::Five => tokio_serial::DataBits::Five,
-            DataBits::Six => tokio_serial::DataBits::Six,
-            DataBits::Seven => tokio_serial::DataBits::Seven,
-            DataBits::Eight => tokio_serial::DataBits::Eight,
+            DataBits::Five => TokioSerialDataBits::Five,
+            DataBits::Six => TokioSerialDataBits::Six,
+            DataBits::Seven => TokioSerialDataBits::Seven,
+            DataBits::Eight => TokioSerialDataBits::Eight,
         }
     }
 }
@@ -722,11 +734,11 @@ pub enum StopBits {
     Two = 2,
 }
 
-impl From<StopBits> for tokio_serial::StopBits {
+impl From<StopBits> for TokioSerialStopBits {
     fn from(bits: StopBits) -> Self {
         match bits {
-            StopBits::One => tokio_serial::StopBits::One,
-            StopBits::Two => tokio_serial::StopBits::Two,
+            StopBits::One => TokioSerialStopBits::One,
+            StopBits::Two => TokioSerialStopBits::Two,
         }
     }
 }
@@ -740,12 +752,12 @@ pub enum Parity {
     Even = 2,
 }
 
-impl From<Parity> for tokio_serial::Parity {
+impl From<Parity> for TokioSerialParity {
     fn from(parity: Parity) -> Self {
         match parity {
-            Parity::None => tokio_serial::Parity::None,
-            Parity::Odd => tokio_serial::Parity::Odd,
-            Parity::Even => tokio_serial::Parity::Even,
+            Parity::None => TokioSerialParity::None,
+            Parity::Odd => TokioSerialParity::Odd,
+            Parity::Even => TokioSerialParity::Even,
         }
     }
 }
@@ -794,7 +806,7 @@ pub enum Dnp3ControlMode {
     SelectBeforeOperate,
 }
 
-impl From<Dnp3ControlMode> for dnp3::master::CommandMode {
+impl From<Dnp3ControlMode> for CommandMode {
     fn from(mode: Dnp3ControlMode) -> Self {
         match mode {
             Dnp3ControlMode::DirectOperate => Self::DirectOperate,
@@ -973,7 +985,7 @@ pub struct Dnp3Parameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -1022,7 +1034,7 @@ impl RuntimeParameter for Dnp3Parameter {
     fn required(&self) -> bool {
         self.required
     }
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
     fn max_value(&self) -> Option<f64> {

@@ -7,7 +7,11 @@ use crate::{
     southward::{types::DataPointType, CollectItem},
 };
 
-use std::{alloc::Layout, fmt, sync::Arc};
+use std::{
+    alloc::Layout,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    sync::Arc,
+};
 
 /// Borrowed configuration used to measure metadata before creating owned keys.
 #[derive(Clone, Copy, Debug)]
@@ -43,8 +47,8 @@ pub struct CollectionPlan {
     lease: ByteLease,
 }
 
-impl fmt::Debug for CollectionPlan {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for CollectionPlan {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("CollectionPlan")
             .field("points", &self.points.len())
@@ -162,6 +166,22 @@ impl CollectionPlan {
         &self.points
     }
 
+    /// Find the original descriptor. Contiguous installed ids need one indexed probe; sparse order remains searchable.
+    pub fn point_index(&self, id: i32) -> Option<usize> {
+        let first = self.points.first()?.point_id;
+        let offset = usize::try_from(i64::from(id) - i64::from(first)).ok()?;
+        if self
+            .points
+            .get(offset)
+            .is_some_and(|point| point.point_id == id)
+        {
+            return Some(offset);
+        }
+        self.points
+            .binary_search_by_key(&id, |point| point.point_id)
+            .ok()
+    }
+
     /// Metadata charge shared by all contexts and results retaining this plan.
     pub fn retained_bytes(&self) -> usize {
         self.lease.bytes()
@@ -169,7 +189,7 @@ impl CollectionPlan {
 
     /// Reject a plan imported from an unrelated gateway admission domain.
     pub fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
-        crate::admission::ByteBudget::is_same_domain(&self.pending_budget, budget)
+        ByteBudget::is_same_domain(&self.pending_budget, budget)
     }
 }
 

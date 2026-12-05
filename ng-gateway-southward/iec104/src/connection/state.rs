@@ -1,4 +1,10 @@
-use ng_proto_iec104::asdu::Asdu;
+use crate::types::Iec104ChannelConfig;
+use ng_proto_iec104::{
+    asdu::Asdu,
+    frame::Sequence,
+    link::Link,
+    window::{Error as WindowError, Limits, Window},
+};
 use std::{
     sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
@@ -69,9 +75,9 @@ impl ConnectionConfig {
     };
 }
 
-impl From<&crate::types::Iec104ChannelConfig> for ConnectionConfig {
+impl From<&Iec104ChannelConfig> for ConnectionConfig {
     /// Convert immutable channel settings once without creating another deadline or owner.
-    fn from(config: &crate::types::Iec104ChannelConfig) -> Self {
+    fn from(config: &Iec104ChannelConfig) -> Self {
         Self {
             t0_ms: u64::from(config.t0_ms),
             t1_ms: u64::from(config.t1_ms),
@@ -140,8 +146,8 @@ impl ApplicationStateCell {
 
 /// Runtime state owns queued ASDU values and a clock origin; protocol windows stay in the kernel.
 pub struct SessionState {
-    pub window: ng_proto_iec104::window::Window,
-    pub link: ng_proto_iec104::link::Link,
+    pub window: Window,
+    pub link: Link,
     pub origin: Instant,
     pub last_low_prio: Option<Asdu>,
     pub last_low_prio_since: Option<Instant>,
@@ -156,25 +162,21 @@ pub struct Observation {
 }
 
 impl TryFrom<Observation> for Duration {
-    type Error = ng_proto_iec104::window::Error;
+    type Error = WindowError;
     fn try_from(value: Observation) -> Result<Self, Self::Error> {
         value
             .observed
             .checked_duration_since(value.origin)
-            .ok_or(ng_proto_iec104::window::Error::Time)
+            .ok_or(WindowError::Time)
     }
 }
 
 impl SessionState {
     /// Establish the bounded protocol window before any association data transfer.
-    pub fn new(
-        config: &ConnectionConfig,
-        now: Instant,
-    ) -> Result<Self, ng_proto_iec104::window::Error> {
-        let sequence = ng_proto_iec104::frame::Sequence::try_from(0)
-            .map_err(|_| ng_proto_iec104::window::Error::Configuration)?;
-        let window = ng_proto_iec104::window::Window::new(
-            ng_proto_iec104::window::Limits {
+    pub fn new(config: &ConnectionConfig, now: Instant) -> Result<Self, WindowError> {
+        let sequence = Sequence::try_from(0).map_err(|_| WindowError::Configuration)?;
+        let window = Window::new(
+            Limits {
                 maximum_pending: config.k_window,
                 maximum_bytes: config.max_pending_asdu_bytes,
                 receive_threshold: config.w_threshold,
@@ -185,12 +187,12 @@ impl SessionState {
             sequence,
             Duration::ZERO,
         )?;
-        let link = ng_proto_iec104::link::Link::new(
+        let link = Link::new(
             Duration::from_millis(config.t1_ms),
             Duration::from_millis(config.t3_ms),
             Duration::ZERO,
         )
-        .map_err(|_| ng_proto_iec104::window::Error::Configuration)?;
+        .map_err(|_| WindowError::Configuration)?;
         Ok(Self {
             window,
             link,
@@ -222,9 +224,9 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_proto_iec104::window::Error as WindowError;
     #[test]
-    fn clock_observation_never_normalizes_a_future_origin(
-    ) -> Result<(), ng_proto_iec104::window::Error> {
+    fn clock_observation_never_normalizes_a_future_origin() -> Result<(), WindowError> {
         let origin = Instant::now();
         assert_eq!(
             Duration::try_from(Observation {
@@ -238,7 +240,7 @@ mod tests {
                 origin: origin + Duration::from_millis(1),
                 observed: origin
             }),
-            Err(ng_proto_iec104::window::Error::Time)
+            Err(WindowError::Time)
         );
         Ok(())
     }

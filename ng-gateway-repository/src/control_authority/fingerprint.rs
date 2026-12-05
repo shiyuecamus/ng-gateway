@@ -25,7 +25,14 @@ use sea_orm::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{alloc::Layout, any::type_name, fmt, io, mem::size_of};
+use sqlx::Error as SqlxError;
+use std::{
+    alloc::Layout,
+    any::type_name,
+    fmt::{self, Display, Result as FmtResult, Write},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write as IoWrite},
+    mem::size_of,
+};
 
 // LIMIT 1 expresses the original SQLx fetch_optional row cap while allowing the
 // complete native result/completion stream to drain on this same connection.
@@ -223,10 +230,10 @@ fn diagnostic_peak() -> Result<usize, ControlError> {
 }
 
 /// Count existing Display output without making its later project String copy.
-fn diagnostic_length(value: &impl fmt::Display) -> Result<usize, ControlError> {
+fn diagnostic_length(value: &impl Display) -> Result<usize, ControlError> {
     struct Count(usize);
-    impl fmt::Write for Count {
-        fn write_str(&mut self, value: &str) -> fmt::Result {
+    impl Write for Count {
+        fn write_str(&mut self, value: &str) -> FmtResult {
             self.0 = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
             Ok(())
         }
@@ -244,7 +251,7 @@ fn error_bytes(error: &ControlError) -> Result<usize, ControlError> {
             Ok(text.capacity())
         }
         ControlError::Database(DbErr::Query(RuntimeErr::SqlxError(error))) => {
-            if let sqlx::Error::ColumnDecode { index, source } = error.as_ref() {
+            if let SqlxError::ColumnDecode { index, source } = error.as_ref() {
                 // Closed String/integer decoders use static UTF-8/range errors or
                 // SQLx's fixed mismatch formatter; its live String capacity is
                 // at most max(2*Display bytes,8), without claiming Box layout.
@@ -284,7 +291,7 @@ async fn one(
     for value in values {
         arguments
             .add(*value)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
     }
     let (row, completions) = transaction
@@ -317,7 +324,7 @@ async fn one(
     }
     Ok(row)
 }
-fn database(error: sqlx::Error) -> DbErr {
+fn database(error: SqlxError) -> DbErr {
     DbErr::Query(RuntimeErr::SqlxError(error.into()))
 }
 fn text_error(error: TextError) -> ControlError {
@@ -446,15 +453,15 @@ fn normalization_keys(value: &Value) -> Result<usize, ControlError> {
 /// Count only backing, without applying canonical depth/node/byte policies early.
 fn serialization_length(value: &Value) -> Result<usize, ControlError> {
     struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+    impl IoWrite for Count {
+        fn write(&mut self, value: &[u8]) -> StdResult<usize> {
             self.0 = self
                 .0
                 .checked_add(value.len())
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             Ok(value.len())
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> StdResult<()> {
             Ok(())
         }
     }

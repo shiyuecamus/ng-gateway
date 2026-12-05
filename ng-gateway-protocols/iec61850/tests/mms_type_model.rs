@@ -1,3 +1,5 @@
+use asn1::Limits as Asn1Limits;
+use data::Limits as DataLimits;
 use ng_proto_iec61850::{
     asn1::{self, BitStringValue, DecodeBudget, ObjectIdentifier},
     ber::EncodeLimits,
@@ -142,10 +144,10 @@ fn supported_utf8_string_model_counts_scalars_and_sizes_primitive_wire_encoding(
     for text in ["电流", "𝄞𝄞", "e\u{301}"] {
         let value = Data::MmsString(Cow::Borrowed(text));
         shape.validate(&value)?;
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
+        let mut budget = DecodeBudget::new(Asn1Limits::default())?;
         let encoded = data::encode(
             &value,
-            data::Limits::default(),
+            DataLimits::default(),
             EncodeLimits::default(),
             &mut budget,
         )?;
@@ -178,12 +180,12 @@ fn no_fake_oid_bound_is_used_for_a_root_or_an_aggregate_sibling() -> TestResult 
     let shape = Shape::compile(&TypeSpecification::ObjectIdentifier, limits(), &mut 0)?;
     shape.validate(&value)?;
     assert_eq!(shape.maximum_primitive_data_bytes(), None);
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
     let encoded = data::encode(
         &value,
-        data::Limits {
+        DataLimits {
             max_oid_bytes: 512,
-            ..data::Limits::default()
+            ..DataLimits::default()
         },
         EncodeLimits::default(),
         &mut budget,

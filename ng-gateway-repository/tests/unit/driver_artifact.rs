@@ -3,7 +3,7 @@
 use crate::{
     control_operation::ControlError,
     driver::{DriverMutationError, DriverRepository},
-    persistence::driver,
+    persistence::driver::{ActiveModel, Entity},
     registration_database::{
         authority_id, database, execute, limits, operation, request, verification,
     },
@@ -16,14 +16,14 @@ use ng_gateway_models::control::{
     binding::ControlFootprint, phase::ControlSendPhase as Phase,
     state::ControlOperationState as State,
 };
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::sqlite::control_registration;
 use sea_orm::{EntityTrait, Set, TransactionTrait};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::error::Error;
 
-fn changed_artifact(id: i32) -> driver::ActiveModel {
-    driver::ActiveModel {
+fn changed_artifact(id: i32) -> ActiveModel {
+    ActiveModel {
         id: Set(id),
         checksum: Set(hex::encode(Sha256::digest(b"replacement-driver-image"))),
         version: Set("2.0.0".into()),
@@ -61,14 +61,26 @@ async fn driver_artifact_update_invalidates_all_route_proofs_in_the_same_transac
     let mut candidate = request("replaced-artifact", "output");
     candidate.authority_binding_revision = 3;
     assert!(matches!(
-        store.register(&candidate, &limits(), &receiving).await,
+        store
+            .register(
+                control_registration(&candidate, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::RouteBindingUnverified(7))
     ));
     authorities
         .verify_route(7, 3, verification(), &limits(), &receiving)
         .await?;
     candidate.authority_binding_revision = 4;
-    store.register(&candidate, &limits(), &receiving).await?;
+    store
+        .register(
+            control_registration(&candidate, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     Ok(())
 }
 
@@ -101,7 +113,16 @@ async fn artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver
         .await?;
     let mut candidate = request("unknown-before-upgrade", "unused");
     candidate.binding.footprints = vec![ControlFootprint::WholeAuthority];
-    let id = operation(store.register(&candidate, &limits(), &receiving).await?).operation_id;
+    let id = operation(
+        store
+            .register(
+                control_registration(&candidate, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    )
+    .operation_id;
     store
         .record_dispatch(
             id,
@@ -125,8 +146,7 @@ async fn artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver
             &receiving,
         )
         .await?;
-    let installed =
-        InstalledSqlite::open_at(&fixture.directory().path().join("control.db")).await?;
+    let installed = &fixture.installed;
     let catalogue = installed.driver_registrations();
     for driver_id in [1, 2] {
         let transaction = db.begin().await?;
@@ -150,7 +170,6 @@ async fn artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver
         );
     }
     drop(catalogue);
-    installed.close().await?;
     Ok(())
 }
 
@@ -165,7 +184,7 @@ async fn invalid_or_missing_artifact_identity_cannot_authorize_a_route(
     let transaction = db.begin().await?;
     assert!(matches!(
         DriverRepository::update(
-            driver::ActiveModel {
+            ActiveModel {
                 id: Set(1),
                 checksum: Set(String::new()),
                 ..Default::default()
@@ -179,7 +198,7 @@ async fn invalid_or_missing_artifact_identity_cannot_authorize_a_route(
     ));
     transaction.commit().await?;
     assert_eq!(
-        driver::Entity::find_by_id(1)
+        Entity::find_by_id(1)
             .one(&db)
             .await?
             .ok_or("driver")?
@@ -191,7 +210,11 @@ async fn invalid_or_missing_artifact_identity_cannot_authorize_a_route(
     execute(&db, "UPDATE driver SET checksum='' WHERE id=1").await?;
     assert!(matches!(
         store
-            .register(&request("empty-artifact", "output"), &limits(), &receiving)
+            .register(
+                control_registration(&request("empty-artifact", "output"), &receiving)?,
+                &limits(),
+                &receiving
+            )
             .await,
         Err(ControlError::InvalidInput(_))
     ));
@@ -209,10 +232,7 @@ async fn failed_route_audit_rolls_back_artifact_metadata_and_all_verifications(
     let receiving = fixture.receiving.clone();
     let db = fixture.connection();
     let authorities = fixture.installed.control_authority();
-    let original = driver::Entity::find_by_id(1)
-        .one(&db)
-        .await?
-        .ok_or("driver")?;
+    let original = Entity::find_by_id(1).one(&db).await?.ok_or("driver")?;
     let before = authorities
         .retained_route(7, &fixture.receiving)
         .await?
@@ -226,7 +246,7 @@ async fn failed_route_audit_rolls_back_artifact_metadata_and_all_verifications(
     );
     transaction.rollback().await?;
     assert_eq!(
-        driver::Entity::find_by_id(1)
+        Entity::find_by_id(1)
             .one(&db)
             .await?
             .ok_or("driver")?
@@ -247,9 +267,11 @@ async fn driver_deletion_cannot_orphan_an_existing_or_later_channel() -> Result<
 {
     let fixture = database().await?;
     let db = fixture.connection();
-    let installed =
-        InstalledSqlite::open_at(&fixture.directory().path().join("control.db")).await?;
+    let installed = &fixture.installed;
     let catalogue = installed.driver_registrations();
+    // The shared catalogue fixture installs built-in artifacts. This case exercises
+    // deletion of custom registrations, including the independent live reference check.
+    execute(&db, "UPDATE driver SET source=1 WHERE id IN (1,2)").await?;
     assert!(matches!(
         catalogue.remove(1, &fixture.receiving).await,
         Err(NGError::ConfigurationConflict(message)) if message == "driver 1 still has configured channels"
@@ -261,8 +283,7 @@ async fn driver_deletion_cannot_orphan_an_existing_or_later_channel() -> Result<
     assert_eq!(artifact.as_str(), "/fixture/driver-2");
     assert!(catalogue.remove(2, &fixture.receiving).await?.is_none());
     drop(catalogue);
-    installed.close().await?;
-    assert!(driver::Entity::find_by_id(2).one(&db).await?.is_none());
+    assert!(Entity::find_by_id(2).one(&db).await?.is_none());
     assert!(
         execute(&db, "INSERT INTO channel(id,driver_id) VALUES(3,2)")
             .await

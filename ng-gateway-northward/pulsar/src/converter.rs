@@ -10,6 +10,7 @@ use ng_gateway_sdk::{
     northward::PluginConfig,
     supervision::converter::NorthwardModelConverter,
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Pulsar default model converter.
@@ -17,10 +18,7 @@ use std::sync::Arc;
 pub struct PulsarConverter;
 
 impl NorthwardModelConverter for PulsarConverter {
-    fn convert_plugin_config(
-        &self,
-        config: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+    fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
         let config: PulsarPluginConfig =
             serde_json::from_value(config).map_err(|e| NorthwardError::SerializationError {
                 reason: e.to_string(),

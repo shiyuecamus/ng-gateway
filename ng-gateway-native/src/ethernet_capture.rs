@@ -16,7 +16,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::Arc,
@@ -34,7 +34,7 @@ pub struct EthernetCaptureProvider {
 
 impl EthernetCaptureProvider {
     /// Retain the original registry and its byte admission for C controls.
-    pub fn new(original: &ByteBudget, registry: Arc<EthernetCaptureRegistry>) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget, registry: Arc<EthernetCaptureRegistry>) -> StdResult<Self> {
         let allocation = HostBudgetProvider::retained_sdk(original)?;
         let endpoint = Endpoint::new(original, || Installed {
             original: allocation,

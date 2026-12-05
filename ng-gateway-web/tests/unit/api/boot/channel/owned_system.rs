@@ -6,23 +6,28 @@
 
 use super::super::receiver;
 use crate::{
+    api::boot::channel::receiver::{ReadFailure, StoredChannels},
     ingress::{
         input_error,
         owner::{Origin, Owner},
     },
     response::{error::WebError, WebResult},
 };
+use actix_web::rt::{System, SystemRunner};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
     domain::{
         channel::{ChannelInfo, ChannelPageQuery},
         common::{SortOrder, SortParams},
+        engineering::{AssetSource, XmlEncoding},
     },
-    error::storage::StorageError,
+    error::{storage::StorageError, NGError, NGResult},
     ports::{
         channel_read::{ChannelRead, ChannelReadReceiver, ChannelRows},
         topology::TopologyReader,
     },
+    settings::RuntimeSettings,
     web::input::{InputRetention, RequestInput},
 };
 use ng_gateway_models::query::PageWindow;
@@ -33,12 +38,22 @@ use ng_gateway_runtime::{
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
-use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_VERSION};
+use ng_gateway_sdk::{
+    engineering::AssetDigest,
+    sdk::{SDK_BOOT_CONTRACT, SDK_VERSION},
+};
 use ng_gateway_test_support::{sqlite::InstalledSqlite, sqlite_rows::ConfigurationRow};
-use sea_orm::{sqlx, ConnectionTrait, DatabaseConnection};
-use std::{io, sync::Arc, time::Instant};
+use sea_orm::{sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    io::{Error as IoError, Result as StdResult},
+    sync::Arc,
+    time::Instant,
+};
+use tokio::runtime::{Builder, Runtime};
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 tokio::task_local! {
     static TEST_EXECUTION: RuntimeContext;
@@ -46,7 +61,7 @@ tokio::task_local! {
 
 /// Use with `#[actix_web::rt::test(system = "fixture::OwnedSystem")]`.
 pub(super) struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 
@@ -54,34 +69,32 @@ impl OwnedSystem {
     pub(super) fn new() -> Self {
         let original =
             ByteBudget::try_new(64 * 1024 * 1024).expect("channel fixture process domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("channel fixture runtime owner")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("channel fixture runtime owner")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
 
-    pub(super) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub(super) fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
 
-pub(super) fn web_owner() -> io::Result<Shared<Owner>> {
+pub(super) fn web_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
         Owner::new(execution.clone(), process.into(), 8, 2)
     })
 }
 
 /// A real arrival creates the original receiving receipt before any page copy.
-pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
+pub(super) fn receiving(owner: &Shared<Owner>) -> StdResult<RequestInput<()>> {
     let arrival = Owner::arrive(owner, Instant::now())?;
     let business = Origin::business(&arrival)?;
     let original = business.allocation_budget().clone();
@@ -91,6 +104,7 @@ pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
 /// Full boot initialization and a single actual native SQLite worker.
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
+    pub(super) seed_db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     repository: SqliteRepository,
     _installed: InstalledSqlite,
@@ -101,7 +115,11 @@ impl Fixture {
         // Keep the installed pool, its original worker and the independent row meter.
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
         let installed = InstalledSqlite::new().await?;
-        let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+        let config = InstalledSqlite::config(installed.path())?;
+        let seed_db = InstalledSqlite::fixture_connection(&config).await?;
+        let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
+        let (repository, db) =
+            InstalledSqlite::open_with_reader_pool(&config, budget, [0x41; 32].into()).await?;
         let pool = db.get_sqlite_connection_pool();
         let initial = pool.acquire().await?;
         let options = pool
@@ -121,10 +139,11 @@ impl Fixture {
         .bind(SDK_BOOT_CONTRACT)
         .bind(SDK_VERSION)
         .bind("a".repeat(64))
-        .execute(db.get_sqlite_connection_pool())
+        .execute(seed_db.get_sqlite_connection_pool())
         .await?;
         Ok(Self {
             db,
+            seed_db,
             rows,
             repository,
             _installed: installed,
@@ -152,23 +171,20 @@ impl Fixture {
         .bind(driver_config)
         .bind(period)
         .bind(status)
-        .execute(self.db.get_sqlite_connection_pool())
+        .execute(self.seed_db.get_sqlite_connection_pool())
         .await?;
         if result.rows_affected() != 1 {
-            return Err(io::Error::other("channel fixture did not insert one row").into());
+            return Err(IoError::other("channel fixture did not insert one row").into());
         }
-        ConfigurationRow::seed(&self.db, id).await?;
+        ConfigurationRow::seed(&self.seed_db, id).await?;
         Ok(())
     }
 
     /// Arrange an immutable supporting source on this fixture's already installed pool.
-    pub(super) async fn seed_reference(
-        &self,
-        digest: ng_gateway_sdk::engineering::AssetDigest,
-    ) -> TestResult {
-        let source = ng_gateway_domain::domain::engineering::AssetSource::Scl {
+    pub(super) async fn seed_reference(&self, digest: AssetDigest) -> TestResult {
+        let source = AssetSource::Scl {
             profile: "2007B4".into(),
-            encoding: ng_gateway_domain::domain::engineering::XmlEncoding::Utf8,
+            encoding: XmlEncoding::Utf8,
         };
         source.validate()?;
         let result = sqlx::query(
@@ -176,25 +192,22 @@ impl Fixture {
         )
         .bind(digest.to_string())
         .bind(serde_json::to_string(&source)?)
-        .bind(chrono::Utc::now())
-        .execute(self.db.get_sqlite_connection_pool())
+        .bind(Utc::now())
+        .execute(self.seed_db.get_sqlite_connection_pool())
         .await?;
         if result.rows_affected() != 1 {
-            return Err(io::Error::other("source fixture did not insert one row").into());
+            return Err(IoError::other("source fixture did not insert one row").into());
         }
         Ok(())
     }
 
     /// Independently decode the current publication timestamp on the same fixture pool.
-    pub(super) async fn publication_timestamp(
-        &self,
-        channel_id: i32,
-    ) -> ng_gateway_domain::error::NGResult<chrono::DateTime<chrono::Utc>> {
-        let row = self.db.query_one_raw(sea_orm::Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Sqlite,
+    pub(super) async fn publication_timestamp(&self, channel_id: i32) -> NGResult<DateTime<Utc>> {
+        let row = self.db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
             "SELECT p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?",
             [channel_id.into()],
-        )).await.map_err(StorageError::database)?.ok_or_else(|| ng_gateway_domain::error::NGError::Error("current publication timestamp fixture missing".into()))?;
+        )).await.map_err(StorageError::database)?.ok_or_else(|| NGError::Error("current publication timestamp fixture missing".into()))?;
         row.try_get("", "created_at")
             .map_err(StorageError::database)
             .map_err(Into::into)
@@ -208,7 +221,7 @@ impl Fixture {
         &self,
         selection: ChannelRead,
         input: RequestInput<()>,
-    ) -> Result<receiver::StoredChannels, receiver::ReadFailure> {
+    ) -> Result<StoredChannels, ReadFailure> {
         let retention = input.into_parts().retention;
         receiver::load(self.reader().as_ref(), selection, &retention).await
     }
@@ -217,7 +230,7 @@ impl Fixture {
         &self,
         selection: ChannelRead,
         input: RequestInput<()>,
-        occupy: impl FnMut() -> io::Result<Buffer<u8>>,
+        occupy: impl FnMut() -> StdResult<Buffer<u8>>,
     ) -> TestResult<WebError> {
         let retention = input.into_parts().retention;
         let mut receiver = PressuredReceiver {
@@ -253,7 +266,7 @@ struct PressuredReceiver<'a, Occupy> {
 }
 
 #[async_trait(?Send)]
-impl<Occupy: FnMut() -> io::Result<Buffer<u8>>> ChannelReadReceiver
+impl<Occupy: FnMut() -> StdResult<Buffer<u8>>> ChannelReadReceiver
     for PressuredReceiver<'_, Occupy>
 {
     async fn receive(&mut self, rows: &mut dyn ChannelRows) {

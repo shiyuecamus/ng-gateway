@@ -1,14 +1,24 @@
 //! Bounded diagnostics retain native causes and their original admission.
 
+use actix_web::http::header::InvalidHeaderValue;
+use hashbrown::TryReserveError as IndexReserveError;
+use ng_gateway_compression::EncodingError;
 use ng_gateway_runtime::admission::ByteLease;
 use ng_gateway_ui_manifest::{UiManifestError, UiTreeId};
-use std::{error::Error, fmt, io, sync::Arc};
+use std::{
+    collections::TryReserveError,
+    error::Error as StdError,
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    io::Error as IoError,
+    sync::Arc,
+};
 use thiserror::Error;
+use tokio::task::JoinError;
 
 #[derive(Debug, Error)]
 pub(super) enum UiError {
     #[error("UI compression failed: {0}")]
-    Compression(#[from] ng_gateway_compression::EncodingError),
+    Compression(#[from] EncodingError),
     #[error("UI preparation was cancelled")]
     Cancelled,
     #[error("original UI preparation waiter was dropped")]
@@ -25,7 +35,7 @@ pub(super) enum UiError {
     Io {
         operation: &'static str,
         #[source]
-        source: io::Error,
+        source: IoError,
     },
     #[error("UI manifest failed: {0}")]
     Manifest(#[from] UiManifestError),
@@ -34,15 +44,15 @@ pub(super) enum UiError {
     #[error("UI {0} violates the immutable resource contract")]
     Invalid(&'static str),
     #[error("UI bounded allocation failed: {0}")]
-    Allocation(#[from] std::collections::TryReserveError),
+    Allocation(#[from] TryReserveError),
     #[error("UI index allocation failed: {0}")]
-    IndexAllocation(#[from] hashbrown::TryReserveError),
+    IndexAllocation(#[from] IndexReserveError),
     #[error("UI HTTP header failed: {0}")]
-    Header(#[from] actix_web::http::header::InvalidHeaderValue),
+    Header(#[from] InvalidHeaderValue),
     #[error("UI preparation worker panicked")]
     WorkerPanic,
     #[error("UI retirement supervisor failed: {0}")]
-    Supervisor(#[from] tokio::task::JoinError),
+    Supervisor(#[from] JoinError),
     #[error("UI preparation failed: {primary}; worker retirement also failed: {retirement}")]
     Retirement {
         #[source]
@@ -69,20 +79,20 @@ impl UiFailure {
         })
     }
 }
-impl fmt::Debug for UiFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for UiFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("UiFailure")
             .field("cause", &self.cause)
             .finish_non_exhaustive()
     }
 }
-impl fmt::Display for UiFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.cause.fmt(f)
+impl Display for UiFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(&self.cause, f)
     }
 }
-impl Error for UiFailure {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
+impl StdError for UiFailure {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
         Some(&self.cause)
     }
 }

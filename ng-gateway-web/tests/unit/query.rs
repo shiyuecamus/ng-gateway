@@ -6,12 +6,13 @@ use super::{test_owner, OwnedSystem};
 use crate::{
     extractors::{query::page_window, validation_failure, ValidatedQuery},
     ingress::{
+        self,
         owner::{Origin, Owner},
         RequestArrival,
     },
     response::{
         error::{output_failure, WebError},
-        handler::RetainResponse,
+        handler::{self, RetainResponse},
     },
 };
 use actix_web::{
@@ -23,6 +24,7 @@ use actix_web::{
     ResponseError,
 };
 use bytes::Bytes;
+use header::HeaderValue;
 use ng_gateway_contracts::management::{
     action::ActionPageRequest,
     app::{AppDeleteRequest, AppPageRequest},
@@ -48,23 +50,26 @@ use ng_gateway_runtime::{
 };
 use serde::de::DeserializeOwned;
 use std::{
-    fmt,
-    io::{self, Write as _},
+    error::Error as StdError,
+    fmt::Debug,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write as _},
     time::Instant,
 };
+use test::TestRequest;
 use validator::Validate;
+use web::Query;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 /// Debug is an observable projection of these twelve DTOs, which contain no maps.
 /// Its actual response text is admitted before writing, just like product output.
 struct DebugReply<T>(T);
 
-impl<T: fmt::Debug> Responder for DebugReply<T> {
+impl<T: Debug> Responder for DebugReply<T> {
     type Body = BoxBody;
 
     fn respond_to(self, _: &HttpRequest) -> HttpResponse {
-        let render = || -> io::Result<HttpResponse> {
+        let render = || -> StdResult<HttpResponse> {
             let output = Output::current()?;
             let mut bytes = OutputBuffer::new(output.clone())?;
             write!(&mut bytes, "{:?}", self.0)?;
@@ -72,7 +77,7 @@ impl<T: fmt::Debug> Responder for DebugReply<T> {
             let mut response = HttpResponse::with_body(StatusCode::OK, body);
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
-                header::HeaderValue::from_static("text/plain; charset=utf-8"),
+                HeaderValue::from_static("text/plain; charset=utf-8"),
             );
             response.head_mut().output_owner = Some(output);
             Ok(response)
@@ -86,13 +91,13 @@ impl<T: fmt::Debug> Responder for DebugReply<T> {
 
 fn bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
     body.try_into_bytes()
-        .map_err(|_| io::Error::other("expected a complete owned body").into())
+        .map_err(|_| IoError::other("expected a complete owned body").into())
 }
 
-fn native<T: DeserializeOwned + Validate + fmt::Debug>(
+fn native<T: DeserializeOwned + Validate + Debug>(
     raw: &str,
 ) -> TestResult<(StatusCode, String, Vec<u8>)> {
-    let result = web::Query::<T>::from_query(raw)
+    let result = Query::<T>::from_query(raw)
         .map_err(Error::from)
         .and_then(|value| {
             value.validate().map_err(validation_failure)?;
@@ -120,7 +125,7 @@ fn native<T: DeserializeOwned + Validate + fmt::Debug>(
 
 async fn compare<T>(cases: &[(&str, StatusCode)]) -> TestResult
 where
-    T: DeserializeOwned + Validate + fmt::Debug + 'static,
+    T: DeserializeOwned + Validate + Debug + 'static,
     ValidatedQuery<T>: FromRequest<Error = Error> + 'static,
 {
     let owner = test_owner()?;
@@ -129,11 +134,11 @@ where
     let app = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route(
                 "/",
-                web::get().to(crate::response::handler::RetainedHandler(
+                web::get().to(handler::RetainedHandler(
                     |query: ValidatedQuery<T>| async move {
                         query
                             .into_inner()
@@ -151,9 +156,7 @@ where
         );
         let response = test::call_service(
             &app,
-            test::TestRequest::get()
-                .uri(&format!("/?{raw}"))
-                .to_request(),
+            TestRequest::get().uri(&format!("/?{raw}")).to_request(),
         )
         .await;
         assert_eq!(response.status(), expected.0, "{raw}");
@@ -360,7 +363,7 @@ async fn validation_failure_removes_values_but_keeps_native_field_code_text() ->
 }
 
 fn query_request(owner: &Shared<Owner>, raw: &str) -> TestResult<HttpRequest> {
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri(&format!("/?{raw}"))
         .to_http_request();
     let received_at = Instant::now();
@@ -451,11 +454,11 @@ async fn role_page_contract_rejects_oversized_window() -> TestResult {
     Ok(())
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 

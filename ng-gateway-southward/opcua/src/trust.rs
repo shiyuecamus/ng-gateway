@@ -1,14 +1,17 @@
 //! Exact server-certificate pins for one OPC UA channel.
 
 use crate::types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy};
-use ng_gateway_sdk::error::{DriverError, DriverResult};
+use ng_gateway_sdk::{
+    error::{DriverError, DriverResult},
+    installation::InstallationRoot,
+};
 use opcua_crypto::{CertificatePinLimits, CertificatePins};
 use opcua_types::admission::DecodeScope;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    fs,
+    fs::{self, Permissions},
     path::{Path, PathBuf},
 };
 
@@ -61,6 +64,7 @@ fn parse_pins(config: &OpcUaChannelConfig, scope: DecodeScope) -> DriverResult<C
 /// Materialize the configured pins as the only trusted certificates for a
 /// channel. A new client reads the directory only after replacement completes.
 pub(super) fn prepare(
+    installation_root: &InstallationRoot,
     channel_id: i32,
     config: &OpcUaChannelConfig,
     scope: DecodeScope,
@@ -72,8 +76,8 @@ pub(super) fn prepare(
     digest.update(config.application_uri.len().to_le_bytes());
     digest.update(config.application_uri.as_bytes());
     digest.update(config.application_name.as_bytes());
-    let root = PathBuf::from(format!(
-        "./pki/opcua-client/channel-{channel_id}/identity-{}",
+    let root = installation_root.resolve(format!(
+        "pki/opcua-client/channel-{channel_id}/identity-{}",
         hex::encode(digest.finalize())
     ));
     prepare_at(&root, config, scope)?;
@@ -91,7 +95,7 @@ fn prepare_at(root: &Path, config: &OpcUaChannelConfig, scope: DecodeScope) -> D
     }
     #[cfg(unix)]
     {
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))
+        fs::set_permissions(root, Permissions::from_mode(0o700))
             .map_err(|error| invalid(format!("cannot restrict OPC UA PKI directory: {error}")))?;
     }
     let rejected = root.join("rejected");
@@ -159,28 +163,26 @@ fn prepare_at(root: &Path, config: &OpcUaChannelConfig, scope: DecodeScope) -> D
 mod tests {
     use super::*;
     use crate::types::OpcUaAuth;
+    use ::base64::engine::general_purpose;
     use base64::Engine as _;
     use ng_gateway_runtime::admission::ByteBudget;
+    use opcua_client::{services::subscriptions::PublishLimits, transport::admission::RequestSend};
     use opcua_crypto::{CertificateStore, SecurityPolicy as UaSecurityPolicy, X509Data, X509};
-    use opcua_types::{ApplicationDescription, ApplicationType};
+    use opcua_types::{ApplicationDescription, ApplicationType, ContextOwned};
+    use std::error::Error as StdError;
 
     fn fixture_scope() -> DecodeScope {
         DecodeScope::new(&{
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         })
     }
 
-    fn certificate(
-        path: &Path,
-        uri: &str,
-        budget: &ByteBudget,
-    ) -> Result<X509, Box<dyn std::error::Error>> {
+    fn certificate(path: &Path, uri: &str, budget: &ByteBudget) -> Result<X509, Box<dyn StdError>> {
         let description = ApplicationDescription {
             application_uri: uri.into(),
             product_uri: uri.into(),
@@ -217,10 +219,8 @@ mod tests {
             max_failed_keep_alive_count: 3,
             subscribe_batch_size: 10,
             max_concurrent_reads: 4,
-            max_pending_service_requests:
-                opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT,
-            max_pending_publish_requests:
-                opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
+            max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
+            max_pending_publish_requests: PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
             max_timeouts: 3,
         }
     }
@@ -246,12 +246,12 @@ mod tests {
 
     #[test]
     fn exact_pin_replacement_revokes_old_certificate_and_clears_approved_rejection(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let dir = tempfile::tempdir()?;
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -267,8 +267,7 @@ mod tests {
         )?;
 
         let mut config = config();
-        config.trusted_server_certs =
-            vec![base64::engine::general_purpose::STANDARD.encode(first.as_der())];
+        config.trusted_server_certs = vec![general_purpose::STANDARD.encode(first.as_der())];
         prepare_at(&root, &config, fixture_scope())?;
         assert!(!root.join("rejected").join(first_name.as_str()).exists());
         let store = CertificateStore::new(&root, budget.clone());
@@ -287,8 +286,7 @@ mod tests {
             )
             .is_err());
 
-        config.trusted_server_certs =
-            vec![base64::engine::general_purpose::STANDARD.encode(second.as_der())];
+        config.trusted_server_certs = vec![general_purpose::STANDARD.encode(second.as_der())];
         prepare_at(&root, &config, fixture_scope())?;
         let store = CertificateStore::new(&root, budget.clone());
         assert!(!root.join("trusted").join(first_name.as_str()).exists());
@@ -320,7 +318,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn client_store_is_owner_only() -> Result<(), Box<dyn std::error::Error>> {
+    fn client_store_is_owner_only() -> Result<(), Box<dyn StdError>> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("channel");
         let mut config = config();

@@ -40,6 +40,7 @@ use ng_gateway_domain::{
 use ng_gateway_models::change::Patch;
 use ng_gateway_sdk::northward::types::DropPolicy as RuntimeDropPolicy;
 use uuid::Uuid;
+use web::{Data, Path};
 
 pub(super) const CATALOG: &str = "/apps/{id}/delivery-queue/catalog";
 pub(super) const PREVIEWS: &str = "/apps/{id}/delivery-queue/previews";
@@ -90,7 +91,7 @@ pub(super) fn preview_permission() -> Permission {
 pub(super) async fn catalog(
     path: ValidatedPath<PathId>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<AppQueueQuotaCatalog>> {
     if path.id <= 0 {
         return Err(WebError::BadRequest("App ID must be positive".into()));
@@ -136,7 +137,7 @@ pub(super) async fn preview(
     input: RequestJson<AppQueueEditRequest>,
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<AppQueueQuotaPreview>>> {
     let input = input.into_inner();
     let app_id = path.id;
@@ -183,7 +184,7 @@ pub(super) async fn change(
     input: RequestJson<AppQueueChangeRequest>,
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<AppQueueChangeView>>> {
     let input = input.into_inner();
     let app_id = path.id;
@@ -236,9 +237,9 @@ pub(super) async fn change(
 
 /// Find the original request after an HTTP result was lost.
 pub(super) async fn by_request(
-    path: web::Path<(i32, Uuid)>,
+    path: Path<(i32, Uuid)>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<Option<AppQueueChangeView>>> {
     let (app_id, request_id) = path.into_inner();
     valid_scope(app_id, request_id)?;
@@ -259,9 +260,9 @@ pub(super) async fn by_request(
 
 /// Read a known operation in its original app and caller namespace.
 pub(super) async fn status(
-    path: web::Path<(i32, Uuid)>,
+    path: Path<(i32, Uuid)>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<AppQueueChangeView>> {
     let (app_id, operation_id) = path.into_inner();
     valid_scope(app_id, operation_id)?;

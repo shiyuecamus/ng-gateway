@@ -18,7 +18,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     error::Error,
-    io,
+    io::ErrorKind as StdErrorKind,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -35,30 +35,28 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 struct Backend {
     values: Mutex<HashMap<String, Value>>,
     mutations: AtomicUsize,
+    reads: AtomicUsize,
     failure: Mutex<Option<(usize, bool)>>,
     pause: Mutex<Option<usize>>,
     entered: Notify,
     release: Notify,
     largest_request: AtomicUsize,
+    batch_key_limit: AtomicUsize,
 }
 
 impl Backend {
-    async fn mutate(&self, key: &str, value: Option<Value>) -> NorthwardResult<bool> {
+    async fn mutate<T>(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, Value>) -> NorthwardResult<T> + Send,
+    ) -> NorthwardResult<T> {
         let nth = self.mutations.fetch_add(1, Ordering::AcqRel) + 1;
         let fault = *self.failure.lock().await;
         if fault == Some((nth, false)) {
             return Err(NorthwardError::QueueFull);
         }
-        let old = if let Some(value) = value {
-            let bytes =
-                serde_json::to_vec(&value).map_err(|error| NorthwardError::SerializationError {
-                    reason: error.to_string(),
-                })?;
-            self.largest_request
-                .fetch_max(bytes.len() + key.len() + 64, Ordering::AcqRel);
-            self.values.lock().await.insert(key.to_owned(), value)
-        } else {
-            self.values.lock().await.remove(key)
+        let output = {
+            let mut values = self.values.lock().await;
+            change(&mut values)?
         };
         if *self.pause.lock().await == Some(nth) {
             self.entered.notify_one();
@@ -70,7 +68,7 @@ impl Backend {
                 timeout_ms: 1,
             });
         }
-        Ok(old.is_some())
+        Ok(output)
     }
 
     fn erased(self: &Arc<Self>) -> Arc<dyn ExtensionStore> {
@@ -81,13 +79,34 @@ impl Backend {
 #[async_trait::async_trait]
 impl ExtensionStore for Backend {
     async fn delete(&self, key: &str) -> NorthwardResult<bool> {
-        self.mutate(key, None).await
+        self.mutate(|values| Ok(values.remove(key).is_some())).await
+    }
+    async fn delete_many(&self, keys: &[&str]) -> NorthwardResult<u64> {
+        let limit = self.batch_key_limit.load(Ordering::Acquire);
+        if limit != 0 && keys.len() > limit {
+            return Err(NorthwardError::ResourceExhausted {
+                resource: "fixture extension key budget".into(),
+            });
+        }
+        self.mutate(|values| Ok(keys.iter().filter_map(|key| values.remove(*key)).count() as u64))
+            .await
     }
     async fn get_raw(&self, key: &str) -> NorthwardResult<Option<Value>> {
+        self.reads.fetch_add(1, Ordering::AcqRel);
         Ok(self.values.lock().await.get(key).cloned())
     }
     async fn set_raw(&self, key: &str, value: Value) -> NorthwardResult<()> {
-        self.mutate(key, Some(value)).await.map(|_| ())
+        self.mutate(|values| {
+            let bytes =
+                serde_json::to_vec(&value).map_err(|error| NorthwardError::SerializationError {
+                    reason: error.to_string(),
+                })?;
+            self.largest_request
+                .fetch_max(bytes.len() + key.len() + 64, Ordering::AcqRel);
+            values.insert(key.to_owned(), value);
+            Ok(())
+        })
+        .await
     }
     async fn exists(&self, _: &str) -> NorthwardResult<bool> {
         Err(NorthwardError::NotConnected)
@@ -257,9 +276,9 @@ async fn every_chunk_publication_failure_before_or_after_commit_returns_one_comp
             assert_eq!(
                 result.err().ok_or("missing injected error")?.kind(),
                 if after {
-                    io::ErrorKind::TimedOut
+                    StdErrorKind::TimedOut
                 } else {
-                    io::ErrorKind::WouldBlock
+                    StdErrorKind::WouldBlock
                 }
             );
             *backend.failure.lock().await = None;
@@ -287,6 +306,95 @@ async fn every_chunk_publication_failure_before_or_after_commit_returns_one_comp
             assert_eq!(original.used_bytes(), baseline);
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_replay_preserves_identity() -> TestResult {
+    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let baseline = original.used_bytes();
+    for size in [1, 2 * CHUNK_BYTES] {
+        let backend = Arc::new(Backend::default());
+        let journal = ProtocolJournal::new(original.clone(), backend.erased(), 1024 * 1024)?;
+        let owner = authority(&original);
+        let marked = snapshot(size);
+        let mut draft = marked.clone();
+        let Some(PersistedRequest::Publish(first_publish)) = draft.replay.first_mut() else {
+            return Err("fixture missing original MQTT publish".into());
+        };
+        first_publish.dup = false;
+        journal.save(&key(), &draft, &lanes(), Some(&owner)).await?;
+        let first_mutations = backend.mutations.load(Ordering::Acquire);
+        assert!(first_mutations > 0);
+
+        journal
+            .save(&key(), &marked, &lanes(), Some(&owner))
+            .await?;
+        assert_eq!(backend.mutations.load(Ordering::Acquire), first_mutations);
+
+        journal
+            .save(&key(), &marked, &lanes(), Some(&owner))
+            .await?;
+        assert!(backend.mutations.load(Ordering::Acquire) > first_mutations);
+
+        let stored = journal
+            .load(&key(), Some(&owner))
+            .await?
+            .ok_or("missing durable MQTT replay image")?;
+        assert_state(&stored, &marked);
+        assert_ne!(stored.native, draft);
+        drop(stored);
+        assert_eq!(original.used_bytes(), baseline);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_reads_uncertain_publication() -> TestResult {
+    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let baseline = original.used_bytes();
+    let backend = Arc::new(Backend::default());
+    let journal = ProtocolJournal::new(original.clone(), backend.erased(), 1024 * 1024)?;
+    let owner = authority(&original);
+    let inline = snapshot(1);
+    let chunked = snapshot(CHUNK_BYTES);
+    journal
+        .save(&key(), &inline, &lanes(), Some(&owner))
+        .await?;
+    let initial_reads = backend.reads.load(Ordering::Acquire);
+    assert!(initial_reads > 0);
+    journal
+        .save(&key(), &inline, &lanes(), Some(&owner))
+        .await?;
+    assert_eq!(backend.reads.load(Ordering::Acquire), initial_reads);
+
+    // Persist the marker and an unpublished chunk, then lose the original completion.
+    let interrupted = backend.mutations.load(Ordering::Acquire) + 2;
+    *backend.failure.lock().await = Some((interrupted, true));
+    assert_eq!(
+        journal
+            .save(&key(), &chunked, &lanes(), Some(&owner))
+            .await
+            .err()
+            .ok_or("checkpoint unexpectedly confirmed")?
+            .kind(),
+        StdErrorKind::TimedOut
+    );
+    *backend.failure.lock().await = None;
+
+    // Retry publication before any load or explicit recovery can refresh the in-memory head.
+    journal
+        .save(&key(), &inline, &lanes(), Some(&owner))
+        .await?;
+    assert!(backend.reads.load(Ordering::Acquire) > initial_reads);
+    let loaded = journal
+        .load(&key(), Some(&owner))
+        .await?
+        .ok_or("missing complete retried checkpoint")?;
+    assert_state(&loaded, &inline);
+    drop(loaded);
+    assert_eq!(backend.values.lock().await.len(), 1);
+    assert_eq!(original.used_bytes(), baseline);
     Ok(())
 }
 
@@ -405,7 +513,7 @@ async fn original_outgoing_authority_deadline_scope_and_quota_cannot_be_replaced
             .err()
             .ok_or("missing authority accepted")?
             .kind(),
-        io::ErrorKind::PermissionDenied
+        StdErrorKind::PermissionDenied
     );
     journal
         .save(&key(), &native, &lanes(), Some(&owner))
@@ -434,7 +542,7 @@ async fn original_outgoing_authority_deadline_scope_and_quota_cannot_be_replaced
                 .err()
                 .ok_or("replacement authority accepted")?
                 .kind(),
-            io::ErrorKind::PermissionDenied
+            StdErrorKind::PermissionDenied
         );
         assert_eq!(original.used_bytes(), baseline);
     }
@@ -448,7 +556,7 @@ async fn original_outgoing_authority_deadline_scope_and_quota_cannot_be_replaced
             .err()
             .ok_or("wrong scope accepted")?
             .kind(),
-        io::ErrorKind::InvalidData
+        StdErrorKind::InvalidData
     );
     let pressure = original
         .reserve(original.limit() - baseline)
@@ -460,7 +568,7 @@ async fn original_outgoing_authority_deadline_scope_and_quota_cannot_be_replaced
             .err()
             .ok_or("quota bypass")?
             .kind(),
-        io::ErrorKind::OutOfMemory
+        StdErrorKind::OutOfMemory
     );
     drop(pressure);
     assert_eq!(original.used_bytes(), baseline);
@@ -508,13 +616,13 @@ async fn forged_canonical_collection_count_fails_before_native_vector_allocation
         lanes: &[],
         native: &encoded,
     })?;
-    journal.journal.publish(&bytes).await?;
+    journal.journal.publish(&bytes, false).await?;
     let error = journal
         .load(&key(), None)
         .await
         .err()
         .ok_or("forged allocation declaration accepted")?;
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), StdErrorKind::InvalidData);
     assert!(error.to_string().contains("allocation layout"));
     assert_eq!(original.used_bytes(), baseline);
     Ok(())
@@ -563,7 +671,7 @@ async fn corrupt_new_publication_keeps_previous_chunks_until_explicit_reset() ->
         .await
         .err()
         .ok_or("corrupt checkpoint accepted")?;
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.kind(), StdErrorKind::InvalidData);
     {
         let values = backend.values.lock().await;
         assert!(
@@ -576,5 +684,30 @@ async fn corrupt_new_publication_keeps_previous_chunks_until_explicit_reset() ->
     assert!(journal.load(&key(), None).await?.is_none());
     assert_eq!(backend.values.lock().await.len(), 1);
     assert_eq!(original.used_bytes(), baseline);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_chunks_obey_key_budget() -> TestResult {
+    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let backend = Arc::new(Backend::default());
+    let journal = ProtocolJournal::new(original.clone(), backend.erased(), 1024 * 1024)?;
+    let owner = authority(&original);
+    let replacement = snapshot(1);
+    journal
+        .save(&key(), &snapshot(2 * CHUNK_BYTES), &lanes(), Some(&owner))
+        .await?;
+    backend.batch_key_limit.store(1, Ordering::Release);
+    journal
+        .save(&key(), &replacement, &lanes(), Some(&owner))
+        .await?;
+    let loaded = journal
+        .load(&key(), Some(&owner))
+        .await?
+        .ok_or("missing replacement checkpoint")?;
+    assert_state(&loaded, &replacement);
+    let values = backend.values.lock().await;
+    assert_eq!(values.len(), 1);
+    assert!(values.contains_key("mqtt.protocol.v1.root"));
     Ok(())
 }

@@ -92,6 +92,9 @@ unsafe impl Send for InstalledLogSink {}
 // SAFETY: The verified original host owns the context and accepts calls from all plugin workers.
 unsafe impl Sync for InstalledLogSink {}
 
+pub(crate) mod capture;
+pub(crate) mod output;
+pub(crate) mod producer;
 #[cfg(test)]
 #[path = "../../tests/unit/log.rs"]
 mod tests;

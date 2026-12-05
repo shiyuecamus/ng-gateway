@@ -20,12 +20,15 @@ use rdkafka::{
     mocking::MockCluster,
     producer::Producer,
     types::RDKafkaApiKey,
-    ClientConfig, Message, Offset, TopicPartitionList,
+    util, ClientConfig, Message, Offset, TopicPartitionList,
 };
 use std::{
     error::Error,
+    pin,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::time;
 
 /// A static C refusal keeps its original cause and credit until callback retirement.
 #[tokio::test]
@@ -58,7 +61,7 @@ async fn first_native_security_failure_survives_callback_retirement_without_fals
     let failure = producer
         .client
         .context()
-        .0
+        .reports
         .lock()
         .map_err(|_| "native failure state poisoned")?
         .failure
@@ -87,7 +90,7 @@ mod real_broker;
 
 #[test]
 fn linked_native_build_supports_the_advertised_kafka_configuration() -> Result<(), Box<dyn Error>> {
-    let (version, release) = rdkafka::util::get_rdkafka_version();
+    let (version, release) = util::get_rdkafka_version();
     assert_eq!((version, release.as_str()), (0x020c01ff, "2.12.1"));
     let features = ClientConfig::new()
         .create_native_config()?
@@ -154,20 +157,42 @@ fn request(
     Ok((publish, ticket))
 }
 
+#[derive(Default)]
+struct AckCapture(Arc<Mutex<Option<(i32, i64)>>>);
+
+impl AckCapture {
+    fn install(producer: &NativeProducer) -> Result<Self, Box<dyn Error>> {
+        let capture = Self::default();
+        let state = Arc::clone(&capture.0);
+        producer
+            .client
+            .context()
+            .observe_ack
+            .set(Box::new(move |partition, offset| {
+                if let Ok(mut last) = state.lock() {
+                    *last = Some((partition, offset));
+                }
+            }))
+            .map_err(|_| "Kafka acknowledgement capture already installed")?;
+        Ok(capture)
+    }
+}
+
 async fn wait_for_ack(
     producer: &mut NativeProducer,
+    capture: &AckCapture,
     ticket: DeliveryTicket,
     timeout: Duration,
 ) -> Result<(i32, i64), Box<dyn Error>> {
     let id = ticket.delivery_id;
-    let mut wait = std::pin::pin!(ticket.wait());
-    let receipt = tokio::time::timeout(timeout, async {
+    let mut wait = pin::pin!(ticket.wait());
+    let receipt = time::timeout(timeout, async {
         loop {
             producer.poll(Duration::ZERO, None)?;
             tokio::select! {
                 biased;
                 result = &mut wait => break Ok::<_, Box<dyn Error>>(result?),
-                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                _ = time::sleep(Duration::from_millis(1)) => {}
             }
         }
     })
@@ -177,8 +202,11 @@ async fn wait_for_ack(
         receipt.confirmation,
         DeliveryConfirmation::BrokerAcknowledged
     );
-    producer
-        .last_ack
+    capture
+        .0
+        .lock()
+        .map_err(|_| "Kafka acknowledgement capture poisoned")?
+        .take()
         .ok_or_else(|| "missing native ack offset".into())
 }
 
@@ -236,11 +264,13 @@ async fn assert_actual_broker_delivery(
             ..KafkaProducerConfig::default()
         },
     ))?;
+    let capture = AckCapture::install(&producer)?;
     let original = ByteBudget::try_new(1024 * 1024)?;
     let baseline = original.used_bytes();
     let (publish, ticket) = request(&original, 1, &topic, "device-1", payload)?;
     producer.enqueue(publish)?;
-    let (partition, offset) = wait_for_ack(&mut producer, ticket, Duration::from_secs(10)).await?;
+    let (partition, offset) =
+        wait_for_ack(&mut producer, &capture, ticket, Duration::from_secs(10)).await?;
     assert_eq!(original.used_bytes(), baseline);
     let consumer: StreamConsumer = ClientConfig::new()
         .set("bootstrap.servers", broker)
@@ -251,7 +281,7 @@ async fn assert_actual_broker_delivery(
     let mut assignment = TopicPartitionList::new();
     assignment.add_partition_offset(&topic, partition, Offset::Beginning)?;
     consumer.assign(&assignment)?;
-    let message = tokio::time::timeout(Duration::from_secs(10), consumer.recv()).await??;
+    let message = time::timeout(Duration::from_secs(10), consumer.recv()).await??;
     assert_eq!(message.topic(), topic);
     assert_eq!(message.partition(), partition);
     assert_eq!(message.offset(), offset);
@@ -289,6 +319,7 @@ async fn native_serialized_retries_keep_stream_order_when_old_delivery_receiver_
             ..KafkaProducerConfig::default()
         },
     ))?;
+    let capture = AckCapture::install(&producer)?;
     cluster.request_errors(
         RDKafkaApiKey::Produce,
         &[rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR__TRANSPORT],
@@ -315,7 +346,8 @@ async fn native_serialized_retries_keep_stream_order_when_old_delivery_receiver_
         "latest-state",
     )?;
     producer.enqueue(latest_publish)?;
-    let (partition, offset) = wait_for_ack(&mut producer, latest, Duration::from_secs(10)).await?;
+    let (partition, offset) =
+        wait_for_ack(&mut producer, &capture, latest, Duration::from_secs(10)).await?;
     let consumer: StreamConsumer = ClientConfig::new()
         .set("bootstrap.servers", cluster.bootstrap_servers())
         .set("group.id", "ng-order-test")
@@ -327,10 +359,10 @@ async fn native_serialized_retries_keep_stream_order_when_old_delivery_receiver_
     let mut assignment = TopicPartitionList::new();
     assignment.add_partition_offset("ng-state-order", partition, Offset::Beginning)?;
     consumer.assign(&assignment)?;
-    let first = tokio::time::timeout(Duration::from_secs(5), consumer.recv())
+    let first = time::timeout(Duration::from_secs(5), consumer.recv())
         .await
         .map_err(|error| format!("first fetch partition={partition}: {error}"))??;
-    let second = tokio::time::timeout(Duration::from_secs(5), consumer.recv())
+    let second = time::timeout(Duration::from_secs(5), consumer.recv())
         .await
         .map_err(|error| format!("second fetch after {:?}: {error}", first.payload()))??;
     assert_eq!(first.payload(), Some(b"old-state".as_slice()));
@@ -363,10 +395,12 @@ async fn native_close_purges_unsent_records_before_a_replacement_can_send(
     assert_eq!(original.used_bytes(), baseline);
     cluster.broker_up(1)?;
     let mut replacement = NativeProducer::new(&config)?;
+    let capture = AckCapture::install(&replacement)?;
     let (latest_publish, latest) =
         request(&original, 2, "ng-state-close", "device-1", "new-state")?;
     replacement.enqueue(latest_publish)?;
-    let (_, offset) = wait_for_ack(&mut replacement, latest, Duration::from_secs(10)).await?;
+    let (_, offset) =
+        wait_for_ack(&mut replacement, &capture, latest, Duration::from_secs(10)).await?;
     assert_eq!(
         offset, 0,
         "the purged old request must not reach the broker"
@@ -390,16 +424,15 @@ async fn observer_timeout_keeps_native_credit_and_c_queuefull_refuses_only_the_n
     let mut config = build_producer_config(1, &connection, &KafkaProducerConfig::default());
     config.set("queue.buffering.max.messages", "1");
     let mut producer = NativeProducer::new(&config)?;
+    let capture = AckCapture::install(&producer)?;
     let original = ByteBudget::try_new(65536)?;
     let baseline = original.used_bytes();
     let (first, observer) = request(&original, 1, topic, "device", "retained")?;
     let retained = first.native.bytes();
     producer.enqueue(first)?;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), observer.wait())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(25), observer.wait())
+        .await
+        .is_err());
     producer.poll(Duration::ZERO, None)?;
     assert_eq!(producer.pending.len(), 1);
     assert_eq!(original.used_bytes(), baseline + retained);
@@ -422,15 +455,15 @@ async fn observer_timeout_keeps_native_credit_and_c_queuefull_refuses_only_the_n
     let mut partitions = TopicPartitionList::new();
     partitions.add_partition_offset(topic, 0, Offset::Beginning)?;
     reader.assign(&partitions)?;
-    let first = tokio::time::timeout(Duration::from_secs(5), reader.recv()).await??;
+    let first = time::timeout(Duration::from_secs(5), reader.recv()).await??;
     assert_eq!(first.payload(), Some(b"retained".as_slice()));
     assert_eq!(first.offset(), 0);
     // Only processing the delivery report returns the still-live credit.
     assert_eq!(original.used_bytes(), baseline + retained);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         while !producer.pending.is_empty() {
             producer.poll(Duration::ZERO, None)?;
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            time::sleep(Duration::from_millis(1)).await;
         }
         Ok::<_, NorthwardError>(())
     })
@@ -438,7 +471,8 @@ async fn observer_timeout_keeps_native_credit_and_c_queuefull_refuses_only_the_n
     assert_eq!(original.used_bytes(), baseline);
     let (latest, observer) = request(&original, 3, topic, "device", "after-refusal")?;
     producer.enqueue(latest)?;
-    let (_, offset) = wait_for_ack(&mut producer, observer, Duration::from_secs(5)).await?;
+    let (_, offset) =
+        wait_for_ack(&mut producer, &capture, observer, Duration::from_secs(5)).await?;
     assert_eq!(
         offset, 1,
         "the refused second record must not reach the broker"
@@ -495,20 +529,21 @@ async fn a_later_partition_ack_completes_only_its_original_delivery() -> Result<
     let mut producer = NativeProducer::new(&config)?;
     let original = ByteBudget::try_new(65536)?;
     let baseline = original.used_bytes();
+    let capture = AckCapture::install(&producer)?;
     let (held, first) = request(&original, 1, held_topic, "device", "held")?;
     let held_credit = held.native.bytes();
     producer.enqueue(held)?;
     let (ready, second) = request(&original, 2, ready_topic, "device", "ready")?;
     producer.enqueue(ready)?;
     assert_eq!(
-        wait_for_ack(&mut producer, second, Duration::from_secs(5)).await?,
+        wait_for_ack(&mut producer, &capture, second, Duration::from_secs(5)).await?,
         (0, 0)
     );
     assert_eq!(original.used_bytes(), baseline + held_credit);
     assert_eq!(producer.pending.len(), 1);
     cluster.broker_up(1)?;
     assert_eq!(
-        wait_for_ack(&mut producer, first, Duration::from_secs(5)).await?,
+        wait_for_ack(&mut producer, &capture, first, Duration::from_secs(5)).await?,
         (0, 0)
     );
     assert_eq!(original.used_bytes(), baseline);

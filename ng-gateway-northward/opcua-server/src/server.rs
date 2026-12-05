@@ -30,7 +30,7 @@ use ng_gateway_sdk::{
     southward::types::AccessMode,
 };
 use opcua_core::sync::RwLock;
-use opcua_crypto::SecurityPolicy;
+use opcua_crypto::{CertificatePinLimits, CertificatePins, SecurityPolicy};
 use opcua_nodes::{
     address_space::AddressSpace, import::ImportedItem, AccessLevel, NodeInsertTarget, NodeType,
     ObjectBuilder, VariableBuilder,
@@ -41,12 +41,12 @@ use opcua_server::{
         memory::{InMemoryNodeManager, InMemoryNodeManagerBuilder, InMemoryNodeManagerImpl},
         RequestContext, ServerContext, WriteNode,
     },
-    ServerBuilder, ANONYMOUS_USER_TOKEN_ID,
+    ServerBuilder, ServerHandle, ANONYMOUS_USER_TOKEN_ID,
 };
 use opcua_types::{
     admission::{buffer::StagedVec, DecodeScope, Decoded},
-    AttributeId, DataTypeId, DataValue, EncodingResult, LocalizedText, MessageSecurityMode,
-    NodeClass, NodeId, ObjectId, StatusCode, Variant,
+    AttributeId, DataTypeId, DataValue, EncodingResult, Error as OpcuaTypesError, LocalizedText,
+    MessageSecurityMode, NodeClass, NodeId, ObjectId, StatusCode, Variant,
 };
 use std::{
     fs,
@@ -55,9 +55,10 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn, Instrument};
+use uuid::Uuid;
 
 type NgGatewayNodeManager = InMemoryNodeManager<NgGatewayNodeManagerImpl>;
 
@@ -106,13 +107,13 @@ struct NgGatewayNodeManagerImpl {
     root_id: Decoded<NodeId>,
     write_dispatch: Arc<WriteDispatcher>,
     cancellation: CancellationToken,
-    incarnation: uuid::Uuid,
+    incarnation: Uuid,
     allow_no_security_endpoint: bool,
 }
 
 #[async_trait::async_trait]
 impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
-    async fn shutdown(&self) -> opcua_types::EncodingResult<()> {
+    async fn shutdown(&self) -> EncodingResult<()> {
         // The native manager owns write admission; the host dispatcher retains its own task lifecycle.
         self.cancellation.cancel();
         Ok(())
@@ -122,7 +123,7 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
         &self,
         _address_space: &mut AddressSpace,
         _context: ServerContext,
-    ) -> opcua_types::EncodingResult<()> {
+    ) -> EncodingResult<()> {
         Ok(())
     }
 
@@ -133,23 +134,13 @@ impl InMemoryNodeManagerImpl for NgGatewayNodeManagerImpl {
     /// Admit complete row backing and every variable field before copying provider facts.
     fn namespaces(
         &self,
-        budget: &ng_gateway_runtime::admission::ByteBudget,
-    ) -> opcua_types::EncodingResult<
-        opcua_types::admission::buffer::StagedVec<
-            opcua_types::admission::Decoded<NamespaceMetadata>,
-        >,
-    > {
-        let scope = opcua_types::admission::DecodeScope::new(budget);
-        let mut values =
-            opcua_types::admission::buffer::StagedVec::new(&scope, self.namespaces.len())?;
+        budget: &ByteBudget,
+    ) -> EncodingResult<StagedVec<Decoded<NamespaceMetadata>>> {
+        let scope = DecodeScope::new(budget);
+        let mut values = StagedVec::new(&scope, self.namespaces.len())?;
         values.reserve(self.namespaces.len())?;
         for value in &self.namespaces {
-            values.push_with(|| {
-                opcua_types::admission::Decoded::cloned(
-                    value,
-                    opcua_types::admission::DecodeScope::new(budget),
-                )
-            })?;
+            values.push_with(|| Decoded::cloned(value, DecodeScope::new(budget)))?;
         }
         Ok(values)
     }
@@ -267,17 +258,17 @@ pub struct ServerRuntimeMetadata {
 
 #[derive(Clone)]
 pub struct OpcuaServerRuntime {
-    handle: opcua_server::ServerHandle,
+    handle: ServerHandle,
     node_manager: Arc<NgGatewayNodeManager>,
     namespace_index: u16,
-    incarnation: uuid::Uuid,
+    incarnation: Uuid,
     metadata: ServerRuntimeMetadata,
     shutdown: CancellationToken,
-    completion: Arc<tokio::sync::Mutex<ServerCompletion>>,
+    completion: Arc<Mutex<ServerCompletion>>,
 }
 
 enum ServerCompletion {
-    Running(tokio::task::JoinHandle<Result<(), String>>),
+    Running(JoinHandle<Result<(), String>>),
     Finished(Result<(), String>),
 }
 
@@ -289,7 +280,7 @@ pub(crate) struct OpcuaServerRuntimeStartParams {
     /// Gateway-owned application identifier for diagnostics and tracing.
     pub(crate) app_id: i32,
     /// Identity of this actual native listener and model, passed by value.
-    pub(crate) incarnation: uuid::Uuid,
+    pub(crate) incarnation: Uuid,
     /// Original connector allocation domain, shared with PKI and all listener attempts.
     pub(crate) allocation_budget: ByteBudget,
     /// Canonical plugin configuration snapshot (immutable for the lifetime of the runtime).
@@ -424,7 +415,7 @@ impl OpcuaServerRuntime {
                         context.type_tree.write().namespaces_mut(),
                     )?;
                     let namespace_index = *indexes.first().ok_or_else(|| {
-                        opcua_types::Error::new(
+                        OpcuaTypesError::new(
                             StatusCode::BadInternalError,
                             "Native namespace registration returned no index",
                         )
@@ -445,7 +436,7 @@ impl OpcuaServerRuntime {
                     .and_then(|properties| ObjectBuilder::new(properties, 1))?
                     .organized_by(&ObjectId::ObjectsFolder.into())?;
                     if !address_space.insert(root.try_into()?)? {
-                        return Err(opcua_types::Error::new(
+                        return Err(OpcuaTypesError::new(
                             StatusCode::BadNodeIdExists,
                             "Native root object already exists",
                         ));
@@ -549,12 +540,12 @@ impl OpcuaServerRuntime {
             incarnation,
             metadata,
             shutdown,
-            completion: Arc::new(tokio::sync::Mutex::new(ServerCompletion::Running(task))),
+            completion: Arc::new(Mutex::new(ServerCompletion::Running(task))),
         })
     }
 
     /// Identity of the actual listener/model whose callbacks this runtime owns.
-    pub fn incarnation(&self) -> uuid::Uuid {
+    pub fn incarnation(&self) -> Uuid {
         self.incarnation
     }
 
@@ -706,9 +697,9 @@ impl OpcuaServerRuntime {
 
 /// Parse and bound the full trust list before a desired app revision is committed.
 pub(crate) fn validate_trusted_client_certs(certs: &mut [String]) -> NorthwardResult<()> {
-    opcua_crypto::CertificatePins::normalize(
+    CertificatePins::normalize(
         certs,
-        opcua_crypto::CertificatePinLimits {
+        CertificatePinLimits {
             certificates: 64,
             total_bytes: 4 * 1024 * 1024,
         },
@@ -725,9 +716,9 @@ pub(crate) fn materialize_trusted_client_certs(
     certs: &[String],
     budget: &ByteBudget,
 ) -> NorthwardResult<()> {
-    let pins = opcua_crypto::CertificatePins::parse(
+    let pins = CertificatePins::parse(
         certs,
-        opcua_crypto::CertificatePinLimits {
+        CertificatePinLimits {
             certificates: 64,
             total_bytes: 4 * 1024 * 1024,
         },
@@ -824,22 +815,22 @@ fn map_data_type(dt: DataType) -> DataTypeId {
 #[cfg(test)]
 mod trust_tests {
     use super::{configure_security_endpoints, materialize_trusted_client_certs};
-    use base64::Engine as _;
+    use base64::{engine::general_purpose, Engine as _};
     use ng_gateway_runtime::admission::ByteBudget;
     use opcua_crypto::{CertificateStore, SecurityPolicy, X509Data, X509};
     use opcua_server::ServerBuilder;
-    use opcua_types::{ApplicationDescription, ApplicationType};
+    use opcua_types::{ApplicationDescription, ApplicationType, ContextOwned};
     use sha2::{Digest, Sha256};
-    use std::{fs, path::Path};
+    use std::{error::Error as StdError, fs, path::Path};
 
     #[test]
     fn no_security_endpoint_requires_explicit_configuration() {
         let secure = configure_security_endpoints(
             ServerBuilder::new(
-                ng_gateway_runtime::admission::ByteBudget::try_new(
-                    ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                ByteBudget::try_new(
+                    ByteBudget::control_bytes()
                         .expect("test root layout")
-                        .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                        .checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                         .expect("test quota total"),
                 )
                 .expect("server fixture root admission"),
@@ -857,10 +848,10 @@ mod trust_tests {
 
         let both = configure_security_endpoints(
             ServerBuilder::new(
-                ng_gateway_runtime::admission::ByteBudget::try_new(
-                    ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                ByteBudget::try_new(
+                    ByteBudget::control_bytes()
                         .expect("test root layout")
-                        .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                        .checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                         .expect("test quota total"),
                 )
                 .expect("server fixture root admission"),
@@ -877,11 +868,7 @@ mod trust_tests {
         );
     }
 
-    fn certificate(
-        path: &Path,
-        uri: &str,
-        budget: &ByteBudget,
-    ) -> Result<X509, Box<dyn std::error::Error>> {
+    fn certificate(path: &Path, uri: &str, budget: &ByteBudget) -> Result<X509, Box<dyn StdError>> {
         let description = ApplicationDescription {
             application_uri: uri.into(),
             product_uri: uri.into(),
@@ -906,11 +893,11 @@ mod trust_tests {
 
     #[test]
     fn replaced_matching_pair_is_refused_against_prepared_identity_before_runtime(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = tempfile::tempdir()?;
         let replacement = tempfile::tempdir()?;
         let budget = ByteBudget::try_new(
-            ByteBudget::control_bytes()? + opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES,
+            ByteBudget::control_bytes()? + ContextOwned::DEFAULT_ALLOCATION_BYTES,
         )?;
         let uri = "urn:ng:test:prepared-server-identity";
         let first = certificate(original.path(), uri, &budget)?;
@@ -919,11 +906,10 @@ mod trust_tests {
         assert!(first.matches_sha256(expected));
         assert!(!second.matches_sha256(expected));
         for name in ["own/cert.der", "private/private.pem"] {
-            std::fs::copy(replacement.path().join(name), original.path().join(name))?;
+            fs::copy(replacement.path().join(name), original.path().join(name))?;
         }
-        let public_before = std::fs::read(original.path().join("own/cert.der"))?;
-        let key_time =
-            std::fs::metadata(original.path().join("private/private.pem"))?.modified()?;
+        let public_before = fs::read(original.path().join("own/cert.der"))?;
+        let key_time = fs::metadata(original.path().join("private/private.pem"))?.modified()?;
         let baseline = budget.used_bytes();
         let builder = configure_security_endpoints(
             ServerBuilder::new(budget.clone())
@@ -948,11 +934,11 @@ mod trust_tests {
         );
         assert_eq!(budget.used_bytes(), baseline);
         assert_eq!(
-            std::fs::read(original.path().join("own/cert.der"))?,
+            fs::read(original.path().join("own/cert.der"))?,
             public_before
         );
         assert_eq!(
-            std::fs::metadata(original.path().join("private/private.pem"))?.modified()?,
+            fs::metadata(original.path().join("private/private.pem"))?.modified()?,
             key_time
         );
         Ok(())
@@ -960,12 +946,12 @@ mod trust_tests {
 
     #[test]
     fn replacing_client_pins_revokes_old_and_empty_configuration_clears_trust(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let dir = tempfile::tempdir()?;
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -981,7 +967,7 @@ mod trust_tests {
         )?;
         materialize_trusted_client_certs(
             &pki,
-            &[base64::engine::general_purpose::STANDARD.encode(first.as_der())],
+            &[general_purpose::STANDARD.encode(first.as_der())],
             &budget,
         )?;
         assert!(!pki.join("rejected").join(first_name.as_str()).exists());
@@ -1003,7 +989,7 @@ mod trust_tests {
 
         materialize_trusted_client_certs(
             &pki,
-            &[base64::engine::general_purpose::STANDARD.encode(second.as_der())],
+            &[general_purpose::STANDARD.encode(second.as_der())],
             &budget,
         )?;
         let store = CertificateStore::new(&pki, budget.clone());

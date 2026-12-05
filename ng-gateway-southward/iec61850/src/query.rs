@@ -1,13 +1,21 @@
 //! Registered passive MMS observations; wire evidence never implies SCL semantics.
 
 use crate::{
+    association,
     config::{config_error, identifier, Limits},
     handle::MmsHandle,
+    query_owner::Job,
+};
+use bytes::Bytes;
+use mms::{
+    ObjectClass, ObjectName, ObjectScope, Pdu, Request, Response, TypeComponent, TypeSpecification,
+    VariableAccess, VariableDefinition,
 };
 use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_sdk::{
-    capability::{Context, Definition, Reply},
+    capability::{Context, Definition, Reply, ResourcePermission},
     error::{DriverError, DriverResult},
+    ingress::IngressGeneration,
 };
 use ng_proto_iec61850::mms::{
     alternate::{AlternateAccess, Entry, Selection},
@@ -15,11 +23,17 @@ use ng_proto_iec61850::mms::{
     data::{AccessResult, BinaryTime, Data, FloatingPoint},
 };
 use serde::{
-    de::{SeqAccess, Visitor},
+    de::{DeserializeOwned, Error as DeserializeError, SeqAccess, Visitor},
     ser::{Error, SerializeMap, SerializeSeq},
-    Deserialize, Serialize, Serializer,
+    Deserialize, Deserializer, Serialize, Serializer,
 };
-use std::{borrow::Cow, fmt};
+use std::{
+    borrow::Cow,
+    fmt::{Display, Formatter, Result as FmtResult},
+    iter, mem,
+    sync::Arc,
+};
+use tokio::sync::oneshot;
 
 pub(crate) const DIRECTORY: &str = "ng:southward:iec61850:mms:directory";
 pub(crate) const TYPE: &str = "ng:southward:iec61850:mms:variable-type";
@@ -36,7 +50,7 @@ pub(crate) struct Observation<'a, T> {
 }
 fn response<T: Serialize>(
     context: &Context,
-    generation: ng_gateway_sdk::ingress::IngressGeneration,
+    generation: IngressGeneration,
     value: &T,
 ) -> DriverResult<Reply> {
     context
@@ -71,7 +85,7 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     Definition {
         id: TLS_IDENTITY,
         permission_scope: "channel:read",
-        resource_permission: Some(ng_gateway_sdk::capability::ResourcePermission {
+        resource_permission: Some(ResourcePermission {
             resource: "CHANNEL",
             operation: "READ",
         }),
@@ -158,7 +172,7 @@ impl TypeName {
             Self::Vmd { item } | Self::Association { item } => (item.as_str(), None),
             Self::Domain { domain, item } => (item.as_str(), Some(domain.as_str())),
         };
-        for name in std::iter::once(item).chain(domain) {
+        for name in iter::once(item).chain(domain) {
             if name.is_empty()
                 || name.len() > 255
                 || !name.is_ascii()
@@ -170,14 +184,14 @@ impl TypeName {
         Ok(())
     }
     /// Borrow the exact scope for the native request owner.
-    fn object(&self) -> mms::ObjectName<'_> {
+    fn object(&self) -> ObjectName<'_> {
         match self {
-            Self::Vmd { item } => mms::ObjectName::Vmd(Cow::Borrowed(item)),
-            Self::Domain { domain, item } => mms::ObjectName::Domain {
+            Self::Vmd { item } => ObjectName::Vmd(Cow::Borrowed(item)),
+            Self::Domain { domain, item } => ObjectName::Domain {
                 domain: Cow::Borrowed(domain),
                 item: Cow::Borrowed(item),
             },
-            Self::Association { item } => mms::ObjectName::Association(Cow::Borrowed(item)),
+            Self::Association { item } => ObjectName::Association(Cow::Borrowed(item)),
         }
     }
 }
@@ -187,20 +201,20 @@ pub(crate) struct Read {
     #[serde(deserialize_with = "bounded_variables")]
     variables: Vec<Reference>,
 }
-fn bounded_variables<'de, D: serde::Deserializer<'de>>(
+fn bounded_variables<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<Reference>, D::Error> {
     struct VariablesVisitor;
     impl<'de> Visitor<'de> for VariablesVisitor {
         type Value = Vec<Reference>;
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
             formatter.write_str("one to 32 passive MMS references")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut values = Vec::with_capacity(32);
             while let Some(value) = seq.next_element::<Reference>()? {
                 if values.len() == 32 {
-                    return Err(serde::de::Error::custom(
+                    return Err(DeserializeError::custom(
                         "MMS observation variable count exceeds 32",
                     ));
                 }
@@ -230,8 +244,8 @@ impl Reference {
         }
         Ok(())
     }
-    fn object(&self) -> mms::ObjectName<'_> {
-        mms::ObjectName::Domain {
+    fn object(&self) -> ObjectName<'_> {
+        ObjectName::Domain {
             domain: Cow::Borrowed(&self.domain),
             item: Cow::Borrowed(&self.item),
         }
@@ -260,26 +274,26 @@ impl Query {
             }
             Self::NamedType(name) => name.retained_bytes(),
             Self::Read(request) => {
-                request.variables.capacity() * std::mem::size_of::<Reference>()
+                request.variables.capacity() * mem::size_of::<Reference>()
                     + request.variables.iter().map(reference_bytes).sum::<usize>()
             }
         };
         // Include the request's temporary encoded-access descriptor vector.
         let descriptors = match self {
             Self::Read(request) => {
-                request.variables.len() * std::mem::size_of::<mms::VariableDefinition<'_>>()
+                request.variables.len() * mem::size_of::<VariableDefinition<'_>>()
             }
-            Self::Report(_) => std::mem::size_of::<mms::VariableDefinition<'_>>(),
+            Self::Report(_) => mem::size_of::<VariableDefinition<'_>>(),
             _ => 0,
         };
         payload
             .checked_add(descriptors)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<crate::query_owner::Job>()))
+            .and_then(|bytes| bytes.checked_add(mem::size_of::<Job>()))
             .and_then(|bytes| u32::try_from(bytes).ok())
             .ok_or_else(|| config_error("MMS observation input accounting overflow"))
     }
     pub(crate) fn parse(id: &str, value: &[u8], limits: &Limits) -> DriverResult<Self> {
-        fn parse<T: serde::de::DeserializeOwned>(value: &[u8]) -> DriverResult<T> {
+        fn parse<T: DeserializeOwned>(value: &[u8]) -> DriverResult<T> {
             serde_json::from_slice(value)
                 .map_err(|cause| config_error(format!("invalid MMS observation request: {cause}")))
         }
@@ -365,46 +379,42 @@ impl Query {
         }
         Ok(query)
     }
-    pub(crate) fn request(&self) -> mms::Request<'_> {
+    pub(crate) fn request(&self) -> Request<'_> {
         match self {
             Self::Directory(directory) => {
                 let (class, scope, cursor) = match directory {
-                    Directory::Domains { continue_after } => (
-                        mms::ObjectClass::Domain,
-                        mms::ObjectScope::Vmd,
-                        continue_after,
-                    ),
+                    Directory::Domains { continue_after } => {
+                        (ObjectClass::Domain, ObjectScope::Vmd, continue_after)
+                    }
                     Directory::Variables {
                         domain,
                         continue_after,
                     } => (
-                        mms::ObjectClass::NamedVariable,
-                        mms::ObjectScope::Domain(Cow::Borrowed(domain)),
+                        ObjectClass::NamedVariable,
+                        ObjectScope::Domain(Cow::Borrowed(domain)),
                         continue_after,
                     ),
                     Directory::DataSets {
                         domain,
                         continue_after,
                     } => (
-                        mms::ObjectClass::NamedVariableList,
-                        mms::ObjectScope::Domain(Cow::Borrowed(domain)),
+                        ObjectClass::NamedVariableList,
+                        ObjectScope::Domain(Cow::Borrowed(domain)),
                         continue_after,
                     ),
                 };
-                mms::Request::GetNameList {
+                Request::GetNameList {
                     class,
                     scope,
                     continue_after: cursor.as_deref().map(Cow::Borrowed),
                 }
             }
-            Self::Type(reference) => mms::Request::GetVariableAccessAttributes(reference.object()),
-            Self::NamedType(name) => mms::Request::GetNamedTypeAttributes(name.object()),
-            Self::Members(reference) => {
-                mms::Request::GetNamedVariableListAttributes(reference.object())
-            }
-            Self::Read(request) => mms::Request::Read {
+            Self::Type(reference) => Request::GetVariableAccessAttributes(reference.object()),
+            Self::NamedType(name) => Request::GetNamedTypeAttributes(name.object()),
+            Self::Members(reference) => Request::GetNamedVariableListAttributes(reference.object()),
+            Self::Read(request) => Request::Read {
                 specification_with_result: false,
-                access: mms::VariableAccess::Explicit(
+                access: VariableAccess::Explicit(
                     request
                         .variables
                         .iter()
@@ -412,23 +422,23 @@ impl Query {
                         .collect(),
                 ),
             },
-            Self::Report(reference) => mms::Request::Read {
+            Self::Report(reference) => Request::Read {
                 specification_with_result: false,
-                access: mms::VariableAccess::Explicit(vec![reference.object().into()]),
+                access: VariableAccess::Explicit(vec![reference.object().into()]),
             },
         }
     }
     pub(crate) fn respond(
         &self,
         context: &Context,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        pdu: &mms::Pdu<'_>,
+        generation: IngressGeneration,
+        pdu: &Pdu<'_>,
     ) -> DriverResult<Reply> {
         match pdu {
-            mms::Pdu::Response { service, .. } => match (self, service) {
+            Pdu::Response { service, .. } => match (self, service) {
                 (
                     Self::Directory(directory),
-                    mms::Response::GetNameList {
+                    Response::GetNameList {
                         names,
                         more_follows,
                     },
@@ -441,7 +451,7 @@ impl Query {
                     if *more_follows
                         && (names.is_empty() || names.last().map(|name| name.as_ref()) == cursor)
                     {
-                        return Err(crate::association::error(
+                        return Err(association::error(
                             "MMS directory continuation made no progress",
                         ));
                     }
@@ -460,7 +470,7 @@ impl Query {
                 }
                 (
                     Self::Type(_),
-                    mms::Response::GetVariableAccessAttributes {
+                    Response::GetVariableAccessAttributes {
                         deletable,
                         specification,
                     },
@@ -475,7 +485,7 @@ impl Query {
                 ),
                 (
                     Self::Members(_),
-                    mms::Response::GetNamedVariableListAttributes {
+                    Response::GetNamedVariableListAttributes {
                         deletable,
                         variables,
                     },
@@ -490,7 +500,7 @@ impl Query {
                 ),
                 (
                     Self::NamedType(_),
-                    mms::Response::GetNamedTypeAttributes {
+                    Response::GetNamedTypeAttributes {
                         deletable,
                         specification,
                     },
@@ -503,7 +513,7 @@ impl Query {
                         specification: TypeView(specification),
                     },
                 ),
-                (Self::Read(request), mms::Response::Read { results, .. })
+                (Self::Read(request), Response::Read { results, .. })
                     if results.len() == request.variables.len() =>
                 {
                     response(
@@ -515,7 +525,7 @@ impl Query {
                         },
                     )
                 }
-                (Self::Report(_), mms::Response::Read { results, .. }) if results.len() == 1 => {
+                (Self::Report(_), Response::Read { results, .. }) if results.len() == 1 => {
                     response(
                         context,
                         generation,
@@ -525,11 +535,11 @@ impl Query {
                         },
                     )
                 }
-                _ => Err(crate::association::error(
+                _ => Err(association::error(
                     "MMS observation received another service or result count",
                 )),
             },
-            mms::Pdu::ConfirmedError { error, .. } => response(
+            Pdu::ConfirmedError { error, .. } => response(
                 context,
                 generation,
                 &ServiceFailure {
@@ -540,7 +550,7 @@ impl Query {
                     description: error.description.as_deref(),
                 },
             ),
-            mms::Pdu::Reject(reject) => response(
+            Pdu::Reject(reject) => response(
                 context,
                 generation,
                 &RejectFailure {
@@ -549,7 +559,7 @@ impl Query {
                     reason: Decimal(reject.reason),
                 },
             ),
-            _ => Err(crate::association::error(
+            _ => Err(association::error(
                 "MMS observation received an uncorrelated PDU",
             )),
         }
@@ -560,7 +570,7 @@ impl MmsHandle {
     pub(crate) async fn query(
         &self,
         id: &str,
-        payload: bytes::Bytes,
+        payload: Bytes,
         context: Context,
     ) -> DriverResult<Reply> {
         context.check()?;
@@ -571,10 +581,10 @@ impl MmsHandle {
         if live.cancel.is_cancelled() {
             return Err(DriverError::ServiceUnavailable);
         }
-        let count = std::sync::Arc::clone(&live.query_count)
+        let count = Arc::clone(&live.query_count)
             .try_acquire_owned()
             .map_err(|_| exhausted("MMS observation operations"))?;
-        let bytes = std::sync::Arc::clone(&live.query_bytes)
+        let bytes = Arc::clone(&live.query_bytes)
             .try_acquire_many_owned(32 * 1024)
             .map_err(|_| exhausted("MMS observation request bytes"))?;
         if payload.len() > 16 * 1024 {
@@ -585,8 +595,8 @@ impl MmsHandle {
             return Err(exhausted("MMS observation retained input bytes"));
         }
         drop(payload);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let job = crate::query_owner::Job {
+        let (sender, receiver) = oneshot::channel();
+        let job = Job {
             query,
             context: context.clone(),
             generation: live.generation,
@@ -612,7 +622,7 @@ impl MmsHandle {
         let current = self.live.load();
         if !current
             .as_ref()
-            .is_some_and(|current| std::sync::Arc::ptr_eq(current, &live))
+            .is_some_and(|current| Arc::ptr_eq(current, &live))
         {
             return Err(DriverError::ServiceUnavailable);
         }
@@ -676,8 +686,8 @@ impl Serialize for Unsigned {
     }
 }
 struct Hex<'a>(&'a [u8]);
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Hex<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         for byte in self.0 {
             write!(formatter, "{byte:02x}")?;
         }
@@ -697,16 +707,16 @@ enum NameView<'a> {
     Domain { domain: &'a str, item: &'a str },
     Association { item: &'a str },
 }
-impl<'a, 'wire> From<&'a mms::ObjectName<'wire>> for NameView<'a> {
-    fn from(name: &'a mms::ObjectName<'wire>) -> Self {
+impl<'a, 'wire> From<&'a ObjectName<'wire>> for NameView<'a> {
+    fn from(name: &'a ObjectName<'wire>) -> Self {
         match name {
-            mms::ObjectName::Vmd(item) => Self::Vmd { item },
-            mms::ObjectName::Domain { domain, item } => Self::Domain { domain, item },
-            mms::ObjectName::Association(item) => Self::Association { item },
+            ObjectName::Vmd(item) => Self::Vmd { item },
+            ObjectName::Domain { domain, item } => Self::Domain { domain, item },
+            ObjectName::Association(item) => Self::Association { item },
         }
     }
 }
-struct TypeView<'a, 'wire>(&'a mms::TypeSpecification<'wire>);
+struct TypeView<'a, 'wire>(&'a TypeSpecification<'wire>);
 impl Serialize for TypeView<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -716,11 +726,11 @@ impl Serialize for TypeView<'_, '_> {
             };
         }
         match self.0 {
-            mms::TypeSpecification::Named(name) => {
+            TypeSpecification::Named(name) => {
                 kind!("named");
                 map.serialize_entry("name", &NameView::from(name))?;
             }
-            mms::TypeSpecification::Array {
+            TypeSpecification::Array {
                 packed,
                 elements,
                 element,
@@ -730,27 +740,27 @@ impl Serialize for TypeView<'_, '_> {
                 map.serialize_entry("elements", elements)?;
                 map.serialize_entry("element", &TypeView(element))?;
             }
-            mms::TypeSpecification::Structure { packed, components } => {
+            TypeSpecification::Structure { packed, components } => {
                 kind!("structure");
                 map.serialize_entry("packed", packed)?;
                 map.serialize_entry("components", &Components(components))?;
             }
-            mms::TypeSpecification::Boolean => {
+            TypeSpecification::Boolean => {
                 kind!("boolean");
             }
-            mms::TypeSpecification::BitString(length) => {
+            TypeSpecification::BitString(length) => {
                 kind!("bitString");
                 map.serialize_entry("length", length)?;
             }
-            mms::TypeSpecification::Integer(width) => {
+            TypeSpecification::Integer(width) => {
                 kind!("integer");
                 map.serialize_entry("width", width)?;
             }
-            mms::TypeSpecification::Unsigned(width) => {
+            TypeSpecification::Unsigned(width) => {
                 kind!("unsigned");
                 map.serialize_entry("width", width)?;
             }
-            mms::TypeSpecification::FloatingPoint {
+            TypeSpecification::FloatingPoint {
                 format_width,
                 exponent_width,
             } => {
@@ -758,40 +768,40 @@ impl Serialize for TypeView<'_, '_> {
                 map.serialize_entry("format_width", format_width)?;
                 map.serialize_entry("exponent_width", exponent_width)?;
             }
-            mms::TypeSpecification::OctetString(length) => {
+            TypeSpecification::OctetString(length) => {
                 kind!("octetString");
                 map.serialize_entry("length", length)?;
             }
-            mms::TypeSpecification::VisibleString(length) => {
+            TypeSpecification::VisibleString(length) => {
                 kind!("visibleString");
                 map.serialize_entry("length", length)?;
             }
-            mms::TypeSpecification::GeneralizedTime => {
+            TypeSpecification::GeneralizedTime => {
                 kind!("generalizedTime");
             }
-            mms::TypeSpecification::BinaryTime(date) => {
+            TypeSpecification::BinaryTime(date) => {
                 kind!("binaryTime");
                 map.serialize_entry("date", date)?;
             }
-            mms::TypeSpecification::Bcd(width) => {
+            TypeSpecification::Bcd(width) => {
                 kind!("bcd");
                 map.serialize_entry("width", width)?;
             }
-            mms::TypeSpecification::ObjectIdentifier => {
+            TypeSpecification::ObjectIdentifier => {
                 kind!("objectIdentifier");
             }
-            mms::TypeSpecification::MmsString(length) => {
+            TypeSpecification::MmsString(length) => {
                 kind!("mmsString");
                 map.serialize_entry("length", length)?;
             }
-            mms::TypeSpecification::UtcTime => {
+            TypeSpecification::UtcTime => {
                 kind!("utcTime");
             }
         }
         map.end()
     }
 }
-struct Components<'a, 'wire>(&'a [mms::TypeComponent<'wire>]);
+struct Components<'a, 'wire>(&'a [TypeComponent<'wire>]);
 impl Serialize for Components<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -809,7 +819,7 @@ impl Serialize for Components<'_, '_> {
         seq.end()
     }
 }
-struct Variables<'a, 'wire>(&'a [mms::VariableDefinition<'wire>]);
+struct Variables<'a, 'wire>(&'a [VariableDefinition<'wire>]);
 impl Serialize for Variables<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]

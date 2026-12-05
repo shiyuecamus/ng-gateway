@@ -15,7 +15,7 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
-        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
 };
@@ -190,9 +190,7 @@ impl SouthwardModelConverter for Dl645Converter {
             command: action.command,
             input_parameters: inputs
                 .into_iter()
-                .map(|parameter| {
-                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
-                })
+                .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
                 .collect(),
         }))
     }

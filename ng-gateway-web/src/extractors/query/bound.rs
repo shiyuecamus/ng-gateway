@@ -5,7 +5,7 @@
 //! native diagnostic text. Third-party control layouts and allocator usable sizes are
 //! outside this payload calculation. Native deserialization and validation stay unchanged.
 
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 
 const APP_DELETE_FIELDS: &[&str] = &["expected_revision"];
 
@@ -85,18 +85,18 @@ const TIME_ERRORS: &[&str] = &[
     "bad or unsupported format string",
 ];
 
-fn add(left: usize, right: usize) -> io::Result<usize> {
+fn add(left: usize, right: usize) -> StdResult<usize> {
     left.checked_add(right)
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
 }
 
-fn multiply(value: usize, factor: usize) -> io::Result<usize> {
+fn multiply(value: usize, factor: usize) -> StdResult<usize> {
     value
         .checked_mul(factor)
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
 }
 
-fn sum_lengths(values: &[&str]) -> io::Result<usize> {
+fn sum_lengths(values: &[&str]) -> StdResult<usize> {
     values
         .iter()
         .try_fold(0, |total, value| add(total, value.len()))
@@ -105,7 +105,7 @@ fn sum_lengths(values: &[&str]) -> io::Result<usize> {
 // Rust str::Debug adds two quotes. Per Unicode scalar, escaped UTF-8 length is
 // at most 6, 7, 8 or 10 for an original 1, 2, 3 or 4 bytes respectively. Thus 6*n+2
 // bounds Debug text, including control characters and the lossy replacement scalar.
-fn debug_string_length(bytes: usize) -> io::Result<usize> {
+fn debug_string_length(bytes: usize) -> StdResult<usize> {
     add(multiply(bytes, 6)?, 2)
 }
 
@@ -113,15 +113,15 @@ fn debug_string_length(bytes: usize) -> io::Result<usize> {
 // is at most the completed text length here. Subsequent u8 growth is
 // max(2*old_capacity, required, 8). H also covers into_boxed_str shrink when the
 // old String allocation and the replacement length-sized allocation coexist.
-fn formatted_peak(length: usize) -> io::Result<usize> {
+fn formatted_peak(length: usize) -> StdResult<usize> {
     add(length, multiply(length, 2)?.max(8))
 }
 
 // serde_core 1.0.229 de::OneOf's exact textual punctuation, without allocating it.
-fn one_of_length(names: &[&str]) -> io::Result<usize> {
+fn one_of_length(names: &[&str]) -> StdResult<usize> {
     let payload = sum_lengths(names)?;
     match names.len() {
-        0 => Err(io::ErrorKind::InvalidInput.into()),
+        0 => Err(StdErrorKind::InvalidInput.into()),
         1 => add(payload, 2),
         2 => add(add(payload, 4)?, " or ".len()),
         count => add(
@@ -131,7 +131,7 @@ fn one_of_length(names: &[&str]) -> io::Result<usize> {
     }
 }
 
-fn unknown_name_length(prefix: &str, bytes: usize, expected: &[&str]) -> io::Result<usize> {
+fn unknown_name_length(prefix: &str, bytes: usize, expected: &[&str]) -> StdResult<usize> {
     add(
         add(add(prefix.len(), bytes)?, "`, expected ".len())?,
         one_of_length(expected)?,
@@ -141,11 +141,11 @@ fn unknown_name_length(prefix: &str, bytes: usize, expected: &[&str]) -> io::Res
 // SourceType, OsType and OsArch are all repr(i16). serde_repr 0.1.21 prints
 // decoded numbers in Display form, so even an invalid value occupies at most
 // len("-32768") bytes; its original query spelling is not copied into this error.
-fn repr_error_length(variants: &[&str]) -> io::Result<usize> {
+fn repr_error_length(variants: &[&str]) -> StdResult<usize> {
     let head = add("invalid value: ".len(), "-32768".len())?;
     let values = sum_lengths(variants)?;
     match variants.len() {
-        0 => Err(io::ErrorKind::InvalidInput.into()),
+        0 => Err(StdErrorKind::InvalidInput.into()),
         1 => add(add(head, ", expected ".len())?, values),
         2 => add(add(add(head, ", expected ".len())?, values)?, " or ".len()),
         count => add(
@@ -155,7 +155,7 @@ fn repr_error_length(variants: &[&str]) -> io::Result<usize> {
     }
 }
 
-fn native_error_length(decoded_bytes: usize) -> io::Result<usize> {
+fn native_error_length(decoded_bytes: usize) -> StdResult<usize> {
     // NumericOrNull first attempts &str. An owned Content::String cannot satisfy
     // that borrowed lifetime: this diagnostic is created even when its later
     // String branch successfully parses the number. Each failed branch drops
@@ -198,7 +198,7 @@ fn native_error_length(decoded_bytes: usize) -> io::Result<usize> {
     Ok(largest)
 }
 
-fn validation_text_peak() -> io::Result<usize> {
+fn validation_text_peak() -> StdResult<usize> {
     // The revision length check contributes one entry and one joined copy.
     let entry = "expected_revision:length".len();
     let message = add("Request validation failed: ".len(), entry)?;
@@ -221,7 +221,7 @@ fn validation_text_peak() -> io::Result<usize> {
 /// RequestInput's DataLease. On error, retain the full peak with the native error;
 /// the admitted OutputBuffer owns the separately rendered response bytes.
 /// This function does not authorize new DTOs or promise recoverable native OOM.
-pub(super) fn text_peak(query_len: usize) -> io::Result<usize> {
+pub(super) fn text_peak(query_len: usize) -> StdResult<usize> {
     let components = if query_len == 0 {
         0
     } else {
@@ -258,7 +258,7 @@ pub(super) fn text_peak(query_len: usize) -> io::Result<usize> {
 
 /// The operation discovery DTO adds native named enums, strict fields and UUID.
 /// Keep this separate so all thirteen existing DTO admission thresholds stay exact.
-fn control_operation_error_length(decoded_bytes: usize) -> io::Result<usize> {
+fn control_operation_error_length(decoded_bytes: usize) -> StdResult<usize> {
     let mut largest = native_error_length(decoded_bytes)?;
     let fields = &[
         "audience",
@@ -327,7 +327,7 @@ fn control_operation_error_length(decoded_bytes: usize) -> io::Result<usize> {
     ]
     .into_iter()
     .max()
-    .ok_or(io::ErrorKind::InvalidInput)?;
+    .ok_or(StdErrorKind::InvalidInput)?;
     largest = largest.max(add("UUID parsing failed: ".len(), uuid_error)?);
     largest = largest.max("physical authority must be a non-nil UUID".len());
 
@@ -343,12 +343,12 @@ fn control_operation_error_length(decoded_bytes: usize) -> io::Result<usize> {
 /// URL work, retained token text and H's boxed-error overlap are the
 /// existing proven classes. Native DateTime/UUID parsing retains no input String.
 /// Its no-op Validate implementation introduces no new validation allocation.
-pub(crate) fn control_operation_text_peak(query_len: usize) -> io::Result<usize> {
+pub(crate) fn control_operation_text_peak(query_len: usize) -> StdResult<usize> {
     extended_text_peak(query_len, control_operation_error_length)
 }
 
 /// Preserve the shared formula and account for the native strict-field diagnostic.
-pub(super) fn strict_fields_text_peak(query_len: usize, fields: &[&str]) -> io::Result<usize> {
+pub(super) fn strict_fields_text_peak(query_len: usize, fields: &[&str]) -> StdResult<usize> {
     extended_text_peak(query_len, |decoded| {
         let unknown = unknown_name_length("unknown field `", decoded, fields)?;
         Ok(native_error_length(decoded)?.max(unknown))
@@ -356,7 +356,7 @@ pub(super) fn strict_fields_text_peak(query_len: usize, fields: &[&str]) -> io::
 }
 
 /// Bound the strict artifact query shared by driver and plugin routes.
-pub(super) fn artifact_page_text_peak(query_len: usize, type_field: &str) -> io::Result<usize> {
+pub(super) fn artifact_page_text_peak(query_len: usize, type_field: &str) -> StdResult<usize> {
     strict_fields_text_peak(
         query_len,
         &[
@@ -375,8 +375,8 @@ pub(super) fn artifact_page_text_peak(query_len: usize, type_field: &str) -> io:
 
 fn extended_text_peak(
     query_len: usize,
-    native_error: impl FnOnce(usize) -> io::Result<usize>,
-) -> io::Result<usize> {
+    native_error: impl FnOnce(usize) -> StdResult<usize>,
+) -> StdResult<usize> {
     let original = text_peak(query_len)?;
     let decoded = multiply(query_len, 3)?;
     let validation = validation_text_peak()?;

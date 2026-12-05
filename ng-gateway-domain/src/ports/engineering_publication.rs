@@ -15,10 +15,21 @@ use crate::{
         ied_contract::CapturedDeclarations,
     },
     error::{engineering::EngineeringError, NGError, NGResult},
-    web::input::RequestInput,
+    ports::capability::CapabilityBinding,
+    web::input::{RequestInput, RequestOrigin},
 };
 use async_trait::async_trait;
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance};
+use std::{
+    io::ErrorKind as StdErrorKind,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// Host publication authority; offline ingestion retains its separate connection-free port.
 #[async_trait]
@@ -117,6 +128,8 @@ pub enum PublicationRefusal {
 
 /// Host effects that must occur at defined points in the same SQLite writer.
 pub trait PublicationRuntime: Send {
+    /// Preserve the original request and stop fence when the reviewed proposal queues.
+    fn commit_fence(&self) -> PublicationCommitFence;
     /// Resolve the exact current loaded driver.
     fn driver_identity(&mut self, id: i32) -> NGResult<DriverArtifactIdentity>;
 
@@ -139,6 +152,26 @@ pub trait PublicationRuntime: Send {
     fn ready_to_commit(&mut self, revision: u64) -> NGResult<()>;
 }
 
+/// Authority retained by the actual engineering catalogue publication.
+pub struct PublicationCommitFence {
+    pub stopping: CancellationToken,
+    pub origin: Option<Shared<dyn RequestOrigin>>,
+}
+impl PublicationCommitFence {
+    pub fn check(&self) -> NGResult<()> {
+        if self.stopping.is_cancelled() {
+            return Err(EngineeringError::Stopping.into());
+        }
+        if let Some(origin) = &self.origin {
+            origin.check().map_err(|error| match error.kind() {
+                StdErrorKind::TimedOut => EngineeringError::Deadline,
+                _ => EngineeringError::Stopping,
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Asset registration authorization evaluated by the engineering host.
 pub struct CaptureWrite<'a> {
     /// The principal whose current session must match the writer.
@@ -159,8 +192,34 @@ pub enum AssetCommit {
     Uncertain(NGError),
 }
 
+/// Only the original clock, stop signal and native binding are needed during the durability boundary.
+#[derive(Clone)]
+pub struct CaptureCommitFence {
+    pub stopping: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
+    pub deadline: Instant,
+    pub binding: Option<Arc<dyn CapabilityBinding>>,
+}
+
+impl CaptureCommitFence {
+    pub fn check(&self) -> NGResult<()> {
+        if self.stopping.load(Ordering::Acquire) || self.cancelled.is_cancelled() {
+            return Err(EngineeringError::Stopping.into());
+        }
+        if Instant::now() >= self.deadline {
+            return Err(EngineeringError::Deadline.into());
+        }
+        if let Some(binding) = &self.binding {
+            binding.check_runtime()?;
+        }
+        Ok(())
+    }
+}
+
 /// Synchronous checks backed by the host's original lifetime, binding and capture codec.
 pub trait CaptureWriteRuntime: Sync {
+    /// Capture the narrow recheckable authority for the SQL worker.
+    fn fence(&self) -> CaptureCommitFence;
     /// Enforce the original cancellation, stopping and absolute deadline checks.
     fn check(&self) -> NGResult<()>;
 
@@ -197,7 +256,7 @@ pub trait EngineeringCaptureStore: EngineeringPublicationReader {
     /// Register a new original after its host-owned file is durable.
     async fn record_new(
         &self,
-        info: &AssetInfo,
+        info: AssetInfo,
         evidence: &CaptureWrite<'_>,
         runtime: &dyn CaptureWriteRuntime,
     ) -> NGResult<AssetCommit>;

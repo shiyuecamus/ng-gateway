@@ -1,5 +1,17 @@
+use crate::{
+    admission::DataLease,
+    allocation::{BackingOwner, Shared},
+};
 use bytes::Bytes;
-use std::{fmt, io::ErrorKind, ops::Deref, str, time::Duration};
+use mpsc::error::SendError;
+use serde_json::Error as JsonError;
+use std::{
+    fmt::{self, Display, Formatter, Result as FmtResult},
+    io::ErrorKind as StdErrorKind,
+    ops::Deref,
+    str,
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
@@ -27,8 +39,8 @@ impl AsRef<[u8]> for ReceivedDiagnostic {
     }
 }
 
-impl fmt::Display for ReceivedDiagnostic {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ReceivedDiagnostic {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(str::from_utf8(self.as_ref()).map_err(|_| fmt::Error)?)
     }
 }
@@ -113,7 +125,7 @@ impl DriverError {
 pub enum NorthwardError {
     /// Preserve typed original-domain admission refusal without allocating an error string.
     #[error("Memory admission refused: {kind}")]
-    MemoryAdmission { kind: ErrorKind },
+    MemoryAdmission { kind: StdErrorKind },
     /// Native work may still be active; replacement must remain blocked.
     #[error("Shutdown incomplete: {reason}")]
     ShutdownIncomplete { reason: String },
@@ -227,12 +239,7 @@ pub enum NorthwardError {
 
     /// A native reply diagnostic keeps its original receipt through real delivery consumers.
     #[error("Gateway error: {0}")]
-    ReceivedGatewayError(
-        crate::allocation::BackingOwner<
-            String,
-            crate::allocation::Shared<crate::admission::DataLease>,
-        >,
-    ),
+    ReceivedGatewayError(BackingOwner<String, Shared<DataLease>>),
 
     /// Parameter/value validation failed (non-hot-path), used by write-back protocols.
     #[error("Validation failed: {reason}")]
@@ -254,21 +261,21 @@ impl NorthwardError {
     /// Report an allocation or admission refusal without allocating a diagnostic.
     pub const fn out_of_memory() -> Self {
         Self::MemoryAdmission {
-            kind: ErrorKind::OutOfMemory,
+            kind: StdErrorKind::OutOfMemory,
         }
     }
 }
 
-impl From<serde_json::Error> for NorthwardError {
-    fn from(err: serde_json::Error) -> Self {
+impl From<JsonError> for NorthwardError {
+    fn from(err: JsonError) -> Self {
         NorthwardError::SerializationError {
             reason: err.to_string(),
         }
     }
 }
 
-impl<T> From<mpsc::error::SendError<T>> for NorthwardError {
-    fn from(err: mpsc::error::SendError<T>) -> Self {
+impl<T> From<SendError<T>> for NorthwardError {
+    fn from(err: SendError<T>) -> Self {
         NorthwardError::DataSendError {
             message: format!("Channel send failed: {err}"),
         }

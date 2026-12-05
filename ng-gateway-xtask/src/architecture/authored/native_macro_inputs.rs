@@ -8,7 +8,7 @@ use syn::{
     punctuated::Punctuated,
     spanned::Spanned,
     visit::{self, Visit},
-    Expr, ExprUnsafe, Macro, Pat, Token,
+    Error as SynError, Expr, ExprUnsafe, Macro, Pat, Result as SynResult, Token,
 };
 
 #[derive(Serialize)]
@@ -59,7 +59,7 @@ struct MatchInputs {
 }
 
 impl Parse for MatchInputs {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+    fn parse(input: ParseStream<'_>) -> SynResult<Self> {
         let subject = input.parse()?;
         input.parse::<Token![,]>()?;
         let pattern = Pat::parse_multi_with_leading_vert(input)?;
@@ -87,16 +87,13 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn visit_inputs(&mut self, call: &Macro, form: Form) -> syn::Result<()> {
+    fn visit_inputs(&mut self, call: &Macro, form: Form) -> SynResult<()> {
         match form {
             Form::Expressions(minimum) => {
                 let expressions =
                     Punctuated::<Expr, Token![,]>::parse_terminated.parse2(call.tokens.clone())?;
                 if expressions.len() < minimum {
-                    return Err(syn::Error::new(
-                        call.path.span(),
-                        "Missing macro expression",
-                    ));
+                    return Err(SynError::new(call.path.span(), "Missing macro expression"));
                 }
                 for expression in &expressions {
                     self.visit_expr(expression);
@@ -165,11 +162,11 @@ impl Candidate {
 #[cfg(test)]
 mod tests {
     use super::Rules;
-    use anyhow::{ensure, Context, Result};
+    use anyhow::{ensure, Context, Result as AnyhowResult};
     use syn::visit::Visit;
 
     #[test]
-    fn locates_nested_expression_keywords() -> Result<()> {
+    fn locates_nested_expression_keywords() -> AnyhowResult<()> {
         let source = r#"fn example() {
     assert!(matches!(unsafe { first() }, Ok(value) if unsafe { second(value) }));
     ::std::assert_eq!(unsafe { read::<u32, u64>() }, 7);
@@ -207,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_spelling_from_resolution() -> Result<()> {
+    fn distinguishes_spelling_from_resolution() -> AnyhowResult<()> {
         let source = r#"fn example() {
     let _ = format!("unsafe {{ fake() }}",);
     custom::assert!(unsafe { dropped() });

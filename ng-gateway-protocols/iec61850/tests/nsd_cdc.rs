@@ -1,6 +1,7 @@
 //! Complete CDC fields preserve original presence, FC, type and compact array obligations.
 
 use ng_proto_iec61850::{
+    engineering::Model,
     nsd::{
         presence::{Assessment, RuleSet, Usage, Violation},
         set::{Limits as SetLimits, NamespaceSet},
@@ -22,7 +23,7 @@ fn original() -> Result<Document, Error> {
 }
 
 /// Actual complete CDC children are instantiated by the canonical SCL compiler.
-fn declaration(fields: &str) -> Result<ng_proto_iec61850::engineering::Model, Box<dyn StdError>> {
+fn declaration(fields: &str) -> Result<Model, Box<dyn StdError>> {
     let xml = format!(
         r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="cdc-source"/><IED name="IED"><AccessPoint name="AP"><Server><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="Ind" type="Sps"/></LNodeType><DOType id="Sps" cdc="SPS">{fields}</DOType></DataTypeTemplates></SCL>"#
     );

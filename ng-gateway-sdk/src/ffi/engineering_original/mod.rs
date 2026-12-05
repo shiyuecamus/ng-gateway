@@ -1,5 +1,6 @@
 //! Retain the host engineering original and its committed role through the last byte alias.
 
+use tokio::time;
 mod provenance;
 
 use super::{
@@ -19,6 +20,7 @@ use crate::{
     admission::ByteBudget,
     engineering::{AssetDigest, Original, ReadContext},
     error::{DriverError, DriverResult},
+    ffi::owned::Prepared,
 };
 
 use bytes::Bytes;
@@ -128,7 +130,7 @@ impl NativeEngineeringOriginals {
         let object = tokio::select! {
             biased;
             _ = context.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(context.deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(context.deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             object = operation.object() => object.map_err(read_error)?,
         };
         let mut raw = MaybeUninit::<NgEngineeringOriginalView>::zeroed();
@@ -154,7 +156,7 @@ impl NativeEngineeringOriginals {
 
 /// Offer the original engineering bytes from the installed host without copying.
 pub fn offer(original: Original, budget: &ByteBudget) -> Result<Reply, u32> {
-    let storage = owned::Prepared::<Original>::new(budget).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+    let storage = Prepared::<Original>::new(budget).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
     Ok(Reply::offered(OfferedObject::engineering_original(
         storage, original,
     )))

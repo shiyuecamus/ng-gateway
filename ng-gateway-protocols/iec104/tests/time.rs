@@ -3,6 +3,7 @@ use ng_proto_iec104::{
     command::{Error as CommandError, Message, Object, OutputMode, Request, Single, Value},
     time::{Error, Fields, Full, Partial, Source},
 };
+use std::error::Error as StdError;
 
 /// Every source octet survives decoding; invalid/substituted/SU never supply a UTC offset.
 #[test]
@@ -109,7 +110,7 @@ fn every_calendar_octet_is_observable_with_independent_field_ranges() {
 
 /// A preserved malformed timestamp is never admitted to the outgoing clock or command path.
 #[test]
-fn impossible_calendar_never_enters_a_timed_request() -> Result<(), Box<dyn std::error::Error>> {
+fn impossible_calendar_never_enters_a_timed_request() -> Result<(), Box<dyn StdError>> {
     let time = Full::from([0, 0, 0, 0, 31, 2, 26]);
     for (type_id, address, value, timestamp) in [
         (

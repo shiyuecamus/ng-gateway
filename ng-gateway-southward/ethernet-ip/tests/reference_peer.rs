@@ -8,44 +8,54 @@ use rust_ethernet_ip::{
         schema::SchemaLimits,
         selection::{AddressKind, TagSelection},
         write::{WriteLimits, WritePlan},
-        ConnectionPolicy, MessagingMode, ReadTarget,
+        ConnectionPolicy, MessagingMode, ReadObservation, ReadTarget,
     },
-    EipClient, PlcValue, RoutePath,
+    error::EtherNetIpError,
+    tag_path::TagPath as TagPathTagPath,
+    EipClient, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
 };
 use rust_ethernet_ip_protocol::{
     cip::ControllerIdentity,
     values::{TextEncoding, ValueCodec},
+    Result as RustEthernetIpProtocolResult,
 };
+use serde_json::Value;
 use std::{
+    env,
     error::Error,
+    future,
+    io::{Error as IoError, Result as StdResult},
+    net::{SocketAddr, TcpListener},
     process::Stdio,
+    str as std_str,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     net::TcpStream,
     process::{Child, Command},
+    time,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 struct ReferenceAuthority;
 impl IoAuthority for ReferenceAuthority {
-    fn check(&self) -> std::io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         Ok(())
     }
     fn cancelled(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::pending())
+        Box::pin(future::pending())
     }
 }
-fn operation() -> rust_ethernet_ip::Result<Operation> {
+fn operation() -> RustEthernetIpResult<Operation> {
     Operation::new(
         Instant::now() + Duration::from_secs(3),
         65535,
         Arc::new(ReferenceAuthority),
     )
 }
-fn default_codec() -> rust_ethernet_ip_protocol::Result<ValueCodec> {
+fn default_codec() -> RustEthernetIpProtocolResult<ValueCodec> {
     ValueCodec::new(TextEncoding::Latin1, 65535)
 }
 fn controller_policy() -> ControllerPolicy {
@@ -73,7 +83,7 @@ async fn observe(
     names: &[&str],
     storage: &[u16],
     operation: Operation,
-) -> TestResult<(EipClient, Vec<rust_ethernet_ip::client::ReadObservation>)> {
+) -> TestResult<(EipClient, Vec<ReadObservation>)> {
     client.set_operation(operation)?;
     let targets: Vec<_> = names
         .iter()
@@ -95,7 +105,7 @@ async fn observe(
 struct NativePeer {
     child: Child,
     stream: Option<TcpStream>,
-    endpoint: std::net::SocketAddr,
+    endpoint: SocketAddr,
 }
 impl NativePeer {
     async fn new(
@@ -105,7 +115,7 @@ impl NativePeer {
         unsigned: bool,
         packed: bool,
     ) -> TestResult<Self> {
-        let bound = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let bound = TcpListener::bind("127.0.0.1:0")?;
         let port = bound.local_addr()?.port();
         drop(bound);
         let mut command = Command::new(binary);
@@ -144,16 +154,16 @@ impl NativePeer {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
-        let stream = tokio::time::timeout(Duration::from_secs(5), async {
+        let stream = time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(status) = child.try_wait()? {
-                    return Err::<_, std::io::Error>(std::io::Error::other(format!(
+                    return Err::<_, IoError>(IoError::other(format!(
                         "reference peer exited before listening: {status}"
                     )));
                 }
                 match TcpStream::connect(("127.0.0.1", port)).await {
                     Ok(stream) => return Ok(stream),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    Err(_) => time::sleep(Duration::from_millis(10)).await,
                 }
             }
         })
@@ -161,7 +171,7 @@ impl NativePeer {
         Ok(Self {
             child,
             stream: Some(stream),
-            endpoint: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
         })
     }
     async fn client(
@@ -202,11 +212,9 @@ impl NativePeer {
             .status()
             .await?
             .success());
-        assert!(
-            tokio::time::timeout(Duration::from_secs(3), self.child.wait())
-                .await??
-                .success()
-        );
+        assert!(time::timeout(Duration::from_secs(3), self.child.wait())
+            .await??
+            .success());
         Ok(())
     }
 }
@@ -227,7 +235,7 @@ async fn roundtrip(client: EipClient, tag: &str, value: PlcValue) -> TestResult<
         PlcValue::String(_) => &[0xD0, 0xDA, 0xCE, 0x02A0],
         _ => return Err("unsupported reference scalar".into()),
     };
-    let logical = rust_ethernet_ip::TagPath::parse(tag)?;
+    let logical = TagPath::parse(tag)?;
     let target = TagSelection::try_from((&logical, AddressKind::Atomic))?;
     let written = WritePlan::prepare(client, &target, value.clone(), operation()?, limits())
         .await?
@@ -256,7 +264,7 @@ async fn roundtrip(client: EipClient, tag: &str, value: PlcValue) -> TestResult<
 #[tokio::test]
 #[ignore = "requires pinned counted-string native fixture selected by NG_EIP_REFERENCE_PEER"]
 async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -> TestResult {
-    let binary = std::env::var("NG_EIP_REFERENCE_PEER")?;
+    let binary = env::var("NG_EIP_REFERENCE_PEER")?;
     let mode = MessagingMode::UnconnectedSend;
     let profile = default_codec()?;
     for (family, route) in [
@@ -273,11 +281,11 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
                 .err()
                 .ok_or("original direct entry unexpectedly qualified")?;
             let native = refusal
-                .downcast_ref::<rust_ethernet_ip::error::EtherNetIpError>()
+                .downcast_ref::<EtherNetIpError>()
                 .ok_or("lost original native direct identity status")?;
             assert!(matches!(
                 native,
-                rust_ethernet_ip::error::EtherNetIpError::RemoteReply(reply) if reply.service == 0x81 && reply.status == 8
+                EtherNetIpError::RemoteReply(reply) if reply.service == 0x81 && reply.status == 8
             ));
             let unchanged = observe(client, &["Byte"], &[0xC2], operation()?).await?;
             assert_eq!(unchanged.1.len(), 1);
@@ -307,7 +315,7 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
             // contract must reject its unqualified structure before any writer.
             // Positive Logix shape/path/write/readback cases use the separate
             // qualified C# reference with actual Symbol and Template objects.
-            let logical = rust_ethernet_ip::TagPath::parse("Text")?;
+            let logical = TagPath::parse("Text")?;
             let target = TagSelection::try_from((&logical, AddressKind::Atomic))?;
             let failure = WritePlan::prepare(
                 client,
@@ -322,7 +330,7 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
             assert!(!failure.writer_entered);
             assert!(matches!(
                 failure.error,
-                rust_ethernet_ip::error::EtherNetIpError::Unsupported {
+                EtherNetIpError::Unsupported {
                     api: "prepared structure write",
                     reason: "Counted symbolic model does not admit Logix structure writes"
                 }
@@ -350,7 +358,7 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
 #[tokio::test]
 #[ignore = "requires native direct-entry and unsigned CLI adapter selected by NG_EIP_DIRECT_REFERENCE_PEER"]
 async fn independent_direct_tag_unsigned_extremes_and_explicit_utf8() -> TestResult {
-    let binary = std::env::var("NG_EIP_DIRECT_REFERENCE_PEER")?;
+    let binary = env::var("NG_EIP_DIRECT_REFERENCE_PEER")?;
     let mode = MessagingMode::DirectCip;
     let profile = ValueCodec::new(TextEncoding::Utf8, 255)?;
     let mut peer = NativePeer::new(&binary, "ControlLogix", Some(0), true, false).await?;
@@ -383,12 +391,12 @@ async fn independent_direct_tag_unsigned_extremes_and_explicit_utf8() -> TestRes
 #[tokio::test]
 #[ignore = "requires native DWORD CLI fixture selected by NG_EIP_PACKED_REFERENCE_PEER"]
 async fn independent_packed_bool_read_indices_and_wrong_storage_rejection() -> TestResult {
-    let binary = std::env::var("NG_EIP_PACKED_REFERENCE_PEER")?;
+    let binary = env::var("NG_EIP_PACKED_REFERENCE_PEER")?;
     let mode = MessagingMode::DirectCip;
     let profile = default_codec()?;
     let mut peer = NativePeer::new(&binary, "ControlLogix", Some(0), true, true).await?;
     let mut client = peer.client(None, mode, profile).await?;
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+    let fixture: Value = serde_json::from_str(include_str!(
         "fixtures/native-vectors/pycomm3-packed-seed.json"
     ))?;
     let encoded = fixture["request"]
@@ -400,18 +408,17 @@ async fn independent_packed_bool_read_indices_and_wrong_storage_rejection() -> T
         .0
         .iter()
         .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair)?, 16)
+            u8::from_str_radix(std_str::from_utf8(pair)?, 16)
                 .map_err(Into::<Box<dyn Error + Send + Sync>>::into)
         })
         .collect::<TestResult<Vec<_>>>()?;
     // Fixture setup uses the independent producer's complete request, outside the gateway API.
-    let seeded =
-        tokio::time::timeout(Duration::from_secs(3), client.send_cip_request(&seed)).await??;
+    let seeded = time::timeout(Duration::from_secs(3), client.send_cip_request(&seed)).await??;
     assert!(seeded.ends_with(&[0xCD, 0, 0, 0]));
     let read = observe(client, &["Flags[0]", "Flags[1]"], &[0xD3], operation()?).await?;
     assert_eq!(read.1.len(), 2);
     for (index, expected) in [(31, true), (32, true), (63, false)] {
-        let logical = rust_ethernet_ip::tag_path::TagPath::parse(&format!("Flags[{index}]"))?;
+        let logical = TagPathTagPath::parse(&format!("Flags[{index}]"))?;
         let address = TagSelection::try_from((&logical, AddressKind::PackedBoolean))?;
         let word = if index < 32 { &read.1[0] } else { &read.1[1] };
         let value = word.value.as_ref().map_err(|error| error.to_string())?;
@@ -421,7 +428,7 @@ async fn independent_packed_bool_read_indices_and_wrong_storage_rejection() -> T
         );
     }
     client = read.0;
-    let logical = rust_ethernet_ip::tag_path::TagPath::parse("UnsignedCount[0]")?;
+    let logical = TagPathTagPath::parse("UnsignedCount[0]")?;
     let wrong = TagSelection::try_from((&logical, AddressKind::PackedBoolean))?;
     let failure = match WritePlan::prepare(
         client,
@@ -449,7 +456,7 @@ async fn independent_packed_bool_read_indices_and_wrong_storage_rejection() -> T
     );
     client = unchanged.0;
     // The unchanged native Message Router does not implement RMW: refusal must not trigger a whole-word rewrite.
-    let logical = rust_ethernet_ip::tag_path::TagPath::parse("Flags[32]")?;
+    let logical = TagPathTagPath::parse("Flags[32]")?;
     let address = TagSelection::try_from((&logical, AddressKind::PackedBoolean))?;
     let refused = WritePlan::prepare(
         client,
@@ -464,7 +471,7 @@ async fn independent_packed_bool_read_indices_and_wrong_storage_rejection() -> T
     assert!(!refused.writer_entered);
     assert!(matches!(
         refused.error,
-        rust_ethernet_ip::error::EtherNetIpError::Unsupported {
+        EtherNetIpError::Unsupported {
             api: "prepared RMW",
             reason: "Counted scalar model does not admit Logix RMW"
         }

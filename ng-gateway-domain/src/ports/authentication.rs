@@ -3,12 +3,16 @@
 use crate::{
     authentication::{AuthenticatedPrincipal, IdentityMutation},
     domain::auth_session::{
-        AuthenticatedSession, AuthorizationSnapshot, CredentialSnapshot, SessionIssue,
-        SessionLimits, SessionRegistration,
+        AuthenticatedSession, AuthenticationWriteLimits, AuthorizationSnapshot, CredentialSnapshot,
+        SessionIssue, SessionRegistration,
     },
     error::auth::AuthError,
 };
 use async_trait::async_trait;
+use ng_gateway_runtime::{
+    admission::DataLease,
+    allocation::{BackingOwner, Shared},
+};
 use uuid::Uuid;
 
 /// Storage operations admitted by the host authentication service.
@@ -18,7 +22,11 @@ pub trait AuthenticationStore: Send + Sync {
     async fn boot_installation_id(&self) -> Result<Uuid, AuthError>;
 
     /// Bind the signing identity and invalidate old sessions on material change.
-    async fn bind_signing_identity(&self, digest: &str) -> Result<(), AuthError>;
+    async fn bind_signing_identity(
+        &self,
+        digest: String,
+        limits: AuthenticationWriteLimits,
+    ) -> Result<(), AuthError>;
 
     /// Read the seeded administrator credential without granting authority.
     async fn bootstrap_credential(&self) -> Result<Option<CredentialSnapshot>, AuthError>;
@@ -27,17 +35,19 @@ pub trait AuthenticationStore: Send + Sync {
     async fn install_bootstrap_hash(
         &self,
         user_id: i32,
-        old_hash: &str,
-        new_hash: &str,
+        old_hash: String,
+        new_hash: String,
+        limits: AuthenticationWriteLimits,
     ) -> Result<bool, AuthError>;
 
     /// Update the still-current credential generation and revoke its old sessions.
     async fn change_password(
         &self,
         user_id: i32,
-        old_hash: &str,
-        new_hash: &str,
+        old_hash: String,
+        new_hash: String,
         generation: i64,
+        limits: AuthenticationWriteLimits,
     ) -> Result<(), AuthError>;
 
     /// Sample the exact enabled credential before proof of possession.
@@ -54,7 +64,7 @@ pub trait AuthenticationStore: Send + Sync {
     async fn issue(
         &self,
         registration: SessionRegistration,
-        limits: &SessionLimits,
+        limits: AuthenticationWriteLimits,
     ) -> Result<SessionIssue, AuthError>;
 
     /// Observe the currently charged durable session slots.
@@ -80,8 +90,7 @@ pub trait AuthenticationStore: Send + Sync {
         &self,
         principal: &AuthenticatedPrincipal,
         revision: i64,
-        mutation: IdentityMutation,
-        max_policy_entries: usize,
-        max_policy_bytes: usize,
+        mutation: BackingOwner<IdentityMutation, Shared<DataLease>>,
+        limits: AuthenticationWriteLimits,
     ) -> Result<(), AuthError>;
 }

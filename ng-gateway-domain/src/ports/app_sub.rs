@@ -2,13 +2,16 @@
 
 use crate::{
     domain::app_sub::{
-        AppSubInfo, AppSubPageQuery, AppSubSelection, AppSubUpdate, ChannelDeviceTree, NewAppSub,
+        AppSubInfo, AppSubPageQuery, DeviceDirectoryQuery, SubscriptionApp, SubscriptionChange,
+        SubscriptionPreimage,
     },
     error::{storage::StorageError, NGResult, StorageResult},
 };
 use async_trait::async_trait;
 use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use serde_json::Error as JsonError;
+use std::time::Instant;
 
 /// Select one complete subscription projection.
 pub enum AppSubRead {
@@ -40,7 +43,7 @@ pub enum AppSubJsonError {
     Capacity,
     /// Original serde failure for the repository's native column diagnostic.
     #[error(transparent)]
-    Decode(#[from] serde_json::Error),
+    Decode(#[from] JsonError),
 }
 
 /// Decode stored subscription IDs using the caller's receiving domain.
@@ -83,28 +86,36 @@ pub trait AppSubReader: Send + Sync {
         consume: &mut dyn for<'rows> FnMut(&'rows dyn AppSubRows),
     ) -> Result<(), AppSubReadError>;
 
-    /// Read the subscription selector's saved channels and their related devices.
-    async fn device_tree(&self) -> StorageResult<Vec<ChannelDeviceTree>>;
+    /// Visit the bounded ID/name projection. The callback only admits and copies this row.
+    /// Return the last emitted ID if another row exists in the same statement snapshot.
+    async fn device_directory(
+        &self,
+        query: DeviceDirectoryQuery,
+        receiving: &DataLease,
+        visit: &mut dyn for<'row> FnMut(i32, &'row str) -> Result<(), AppSubReadError>,
+    ) -> Result<Option<i32>, AppSubReadError>;
 }
 
-/// Prepare routing from the same durable selection before its mutation.
-pub type AppSubPreparation<'a> = dyn for<'s> FnMut(AppSubSelection<'s>) -> NGResult<()> + Send + 'a;
-
-/// Store subscription changes and provide the effective selection for activation.
+/// Read a configuration preimage and commit a prepared mutation through the installation writer.
 #[async_trait]
 pub trait AppSubStore: Send + Sync {
-    /// Create the subscription after the owning service accepts its selection.
-    async fn create(&self, sub: NewAppSub, prepare: &mut AppSubPreparation<'_>) -> NGResult<()>;
+    /// Observe the specific owning app before preparing a new route.
+    async fn owner(&self, app_id: i32) -> NGResult<SubscriptionApp>;
 
-    /// Apply a partial update while the preparation callback sees the original row.
-    async fn update(
+    /// Borrow one SQLite read transaction for the saved selection and owning app revision.
+    async fn preimage(
         &self,
-        input: AppSubUpdate,
-        prepare: &mut AppSubPreparation<'_>,
-    ) -> NGResult<()>;
+        id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<SubscriptionPreimage>;
 
-    /// Delete the subscription and return its owning application after commit.
-    async fn delete(&self, id: i32, check: &(dyn Fn() -> NGResult<()> + Sync)) -> NGResult<i32>;
+    /// Recheck the expected selection under the writer and return the committed owning app ID.
+    async fn commit(
+        &self,
+        change: SubscriptionChange,
+        receiving: Shared<DataLease>,
+        deadline: Option<Instant>,
+    ) -> NGResult<i32>;
 
     /// Read the first stored subscription for the application being activated.
     async fn find_by_app_id(&self, app_id: i32) -> StorageResult<Option<AppSubInfo>>;

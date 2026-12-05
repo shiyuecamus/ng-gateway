@@ -10,6 +10,15 @@ This Helm chart deploys NG Gateway on a Kubernetes cluster.
 
 ## Installation
 
+The default ephemeral Pod initializes its own new `emptyDir` through an init container. To provision a **new persistent data claim**, submit the installation Job and wait for its schema transaction before starting the single Gateway replica:
+
+```bash
+helm install my-gateway ./ng-gateway -f my-values.yaml --set global.storageClass=local-storage --set gateway.initializeEmpty=true --wait --wait-for-jobs
+helm upgrade my-gateway ./ng-gateway --reuse-values --set gateway.initializeEmpty=false --wait
+```
+
+Use your actual storage class. The provisioning release keeps the Gateway at zero replicas so even a ReadWriteOncePod claim can be mounted by the installation Job. For an existing installation, use the ordinary install or upgrade with `gateway.initializeEmpty=false`. The first ready Gateway generates the private one-time administrator credential in the database's identity directory.
+
 ### Add the Helm repository (if applicable)
 
 ```bash
@@ -229,12 +238,6 @@ gateway:
         issuer: 'ng-gateway'
         audience: 'ng-gateway-console'
 
-    # Cache
-    cache:
-      type: 'moka'
-      prefix: 'ng-gateway'
-      delimiter: ':'
-
     # Database
     db:
       sqlite:
@@ -242,8 +245,7 @@ gateway:
         timeout: 5000
         idleTimeout: 5000
         maxLifetime: 5000
-        maxConnections: 100
-        autoCreate: true
+        maxReadConnections: 4
 ```
 
 ### TLS Identity and Persistent Ownership

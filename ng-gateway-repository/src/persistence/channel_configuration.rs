@@ -1,6 +1,7 @@
 //! Durable desired/applied revision fence for one channel.
 
 use super::configuration_state::ConfigurationState;
+use crate::persistence::channel::Entity as ChannelEntity;
 use ng_gateway_domain::domain::configuration::{
     ConfigurationRevision, ConfigurationState as DomainState, ConfigurationView,
 };
@@ -68,7 +69,7 @@ pub enum Relation {
     Channel,
 }
 
-impl Related<super::channel::Entity> for Entity {
+impl Related<ChannelEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Channel.def()
     }
@@ -98,10 +99,11 @@ impl TryFrom<&Model> for ConfigurationView {
 mod tests {
     use super::*;
     use chrono::Utc;
+    use std::error::Error as StdError;
 
     #[test]
-    fn revisions_remain_exact_beyond_javascript_integer_precision(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn revisions_remain_exact_beyond_javascript_integer_precision() -> Result<(), Box<dyn StdError>>
+    {
         let model = Model {
             channel_id: 1,
             desired_revision: i64::MAX,

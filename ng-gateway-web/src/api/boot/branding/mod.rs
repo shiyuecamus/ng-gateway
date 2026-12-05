@@ -9,6 +9,7 @@
 //! Public read endpoints are implemented separately in `crate::api::public`.
 
 use crate::{
+    extractors::ValidatedJson,
     ingress::{
         input_error,
         owner::{Direction, Origin},
@@ -16,7 +17,7 @@ use crate::{
     },
     middleware::RequestContext,
     rbac::has_any_role,
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
 };
 use actix_multipart::Multipart;
 use actix_web::{http::Method, web};
@@ -31,8 +32,9 @@ use ng_gateway_domain::{
     PermChecker,
 };
 use ng_gateway_runtime::{admission::ByteLease, allocation::Shared};
-use std::{future::poll_fn, io, sync::Arc, task::Poll};
+use std::{future::poll_fn, io::ErrorKind as StdErrorKind, sync::Arc, task::Poll};
 use tracing::{info, instrument};
+use web::{Data, ServiceConfig};
 
 pub(super) const ROUTER_PREFIX: &str = "/branding";
 
@@ -68,18 +70,18 @@ impl BrandingWrites {
 }
 
 /// Configure branding management routes.
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route(
         "/title",
-        web::put().to(crate::response::handler::RetainedHandler(update_title)),
+        web::put().to(handler::RetainedHandler(update_title)),
     )
     .route(
         "/logo",
-        web::post().to(crate::response::handler::RetainedHandler(upload_logo)),
+        web::post().to(handler::RetainedHandler(upload_logo)),
     )
     .route(
         "/favicon",
-        web::post().to(crate::response::handler::RetainedHandler(upload_favicon)),
+        web::post().to(handler::RetainedHandler(upload_favicon)),
     );
 }
 
@@ -119,9 +121,9 @@ pub(crate) async fn init_rbac_rules(
 
 async fn update_title(
     _ctx: RequestContext,
-    payload: crate::extractors::ValidatedJson<UpdateBrandingTitle>,
+    payload: ValidatedJson<UpdateBrandingTitle>,
     arrival: RequestArrival,
-    branding: web::Data<BrandingWrites>,
+    branding: Data<BrandingWrites>,
 ) -> RequestInput<WebResult<WebResponse<()>>> {
     arrival
         .run_input(payload.into_inner(), move |payload, context| async move {
@@ -138,7 +140,7 @@ async fn upload_logo(
     _ctx: RequestContext,
     mut multipart: Multipart,
     arrival: RequestArrival,
-    branding: web::Data<BrandingWrites>,
+    branding: Data<BrandingWrites>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<()>>>> {
     let input =
         read_single_file_multipart(&mut multipart, MAX_LOGO_BYTES, AssetKind::Logo, &arrival)
@@ -158,7 +160,7 @@ async fn upload_favicon(
     _ctx: RequestContext,
     mut multipart: Multipart,
     arrival: RequestArrival,
-    branding: web::Data<BrandingWrites>,
+    branding: Data<BrandingWrites>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<()>>>> {
     let input = read_single_file_multipart(
         &mut multipart,
@@ -243,13 +245,13 @@ async fn read_single_file_multipart(
     let mime_input = RequestInput::new(arrival.business.clone(), || {
         let credit = original
             .reserve(mime.len())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut owned = String::new();
         owned
             .try_reserve_exact(mime.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if owned.capacity() != mime.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         owned.push_str(mime);
         Ok((owned, credit))

@@ -8,10 +8,14 @@ use ng_proto_cjt188::{
     record::{FixedUnit, Value},
     value::{Calendar, Decimal, State, Status, Unit},
 };
-use std::{error::Error as StdError, io};
+use std::{
+    error::Error as StdError,
+    io::{Error as IoError, Result as StdResult},
+};
 use tokio::{
-    io::{AsyncReadExt, DuplexStream},
+    io::{self as tokio_io, AsyncReadExt, DuplexStream},
     net::{TcpListener, TcpStream},
+    time,
 };
 
 type TestResult = Result<(), Box<dyn StdError>>;
@@ -31,7 +35,7 @@ fn read() -> Result<Read, NativeError> {
         Di(0x901f),
     )
 }
-async fn request(peer: &mut DuplexStream) -> io::Result<u8> {
+async fn request(peer: &mut DuplexStream) -> StdResult<u8> {
     let mut wire = [0u8; 16];
     peer.read_exact(&mut wire).await?;
     assert_eq!(&wire[9..13], &[1, 3, 0x1f, 0x90]);
@@ -110,7 +114,7 @@ async fn original_2018_heat_history_price_and_amount_round_trip_on_one_native_co
             peer.read_exact(&mut request).await?;
             let [low, high] = di.to_le_bytes();
             if request[1] != u8::from(meter) || request[9..13] != [0x01, 0x03, low, high] {
-                return Err(io::Error::other("unexpected original meter Read request"));
+                return Err(IoError::other("unexpected original meter Read request"));
             }
             // The peer forms the normal reply directly from the original wire table.
             let mut frame = request[..9].to_vec();
@@ -121,11 +125,9 @@ async fn original_2018_heat_history_price_and_amount_round_trip_on_one_native_co
             peer.write_all(&frame).await?;
         }
         if peer.read(&mut [0u8; 1]).await? != 0 {
-            return Err(io::Error::other(
-                "unexpected bytes after the original reads",
-            ));
+            return Err(IoError::other("unexpected bytes after the original reads"));
         }
-        Ok::<(), io::Error>(())
+        Ok::<(), IoError>(())
     });
 
     let owner = MeterBus::with_stream(client, config(), CancellationToken::new())?;
@@ -151,7 +153,7 @@ async fn original_2018_heat_history_price_and_amount_round_trip_on_one_native_co
         records.push(observation.record);
     }
     owner.close().await?;
-    tokio::time::timeout(Duration::from_secs(2), responder).await???;
+    time::timeout(Duration::from_secs(2), responder).await???;
 
     let [heat, extended, history, freeze, prices, amounts] = records.as_slice() else {
         return Err("the original six records were not admitted".into());
@@ -258,7 +260,7 @@ async fn original_2018_heat_history_price_and_amount_round_trip_on_one_native_co
 #[tokio::test]
 async fn bad_sequence_or_d5_function_never_becomes_a_valid_read() -> TestResult {
     for bad_d5 in [false, true] {
-        let (io, mut peer) = tokio::io::duplex(1024);
+        let (io, mut peer) = tokio_io::duplex(1024);
         let bus = MeterBus::with_stream(io, config(), CancellationToken::new())?;
         let responder = tokio::spawn(async move {
             let serial = request(&mut peer).await?;
@@ -268,7 +270,7 @@ async fn bad_sequence_or_d5_function_never_becomes_a_valid_read() -> TestResult 
                 if bad_d5 { 0xa1 } else { 0x81 },
             )
             .await
-            .map_err(|error| io::Error::other(error.to_string()))
+            .map_err(|error| IoError::other(error.to_string()))
         });
         assert!(matches!(
             bus.read(
@@ -294,7 +296,7 @@ async fn bad_sequence_or_d5_function_never_becomes_a_valid_read() -> TestResult 
 }
 #[tokio::test]
 async fn queued_read_expires_without_interleaving_or_getting_a_new_budget() -> TestResult {
-    let (io, mut peer) = tokio::io::duplex(1024);
+    let (io, mut peer) = tokio_io::duplex(1024);
     let bus = Arc::new(MeterBus::with_stream(
         io,
         config(),
@@ -323,11 +325,9 @@ async fn queued_read_expires_without_interleaving_or_getting_a_new_budget() -> T
     ));
     response(&mut peer, serial, 0x81).await?;
     assert_eq!(first.await??.record.fields().len(), 4);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), peer.read_u8())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(40), peer.read_u8())
+        .await
+        .is_err());
     let next_bus = Arc::clone(&bus);
     let next = tokio::spawn(async move {
         next_bus
@@ -349,7 +349,7 @@ async fn queued_read_expires_without_interleaving_or_getting_a_new_budget() -> T
 }
 #[tokio::test]
 async fn quiet_window_expiry_has_no_wire_effect_and_does_not_retire_idle_transport() -> TestResult {
-    let (io, mut peer) = tokio::io::duplex(1024);
+    let (io, mut peer) = tokio_io::duplex(1024);
     let bus = Arc::new(MeterBus::with_stream(
         io,
         config(),
@@ -377,11 +377,9 @@ async fn quiet_window_expiry_has_no_wire_effect_and_does_not_retire_idle_transpo
         .await,
         Err(Error::AdmissionExpired)
     ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(5), peer.read_u8())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(5), peer.read_u8())
+        .await
+        .is_err());
     let next_bus = Arc::clone(&bus);
     let next = tokio::spawn(async move {
         next_bus
@@ -400,7 +398,7 @@ async fn quiet_window_expiry_has_no_wire_effect_and_does_not_retire_idle_transpo
 }
 #[tokio::test]
 async fn owner_shutdown_cancels_active_read_and_join_closes_original_stream() -> TestResult {
-    let (io, mut peer) = tokio::io::duplex(1024);
+    let (io, mut peer) = tokio_io::duplex(1024);
     let owner = CancellationToken::new();
     let bus = Arc::new(MeterBus::with_stream(io, config(), owner.clone())?);
     let active_bus = Arc::clone(&bus);
@@ -415,7 +413,7 @@ async fn owner_shutdown_cancels_active_read_and_join_closes_original_stream() ->
     });
     request(&mut peer).await?;
     owner.cancel();
-    tokio::time::timeout(Duration::from_secs(1), bus.close()).await??;
+    time::timeout(Duration::from_secs(1), bus.close()).await??;
     assert!(matches!(active.await?, Err(Error::Cancelled)));
     assert_eq!(peer.read(&mut [0u8; 1]).await?, 0);
     Ok(())
@@ -423,7 +421,7 @@ async fn owner_shutdown_cancels_active_read_and_join_closes_original_stream() ->
 #[tokio::test]
 async fn dropped_active_future_retires_native_stream_instead_of_accepting_stale_reply() -> TestResult
 {
-    let (io, mut peer) = tokio::io::duplex(1024);
+    let (io, mut peer) = tokio_io::duplex(1024);
     let bus = Arc::new(MeterBus::with_stream(
         io,
         config(),

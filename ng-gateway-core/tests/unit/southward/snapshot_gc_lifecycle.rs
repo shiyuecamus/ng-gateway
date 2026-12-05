@@ -4,8 +4,17 @@ use super::{
     prune_pending_devices, DeviceDataSnapshot, ProcessFailure, SnapshotGcRuntime, TaskSet,
     SNAPSHOT_GC_MAX_WORKERS,
 };
-use crate::southward::{NGSouthwardManager, PointSnapshotEntry};
+use crate::southward::{
+    index::RuntimeIndex,
+    snapshot_gc::{
+        queue::{Mailbox, Sender as QueueSender},
+        Buffer,
+    },
+    NGSouthwardManager, PointSnapshotEntry,
+};
+use chrono::Utc;
 use dashmap::DashMap;
+use mpsc::{Receiver, Sender as MpscSender};
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
     domain::system_settings::PatchSouthwardSettingsRequest,
@@ -21,26 +30,29 @@ use ng_gateway_runtime::{
     admission::ByteBudget, cancellation::Cancellation, execution::RuntimeOwner,
 };
 use ng_gateway_sdk::{
+    engineering, revocation,
     southward::{
         types::{AccessMode, DataPointType},
         RuntimePoint,
     },
     transform::Transform,
 };
+use oneshot::{Receiver as OneshotReceiver, Sender};
 use std::{
     collections::HashMap,
     error::Error,
     future::{poll_fn, Future},
-    io,
+    io::ErrorKind as StdErrorKind,
     mem::size_of_val,
     pin::pin,
     sync::{mpsc, Arc, Mutex},
     task::Poll,
-    time::Duration,
+    time::{Duration, Instant as TimeInstant},
 };
 use tokio::{
     runtime::{Builder, Handle, Id},
     sync::oneshot,
+    task,
     time::{timeout, Instant},
 };
 
@@ -51,7 +63,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 #[derive(Debug)]
 struct ObservedPoint {
-    first_lookup: Mutex<Option<(oneshot::Sender<Id>, mpsc::Receiver<()>)>>,
+    first_lookup: Mutex<Option<(Sender<Id>, Receiver<()>)>>,
     transform: Transform,
 }
 
@@ -113,8 +125,8 @@ impl RuntimePoint for ObservedPoint {
 
 struct PruningFixture {
     manager: NGSouthwardManager,
-    entered: oneshot::Receiver<Id>,
-    release: mpsc::Sender<()>,
+    entered: OneshotReceiver<Id>,
+    release: MpscSender<()>,
 }
 
 impl PruningFixture {
@@ -130,9 +142,9 @@ impl PruningFixture {
             Arc::new(DashMap::new()),
             Arc::new(NGMetricsHub::new()?),
             cfg,
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
-            original,
+            Arc::new(revocation::Unavailable),
+            Arc::new(engineering::Unavailable),
+            original.into(),
             host,
         )?;
         let (entered, first_lookup) = oneshot::channel();
@@ -144,7 +156,7 @@ impl PruningFixture {
                 transform: Transform::default(),
             })],
         );
-        let now = chrono::Utc::now();
+        let now = Utc::now();
         let point = |id, key: &'static str| {
             let sample = PointSample::observed(id, Arc::from(key), NGValue::Boolean(true), now);
             PointSnapshotEntry::new(sample, 0)
@@ -231,7 +243,7 @@ async fn stop_waits_for_prune() -> TestResult {
 fn startup(original: &ByteBudget) -> Result<StartupContext, Box<dyn Error>> {
     Ok(StartupContext {
         cancellation: Cancellation::scope(None, original.clone())?,
-        deadline: std::time::Instant::now() + Duration::from_secs(10),
+        deadline: TimeInstant::now() + Duration::from_secs(10),
     })
 }
 
@@ -272,14 +284,13 @@ async fn partial_admission_retains_worker() -> TestResult {
     let sizing = ByteBudget::try_new(1024 * 1024)?;
     let _sizing_startup = startup(&sizing)?;
     let _sizing_failure = ProcessFailure::new(&sizing)?;
-    let _senders =
-        super::Buffer::<super::Sender>::try_with_capacity(&sizing, SNAPSHOT_GC_MAX_WORKERS)?;
-    let (_sender, receiver) = super::Mailbox::open(&sizing)?;
+    let _senders = Buffer::<QueueSender>::try_with_capacity(&sizing, SNAPSHOT_GC_MAX_WORKERS)?;
+    let (_sender, receiver) = Mailbox::open(&sizing)?;
     let first_mailbox_only = sizing.used_bytes();
-    let _second_mailbox = super::Mailbox::open(&sizing)?;
+    let _second_mailbox = Mailbox::open(&sizing)?;
     let future = prune_pending_devices(
         Arc::new(DashMap::new()),
-        Arc::new(crate::southward::index::RuntimeIndex::default()),
+        Arc::new(RuntimeIndex::default()),
         CancellationToken::new(),
         receiver,
     )
@@ -293,7 +304,7 @@ async fn partial_admission_retains_worker() -> TestResult {
         let baseline = original.used_bytes();
         let owner = SnapshotGcRuntime::new(Arc::new(Southward::default()));
         let snapshots = Arc::new(DashMap::new());
-        let index = Arc::new(crate::southward::index::RuntimeIndex::default());
+        let index = Arc::new(RuntimeIndex::default());
         let result = owner
             .start(
                 &Handle::current(),
@@ -304,7 +315,7 @@ async fn partial_admission_retains_worker() -> TestResult {
             )
             .await;
         assert!(
-            matches!(result, Err(NGError::IoError(error)) if error.kind() == io::ErrorKind::OutOfMemory)
+            matches!(result, Err(NGError::IoError(error)) if error.kind() == StdErrorKind::OutOfMemory)
         );
         assert!(owner.shutdown.is_cancelled());
         assert_eq!(
@@ -346,7 +357,7 @@ async fn cancelled_activation_skips_workers() -> TestResult {
             &Handle::current(),
             &original,
             Arc::new(DashMap::new()),
-            Arc::new(crate::southward::index::RuntimeIndex::default()),
+            Arc::new(RuntimeIndex::default()),
             &startup,
         )
         .await;
@@ -397,7 +408,7 @@ async fn expired_stop_retains_prune() -> TestResult {
             if owner.tasks.lock().await.retired_at.is_some() {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;

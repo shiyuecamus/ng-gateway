@@ -4,17 +4,21 @@ use super::{
     authored::protected_lints,
     lint_inputs::{self, Suppression},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
 };
+use tempfile::Builder;
 
 pub(crate) const EXECUTABLE_NAME: &str = "ng-gateway-rustc-audit";
 const ROOT_ENV: &str = "NG_GATEWAY_RUSTC_AUDIT_ROOT";
@@ -76,7 +80,7 @@ pub(crate) fn requested() -> bool {
 }
 
 /// Enforce first-party arguments and delegate the original compiler exit status.
-pub(crate) fn run() -> Result<()> {
+pub(crate) fn run() -> AnyhowResult<()> {
     let mut arguments = env::args_os().skip(1);
     let compiler = arguments
         .next()
@@ -96,7 +100,7 @@ pub(crate) fn run() -> Result<()> {
     forward(command)
 }
 
-fn audited_package() -> Result<Option<PathBuf>> {
+fn audited_package() -> AnyhowResult<Option<PathBuf>> {
     let Some(directory) = env::var_os("CARGO_MANIFEST_DIR") else {
         return Ok(None);
     };
@@ -116,7 +120,7 @@ fn inspect<'a>(
     directory: &'a Path,
     arguments: &'a [String],
     files: &'a [String],
-) -> Result<Invocation<'a>> {
+) -> AnyhowResult<Invocation<'a>> {
     let registry = fs::read_to_string(required_path(REGISTRY_ENV)?)
         .context("Read the selected compiler lint registry")?;
     let protected = protected_lints(&registry)?;
@@ -205,9 +209,9 @@ fn inspect<'a>(
     Ok(receipt)
 }
 
-fn write_receipt(receipt: &Invocation<'_>) -> Result<PathBuf> {
+fn write_receipt(receipt: &Invocation<'_>) -> AnyhowResult<PathBuf> {
     let folder = required_path(RECEIPTS_ENV)?.canonicalize()?;
-    let mut output = tempfile::Builder::new()
+    let mut output = Builder::new()
         .prefix("rustc-")
         .suffix(".json")
         .tempfile_in(folder)?;
@@ -219,7 +223,7 @@ fn write_receipt(receipt: &Invocation<'_>) -> Result<PathBuf> {
 
 /// The pinned Cargo passes the crate name, edition and positional root first.
 /// When both wrappers are configured, Clippy also receives the real rustc before that prefix.
-fn cargo_root<'a>(compiler: &Path, arguments: &'a [String]) -> Result<(PathBuf, &'a str)> {
+fn cargo_root<'a>(compiler: &Path, arguments: &'a [String]) -> AnyhowResult<(PathBuf, &'a str)> {
     let mut cargo = arguments;
     if compiler
         .file_stem()
@@ -281,7 +285,7 @@ fn codegen<'a>(arguments: &'a [String], key: &str) -> Option<&'a str> {
 }
 
 /// Tee the actual rustc JSON stream so Cargo still receives its original diagnostics.
-fn compile(mut command: Command, receipt: &mut Invocation<'_>) -> Result<()> {
+fn compile(mut command: Command, receipt: &mut Invocation<'_>) -> AnyhowResult<()> {
     let mut child = command
         .stderr(Stdio::piped())
         .spawn()
@@ -301,19 +305,16 @@ fn compile(mut command: Command, receipt: &mut Invocation<'_>) -> Result<()> {
     Ok(())
 }
 
-fn collect_artifacts(mut pipe: impl BufRead, receipt: &mut Invocation<'_>) -> Result<()> {
+fn collect_artifacts(mut pipe: impl BufRead, receipt: &mut Invocation<'_>) -> AnyhowResult<()> {
     let mut diagnostics = io::stderr().lock();
     let mut line = Vec::new();
     while pipe.read_until(b'\n', &mut line)? != 0 {
         diagnostics.write_all(&line)?;
-        let message = serde_json::from_slice::<serde_json::Value>(&line).ok();
+        let message = serde_json::from_slice::<Value>(&line).ok();
         line.clear();
-        let Some(message) = message.filter(|value| {
-            value
-                .get("$message_type")
-                .and_then(serde_json::Value::as_str)
-                == Some("artifact")
-        }) else {
+        let Some(message) = message
+            .filter(|value| value.get("$message_type").and_then(Value::as_str) == Some("artifact"))
+        else {
             continue;
         };
         let mut output: Artifact = serde_json::from_value(message)?;
@@ -339,7 +340,7 @@ fn compiler_exit(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-fn required_path(name: &str) -> Result<PathBuf> {
+fn required_path(name: &str) -> AnyhowResult<PathBuf> {
     let path = PathBuf::from(env::var_os(name).with_context(|| format!("Missing {name}"))?);
     ensure!(path.is_absolute(), "{name} must name an absolute path");
     Ok(path)
@@ -365,8 +366,8 @@ fn is_test(arguments: &[String]) -> bool {
 }
 
 fn expand_arguments(
-    arguments: impl Iterator<Item = std::ffi::OsString>,
-) -> Result<(Vec<String>, Vec<String>)> {
+    arguments: impl Iterator<Item = OsString>,
+) -> AnyhowResult<(Vec<String>, Vec<String>)> {
     let mut expanded = Vec::new();
     let mut files = Vec::new();
     for argument in arguments {
@@ -383,7 +384,7 @@ fn expand_arguments(
             "Unsupported shell compiler response file"
         );
         let mut input = String::new();
-        fs::File::open(path)
+        File::open(path)
             .context("Open compiler response file")?
             .take(MAX_ARGUMENT_FILE_BYTES + 1)
             .read_to_string(&mut input)
@@ -407,12 +408,12 @@ fn expand_arguments(
 }
 
 #[cfg(unix)]
-fn forward(mut compiler: Command) -> Result<()> {
+fn forward(mut compiler: Command) -> AnyhowResult<()> {
     Err(compiler.exec()).context("Execute the selected Rust compiler")
 }
 
 #[cfg(not(unix))]
-fn forward(mut compiler: Command) -> Result<()> {
+fn forward(mut compiler: Command) -> AnyhowResult<()> {
     let status = compiler
         .status()
         .context("Execute the selected Rust compiler")?;

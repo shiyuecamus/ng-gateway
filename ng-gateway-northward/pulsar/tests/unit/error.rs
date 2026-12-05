@@ -1,7 +1,11 @@
 //! Preserve repair scope and typed causes across all used native operation wrappers.
 
 use super::*;
-use std::sync::Arc;
+use ::rustls::{CertificateError, Error as RustlsError};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    sync::Arc,
+};
 
 /// Discovery, creation, subscription and batched security rejection all require configuration repair.
 #[test]
@@ -48,9 +52,7 @@ fn payload_repair_and_transient_transport_remain_distinct_from_configuration() {
         DeliveryError::PayloadRejected(_)
     ));
     for error in [
-        Error::Connection(ConnectionError::Io(
-            std::io::ErrorKind::ConnectionReset.into(),
-        )),
+        Error::Connection(ConnectionError::Io(StdErrorKind::ConnectionReset.into())),
         Error::Authentication(AuthenticationError::Retriable(
             "provider is temporarily unavailable".into(),
         )),
@@ -61,9 +63,9 @@ fn payload_repair_and_transient_transport_remain_distinct_from_configuration() {
         ));
     }
     let certificate = || {
-        Error::Connection(ConnectionError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        Error::Connection(ConnectionError::Io(IoError::new(
+            StdErrorKind::InvalidData,
+            RustlsError::InvalidCertificate(CertificateError::UnknownIssuer),
         )))
     };
     assert!(matches!(

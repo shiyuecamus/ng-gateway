@@ -10,8 +10,10 @@ use ng_gateway_sdk::{
 };
 use ng_proto_dlt645::{address::Address, control::Version, di::Di, request::Security};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::sync::Arc;
+use std::{str as std_str, sync::Arc};
+use tokio_serial::{DataBits as TokioSerialDataBits, Parity, StopBits as TokioSerialStopBits};
 
 /// DL/T 645 protocol version enumeration.
 ///
@@ -45,24 +47,24 @@ pub enum DataBits {
     Eight = 8,
 }
 
-impl From<DataBits> for tokio_serial::DataBits {
+impl From<DataBits> for TokioSerialDataBits {
     fn from(data_bits: DataBits) -> Self {
         match data_bits {
-            DataBits::Five => tokio_serial::DataBits::Five,
-            DataBits::Six => tokio_serial::DataBits::Six,
-            DataBits::Seven => tokio_serial::DataBits::Seven,
-            DataBits::Eight => tokio_serial::DataBits::Eight,
+            DataBits::Five => TokioSerialDataBits::Five,
+            DataBits::Six => TokioSerialDataBits::Six,
+            DataBits::Seven => TokioSerialDataBits::Seven,
+            DataBits::Eight => TokioSerialDataBits::Eight,
         }
     }
 }
 
-impl From<&DataBits> for tokio_serial::DataBits {
+impl From<&DataBits> for TokioSerialDataBits {
     fn from(data_bits: &DataBits) -> Self {
         match data_bits {
-            DataBits::Five => tokio_serial::DataBits::Five,
-            DataBits::Six => tokio_serial::DataBits::Six,
-            DataBits::Seven => tokio_serial::DataBits::Seven,
-            DataBits::Eight => tokio_serial::DataBits::Eight,
+            DataBits::Five => TokioSerialDataBits::Five,
+            DataBits::Six => TokioSerialDataBits::Six,
+            DataBits::Seven => TokioSerialDataBits::Seven,
+            DataBits::Eight => TokioSerialDataBits::Eight,
         }
     }
 }
@@ -75,20 +77,20 @@ pub enum StopBits {
     Two = 2,
 }
 
-impl From<StopBits> for tokio_serial::StopBits {
+impl From<StopBits> for TokioSerialStopBits {
     fn from(stop_bits: StopBits) -> Self {
         match stop_bits {
-            StopBits::One => tokio_serial::StopBits::One,
-            StopBits::Two => tokio_serial::StopBits::Two,
+            StopBits::One => TokioSerialStopBits::One,
+            StopBits::Two => TokioSerialStopBits::Two,
         }
     }
 }
 
-impl From<&StopBits> for tokio_serial::StopBits {
+impl From<&StopBits> for TokioSerialStopBits {
     fn from(stop_bits: &StopBits) -> Self {
         match stop_bits {
-            StopBits::One => tokio_serial::StopBits::One,
-            StopBits::Two => tokio_serial::StopBits::Two,
+            StopBits::One => TokioSerialStopBits::One,
+            StopBits::Two => TokioSerialStopBits::Two,
         }
     }
 }
@@ -102,22 +104,22 @@ pub enum Dl645Parity {
     Even = 2,
 }
 
-impl From<Dl645Parity> for tokio_serial::Parity {
+impl From<Dl645Parity> for Parity {
     fn from(parity: Dl645Parity) -> Self {
         match parity {
-            Dl645Parity::None => tokio_serial::Parity::None,
-            Dl645Parity::Odd => tokio_serial::Parity::Odd,
-            Dl645Parity::Even => tokio_serial::Parity::Even,
+            Dl645Parity::None => Parity::None,
+            Dl645Parity::Odd => Parity::Odd,
+            Dl645Parity::Even => Parity::Even,
         }
     }
 }
 
-impl From<&Dl645Parity> for tokio_serial::Parity {
+impl From<&Dl645Parity> for Parity {
     fn from(parity: &Dl645Parity) -> Self {
         match parity {
-            Dl645Parity::None => tokio_serial::Parity::None,
-            Dl645Parity::Odd => tokio_serial::Parity::Odd,
-            Dl645Parity::Even => tokio_serial::Parity::Even,
+            Dl645Parity::None => Parity::None,
+            Dl645Parity::Odd => Parity::Odd,
+            Dl645Parity::Even => Parity::Even,
         }
     }
 }
@@ -344,7 +346,7 @@ impl Dl645Device {
         }
         let mut bytes = [0; 4];
         for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            let text = std::str::from_utf8(pair).map_err(|_| {
+            let text = std_str::from_utf8(pair).map_err(|_| {
                 DriverError::ConfigurationError("invalid DL/T645 credential".into())
             })?;
             bytes[i] = u8::from_str_radix(text, 16).map_err(|_| {
@@ -504,7 +506,7 @@ pub struct Dl645Parameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -563,7 +565,7 @@ impl RuntimeParameter for Dl645Parameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
 
@@ -613,7 +615,7 @@ impl RuntimeAction for Dl645Action {
 }
 
 /// Internal helper for parsing DI values from configuration.
-pub fn parse_di_from_config(config: &serde_json::Value) -> DriverResult<u32> {
+pub fn parse_di_from_config(config: &Value) -> DriverResult<u32> {
     let di_value =
         config
             .get("di")
@@ -632,12 +634,12 @@ pub fn parse_di_from_config(config: &serde_json::Value) -> DriverResult<u32> {
 
 mod address_serde {
     use ng_proto_dlt645::address::Address;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
     pub fn serialize<S: Serializer>(address: &Address, serializer: S) -> Result<S::Ok, S::Error> {
         address.bytes().serialize(serializer)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
-        Address::try_from(<[u8; 6]>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+        Address::try_from(<[u8; 6]>::deserialize(deserializer)?).map_err(DeserializeError::custom)
     }
 }
 

@@ -1,5 +1,6 @@
 //! Immutable UI resources prepared before activation and retained by real responses.
 
+use web::ServiceConfig;
 pub(crate) mod error;
 pub(crate) mod preparation;
 mod quota;
@@ -23,7 +24,7 @@ pub(crate) struct UiService {
     _lease: ByteLease,
 }
 
-pub(crate) fn configure_ui_routes(config: &mut web::ServiceConfig) {
+pub(crate) fn configure_ui_routes(config: &mut ServiceConfig) {
     config.default_service(web::to(handle));
 }
 

@@ -1,5 +1,8 @@
 //! Resolve authenticated intent against one runtime generation before durable dispatch.
 
+#[cfg(test)]
+use crate::request_input_fixture;
+use json_copy::Source;
 mod resolution;
 use resolution::{ActionStorage, ControlJson, PointBacking, PointLogical, TargetSnapshot};
 
@@ -9,41 +12,50 @@ use crate::{
         admission::ControlAdmission, ControlCoordinator, ControlExecution, ControlLaunch,
         ControlUserAuthorization,
     },
+    native_operation::ComponentBackend,
     northward::{actor::AppActor, manager::NGNorthwardManager},
     southward::native_driver::{driver_failure, RuntimeDriver},
     southward::NGSouthwardManager,
 };
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use ng_gateway_common::metrics::control::ControlResult;
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
+    authentication::{
+        AuthenticatedPrincipal, AuthenticationAuthority, ControlRegistrationSession, Permission,
+    },
     domain::{
         configuration::ConfigurationRevision,
         control::{
-            ControlAuthority, ControlOperation, ControlRegistration, ControlRouteBinding,
-            ControlRouteProposal, ControlVerification, ControlVerificationState,
+            ControlAuthority, ControlCapacity, ControlOperation, ControlRegistration,
+            ControlRouteBinding, ControlRouteProposal, ControlVerification,
+            ControlVerificationState,
         },
         control_request::{
             CancelControlRequest, ControlCaller, ControlOperationDetails, ControlRequest,
-            ControlValue, CreateControlAuthority, ProposeControlRoute, VerifyControlAuthority,
+            ControlTargetExpectation, ControlValue, CreateControlAuthority, ProposeControlRoute,
+            ReconcileControlRequest, VerifyControlAuthority,
         },
     },
     enums::common::{EntityType, Operation},
-    error::{NGError, NGResult},
+    error::{auth::AuthError, NGError, NGResult},
     json_copy::{self, CopyError},
     ports::{
         control_binding::ControlAuthorityStore,
         control_history::{ControlHistoryReader, ControlHistorySnapshot},
         driver_registration::{DriverArtifactReader, DriverInstallation},
     },
+    rbac,
     web::input::{InputRetention, RequestInput},
 };
 use ng_gateway_error::control::WritePointErrorKind;
-use ng_gateway_models::{control::binding::PhysicalAuthorityId, value::NGValue};
+use ng_gateway_models::{
+    control::binding::{ControlFootprint, PhysicalAuthorityId},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_native::{
-    control_progress::HostControlContext, factory::FactoryError, operation::NativeOperation,
-    southward_control::ControlAuthority as NativeControlAuthority,
+    budget::HostBudgetProvider, control_progress::HostControlContext, factory::FactoryError,
+    operation::NativeOperation, southward_control::ControlAuthority as NativeControlAuthority,
 };
 
 use ng_gateway_repository::{
@@ -57,7 +69,9 @@ use ng_gateway_runtime::{
     allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlOutcome, ControlTarget},
+    admission::{ByteLease as AdmissionByteLease, DataLease as AdmissionDataLease},
+    allocation::Shared as AllocationShared,
+    control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlTarget},
     error::{DriverError, DriverResult},
     ingress::{scalar::JsonScalar, SampleIngress},
     southward::{
@@ -72,7 +86,9 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
 use std::{
-    io::{self, Write},
+    alloc::Layout,
+    future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -146,7 +162,7 @@ impl Invocation {
         driver: RuntimeDriver,
         device: Arc<dyn RuntimeDevice>,
         context: HostControlContext,
-        limits: ng_gateway_domain::domain::control::ControlCapacity,
+        limits: ControlCapacity,
     ) -> DriverResult<ControlOutcome> {
         match self {
             Self::Point {
@@ -155,8 +171,8 @@ impl Invocation {
                 backing,
             } => {
                 backing.transfer(context.receiving())?;
-                match driver {
-                    RuntimeDriver::Native(driver) => {
+                match driver.backend() {
+                    ComponentBackend::Native(driver) => {
                         let request = driver.control_request(
                             ControlBindingRequest::Point {
                                 device: device.as_ref(),
@@ -174,8 +190,7 @@ impl Invocation {
                         )
                         .await
                     }
-                    #[cfg(test)]
-                    RuntimeDriver::Linked(driver) => {
+                    ComponentBackend::Fixture(driver) => {
                         driver
                             .write_point(device, point, &value, linked_context(context)?)
                             .await
@@ -184,8 +199,8 @@ impl Invocation {
             }
             Self::Action { action, parameters } => {
                 let parameters = parameters.transfer(&ActionStorage(context.receiving()))?;
-                match driver {
-                    RuntimeDriver::Native(driver) => {
+                match driver.backend() {
+                    ComponentBackend::Native(driver) => {
                         let request = driver.control_request(
                             ControlBindingRequest::Action {
                                 device: device.as_ref(),
@@ -203,8 +218,7 @@ impl Invocation {
                         )
                         .await
                     }
-                    #[cfg(test)]
-                    RuntimeDriver::Linked(driver) => {
+                    ComponentBackend::Fixture(driver) => {
                         driver
                             .execute_action(device, action, parameters, linked_context(context)?)
                             .await
@@ -215,18 +229,13 @@ impl Invocation {
     }
 }
 
-#[cfg(test)]
-fn linked_context(
-    context: HostControlContext,
-) -> DriverResult<ng_gateway_sdk::control::ControlContext> {
+fn linked_context(context: HostControlContext) -> DriverResult<ControlContext> {
     context.try_map_receiving(|original| {
-        let budget = ng_gateway_native::budget::HostBudgetProvider::retained_sdk(original.budget())
+        let budget = HostBudgetProvider::retained_sdk(original.budget())
             .map_err(|_| DriverError::DataAdmission)?;
-        ng_gateway_sdk::allocation::Shared::try_new(&budget, || {
+        AllocationShared::try_new(&budget, || {
             (
-                ng_gateway_sdk::admission::DataLease::from(
-                    ng_gateway_sdk::admission::ByteLease::new(budget.clone()),
-                ),
+                AdmissionDataLease::from(AdmissionByteLease::new(budget.clone())),
                 original,
             )
         })
@@ -241,7 +250,7 @@ impl ControlRuntime {
         &self,
         id: Uuid,
         request: RequestInput<CancelControlRequest>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
+        principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
         if !request
             .origin()
@@ -271,7 +280,7 @@ impl ControlRuntime {
                 .format(format_args!("user:{}", principal.user_id))
                 .map_err(|_| NGError::DataAdmission)?;
             if operation.principal != *expected_principal {
-                return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
+                return Err(AuthError::Forbidden.into());
             }
             let decision = self
                 .authentication
@@ -282,7 +291,7 @@ impl ControlRuntime {
                 )
                 .await?;
             if !self.authentication.control_ready() || !decision.allowed {
-                return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
+                return Err(AuthError::Forbidden.into());
             }
             admission.release();
             Ok::<_, NGError>(decision.policy_revision)
@@ -362,7 +371,7 @@ impl ControlRuntime {
     async fn administer<T, U, Make, Work>(
         &self,
         input: RequestInput<T>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
+        principal: AuthenticatedPrincipal,
         scope: &'static str,
         make: Make,
     ) -> RequestInput<NGResult<U>>
@@ -370,34 +379,30 @@ impl ControlRuntime {
         T: Send + 'static,
         U: Send + 'static,
         Make: FnOnce(T, String, Arc<ControlCoordinator>, RequestInput<()>) -> Work + Send + 'static,
-        Work: std::future::Future<Output = NGResult<U>> + Send + 'static,
+        Work: Future<Output = NGResult<U>> + Send + 'static,
     {
         let authority = Arc::clone(&self.authentication);
         self.coordinator
             .owned_input(input, move |request, owner, context| async move {
                 if principal.bootstrap_required {
-                    return Err(
-                        ng_gateway_domain::error::auth::AuthError::PasswordChangeRequired.into(),
-                    );
+                    return Err(AuthError::PasswordChangeRequired.into());
                 }
                 let session = authority.session_lease(&principal).await?;
                 if session.cancellation.is_cancelled() {
-                    return Err(ng_gateway_domain::error::auth::AuthError::InvalidSession.into());
+                    return Err(AuthError::InvalidSession.into());
                 }
                 let decision = authority
                     .authorize(
                         principal.user_id,
                         principal.credential_generation,
                         &Permission::Any(vec![
-                            Permission::AnyRole(vec![
-                                ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into(),
-                            ]),
+                            Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
                             Permission::Scope(scope.into()),
                         ]),
                     )
                     .await?;
                 if !decision.allowed || !authority.control_ready() {
-                    return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
+                    return Err(AuthError::Forbidden.into());
                 }
                 context.check().map_err(|_| NGError::ServiceUnavailable)?;
                 let principal = context
@@ -415,8 +420,8 @@ impl ControlRuntime {
     pub(crate) async fn reconcile(
         &self,
         id: Uuid,
-        input: RequestInput<ng_gateway_domain::domain::control_request::ReconcileControlRequest>,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
+        input: RequestInput<ReconcileControlRequest>,
+        principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
         self.administer(
             input,
@@ -627,9 +632,7 @@ impl ControlRuntime {
             _ => false,
         };
         if !matches_principal {
-            return Err(NGError::Authentication(
-                ng_gateway_domain::error::auth::AuthError::Forbidden,
-            ));
+            return Err(NGError::Authentication(AuthError::Forbidden));
         }
         let admission = self.coordinator.admit()?;
         preflight.release();
@@ -680,9 +683,7 @@ impl ControlRuntime {
                     Permission::operation(EntityType::Point, Operation::Write, "point:write")
                 }
                 _ => Permission::Any(vec![
-                    Permission::AnyRole(vec![
-                        ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into()
-                    ]),
+                    Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
                     Permission::Resource {
                         resource: EntityType::Action.to_string(),
                         operation: Operation::DoAction.to_string(),
@@ -773,7 +774,7 @@ impl ControlRuntime {
                 NGError::ConfigurationConflict("The control driver registration was removed".into())
             })?;
         drop(record);
-        if *desired_artifact != channel.driver_artifact {
+        if *desired_artifact != *channel.registration.identity() {
             return Err(NGError::ConfigurationConflict(
                 "The active driver image differs from the verified registration".into(),
             ));
@@ -825,8 +826,8 @@ impl ControlRuntime {
         let limits = *self.coordinator.capacity();
         let binding_bytes = usize::try_from(limits.max_binding_bytes)?;
         let request = invocation.binding_request(device.config.as_ref());
-        let resolved: DriverResult<_> = (|| match &device.driver {
-            RuntimeDriver::Native(driver) => {
+        let resolved: DriverResult<_> = (|| match device.driver.backend() {
+            ComponentBackend::Native(driver) => {
                 let request = driver.control_request(request, &input_credit)?;
                 let binding = driver
                     .object
@@ -850,8 +851,7 @@ impl ControlRuntime {
                     .transfer(&input_credit)
                     .map_err(|_| DriverError::DataAdmission)
             }
-            #[cfg(test)]
-            RuntimeDriver::Linked(driver) => {
+            ComponentBackend::Fixture(driver) => {
                 driver.resolve_control_binding(route.authority_id, request)
             }
         })();
@@ -870,12 +870,11 @@ impl ControlRuntime {
             .await?
         {
             // Different driver address spaces cannot prove physical disjointness without an alias model.
-            binding.footprints =
-                vec![ng_gateway_models::control::binding::ControlFootprint::WholeAuthority];
+            binding.footprints = vec![ControlFootprint::WholeAuthority];
         }
         let target_snapshot = target_snapshot.enrich(
-            json_copy::Source::ResolutionMetadata {
-                artifact: &channel.driver_artifact,
+            Source::ResolutionMetadata {
+                artifact: channel.registration.identity(),
                 config_epoch: generation.config_epoch,
                 session_epoch: generation.session_epoch,
                 device_name: device.config.device_name(),
@@ -891,7 +890,7 @@ impl ControlRuntime {
             session: caller
                 .user
                 .as_ref()
-                .map(ng_gateway_domain::authentication::ControlRegistrationSession::try_from)
+                .map(ControlRegistrationSession::try_from)
                 .transpose()?,
             operation_id: Uuid::new_v4(),
             principal: caller.principal,
@@ -905,7 +904,7 @@ impl ControlRuntime {
             binding: binding.clone(),
             configuration_revision: channel.configuration_revision,
             deadline: Utc::now()
-                + chrono::Duration::from_std(remaining).map_err(|error| {
+                + ChronoDuration::from_std(remaining).map_err(|error| {
                     input_credit
                         .format(format_args!("{error}"))
                         .map(NGError::ConfigurationError)
@@ -1108,7 +1107,7 @@ impl ControlRuntime {
                     .map_err(|error| driver_error(error, receiving))?
                     .resolve(&ActionStorage(receiving))
                     .map_err(|error| driver_error(error, receiving))?;
-                let wire_slots = std::alloc::Layout::array::<NGValue>(logical.len())
+                let wire_slots = Layout::array::<NGValue>(logical.len())
                     .map_err(|_| NGError::DataAdmission)?
                     .size();
                 let _wire_credit = receiving
@@ -1145,10 +1144,9 @@ impl ControlRuntime {
                         })?;
                     wire_values.push(wire);
                 }
-                let evidence_slots =
-                    std::alloc::Layout::array::<ParameterSnapshot<'_>>(logical.len())
-                        .map_err(|_| NGError::DataAdmission)?
-                        .size();
+                let evidence_slots = Layout::array::<ParameterSnapshot<'_>>(logical.len())
+                    .map_err(|_| NGError::DataAdmission)?
+                    .size();
                 let _evidence_credit = receiving
                     .budget()
                     .reserve(evidence_slots)
@@ -1292,7 +1290,7 @@ impl ControlRuntime {
                     return Ok(None);
                 };
                 if channel.configuration_revision != operation.configuration_revision
-                    || channel.driver_artifact.checksum != expected_image
+                    || channel.registration.identity().checksum != expected_image
                 {
                     return Ok(None);
                 }
@@ -1380,9 +1378,7 @@ fn driver_error(error: DriverError, receiving: &DataLease) -> NGError {
     match error {
         DriverError::DataAdmission => NGError::DataAdmission,
         DriverError::WriteValue(error) => NGError::WireWriteValue(error),
-        DriverError::ControlAuthorityRevoked => {
-            ng_gateway_domain::error::auth::AuthError::Forbidden.into()
-        }
+        DriverError::ControlAuthorityRevoked => AuthError::Forbidden.into(),
         DriverError::ValidationError(message) | DriverError::ConfigurationError(message) => {
             NGError::ConfigurationError(message)
         }
@@ -1416,10 +1412,10 @@ impl RequestBytes {
 }
 
 impl Write for RequestBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             self.exhausted = true;
-            return Err(io::Error::other("Control request byte budget exceeded"));
+            return Err(IoError::other("Control request byte budget exceeded"));
         }
         let required = self.bytes.len() + bytes.len();
         if required > self.bytes.capacity() {
@@ -1428,13 +1424,13 @@ impl Write for RequestBytes {
                 .try_reserve_exact(capacity - self.bytes.len())
                 .map_err(|error| {
                     self.exhausted = true;
-                    io::Error::other(error)
+                    IoError::other(error)
                 })?;
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -1513,7 +1509,7 @@ impl ControlJsonBytes {
 }
 
 impl Write for ControlJsonBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         // Preserve the native writer's business-limit verdict before any new growth.
         if bytes.len() > self.writer.limit.saturating_sub(self.writer.bytes.len()) {
             return self.writer.write(bytes);
@@ -1524,18 +1520,18 @@ impl Write for ControlJsonBytes {
             // The previous buffer remains live until try_reserve_exact replaces it.
             if !self.backing.grow(replacement) {
                 self.admission_refused = true;
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
         }
         let result = self.writer.write(bytes);
         if !self.backing.shrink_to(self.writer.bytes.capacity()) {
             self.admission_refused = true;
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         result
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.writer.flush()
     }
 }
@@ -1562,9 +1558,9 @@ fn bounded_json(value: &impl Serialize, maximum: u64) -> NGResult<Value> {
 #[serde(rename_all = "camelCase")]
 struct ParameterSnapshot<'a> {
     key: &'a str,
-    logical_type: ng_gateway_models::value::data_type::DataType,
+    logical_type: DataType,
     logical_value: &'a NGValue,
-    wire_type: ng_gateway_models::value::data_type::DataType,
+    wire_type: DataType,
     wire_value: &'a NGValue,
 }
 #[derive(Serialize)]
@@ -1584,9 +1580,9 @@ struct PointSnapshot<'a> {
     point_key: &'a str,
     point_name: &'a str,
     device_name: &'a str,
-    value_type: ng_gateway_models::value::data_type::DataType,
+    value_type: DataType,
     requested_value: &'a NGValue,
-    wire_type: ng_gateway_models::value::data_type::DataType,
+    wire_type: DataType,
     wire_value: &'a NGValue,
 }
 
@@ -1594,7 +1590,7 @@ struct PointSnapshot<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ClientIntent<'a> {
-    expected_target: &'a ng_gateway_domain::domain::control_request::ControlTargetExpectation,
+    expected_target: &'a ControlTargetExpectation,
     request: &'a ControlRequest,
     timeout_ms: Option<u64>,
     expected_configuration_revision: Option<String>,
@@ -1650,9 +1646,9 @@ impl ControlRuntime {
         &self,
         id: Uuid,
         request: CancelControlRequest,
-        principal: ng_gateway_domain::authentication::AuthenticatedPrincipal,
+        principal: AuthenticatedPrincipal,
     ) -> NGResult<ControlOperation> {
-        let input = crate::request_input_fixture::input(&self.coordinator.original, || request)
+        let input = request_input_fixture::input(&self.coordinator.original, || request)
             .map_err(|_| NGError::ServiceUnavailable)?;
         self.cancel_operation(id, input, principal)
             .await
@@ -1664,7 +1660,9 @@ impl ControlRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::tests::Fixture;
+    use crate::{
+        auth::tests::Fixture as TestsFixture, control::tests::Fixture, request_input_fixture,
+    };
     use dashmap::DashMap;
     use ng_gateway_common::metrics::NGMetricsHub;
     use ng_gateway_domain::{
@@ -1672,11 +1670,12 @@ mod tests {
         settings::{ControlSettings, Southward},
     };
     use ng_gateway_models::control::phase::ControlSendPhase;
-    use ng_gateway_runtime::admission::ByteLease;
+    use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+    use ng_gateway_sdk::{engineering, revocation};
     use sea_orm::ConnectionTrait;
-    use std::error::Error;
+    use std::{error::Error, io::Result as StdResult};
     use tempfile::TempDir;
-    use tokio::sync::oneshot;
+    use tokio::{runtime::Handle, sync::oneshot};
 
     #[test]
     fn typed_binary_intent_keeps_its_projection_and_original_json_quota() -> NGResult<()> {
@@ -1756,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn request_writer_rejects_before_append_and_caps_growth() -> io::Result<()> {
+    fn request_writer_rejects_before_append_and_caps_growth() -> StdResult<()> {
         let mut writer = RequestBytes {
             bytes: Vec::new(),
             limit: 13,
@@ -1774,7 +1773,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_persisted_action_device() -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = TestsFixture::new().await?;
         let fixture = Fixture::with_database(
             ControlSettings::default(),
             TempDir::new()?,
@@ -1790,14 +1789,14 @@ mod tests {
         .await?;
 
         let metrics = Arc::new(NGMetricsHub::new()?);
-        let handle = tokio::runtime::Handle::current();
+        let handle = Handle::current();
         let southward = Arc::new(NGSouthwardManager::new(
             Default::default(),
             Arc::clone(&metrics),
             Arc::new(Southward::default()),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
-            auth.original_runtime.clone(),
+            Arc::new(revocation::Unavailable),
+            Arc::new(engineering::Unavailable),
+            auth.original_runtime.clone().into(),
             handle.clone(),
         )?);
         let northward = NGNorthwardManager::new(
@@ -1823,11 +1822,9 @@ mod tests {
             Arc::new(ChannelOperationGates::default()),
         );
         let request = |action_id| {
-            crate::request_input_fixture::input(&fixture.coordinator.original, || {
-                ControlRequest::Action {
-                    action_id,
-                    params: Value::Null,
-                }
+            request_input_fixture::input(&fixture.coordinator.original, || ControlRequest::Action {
+                action_id,
+                params: Value::Null,
             })
         };
         let present = request(41)?;
@@ -1862,28 +1859,28 @@ mod tests {
             Arc::new(DashMap::new()),
             Arc::clone(&metrics),
             Arc::new(Southward::default()),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            Arc::new(revocation::Unavailable),
+            Arc::new(engineering::Unavailable),
             {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
-            },
-            tokio::runtime::Handle::current(),
+            }
+            .into(),
+            Handle::current(),
         )?);
         let northward = NGNorthwardManager::new(
             Arc::new(DashMap::new()),
             metrics,
             Arc::clone(&southward),
             fixture.repository().app_extensions(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             Default::default(),
         )?;
-        let auth_fixture = crate::auth::tests::Fixture::new().await?;
+        let auth_fixture = TestsFixture::new().await?;
         let authority = Arc::clone(&auth_fixture.service);
         let runtime = ControlRuntime::new(
             authority,

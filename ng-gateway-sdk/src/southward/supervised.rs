@@ -21,7 +21,12 @@ use super::super::{
         state::ConnectionState,
     },
 };
+use crate::{
+    capability::{Context, Reply},
+    collection::{CollectionContext, CollectionOutcome},
+};
 use async_trait::async_trait;
+use bytes::Bytes;
 use downcast_rs::{impl_downcast, DowncastSync};
 use ng_gateway_models::{
     control::binding::{ControlBinding, PhysicalAuthorityId},
@@ -29,6 +34,7 @@ use ng_gateway_models::{
 };
 use std::{mem, sync::Arc};
 use tokio::sync::{watch, Mutex};
+use watch::Receiver;
 
 /// Data-plane handle contract for supervised southward drivers.
 ///
@@ -59,8 +65,8 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: crate::collection::CollectionContext,
-    ) -> DriverResult<crate::collection::CollectionOutcome>;
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome>;
 
     async fn execute_action(
         &self,
@@ -142,9 +148,9 @@ where
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: crate::capability::Context,
-    ) -> DriverResult<crate::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> DriverResult<Reply> {
         self.supervisor
             .invoke_driver_capability(capability_id, request, context)
             .await
@@ -213,8 +219,8 @@ where
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: crate::collection::CollectionContext,
-    ) -> DriverResult<crate::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let h = self
             .supervisor
             .load_handle_at_generation(context.identity().generation)
@@ -260,7 +266,7 @@ where
         h.write_point(device, point, value, context).await
     }
 
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.supervisor.subscribe_state()
     }
 }

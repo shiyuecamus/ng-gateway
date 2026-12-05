@@ -1,5 +1,6 @@
 //! Namespace declarations retain original concrete values without granting runtime identity.
 
+use coverage::{Limits as CoverageLimits, Position, Selection as CoverageSelection};
 use ng_proto_iec61850::{
     engineering::{
         namespace::{coverage, Limits, Origin, Resolution, Selection},
@@ -10,11 +11,11 @@ use ng_proto_iec61850::{
     mms::codec::{TypeComponent, TypeSpecification},
     scl::{Document, Limits as SclLimits},
 };
-use std::{borrow::Cow, env, error::Error, fs, process::Command};
+use std::{borrow::Cow, env, error::Error, fs, process::Command, ptr, str as std_str};
 
 /// Actual SCL syntax provides complete template and concrete instance declarations.
 fn source(override_value: &str, metadata: &str) -> Result<String, Box<dyn Error>> {
-    let source = std::str::from_utf8(include_bytes!("fixtures/scl/engineering.scd"))?
+    let source = std_str::from_utf8(include_bytes!("fixtures/scl/engineering.scd"))?
         .replace(r#"<DO name="Mod" type="ModeType"/>"#, r#"<DO name="Mod" type="ModeType"/><DO name="NamPlt" type="PlateType"/>"#)
         .replace(r#"<DO name="Ind" type="SpsType"/>"#, r#"<DO name="Ind" type="SpsType"/><DO name="NamPlt" type="PlateType"/>"#)
         .replace("<DOI name=\"Ind\"><DAI name=\"stVal\"><Val>true</Val></DAI></DOI>", &format!(r#"<DOI name="Ind"><DAI name="stVal"><Val>true</Val></DAI>{override_value}</DOI>"#))
@@ -77,13 +78,13 @@ fn complete_coverage_retains_templates_and_joint_overrides_without_expanding_arr
             },
         )?;
         let result = model.servers()[0].namespace_coverage(
-            coverage::Selection {
+            CoverageSelection {
                 domain: "PlantDomain",
                 logical_node: "GGIO1",
                 object: "Ind",
             },
             &[],
-            coverage::Limits::default(),
+            CoverageLimits::default(),
             &mut || Ok(()),
         )?;
         assert_eq!(result.entries().len(), 3);
@@ -93,10 +94,10 @@ fn complete_coverage_retains_templates_and_joint_overrides_without_expanding_arr
             Some(count)
         );
         assert!(matches!(result.entries()[1].position,
-            coverage::Position::Template { remaining_instances: Some(remaining) } if remaining == u64::from(count - 1)));
+            Position::Template { remaining_instances: Some(remaining) } if remaining == u64::from(count - 1)));
         let instance = &result.entries()[2];
         assert!(
-            matches!(instance.position, coverage::Position::Instance { path, bounds_known: true }
+            matches!(instance.position, Position::Instance { path, bounds_known: true }
             if path[1].indices == [0])
         );
         assert_eq!(
@@ -133,20 +134,20 @@ fn covered_scalar_and_array_defaults_remain_visible_without_false_active_instanc
     .replacen("<DAType", r#"<DOType id="ChildType" cdc="SPS"><DA name="dataNs" fc="EX" bType="VisString255"><Val>Default:2007B</Val></DA><DA name="cdcNs" fc="EX" bType="VisString255"><Val>CDC:2007A</Val></DA></DOType><DAType"#, 1);
     let model = compile_fixture(&xml, SclLimits::default())?;
     let result = model.servers()[0].namespace_coverage(
-        coverage::Selection {
+        CoverageSelection {
             domain: "PlantDomain",
             logical_node: "GGIO1",
             object: "Ind",
         },
         &[],
-        coverage::Limits::default(),
+        CoverageLimits::default(),
         &mut || Ok(()),
     )?;
     assert_eq!(result.entries().len(), 5);
     for template in &result.entries()[..2] {
         assert!(matches!(
             template.position,
-            coverage::Position::Template {
+            Position::Template {
                 remaining_instances: Some(0)
             }
         ));
@@ -184,7 +185,7 @@ fn complete_coverage_preserves_unknown_zero_bounds_and_the_joined_admission_enve
                 &format!(r#"<DOType id="SpsType" cdc="SPS"><SDO name="sub" type="ChildType" count="width"/><DA name="width" fc="CF" bType="INT32">{values}</DA>"#))
             .replacen("<DAType", r#"<DOType id="ChildType" cdc="SPS"><DA name="dataNs" fc="EX" bType="VisString255"><Val>Default:2007B</Val></DA></DOType><DAType"#, 1);
         let model = compile_fixture(&xml, SclLimits::default())?;
-        let query = || coverage::Selection {
+        let query = || CoverageSelection {
             domain: "PlantDomain",
             logical_node: "GGIO1",
             object: "Ind",
@@ -193,7 +194,7 @@ fn complete_coverage_preserves_unknown_zero_bounds_and_the_joined_admission_enve
         let result = model.servers()[0].namespace_coverage(
             query(),
             &[],
-            coverage::Limits::default(),
+            CoverageLimits::default(),
             &mut || {
                 calls += 1;
                 Ok(())
@@ -201,19 +202,19 @@ fn complete_coverage_preserves_unknown_zero_bounds_and_the_joined_admission_enve
         )?;
         assert_eq!(result.entries().len(), 2);
         assert!(matches!(result.entries()[1].position,
-            coverage::Position::Template { remaining_instances } if remaining_instances == remaining));
+            Position::Template { remaining_instances } if remaining_instances == remaining));
         for limits in [
-            coverage::Limits {
+            CoverageLimits {
                 max_work: result.work_used - 1,
-                ..coverage::Limits::default()
+                ..CoverageLimits::default()
             },
-            coverage::Limits {
+            CoverageLimits {
                 max_bytes: result.reserved_bytes - 1,
-                ..coverage::Limits::default()
+                ..CoverageLimits::default()
             },
-            coverage::Limits {
+            CoverageLimits {
                 max_depth: 2,
-                ..coverage::Limits::default()
+                ..CoverageLimits::default()
             },
         ] {
             assert!(matches!(
@@ -226,7 +227,7 @@ fn complete_coverage_preserves_unknown_zero_bounds_and_the_joined_admission_enve
             model.servers()[0].namespace_coverage(
                 query(),
                 &[],
-                coverage::Limits::default(),
+                CoverageLimits::default(),
                 &mut || {
                     now += 1;
                     if now == calls {
@@ -539,7 +540,7 @@ fn template_and_instance_namespace_values_retain_distinct_original_owners(
     assert!(matches!(result.cdc.origin, Some(Origin::Template(_))));
     assert_eq!(result.data.value_kind, Some(ValueKind::Configuration));
     assert_eq!(result.cdc.value_kind, Some(ValueKind::ReadOnly));
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         result.object,
         model.servers()[0].logical_devices[0]
             .node("GGIO1")
@@ -760,13 +761,13 @@ fn coincidentally_named_bdas_do_not_become_namespace_scopes() -> Result<(), Box<
         .replacen("<DAType", r#"<DAType id="PayloadType"><BDA name="dataNs" bType="VisString255"/><BDA name="cdcNs" bType="VisString255"/></DAType><DAType"#, 1);
     let model = compile_fixture(&xml, SclLimits::default())?;
     let result = model.servers()[0].namespace_coverage(
-        coverage::Selection {
+        CoverageSelection {
             domain: "PlantDomain",
             logical_node: "GGIO1",
             object: "Ind",
         },
         &[],
-        coverage::Limits::default(),
+        CoverageLimits::default(),
         &mut || Ok(()),
     )?;
     assert_eq!(result.entries().len(), 1);
@@ -782,25 +783,25 @@ fn a_zero_axis_is_empty_under_an_unresolved_parent_extent() -> Result<(), Box<dy
         .replacen("<DAType", r#"<DOType id="OuterType" cdc="SPS"><SDO name="inner" type="InnerType" count="width"/><DA name="width" fc="CF" bType="INT32"><Val>0</Val></DA></DOType><DOType id="InnerType" cdc="SPS"><DA name="dataNs" fc="EX" bType="VisString255"><Val>Default:2007B</Val></DA></DOType><DAType"#, 1);
     let model = compile_fixture(&xml, SclLimits::default())?;
     let result = model.servers()[0].namespace_coverage(
-        coverage::Selection {
+        CoverageSelection {
             domain: "PlantDomain",
             logical_node: "GGIO1",
             object: "Ind",
         },
         &[],
-        coverage::Limits::default(),
+        CoverageLimits::default(),
         &mut || Ok(()),
     )?;
     assert_eq!(result.entries().len(), 3);
     assert!(matches!(
         result.entries()[1].position,
-        coverage::Position::Template {
+        Position::Template {
             remaining_instances: None
         }
     ));
     assert!(matches!(
         result.entries()[2].position,
-        coverage::Position::Template {
+        Position::Template {
             remaining_instances: Some(0)
         }
     ));

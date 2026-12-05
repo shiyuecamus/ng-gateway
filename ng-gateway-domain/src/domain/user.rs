@@ -1,4 +1,4 @@
-use crate::{domain::role::SimpleRole, enums::common::Status};
+use crate::enums::common::Status;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindow;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -35,43 +35,6 @@ pub struct UserInfo {
     pub additional_info: Option<Json>,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-/// User information with roles
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UserInfoWithRoles {
-    pub must_change_password: bool,
-    pub id: i32,
-    pub username: String,
-    pub nickname: String,
-    pub avatar: Option<String>,
-    pub phone: Option<String>,
-    pub email: Option<String>,
-    pub status: Status,
-    pub additional_info: Option<Json>,
-    pub roles: Option<Vec<SimpleRole>>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
-}
-
-impl From<UserInfo> for UserInfoWithRoles {
-    fn from(user: UserInfo) -> Self {
-        Self {
-            must_change_password: false,
-            id: user.id,
-            username: user.username,
-            nickname: user.nickname,
-            avatar: user.avatar,
-            phone: user.phone,
-            email: user.email,
-            status: user.status,
-            additional_info: user.additional_info,
-            created_at: user.created_at,
-            updated_at: user.updated_at,
-            roles: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Validate)]

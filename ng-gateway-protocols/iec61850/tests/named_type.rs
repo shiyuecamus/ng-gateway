@@ -1,5 +1,6 @@
 //! Independent scoped named-type wire vectors and fail-closed type resolution.
 
+use codec::Limits;
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as DecodeLimits},
     ber::EncodeLimits,
@@ -8,7 +9,7 @@ use ng_proto_iec61850::{
         named::{Definition, OwnedCatalog, OwnedDefinition, Resolver},
     },
 };
-use std::{borrow::Cow, error::Error};
+use std::{borrow::Cow, error::Error, str as std_str};
 
 #[test]
 fn moved_decoded_text_still_consumes_the_retained_definition_byte_budget(
@@ -253,7 +254,7 @@ fn vector(name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
         .collect()
 }
 
@@ -263,7 +264,7 @@ fn independent_named_type_requests_retain_three_exact_name_scopes() -> Result<()
         let wire = vector(&format!("request_{scope}"))?;
         let Pdu::Request { invoke_id, service } = codec::decode(
             &wire,
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(DecodeLimits::default())?,
         )?
         else {
@@ -278,7 +279,7 @@ fn independent_named_type_requests_retain_three_exact_name_scopes() -> Result<()
         let encoded = codec::encode_request(
             invoke_id,
             &service,
-            codec::Limits::default(),
+            Limits::default(),
             EncodeLimits::default(),
             &mut DecodeBudget::new(DecodeLimits::default())?,
         )?;
@@ -294,7 +295,7 @@ fn independent_named_type_responses_preserve_aliases_and_direct_types() -> Resul
         let wire = vector(&format!("response_{scope}"))?;
         let Pdu::Response { invoke_id, service } = codec::decode(
             &wire,
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(DecodeLimits::default())?,
         )?
         else {
@@ -353,20 +354,20 @@ fn named_type_wire_rejects_missing_extra_or_wrapped_fields_and_enforces_identifi
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+            .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         assert!(codec::decode(
             &bytes,
-            codec::Limits::default(),
+            Limits::default(),
             &mut DecodeBudget::new(DecodeLimits::default())?
         )
         .is_err());
     }
     assert!(codec::decode(
         &vector("request_vmd")?,
-        codec::Limits {
+        Limits {
             max_identifier_bytes: 5,
-            ..codec::Limits::default()
+            ..Limits::default()
         },
         &mut DecodeBudget::new(DecodeLimits::default())?,
     )

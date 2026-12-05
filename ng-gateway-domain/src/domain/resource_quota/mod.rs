@@ -34,6 +34,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_with::{serde_as, DisplayFromStr};
+use std::fmt::Debug;
 use uuid::Uuid;
 
 pub mod app_configuration;
@@ -554,10 +555,10 @@ pub trait GlobalQuotaKey: Copy + Eq + Serialize + Send + Sync + 'static {
 
 /// A closed delta for a real family of quotas managed by the selected TOML.
 pub trait GlobalQuotaPatch:
-    Copy + Eq + std::fmt::Debug + Serialize + DeserializeOwned + Send + Sync + 'static
+    Copy + Eq + Debug + Serialize + DeserializeOwned + Send + Sync + 'static
 {
     /// One complete policy validated by startup and the original live owner.
-    type Values: Copy + Eq + std::fmt::Debug + Serialize + DeserializeOwned + Send + Sync;
+    type Values: Copy + Eq + Debug + Serialize + DeserializeOwned + Send + Sync;
     /// The exact set of editable TOML leaves.
     type Key: GlobalQuotaKey<Values = Self::Values>;
 

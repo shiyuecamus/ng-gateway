@@ -4,6 +4,7 @@
 //! Uses DashMap indexes and original-domain immutable subscription data.
 
 use arc_swap::ArcSwap;
+use broadcast::{Receiver, Sender};
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
 use ng_gateway_runtime::{
     admission::ByteBudget,
@@ -12,7 +13,7 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::northward::runtime_api::ScopeChange;
 use std::{
     cmp::Ordering,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::{Arc, LazyLock},
 };
 use tokio::sync::broadcast;
@@ -75,7 +76,7 @@ impl SubscriptionInfo {
         all_devices: bool,
         ids: Option<&[i32]>,
         priority: i16,
-    ) -> io::Result<Shared<Self>> {
+    ) -> StdResult<Shared<Self>> {
         let storage = PreparedShared::try_new(original)?;
         let values = if all_devices {
             &[][..]
@@ -133,7 +134,7 @@ pub struct SubscriptionRouter {
     app_subscriptions: Arc<DashMap<i32, Shared<SubscriptionInfo>>>,
 
     /// Bounded control-plane hint; lagged plugins rescan their scoped metadata.
-    scope_changes: broadcast::Sender<ScopeChange>,
+    scope_changes: Sender<ScopeChange>,
 }
 
 /// Iterator merging per-device and all-devices subscriptions without allocating.
@@ -220,7 +221,7 @@ impl SubscriptionRouter {
     }
 
     /// Subscribe before reading the initial scope; a lagged consumer rescans.
-    pub fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
+    pub fn subscribe_scope_changes(&self) -> Receiver<ScopeChange> {
         self.scope_changes.subscribe()
     }
 
@@ -248,9 +249,9 @@ impl SubscriptionRouter {
     ///
     /// This replaces the previous subscription for this app in the router.
     /// The subscription should already be persisted in the database.
-    pub fn update(&self, sub: Shared<SubscriptionInfo>) -> io::Result<()> {
+    pub fn update(&self, sub: Shared<SubscriptionInfo>) -> StdResult<()> {
         if !sub.original.is_same_domain(&self.original) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let app_id = sub.app_id;
         // Remove old subscriptions first
@@ -388,9 +389,10 @@ impl SubscriptionRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult};
 
     #[test]
-    fn scoped_metadata_revisions_follow_exact_app_membership() -> io::Result<()> {
+    fn scoped_metadata_revisions_follow_exact_app_membership() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let router = SubscriptionRouter::new(original.clone());
         let mut changes = router.subscribe_scope_changes();
@@ -432,7 +434,7 @@ mod tests {
 
     /// Real primary backing stays charged through management aliases after route removal.
     #[test]
-    fn persistent_primary_storage_retires_with_its_last_alias() -> io::Result<()> {
+    fn persistent_primary_storage_retires_with_its_last_alias() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let router = SubscriptionRouter::new(original.clone());
         let values = [7; 4096];
@@ -442,7 +444,7 @@ mod tests {
         router.update(prepared)?;
         let first = router
             .get_subscription_info(7)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::NotFound))?;
         let before = original.used_bytes();
         let last = first.clone();
         assert!(Shared::ptr_eq(&first, &last));
@@ -458,23 +460,23 @@ mod tests {
 
     /// Numeric quota equality cannot authorize a foreign persistent snapshot.
     #[test]
-    fn full_and_foreign_original_domains_cannot_replace_live_primary_data() -> io::Result<()> {
+    fn full_and_foreign_original_domains_cannot_replace_live_primary_data() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let foreign = ByteBudget::try_new(64 * 1024 * 1024)?;
         let router = SubscriptionRouter::new(original.clone());
         router.update(SubscriptionInfo::new(&original, 7, false, Some(&[3]), 1)?)?;
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         assert!(SubscriptionInfo::new(&original, 7, false, Some(&[9]), 2)
-            .is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory));
+            .is_err_and(|error| error.kind() == StdErrorKind::OutOfMemory));
         assert!(router.permits(7, 3));
         assert!(!router.permits(7, 9));
         drop(occupied);
         let snapshot = SubscriptionInfo::new(&foreign, 7, false, Some(&[9]), 2)?;
         assert!(router
             .update(snapshot)
-            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+            .is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
         assert!(router.permits(7, 3));
         router.clear();
         assert_eq!(original.used_bytes(), 24);

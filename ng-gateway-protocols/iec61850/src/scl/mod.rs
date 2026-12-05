@@ -18,7 +18,11 @@ pub mod error;
 pub mod schema;
 mod templates;
 
-use crate::{engineering::Model, xml};
+use crate::{
+    engineering::Model,
+    scl::compile::Compiler,
+    xml::{Dialect, Document as XmlDocument, Limits as XmlLimits, Node},
+};
 use error::{Error, SclNode};
 
 /// Published Part 6 format; this is not an ACSI/MMS device edition.
@@ -46,10 +50,10 @@ impl Profile {
     }
 }
 
-impl TryFrom<&xml::Node<'_>> for Profile {
+impl TryFrom<&Node<'_>> for Profile {
     type Error = Error;
 
-    fn try_from(root: &xml::Node<'_>) -> Result<Self, Self::Error> {
+    fn try_from(root: &Node<'_>) -> Result<Self, Self::Error> {
         let release = root
             .attribute("release")
             .map(|value| {
@@ -137,7 +141,7 @@ impl Limits {
     }
 }
 
-impl From<Limits> for crate::xml::Limits {
+impl From<Limits> for XmlLimits {
     /// Move only parser obligations across the XML/SCL semantic boundary.
     fn from(value: Limits) -> Self {
         Self {
@@ -158,7 +162,7 @@ impl From<Limits> for crate::xml::Limits {
 /// A bounded, namespace-aware document borrowing only its caller-owned asset.
 /// Its public API cannot mutate parsed XML after profile recognition.
 pub struct Document<'a> {
-    xml: xml::Document<'a>,
+    xml: XmlDocument<'a>,
     profile: Profile,
     limits: Limits,
 }
@@ -168,9 +172,9 @@ impl<'a> Document<'a> {
     /// Unknown schema versions are rejected; no newest-version fallback exists.
     pub fn parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
         limits.validate()?;
-        let xml = xml::Document::parse(
+        let xml = XmlDocument::parse(
             input,
-            xml::Dialect {
+            Dialect {
                 namespace: "http://www.iec.ch/61850/2003/SCL",
                 root: "SCL",
                 normalized_strings: &["Val", "EnumVal", "P"],
@@ -194,6 +198,6 @@ impl<'a> Document<'a> {
     /// Resolve templates and instance references into one immutable model.
     /// The complete document is checked before any model is returned.
     pub fn compile(&self) -> Result<Model, Error> {
-        compile::Compiler::new(&self.xml, self.profile, self.limits).compile()
+        Compiler::new(&self.xml, self.profile, self.limits).compile()
     }
 }

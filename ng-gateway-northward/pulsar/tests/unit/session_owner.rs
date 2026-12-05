@@ -1,17 +1,29 @@
 //! Isolated SDK supervisor/native peer; no Core, persistence, control or Host factory.
 use super::*;
 use crate::{
-    config::PulsarPluginConfig, connector::PulsarConnector, producer::ProducerCloseFailure,
+    attempt::PulsarAttempt,
+    config::PulsarPluginConfig,
+    connector::PulsarConnector,
+    handle::{OutboundPublish, PulsarHandle},
+    producer::ProducerCloseFailure,
     test_runtime::NoMetadataRuntime,
 };
+use ::chrono::Utc;
+use ::tokio_util::sync::CancellationToken as SyncCancellationToken;
+use ng_gateway_northward_codec::payload::UplinkPayloadConfig;
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     admission::ByteBudget as SdkBudget,
-    delivery::DeliveryRequest,
+    cancellation::Cancellation,
+    delivery::{DeliveryRequest, DeliveryTicket},
     error::NorthwardError,
+    installation::InstallationRoot,
     northward::{
-        model::DeviceConnectedData, supervised::NorthwardHandle, NorthwardData,
-        NorthwardInitContext,
+        envelope::northward::{NorthwardEnvelopePayloadRef, NorthwardEnvelopeRef},
+        model::{DeviceConnectedData, ServerRpcResponse},
+        supervised::NorthwardHandle,
+        types::TargetType,
+        NorthwardData, NorthwardEvent, NorthwardInitContext,
     },
     retry::RetryPolicy,
     supervision::{
@@ -21,7 +33,19 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase, Phase},
     },
 };
-use tokio::sync::mpsc;
+use proto::MessageMetadata;
+use pulsar::{error::ProducerError, Error as PulsarError, Payload};
+use std::{
+    env as std_env,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    path::Path,
+    time::Instant,
+};
+use tokio::{
+    sync::mpsc,
+    task::{self, JoinHandle},
+    time,
+};
 
 /// Construct the real Pulsar connector with explicitly absent host services.
 fn connector(address: String, budget: &SdkBudget) -> TestResult<PulsarConnector> {
@@ -33,16 +57,24 @@ fn connector(address: String, budget: &SdkBudget) -> TestResult<PulsarConnector>
     config.uplink.device_connected.topic =
         "persistent://public/default/session-owner-partition-3".into();
     let (events_tx, _events_rx) = mpsc::channel(1);
-    Ok(PulsarConnector::from_init(NorthwardInitContext {
-        allocation_budget: budget.clone(),
-        extension_store: Arc::new(NoMetadataRuntime),
-        app_id: 192,
-        app_name: "owned-native-fixture".into(),
-        config: Arc::new(config),
-        events_tx: events_tx.into(),
-        runtime: Arc::new(NoMetadataRuntime),
-        retry_policy: RetryPolicy::default(),
-        observer_factory: Arc::new(NoopObserverFactory),
+    Ok(PulsarConnector::from_init({
+        let allocation_budget = budget.clone();
+        NorthwardInitContext {
+            installation_root: InstallationRoot::new(
+                &std_env::current_dir().expect("test launch directory"),
+                &allocation_budget,
+            )
+            .expect("admitted test installation root"),
+            allocation_budget,
+            extension_store: Arc::new(NoMetadataRuntime),
+            app_id: 192,
+            app_name: "owned-native-fixture".into(),
+            config: Arc::new(config),
+            events_tx: events_tx.into(),
+            runtime: Arc::new(NoMetadataRuntime),
+            retry_policy: RetryPolicy::default(),
+            observer_factory: Arc::new(NoopObserverFactory),
+        }
     })?)
 }
 
@@ -75,7 +107,7 @@ async fn connector_stop_preserves_original_association_after_session_exit() -> T
         while connections.join_next().await.is_some() {}
         TestResult::Ok(())
     });
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = SdkBudget::try_new(2 * 1024 * 1024)?;
         let connector = connector(address, &original)?;
         let (supervisor, mut states) =
@@ -96,7 +128,7 @@ async fn connector_stop_preserves_original_association_after_session_exit() -> T
                     device_name: "device".into(),
                     device_type: "fixture".into(),
                 })).into(),
-                deadline: std::time::Instant::now() + Duration::from_secs(5),
+                deadline: Instant::now() + Duration::from_secs(5),
                 max_payload_bytes: 16384,
             })
             .await?;
@@ -120,7 +152,7 @@ async fn connector_stop_preserves_original_association_after_session_exit() -> T
             let cache = producer.as_ref().ok_or("attempt lost its native cache")?;
             assert_eq!(cache.producers.len(), 1);
             match &cache.close_failure {
-                Some(ProducerCloseFailure::Native(pulsar::Error::Producer(pulsar::error::ProducerError::UnconfirmedAssociation(origin)))) => *origin,
+                Some(ProducerCloseFailure::Native(PulsarError::Producer(ProducerError::UnconfirmedAssociation(origin)))) => *origin,
                 other => return Err(format!("missing typed original association: {other:?}").into()),
             }
         };
@@ -145,7 +177,7 @@ async fn connector_stop_preserves_original_association_after_session_exit() -> T
         let producer = attempt.producer.lock().await;
         let cache = producer.as_ref().ok_or("necessary cache was discarded")?;
         assert!(matches!(&cache.close_failure,
-            Some(ProducerCloseFailure::Native(pulsar::Error::Producer(pulsar::error::ProducerError::UnconfirmedAssociation(retained)))) if *retained == origin));
+            Some(ProducerCloseFailure::Native(PulsarError::Producer(ProducerError::UnconfirmedAssociation(retained)))) if *retained == origin));
         assert_eq!(cache.producers.len(), 1);
         let state = state.lock().map_err(|_| "peer state poisoned")?;
         assert_eq!((state.producer_names.len(), state.close_requests), before);
@@ -164,7 +196,7 @@ pub(super) fn spawn_pending_data_peer(
     address: String,
     state: Arc<Mutex<PeerState>>,
     cancel: CancellationToken,
-) -> tokio::task::JoinHandle<TestResult> {
+) -> JoinHandle<TestResult> {
     tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -178,10 +210,10 @@ pub(super) fn spawn_pending_data_peer(
                     if let Err(error) = done? {
                         // A client can retire its connection before a reply is written.
                         // Keep the listener available for the client's next attempt.
-                        let retired = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        let retired = error.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                             )
                         });
                         if !retired {
@@ -220,7 +252,7 @@ async fn start_and_publish(
                 device_type: "fixture".into(),
             }))
             .into(),
-            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(5),
             max_payload_bytes: 16384,
         })
         .await?
@@ -245,11 +277,11 @@ async fn cancelled_stop_observer_retains_pending_close_and_deadline_failure() ->
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = SdkBudget::try_new(2 * 1024 * 1024)?;
         let connector = connector(address, &original)?;
         let (_supervisor, stop) = start_and_publish(connector.clone()).await?;
-        assert!(tokio::time::timeout(Duration::from_millis(20), stop.stop())
+        assert!(time::timeout(Duration::from_millis(20), stop.stop())
             .await
             .is_err());
         loop {
@@ -261,7 +293,7 @@ async fn cancelled_stop_observer_retains_pending_close_and_deadline_failure() ->
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         let attempt = connector
             .attempt
@@ -317,7 +349,7 @@ async fn confirmed_session_close_allows_next_attempt_and_recovers_original_domai
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = SdkBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let connector = connector(address, &original)?;
@@ -368,14 +400,13 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
     config.uplink.device_connected.enabled = true;
     config.uplink.device_connected.topic = "fixed".into();
     config.uplink.device_connected.key = "device".into();
-    config.uplink.device_connected.payload =
-        ng_gateway_northward_codec::payload::UplinkPayloadConfig::MappedJson {
-            limits: Default::default(),
-            config: [("value".into(), "[".into())].into_iter().collect(),
-        };
+    config.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
+        limits: Default::default(),
+        config: [("value".into(), "[".into())].into_iter().collect(),
+    };
     let (tx, mut rx) = mpsc::channel(1);
-    let (_unused, completion) = ng_gateway_sdk::delivery::DeliveryTicket::pair(Default::default());
-    tx.try_send(crate::handle::OutboundPublish {
+    let (_unused, completion) = DeliveryTicket::pair(Default::default());
+    tx.try_send(OutboundPublish {
         topic: "already-queued".into(),
         msg: OutboundMessage {
             data_owner: None,
@@ -385,15 +416,15 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
             event_time: None,
         },
         completion,
-        deadline: std::time::Instant::now() + Duration::from_secs(5),
+        deadline: Instant::now() + Duration::from_secs(5),
     })?;
-    let handle = crate::handle::PulsarHandle::new(
+    let handle = PulsarHandle::new(
         Arc::new(config),
         194,
         "fixture".into(),
         Arc::new(NoMetadataRuntime),
         tx.clone(),
-        ng_gateway_sdk::cancellation::Cancellation::from(tokio_util::sync::CancellationToken::new()),
+        Cancellation::from(SyncCancellationToken::new()),
         ByteBudget::try_new(1024 * 1024)?,
     );
     let request = || DeliveryRequest {
@@ -404,7 +435,7 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
             device_type: "fixture".into(),
         }))
         .into(),
-        deadline: std::time::Instant::now() + Duration::from_secs(5),
+        deadline: Instant::now() + Duration::from_secs(5),
         max_payload_bytes: 16384,
     };
     assert!(
@@ -446,7 +477,7 @@ async fn cancelled_attempt_rejects_cpu_submission_before_native_work() -> TestRe
         cancel.clone(),
     );
     let result =
-        tokio::time::timeout(Duration::from_secs(15), async {
+        time::timeout(Duration::from_secs(15), async {
             let original = SdkBudget::try_new(2 * 1024 * 1024)?;
             let connector = connector(address, &original)?;
             let (supervisor, mut states) =
@@ -477,7 +508,7 @@ async fn cancelled_attempt_rejects_cpu_submission_before_native_work() -> TestRe
                         device_type: "fixture".into(),
                     }))
                     .into(),
-                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                    deadline: Instant::now() + Duration::from_secs(5),
                     max_payload_bytes: 16384,
                 })
                 .await;
@@ -511,7 +542,7 @@ async fn original_domain_refuses_encoded_backing_before_queue_and_recovers() -> 
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = SdkBudget::try_new(2 * 1024 * 1024)?;
         let connector = connector(address, &original)?;
         let (supervisor, mut states) =
@@ -532,7 +563,7 @@ async fn original_domain_refuses_encoded_backing_before_queue_and_recovers() -> 
                 device_type: "fixture".into(),
             }))
             .into(),
-            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(5),
             max_payload_bytes: 16384,
         };
         let pressure = original
@@ -586,11 +617,14 @@ async fn reject_declared_frame_before_body(declared: u32) -> TestResult {
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let root = original.used_bytes();
     let attempt =
-        crate::attempt::PulsarAttempt::new(&original, &config.connection, CancellationToken::new())
-            .await?;
-    let response = tokio::time::timeout(
+        PulsarAttempt::new(&original, &config.connection, CancellationToken::new()).await?;
+    let response = time::timeout(
         Duration::from_secs(1),
-        attempt.connect(&config.connection, &config.uplink.producer),
+        attempt.connect(
+            &config.connection,
+            &config.uplink.producer,
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        ),
     )
     .await;
     let cleanup = attempt.shutdown().await;
@@ -628,23 +662,19 @@ async fn downlink_does_not_reexpand_an_admitted_unpartitioned_topic() -> TestRes
 async fn verify_frozen_downlink(partitions: Option<u32>, expected_topics: &[&str]) -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = format!("pulsar://{}", listener.local_addr()?);
-    let event = ng_gateway_sdk::northward::NorthwardEvent::RpcResponseReceived(
-        ng_gateway_sdk::northward::model::ServerRpcResponse {
-            request_id: "partition-proof".into(),
-            target_type: ng_gateway_sdk::northward::types::TargetType::Gateway,
-            result: Some(serde_json::json!({"state": "ready"})),
-            error: None,
-            timestamp: chrono::Utc::now(),
-        },
-    );
-    let envelope = ng_gateway_sdk::northward::envelope::northward::NorthwardEnvelopeRef::boot(
-        ng_gateway_sdk::northward::envelope::northward::NorthwardEnvelopePayloadRef::Event(&event),
-    );
+    let event = NorthwardEvent::RpcResponseReceived(ServerRpcResponse {
+        request_id: "partition-proof".into(),
+        target_type: TargetType::Gateway,
+        result: Some(serde_json::json!({"state": "ready"})),
+        error: None,
+        timestamp: Utc::now(),
+    });
+    let envelope = NorthwardEnvelopeRef::boot(NorthwardEnvelopePayloadRef::Event(&event));
     let state = Arc::new(Mutex::new(PeerState {
         advertised_partitions: partitions,
         partitions_after_first_lookup: Some(2),
-        consumer_payloads: vec![pulsar::Payload {
-            metadata: proto::MessageMetadata {
+        consumer_payloads: vec![Payload {
+            metadata: MessageMetadata {
                 producer_name: "peer".into(),
                 sequence_id: 1,
                 publish_time: 0,
@@ -662,7 +692,7 @@ async fn verify_frozen_downlink(partitions: Option<u32>, expected_topics: &[&str
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = SdkBudget::try_new(8 * 1024 * 1024)?;
         let root = original.used_bytes();
         let config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
@@ -672,12 +702,12 @@ async fn verify_frozen_downlink(partitions: Option<u32>, expected_topics: &[&str
                     "topic": "persistent://public/default/partition-proof", "ackPolicy": "on_success"}}
         }))?;
         let (events_tx, mut events) = mpsc::channel(4);
-        let connector = PulsarConnector::from_init(NorthwardInitContext {
-            allocation_budget: original.clone(), extension_store: Arc::new(NoMetadataRuntime), app_id: 201,
+        let connector = PulsarConnector::from_init({ let allocation_budget=original.clone(); NorthwardInitContext { installation_root:InstallationRoot::new(&std_env::current_dir().expect("test launch directory"), &allocation_budget).expect("admitted test installation root"),
+            allocation_budget, extension_store: Arc::new(NoMetadataRuntime), app_id: 201,
             app_name: "partitioned-downlink-fixture".into(), config: Arc::new(config), events_tx: events_tx.into(),
             runtime: Arc::new(NoMetadataRuntime), retry_policy: RetryPolicy::default(),
             observer_factory: Arc::new(NoopObserverFactory),
-        })?;
+        } })?;
         let (supervisor, mut states) = SupervisorLoop::new_noop(connector, SupervisorParams::default(), None);
         let supervisor = Arc::new(supervisor);
         let stop = Arc::clone(&supervisor).start();
@@ -685,15 +715,15 @@ async fn verify_frozen_downlink(partitions: Option<u32>, expected_topics: &[&str
             if supervisor.load_handle().is_some() { break; }
             states.changed().await?;
         }
-        let received = tokio::time::timeout(Duration::from_secs(1), events.recv()).await;
-        let delivered = matches!(received.map(|event| event.map(|ingress| ingress.into_parts().0)), Ok(Some(ng_gateway_sdk::northward::NorthwardEvent::RpcResponseReceived(ref value))) if value.request_id=="partition-proof");
+        let received = time::timeout(Duration::from_secs(1), events.recv()).await;
+        let delivered = matches!(received.map(|event| event.map(|ingress| ingress.into_parts().0)), Ok(Some(NorthwardEvent::RpcResponseReceived(ref value))) if value.request_id=="partition-proof");
         let acked = if delivered {
-            tokio::time::timeout(Duration::from_secs(1), async {
+            time::timeout(Duration::from_secs(1), async {
                 loop {
                     if state.lock().map_err(|_| "peer poisoned")?.consumer_acks != 0 {
                         return TestResult::Ok(());
                     }
-                    tokio::task::yield_now().await;
+                    task::yield_now().await;
                 }
             }).await.is_ok_and(|result| result.is_ok())
         } else {
@@ -747,7 +777,7 @@ async fn discovery_limits_refuse_before_subscribe_and_ready() -> TestResult {
             Arc::clone(&state),
             cancel.clone(),
         );
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let result = time::timeout(Duration::from_secs(10), async {
             let original = SdkBudget::try_new(8 * 1024 * 1024)?;
             let root = original.used_bytes();
             let config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
@@ -758,12 +788,12 @@ async fn discovery_limits_refuse_before_subscribe_and_ready() -> TestResult {
                     "commandReceived": {"enabled": alias, "topic": "persistent://public/default/partition-proof-partition-0"}}
             }))?;
             let (events_tx, _events) = mpsc::channel(1);
-            let connector = PulsarConnector::from_init(NorthwardInitContext {
-                allocation_budget: original.clone(), extension_store: Arc::new(NoMetadataRuntime), app_id: 201,
+            let connector = PulsarConnector::from_init({ let allocation_budget=original.clone(); NorthwardInitContext { installation_root:InstallationRoot::new(&std_env::current_dir().expect("test launch directory"), &allocation_budget).expect("admitted test installation root"),
+                allocation_budget, extension_store: Arc::new(NoMetadataRuntime), app_id: 201,
                 app_name: "bounded-discovery-fixture".into(), config: Arc::new(config), events_tx: events_tx.into(),
                 runtime: Arc::new(NoMetadataRuntime), retry_policy: RetryPolicy::default(),
                 observer_factory: Arc::new(NoopObserverFactory),
-            })?;
+            } })?;
             let (supervisor, mut states) = SupervisorLoop::new_noop(connector, SupervisorParams::default(), None);
             let supervisor = Arc::new(supervisor);
             let stop = Arc::clone(&supervisor).start();
@@ -791,12 +821,12 @@ async fn discovery_limits_refuse_before_subscribe_and_ready() -> TestResult {
         let peer_result = peer.await?;
         result??;
         if let Err(error) = peer_result {
-            let expected = error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            let expected = error.downcast_ref::<IoError>().is_some_and(|error| {
                 matches!(
                     error.kind(),
-                    std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::UnexpectedEof
+                    StdErrorKind::BrokenPipe
+                        | StdErrorKind::ConnectionReset
+                        | StdErrorKind::UnexpectedEof
                 )
             });
             if !expected {
@@ -827,7 +857,7 @@ async fn stopping_sdk_init_joins_original_subscription_rollback() -> TestResult 
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = SdkBudget::try_new(8 * 1024 * 1024)?;
         let root = original.used_bytes();
         let config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
@@ -836,16 +866,24 @@ async fn stopping_sdk_init_joins_original_subscription_rollback() -> TestResult 
                 "receiverQueueSize": 4, "rpcResponseReceived": {"enabled": true, "topic": topic}}
         }))?;
         let (events_tx, _events) = mpsc::channel(1);
-        let connector = PulsarConnector::from_init(NorthwardInitContext {
-            allocation_budget: original.clone(),
-            extension_store: Arc::new(NoMetadataRuntime),
-            app_id: 205,
-            app_name: "init-rollback-fixture".into(),
-            config: Arc::new(config),
-            events_tx: events_tx.into(),
-            runtime: Arc::new(NoMetadataRuntime),
-            retry_policy: RetryPolicy::default(),
-            observer_factory: Arc::new(NoopObserverFactory),
+        let connector = PulsarConnector::from_init({
+            let allocation_budget = original.clone();
+            NorthwardInitContext {
+                installation_root: InstallationRoot::new(
+                    &std_env::current_dir().expect("test launch directory"),
+                    &allocation_budget,
+                )
+                .expect("admitted test installation root"),
+                allocation_budget,
+                extension_store: Arc::new(NoMetadataRuntime),
+                app_id: 205,
+                app_name: "init-rollback-fixture".into(),
+                config: Arc::new(config),
+                events_tx: events_tx.into(),
+                runtime: Arc::new(NoMetadataRuntime),
+                retry_policy: RetryPolicy::default(),
+                observer_factory: Arc::new(NoopObserverFactory),
+            }
         })?;
         let (supervisor, _states) =
             SupervisorLoop::new_noop(connector.clone(), SupervisorParams::default(), None);
@@ -860,7 +898,7 @@ async fn stopping_sdk_init_joins_original_subscription_rollback() -> TestResult 
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         let published = supervisor.load_handle().is_some();
         let failed = stop.stop().await.is_err();

@@ -1,18 +1,20 @@
 //! Immutable engineering catalog plus bounded poll admission for one live owner.
 use crate::{
     co_owner::CoIntent,
-    config::{config_error, PathStep, ReportKind, ReportMember, RootReference},
+    config::{config_error, PathStep, ReportKind, ReportMember, ReportPoint, RootReference},
     model::{ControlPoint, Device, MmsChannel, ParameterPoint, Point},
+    query_owner::Job as QueryOwnerJob,
     session::VerifiedControl,
 };
 use arc_swap::ArcSwapOption;
+use mpsc::Sender as MpscSender;
 use ng_gateway_models::{
     control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     value::NGValue,
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{output::CollectionOutput, CollectionOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
@@ -24,14 +26,20 @@ use ng_gateway_sdk::{
         CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
 };
+use oneshot::Sender;
 
 use ng_proto_iec61850::mms::report::{binding::Binding, Limits as ReportLimits};
 use std::{
+    alloc::Layout,
     collections::{BTreeMap, HashMap, HashSet},
+    mem, ptr,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Complete immutable point, root, control and RCB engineering for one MMS association.
@@ -106,8 +114,8 @@ impl ReportFieldEngineering {
         let base = self
             .path
             .capacity()
-            .checked_mul(std::mem::size_of::<PathStep>())
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>()))
+            .checked_mul(mem::size_of::<PathStep>())
+            .and_then(|bytes| bytes.checked_add(mem::size_of::<Self>()))
             .ok_or_else(|| config_error("report field projection byte charge overflow"))?;
         self.path
             .iter()
@@ -155,7 +163,7 @@ impl MmsCatalog {
                 )));
             }
             charge(
-                std::mem::size_of::<Device>()
+                mem::size_of::<Device>()
                     + device.name.len()
                     + device.kind.len()
                     + device.logical_device.len()
@@ -214,8 +222,8 @@ impl MmsCatalog {
                         .flatten()
                         .flat_map(|path| path.iter())
                         .map(|step| {
-                            std::mem::size_of::<PathStep>()
-                                + std::mem::size_of::<usize>()
+                            mem::size_of::<PathStep>()
+                                + mem::size_of::<usize>()
                                 + match step {
                                     PathStep::Component(name) => name.len(),
                                     PathStep::Index(_) => 0,
@@ -223,7 +231,7 @@ impl MmsCatalog {
                         })
                         .sum::<usize>();
                         charge(
-                            std::mem::size_of::<Point>()
+                            mem::size_of::<Point>()
                                 + point.name.len()
                                 + point.key.len()
                                 + point.unit.as_deref().map_or(0, str::len)
@@ -279,7 +287,7 @@ impl MmsCatalog {
                                 ));
                             }
                             charge(
-                                std::mem::size_of::<ParameterPoint>()
+                                mem::size_of::<ParameterPoint>()
                                     + point.name.len()
                                     + point.key.len()
                                     + point.unit.as_deref().map_or(0, str::len)
@@ -327,7 +335,7 @@ impl MmsCatalog {
                                 ));
                             }
                             charge(
-                                std::mem::size_of::<ControlPoint>()
+                                mem::size_of::<ControlPoint>()
                                     + point.name.len()
                                     + point.key.len()
                                     + point.unit.as_deref().map_or(0, str::len)
@@ -354,7 +362,7 @@ impl MmsCatalog {
             charge(
                 points
                     .len()
-                    .checked_mul(std::mem::size_of::<usize>() + 24)
+                    .checked_mul(mem::size_of::<usize>() + 24)
                     .ok_or_else(|| config_error("report point-source byte charge overflow"))?,
             )?;
             for (source_index, source) in channel.config.report_sources.iter().enumerate() {
@@ -377,14 +385,14 @@ impl MmsCatalog {
                     source
                         .members
                         .capacity()
-                        .checked_mul(std::mem::size_of::<crate::config::ReportMember>())
+                        .checked_mul(mem::size_of::<ReportMember>())
                         .ok_or_else(|| config_error("report member descriptor charge overflow"))?,
                 )?;
                 charge(
                     source
                         .points
                         .capacity()
-                        .checked_mul(std::mem::size_of::<crate::config::ReportPoint>())
+                        .checked_mul(mem::size_of::<ReportPoint>())
                         .ok_or_else(|| config_error("report point descriptor charge overflow"))?,
                 )?;
                 let mut names = Vec::new();
@@ -407,7 +415,7 @@ impl MmsCatalog {
                         member
                             .selection
                             .capacity()
-                            .checked_mul(std::mem::size_of::<PathStep>())
+                            .checked_mul(mem::size_of::<PathStep>())
                             .ok_or_else(|| {
                                 config_error("report selector allocation charge overflow")
                             })?,
@@ -473,7 +481,7 @@ impl MmsCatalog {
                     if let Some(field) = &time {
                         charge(field.retained_bytes()?)?;
                     }
-                    charge(std::mem::size_of::<ReportPointEngineering>())?;
+                    charge(mem::size_of::<ReportPointEngineering>())?;
                     point_bindings.push(ReportPointEngineering {
                         point_index,
                         value,
@@ -496,7 +504,7 @@ impl MmsCatalog {
                     .map_err(|cause| config_error(format!("RCB binding is invalid: {cause}")))?,
                 );
                 charge(binding.retained_bytes())?;
-                charge(std::mem::size_of::<ReportEngineering>())?;
+                charge(mem::size_of::<ReportEngineering>())?;
                 reports.push(ReportEngineering {
                     source_index,
                     binding,
@@ -567,24 +575,24 @@ pub(crate) struct Job {
     /// Actual SDK projection storage stays in the queued/running owner.
     pub output: CollectionOutput,
     pub indices: Arc<[usize]>,
-    pub context: ng_gateway_sdk::collection::CollectionContext,
+    pub context: CollectionContext,
     pub deadline: Instant,
-    pub reply: oneshot::Sender<DriverResult<CollectionOutcome>>,
+    pub reply: Sender<DriverResult<CollectionOutcome>>,
 }
 pub(crate) struct ControlJob {
     pub point: Arc<dyn RuntimePoint>,
     pub value: NGValue,
     pub context: ControlContext,
-    pub reply: oneshot::Sender<DriverResult<ControlOutcome>>,
+    pub reply: Sender<DriverResult<ControlOutcome>>,
     pub payload_quota: OwnedSemaphorePermit,
     pub count_quota: OwnedSemaphorePermit,
 }
 pub(crate) struct Live {
     pub generation: IngressGeneration,
     pub calling_window: u16,
-    pub tx: mpsc::Sender<Job>,
-    pub control_tx: mpsc::Sender<ControlJob>,
-    pub query_tx: mpsc::Sender<crate::query_owner::Job>,
+    pub tx: MpscSender<Job>,
+    pub control_tx: MpscSender<ControlJob>,
+    pub query_tx: MpscSender<QueryOwnerJob>,
     pub query_count: Arc<Semaphore>,
     pub query_bytes: Arc<Semaphore>,
     pub controls: Arc<BTreeMap<i32, VerifiedControl>>,
@@ -641,8 +649,8 @@ impl MmsHandle {
             .parameters
             .get(&point.id)
             .ok_or_else(|| config_error("IEC parameter point is not enabled"))?;
-        if !std::ptr::eq(registered_device.as_ref(), device)
-            || !std::ptr::eq(registered_point.as_ref(), point)
+        if !ptr::eq(registered_device.as_ref(), device)
+            || !ptr::eq(registered_point.as_ref(), point)
             || device.channel_id != self.channel.id
             || point.device_id != device.id
             || point.root.domain != device.logical_device
@@ -686,8 +694,8 @@ impl MmsHandle {
             .controls
             .get(&point.id)
             .ok_or_else(|| config_error("IEC control point is not enabled"))?;
-        if !std::ptr::eq(registered_device.as_ref(), device)
-            || !std::ptr::eq(registered_point.as_ref(), point)
+        if !ptr::eq(registered_device.as_ref(), device)
+            || !ptr::eq(registered_point.as_ref(), point)
             || device.channel_id != self.channel.id
             || point.device_id != device.id
             || point.object.domain() != device.logical_device.as_ref()
@@ -751,8 +759,8 @@ impl SouthwardHandle for MmsHandle {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         if self.channel.collection_type == CollectionType::Report {
             return Err(config_error(
                 "report channels cannot start a polling collection",
@@ -851,9 +859,9 @@ impl SouthwardHandle for MmsHandle {
         }
         context.remaining()?;
         let payload_bytes = match value {
-            NGValue::String(text) => std::alloc::Layout::new::<[usize; 2]>()
+            NGValue::String(text) => Layout::new::<[usize; 2]>()
                 .extend(
-                    std::alloc::Layout::array::<u8>(text.len())
+                    Layout::array::<u8>(text.len())
                         .map_err(|_| config_error("IEC parameter string layout overflow"))?,
                 )
                 .map(|(layout, _)| layout.pad_to_align().size())
@@ -863,7 +871,7 @@ impl SouthwardHandle for MmsHandle {
                 .ok_or_else(|| config_error("IEC parameter binary owner layout overflow"))?,
             _ => 0,
         };
-        let charge = std::mem::size_of::<ControlJob>()
+        let charge = mem::size_of::<ControlJob>()
             .checked_add(payload_bytes)
             .ok_or_else(|| config_error("IEC parameter queue byte charge overflow"))?;
         let permits = u32::try_from(charge)
@@ -889,7 +897,7 @@ impl SouthwardHandle for MmsHandle {
         tokio::select! {
             biased;
             _ = cancelled.cancelled() => return Err(DriverError::ServiceUnavailable),
-            result = tokio::time::timeout_at(deadline.into(), live.control_tx.send(job)) => {
+            result = time::timeout_at(deadline.into(), live.control_tx.send(job)) => {
                 result.map_err(|_| DriverError::Timeout(Duration::ZERO))?
                     .map_err(|_| DriverError::ServiceUnavailable)?;
             }
@@ -897,7 +905,7 @@ impl SouthwardHandle for MmsHandle {
         tokio::select! {
             biased;
             _ = cancelled.cancelled() => Err(DriverError::ServiceUnavailable),
-            result = tokio::time::timeout_at(deadline.into(), receive) => {
+            result = time::timeout_at(deadline.into(), receive) => {
                 result.map_err(|_| DriverError::Timeout(Duration::ZERO))?
                     .map_err(|_| DriverError::ServiceUnavailable)?
             }

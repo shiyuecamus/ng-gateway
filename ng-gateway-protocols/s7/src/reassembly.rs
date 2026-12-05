@@ -2,7 +2,10 @@
 
 use crate::{error::Error, pdu::Pdu};
 use bytes::Bytes;
-use std::time::{Duration, Instant};
+use std::{
+    mem,
+    time::{Duration, Instant},
+};
 
 /// A negotiated application PDU can span multiple complete RFC1006 packets.
 /// Only EOT ends it; additional fragments cannot extend the original deadline.
@@ -132,7 +135,7 @@ impl Assembly {
         Pdu::try_from(self.pending.as_slice())?;
         self.fragments = 0;
         self.deadline = None;
-        Ok(Some(Bytes::from(std::mem::take(&mut self.pending))))
+        Ok(Some(Bytes::from(mem::take(&mut self.pending))))
     }
 
     /// The caller schedules this exact original assembly deadline.

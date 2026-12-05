@@ -5,11 +5,17 @@ use super::{
     provision::ProvisionCredentials,
     tls_transport::{PreparedTransport, TransportPurpose},
 };
+use crate::config::ConnectionConfig;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
-use rumqttc::{AsyncClient, EventLoop, MqttOptions};
+use rumqttc::{AsyncClient, ConnectionError, EventLoop, MqttOptions, SessionStore};
 use sha2::{Digest, Sha256};
-use std::{io, sync::Arc};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    sync::Arc,
+};
+
+pub(super) const MAX_READY_PUBLISHES: usize = 8;
 
 /// Create MQTT client with credentials
 ///
@@ -32,7 +38,7 @@ pub(super) fn connect_mqtt_client(
     transport: &Arc<PreparedTransport>,
 ) -> NorthwardResult<(AsyncClient, EventLoop)> {
     config.validate()?;
-    if let super::config::ConnectionConfig::Provision {
+    if let ConnectionConfig::Provision {
         provision_method, ..
     } = &config.connection
     {
@@ -43,7 +49,7 @@ pub(super) fn connect_mqtt_client(
     client_id
         .try_reserve_exact(identity.as_ref().len())
         .map_err(|_| NorthwardError::MemoryAdmission {
-            kind: std::io::ErrorKind::OutOfMemory,
+            kind: StdErrorKind::OutOfMemory,
         })?;
     client_id.push_str(identity.as_ref());
     let mut mqtt_options = MqttOptions::new(client_id, (config.host(), config.port()));
@@ -67,7 +73,7 @@ pub(super) fn connect_mqtt_client(
     digest.update(transport.fingerprint);
     mqtt_options.set_session_store_scope(STANDARD_NO_PAD.encode(digest.finalize()));
     let protocol = Arc::clone(&identity.protocol);
-    let native_store: Arc<dyn rumqttc::SessionStore> = protocol;
+    let native_store: Arc<dyn SessionStore> = protocol;
     mqtt_options.set_session_store_arc(native_store);
 
     transport
@@ -86,6 +92,9 @@ pub(super) fn connect_mqtt_client(
         .map_err(|error| NorthwardError::ConfigurationError {
             message: error.to_string(),
         })?;
+    // A persistent checkpoint conservatively marks accepted publishes for replay before a feed can write.
+    mqtt_options
+        .set_max_request_batch(usize::from(limits.native_inflight).min(MAX_READY_PUBLISHES));
     // Incoming uses Remaining Length; outgoing checks the full serialized packet.
     // Two topic-length bytes, optional packet id and the complete fixed header fit this bound.
     let outgoing_packet_bytes = config.communication.outgoing_packet_bytes()?;
@@ -105,29 +114,29 @@ pub(super) fn connect_mqtt_client(
 
 /// Hash borrowed configuration without constructing or logging a credentials JSON tree.
 pub(crate) struct ScopeDigest<'a>(pub(crate) &'a mut Sha256);
-impl io::Write for ScopeDigest<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl Write for ScopeDigest<'_> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.0.update(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 
-pub(crate) fn poll_error(error: rumqttc::ConnectionError) -> NorthwardError {
-    if matches!(&error, rumqttc::ConnectionError::SessionRestore(_)) {
+pub(crate) fn poll_error(error: ConnectionError) -> NorthwardError {
+    if matches!(&error, ConnectionError::SessionRestore(_)) {
         return NorthwardError::ConfigurationError {message:"persistent MQTT checkpoint is incompatible with current native options; explicit clean-session reset required".into()};
     }
-    if let rumqttc::ConnectionError::SessionStore(source) = &error {
-        if let Some(source) = source.downcast_ref::<std::io::Error>() {
+    if let ConnectionError::SessionStore(source) = &error {
+        if let Some(source) = source.downcast_ref::<IoError>() {
             match source.kind() {
-                std::io::ErrorKind::OutOfMemory => {
+                StdErrorKind::OutOfMemory => {
                     return NorthwardError::MemoryAdmission {
                         kind: source.kind(),
                     }
                 }
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidData => {
+                StdErrorKind::PermissionDenied | StdErrorKind::InvalidData => {
                     return NorthwardError::ConfigurationError {
                         message: source.to_string(),
                     }

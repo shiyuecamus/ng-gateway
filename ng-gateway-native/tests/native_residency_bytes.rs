@@ -1,19 +1,24 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use ng_gateway_domain::domain::native_artifact::{NativeImageError, NativeImageLimits};
+use ng_gateway_domain::{
+    domain::native_artifact::{NativeImageError, NativeImageLimits},
+    lifecycle::installation::RuntimePaths,
+};
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use ng_gateway_sdk::{
     ffi::abi::NG_PLUGIN_SOUTHWARD,
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
 };
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
-use std::fs;
+use std::{error::Error as StdError, fs};
+use tempfile::NamedTempFile;
 
 #[tokio::test]
 async fn image_and_total_byte_limits_reject_before_mapping_and_duplicates_do_not_charge_again(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let first = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -21,6 +26,7 @@ async fn image_and_total_byte_limits_reject_before_mapping_and_duplicates_do_not
     )?;
     let second = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         "pre-boot",
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -37,9 +43,10 @@ async fn image_and_total_byte_limits_reject_before_mapping_and_duplicates_do_not
             max_concurrent_loads: 1,
         },
         &native_budget::original(),
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
-    let mut too_large = tempfile::NamedTempFile::new()?;
+    let mut too_large = NamedTempFile::new()?;
     too_large.as_file_mut().set_len(max_image + 1)?;
     assert!(matches!(
         images.with_image(too_large.path(), None, Ok).await,

@@ -2,19 +2,48 @@
 
 use super::ProducerCache;
 use crate::{
-    config::{PulsarCompression, PulsarProducerConfig},
+    attempt::PulsarAttempt,
+    config::{PulsarCompression, PulsarPluginConfig, PulsarProducerConfig, SubscriptionLimits},
     executor::PulsarExecutor,
     handle::OutboundMessage,
+    payload::EncodedPayload,
+    producer::peer_tests::session_owner_tests as peer_tests_session_owner_tests,
+    subscription::DownlinkSubscription,
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
+use ng_gateway_northward_codec::downlink::{DownlinkKind, DownlinkRouteTable, EventDownlink};
+use ng_gateway_plugin_runtime::budget;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::BackingOwner};
+use ng_gateway_sdk::{
+    admission::ByteBudget as AdmissionByteBudget, delivery::DeliveryError, error::NorthwardError,
+    northward::event_ingress::NorthwardEventSender,
+};
 use prost::Message;
+use proto::{
+    command_lookup_topic_response::LookupType as CommandLookupTopicResponseLookupType,
+    command_partitioned_topic_metadata_response::LookupType, CommandCloseConsumer,
+    CommandCloseProducer, CommandConnected, CommandError, CommandLookupTopicResponse,
+    CommandMessage, CommandPartitionedTopicMetadataResponse, CommandPong, CommandProducerSuccess,
+    CommandReachedEndOfTopic, CommandSendError, CommandSendReceipt, CommandSuccess,
+    CompressionType, MessageIdData, MessageMetadata, ServerError,
+};
 use pulsar::{
+    compression::Compression,
+    consumer::ExactConsumerBuild,
+    error::{ConnectionError, ConsumerError, ProducerError, ServiceDiscoveryError},
+    message::{self as pulsar_message, Message as MessageMessage},
+    producer::Message as ProducerMessage,
     proto::{self, base_command::Type, BaseCommand},
-    Pulsar, TokioExecutor,
+    ConsumerMessageLimits, ConsumerOptions, Error as PulsarError, Payload, ProducerOptions, Pulsar,
+    RequestLimits, TokioExecutor,
 };
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
+    io::{ErrorKind as StdErrorKind, Write},
+    mem,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -24,9 +53,11 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    task::JoinSet,
+    sync::{mpsc, Notify},
+    task::{self as tokio_task, JoinHandle, JoinSet},
+    time,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{codec::Encoder, sync::CancellationToken};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -37,7 +68,7 @@ struct PeerState {
     advertised_partitions: Option<u32>,
     partitions_after_first_lookup: Option<u32>,
     subscribed_topics: Vec<String>,
-    consumer_payloads: Vec<pulsar::Payload>,
+    consumer_payloads: Vec<Payload>,
     consumer_flows: Vec<u32>,
     consumer_acks: usize,
     consumer_subscriptions: usize,
@@ -48,7 +79,7 @@ struct PeerState {
     release_subscribe_replies_on_lookup: bool,
     late_subscribe_replies: usize,
     reject_subscribe_topic: Option<String>,
-    consumer_close_release: Option<Arc<tokio::sync::Notify>>,
+    consumer_close_release: Option<Arc<Notify>>,
     consumer_transport_loss_on_flow: bool,
     consumer_broker_close_on_flow: bool,
     consumer_end_on_flow: bool,
@@ -90,7 +121,7 @@ async fn read_command(stream: &mut TcpStream) -> TestResult<Option<BaseCommand>>
         Err(error)
             if matches!(
                 error.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
             ) =>
         {
             return Ok(None)
@@ -134,7 +165,7 @@ async fn serve_connection(
                     .and_then(|connect| connect.proxy_to_broker_url.clone());
                 (
                     state.declared_connect_remaining,
-                    std::mem::take(&mut state.hold_next_connect),
+                    mem::take(&mut state.hold_next_connect),
                 )
             };
             if hold {
@@ -148,7 +179,7 @@ async fn serve_connection(
         }
         let disconnect_after_response = if Type::try_from(command.r#type)? == Type::Send {
             let mut state = state.lock().map_err(|_| "peer state poisoned")?;
-            let disconnect = std::mem::take(&mut state.disconnect_after_receipt);
+            let disconnect = mem::take(&mut state.disconnect_after_receipt);
             if disconnect {
                 state.pending_handshake_interruptions = state.interrupt_handshakes_after_receipt;
             }
@@ -179,9 +210,9 @@ async fn serve_connection(
                 if denied {
                     BaseCommand {
                         r#type: Type::Error as i32,
-                        error: Some(proto::CommandError {
+                        error: Some(CommandError {
                             request_id: 0,
-                            error: proto::ServerError::AuthenticationError as i32,
+                            error: ServerError::AuthenticationError as i32,
                             message: "close recovery authentication denied".into(),
                         }),
                         ..Default::default()
@@ -189,7 +220,7 @@ async fn serve_connection(
                 } else {
                     BaseCommand {
                         r#type: Type::Connected as i32,
-                        connected: Some(proto::CommandConnected {
+                        connected: Some(CommandConnected {
                             server_version: "metadata-race-peer".into(),
                             protocol_version: Some(21),
                             max_message_size: Some(65536),
@@ -215,7 +246,16 @@ async fn serve_connection(
                         state.partitions_after_first_lookup.unwrap_or(64)
                     }
                 };
-                BaseCommand { r#type: Type::PartitionedMetadataResponse as i32, partition_metadata_response: Some(proto::CommandPartitionedTopicMetadataResponse { request_id: request.request_id, partitions: Some(partitions), response: Some(proto::command_partitioned_topic_metadata_response::LookupType::Success as i32), ..Default::default() }), ..Default::default() }
+                BaseCommand {
+                    r#type: Type::PartitionedMetadataResponse as i32,
+                    partition_metadata_response: Some(CommandPartitionedTopicMetadataResponse {
+                        request_id: request.request_id,
+                        partitions: Some(partitions),
+                        response: Some(LookupType::Success as i32),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
             }
             Type::Lookup => {
                 let request = command.lookup_topic.ok_or("missing lookup command")?;
@@ -232,8 +272,8 @@ async fn serve_connection(
                         })
                         .cloned()
                         .unwrap_or_else(|| address.clone());
-                    let late = if std::mem::take(&mut state.release_subscribe_replies_on_lookup) {
-                        std::mem::take(&mut state.held_subscribe_requests)
+                    let late = if mem::take(&mut state.release_subscribe_replies_on_lookup) {
+                        mem::take(&mut state.held_subscribe_requests)
                     } else {
                         Vec::new()
                     };
@@ -243,7 +283,7 @@ async fn serve_connection(
                     let response = if index % 2 == 0 {
                         BaseCommand {
                             r#type: Type::Success as i32,
-                            success: Some(proto::CommandSuccess {
+                            success: Some(CommandSuccess {
                                 request_id,
                                 ..Default::default()
                             }),
@@ -252,9 +292,9 @@ async fn serve_connection(
                     } else {
                         BaseCommand {
                             r#type: Type::Error as i32,
-                            error: Some(proto::CommandError {
+                            error: Some(CommandError {
                                 request_id,
-                                error: proto::ServerError::MetadataError as i32,
+                                error: ServerError::MetadataError as i32,
                                 message: "late retired subscription reply".repeat(16),
                             }),
                             ..Default::default()
@@ -268,12 +308,10 @@ async fn serve_connection(
                 }
                 BaseCommand {
                     r#type: Type::LookupResponse as i32,
-                    lookup_topic_response: Some(proto::CommandLookupTopicResponse {
+                    lookup_topic_response: Some(CommandLookupTopicResponse {
                         request_id: request.request_id,
                         broker_service_url: Some(lookup_address),
-                        response: Some(
-                            proto::command_lookup_topic_response::LookupType::Connect as i32,
-                        ),
+                        response: Some(CommandLookupTopicResponseLookupType::Connect as i32),
                         authoritative: Some(true),
                         proxy_through_service_url: Some(proxy),
                         ..Default::default()
@@ -304,7 +342,7 @@ async fn serve_connection(
                 };
                 BaseCommand {
                     r#type: Type::ProducerSuccess as i32,
-                    producer_success: Some(proto::CommandProducerSuccess {
+                    producer_success: Some(CommandProducerSuccess {
                         request_id: request.request_id,
                         producer_name: name,
                         producer_ready: Some(true),
@@ -319,17 +357,17 @@ async fn serve_connection(
                 let request = command.send.ok_or("missing send command")?;
                 let persistence_error = {
                     let mut state = state.lock().map_err(|_| "peer state poisoned")?;
-                    std::mem::take(&mut state.persistence_error_before_receipt)
+                    mem::take(&mut state.persistence_error_before_receipt)
                 };
                 if persistence_error {
                     write_command(
                         &mut stream,
                         BaseCommand {
                             r#type: Type::SendError as i32,
-                            send_error: Some(proto::CommandSendError {
+                            send_error: Some(CommandSendError {
                                 producer_id: request.producer_id,
                                 sequence_id: request.sequence_id,
-                                error: proto::ServerError::PersistenceError as i32,
+                                error: ServerError::PersistenceError as i32,
                                 message: "fixture persistence error requires recovery, not closure"
                                     .into(),
                             }),
@@ -342,7 +380,7 @@ async fn serve_connection(
                 }
                 let explicit_close = {
                     let mut state = state.lock().map_err(|_| "peer state poisoned")?;
-                    let yes = std::mem::take(&mut state.close_before_first_receipt);
+                    let yes = mem::take(&mut state.close_before_first_receipt);
                     if yes {
                         state
                             .explicit_broker_closures
@@ -355,7 +393,7 @@ async fn serve_connection(
                         &mut stream,
                         BaseCommand {
                             r#type: Type::CloseProducer as i32,
-                            close_producer: Some(proto::CommandCloseProducer {
+                            close_producer: Some(CommandCloseProducer {
                                 producer_id: request.producer_id,
                                 request_id: 99,
                             }),
@@ -376,7 +414,7 @@ async fn serve_connection(
                 }
                 BaseCommand {
                     r#type: Type::SendReceipt as i32,
-                    send_receipt: Some(proto::CommandSendReceipt {
+                    send_receipt: Some(CommandSendReceipt {
                         producer_id: request.producer_id,
                         sequence_id: request.sequence_id,
                         ..Default::default()
@@ -396,7 +434,7 @@ async fn serve_connection(
                 }
                 BaseCommand {
                     r#type: Type::Success as i32,
-                    success: Some(proto::CommandSuccess {
+                    success: Some(CommandSuccess {
                         request_id: request.request_id,
                         ..Default::default()
                     }),
@@ -431,9 +469,9 @@ async fn serve_connection(
                         &mut stream,
                         BaseCommand {
                             r#type: Type::Error as i32,
-                            error: Some(proto::CommandError {
+                            error: Some(CommandError {
                                 request_id: request.request_id,
-                                error: proto::ServerError::AuthorizationError as i32,
+                                error: ServerError::AuthorizationError as i32,
                                 message: "fixture denies the second subscription".into(),
                             }),
                             ..Default::default()
@@ -444,7 +482,7 @@ async fn serve_connection(
                 }
                 BaseCommand {
                     r#type: Type::Success as i32,
-                    success: Some(proto::CommandSuccess {
+                    success: Some(CommandSuccess {
                         request_id: request.request_id,
                         ..Default::default()
                     }),
@@ -457,10 +495,10 @@ async fn serve_connection(
                     let mut state = state.lock().map_err(|_| "peer poisoned")?;
                     state.consumer_flows.push(flow.message_permits);
                     (
-                        std::mem::take(&mut state.consumer_transport_loss_on_flow),
-                        std::mem::take(&mut state.consumer_broker_close_on_flow),
-                        std::mem::take(&mut state.consumer_end_on_flow),
-                        std::mem::take(&mut state.consumer_payloads),
+                        mem::take(&mut state.consumer_transport_loss_on_flow),
+                        mem::take(&mut state.consumer_broker_close_on_flow),
+                        mem::take(&mut state.consumer_end_on_flow),
+                        mem::take(&mut state.consumer_payloads),
                     )
                 };
                 if transport_loss {
@@ -472,7 +510,7 @@ async fn serve_connection(
                         &mut stream,
                         BaseCommand {
                             r#type: Type::CloseConsumer as i32,
-                            close_consumer: Some(proto::CommandCloseConsumer {
+                            close_consumer: Some(CommandCloseConsumer {
                                 consumer_id: flow.consumer_id,
                                 request_id: u64::MAX,
                             }),
@@ -486,7 +524,7 @@ async fn serve_connection(
                         &mut stream,
                         BaseCommand {
                             r#type: Type::ReachedEndOfTopic as i32,
-                            reached_end_of_topic: Some(proto::CommandReachedEndOfTopic {
+                            reached_end_of_topic: Some(CommandReachedEndOfTopic {
                                 consumer_id: flow.consumer_id,
                             }),
                             ..Default::default()
@@ -495,12 +533,12 @@ async fn serve_connection(
                     .await?;
                 }
                 for (index, payload) in payloads.into_iter().enumerate() {
-                    let message = pulsar::message::Message {
+                    let message = MessageMessage {
                         command: BaseCommand {
                             r#type: Type::Message as i32,
-                            message: Some(proto::CommandMessage {
+                            message: Some(CommandMessage {
                                 consumer_id: flow.consumer_id,
-                                message_id: proto::MessageIdData {
+                                message_id: MessageIdData {
                                     ledger_id: 1,
                                     entry_id: index as u64,
                                     ..Default::default()
@@ -511,12 +549,8 @@ async fn serve_connection(
                         },
                         payload: Some(payload),
                     };
-                    let mut wire = bytes::BytesMut::new();
-                    tokio_util::codec::Encoder::encode(
-                        &mut pulsar::message::Codec,
-                        message,
-                        &mut wire,
-                    )?;
+                    let mut wire = BytesMut::new();
+                    Encoder::encode(&mut pulsar_message::Codec, message, &mut wire)?;
                     stream.write_all(&wire).await?;
                 }
                 continue;
@@ -543,9 +577,9 @@ async fn serve_connection(
                         &mut stream,
                         BaseCommand {
                             r#type: Type::Error as i32,
-                            error: Some(proto::CommandError {
+                            error: Some(CommandError {
                                 request_id: request.request_id,
-                                error: proto::ServerError::MetadataError as i32,
+                                error: ServerError::MetadataError as i32,
                                 message: "fixture refuses association retirement".into(),
                             }),
                             ..Default::default()
@@ -556,7 +590,7 @@ async fn serve_connection(
                 }
                 BaseCommand {
                     r#type: Type::Success as i32,
-                    success: Some(proto::CommandSuccess {
+                    success: Some(CommandSuccess {
                         request_id: request.request_id,
                         ..Default::default()
                     }),
@@ -565,7 +599,7 @@ async fn serve_connection(
             }
             Type::Ping => BaseCommand {
                 r#type: Type::Pong as i32,
-                pong: Some(proto::CommandPong {}),
+                pong: Some(CommandPong {}),
                 ..Default::default()
             },
             kind => return Err(format!("unexpected peer command {kind:?}").into()),
@@ -583,9 +617,9 @@ async fn serve_connection(
                     Err(error)
                         if matches!(
                             error.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::UnexpectedEof
+                            StdErrorKind::ConnectionReset
+                                | StdErrorKind::BrokenPipe
+                                | StdErrorKind::UnexpectedEof
                         ) =>
                     {
                         return Ok(())
@@ -634,7 +668,7 @@ async fn verify_close_after_transport_loss(scenario: CloseScenario) -> TestResul
         while connections.join_next().await.is_some() {}
         TestResult::Ok(())
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(address, TokioExecutor).build().await?;
         let mut cache = ProducerCache::new(
             client,
@@ -656,28 +690,28 @@ async fn verify_close_after_transport_loss(scenario: CloseScenario) -> TestResul
         if matches!(scenario, CloseScenario::MissingAck | CloseScenario::WrongIdentity | CloseScenario::AuthenticationDenied) {
             let error = cache.close().await;
             if matches!(scenario, CloseScenario::WrongIdentity) {
-                assert!(matches!(error, Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { reason }) if reason.contains("changed the producer identity")));
+                assert!(matches!(error, Err(NorthwardError::ShutdownIncomplete { reason }) if reason.contains("changed the producer identity")));
             } else if matches!(scenario, CloseScenario::AuthenticationDenied) {
-                assert!(matches!(error, Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { reason }) if reason.contains("AuthenticationError")));
+                assert!(matches!(error, Err(NorthwardError::ShutdownIncomplete { reason }) if reason.contains("AuthenticationError")));
                 let state = state.lock().map_err(|_| "peer state poisoned")?;
                 assert_eq!(state.authentication_rejections, 1);
             } else {
                 assert!(matches!(
                     error,
-                    Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { .. })
+                    Err(NorthwardError::ShutdownIncomplete { .. })
                 ));
             }
             assert_eq!(cache.producers.len(), 1);
             assert!(matches!(
                 cache.send(topic.into(), message()).await,
-                Err(ng_gateway_sdk::delivery::DeliveryError::Disconnected)
+                Err(DeliveryError::Disconnected)
             ));
         } else {
             let error=cache.close().await;
-            assert!(matches!(error,Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete {reason}) if reason.contains("association remains unconfirmed")));
+            assert!(matches!(error,Err(NorthwardError::ShutdownIncomplete {reason}) if reason.contains("association remains unconfirmed")));
             assert_eq!(cache.producers.len(),1);
             let repeated=cache.close().await;
-            assert!(matches!(repeated,Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete {..})));
+            assert!(matches!(repeated,Err(NorthwardError::ShutdownIncomplete {..})));
             let state = state.lock().map_err(|_| "peer state poisoned")?;
             assert_eq!(state.producer_names.len(), 2);
             assert_eq!(state.producer_names[0], state.producer_names[1]);
@@ -760,7 +794,7 @@ async fn verify_metadata_race(topic: &str, expected_metadata_requests: usize) ->
         while connections.join_next().await.is_some() {}
         TestResult::Ok(())
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(address, TokioExecutor).build().await?;
         let mut cache = ProducerCache::new(
             client,
@@ -859,7 +893,7 @@ async fn new_broker_close_ack_never_retires_original_association() -> TestResult
             TestResult::Ok(())
         });
     }
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(first_url, TokioExecutor).build().await?;
         let mut cache = ProducerCache::new(
             client,
@@ -913,17 +947,11 @@ async fn new_broker_close_ack_never_retires_original_association() -> TestResult
         "only the replacement endpoint acknowledged close"
     );
     assert!(
-        matches!(
-            closed,
-            Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { .. })
-        ),
+        matches!(closed, Err(NorthwardError::ShutdownIncomplete { .. })),
         "replacement association ACK incorrectly completed the original close: {closed:?}"
     );
     assert!(
-        matches!(
-            repeated,
-            Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { .. })
-        ),
+        matches!(repeated, Err(NorthwardError::ShutdownIncomplete { .. })),
         "a repeated close must not forget the unresolved original association"
     );
     assert_eq!(
@@ -963,7 +991,7 @@ async fn verify_explicit_closure_path(
         while connections.join_next().await.is_some() {}
         TestResult::Ok(())
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(address, TokioExecutor).build().await?;
         let mut cache = ProducerCache::new(
             client,
@@ -989,7 +1017,7 @@ async fn verify_explicit_closure_path(
         if retry_missing_ack {
             assert!(matches!(
                 cache.close().await,
-                Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { .. })
+                Err(NorthwardError::ShutdownIncomplete { .. })
             ));
             assert_eq!(cache.producers.len(), 1);
             state.lock().map_err(|_| "peer state poisoned")?.hold_close = false;
@@ -1052,7 +1080,7 @@ async fn persistence_retry_signal_never_becomes_original_close_confirmation() ->
         while connections.join_next().await.is_some() {}
         TestResult::Ok(())
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(address, TokioExecutor).build().await?;
         let mut cache = ProducerCache::new(
             client,
@@ -1086,15 +1114,15 @@ async fn persistence_retry_signal_never_becomes_original_close_confirmation() ->
     assert!(
         matches!(
             delivery,
-            Err(pulsar::Error::Producer(
-                pulsar::error::ProducerError::UnconfirmedAssociation(_)
+            Err(PulsarError::Producer(
+                ProducerError::UnconfirmedAssociation(_)
             ))
         ),
         "persistence retry entered a fresh generation without original closure: {delivery:?}"
     );
     assert!(matches!(
         closed,
-        Err(ng_gateway_sdk::error::NorthwardError::ShutdownIncomplete { .. })
+        Err(NorthwardError::ShutdownIncomplete { .. })
     ));
     assert_eq!(retained, 1);
     let state = state.lock().map_err(|_| "peer state poisoned")?;
@@ -1134,7 +1162,7 @@ async fn native_executor_closes_and_joins_real_peer_tasks_in_original_domain() -
         }
         TestResult::Ok(())
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(address, work.clone()).build().await?;
         work.check()?;
         let mut cache = ProducerCache::new(client, PulsarProducerConfig::default())?;
@@ -1180,10 +1208,10 @@ mod session_owner_tests;
 /// Pending sends retain the current backing with or without producer compression.
 #[tokio::test]
 async fn pending_native_data_retains_original_capacity_after_receipt_observer_drop() -> TestResult {
-    struct Retired(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct Retired(Arc<AtomicBool>);
     impl Drop for Retired {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.0.store(true, Ordering::SeqCst);
         }
     }
     let cases = [
@@ -1204,13 +1232,13 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
             ..PeerState::default()
         }));
         let cancel = CancellationToken::new();
-        let peer = super::peer_tests::session_owner_tests::spawn_pending_data_peer(
+        let peer = peer_tests_session_owner_tests::spawn_pending_data_peer(
             listener,
             address.clone(),
             Arc::clone(&state),
             cancel.clone(),
         );
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let result = time::timeout(Duration::from_secs(10), async {
             let original = ByteBudget::try_new(2 * 1024 * 1024)?;
             let root = original.used_bytes();
             let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -1218,16 +1246,15 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
             let mut cache = ProducerCache::new(client, config)?;
             let before = original.used_bytes();
             let connections = state.lock().map_err(|_| "peer poisoned")?.connect_requests;
-            let mut encoded = crate::payload::EncodedPayload::new(&original, 1024)?;
+            let mut encoded = EncodedPayload::new(&original, 1024)?;
             let source_capacity = original.used_bytes() - before;
-            std::io::Write::write_all(&mut encoded, b"state")?;
-            let (payload, source_owner): (Vec<u8>, bytes::Bytes) = encoded.into();
-            let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let owner =
-                bytes::Bytes::from_owner(ng_gateway_runtime::allocation::BackingOwner::new(
-                    source_owner,
-                    Retired(Arc::clone(&retired)),
-                ));
+            Write::write_all(&mut encoded, b"state")?;
+            let (payload, source_owner): (Vec<u8>, Bytes) = encoded.into();
+            let retired = Arc::new(AtomicBool::new(false));
+            let owner = Bytes::from_owner(BackingOwner::new(
+                source_owner,
+                Retired(Arc::clone(&retired)),
+            ));
             let receipt = cache
                 .send(
                     "persistent://public/default/pending-owner-partition-3".into(),
@@ -1244,13 +1271,13 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
                 if state.lock().map_err(|_| "peer poisoned")?.send_requests > 0 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio_task::yield_now().await;
             }
             drop(receipt);
             for _ in 0..8 {
-                tokio::task::yield_now().await;
+                tokio_task::yield_now().await;
             }
-            let source_retired = retired.load(std::sync::atomic::Ordering::SeqCst);
+            let source_retired = retired.load(Ordering::SeqCst);
             let pending_capacity = original
                 .used_bytes()
                 .checked_sub(before)
@@ -1261,7 +1288,7 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
             work.shutdown().await?;
             drop(cache);
             drop(work);
-            assert!(retired.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(retired.load(Ordering::SeqCst));
             assert_eq!(original.used_bytes(), root);
             TestResult::Ok((
                 source_retired,
@@ -1301,10 +1328,10 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
 #[tokio::test]
 async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_connection() -> TestResult
 {
-    struct Retired(Arc<std::sync::atomic::AtomicBool>);
+    struct Retired(Arc<AtomicBool>);
     impl Drop for Retired {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.0.store(true, Ordering::SeqCst);
         }
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1317,7 +1344,7 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -1326,18 +1353,15 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
             .build()
             .await?;
         let config = PulsarProducerConfig {
-            compression: crate::config::PulsarCompression::None,
+            compression: PulsarCompression::None,
             ..Default::default()
         };
         let mut cache = ProducerCache::new(client, config)?;
-        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut encoded = crate::payload::EncodedPayload::new(&original, 2048)?;
-        std::io::Write::write_all(&mut encoded, &[1u8; 2048])?;
-        let (payload, owner): (Vec<u8>, bytes::Bytes) = encoded.into();
-        let owner = bytes::Bytes::from_owner(ng_gateway_runtime::allocation::BackingOwner::new(
-            owner,
-            Retired(Arc::clone(&retired)),
-        ));
+        let retired = Arc::new(AtomicBool::new(false));
+        let mut encoded = EncodedPayload::new(&original, 2048)?;
+        Write::write_all(&mut encoded, &[1u8; 2048])?;
+        let (payload, owner): (Vec<u8>, Bytes) = encoded.into();
+        let owner = Bytes::from_owner(BackingOwner::new(owner, Retired(Arc::clone(&retired))));
         let topic = "persistent://public/default/frame-refusal-partition-3";
         let rejected = cache
             .send(
@@ -1351,15 +1375,12 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
                 },
             )
             .await;
-        assert!(matches!(
-            rejected,
-            Err(ng_gateway_sdk::delivery::DeliveryError::PayloadRejected(_))
-        ));
-        assert!(retired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(rejected, Err(DeliveryError::PayloadRejected(_))));
+        assert!(retired.load(Ordering::SeqCst));
         assert_eq!(state.lock().map_err(|_| "peer poisoned")?.send_requests, 0);
-        let mut encoded = crate::payload::EncodedPayload::new(&original, 64)?;
-        std::io::Write::write_all(&mut encoded, b"state")?;
-        let (payload, owner): (Vec<u8>, bytes::Bytes) = encoded.into();
+        let mut encoded = EncodedPayload::new(&original, 64)?;
+        Write::write_all(&mut encoded, b"state")?;
+        let (payload, owner): (Vec<u8>, Bytes) = encoded.into();
         cache
             .send(
                 topic.into(),
@@ -1400,12 +1421,12 @@ async fn native_consumer_expansion_refuses_without_ack_and_recovers_same_subscri
     let address = format!("pulsar://{}", listener.local_addr()?);
     let state = Arc::new(Mutex::new(PeerState {
         consumer_payloads: vec![
-            pulsar::Payload {
-                metadata: proto::MessageMetadata {
+            Payload {
+                metadata: MessageMetadata {
                     producer_name: "peer".into(),
                     sequence_id: 1,
                     publish_time: 0,
-                    compression: Some(proto::CompressionType::Zlib as i32),
+                    compression: Some(CompressionType::Zlib as i32),
                     uncompressed_size: Some(16384),
                     ..Default::default()
                 },
@@ -1415,8 +1436,8 @@ async fn native_consumer_expansion_refuses_without_ack_and_recovers_same_subscri
                 ],
                 data_owner: None,
             },
-            pulsar::Payload {
-                metadata: proto::MessageMetadata {
+            Payload {
+                metadata: MessageMetadata {
                     producer_name: "peer".into(),
                     sequence_id: 2,
                     publish_time: 0,
@@ -1426,12 +1447,12 @@ async fn native_consumer_expansion_refuses_without_ack_and_recovers_same_subscri
                 data: Vec::new(),
                 data_owner: None,
             },
-            pulsar::Payload {
-                metadata: proto::MessageMetadata {
+            Payload {
+                metadata: MessageMetadata {
                     producer_name: "peer".into(),
                     sequence_id: 3,
                     publish_time: 0,
-                    compression: Some(proto::CompressionType::Snappy as i32),
+                    compression: Some(CompressionType::Snappy as i32),
                     uncompressed_size: Some(5),
                     ..Default::default()
                 },
@@ -1448,28 +1469,28 @@ async fn native_consumer_expansion_refuses_without_ack_and_recovers_same_subscri
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let client = Pulsar::builder(address, work.clone()).with_max_frame_bytes(65536).build().await?;
-        let limits = pulsar::ConsumerMessageLimits::new(1024, 2, 8 * 1024 * 1024)?;
+        let limits = ConsumerMessageLimits::new(1024, 2, 8 * 1024 * 1024)?;
         let mut consumer = client.consumer().with_topic("persistent://public/default/decode-limits-partition-3")
             .with_subscription("bounded-native-subscription")
             .with_batch_size(4)
-            .with_options(pulsar::ConsumerOptions::default().with_receiver_queue_size(4).with_message_limits(limits))
+            .with_options(ConsumerOptions::default().with_receiver_queue_size(4).with_message_limits(limits))
             .build::<Vec<u8>>().await?;
         for _ in 0..2 {
-            let outcome = futures_util::StreamExt::next(&mut consumer).await.ok_or("consumer ended before refusal")?;
-            assert!(matches!(outcome, Err(pulsar::Error::Consumer(pulsar::error::ConsumerError::Io(ref error))) if error.kind()==std::io::ErrorKind::InvalidData));
+            let outcome = StreamExt::next(&mut consumer).await.ok_or("consumer ended before refusal")?;
+            assert!(matches!(outcome, Err(PulsarError::Consumer(ConsumerError::Io(ref error))) if error.kind()==StdErrorKind::InvalidData));
         }
         assert_eq!(state.lock().map_err(|_| "peer poisoned")?.consumer_acks, 0);
-        let good = futures_util::StreamExt::next(&mut consumer).await.ok_or("consumer ended before recovery")??;
+        let good = StreamExt::next(&mut consumer).await.ok_or("consumer ended before recovery")??;
         assert_eq!(good.payload.data, b"state");
         consumer.ack(&good).await?;
         loop {
             if state.lock().map_err(|_| "peer poisoned")?.consumer_acks == 1 { break; }
-            tokio::task::yield_now().await;
+            tokio_task::yield_now().await;
         }
         {
             let state = state.lock().map_err(|_| "peer poisoned")?;
@@ -1506,15 +1527,15 @@ async fn pending_request_capacity_survives_observer_drop_and_control_close_recov
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = time::timeout(Duration::from_secs(15), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
-        let config: crate::config::PulsarPluginConfig = serde_json::from_value(serde_json::json!({
+        let config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": address, "maxDataRequests": 1, "maxControlRequests": 1, "maxControlMessages": 4},
             "downlink": {"enabled": false}
         }))?;
-        let attempt = crate::attempt::PulsarAttempt::new(&original, &config.connection, CancellationToken::new()).await?;
-        let client = attempt.connect(&config.connection, &config.uplink.producer).await?;
+        let attempt = PulsarAttempt::new(&original, &config.connection, CancellationToken::new()).await?;
+        let client = attempt.connect(&config.connection, &config.uplink.producer, Path::new(env!("CARGO_MANIFEST_DIR"))).await?;
         let mut owner = attempt.producer.lock().await;
         let cache = owner.as_mut().ok_or("missing actual cache")?;
         let message = || OutboundMessage { payload: b"state".to_vec(), partition_key: Some("device".into()),
@@ -1523,11 +1544,11 @@ async fn pending_request_capacity_survives_observer_drop_and_control_close_recov
         let receipt = cache.send(topic.into(), message()).await?;
         loop {
             if state.lock().map_err(|_| "peer poisoned")?.send_requests == 1 { break; }
-            tokio::task::yield_now().await;
+            tokio_task::yield_now().await;
         }
         drop(receipt);
         let second = cache.send(topic.into(), message()).await;
-        let refused = matches!(&second, Err(ng_gateway_sdk::delivery::DeliveryError::Transient(reason)) if reason.contains("SlowDown"));
+        let refused = matches!(&second, Err(DeliveryError::Transient(reason)) if reason.contains("SlowDown"));
         drop(second);
         cache.close().await?;
         drop(owner);
@@ -1556,8 +1577,8 @@ async fn consumer_close_progresses_under_receive_backpressure_without_ack() -> T
     let address = format!("pulsar://{}", listener.local_addr()?);
     let state = Arc::new(Mutex::new(PeerState {
         consumer_payloads: (0..3)
-            .map(|sequence_id| pulsar::Payload {
-                metadata: proto::MessageMetadata {
+            .map(|sequence_id| Payload {
+                metadata: MessageMetadata {
                     producer_name: "peer".into(),
                     sequence_id,
                     publish_time: 0,
@@ -1576,7 +1597,7 @@ async fn consumer_close_progresses_under_receive_backpressure_without_ack() -> T
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -1590,13 +1611,9 @@ async fn consumer_close_progresses_under_receive_backpressure_without_ack() -> T
             .with_subscription("paused-close-fixture")
             .with_batch_size(3)
             .with_options(
-                pulsar::ConsumerOptions::default()
+                ConsumerOptions::default()
                     .with_receiver_queue_size(1)
-                    .with_message_limits(pulsar::ConsumerMessageLimits::new(
-                        1024,
-                        8,
-                        8 * 1024 * 1024,
-                    )?),
+                    .with_message_limits(ConsumerMessageLimits::new(1024, 8, 8 * 1024 * 1024)?),
             )
             .build::<Vec<u8>>()
             .await?;
@@ -1609,21 +1626,18 @@ async fn consumer_close_progresses_under_receive_backpressure_without_ack() -> T
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio_task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         let closed = matches!(
-            tokio::time::timeout(Duration::from_millis(100), consumer.close()).await,
+            time::timeout(Duration::from_millis(100), consumer.close()).await,
             Ok(Ok(()))
         );
         if !closed {
             for _ in 0..3 {
-                tokio::time::timeout(
-                    Duration::from_secs(1),
-                    futures_util::StreamExt::next(&mut consumer),
-                )
-                .await?
-                .ok_or("missing paused data")??;
+                time::timeout(Duration::from_secs(1), StreamExt::next(&mut consumer))
+                    .await?
+                    .ok_or("missing paused data")??;
             }
             consumer.close().await?;
         }
@@ -1661,41 +1675,41 @@ async fn subscription_name_capacity_refuses_in_original_domain_before_subscribe(
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
-        let sdk_budget = ng_gateway_sdk::admission::ByteBudget::try_new(8 * 1024 * 1024)?;
-        let original = ng_gateway_plugin_runtime::budget::native_budget(&sdk_budget)?;
+    let result = time::timeout(Duration::from_secs(15), async {
+        let sdk_budget = AdmissionByteBudget::try_new(8 * 1024 * 1024)?;
+        let original = budget::native_budget(&sdk_budget)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let client = Pulsar::builder(address, work.clone()).with_max_frame_bytes(65536).build().await?;
         let topic = format!("persistent://public/default/{}", "n".repeat(40000));
-        let route = ng_gateway_northward_codec::downlink::EventDownlink {
+        let route = EventDownlink {
             enabled: true, topic, ..Default::default()
         };
-        let routes = ng_gateway_northward_codec::downlink::DownlinkRouteTable::compile(
+        let routes = DownlinkRouteTable::compile(
             true,
-            &[(ng_gateway_northward_codec::downlink::DownlinkKind::RpcResponseReceived, &route)],
+            &[(DownlinkKind::RpcResponseReceived, &route)],
             &sdk_budget,
         )?.ok_or("missing prepared downlink route")?;
-        let config: crate::config::PulsarPluginConfig = serde_json::from_value(serde_json::json!({
+        let config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}, "downlink": {"receiverQueueSize": 4}
         }))?;
         let keep_free = 128 * 1024;
         let pressure = original.reserve(original.limit().checked_sub(original.used_bytes() + keep_free).ok_or("pressure range")?)
             .ok_or("pressure admission")?;
-        let (events_tx, _events) = tokio::sync::mpsc::channel(1);
-        let events_tx = ng_gateway_sdk::northward::event_ingress::NorthwardEventSender::from(events_tx);
-        let mut subscription = crate::subscription::DownlinkSubscription::new(202, client.clone(), Arc::clone(&routes), events_tx.clone(),
-            pulsar::ConsumerMessageLimits::try_from(&config.downlink)?,
-            crate::config::SubscriptionLimits::try_from(&config.downlink)?, original.clone());
+        let (events_tx, _events) = mpsc::channel(1);
+        let events_tx = NorthwardEventSender::from(events_tx);
+        let mut subscription = DownlinkSubscription::new(202, client.clone(), Arc::clone(&routes), events_tx.clone(),
+            ConsumerMessageLimits::try_from(&config.downlink)?,
+            SubscriptionLimits::try_from(&config.downlink)?, original.clone());
         let response = subscription.initialize().await;
-        let refused = matches!(&response, Err(ng_gateway_sdk::error::NorthwardError::MemoryAdmission { .. }));
+        let refused = matches!(&response, Err(NorthwardError::MemoryAdmission { .. }));
         let subscriptions = state.lock().map_err(|_| "peer poisoned")?.consumer_subscriptions;
         subscription.shutdown().await?;
         drop(subscription);
         drop(pressure);
-        let mut recovered = crate::subscription::DownlinkSubscription::new(202, client.clone(), routes, events_tx,
-            pulsar::ConsumerMessageLimits::try_from(&config.downlink)?,
-            crate::config::SubscriptionLimits::try_from(&config.downlink)?, original.clone());
+        let mut recovered = DownlinkSubscription::new(202, client.clone(), routes, events_tx,
+            ConsumerMessageLimits::try_from(&config.downlink)?,
+            SubscriptionLimits::try_from(&config.downlink)?, original.clone());
         recovered.initialize().await?;
         recovered.shutdown().await?;
         drop(recovered); drop(client); work.shutdown().await?; drop(work);
@@ -1715,7 +1729,7 @@ async fn subscription_name_capacity_refuses_in_original_domain_before_subscribe(
 async fn native_message_retains_original_capacity_until_final_owner_alias() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = format!("pulsar://{}", listener.local_addr()?);
-    let metadata = proto::MessageMetadata {
+    let metadata = MessageMetadata {
         producer_name: "peer".into(),
         sequence_id: 1,
         publish_time: 0,
@@ -1724,7 +1738,7 @@ async fn native_message_retains_original_capacity_until_final_owner_alias() -> T
     // No repeated fields in this fixture, so only the scalar wire bound applies.
     let metadata_capacity = 8 * metadata.encoded_len();
     let state = Arc::new(Mutex::new(PeerState {
-        consumer_payloads: vec![pulsar::Payload {
+        consumer_payloads: vec![Payload {
             metadata,
             data: b"state".to_vec(),
             data_owner: None,
@@ -1738,7 +1752,7 @@ async fn native_message_retains_original_capacity_until_final_owner_alias() -> T
         state,
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let other = ByteBudget::try_new(2 * 1024 * 1024)?;
@@ -1746,24 +1760,21 @@ async fn native_message_retains_original_capacity_until_final_owner_alias() -> T
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let client = Pulsar::builder(address, work.clone()).build().await?;
         let credit = original.reserve(4096).ok_or("data capacity")?;
-        let owner = bytes::Bytes::from_owner(ng_gateway_runtime::allocation::BackingOwner::new(
-            [0u8],
-            credit,
-        ));
+        let owner = Bytes::from_owner(BackingOwner::new([0u8], credit));
         let mut consumer = client
             .consumer()
             .with_topic("persistent://public/default/name-owner-partition-3")
             .with_subscription("name-owner-fixture")
             .with_batch_size(4)
             .with_options(
-                pulsar::ConsumerOptions::default()
+                ConsumerOptions::default()
                     .with_receiver_queue_size(4)
                     .with_data_owner(owner.clone()),
             )
             .build::<Vec<u8>>()
             .await?;
         drop(owner);
-        let message = futures_util::StreamExt::next(&mut consumer)
+        let message = StreamExt::next(&mut consumer)
             .await
             .ok_or("consumer ended")??;
         assert_eq!(message.payload.data, b"state");
@@ -1800,12 +1811,12 @@ async fn native_message_retains_original_capacity_until_final_owner_alias() -> T
 async fn compressed_receive_refuses_original_budget_before_output_and_recovers() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = format!("pulsar://{}", listener.local_addr()?);
-    let compressed = || pulsar::Payload {
-        metadata: proto::MessageMetadata {
+    let compressed = || Payload {
+        metadata: MessageMetadata {
             producer_name: "peer".into(),
             sequence_id: 1,
             publish_time: 0,
-            compression: Some(proto::CompressionType::Zlib as i32),
+            compression: Some(CompressionType::Zlib as i32),
             uncompressed_size: Some(16384),
             ..Default::default()
         },
@@ -1824,13 +1835,13 @@ async fn compressed_receive_refuses_original_budget_before_output_and_recovers()
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let client = Pulsar::builder(address, work.clone()).build().await?;
-        let options = pulsar::ConsumerOptions::default().with_receiver_queue_size(4)
-            .with_message_limits(pulsar::ConsumerMessageLimits::new(16384, 2, 8 * 1024 * 1024)?);
+        let options = ConsumerOptions::default().with_receiver_queue_size(4)
+            .with_message_limits(ConsumerMessageLimits::new(16384, 2, 8 * 1024 * 1024)?);
         let mut refusals = [false; 2];
         for (refused, keep_free) in refusals.iter_mut().zip([8192, 24 * 1024]) {
             let pressure = original
@@ -1840,8 +1851,8 @@ async fn compressed_receive_refuses_original_budget_before_output_and_recovers()
             let mut consumer = client.consumer().with_topic("persistent://public/default/receive-budget-partition-3")
                 .with_subscription("receive-budget-fixture").with_batch_size(4).with_options(options.clone())
                 .build::<Vec<u8>>().await?;
-            let response = futures_util::StreamExt::next(&mut consumer).await.ok_or("consumer ended")?;
-            *refused = matches!(response, Err(pulsar::Error::Consumer(pulsar::error::ConsumerError::Io(ref error))) if error.kind()==std::io::ErrorKind::OutOfMemory);
+            let response = StreamExt::next(&mut consumer).await.ok_or("consumer ended")?;
+            *refused = matches!(response, Err(PulsarError::Consumer(ConsumerError::Io(ref error))) if error.kind()==StdErrorKind::OutOfMemory);
             drop(response);
             consumer.close().await?;
             drop(consumer);
@@ -1851,7 +1862,7 @@ async fn compressed_receive_refuses_original_budget_before_output_and_recovers()
         let mut recovered = client.consumer().with_topic("persistent://public/default/receive-budget-partition-3")
             .with_subscription("receive-budget-fixture").with_batch_size(4).with_options(options)
             .build::<Vec<u8>>().await?;
-        let message = futures_util::StreamExt::next(&mut recovered).await.ok_or("consumer ended")??;
+        let message = StreamExt::next(&mut recovered).await.ok_or("consumer ended")??;
         assert_eq!(message.payload.data.len(), 16384);
         recovered.close().await?;
         drop(recovered); drop(client); work.shutdown().await?; drop(work);
@@ -1891,13 +1902,13 @@ async fn wire_buffer_capacity_refuses_before_connect_and_recovers() -> TestResul
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let pressure = original.reserve(original.limit() - original.used_bytes() - 12 * 1024).ok_or("pressure")?;
         let first = Pulsar::builder(address.clone(), work.clone()).with_max_frame_bytes(65536).build().await;
-        let refused = matches!(&first, Err(pulsar::Error::Connection(pulsar::error::ConnectionError::Io(error))) if error.kind() == std::io::ErrorKind::OutOfMemory);
+        let refused = matches!(&first, Err(PulsarError::Connection(ConnectionError::Io(error))) if error.kind() == StdErrorKind::OutOfMemory);
         let requests = state.lock().map_err(|_| "peer poisoned")?.connect_requests;
         drop(first);
         drop(pressure);
@@ -1945,7 +1956,7 @@ async fn producer_compression_refuses_before_send_and_holds_output_until_retirem
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -1953,8 +1964,8 @@ async fn producer_compression_refuses_before_send_and_holds_output_until_retirem
         let mut producer = client
             .producer()
             .with_topic("persistent://public/default/compression-budget-fixture")
-            .with_options(pulsar::ProducerOptions {
-                compression: Some(pulsar::compression::Compression::Snappy(Default::default())),
+            .with_options(ProducerOptions {
+                compression: Some(Compression::Snappy(Default::default())),
                 ..Default::default()
             })
             .build_single_topic()
@@ -1963,11 +1974,11 @@ async fn producer_compression_refuses_before_send_and_holds_output_until_retirem
         let source = || -> TestResult<_> {
             let credit = original.reserve(1024).ok_or("source capacity")?;
             let retired = Arc::new(AtomicBool::new(false));
-            let owner = bytes::Bytes::from_owner(ng_gateway_runtime::allocation::BackingOwner::new(
+            let owner = Bytes::from_owner(BackingOwner::new(
                 [0u8],
                 (credit, Retired(Arc::clone(&retired))),
             ));
-            Ok((pulsar::producer::Message {
+            Ok((ProducerMessage {
                 payload: vec![b'x'; 1024],
                 data_owner: Some(owner),
                 ..Default::default()
@@ -1982,7 +1993,7 @@ async fn producer_compression_refuses_before_send_and_holds_output_until_retirem
             .reserve(original.limit().checked_sub(original.used_bytes() + keep_free).ok_or("pressure range")?)
             .ok_or("pressure")?;
         let response = producer.send_non_blocking(input).await;
-        let refused = matches!(&response, Err(pulsar::Error::Producer(pulsar::error::ProducerError::Io(error))) if error.kind() == std::io::ErrorKind::OutOfMemory);
+        let refused = matches!(&response, Err(PulsarError::Producer(ProducerError::Io(error))) if error.kind() == StdErrorKind::OutOfMemory);
         drop(response);
         let sent_before_recovery = state.lock().map_err(|_| "peer poisoned")?.send_requests;
         let refused_input_retired = refused_input.load(Ordering::SeqCst);
@@ -1995,7 +2006,7 @@ async fn producer_compression_refuses_before_send_and_holds_output_until_retirem
             if state.lock().map_err(|_| "peer poisoned")?.send_requests > sent_before_recovery {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio_task::yield_now().await;
         }
         drop(receipt);
         let input_retired_after_send = recovered_input.load(Ordering::SeqCst);
@@ -2045,7 +2056,7 @@ async fn producer_identity_keeps_the_broker_schema_credit_until_retirement() -> 
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2107,7 +2118,7 @@ async fn producer_schema_copies_require_independent_capacity_before_send() -> Te
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2118,13 +2129,13 @@ async fn producer_schema_copies_require_independent_capacity_before_send() -> Te
         let mut producer = client
             .producer()
             .with_topic("persistent://public/default/send-schema-budget-fixture")
-            .with_options(pulsar::ProducerOptions {
-                compression: Some(pulsar::compression::Compression::None),
+            .with_options(ProducerOptions {
+                compression: Some(Compression::None),
                 ..Default::default()
             })
             .build_single_topic()
             .await?;
-        let input = || pulsar::producer::Message {
+        let input = || ProducerMessage {
             payload: b"state".to_vec(),
             ..Default::default()
         };
@@ -2142,9 +2153,9 @@ async fn producer_schema_copies_require_independent_capacity_before_send() -> Te
             let response = producer.send_non_blocking(input()).await;
             *refused = matches!(
                 response,
-                Err(pulsar::Error::Producer(pulsar::error::ProducerError::Connection(
-                    pulsar::error::ConnectionError::Io(error)
-                ))) if error.kind() == std::io::ErrorKind::OutOfMemory
+                Err(PulsarError::Producer(ProducerError::Connection(
+                    ConnectionError::Io(error)
+                ))) if error.kind() == StdErrorKind::OutOfMemory
             );
             drop(pressure);
             *refused &= original.used_bytes() == before;
@@ -2157,7 +2168,7 @@ async fn producer_schema_copies_require_independent_capacity_before_send() -> Te
             if state.lock().map_err(|_| "peer poisoned")?.send_requests > sent_before {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio_task::yield_now().await;
         }
         drop(receipt);
         let pending_schema_held = original.used_bytes() >= before + schema_bytes;
@@ -2205,7 +2216,7 @@ async fn broker_lookup_admits_cached_address_before_connecting() -> TestResult {
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2226,9 +2237,9 @@ async fn broker_lookup_admits_cached_address_before_connecting() -> TestResult {
         let refusal = client.lookup_topic(topic).await;
         let refused = matches!(
             refusal,
-            Err(pulsar::Error::ServiceDiscovery(pulsar::error::ServiceDiscoveryError::Connection(
-                pulsar::error::ConnectionError::Io(error)
-            ))) if error.kind() == std::io::ErrorKind::OutOfMemory
+            Err(PulsarError::ServiceDiscovery(ServiceDiscoveryError::Connection(
+                ConnectionError::Io(error)
+            ))) if error.kind() == StdErrorKind::OutOfMemory
         );
         drop(pressure);
         let connects_under_pressure = state.lock().map_err(|_| "peer poisoned")?.connect_requests;
@@ -2289,7 +2300,7 @@ async fn canceled_broker_dial_retires_the_route_and_allows_retry() -> TestResult
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2309,13 +2320,13 @@ async fn canceled_broker_dial_retires_the_route_and_allows_retry() -> TestResult
                         if state.lock().map_err(|_| "peer poisoned")?.connect_requests == 2 {
                             return TestResult::Ok(());
                         }
-                        tokio::task::yield_now().await;
+                        tokio_task::yield_now().await;
                     }
                 } => reached?,
             }
         }
         let retired = original.used_bytes() == before;
-        let retried = tokio::time::timeout(Duration::from_secs(2), client.lookup_topic(topic)).await;
+        let retried = time::timeout(Duration::from_secs(2), client.lookup_topic(topic)).await;
         let recovered = matches!(retried, Ok(Ok(route)) if route.url.as_str() == address
             && route.proxy && route.broker_url == proxy_target);
         let (connects, forwarded) = {
@@ -2365,7 +2376,7 @@ async fn native_exact_refresh_keeps_the_subscribed_topic_set() -> TestResult {
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2377,12 +2388,9 @@ async fn native_exact_refresh_keeps_the_subscribed_topic_set() -> TestResult {
             .with_subscription("exact-refresh-fixture")
             .build_exact_topics::<Vec<u8>>()
             .await?;
-        let idle = tokio::time::timeout(
-            Duration::from_millis(160),
-            futures_util::StreamExt::next(&mut consumer),
-        )
-        .await
-        .is_err();
+        let idle = time::timeout(Duration::from_millis(160), StreamExt::next(&mut consumer))
+            .await
+            .is_err();
         consumer.close().await?;
         drop(consumer);
         drop(client);
@@ -2439,7 +2447,7 @@ async fn verify_consumer_retirement(broker_proof: bool) -> TestResult {
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2451,19 +2459,19 @@ async fn verify_consumer_retirement(broker_proof: bool) -> TestResult {
             .build_exact_topics::<Vec<u8>>()
             .await?;
         let ready = if broker_proof {
-            tokio::time::timeout(Duration::from_secs(2), async {
+            time::timeout(Duration::from_secs(2), async {
                 loop {
                     if state.lock().map_err(|_| "peer poisoned")?.consumer_flows.len() >= 2 {
                         return TestResult::Ok(());
                     }
-                    tokio::task::yield_now().await;
+                    tokio_task::yield_now().await;
                 }
             }).await.is_ok_and(|result| result.is_ok())
         } else {
             matches!(
-                tokio::time::timeout(
+                time::timeout(
                     Duration::from_secs(2),
-                    futures_util::StreamExt::next(&mut consumer),
+                    StreamExt::next(&mut consumer),
                 ).await,
                 Ok(None)
             )
@@ -2520,7 +2528,7 @@ async fn exact_multi_refresh_keeps_the_unconfirmed_child() -> TestResult {
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2533,11 +2541,7 @@ async fn exact_multi_refresh_keeps_the_unconfirmed_child() -> TestResult {
             .build_exact_topics::<Vec<u8>>()
             .await?;
         let reported = matches!(
-            tokio::time::timeout(
-                Duration::from_millis(250),
-                futures_util::StreamExt::next(&mut consumer)
-            )
-            .await,
+            time::timeout(Duration::from_millis(250), StreamExt::next(&mut consumer)).await,
             Ok(Some(Err(_)))
         );
         let retained = matches!(consumer.close().await, Err(error)
@@ -2577,7 +2581,7 @@ async fn exact_multi_refresh_keeps_the_unconfirmed_child() -> TestResult {
 /// Keeping the handle in the slot until join also makes timeout cleanup safe.
 async fn stop_correlation_peer(
     cancel: &CancellationToken,
-    peer: &mut Option<tokio::task::JoinHandle<TestResult>>,
+    peer: &mut Option<JoinHandle<TestResult>>,
 ) -> TestResult {
     cancel.cancel();
     let Some(task) = peer.as_mut() else {
@@ -2605,7 +2609,7 @@ async fn abandoned_exact_build_closes_the_submitted_consumer() -> TestResult {
         Arc::clone(&state),
         cancel.clone(),
     ));
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
@@ -2627,12 +2631,12 @@ async fn abandoned_exact_build_closes_the_submitted_consumer() -> TestResult {
                         if state.lock().map_err(|_| "peer poisoned")?.consumer_subscriptions == 1 {
                             return TestResult::Ok(());
                         }
-                        tokio::task::yield_now().await;
+                        tokio_task::yield_now().await;
                     }
                 } => observed?,
             }
         }
-        let original_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        let original_closed = time::timeout(Duration::from_secs(2), async {
             loop {
                 {
                     let state = state.lock().map_err(|_| "peer poisoned")?;
@@ -2642,7 +2646,7 @@ async fn abandoned_exact_build_closes_the_submitted_consumer() -> TestResult {
                         );
                     }
                 }
-                tokio::task::yield_now().await;
+                tokio_task::yield_now().await;
             }
         })
         .await
@@ -2680,7 +2684,7 @@ async fn exact_partial_build_waits_for_the_original_close_receipt() -> TestResul
     let denied = "persistent://public/default/build-z-denied";
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = format!("pulsar://{}", listener.local_addr()?);
-    let release = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(Notify::new());
     let state = Arc::new(Mutex::new(PeerState {
         reject_subscribe_topic: Some(denied.into()),
         consumer_close_release: Some(Arc::clone(&release)),
@@ -2693,12 +2697,14 @@ async fn exact_partial_build_waits_for_the_original_close_receipt() -> TestResul
         Arc::clone(&state),
         cancel.clone(),
     );
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let client = Pulsar::builder(address, work.clone()).build().await?;
-        let building = client.consumer().with_topics([good, denied])
+        let building = client
+            .consumer()
+            .with_topics([good, denied])
             .with_subscription("partial-subscribe-fixture")
             .build_exact_topics::<Vec<u8>>();
         let (waited, outcome) = {
@@ -2718,11 +2724,11 @@ async fn exact_partial_build_waits_for_the_original_close_receipt() -> TestResul
                                 return TestResult::Ok(original);
                             }
                         }
-                        tokio::task::yield_now().await;
+                        tokio_task::yield_now().await;
                     }
                 } => {
                     let original = observed?;
-                    let premature = tokio::time::timeout(Duration::from_millis(40), &mut building).await;
+                    let premature = time::timeout(Duration::from_millis(40), &mut building).await;
                     release.notify_one();
                     match premature {
                         Ok(outcome) => (false, outcome),
@@ -2737,7 +2743,8 @@ async fn exact_partial_build_waits_for_the_original_close_receipt() -> TestResul
         work.shutdown().await?;
         drop(work);
         TestResult::Ok((waited, original_rejection, original.used_bytes() == root))
-    }).await;
+    })
+    .await;
     cancel.cancel();
     peer.await??;
     let (waited, original_rejection, restored) = result??;
@@ -2771,14 +2778,14 @@ async fn verify_subscribe_correlation_rounds() -> TestResult {
         Arc::clone(&state),
         cancel.clone(),
     ));
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let result = time::timeout(Duration::from_secs(10), async {
         let original = ByteBudget::try_new(2 * 1024 * 1024)?;
         let root = original.used_bytes();
         let work = PulsarExecutor::new(&original, 64, 2)?;
         let client = Pulsar::builder(address, work.clone())
-            .with_request_limits(pulsar::RequestLimits::new(1, 2, 2)?)
+            .with_request_limits(RequestLimits::new(1, 2, 2)?)
             .build().await?;
-        let mut build = pulsar::consumer::ExactConsumerBuild::default();
+        let mut build = ExactConsumerBuild::default();
 
         let mut first_four_on_origin = false;
         for round in 0..6 {
@@ -2806,7 +2813,7 @@ async fn verify_subscribe_correlation_rounds() -> TestResult {
                             if state.lock().map_err(|_| "peer poisoned")?.consumer_subscriptions > round {
                                 return TestResult::Ok(());
                             }
-                            tokio::task::yield_now().await;
+                            tokio_task::yield_now().await;
                         }
                     } => observed?,
                 }

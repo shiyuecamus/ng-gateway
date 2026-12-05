@@ -5,6 +5,7 @@ use super::{
     QuotaUsage,
 };
 use crate::{
+    domain::resource_quota::websocket_traffic::WebSocketTrafficQuotaSnapshot,
     error::{NGError, NGResult},
     settings::{Authentication, Settings, WebSocketAdmissionQuotaLimits},
 };
@@ -218,7 +219,5 @@ pub trait WebSocketQuotaSource: Send + Sync {
     fn sample_websocket(&self) -> WebSocketAdmissionQuotaSnapshot;
 
     /// Read the existing owner's actual traffic and acknowledgement state.
-    fn sample_websocket_traffic(
-        &self,
-    ) -> crate::domain::resource_quota::websocket_traffic::WebSocketTrafficQuotaSnapshot;
+    fn sample_websocket_traffic(&self) -> WebSocketTrafficQuotaSnapshot;
 }

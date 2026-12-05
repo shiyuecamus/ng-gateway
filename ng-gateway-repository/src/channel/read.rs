@@ -3,15 +3,15 @@
 use crate::persistence::{
     configuration_state::ConfigurationState,
     integer_enum::{CollectionType, ReportType, Status},
+    read_snapshot::ReadSnapshot,
 };
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::{
         channel::ChannelPageQuery,
         common::{SortOrder, SortParams},
     },
-    error::storage::StorageError,
+    error::{storage::StorageError, NGError},
     ports::{
         channel_read::{
             ChannelFields, ChannelRowView, ChannelRows, ConfigurationFields, PublicationFields,
@@ -29,13 +29,19 @@ use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
-        Arguments, Either, Executor, Row, Sqlite, Type, ValueRef,
+        Arguments, Row, Sqlite, Type, ValueRef,
     },
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError,
 };
 use serde_json::Value;
-use std::{mem::size_of, ops::ControlFlow};
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
+use std::{fmt::Display, mem::size_of, ops::ControlFlow};
+
+const CHANNEL_SELECT: &str = "SELECT channel.id,channel.name,channel.driver_id,
+    driver.driver_type || ':' || driver.version AS driver_type,channel.collection_type,
+    channel.period,channel.report_type,channel.status,channel.connection_policy,channel.driver_config
+    FROM channel LEFT JOIN driver ON channel.driver_id=driver.id";
 
 /// Capacity failures remain distinct from corrupt persisted data and invalid paging.
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +65,7 @@ impl From<DbErr> for ReadError {
 
 impl ReadError {
     /// Match ChannelConfigurationRepository::list's original outer error adaptation.
-    fn configuration(error: impl std::fmt::Display) -> Self {
+    fn configuration(error: impl Display) -> Self {
         DbErr::Custom(error.to_string()).into()
     }
 
@@ -79,33 +85,26 @@ impl ReadError {
             {
                 Self::Storage(StorageError::DBError(error))
             }
-            Self::Storage(error) => {
-                DbErr::Custom(ng_gateway_domain::error::NGError::from(error).to_string()).into()
-            }
+            Self::Storage(error) => DbErr::Custom(NGError::from(error).to_string()).into(),
             other => other,
         }
     }
 
     /// Reproduce the original persisted-publication digest rejection.
     fn invalid_publication_digest() -> Self {
-        DbErr::Custom(
-            ng_gateway_domain::error::NGError::Error(
-                "persisted publication digest is invalid".into(),
-            )
-            .to_string(),
-        )
-        .into()
+        DbErr::Custom(NGError::Error("persisted publication digest is invalid".into()).to_string())
+            .into()
     }
 }
 
-fn database_error(error: sqlx::Error) -> ReadError {
+fn database_error(error: SqlxError) -> ReadError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
 
-fn acquire_error(error: sqlx::Error) -> ReadError {
+fn acquire_error(error: SqlxError) -> ReadError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()
@@ -130,9 +129,9 @@ fn optional_text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a st
     let native = native(row)?;
     let raw = native.try_get_raw(column).map_err(database_error)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database_error(sqlx::Error::ColumnDecode {
+        return Err(database_error(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
         }));
     }
     native.try_get_unchecked(column).map_err(database_error)
@@ -165,7 +164,7 @@ impl ChannelJson {
             TopologyJsonError::Capacity => TopologyReadError::Capacity,
             TopologyJsonError::Decode(error) => {
                 StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
-                    sqlx::Error::ColumnDecode {
+                    SqlxError::ColumnDecode {
                         index: format!("{:?}", self.column()),
                         source: Box::new(error),
                     }
@@ -183,12 +182,10 @@ impl ChannelJson {
         if raw.is_null() {
             return Err(DbErr::from(TryGetError::Null(format!("{column:?}"))).into());
         }
-        if !<sqlx::types::Json<serde_json::Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
-            return Err(database_error(sqlx::Error::ColumnDecode {
+        if !<Json<Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
+            return Err(database_error(SqlxError::ColumnDecode {
                 index: format!("{column:?}"),
-                source: sqlx::error::mismatched_types::<Sqlite, Option<serde_json::Value>>(
-                    &raw.type_info(),
-                ),
+                source: sqlx_error::mismatched_types::<Sqlite, Option<Value>>(&raw.type_info()),
             }));
         }
         native.try_get_unchecked(column).map_err(database_error)
@@ -281,6 +278,75 @@ impl<'a> PublicationRow<'a> {
     }
 }
 
+/// A page is bounded to 500 channels and can capture both associated row sets before releasing
+/// its read transaction. A list can be larger and reads each batch as the receiver advances.
+enum ChannelRelations {
+    Batched(DatabaseConnection),
+    Page {
+        configurations: Option<Result<Buffer<QueryResult>, ReadError>>,
+        publications: Option<Result<Buffer<QueryResult>, ReadError>>,
+    },
+}
+
+impl ChannelRelations {
+    async fn capture(
+        snapshot: &mut ReadSnapshot<'_>,
+        rows: &Buffer<QueryResult>,
+        original: &ByteBudget,
+    ) -> Self {
+        let mut ids = Buffer::default();
+        let configurations = async {
+            for row in rows.iter() {
+                ChannelSnapshot::push(&mut ids, original, row.try_get::<i32>("", "id")?)?;
+            }
+            if ids.is_empty() {
+                return Ok(Buffer::default());
+            }
+            let (placeholders, arguments) =
+                ChannelSnapshot::identifiers(ids.iter().copied(), ids.len(), original)?;
+            ChannelSnapshot::select_rows(
+                snapshot,
+                original,
+                Self::configuration_sql(&placeholders),
+                arguments,
+            )
+            .await
+        }
+        .await;
+        // Defer each captured error until the same receiver phase that originally consumed it.
+        let publications = if configurations.is_ok() && !ids.is_empty() {
+            Some(
+                async {
+                    let (placeholders, arguments) =
+                        ChannelSnapshot::identifiers(ids.iter().copied(), ids.len(), original)?;
+                    ChannelSnapshot::select_rows(
+                        snapshot,
+                        original,
+                        Self::publication_sql(&placeholders),
+                        arguments,
+                    )
+                    .await
+                }
+                .await,
+            )
+        } else {
+            None
+        };
+        Self::Page {
+            configurations: Some(configurations),
+            publications,
+        }
+    }
+
+    fn configuration_sql(placeholders: &str) -> String {
+        format!("SELECT channel_id,desired_revision,applied_revision,state,last_error,updated_at FROM channel_configuration WHERE channel_id IN ({placeholders}) ORDER BY channel_id ASC")
+    }
+
+    fn publication_sql(placeholders: &str) -> String {
+        format!("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id IN ({placeholders})")
+    }
+}
+
 /// Native rows and every receiving array retain their original owners across phases.
 ///
 /// Decode every `rows()` entry first, then call `finish_channels()`. Receive and decode
@@ -293,7 +359,7 @@ pub(crate) struct ChannelSnapshot {
     configuration_ids: Buffer<i32>,
     configurations: Buffer<QueryResult>,
     publications: Buffer<QueryResult>,
-    db: DatabaseConnection,
+    relations: ChannelRelations,
     receiving: Shared<DataLease>,
     configuration_offset: usize,
     publication_offset: usize,
@@ -301,7 +367,7 @@ pub(crate) struct ChannelSnapshot {
 }
 
 impl ChannelSnapshot {
-    /// Capture only the selected channel rows; configuration/publication remain later phases.
+    /// Capture count, channels, configuration and publication before handing off to Web.
     /// Receiving arrays grow from actual rows under the supplied original byte domain.
     pub(crate) async fn page(
         db: DatabaseConnection,
@@ -318,51 +384,57 @@ impl ChannelSnapshot {
             (true, true) => " WHERE channel.name LIKE ? AND channel.status = ?",
         };
         let count_sql = format!("SELECT COUNT(*) FROM channel{filter}");
-        let count: i64 = {
-            let mut connection = db
-                .get_sqlite_connection_pool()
-                .acquire()
-                .await
-                .map_err(acquire_error)?;
-            sqlx::query_with::<Sqlite, _>(
-                sqlx::AssertSqlSafe(count_sql),
-                Self::filters(&params, receiving.budget())?,
-            )
-            .fetch_one(&mut *connection)
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
             .await
-            .map_err(database_error)?
-            .try_get(0)
-            .map_err(database_error)?
-        };
-        let total =
-            u64::try_from(count).map_err(|_| DbErr::Type("negative channel count".into()))?;
-        let descending = params.sort.sort_order == Some(SortOrder::Desc);
-        let order = match (params.sort.sort_by.as_deref(), descending) {
-            (Some("name"), false) => "channel.name ASC, channel.id ASC",
-            (Some("name"), true) => "channel.name DESC, channel.id ASC",
-            (Some("id"), true) => "channel.id DESC",
-            _ => "channel.id ASC",
-        };
-        // Only trusted SQL fragments are formatted; user text is an owned parameter.
-        let sql = format!("SELECT channel.id,channel.name,channel.driver_id,driver.driver_type || ':' || driver.version AS driver_type,channel.collection_type,channel.period,channel.report_type,channel.status,channel.connection_policy,channel.driver_config FROM channel LEFT JOIN driver ON channel.driver_id=driver.id{filter} ORDER BY {order} LIMIT ? OFFSET ?");
-        let mut arguments = Self::filters(&params, receiving.budget())?;
-        arguments
-            .add(i64::from(page_size))
-            .map_err(sqlx::Error::Encode)
-            .map_err(database_error)?;
-        arguments
-            .add(window.offset())
-            .map_err(sqlx::Error::Encode)
-            .map_err(database_error)?;
-        let mut rows = Buffer::default();
-        Self::read_rows(&db, receiving.budget(), sql, arguments, &mut rows).await?;
+            .map_err(acquire_error)?;
+        let (total, rows, relations) =
+            ReadSnapshot::page(connection, database_error, async |snapshot| {
+                let count: i64 = {
+                    sqlx::query_with::<Sqlite, _>(
+                        sqlx::AssertSqlSafe(count_sql),
+                        Self::filters(&params, receiving.budget())?,
+                    )
+                    .fetch_one(&mut *snapshot.connection)
+                    .await
+                    .map_err(database_error)?
+                    .try_get(0)
+                    .map_err(database_error)?
+                };
+                let total = u64::try_from(count)
+                    .map_err(|_| DbErr::Type("negative channel count".into()))?;
+                let descending = params.sort.sort_order == Some(SortOrder::Desc);
+                let order = match (params.sort.sort_by.as_deref(), descending) {
+                    (Some("name"), false) => "channel.name ASC, channel.id ASC",
+                    (Some("name"), true) => "channel.name DESC, channel.id ASC",
+                    (Some("id"), true) => "channel.id DESC",
+                    _ => "channel.id ASC",
+                };
+                // Only trusted SQL fragments are formatted; user text is an owned parameter.
+                let sql = format!("{CHANNEL_SELECT}{filter} ORDER BY {order} LIMIT ? OFFSET ?");
+                let mut arguments = Self::filters(&params, receiving.budget())?;
+                arguments
+                    .add(i64::from(page_size))
+                    .map_err(SqlxError::Encode)
+                    .map_err(database_error)?;
+                arguments
+                    .add(window.offset())
+                    .map_err(SqlxError::Encode)
+                    .map_err(database_error)?;
+                let rows = Self::select_rows(snapshot, receiving.budget(), sql, arguments).await?;
+                let relations =
+                    ChannelRelations::capture(snapshot, &rows, receiving.budget()).await;
+                Ok((total, rows, relations))
+            })
+            .await?;
         Ok(Self {
             rows,
             channel_ids: Buffer::default(),
             configuration_ids: Buffer::default(),
             configurations: Buffer::default(),
             publications: Buffer::default(),
-            db,
+            relations,
             receiving: receiving.clone(),
             configuration_offset: 0,
             publication_offset: 0,
@@ -390,7 +462,7 @@ impl ChannelSnapshot {
             (Some("id"), true) => "channel.id DESC",
             _ => "channel.name ASC, channel.id ASC",
         };
-        let sql = format!("SELECT channel.id,channel.name,channel.driver_id,driver.driver_type || ':' || driver.version AS driver_type,channel.collection_type,channel.period,channel.report_type,channel.status,channel.connection_policy,channel.driver_config FROM channel LEFT JOIN driver ON channel.driver_id=driver.id ORDER BY {order}");
+        let sql = format!("{CHANNEL_SELECT} ORDER BY {order}");
         let mut rows = Buffer::default();
         Self::read_rows(
             &db,
@@ -424,9 +496,9 @@ impl ChannelSnapshot {
             .map_err(|_| ReadError::Capacity)?;
         arguments
             .add(id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database_error)?;
-        let sql = "SELECT channel.id,channel.name,channel.driver_id,driver.driver_type || ':' || driver.version AS driver_type,channel.collection_type,channel.period,channel.report_type,channel.status,channel.connection_policy,channel.driver_config FROM channel LEFT JOIN driver ON channel.driver_id=driver.id WHERE channel.id = ? LIMIT 1".to_owned();
+        let sql = format!("{CHANNEL_SELECT} WHERE channel.id = ? LIMIT 1");
         let mut rows = Buffer::default();
         Self::read_rows(&db, receiving.budget(), sql, arguments, &mut rows).await?;
         if rows.is_empty() {
@@ -461,7 +533,7 @@ impl ChannelSnapshot {
             configuration_ids: Buffer::default(),
             configurations: Buffer::default(),
             publications: Buffer::default(),
-            db,
+            relations: ChannelRelations::Batched(db),
             receiving: receiving.clone(),
             configuration_offset: 0,
             publication_offset: 0,
@@ -471,6 +543,10 @@ impl ChannelSnapshot {
 
     /// Call only after every selected channel DTO has decoded; retain IDs and retire raw JSON rows.
     fn finish_channel_rows(&mut self) -> Result<(), ReadError> {
+        if matches!(self.relations, ChannelRelations::Page { .. }) {
+            self.rows = Buffer::default();
+            return Ok(());
+        }
         if self.rows.is_empty() {
             return Ok(());
         }
@@ -490,6 +566,13 @@ impl ChannelSnapshot {
     /// Preserve sorted/deduplicated 500-ID configuration batches, without a pageSize allocation.
     /// Call after `finish_channels()`; `false` ends this phase and retires its last raw batch.
     async fn read_configuration_batch(&mut self) -> Result<bool, ReadError> {
+        let db = match &mut self.relations {
+            ChannelRelations::Page { configurations, .. } => {
+                self.configurations = configurations.take().transpose()?.unwrap_or_default();
+                return Ok(!self.configurations.is_empty());
+            }
+            ChannelRelations::Batched(db) => db,
+        };
         if self.configuration_ids.is_empty() && !self.channel_ids.is_empty() {
             for id in self.channel_ids.iter().copied() {
                 Self::push(&mut self.configuration_ids, self.receiving.budget(), id)?;
@@ -508,9 +591,9 @@ impl ChannelSnapshot {
         let ids = &self.configuration_ids[self.configuration_offset..end];
         let (placeholders, arguments) =
             Self::identifiers(ids.iter().copied(), ids.len(), self.receiving.budget())?;
-        let sql = format!("SELECT channel_id,desired_revision,applied_revision,state,last_error,updated_at FROM channel_configuration WHERE channel_id IN ({placeholders}) ORDER BY channel_id ASC");
+        let sql = ChannelRelations::configuration_sql(&placeholders);
         Self::read_rows(
-            &self.db,
+            db,
             self.receiving.budget(),
             sql,
             arguments,
@@ -524,6 +607,13 @@ impl ChannelSnapshot {
     /// Read original-order 512-ID publication batches only after all configurations validate.
     /// Decode each returned batch before advancing; `false` retires the final raw batch.
     async fn read_publication_batch(&mut self) -> Result<bool, ReadError> {
+        let db = match &mut self.relations {
+            ChannelRelations::Page { publications, .. } => {
+                self.publications = publications.take().transpose()?.unwrap_or_default();
+                return Ok(!self.publications.is_empty());
+            }
+            ChannelRelations::Batched(db) => db,
+        };
         self.publications = Buffer::default();
         if self.publication_offset >= self.channel_ids.len() {
             return Ok(false);
@@ -535,9 +625,9 @@ impl ChannelSnapshot {
         let ids = &self.channel_ids[self.publication_offset..end];
         let (placeholders, arguments) =
             Self::identifiers(ids.iter().copied(), ids.len(), self.receiving.budget())?;
-        let sql = format!("SELECT p.channel_id,p.desired_revision,p.base_revision,p.source_digest,p.preview_digest,p.published_by,p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id IN ({placeholders})");
+        let sql = ChannelRelations::publication_sql(&placeholders);
         Self::read_rows(
-            &self.db,
+            db,
             self.receiving.budget(),
             sql,
             arguments,
@@ -576,13 +666,13 @@ impl ChannelSnapshot {
             pattern.push('%');
             arguments
                 .add(pattern)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database_error)?;
         }
         if let Some(status) = params.status {
             arguments
                 .add(status)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database_error)?;
         }
         Ok(arguments)
@@ -620,7 +710,7 @@ impl ChannelSnapshot {
             placeholders.push('?');
             arguments
                 .add(id)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database_error)?;
         }
         Ok((placeholders, arguments))
@@ -648,44 +738,34 @@ impl ChannelSnapshot {
         arguments: SqliteArguments,
         rows: &mut Buffer<QueryResult>,
     ) -> Result<(), ReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire_error)?;
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        *rows = ReadSnapshot::statement(connection, database_error, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: String,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, ReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if let Err(error) = Self::push(rows, original, row.into()) {
-                            first_error = Some(error);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => {
-                        first_error = Some(database_error(error))
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database_error)?;
-            return Err(database_error(sqlx::Error::Protocol(
-                "channel snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(())
+                || ReadError::Capacity,
+                database_error,
+                "channel snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 

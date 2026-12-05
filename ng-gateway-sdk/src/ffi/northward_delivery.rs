@@ -25,12 +25,14 @@ use crate::{
         DeliveryTicket,
     },
     error::NorthwardError,
+    ffi::owned::Prepared,
     northward::NorthwardData,
 };
+use tokio::time;
 
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use std::{
-    io,
+    io::ErrorKind as StdErrorKind,
     panic::{catch_unwind, AssertUnwindSafe},
     time::{Duration, Instant},
 };
@@ -74,7 +76,7 @@ pub(super) unsafe fn submit(
     let started = catch_unwind(AssertUnwindSafe(|| {
         let active = instance.clone();
         let original = instance.binding.budget();
-        let Ok(storage) = owned::Prepared::<Shared<Ticket>>::new(original) else {
+        let Ok(storage) = Prepared::<Shared<Ticket>>::new(original) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
         let Ok(ticket) = PreparedShared::<Ticket>::try_new(original) else {
@@ -148,7 +150,7 @@ pub(super) unsafe fn submit(
                     let result = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
-                        result = tokio::time::timeout_at(deadline.into(), active.plugin.submit_delivery(request)) => result,
+                        result = time::timeout_at(deadline.into(), active.plugin.submit_delivery(request)) => result,
                     };
                     let pending = match result {
                         Ok(Ok(pending)) if pending.delivery_id == delivery_id => pending,
@@ -209,7 +211,7 @@ pub(super) unsafe fn wait(
                     let result = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
-                        result = tokio::time::timeout_at(admitted.deadline.into(), pending.wait()) => result,
+                        result = time::timeout_at(admitted.deadline.into(), pending.wait()) => result,
                     };
                     let original = admitted.binding.budget();
                     match result {
@@ -240,10 +242,10 @@ fn confirmed(receipt: DeliveryReceipt) -> Reply {
     )
 }
 
-fn capacity_status(kind: io::ErrorKind) -> u32 {
+fn capacity_status(kind: StdErrorKind) -> u32 {
     match kind {
-        io::ErrorKind::OutOfMemory => NG_STATUS_RESOURCE_LIMIT,
-        io::ErrorKind::InvalidInput => NG_STATUS_DELIVERY_CAPACITY_INPUT,
+        StdErrorKind::OutOfMemory => NG_STATUS_RESOURCE_LIMIT,
+        StdErrorKind::InvalidInput => NG_STATUS_DELIVERY_CAPACITY_INPUT,
         _ => NG_STATUS_DELIVERY_CAPACITY_OTHER,
     }
 }

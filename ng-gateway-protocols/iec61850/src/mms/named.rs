@@ -5,7 +5,7 @@
 
 use super::codec::{ObjectName, TypeComponent, TypeSpecification};
 use crate::{asn1::DecodeBudget, error::ProtocolError};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, iter};
 
 /// One actual named-type definition from the same verified MMS association.
 pub struct Definition<'a, 'wire> {
@@ -463,7 +463,7 @@ impl<'a, 'wire> Resolver<'a, 'wire> {
 /// Validate exact visible name fields without flattening their scopes.
 fn validate_name(name: &ObjectName<'_>, budget: &mut DecodeBudget) -> Result<(), ProtocolError> {
     let (scope, domain, item) = identity(name);
-    for name in std::iter::once(item).chain((scope == 1).then_some(domain)) {
+    for name in iter::once(item).chain((scope == 1).then_some(domain)) {
         budget.work(name.len())?;
         if name.is_empty()
             || name.len() > 255

@@ -1,4 +1,7 @@
 //! Independent OpenDNP3 peer: functional reports, aliases and governed native control only.
+use crate::journal::{Input, Journal};
+use serde_json::Value;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 #[path = "common/control.rs"]
@@ -15,28 +18,33 @@ use ng_driver_dnp3::{
 };
 use ng_gateway_models::{
     control::{binding::PhysicalAuthorityId, phase::ControlSendPhase},
-    sample::QualityValidity,
+    sample::{PointSample, QualityValidity},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
+    admission::DataLease,
     control::{ControlBindingRequest, ControlOutcome},
     error::DriverResult,
+    ingress::SampleIngress,
     northward::NorthwardData,
     southward::{
         codec::ValueCodec,
         supervised::SupervisedDriver,
         transport::SouthwardTransportMeter,
         types::{AccessMode, DataPointType},
-        validation::{ActionInputLimits, ActionInputs},
+        validation::{ActionInputLimits, ActionInputs, ResolvedActionInputs},
         Driver, RuntimeAction, RuntimePoint,
     },
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
+    transform::Transform,
 };
 use std::{
+    env,
     error::Error,
+    net::TcpListener,
     process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -44,7 +52,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    task, time,
+};
 use uuid::Uuid;
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 #[derive(Debug, Default)]
@@ -60,7 +72,7 @@ impl SouthwardTransportMeter for Meter {
         self.transmitted.fetch_add(bytes, Ordering::Relaxed);
     }
 }
-fn latest(ingress: &CapturingIngress, key: &str) -> Option<ng_gateway_models::sample::PointSample> {
+fn latest(ingress: &CapturingIngress, key: &str) -> Option<PointSample> {
     ingress.get_data().iter().rev().find_map(|data| {
         let values = match data {
             NorthwardData::Telemetry(data) => &data.values,
@@ -76,9 +88,9 @@ fn latest(ingress: &CapturingIngress, key: &str) -> Option<ng_gateway_models::sa
 }
 fn normalized_inputs(
     action: &Dnp3Action,
-    value: serde_json::Value,
-    receiving: &ng_gateway_sdk::admission::DataLease,
-) -> DriverResult<ng_gateway_sdk::southward::validation::ResolvedActionInputs> {
+    value: Value,
+    receiving: &DataLease,
+) -> DriverResult<ResolvedActionInputs> {
     let logical = ActionInputs::new(
         action.input_parameters(),
         Some(&value),
@@ -102,13 +114,13 @@ fn normalized_inputs(
 #[tokio::test]
 #[ignore = "requires the pinned independent native OpenDNP3 reference peer"]
 async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> TestResult {
-    let control_input = journal::Input::new().expect("original input/context receiving fixture");
+    let control_input = Input::new().expect("original input/context receiving fixture");
     common::init_tracing();
-    let path = std::env::var("NG_DNP3_REFERENCE_PEER")?;
-    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let path = env::var("NG_DNP3_REFERENCE_PEER")?;
+    let socket = TcpListener::bind("127.0.0.1:0")?;
     let port = socket.local_addr()?.port();
     drop(socket);
-    let mut peer = tokio::process::Command::new(path)
+    let mut peer = Command::new(path)
         .arg(port.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -116,10 +128,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         .kill_on_drop(true)
         .spawn()?;
     let mut lines = BufReader::new(peer.stdout.take().ok_or("missing native peer output")?).lines();
-    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+    let ready = time::timeout(Duration::from_secs(5), async {
         loop {
             let line = lines.next_line().await?.ok_or("native peer exited")?;
-            let row: serde_json::Value = serde_json::from_str(&line)?;
+            let row: Value = serde_json::from_str(&line)?;
             if row.get("library").is_some() {
                 break Ok::<_, Box<dyn Error + Send + Sync>>(row);
             }
@@ -168,7 +180,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         channel,
         device,
         points,
-        Arc::clone(&ingress) as Arc<dyn ng_gateway_sdk::ingress::SampleIngress>,
+        Arc::clone(&ingress) as Arc<dyn SampleIngress>,
     );
     context.points_by_device.insert(
         second_device.id,
@@ -182,13 +194,13 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     let (owner, _) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::none(),
+        Span::none(),
         Some(supervisor_ingress),
     );
     let driver = SupervisedDriver::new(owner);
     driver.start().await?;
     let mut state = driver.subscribe_connection_state();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    time::timeout(Duration::from_secs(10), async {
         while !state.borrow().phase.is_connected() {
             state.changed().await?;
         }
@@ -196,7 +208,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     })
     .await
     .inspect_err(|_| eprintln!("independent native connection state: {:?}", state.borrow()))??;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         loop {
             if ["ai_0", "ai_alias", "ai_attribute", "ai_secondary"]
                 .iter()
@@ -204,7 +216,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -259,7 +271,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 parameters: &parameters,
             },
         )?;
-        let audit = Arc::new(journal::Journal::default());
+        let audit = Arc::new(Journal::default());
         let outcome = driver
             .execute_action(
                 Arc::clone(&device),
@@ -280,14 +292,14 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             }
         );
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         loop {
             if latest(&ingress, "bo_status")
                 .is_some_and(|sample| sample.value == Some(NGValue::Boolean(true)))
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await?;
@@ -335,7 +347,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                     parameters: &parameters,
                 },
             )?;
-            let audit = Arc::new(journal::Journal::default());
+            let audit = Arc::new(Journal::default());
             let outcome = driver
                 .execute_action(
                     Arc::clone(&device),
@@ -347,14 +359,14 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 )
                 .await?;
             assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
-            tokio::time::timeout(Duration::from_secs(5), async {
+            time::timeout(Duration::from_secs(5), async {
                 loop {
                     if latest(&ingress, "ao_status")
                         .is_some_and(|sample| sample.value == Some(NGValue::Float64(expected)))
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -401,7 +413,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 parameters
                     .transfer(control_input.receiving())
                     .expect("actual driver input receiving domain"),
-                control_input.context(binding, Arc::new(journal::Journal::default()))
+                control_input.context(binding, Arc::new(Journal::default()))
             )
             .await?,
         ControlOutcome::ProtocolRejected { .. }
@@ -412,7 +424,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         .ok_or("Analog parameter type changed")?
         .clone();
     parameter.data_type = DataType::Int32;
-    parameter.transform = ng_gateway_sdk::transform::Transform::default();
+    parameter.transform = Transform::default();
     parameter.control_mode = Some(Dnp3ControlMode::DirectOperate);
     let mut rejected = parameter.clone();
     analog.input_parameters[0] = Arc::new(parameter);
@@ -440,7 +452,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 parameters
                     .transfer(control_input.receiving())
                     .expect("actual driver input receiving domain"),
-                control_input.context(binding, Arc::new(journal::Journal::default()))
+                control_input.context(binding, Arc::new(Journal::default()))
             )
             .await?,
         ControlOutcome::PartialServiceAcceptance { .. }
@@ -481,7 +493,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 parameters
                     .transfer(control_input.receiving())
                     .expect("actual driver input receiving domain"),
-                control_input.context(binding, Arc::new(journal::Journal::default())),
+                control_input.context(binding, Arc::new(Journal::default())),
             )
             .await?;
         assert!(
@@ -498,7 +510,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         meter.transmitted.load(Ordering::Relaxed),
     );
     assert!(bytes.0 > 0 && bytes.1 > 0);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         bytes,
         (
@@ -521,8 +533,8 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         .write_all(b"stop\n")
         .await?;
     let mut records = Vec::new();
-    while let Some(line) = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await?? {
-        records.push(serde_json::from_str::<serde_json::Value>(&line)?);
+    while let Some(line) = time::timeout(Duration::from_secs(5), lines.next_line()).await?? {
+        records.push(serde_json::from_str::<Value>(&line)?);
     }
     assert!(peer.wait().await?.success());
     let final_record = records

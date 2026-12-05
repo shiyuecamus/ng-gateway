@@ -1,6 +1,7 @@
 //! Independent IEC control report frames and fail-closed correlation shapes.
 //! The fixed peer uses one generated model in all three edition modes.
 
+use codec::{Limits, Request};
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as BudgetLimits},
     ber::EncodeLimits,
@@ -20,7 +21,7 @@ use ng_proto_iec61850::{
         data::{AccessResult, BinaryTime, Data},
     },
 };
-use std::{borrow::Cow, error::Error, path::PathBuf};
+use std::{borrow::Cow, env, error::Error, fs, path::PathBuf, str as std_str};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -48,22 +49,22 @@ fn decode_hex(line: &str) -> TestResult<Vec<u8>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| -> TestResult<u8> { Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?) })
+        .map(|pair| -> TestResult<u8> { Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?) })
         .collect::<TestResult<Vec<_>>>()
 }
 
 #[test]
 #[ignore = "requires live fixed-commit libIEC61850 control capture"]
 fn live_independent_peer_control_terminations_keep_their_exact_wire_identity() -> TestResult {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     if !matches!(edition.as_str(), "ed1" | "ed2" | "ed21") {
         return Err("unsupported live control peer edition".into());
     }
-    let path = PathBuf::from(std::env::var("NG_IEC61850_CONTROL_CAPTURE_PATH")?);
+    let path = PathBuf::from(env::var("NG_IEC61850_CONTROL_CAPTURE_PATH")?);
     if !path.is_absolute() || !path.is_file() {
         return Err("live control capture must be an existing absolute file".into());
     }
-    let capture = std::fs::read_to_string(path)?;
+    let capture = fs::read_to_string(path)?;
     let mut verified_types = 0usize;
     for line in capture
         .lines()
@@ -74,7 +75,7 @@ fn live_independent_peer_control_terminations_keep_their_exact_wire_identity() -
         if let Pdu::Response {
             service: Response::GetVariableAccessAttributes { specification, .. },
             ..
-        } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+        } = codec::decode(&raw, Limits::default(), &mut budget)?
         {
             let model = [
                 Model::DirectNormal,
@@ -149,8 +150,7 @@ fn live_independent_peer_control_terminations_keep_their_exact_wire_identity() -
 
 fn classify(raw: &[u8]) -> TestResult<Option<ControlReport<'_>>> {
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let Pdu::Unconfirmed(information) = codec::decode(raw, codec::Limits::default(), &mut budget)?
-    else {
+    let Pdu::Unconfirmed(information) = codec::decode(raw, Limits::default(), &mut budget)? else {
         return Err("independent vector is not InformationReport".into());
     };
     Ok(control::classify(information)?)
@@ -172,7 +172,7 @@ fn independent_control_object_types_are_validated_for_each_control_model() -> Te
         let Pdu::Response {
             service: Response::GetVariableAccessAttributes { specification, .. },
             ..
-        } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+        } = codec::decode(&raw, Limits::default(), &mut budget)?
         else {
             return Err("independent control type response is not GVA".into());
         };
@@ -204,7 +204,7 @@ fn control_type_conflicts_and_unverified_request_fields_are_rejected() -> TestRe
             mut specification, ..
         },
         ..
-    } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    } = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("independent SBO control type is not GVA".into());
     };
@@ -221,7 +221,7 @@ fn control_type_conflicts_and_unverified_request_fields_are_rejected() -> TestRe
     let Pdu::Response {
         service: Response::GetVariableAccessAttributes { specification, .. },
         ..
-    } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    } = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("independent enhanced control type is not GVA".into());
     };
@@ -270,7 +270,7 @@ fn control_type_conflicts_and_unverified_request_fields_are_rejected() -> TestRe
     let Pdu::Response {
         service: Response::GetVariableAccessAttributes { specification, .. },
         ..
-    } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    } = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("independent direct control type is not GVA".into());
     };
@@ -291,7 +291,7 @@ fn control_origin_identifier_obeys_the_actual_online_octet_length() -> TestResul
             mut specification, ..
         },
         ..
-    } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    } = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("independent direct control type is not GVA".into());
     };
@@ -373,7 +373,7 @@ fn online_control_type_variants_are_checked_without_a_global_edition_guess() -> 
             mut specification, ..
         },
         ..
-    } = codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    } = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("independent control type response is not GVA".into());
     };
@@ -422,7 +422,7 @@ fn online_control_type_variants_are_checked_without_a_global_edition_guess() -> 
         test: false,
     };
     for phase in [CheckedPhase::SelectWithValue, CheckedPhase::Operate] {
-        let codec::Request::Write { values, .. } = layout.checked_write(
+        let Request::Write { values, .. } = layout.checked_write(
             phase,
             fields(),
             Checks {
@@ -453,7 +453,7 @@ fn online_control_type_variants_are_checked_without_a_global_edition_guess() -> 
         assert_eq!(check.bit(0), Some(true));
         assert_eq!(check.bit(1), Some(false));
     }
-    let codec::Request::Write { values, .. } = layout.cancel(fields())? else {
+    let Request::Write { values, .. } = layout.cancel(fields())? else {
         return Err("Cancel was not MMS Write".into());
     };
     let [Data::Structure(fields)] =
@@ -549,7 +549,7 @@ fn control_requests_match_independent_client_wire_values() -> TestResult {
         let Pdu::Response {
             service: Response::GetVariableAccessAttributes { specification, .. },
             ..
-        } = codec::decode(&type_raw, codec::Limits::default(), &mut budget)?
+        } = codec::decode(&type_raw, Limits::default(), &mut budget)?
         else {
             return Err("independent control type response is not GVA".into());
         };
@@ -560,14 +560,14 @@ fn control_requests_match_independent_client_wire_values() -> TestResult {
         let raw = vector(name)?;
         let mut budget = DecodeBudget::new(BudgetLimits::default())?;
         let Pdu::Request { invoke_id, service } =
-            codec::decode(&raw, codec::Limits::default(), &mut budget)?
+            codec::decode(&raw, Limits::default(), &mut budget)?
         else {
             return Err("independent control request is not confirmed MMS".into());
         };
         let built = if phase == VectorPhase::Select {
             layout.select()?
         } else {
-            let codec::Request::Write { values, .. } = service else {
+            let Request::Write { values, .. } = service else {
                 return Err("independent control request is not Write".into());
             };
             let [Data::Structure(fields)] = <[Data<'_>; 1]>::try_from(values)
@@ -644,16 +644,16 @@ fn control_requests_match_independent_client_wire_values() -> TestResult {
         let encoded = codec::encode_request(
             invoke_id,
             &built,
-            codec::Limits::default(),
+            Limits::default(),
             EncodeLimits::default(),
             &mut budget,
         )?;
         // BER permits any nonzero octet for TRUE; the two encoders choose 0xff
         // and 0x01 respectively, so compare the decoded protocol values.
         let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-        let rebuilt = codec::decode(&encoded, codec::Limits::default(), &mut budget)?;
+        let rebuilt = codec::decode(&encoded, Limits::default(), &mut budget)?;
         let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-        let original = codec::decode(&raw, codec::Limits::default(), &mut budget)?;
+        let original = codec::decode(&raw, Limits::default(), &mut budget)?;
         assert_eq!(rebuilt, original, "independent request differs: {name}");
     }
     Ok(())
@@ -739,8 +739,7 @@ fn negative_termination_with_another_object_is_never_correlated() -> TestResult 
 fn negative_termination_with_another_control_number_is_never_correlated() -> TestResult {
     let raw = vector("negative_sbo_enhanced_ed2")?;
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let Pdu::Unconfirmed(mut information) =
-        codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    let Pdu::Unconfirmed(mut information) = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("negative vector is not InformationReport".into());
     };
@@ -756,8 +755,7 @@ fn negative_termination_with_another_control_number_is_never_correlated() -> Tes
 fn control_timestamp_and_optional_fields_follow_the_observed_wire_shape() -> TestResult {
     let raw = vector("positive_direct_enhanced_ed2")?;
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let Pdu::Unconfirmed(mut information) =
-        codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    let Pdu::Unconfirmed(mut information) = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("positive vector is not InformationReport".into());
     };
@@ -781,8 +779,7 @@ fn control_timestamp_and_optional_fields_follow_the_observed_wire_shape() -> Tes
     assert_eq!(operate.timestamp, ControlTimestamp::Binary([0; 6]));
 
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    let Pdu::Unconfirmed(mut information) =
-        codec::decode(&raw, codec::Limits::default(), &mut budget)?
+    let Pdu::Unconfirmed(mut information) = codec::decode(&raw, Limits::default(), &mut budget)?
     else {
         return Err("positive vector is not InformationReport".into());
     };

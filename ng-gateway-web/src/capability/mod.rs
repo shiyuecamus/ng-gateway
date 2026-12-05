@@ -2,19 +2,28 @@
 
 pub(crate) mod certificate;
 
-use crate::response::error::WebError;
+use crate::{ingress, response::error::WebError};
 use actix_web::{
     body::{BodySize, BoxBody, MessageBody},
     Error, HttpResponse, HttpResponseBuilder,
 };
 use bytes::Bytes;
 use ng_gateway_domain::{
+    error::{NGError, NGResult},
     ports::capability::{CapabilityResult, ObservationPublication, ObservationResponse},
     web::input::RequestInput,
 };
-use ng_gateway_runtime::admission::output::Output;
+use ng_gateway_runtime::admission::{
+    blocking::BlockingWork,
+    future::AdmittedFuture,
+    output::{Output, OutputOwner},
+    ByteBudget,
+};
 use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
     future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -69,7 +78,7 @@ impl MessageBody for ObservationBody {
 
 /// Native response owner keeps the actual producing publication and its original allocation domain.
 struct ObservationOutput {
-    revoked: Mutex<Option<ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>>>,
+    revoked: Mutex<Option<AdmittedFuture<'static, ()>>>,
     publication: Arc<dyn ObservationPublication>,
     request: Output,
 }
@@ -87,63 +96,56 @@ impl ObservationOutputBinding {
 }
 impl ObservationOutput {
     /// Preserve native I/O failure classes without retaining an untrusted diagnostic string.
-    fn io_error(error: ng_gateway_domain::error::NGError) -> std::io::Error {
-        std::io::Error::from(match error {
-            ng_gateway_domain::error::NGError::Timeout(_) => std::io::ErrorKind::TimedOut,
-            ng_gateway_domain::error::NGError::Authentication(_) => {
-                std::io::ErrorKind::PermissionDenied
-            }
-            ng_gateway_domain::error::NGError::ResourceExhausted(_) => {
-                std::io::ErrorKind::OutOfMemory
-            }
-            _ => std::io::ErrorKind::ConnectionAborted,
+    fn io_error(error: NGError) -> IoError {
+        IoError::from(match error {
+            NGError::Timeout(_) => StdErrorKind::TimedOut,
+            NGError::Authentication(_) => StdErrorKind::PermissionDenied,
+            NGError::ResourceExhausted(_) => StdErrorKind::OutOfMemory,
+            _ => StdErrorKind::ConnectionAborted,
         })
     }
 }
-impl std::fmt::Debug for ObservationOutput {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for ObservationOutput {
+    fn fmt(&self, out: &mut Formatter<'_>) -> FmtResult {
         out.debug_struct("ObservationOutput")
             .finish_non_exhaustive()
     }
 }
-impl ng_gateway_runtime::admission::output::OutputOwner for ObservationOutput {
-    fn check_output(&self) -> std::io::Result<()> {
+impl OutputOwner for ObservationOutput {
+    fn check_output(&self) -> StdResult<()> {
         self.request.check_output()?;
         self.publication.check().map_err(Self::io_error)
     }
-    fn poll_output(&self, context: &mut Context<'_>) -> std::io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.request.poll_output(context)?;
         self.publication.check().map_err(Self::io_error)?;
         let mut revoked = self
             .revoked
             .lock()
-            .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+            .map_err(|_| StdErrorKind::ConnectionAborted)?;
         if let Some(future) = revoked.as_mut() {
             if Pin::new(future).poll(context).is_pending() {
                 return self.check_output();
             }
         }
         revoked.take();
-        Err(std::io::ErrorKind::ConnectionAborted.into())
+        Err(StdErrorKind::ConnectionAborted.into())
     }
-    fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+    fn allocation_budget(&self) -> &ByteBudget {
         self.publication.host_budget()
     }
     fn spawn_blocking(
         &self,
-        work: ng_gateway_runtime::admission::blocking::BlockingWork,
-    ) -> std::io::Result<
-        ng_gateway_runtime::admission::future::AdmittedFuture<'static, std::io::Result<()>>,
-    > {
+        work: BlockingWork,
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
         self.check_output()?;
         let registration = Arc::clone(&self.publication)
             .spawn_blocking(work)
             .map_err(Self::io_error)?;
-        ng_gateway_runtime::admission::future::AdmittedFuture::new(
-            self.allocation_budget(),
-            move || async move { registration.await.map_err(Self::io_error) },
-        )
-        .ok_or_else(|| std::io::ErrorKind::OutOfMemory.into())
+        AdmittedFuture::new(self.allocation_budget(), move || async move {
+            registration.await.map_err(Self::io_error)
+        })
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
     }
     fn cancel_output(&self) {
         self.request.cancel_output();
@@ -156,12 +158,12 @@ impl ObservationBody {
         bytes: RequestInput<Vec<u8>>,
         publication: Arc<dyn ObservationPublication>,
     ) -> Result<Self, WebError> {
-        bytes.check().map_err(crate::ingress::input_error)?;
+        bytes.check().map_err(ingress::input_error)?;
         publication.check().map_err(WebError::from)?;
         let size = bytes.len() as u64;
         bytes
-            .reserve(std::mem::size_of::<WorkbookBacking>())
-            .map_err(crate::ingress::input_error)?;
+            .reserve(mem::size_of::<WorkbookBacking>())
+            .map_err(ingress::input_error)?;
         Ok(Self {
             bytes: Bytes::from_owner(WorkbookBacking {
                 bytes,
@@ -174,7 +176,7 @@ impl ObservationBody {
     }
 
     /// Create a response-carried owner before the body can be transformed or erased.
-    fn output_owner(&self, request: Output) -> ng_gateway_domain::error::NGResult<Output> {
+    fn output_owner(&self, request: Output) -> NGResult<Output> {
         self.publication.check()?;
         let revoked = Arc::clone(&self.publication).revoked()?;
         Output::new(ObservationOutput {
@@ -182,9 +184,7 @@ impl ObservationBody {
             publication: Arc::clone(&self.publication),
             request,
         })
-        .map_err(|_| {
-            ng_gateway_domain::error::NGError::ResourceExhausted("native response owner".into())
-        })
+        .map_err(|_| NGError::ResourceExhausted("native response owner".into()))
     }
 }
 
@@ -205,7 +205,7 @@ impl ObservationBody {
         self,
         builder: &mut HttpResponseBuilder,
     ) -> Result<HttpResponse, WebError> {
-        let request = Output::current().map_err(crate::ingress::input_error)?;
+        let request = Output::current().map_err(ingress::input_error)?;
         let owner = self.output_owner(request.clone()).map_err(WebError::from)?;
         let body = BoxBody::try_new(self, owner.allocation_budget())
             .map_err(|_| WebError::ServiceUnavailable)?;
@@ -229,9 +229,10 @@ pub(crate) mod tests {
         error::{NGError, NGResult},
         ports::capability::CapabilityPublication,
     };
+    use ng_gateway_error::capability::CapabilityError;
     use ng_gateway_native::budget::HostBudgetProvider;
     use ng_gateway_runtime::{
-        admission::ByteBudget,
+        admission::{blocking::BlockingWork, future::AdmittedFuture, ByteBudget},
         cancellation::Authority,
         execution::{RuntimeContext, RuntimeOwner},
     };
@@ -240,12 +241,18 @@ pub(crate) mod tests {
         cancellation::Authority as SdkAuthority,
         capability::{Context as ObservationContext, ResponseReservation},
     };
+    use serde::Serialize;
     use std::{
+        error::Error as StdError,
         future::poll_fn,
+        io::ErrorKind as StdErrorKind,
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
-    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+    use tokio::{
+        runtime::{Builder, Runtime},
+        sync::{OwnedSemaphorePermit, Semaphore},
+    };
 
     struct Reservation {
         budget: SdkBudget,
@@ -258,15 +265,12 @@ pub(crate) mod tests {
         fn allocation_budget(&self) -> &SdkBudget {
             &self.budget
         }
-        fn reserve_response(
-            &self,
-            size: usize,
-        ) -> Result<ByteLease, ng_gateway_error::capability::CapabilityError> {
-            self.budget.reserve(size).ok_or(
-                ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+        fn reserve_response(&self, size: usize) -> Result<ByteLease, CapabilityError> {
+            self.budget
+                .reserve(size)
+                .ok_or(CapabilityError::ResourceExhausted {
                     resource: "body fixture",
-                },
-            )
+                })
         }
     }
     struct Publication {
@@ -279,14 +283,9 @@ pub(crate) mod tests {
         /// This parsing-only fixture has no host executor and refuses native submission.
         fn spawn_blocking(
             self: Arc<Self>,
-            _work: ng_gateway_runtime::admission::blocking::BlockingWork,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<
-                'static,
-                ng_gateway_domain::error::NGResult<()>,
-            >,
-        > {
-            Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
+            _work: BlockingWork,
+        ) -> NGResult<AdmittedFuture<'static, NGResult<()>>> {
+            Err(NGError::ServiceUnavailable)
         }
 
         fn context(&self) -> &ObservationContext {
@@ -305,23 +304,12 @@ pub(crate) mod tests {
         async fn verify(&self) -> NGResult<()> {
             self.check()
         }
-        fn revoked(
-            self: Arc<Self>,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
-        > {
+        fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>> {
             let budget = self.host_budget().clone();
-            ng_gateway_runtime::admission::future::AdmittedFuture::new(
-                &budget,
-                move || async move {
-                    self.context().cancellation().cancelled().await;
-                },
-            )
-            .ok_or_else(|| {
-                ng_gateway_domain::error::NGError::ResourceExhausted(
-                    "publication revocation future".into(),
-                )
+            AdmittedFuture::new(&budget, move || async move {
+                self.context().cancellation().cancelled().await;
             })
+            .ok_or_else(|| NGError::ResourceExhausted("publication revocation future".into()))
         }
     }
     impl CapabilityPublication for Publication {
@@ -344,7 +332,7 @@ pub(crate) mod tests {
     );
 
     /// Pure conversion fixture: real response admission, no host authority or native executor.
-    pub(crate) fn workbook_fixture(value: &impl serde::Serialize) -> NGResult<WorkbookFixture> {
+    pub(crate) fn workbook_fixture(value: &impl Serialize) -> NGResult<WorkbookFixture> {
         let Fixture {
             body,
             budget,
@@ -402,7 +390,7 @@ pub(crate) mod tests {
     /// A yielded Bytes slice retains the entire actual admitted backing after the body is dropped.
     #[tokio::test]
     async fn yielded_body_alias_keeps_original_credit_until_its_actual_release(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let Fixture {
             mut body,
             budget,
@@ -430,7 +418,7 @@ pub(crate) mod tests {
     /// Every HTTP body poll checks the captured authority instead of trusting native completion.
     #[tokio::test]
     async fn revoked_publication_stops_the_next_chunk_without_releasing_an_earlier_alias(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let Fixture {
             mut body,
             budget,
@@ -463,10 +451,10 @@ pub(crate) mod tests {
     /// Native output keeps the exact HTTP arrival and the producing capability backing.
     #[test]
     fn admitted_response_body_keeps_revocation_and_late_backing_ownership(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let request_budget = ByteBudget::try_new(512 * 1024)?;
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
+        let (runtime, execution): (Runtime, RuntimeContext) = RuntimeOwner::build(
+            Builder::new_current_thread().enable_all(),
             request_budget.clone(),
         )?
         .into();
@@ -504,7 +492,7 @@ pub(crate) mod tests {
             drop(unrelated);
             assert!(matches!(
                 Owner::arrive(&transport, Instant::now()),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+                Err(error) if error.kind() == StdErrorKind::WouldBlock
             ));
             let (head, mut body) = response.into_parts();
             let first = poll_fn(|cx| Pin::new(&mut body).poll_next(cx))

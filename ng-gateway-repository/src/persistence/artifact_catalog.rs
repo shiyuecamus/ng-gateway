@@ -2,6 +2,7 @@
 
 use super::{
     app::{Column as AppColumn, Entity as App},
+    begin_writer,
     integer_enum::SourceType as StoredSource,
     plugin::{
         ActiveModel as PluginActiveModel, Column as PluginColumn, Entity as Plugin,
@@ -14,22 +15,102 @@ use crate::{
     persistence::driver::{
         ActiveModel as DriverActiveModel, Column as DriverColumn, Entity as Driver,
     },
+    writer::{input as writer_input, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use ng_gateway_domain::{
     domain::{control::ControlCapacity, driver::NewDriver, plugin::NewPlugin},
-    error::{init::InitContextError, storage::StorageError, NGError, NGResult},
+    error::{
+        init::InitContextError,
+        storage::{StorageError, WriterError},
+        NGError, NGResult,
+    },
     ports::builtin_artifacts::{BuiltinArtifactStore, DiscoveredArtifacts},
 };
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::Shared,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, Set, TransactionTrait,
+    QueryFilter, Set,
 };
+use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 
+/// Variable backing owned by an accepted catalog definition; artifact file contents stay on disk.
+pub(crate) trait RegistrationInput {
+    fn retained_fields(&self) -> ([usize; 8], &JsonValue);
+}
+
+impl RegistrationInput for NewDriver {
+    fn retained_fields(&self) -> ([usize; 8], &JsonValue) {
+        (
+            [
+                self.name.capacity(),
+                self.description.as_ref().map_or(0, String::capacity),
+                self.driver_type.capacity(),
+                self.version.capacity(),
+                self.boot_contract.capacity(),
+                self.sdk_version.capacity(),
+                self.path.capacity(),
+                self.checksum.capacity(),
+            ],
+            &self.metadata,
+        )
+    }
+}
+
+impl RegistrationInput for NewPlugin {
+    fn retained_fields(&self) -> ([usize; 8], &JsonValue) {
+        (
+            [
+                self.name.capacity(),
+                self.description.as_ref().map_or(0, String::capacity),
+                self.plugin_type.capacity(),
+                self.version.capacity(),
+                self.boot_contract.capacity(),
+                self.sdk_version.capacity(),
+                self.path.capacity(),
+                self.checksum.capacity(),
+            ],
+            &self.metadata,
+        )
+    }
+}
+
+fn charge_definition(
+    admission: &mut WriteAdmission,
+    value: &impl RegistrationInput,
+    work_limit: usize,
+) -> Result<(), WriterError> {
+    let (fields, json) = value.retained_fields();
+    for bytes in fields {
+        admission.charge_bytes(bytes)?;
+    }
+    admission.charge_json(json, work_limit)
+}
+
+pub(crate) fn registration_cost<T: RegistrationInput>(
+    input: &T,
+    work_limit: usize,
+) -> Result<WriteAdmission, WriterError> {
+    if work_limit == 0 {
+        return Err(WriterError::Unavailable);
+    }
+    let mut admission = WriteAdmission {
+        class: WriteClass::Application,
+        bytes: size_of::<T>(),
+        work: 1,
+        deadline: None,
+    };
+    charge_definition(&mut admission, input, work_limit)?;
+    Ok(admission)
+}
+
 impl SqliteRepository {
-    /// Commit one complete discovery result or retain every previous definition.
+    #[cfg(test)]
     async fn sync_records(
         db: &DatabaseConnection,
         drivers: Vec<NewDriver>,
@@ -37,20 +118,10 @@ impl SqliteRepository {
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
     ) -> NGResult<()> {
-        let transaction = db.begin().await.map_err(StorageError::database)?;
-        let result = async {
-            Self::sync_drivers(&transaction, drivers, limits, receiving).await?;
-            Self::sync_plugins(&transaction, plugins).await
-        }
-        .await;
-        if let Err(error) = result {
-            transaction
-                .rollback()
-                .await
-                .map_err(StorageError::database)?;
-            return Err(error);
-        }
-        transaction.commit().await.map_err(StorageError::database)?;
+        let tx = begin_writer(db).await?;
+        Self::sync_drivers(&tx, drivers, limits, receiving).await?;
+        Self::sync_plugins(&tx, plugins).await?;
+        tx.commit().await.map_err(StorageError::database)?;
         Ok(())
     }
 
@@ -131,7 +202,7 @@ impl SqliteRepository {
                     active.path = Set(new_driver.path);
                     active.checksum = Set(new_driver.checksum);
                     active.metadata = Set(new_driver.metadata);
-                    active.updated_at = Set(Some(chrono::Utc::now()));
+                    active.updated_at = Set(Some(Utc::now()));
 
                     DriverRepository::update(active, db, limits, receiving)
                         .await
@@ -159,7 +230,7 @@ impl SqliteRepository {
                     existing_map.keys().collect::<Vec<_>>()
                 );
                 for id in ids_to_delete {
-                    DriverRepository::delete(id, db, receiving, drop)
+                    DriverRepository::delete(id, db, receiving, |_| Ok(()))
                         .await
                         .map_err(|error| error.into_received_error(receiving))?;
                 }
@@ -183,7 +254,7 @@ impl SqliteRepository {
                     "Removing all builtin drivers as disk directory is empty/scanned empty"
                 );
                 for id in ids_to_delete {
-                    DriverRepository::delete(id, db, receiving, drop)
+                    DriverRepository::delete(id, db, receiving, |_| Ok(()))
                         .await
                         .map_err(|error| error.into_received_error(receiving))?;
                 }
@@ -263,7 +334,7 @@ impl SqliteRepository {
                     active.path = Set(new_plugin.path);
                     active.checksum = Set(new_plugin.checksum);
                     active.metadata = Set(new_plugin.metadata);
-                    active.updated_at = Set(Some(chrono::Utc::now()));
+                    active.updated_at = Set(Some(Utc::now()));
 
                     active.update(db).await.map_err(|e| {
                         NGError::InitContextError(InitContextError::Primitive(format!(
@@ -359,14 +430,81 @@ impl BuiltinArtifactStore for SqliteRepository {
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
     ) -> NGResult<()> {
-        Self::sync_records(
-            self.connection(),
-            discovered.drivers,
-            discovered.plugins,
-            limits,
-            receiving,
-        )
-        .await
+        let limit = self.writer.application_work_limit();
+        if limit == 0 {
+            return Err(WriterError::Unavailable.into());
+        }
+        let mut admission = WriteAdmission {
+            class: WriteClass::Control,
+            bytes: size_of::<SyncCatalogue>(),
+            work: 1,
+            deadline: None,
+        };
+        admission.charge_bytes(
+            discovered
+                .drivers
+                .capacity()
+                .checked_mul(size_of::<NewDriver>())
+                .ok_or(WriterError::TooLarge)?,
+        )?;
+        admission.charge_bytes(
+            discovered
+                .plugins
+                .capacity()
+                .checked_mul(size_of::<NewPlugin>())
+                .ok_or(WriterError::TooLarge)?,
+        )?;
+        for driver in &discovered.drivers {
+            charge_definition(&mut admission, driver, limit)?;
+        }
+        for plugin in &discovered.plugins {
+            charge_definition(&mut admission, plugin, limit)?;
+        }
+        self.writer
+            .submit(admission, || {
+                let input = self.writer.retain_input(admission.bytes)?;
+                let mut discovered = discovered;
+                for driver in &mut discovered.drivers {
+                    writer_input::compact_numbers(&mut driver.metadata);
+                }
+                for plugin in &mut discovered.plugins {
+                    writer_input::compact_numbers(&mut plugin.metadata);
+                }
+                Ok(SyncCatalogue {
+                    discovered,
+                    limits: *limits,
+                    receiving: receiving.clone(),
+                    _input: input,
+                })
+            })
+            .await
+    }
+}
+
+/// Registration of a complete discovery family is one atomic, owned mutation.
+struct SyncCatalogue {
+    discovered: DiscoveredArtifacts,
+    limits: ControlCapacity,
+    receiving: Shared<DataLease>,
+    _input: ByteLease,
+}
+
+impl SyncCatalogue {
+    async fn apply(self, tx: &DatabaseTransaction) -> NGResult<()> {
+        SqliteRepository::sync_drivers(tx, self.discovered.drivers, &self.limits, &self.receiving)
+            .await?;
+        SqliteRepository::sync_plugins(tx, self.discovered.plugins).await
+    }
+}
+
+#[async_trait]
+impl WriteCommand for SyncCatalogue {
+    type Output = ();
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<()> {
+        let tx = begin_writer(db).await?;
+        let result = self.apply(&tx).await;
+        commit.conclude(tx, result).await
     }
 }
 
@@ -374,16 +512,21 @@ impl BuiltinArtifactStore for SqliteRepository {
 mod builtin_sync_tests {
     use super::*;
     use crate::control_authority::ControlAuthorityRepository;
+    use ::uuid::Uuid;
     use ng_gateway_domain::{
         domain::control::{ControlRouteProposal, ControlVerification, ControlVerificationState},
         enums::common::{OsArch, OsType, SourceType},
         settings::ControlSettings,
     };
     use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+    use ng_gateway_sdk::sdk;
     use ng_gateway_test_support::sqlite::InstalledSqlite;
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, QueryOrder, Statement};
+    use sea_orm::{
+        ConnectionTrait, Database, DatabaseBackend, QueryOrder, Statement, TransactionTrait,
+    };
+    use std::error::Error as StdError;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult = Result<(), Box<dyn StdError>>;
 
     async fn database() -> NGResult<(InstalledSqlite, DatabaseConnection)> {
         let installed = InstalledSqlite::new().await?;
@@ -397,6 +540,25 @@ mod builtin_sync_tests {
         ControlCapacity::from(&ControlSettings::default())
     }
 
+    #[test]
+    fn registration_measures_retained_capacity_and_fences_metadata_work() -> TestResult {
+        let mut normal = driver("budget");
+        normal.metadata = serde_json::json!({"points": ["x"]});
+        let base = registration_cost(&normal, 64)?;
+        let mut sparse = String::with_capacity(8192);
+        sparse.push('x');
+        normal.metadata["points"][0] = sparse.into();
+        let retained = registration_cost(&normal, 64)?;
+        assert!(retained.bytes >= base.bytes + 8191);
+        assert!(matches!(
+            registration_cost(&normal, 2),
+            Err(WriterError::TooLarge)
+        ));
+        normal.size = i64::MAX;
+        assert_eq!(registration_cost(&normal, 64)?.bytes, retained.bytes);
+        Ok(())
+    }
+
     fn driver(protocol: &str) -> NewDriver {
         NewDriver {
             name: format!("package {protocol}"),
@@ -404,8 +566,8 @@ mod builtin_sync_tests {
             driver_type: protocol.into(),
             source: SourceType::BuiltIn,
             version: "0.0.0-boot".into(),
-            boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
-            sdk_version: ng_gateway_sdk::sdk::SDK_VERSION.into(),
+            boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
+            sdk_version: sdk::SDK_VERSION.into(),
             os_type: OsType::Linux,
             os_arch: OsArch::Arm64,
             size: 100,
@@ -422,8 +584,8 @@ mod builtin_sync_tests {
             plugin_type: protocol.into(),
             source: SourceType::BuiltIn,
             version: "0.0.0-boot".into(),
-            boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
-            sdk_version: ng_gateway_sdk::sdk::SDK_VERSION.into(),
+            boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
+            sdk_version: sdk::SDK_VERSION.into(),
             os_type: OsType::Linux,
             os_arch: OsArch::Arm64,
             size: 100,
@@ -703,9 +865,10 @@ mod builtin_sync_tests {
         database.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
             "INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(7,1,'fixture','fixture',0,'{}')",
         )).await?;
-        let authority = uuid::Uuid::new_v4().try_into()?;
+        let authority = Uuid::new_v4().try_into()?;
+        let setup_tx = database.begin().await?;
         ControlAuthorityRepository::create(
-            &database,
+            &setup_tx,
             authority,
             "fixture".into(),
             "test:engineer",
@@ -719,7 +882,7 @@ mod builtin_sync_tests {
             evidence: serde_json::json!({"isolated":true}),
         };
         ControlAuthorityRepository::verify(
-            &database,
+            &setup_tx,
             authority,
             1,
             verification(),
@@ -728,7 +891,7 @@ mod builtin_sync_tests {
         )
         .await?;
         ControlAuthorityRepository::propose_route(
-            &database,
+            &setup_tx,
             ControlRouteProposal {
                 authority_id: authority,
                 channel_id: 1,
@@ -743,7 +906,7 @@ mod builtin_sync_tests {
         )
         .await?;
         let before = ControlAuthorityRepository::verify_route(
-            &database,
+            &setup_tx,
             7,
             1,
             verification(),
@@ -751,6 +914,7 @@ mod builtin_sync_tests {
             &receiving,
         )
         .await?;
+        setup_tx.commit().await?;
         let mut updated = first;
         updated.checksum = "b".repeat(64);
         SqliteRepository::sync_records(&database, vec![updated], vec![], &limits, &receiving)

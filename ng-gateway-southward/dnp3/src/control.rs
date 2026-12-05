@@ -300,19 +300,21 @@ fn invalid(message: &str) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Dnp3ControlMode;
     use dnp3::{
-        app::Variation,
+        app::{Iin, Iin1, Iin2, Variation},
         master::control::{CommandItemStatus, CommandOutcome},
     };
     use ng_gateway_sdk::{
         admission::{ByteBudget, ByteLease, DataLease},
         allocation::Shared,
-        control::{ControlIdentity, ControlProgress, ControlTarget},
+        control::{ControlIdentity, ControlProgress, ControlTarget, ProtocolCompletion},
         ingress::IngressGeneration,
         transform::Transform,
     };
+    use serde_json::Value as SerdeJsonValue;
 
-    use std::{sync::Arc, time::Instant};
+    use std::{error::Error as StdError, sync::Arc, time::Instant};
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
@@ -325,7 +327,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ControlProgress for Journal {
-        async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+        async fn validate_completion_evidence(&self, _: SerdeJsonValue) -> DriverResult<()> {
             Err(DriverError::ValidationError(
                 "unexpected audit-budget preflight".into(),
             ))
@@ -346,11 +348,7 @@ mod tests {
             ))
         }
 
-        async fn record_termination(
-            &self,
-            _: ng_gateway_sdk::control::ProtocolCompletion,
-            _: Value,
-        ) -> DriverResult<()> {
+        async fn record_termination(&self, _: ProtocolCompletion, _: Value) -> DriverResult<()> {
             Err(DriverError::ValidationError(
                 "unexpected DNP3 termination result".into(),
             ))
@@ -378,7 +376,7 @@ mod tests {
         CommandOutcome {
             function,
             sequence: 7,
-            iin: dnp3::app::Iin::default(),
+            iin: Iin::default(),
             items: statuses
                 .iter()
                 .enumerate()
@@ -419,7 +417,7 @@ mod tests {
             ControlOutcome::Indeterminate { .. }
         ));
         let mut conflict = outcome(FunctionCode::Select, &[CommandStatus::Success]);
-        conflict.iin.iin2 = dnp3::app::Iin2::PARAMETER_ERROR;
+        conflict.iin.iin2 = Iin2::PARAMETER_ERROR;
         assert!(matches!(
             classify_command(conflict),
             ControlOutcome::Indeterminate { .. }
@@ -428,7 +426,7 @@ mod tests {
             FunctionCode::DirectOperate,
             &[CommandStatus::Success, CommandStatus::NotSupported],
         );
-        partial.iin.iin2 = dnp3::app::Iin2::PARAMETER_ERROR;
+        partial.iin.iin2 = Iin2::PARAMETER_ERROR;
         assert!(matches!(
             classify_command(partial),
             ControlOutcome::PartialServiceAcceptance { .. }
@@ -438,7 +436,7 @@ mod tests {
     #[test]
     fn definitive_iin_rejection_and_interrupted_native_services_remain_distinct() -> DriverResult<()>
     {
-        let iin = dnp3::app::Iin::new(dnp3::app::Iin1::default(), dnp3::app::Iin2::PARAMETER_ERROR);
+        let iin = Iin::new(Iin1::default(), Iin2::PARAMETER_ERROR);
         assert!(matches!(
             classify_task_error(TaskError::RejectedByIin2(iin))?,
             ControlOutcome::ProtocolRejected { .. }
@@ -455,8 +453,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_and_operate_need_separate_durable_host_grants(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    async fn select_and_operate_need_separate_durable_host_grants() -> Result<(), Box<dyn StdError>>
+    {
         let operation_id = Uuid::new_v4();
         let journal = Arc::new(Journal::default());
         // This standalone fixture owns its receiving domain; it is not a host identity witness.
@@ -522,7 +520,7 @@ mod tests {
             transform: Transform::default(),
             group: Dnp3CommandType::AnalogOutputCommand,
             index: 9,
-            control_mode: Some(crate::types::Dnp3ControlMode::SelectBeforeOperate),
+            control_mode: Some(Dnp3ControlMode::SelectBeforeOperate),
             crob_count: None,
             crob_on_time_ms: None,
             crob_off_time_ms: None,

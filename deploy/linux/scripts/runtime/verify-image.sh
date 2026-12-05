@@ -162,7 +162,7 @@ else
   check_service "ng-gateway-dnsmasq.service" "true"
 fi
 
-HEALTH_STATUS=$(curl -fsS -o /dev/null -w "%{http_code}" http://127.0.0.1:8978/health 2>/dev/null || echo "000")
+HEALTH_STATUS=$(curl -fsS -o /dev/null -w "%{http_code}" http://127.0.0.1:8978/health/ready 2>/dev/null || echo "000")
 if [[ "${HEALTH_STATUS}" == "200" ]]; then
   check_pass "services" "HTTP health check" "HTTP ${HEALTH_STATUS}"
 else

@@ -10,7 +10,10 @@ use crate::{
     },
     response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_contracts::management::user::{UserPageRecord, UserPageView};
+use ng_gateway_contracts::management::{
+    identity::{AuthProfileRole, AuthProfileView},
+    user::{UserPageRecord, UserPageView},
+};
 use ng_gateway_domain::{
     domain::user::UserInfo,
     json_bound::value_bound_from_slice,
@@ -22,8 +25,9 @@ use ng_gateway_domain::{
     },
     web::input::RequestInput,
 };
+use ng_gateway_runtime::allocation::Shared;
 use serde_json::Value;
-use std::io;
+use std::{convert, io::ErrorKind as StdErrorKind};
 /// Separate capacity/paging from the unchanged storage error category.
 pub(in crate::api::boot) fn failure(error: UserProfileReadError) -> WebError {
     match error {
@@ -97,7 +101,7 @@ fn decode<T>(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
@@ -108,7 +112,7 @@ pub(in crate::api::boot) fn receive_records(
     snapshot: &dyn UserProfileRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<Vec<UserInfo>>> {
-    match decode(snapshot, &input, std::convert::identity) {
+    match decode(snapshot, &input, convert::identity) {
         Ok(value) => value.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }
@@ -120,6 +124,21 @@ pub(in crate::api::boot) fn receive_list(
 ) -> RequestInput<WebResult<WebResponse<Vec<UserInfo>>>> {
     receive_records(snapshot, input).map(|result| result.map(WebResponse::ok))
 }
+fn user_record(user: UserInfo) -> UserPageRecord {
+    UserPageRecord {
+        id: user.id,
+        username: user.username,
+        nickname: user.nickname,
+        avatar: user.avatar,
+        phone: user.phone,
+        email: user.email,
+        status: user.status as i16,
+        additional_info: user.additional_info,
+        created_at: user.created_at,
+        updated_at: user.updated_at,
+    }
+}
+
 /// Build the user page wire payload inside the original receiving lease.
 pub(in crate::api::boot) fn receive_page(
     snapshot: &dyn UserProfileRows,
@@ -132,18 +151,7 @@ pub(in crate::api::boot) fn receive_page(
             ))
         });
     };
-    let records = decode(snapshot, &input, |user| UserPageRecord {
-        id: user.id,
-        username: user.username,
-        nickname: user.nickname,
-        avatar: user.avatar,
-        phone: user.phone,
-        email: user.email,
-        status: user.status as i16,
-        additional_info: user.additional_info,
-        created_at: user.created_at,
-        updated_at: user.updated_at,
-    });
+    let records = decode(snapshot, &input, user_record);
     match records {
         Ok(records) => records.map(|records| {
             Ok(WebResponse::ok(UserPageView {
@@ -183,20 +191,21 @@ pub(in crate::api::boot) fn receive_user(
 
 /// Combine two already admitted values sharing this exact request storage receipt.
 pub(in crate::api::boot) fn with_roles(
-    user: RequestInput<ng_gateway_domain::domain::user::UserInfoWithRoles>,
-    roles: RequestInput<Vec<ng_gateway_domain::domain::role::SimpleRole>>,
-) -> RequestInput<WebResult<ng_gateway_domain::domain::user::UserInfoWithRoles>> {
-    if !ng_gateway_runtime::allocation::Shared::ptr_eq(
-        user.storage_credit(),
-        roles.storage_credit(),
-    ) {
+    user: RequestInput<UserInfo>,
+    must_change_password: bool,
+    roles: RequestInput<Vec<AuthProfileRole>>,
+) -> RequestInput<WebResult<AuthProfileView>> {
+    if !Shared::ptr_eq(user.storage_credit(), roles.storage_credit()) {
         drop(roles);
         return user.map(|_| Err(WebError::ServiceUnavailable));
     }
     let role_parts = roles.into_parts();
-    let result = user.map(|mut user| {
-        user.roles = Some(role_parts.value);
-        Ok(user)
+    let result = user.map(|user| {
+        Ok(AuthProfileView {
+            user: user_record(user),
+            must_change_password,
+            roles: role_parts.value,
+        })
     });
     drop(role_parts.retention);
     result
@@ -208,7 +217,7 @@ pub(in crate::api::boot) async fn current_user(
     user_id: i32,
     bootstrap_required: bool,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<ng_gateway_domain::domain::user::UserInfoWithRoles>> {
+) -> RequestInput<WebResult<AuthProfileView>> {
     let user = match profiles
         .receive(
             input.map(|()| UserProfileRead::Detail(user_id)),
@@ -220,11 +229,6 @@ pub(in crate::api::boot) async fn current_user(
         Ok(user) => user,
         Err(error) => return error.map(Err),
     };
-    let user = user.map(|user| {
-        let mut user: ng_gateway_domain::domain::user::UserInfoWithRoles = user.into();
-        user.must_change_password = bootstrap_required;
-        user
-    });
     let roles = role_reads
         .receive(
             user.context().map(|()| RoleSelection::Assigned(user_id)),
@@ -239,7 +243,7 @@ pub(in crate::api::boot) async fn current_user(
         Ok(value) => value,
         Err(error) => return error.map(Err),
     };
-    with_roles(user, roles)
+    with_roles(user, bootstrap_required, roles)
 }
 /// Keep the role dialog's existence-only check and literal User-404 before role decoding.
 pub(in crate::api::boot) async fn assigned_ids(

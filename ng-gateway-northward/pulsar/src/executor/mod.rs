@@ -1,25 +1,27 @@
 //! Attempt-owned native tasks using the original SDK domain and real join handles.
 
+use bytes::Bytes;
 use ng_gateway_runtime::{
     admission::{
-        blocking::{BlockingCompletion, BlockingJob, BlockingWork},
+        blocking::{BlockingCompletion, BlockingJob, BlockingResult, BlockingWork},
         task::TaskSet,
         ByteBudget,
     },
-    allocation::Shared,
+    allocation::{BackingOwner, Shared},
 };
-use pulsar::executor::{Delay, Executor, ExecutorKind, Interval, JoinHandle};
+use pulsar::executor::{Delay, Executor, ExecutorKind, Interval, JoinHandle, PayloadAdmission};
 use std::{
     future::{poll_fn, Future},
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::Poll,
     time::Duration,
 };
 use tokio::{
     runtime::Handle,
     sync::{Mutex as AsyncMutex, Notify},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -63,9 +65,9 @@ impl PulsarExecutor {
         budget: &ByteBudget,
         async_capacity: usize,
         blocking_capacity: usize,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         if async_capacity == 0 || blocking_capacity == 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let tasks = TaskSet::new(budget, async_capacity)?;
         let blocking = TaskSet::new(budget, blocking_capacity)?;
@@ -85,7 +87,7 @@ impl PulsarExecutor {
             failed: CancellationToken::new(),
         })?);
         {
-            let mut state = executor.0.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            let mut state = executor.0.state.lock().map_err(|_| StdErrorKind::Other)?;
             let reaper = executor.clone();
             state
                 .supervisor
@@ -97,9 +99,9 @@ impl PulsarExecutor {
     }
 
     /// A spawn refusal is an observable attempt failure, never a silent Ready client.
-    pub(crate) fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> StdResult<()> {
         if self.0.failed.is_cancelled() {
-            Err(io::ErrorKind::OutOfMemory.into())
+            Err(StdErrorKind::OutOfMemory.into())
         } else {
             Ok(())
         }
@@ -164,17 +166,14 @@ impl PulsarExecutor {
     }
 
     /// Refuse before executing the caller, retaining result backing until real join.
-    fn blocking<F, T>(
-        &self,
-        work: F,
-    ) -> io::Result<ng_gateway_runtime::admission::blocking::BlockingResult<T>>
+    fn blocking<F, T>(&self, work: F) -> StdResult<BlockingResult<T>>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        let mut state = self.0.state.lock().map_err(|_| io::ErrorKind::Other)?;
+        let mut state = self.0.state.lock().map_err(|_| StdErrorKind::Other)?;
         if state.closed || self.0.failed.is_cancelled() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let (work, result) = BlockingWork::new(&self.0.budget, || move || Ok(work()))?;
         let (job, completion): (BlockingJob, BlockingCompletion) = work.into();
@@ -192,10 +191,10 @@ impl PulsarExecutor {
 
     /// Close admission, cancel async work and join every actual task, including DNS.
     /// A cancelled waiter leaves handles and backing in this same retained registry.
-    pub(crate) async fn shutdown(&self) -> io::Result<()> {
+    pub(crate) async fn shutdown(&self) -> StdResult<()> {
         let _drain = self.0.drain.lock().await;
         {
-            let mut state = self.0.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            let mut state = self.0.state.lock().map_err(|_| StdErrorKind::Other)?;
             state.closed = true;
             state.tasks.abort_all();
             state.supervisor.abort_all();
@@ -203,7 +202,7 @@ impl PulsarExecutor {
         poll_fn(|context| {
             let mut state = match self.0.state.lock() {
                 Ok(state) => state,
-                Err(_) => return Poll::Ready(Err(io::ErrorKind::Other.into())),
+                Err(_) => return Poll::Ready(Err(StdErrorKind::Other.into())),
             };
             loop {
                 match state.tasks.poll_join_next(context) {
@@ -235,7 +234,7 @@ impl PulsarExecutor {
                 state.supervisor.close()?;
                 state.blocking.close()?;
                 Poll::Ready(if state.join_failed {
-                    Err(io::ErrorKind::Other.into())
+                    Err(StdErrorKind::Other.into())
                 } else {
                     Ok(())
                 })
@@ -248,29 +247,27 @@ impl PulsarExecutor {
 }
 
 impl Executor for PulsarExecutor {
-    fn payload_admission(&self) -> Option<pulsar::executor::PayloadAdmission> {
+    fn payload_admission(&self) -> Option<PayloadAdmission> {
         let original = self.0.budget.clone();
-        Some(std::sync::Arc::new(move |capacity| {
+        Some(Arc::new(move |capacity| {
             let credit = original
                 .reserve(capacity)
-                .ok_or(io::ErrorKind::OutOfMemory)?;
-            Ok(bytes::Bytes::from_owner(
-                ng_gateway_runtime::allocation::BackingOwner::new([0u8], credit),
-            ))
+                .ok_or(StdErrorKind::OutOfMemory)?;
+            Ok(Bytes::from_owner(BackingOwner::new([0u8], credit)))
         }))
     }
 
     /// Register the actual native future before it can run.
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) -> Result<(), ()> {
         let result = (|| {
-            let mut state = self.0.state.lock().map_err(|_| io::ErrorKind::Other)?;
+            let mut state = self.0.state.lock().map_err(|_| StdErrorKind::Other)?;
             if state.closed || self.0.failed.is_cancelled() {
-                return Err(io::ErrorKind::BrokenPipe.into());
+                return Err(StdErrorKind::BrokenPipe.into());
             }
             Self::reap_async(&mut state);
             if state.join_failed {
                 self.0.failed.cancel();
-                return Err(io::ErrorKind::Other.into());
+                return Err(StdErrorKind::Other.into());
             }
             state.tasks.try_spawn_on(&self.0.runtime, move || future)
         })();
@@ -302,11 +299,11 @@ impl Executor for PulsarExecutor {
 
     /// Use the existing plugin runtime timer.
     fn interval(&self, duration: Duration) -> Interval {
-        Interval::Tokio(tokio::time::interval(duration))
+        Interval::Tokio(time::interval(duration))
     }
     /// Use the existing plugin runtime delay.
     fn delay(&self, duration: Duration) -> Delay {
-        Delay::Tokio(tokio::time::sleep(duration))
+        Delay::Tokio(time::sleep(duration))
     }
     /// Native connection I/O uses the Tokio backend.
     fn kind(&self) -> ExecutorKind {

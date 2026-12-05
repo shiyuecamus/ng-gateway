@@ -8,8 +8,9 @@ use crate::{
 use dashmap::DashMap;
 use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
+    error::DriverError,
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
@@ -96,21 +97,20 @@ impl SampleIngress for InactiveIngress {
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
@@ -430,7 +430,7 @@ fn non_numeric_carriers_cannot_become_process_control_values() -> Result<(), Box
                         &value,
                         Default::default()
                     ),
-                    Err(ng_gateway_sdk::error::DriverError::ValidationError(_))
+                    Err(DriverError::ValidationError(_))
                 ),
                 "Non-numeric {value:?} cannot become {kind:?}"
             );

@@ -2,12 +2,17 @@
 
 use super::identity::Identity;
 use ng_gateway_domain::error::network::{ProbeFailure, ProbeFault, ProbeReason, ProbeStage};
+use nix::libc;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{
+        Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult, Seek, SeekFrom,
+        Write,
+    },
     num::{NonZeroU32, NonZeroU64},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    process,
 };
 
 /// A deliberately fixed record requires no DOM or variable-length recovery allocation.
@@ -32,7 +37,7 @@ pub(super) struct Journal<'a> {
 impl<'a> Journal<'a> {
     /// Exclusive creation prevents concurrent or restarted probes from bypassing uncertainty.
     pub fn start(path: &'a Path, identity: u64) -> Result<Self, ProbeFailure> {
-        let failure = |reason, error: Option<io::Error>, recovery_pending| ProbeFailure {
+        let failure = |reason, error: Option<IoError>, recovery_pending| ProbeFailure {
             identity: Some(identity),
             ifindex: None,
             wdev: None,
@@ -44,7 +49,7 @@ impl<'a> Journal<'a> {
         };
         let parent = OpenOptions::new()
             .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY)
+            .custom_flags(libc::O_DIRECTORY)
             .open(
                 path.parent()
                     .filter(|path| !path.as_os_str().is_empty())
@@ -56,18 +61,18 @@ impl<'a> Journal<'a> {
             .read(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
         {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(error) if error.kind() == StdErrorKind::AlreadyExists => {
                 let mut pending = failure(ProbeReason::PendingRecovery, None, true);
                 pending.stage = ProbeStage::Recovery;
                 pending.identity = None;
                 let mut bytes = [0u8; RECORD_BYTES];
                 if let Ok(mut old) = OpenOptions::new()
                     .read(true)
-                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .open(path)
                 {
                     let mut extra = [0u8; 1];
@@ -120,7 +125,7 @@ impl<'a> Journal<'a> {
     }
 
     /// Persist confirmed native identity before activation; a torn update remains fail-closed.
-    pub fn record(&mut self, confirmed: Option<Identity>) -> io::Result<()> {
+    pub fn record(&mut self, confirmed: Option<Identity>) -> StdResult<()> {
         let mut bytes = [0u8; RECORD_BYTES];
         bytes[..8].copy_from_slice(MAGIC);
         bytes[8..16].copy_from_slice(&self.identity.to_le_bytes());
@@ -129,7 +134,7 @@ impl<'a> Journal<'a> {
             bytes[20..24].copy_from_slice(&confirmed.ifindex.to_le_bytes());
             bytes[24..32].copy_from_slice(&confirmed.wdev.to_le_bytes());
         }
-        bytes[32..36].copy_from_slice(&std::process::id().to_le_bytes());
+        bytes[32..36].copy_from_slice(&process::id().to_le_bytes());
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(&bytes)?;
         self.file.set_len(RECORD_BYTES as u64)?;
@@ -141,12 +146,12 @@ impl<'a> Journal<'a> {
         let completed = (|| {
             let current = fs::symlink_metadata(self.path)?;
             if !current.is_file() || (current.dev(), current.ino()) != self.inode {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
             fs::remove_file(self.path)?;
             self.parent.sync_all()
         })();
         completed
-            .map_err(|error: io::Error| ProbeFault::new(ProbeReason::Journal, error.raw_os_error()))
+            .map_err(|error: IoError| ProbeFault::new(ProbeReason::Journal, error.raw_os_error()))
     }
 }

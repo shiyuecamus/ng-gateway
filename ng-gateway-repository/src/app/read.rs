@@ -4,10 +4,9 @@ use crate::{
     native_text::{self, TextError},
     persistence::{
         configuration_state::ConfigurationState as StoredConfigurationState,
-        integer_enum::Status as StoredStatus,
+        integer_enum::Status as StoredStatus, read_snapshot::ReadSnapshot,
     },
 };
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::{app::AppPageQuery, configuration::ConfigurationState},
     error::storage::StorageError,
@@ -18,15 +17,17 @@ use ng_gateway_runtime::{
     allocation::{Buffer, Shared},
 };
 use sea_orm::{
-    sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Sqlite},
+    sqlx::{self, sqlite::SqliteArguments, Arguments},
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError,
 };
+use serde_json::Error as JsonError;
+use sqlx::Error as SqlxError;
 use std::{mem::size_of, ops::ControlFlow};
 
 /// The original joined AppInfo projection and its explicit column aliases.
 const SELECT: &str = "SELECT app.id AS id,app.name AS name,app.plugin_id AS plugin_id,plugin.plugin_type AS plugin_type,app.description AS description,app.config AS config,app.retry_policy AS retry_policy,app.queue_policy AS queue_policy,app.status AS status,app.created_at AS created_at,app.updated_at AS updated_at,CAST(app.desired_revision AS TEXT) AS desired_revision,CAST(app.applied_revision AS TEXT) AS applied_revision,app.configuration_state AS configuration_state,app.activation_error AS activation_error,app.configuration_updated_at AS configuration_updated_at FROM app LEFT JOIN plugin ON app.plugin_id = plugin.id";
-/// The count query remains independent from the subsequent row selection.
+/// The count uses the same filter and snapshot as the selected rows.
 const COUNT: &str = "SELECT COUNT(*) FROM app";
 
 impl From<TextError> for AppReadError {
@@ -39,17 +40,17 @@ impl From<TextError> for AppReadError {
 }
 
 /// Keep SQLx query errors in the original storage category.
-fn database(error: sqlx::Error) -> AppReadError {
+fn database(error: SqlxError) -> AppReadError {
     AppReadError::Storage(StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
         error.into(),
     ))))
 }
 
 /// Preserve acquisition failures without changing the pool error category.
-fn acquire(error: sqlx::Error) -> AppReadError {
+fn acquire(error: SqlxError) -> AppReadError {
     let error = match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     };
     AppReadError::Storage(StorageError::database(error))
@@ -84,12 +85,12 @@ impl AppRowView for AppRow<'_> {
         required(native_text::json(self.row, column)?, column)
     }
 
-    fn json_error(&self, field: AppJson, error: serde_json::Error) -> StorageError {
+    fn json_error(&self, field: AppJson, error: JsonError) -> StorageError {
         native_text::json_error(json_column(field), error)
     }
 
     /// Preserve the original Value-to-policy DbErr::Json category.
-    fn policy_error(&self, error: serde_json::Error) -> StorageError {
+    fn policy_error(&self, error: JsonError) -> StorageError {
         StorageError::database(DbErr::Json(error.to_string()))
     }
 
@@ -283,7 +284,7 @@ pub(super) struct AppSnapshot {
 }
 
 impl AppSnapshot {
-    /// Count then read rows without a transaction, preserving all original filters.
+    /// Capture the count and filtered rows in one read transaction.
     pub(super) async fn select_page(
         db: &DatabaseConnection,
         params: AppPageQuery,
@@ -293,31 +294,40 @@ impl AppSnapshot {
         let page_size = window.page_size();
         Self::sqlite(db)?;
         let original = receiving.budget();
-        let total = {
-            let sql = AppSql::page(original, &params, true)?;
-            let arguments = Self::arguments(&params, None, original)?;
-            let rows = Self::read_rows(db, original, sql, arguments).await?;
-            if rows.len() != 1 {
-                return Err(database(sqlx::Error::Protocol(
-                    "app count snapshot is not singular".into(),
-                )));
-            }
-            let row = rows.first().ok_or_else(|| {
-                database(sqlx::Error::Protocol(
-                    "app count snapshot lost its row".into(),
-                ))
-            })?;
-            let count: i64 = row.try_get_by_index(0).map_err(StorageError::database)?;
-            u64::try_from(count)
-                .map_err(|_| StorageError::database(DbErr::Type("negative app count".into())))?
-        };
-        let sql = AppSql::page(original, &params, false)?;
-        let arguments = Self::arguments(
-            &params,
-            Some((i64::from(page_size), window.offset())),
-            original,
-        )?;
-        let rows = Self::read_rows(db, original, sql, arguments).await?;
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total = {
+                let sql = AppSql::page(original, &params, true)?;
+                let arguments = Self::arguments(&params, None, original)?;
+                let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+                if rows.len() != 1 {
+                    return Err(database(SqlxError::Protocol(
+                        "app count snapshot is not singular".into(),
+                    )));
+                }
+                let row = rows.first().ok_or_else(|| {
+                    database(SqlxError::Protocol(
+                        "app count snapshot lost its row".into(),
+                    ))
+                })?;
+                let count: i64 = row.try_get_by_index(0).map_err(StorageError::database)?;
+                u64::try_from(count)
+                    .map_err(|_| StorageError::database(DbErr::Type("negative app count".into())))?
+            };
+            let sql = AppSql::page(original, &params, false)?;
+            let arguments = Self::arguments(
+                &params,
+                Some((i64::from(page_size), window.offset())),
+                original,
+            )?;
+            let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+            Ok((total, rows))
+        })
+        .await?;
         Ok(Self {
             rows,
             receiving: receiving.clone(),
@@ -370,7 +380,7 @@ impl AppSnapshot {
             .map_err(|_| AppReadError::Capacity)?;
         arguments
             .add(id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
         let rows = Self::read_rows(db, original, sql, arguments).await?;
         Ok((!rows.is_empty()).then_some(Self {
@@ -415,7 +425,7 @@ impl AppSnapshot {
             value.push('%');
             arguments
                 .add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         for value in [params.plugin_id, params.status].into_iter().flatten() {
@@ -424,13 +434,13 @@ impl AppSnapshot {
                 .map_err(|_| AppReadError::Capacity)?;
             arguments
                 .add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         for value in [params.start_time, params.end_time].into_iter().flatten() {
             arguments
                 .add(native_text::time_parameter(value, &owner)?)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         if let Some((page_size, offset)) = paging {
@@ -439,11 +449,11 @@ impl AppSnapshot {
                 .map_err(|_| AppReadError::Capacity)?;
             arguments
                 .add(page_size)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
             arguments
                 .add(offset)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(arguments)
@@ -473,59 +483,33 @@ impl AppSnapshot {
         sql: AppSql,
         arguments: SqliteArguments,
     ) -> Result<Buffer<QueryResult>, AppReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut rows = Buffer::default();
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            // The stream borrows owned SQL, so it retires before that String and
-            // its local credit. Native argument copies carry their independent
-            // original-domain owner even if the accepted task is truly aborted.
-            // SQLite private statement-cache metadata remains its existing boundary.
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: AppSql,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, AppReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql.text.as_str()),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if rows.len() == rows.capacity() {
-                            let capacity = rows.capacity().checked_mul(2).map(|value| value.max(4));
-                            match capacity {
-                                Some(capacity) => {
-                                    if rows.try_grow_capacity(original, capacity).is_err() {
-                                        first_error = Some(AppReadError::Capacity);
-                                    }
-                                }
-                                None => first_error = Some(AppReadError::Capacity),
-                            }
-                        }
-                        if first_error.is_none() && rows.try_push_with(|| row.into()).is_err() {
-                            first_error = Some(AppReadError::Capacity);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        drop(sql);
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "app snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(rows)
+                || AppReadError::Capacity,
+                database,
+                "app snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 

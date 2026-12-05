@@ -6,7 +6,18 @@ pub mod mutable;
 use crate::admission::{ByteBudget, ByteLease, DataLease};
 use fallible_collections::FallibleBox;
 use owning_ref::OwningRef;
-use std::{alloc::Layout, any::Any, fmt, io, ops::Deref, sync::atomic::AtomicUsize};
+use std::{
+    alloc::Layout,
+    any::Any,
+    error::Error as StdError,
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    future::Future,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
+    ops::{Deref, DerefMut},
+    sync::atomic::AtomicUsize,
+    vec::IntoIter,
+};
 use triomphe::{Arc, UniqueArc};
 
 /// Keep payload and its original admission or publication together through every Bytes alias.
@@ -46,7 +57,7 @@ impl<T, R> BackingOwner<T, R> {
     /// The receiving future retires before the retained owner on every exit path.
     pub async fn then<U, F>(self, receive: impl FnOnce(T) -> F) -> BackingOwner<U, R>
     where
-        F: std::future::Future<Output = U>,
+        F: Future<Output = U>,
     {
         let Self { data, _retained } = self;
         let data = receive(data).await;
@@ -58,7 +69,7 @@ impl<T, R> BackingOwner<T, R> {
     /// admitted owner before completion; its returned value carries separate responsibility.
     pub async fn consume<U, F>(self, receive: impl FnOnce(T) -> F) -> U
     where
-        F: std::future::Future<Output = U>,
+        F: Future<Output = U>,
     {
         let Self { data, _retained } = self;
         let result = receive(data).await;
@@ -70,7 +81,7 @@ impl<T, R> BackingOwner<T, R> {
 impl<T> BackingOwner<T, ByteLease> {
     /// Transfer already-admitted backing into the same original receiving receipt without recharging.
     /// The receiver must retain that receipt through the returned data's final consumer.
-    pub fn transfer(self, receiving: &DataLease) -> io::Result<T> {
+    pub fn transfer(self, receiving: &DataLease) -> StdResult<T> {
         let Self {
             data,
             _retained: mut credit,
@@ -83,7 +94,7 @@ impl<T> BackingOwner<T, ByteLease> {
     }
 }
 
-impl<T, R> std::ops::Deref for BackingOwner<T, R> {
+impl<T, R> Deref for BackingOwner<T, R> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -91,14 +102,14 @@ impl<T, R> std::ops::Deref for BackingOwner<T, R> {
     }
 }
 
-impl<T: fmt::Display, R> fmt::Display for BackingOwner<T, R> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.data, formatter)
+impl<T: Display, R> Display for BackingOwner<T, R> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(&self.data, formatter)
     }
 }
 
-impl<T: std::error::Error + 'static, R: fmt::Debug> std::error::Error for BackingOwner<T, R> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<T: StdError + 'static, R: Debug> StdError for BackingOwner<T, R> {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
         Some(&self.data)
     }
 }
@@ -123,29 +134,29 @@ pub struct PreparedShared<T> {
 
 impl<T> PreparedShared<T> {
     /// Complete physical charge for the local shared control and typed backing.
-    pub fn bytes() -> io::Result<usize> {
+    pub fn bytes() -> StdResult<usize> {
         let (layout, _) = Layout::new::<AtomicUsize>()
             .extend(Layout::new::<Allocation>())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         layout
             .pad_to_align()
             .size()
             .checked_add(Layout::new::<Option<T>>().size())
-            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+            .ok_or_else(|| StdErrorKind::OutOfMemory.into())
     }
 
     /// Admit both actual controls in the same host budget before constructing the payload.
-    pub fn try_new(budget: &ByteBudget) -> io::Result<Self> {
+    pub fn try_new(budget: &ByteBudget) -> StdResult<Self> {
         let credit = budget
             .reserve(Self::bytes()?)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let owner = UniqueArc::try_new(Allocation {
             data: None,
             credit: None,
         })
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
         let backing = <Box<Option<T>> as FallibleBox<_>>::try_new(None)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         Ok(Self {
             owner,
             backing,
@@ -156,7 +167,7 @@ impl<T> PreparedShared<T> {
 
 impl<T: Send + Sync + 'static> PreparedShared<T> {
     /// Initialize and project both previously admitted allocations.
-    pub fn initialize(self, value: T) -> io::Result<Shared<T>> {
+    pub fn initialize(self, value: T) -> StdResult<Shared<T>> {
         let Self {
             mut owner,
             mut backing,
@@ -289,30 +300,30 @@ impl<T: ?Sized + 'static> Drop for Shared<T> {
 
 impl<T: Send + Sync + 'static> Shared<T> {
     /// Invoke the factory after admitting the actual payload and its shared control.
-    pub fn try_new(budget: &ByteBudget, make: impl FnOnce() -> T) -> io::Result<Self> {
+    pub fn try_new(budget: &ByteBudget, make: impl FnOnce() -> T) -> StdResult<Self> {
         PreparedShared::try_new(budget)?.initialize(make())
     }
 }
 
 impl<T: Copy + Send + Sync + 'static> Shared<[T]> {
     /// Copy a finite slice through admitted backing.
-    pub fn try_from_slice(original: &ByteBudget, values: &[T]) -> io::Result<Self> {
+    pub fn try_from_slice(original: &ByteBudget, values: &[T]) -> StdResult<Self> {
         let buffer = Buffer::try_new(original, values.len(), |index| values[index])?;
         Shared::try_new(original, || buffer).map(|owner| owner.map(|buffer| &buffer[..]))
     }
 }
 
-impl<T> fmt::Debug for PreparedShared<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<T> Debug for PreparedShared<T> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("PreparedShared")
             .finish_non_exhaustive()
     }
 }
 
-impl<T: fmt::Debug + ?Sized + 'static> fmt::Debug for Shared<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, formatter)
+impl<T: Debug + ?Sized + 'static> Debug for Shared<T> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        Debug::fmt(&**self, formatter)
     }
 }
 
@@ -340,7 +351,7 @@ impl<T> Default for Buffer<T> {
 impl<T> Buffer<T> {
     /// Move the same physical Vec into an original-domain receiving data receipt.
     /// The receiver must retain that receipt through the final actual Vec consumer.
-    pub fn transfer(self, receiving: &DataLease) -> io::Result<Vec<T>> {
+    pub fn transfer(self, receiving: &DataLease) -> StdResult<Vec<T>> {
         let Self { values, lease, .. } = self;
         if let Some(mut lease) = lease {
             if let Err(error) = receiving.merge(&mut lease) {
@@ -358,25 +369,25 @@ impl<T> Buffer<T> {
 
     /// Admit complete replacement backing while retaining the old array and its credit.
     /// A failed growth keeps every existing value, allocation and receipt unchanged.
-    pub fn try_grow_capacity(&mut self, original: &ByteBudget, capacity: usize) -> io::Result<()> {
+    pub fn try_grow_capacity(&mut self, original: &ByteBudget, capacity: usize) -> StdResult<()> {
         if self
             .lease
             .as_ref()
             .is_some_and(|lease| !lease.is_admitted_by(original))
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         if capacity <= self.limit {
             return Ok(());
         }
         let mut replacement = Self::try_with_capacity(original, capacity)?;
         replacement.values.append(&mut self.values);
-        drop(std::mem::replace(self, replacement));
+        drop(mem::replace(self, replacement));
         Ok(())
     }
 
     /// Admit and allocate the complete array before invoking element factories.
-    pub fn try_new<F>(original: &ByteBudget, len: usize, mut make: F) -> io::Result<Self>
+    pub fn try_new<F>(original: &ByteBudget, len: usize, mut make: F) -> StdResult<Self>
     where
         F: FnMut(usize) -> T,
     {
@@ -388,17 +399,17 @@ impl<T> Buffer<T> {
     }
 
     /// Admit and allocate fixed backing before invoking any element factory.
-    pub fn try_with_capacity(original: &ByteBudget, len: usize) -> io::Result<Self> {
-        let layout = Layout::array::<T>(len).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    pub fn try_with_capacity(original: &ByteBudget, len: usize) -> StdResult<Self> {
+        let layout = Layout::array::<T>(len).map_err(|_| StdErrorKind::OutOfMemory)?;
         let lease = original
             .reserve(layout.size())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut values = Vec::new();
         values
             .try_reserve_exact(len)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        if std::mem::size_of::<T>() != 0 && values.capacity() != len {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
+        if mem::size_of::<T>() != 0 && values.capacity() != len {
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         Ok(Self {
             values,
@@ -408,9 +419,9 @@ impl<T> Buffer<T> {
     }
 
     /// Invoke the factory only within admitted storage; never grow or retry it.
-    pub fn try_push_with(&mut self, make: impl FnOnce() -> T) -> io::Result<()> {
+    pub fn try_push_with(&mut self, make: impl FnOnce() -> T) -> StdResult<()> {
         if self.values.len() >= self.limit {
-            return Err(io::ErrorKind::WouldBlock.into());
+            return Err(StdErrorKind::WouldBlock.into());
         }
         self.values.push(make());
         Ok(())
@@ -424,14 +435,14 @@ impl<T: PartialEq> Buffer<T> {
     }
 }
 
-impl<T> std::ops::Deref for Buffer<T> {
+impl<T> Deref for Buffer<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         &self.values
     }
 }
 
-impl<T> std::ops::DerefMut for Buffer<T> {
+impl<T> DerefMut for Buffer<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         &mut self.values
     }
@@ -441,7 +452,7 @@ impl<T> std::ops::DerefMut for Buffer<T> {
 #[derive(Debug)]
 pub struct BufferIntoIter<T> {
     /// Standard IntoIter retains the full array allocation until destruction.
-    values: std::vec::IntoIter<T>,
+    values: IntoIter<T>,
     /// Original credit is returned after that actual backing has been freed.
     _lease: Option<ByteLease>,
 }

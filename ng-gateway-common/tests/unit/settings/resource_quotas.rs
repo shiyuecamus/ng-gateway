@@ -1,24 +1,29 @@
 use super::*;
-use ng_gateway_domain::domain::{
-    resource_quota::{
-        app_configuration::AppConfigurationQuotaPatch,
-        auth_admission::AuthAdmissionQuotaPatch,
-        control_admission::ControlAdmissionQuotaPatch,
-        engineering_admission::EngineeringAdmissionQuotaPatch,
-        ethernet_capture::EthernetCaptureQuotaPatch,
-        native_libraries::NativeLibraryQuotaPatch,
-        northward_events::{NorthwardEventsQuotaKey, NorthwardEventsQuotaPatch},
-        northward_queue::{NorthwardEventQueueLimit, NorthwardEventQueueQuotaPatch},
-        southward_configuration::SouthwardConfigurationQuotaPatch,
-        southward_materials::SouthwardMaterialQuotaPatch,
-        southward_retained_state::SouthwardRetainedStateQuotaPatch,
-        web_http_ingress::HttpIngressQuotaPatch,
-        web_template_workbook::WebTemplateWorkbookQuotaPatch,
-        QuotaEffectMode,
+use ng_gateway_domain::{
+    domain::{
+        resource_quota::{
+            app_configuration::AppConfigurationQuotaPatch,
+            auth_admission::AuthAdmissionQuotaPatch,
+            control_admission::ControlAdmissionQuotaPatch,
+            engineering_admission::EngineeringAdmissionQuotaPatch,
+            ethernet_capture::EthernetCaptureQuotaPatch,
+            native_libraries::NativeLibraryQuotaPatch,
+            northward_events::{NorthwardEventsQuotaKey, NorthwardEventsQuotaPatch},
+            northward_queue::{NorthwardEventQueueLimit, NorthwardEventQueueQuotaPatch},
+            southward_configuration::SouthwardConfigurationQuotaPatch,
+            southward_materials::SouthwardMaterialQuotaPatch,
+            southward_retained_state::SouthwardRetainedStateQuotaPatch,
+            web_http_ingress::HttpIngressQuotaPatch,
+            web_template_workbook::WebTemplateWorkbookQuotaPatch,
+            QuotaEffectMode,
+        },
+        system_settings::PatchNorthwardSettingsRequest,
     },
-    system_settings::PatchNorthwardSettingsRequest,
+    error::auth::AuthError,
 };
 use std::error::Error;
+#[cfg(unix)]
+use std::os::unix::fs as unix_fs;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -73,7 +78,7 @@ fn editing_a_present_partial_workbook_table_keeps_its_existing_defaults() -> Tes
     let source = root.path().join("gateway.toml");
     fs::write(
         &source,
-        "[general.runtime]\nstorage_bytes = 1073741824\n\
+        "[general.runtime]\nmanaged_bytes = 1073741824\nstorage_bytes = 1073741824\n\
          [web.template_import]\ncapacity_bytes = 536870912\n\
          [web.template_import.limits]\nmax_entries = 12 # keep\n",
     )?;
@@ -856,10 +861,8 @@ fn revoked_write_grant_preserves_selected_configuration() -> TestResult {
     let prepared =
         QuotaFileWriter::open(&settings)?.prepare(before.source_hash.as_deref(), patch)?;
     assert!(matches!(
-        prepared.persist(|| Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into())),
-        Err(NGError::Authentication(
-            ng_gateway_domain::error::auth::AuthError::Forbidden
-        ))
+        prepared.persist(|| Err(AuthError::Forbidden.into())),
+        Err(NGError::Authentication(AuthError::Forbidden))
     ));
     assert_eq!(fs::read_to_string(&path)?, original);
     assert!(fs::read_dir(dir.path())?
@@ -882,7 +885,7 @@ fn linked_source_read_only() -> TestResult {
         &target,
         "[general.northward.extension_store]\nmax_pending = 7\n",
     )?;
-    std::os::unix::fs::symlink(&target, &path)?;
+    unix_fs::symlink(&target, &path)?;
     let settings = Settings::new(path.to_string_lossy().into_owned())?;
     let view = configuration::<ExtensionStoreQuotaPatch>(&settings)?;
     assert_eq!(view.fields[0].desired, QuotaAmount(7));

@@ -1,7 +1,8 @@
 use crate::types::{DataBits, Dl645FunctionCode, Dl645Parity, Dl645Version, StopBits};
 use ng_gateway_sdk::{
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, Union, UnionCase,
+        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiText, Union,
+        UnionCase,
     },
     ui_text,
 };
@@ -251,7 +252,7 @@ fn build_channel_nodes() -> Vec<Node> {
             ],
         }),
         // Advanced settings
-        Node::Group(ng_gateway_sdk::ui_schema::Group {
+        Node::Group(Group {
             id: "advanced".into(),
             label: ui_text!(en = "Advanced Settings", zh = "高级设置"),
             description: None,
@@ -516,12 +517,7 @@ fn build_action_nodes() -> Vec<Node> {
     ]
 }
 
-fn resource_field(
-    path: &str,
-    label: ng_gateway_sdk::ui_schema::UiText,
-    default: usize,
-    maximum: usize,
-) -> Node {
+fn resource_field(path: &str, label: UiText, default: usize, maximum: usize) -> Node {
     Node::Field(Box::new(Field {
         path: path.into(),
         label,

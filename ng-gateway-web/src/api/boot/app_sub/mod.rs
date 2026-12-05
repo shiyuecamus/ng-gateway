@@ -1,3 +1,5 @@
+use web::{Data, ServiceConfig};
+mod device_directory;
 mod ids;
 mod receiver;
 
@@ -5,16 +7,17 @@ use crate::{
     extractors::{query::page_window, ValidatedJson, ValidatedPath, ValidatedQuery},
     ingress::RequestArrival,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{WebResponse, WebResult},
+    response::{handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{http::Method, web};
 use ng_gateway_contracts::management::app_sub::{
-    AppSubPageRequest, AppSubPageView, AppSubUpdateRequest, AppSubUpdateView,
+    AppSubCreateRequest, AppSubCreateView, AppSubPageRequest, AppSubPageView, AppSubUpdateRequest,
+    AppSubUpdateView,
 };
 use ng_gateway_domain::{
     domain::{
-        app_sub::{AppSubInfo, AppSubPageQuery, AppSubUpdate, ChannelDeviceTree, NewAppSub},
+        app_sub::{AppSubInfo, AppSubPageQuery, AppSubUpdate, NewAppSub},
         common::PathId,
     },
     enums::common::{EntityType, Operation},
@@ -26,7 +29,7 @@ use ng_gateway_domain::{
     PermChecker,
 };
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use tracing::{info, instrument};
 
 pub(super) const ROUTER_PREFIX: &str = "/northward-sub";
@@ -75,28 +78,16 @@ impl AppSubReads {
 }
 
 /// Configure northward subscription routes
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route("/device-tree", web::get().to(device_tree))
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/device-tree",
+            web::get().to(handler::RetainedHandler(device_directory::page)),
+        )
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
 /// Initialize RBAC rules for northward subscription module
@@ -160,7 +151,7 @@ pub(crate) async fn init_rbac_rules(
 /// Retrieve all northward subscriptions.
 async fn list(
     arrival: RequestArrival,
-    reads: web::Data<AppSubReads>,
+    reads: Data<AppSubReads>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<AppSubInfo>>>>> {
     let input = arrival.fixed(())?.map(|()| AppSubRead::List);
     Ok(reads.receive(input, receiver::receive_list).await)
@@ -169,7 +160,7 @@ async fn list(
 /// Retrieve a subscription page with an optional exact app_id filter.
 async fn page(
     params: ValidatedQuery<AppSubPageRequest>,
-    reads: web::Data<AppSubReads>,
+    reads: Data<AppSubReads>,
 ) -> RequestInput<WebResult<WebResponse<AppSubPageView>>> {
     let parts = params.into_inner().into_parts();
     match page_query(parts.value, parts.retention.storage_credit()) {
@@ -193,41 +184,27 @@ fn page_query(params: AppSubPageRequest, receiving: &DataLease) -> WebResult<App
     })
 }
 
-/// Retrieve channel-device tree for subscription scope selection
-async fn device_tree(
-    reads: web::Data<AppSubReads>,
-) -> WebResult<WebResponse<Vec<ChannelDeviceTree>>> {
-    let start = Instant::now();
-    if !reads.readiness.is_ready() {
-        return Err(StorageError::StorageUnavailable.into());
-    }
-    let tree = reads.repository.device_tree().await?;
-    let elapsed = start.elapsed();
-    tracing::info!(?elapsed, "device_tree built");
-    Ok(WebResponse::ok(tree))
-}
-
 /// Create northward subscriptions (batch)
 pub async fn create(
-    sub: ValidatedJson<NewAppSub>,
-    state: web::Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
-    state
-        .app_subscriptions
-        .create_sub(sub.into_inner())
-        .await
-        .map(|result| {
-            Ok(match result {
-                Ok(()) => WebResponse::ok(true),
-                Err(error) => WebResponse::error(&error.to_string()),
-            })
-        })
+    sub: ValidatedJson<AppSubCreateRequest>,
+    state: Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<AppSubCreateView>>> {
+    let sub = sub.into_inner().map(|request| NewAppSub {
+        app_id: request.app_id,
+        all_devices: request.all_devices,
+        device_ids: request.device_ids,
+        priority: request.priority,
+    });
+    state.app_subscriptions.create_sub(sub).await.map(|result| {
+        result?;
+        Ok(WebResponse::ok(AppSubCreateView(true)))
+    })
 }
 
 /// Apply the supplied changes to one northward subscription.
 pub async fn update(
     sub: ValidatedJson<AppSubUpdateRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<AppSubUpdateView>>> {
     let sub = sub.into_inner().map(|request| AppSubUpdate {
         id: request.id,
@@ -236,17 +213,15 @@ pub async fn update(
         priority: request.priority,
     });
     state.app_subscriptions.update_sub(sub).await.map(|result| {
-        Ok(match result {
-            Ok(()) => WebResponse::ok(AppSubUpdateView(true)),
-            Err(error) => WebResponse::error(&error.to_string()),
-        })
+        result?;
+        Ok(WebResponse::ok(AppSubUpdateView(true)))
     })
 }
 
 /// Delete northward subscription
 pub async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
     let input = arrival.fixed(params.id)?;
@@ -255,10 +230,8 @@ pub async fn delete(
         .delete_sub(input)
         .await
         .map(|result| {
-            Ok(match result {
-                Ok(()) => WebResponse::ok(true),
-                Err(error) => WebResponse::error(&error.to_string()),
-            })
+            result?;
+            Ok(WebResponse::ok(true))
         }))
 }
 

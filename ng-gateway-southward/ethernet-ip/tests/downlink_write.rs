@@ -1,4 +1,7 @@
 //! Manual device controls require native acceptance, exact readback and confirmed shutdown.
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use control_context::{Input, JournalProbe};
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 use common::{
@@ -10,13 +13,15 @@ use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
+    error::DriverResult,
     ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{
+        model::{ActionModel, Parameter},
         supervised::SupervisedDriver,
         types::AccessMode,
         validation::{ActionInputLimits, ActionInputs},
-        Driver, RuntimeAction,
+        CollectItem, Driver, RuntimeAction,
     },
     supervision::{
         protocol::Connector,
@@ -34,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 #[ignore = "requires explicitly configured manual PLC; never included in the loopback gate"]
-async fn downlink_write_point() -> anyhow::Result<()> {
+async fn downlink_write_point() -> AnyhowResult<()> {
     init_tracing();
     let tags = vec![("MyTag1".into(), DataType::Int32)];
     let value = NGValue::Int32(123);
@@ -46,7 +51,7 @@ async fn downlink_write_point() -> anyhow::Result<()> {
     let (supervisor, _) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(ingress),
     );
     let driver = SupervisedDriver::new(supervisor);
@@ -67,15 +72,13 @@ async fn downlink_write_point() -> anyhow::Result<()> {
                 Arc::clone(&device),
                 point,
                 &value,
-                control_context::Input::new()
+                Input::new()
                     .expect("standalone original control input")
                     .context(
                         device.as_ref(),
                         binding,
                         Duration::from_secs(3),
-                        Some(Arc::new(control_context::JournalProbe::new(Some(
-                            16 * 1024,
-                        )))),
+                        Some(Arc::new(JournalProbe::new(Some(16 * 1024)))),
                     ),
             )
             .await?;
@@ -86,7 +89,7 @@ async fn downlink_write_point() -> anyhow::Result<()> {
             .await?;
         assert!(observed.fully_observed());
         assert_eq!(find_value(observed.data(), &tags[0].0), Some(value));
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     }
     .await;
     let stopped = driver.stop().await;
@@ -97,9 +100,8 @@ async fn downlink_write_point() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires explicitly configured manual PLC; never included in the loopback gate"]
-async fn execute_two_parameter_action() -> anyhow::Result<()> {
-    let control_input =
-        control_context::Input::new().expect("original input/context receiving fixture");
+async fn execute_two_parameter_action() -> AnyhowResult<()> {
+    let control_input = Input::new().expect("original input/context receiving fixture");
     init_tracing();
     let tags = vec![
         ("MyTag1".into(), DataType::Int32),
@@ -113,22 +115,21 @@ async fn execute_two_parameter_action() -> anyhow::Result<()> {
     let (supervisor, _) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(ingress),
     );
     let driver = SupervisedDriver::new(supervisor);
     driver.start().await?;
-    let exercise =
-        async {
-            wait_connected(driver.subscribe_connection_state(), Duration::from_secs(10)).await?;
-            let action = EthernetIpAction::try_from(ng_gateway_sdk::southward::model::ActionModel {
+    let exercise = async {
+        wait_connected(driver.subscribe_connection_state(), Duration::from_secs(10)).await?;
+        let action = EthernetIpAction::try_from(ActionModel {
             id: 1,
             device_id: 1,
             name: "write setpoints".into(),
             command: "writeTag".into(),
             inputs: tags
                 .iter()
-                .map(|(tag, data_type)| ng_gateway_sdk::southward::model::Parameter {
+                .map(|(tag, data_type)| Parameter {
                     name: tag.clone(),
                     key: tag.clone(),
                     data_type: *data_type,
@@ -137,58 +138,56 @@ async fn execute_two_parameter_action() -> anyhow::Result<()> {
                     min_value: None,
                     max_value: None,
                     transform: Transform::default(),
-                    driver_config:serde_json::json!({"tagName":tag,"addressKind":"scalar"}),
+                    driver_config: serde_json::json!({"tagName":tag,"addressKind":"scalar"}),
                 })
                 .collect(),
         })?;
-            let typed = ActionInputs::new(
-                action.input_parameters(),
-                Some(&serde_json::json!({"MyTag1":123,"MyTag2":456.789f32})),
-                ActionInputLimits::new(64, 64 * 1024)?,
-            )?
-            .resolve(control_input.receiving())?;
-            let binding = driver.resolve_control_binding(
-                control_context::authority_id(),
-                ControlBindingRequest::Action {
-                    device: device.as_ref(),
-                    action: &action,
-                    parameters: &typed,
-                },
-            )?;
-            let outcome = driver
-                .execute_action(
-                    Arc::clone(&device),
-                    Arc::new(action),
-                    typed
-                        .transfer(control_input.receiving())
-                        .expect("actual driver input receiving domain"),
-                    control_input.context(
-                        device.as_ref(),
-                        binding,
-                        Duration::from_secs(3),
-                        Some(Arc::new(control_context::JournalProbe::new(Some(
-                            16 * 1024,
-                        )))),
-                    ),
-                )
-                .await?;
-            assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
-            let items = [(Arc::clone(&device), Arc::clone(&points))];
-            let observed = driver
-                .collect_data(&items, collection_context(&items)?)
-                .await?;
-            assert!(observed.fully_observed());
-            assert_eq!(
-                find_value(observed.data(), &tags[0].0),
-                Some(NGValue::Int32(123))
-            );
-            assert_eq!(
-                find_value(observed.data(), &tags[1].0),
-                Some(NGValue::Float32(456.789))
-            );
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        let typed = ActionInputs::new(
+            action.input_parameters(),
+            Some(&serde_json::json!({"MyTag1":123,"MyTag2":456.789f32})),
+            ActionInputLimits::new(64, 64 * 1024)?,
+        )?
+        .resolve(control_input.receiving())?;
+        let binding = driver.resolve_control_binding(
+            control_context::authority_id(),
+            ControlBindingRequest::Action {
+                device: device.as_ref(),
+                action: &action,
+                parameters: &typed,
+            },
+        )?;
+        let outcome = driver
+            .execute_action(
+                Arc::clone(&device),
+                Arc::new(action),
+                typed
+                    .transfer(control_input.receiving())
+                    .expect("actual driver input receiving domain"),
+                control_input.context(
+                    device.as_ref(),
+                    binding,
+                    Duration::from_secs(3),
+                    Some(Arc::new(JournalProbe::new(Some(16 * 1024)))),
+                ),
+            )
+            .await?;
+        assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
+        let items = [(Arc::clone(&device), Arc::clone(&points))];
+        let observed = driver
+            .collect_data(&items, collection_context(&items)?)
+            .await?;
+        assert!(observed.fully_observed());
+        assert_eq!(
+            find_value(observed.data(), &tags[0].0),
+            Some(NGValue::Int32(123))
+        );
+        assert_eq!(
+            find_value(observed.data(), &tags[1].0),
+            Some(NGValue::Float32(456.789))
+        );
+        Ok::<_, AnyhowError>(())
+    }
+    .await;
     let stopped = driver.stop().await;
     exercise?;
     stopped?;
@@ -205,9 +204,7 @@ fn find_value(data: &[NorthwardData], key: &str) -> Option<NGValue> {
         .find(|sample| sample.point_key.as_ref() == key)
         .and_then(|sample| sample.value.clone())
 }
-fn collection_context(
-    items: &[ng_gateway_sdk::southward::CollectItem],
-) -> ng_gateway_sdk::error::DriverResult<CollectionContext> {
+fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> {
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {

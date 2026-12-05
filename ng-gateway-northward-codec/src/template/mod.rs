@@ -1,7 +1,7 @@
 //! Bounded rendering of the existing stable stream-routing grammar.
 use super::payload::RenderContext;
 use ng_gateway_sdk::error::NorthwardError;
-use std::fmt::{self, Write};
+use std::fmt::{self, Display, Formatter, Result as FmtResult, Write};
 use thiserror::Error;
 
 /// Stream routing accepts literals and stable identity substitutions only.
@@ -77,9 +77,9 @@ struct StreamRouting<'a, 'data> {
     context: &'a RenderContext<'data>,
 }
 
-impl fmt::Display for StreamRouting<'_, '_> {
+impl Display for StreamRouting<'_, '_> {
     /// Render the exact non-escaping, non-strict identity substitution contract.
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, out: &mut Formatter<'_>) -> FmtResult {
         let mut remaining = self.template;
         while let Some((literal, rest)) = remaining.split_once("{{") {
             out.write_str(literal)?;
@@ -108,8 +108,8 @@ struct Length {
     used: usize,
     limit: usize,
 }
-impl fmt::Write for Length {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+impl Write for Length {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         self.used = self
             .used
             .checked_add(value.len())
@@ -124,8 +124,8 @@ struct ExactText {
     value: String,
     limit: usize,
 }
-impl fmt::Write for ExactText {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+impl Write for ExactText {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         if self
             .value
             .len()

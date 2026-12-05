@@ -2,6 +2,7 @@ use crate::error::{NorthwardError, NorthwardResult};
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
 use serde::{de::DeserializeOwned, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Core extension store trait for plugin-specific persistent data (object-safe).
@@ -37,6 +38,11 @@ pub trait ExtensionStore: DowncastSync + Send + Sync {
     /// * `Ok(false)` - Key did not exist
     /// * `Err(...)` - Storage error
     async fn delete(&self, key: &str) -> NorthwardResult<bool>;
+
+    /// Delete the selected keys atomically and return the number that existed.
+    ///
+    /// The host applies the original app authority, request limits and deadline.
+    async fn delete_many(&self, keys: &[&str]) -> NorthwardResult<u64>;
 
     /// Check if a key exists
     ///
@@ -89,7 +95,7 @@ pub trait ExtensionStore: DowncastSync + Send + Sync {
     /// * `Ok(Some(Value))` - Raw JSON value
     /// * `Ok(None)` - Key not found
     /// * `Err(...)` - Storage error
-    async fn get_raw(&self, key: &str) -> NorthwardResult<Option<serde_json::Value>>;
+    async fn get_raw(&self, key: &str) -> NorthwardResult<Option<Value>>;
 
     /// Set a raw JSON value by key
     ///
@@ -102,7 +108,7 @@ pub trait ExtensionStore: DowncastSync + Send + Sync {
     /// # Returns
     /// * `Ok(())` - Value stored successfully
     /// * `Err(...)` - Storage error
-    async fn set_raw(&self, key: &str, value: serde_json::Value) -> NorthwardResult<()>;
+    async fn set_raw(&self, key: &str, value: Value) -> NorthwardResult<()>;
 
     /// Get multiple raw JSON values by keys
     ///
@@ -112,10 +118,7 @@ pub trait ExtensionStore: DowncastSync + Send + Sync {
     /// # Returns
     /// * `Ok(HashMap)` - Map of key -> raw JSON value (only existing keys)
     /// * `Err(...)` - Storage error
-    async fn get_many_raw(
-        &self,
-        keys: &[&str],
-    ) -> NorthwardResult<HashMap<String, serde_json::Value>>;
+    async fn get_many_raw(&self, keys: &[&str]) -> NorthwardResult<HashMap<String, Value>>;
 }
 
 impl_downcast!(sync ExtensionStore);

@@ -3,16 +3,17 @@
 use super::channel_read::{ChannelRead, ChannelReadReceiver};
 use crate::{
     domain::{common::SortParams, device::DevicePageQuery, point::PointPageQuery},
-    enums::common::{AccessMode, DataPointType, DataType, Status},
+    enums::common::{AccessMode, DataPointType, Status},
     error::{storage::StorageError, NGResult, StorageResult},
     web::input::{InputRetention, RequestInput},
 };
 use async_trait::async_trait;
-use ng_gateway_models::query::PageWindowError;
+use ng_gateway_models::{query::PageWindowError, value::data_type::DataType};
 use ng_gateway_sdk::southward::{
     model::{ActionModel, ChannelModel, DeviceModel, PointModel},
     types::Status as RuntimeStatus,
 };
+use serde_json::{Error as JsonError, Value};
 
 /// One device and its exact configured point and action ordinals.
 pub type ChannelDeviceInput = (DeviceModel, Vec<PointModel>, Vec<ActionModel>);
@@ -79,17 +80,16 @@ pub enum TopologyJsonError {
     Capacity,
     /// The original JSON diagnostic, before the store attaches the persisted field identity.
     #[error(transparent)]
-    Decode(#[from] serde_json::Error),
+    Decode(#[from] JsonError),
 }
 
 /// Decode stored JSON within the original receiving owner.
-pub type TopologyJsonDecoder<'a> =
-    dyn FnMut(&[u8]) -> Result<serde_json::Value, TopologyJsonError> + 'a;
+pub type TopologyJsonDecoder<'a> = dyn FnMut(&[u8]) -> Result<Value, TopologyJsonError> + 'a;
 
 /// Original metadata after validating the count and window.
 #[derive(Clone, Copy)]
 pub struct TopologyPageBounds {
-    /// Count before the independent row query.
+    /// Total matching records in the same database snapshot as the page rows.
     pub total: u64,
     /// Number of pages at the requested size.
     pub pages: u32,
@@ -112,7 +112,7 @@ pub struct DeviceFields<'a> {
     /// Persisted status.
     pub status: Status,
     /// SQL NULL is absent. JSON null remains a value.
-    pub driver_config: Option<serde_json::Value>,
+    pub driver_config: Option<Value>,
 }
 
 /// Fields of the persisted point projection. Text borrows the selected rows.
@@ -146,7 +146,7 @@ pub struct PointFields<'a> {
     /// Configured negation.
     pub transform_negate: bool,
     /// Required JSON, which may contain a JSON null.
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 /// Borrow selected device rows until the receiving callback completes.

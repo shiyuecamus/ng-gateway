@@ -6,6 +6,7 @@
 //! is no capture task, unbounded frame queue or per-packet transport allocation.
 
 use super::clock::{Clock, Reading};
+use crate::goose::receiver::Reception;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::transport::{
@@ -17,12 +18,17 @@ use ng_proto_iec61850::goose::wire::EthernetHeader;
 use nix::net::if_::if_nametoindex;
 #[cfg(target_os = "linux")]
 use nix::sys::socket::{getsockname, SockaddrStorage};
-use pcap::{Active, Capture, Direction, Linktype};
+use pcap::{Active, Capture, Direction, Error as PcapError, Linktype};
 use serde::{Deserialize, Serialize};
+use std::{fmt::Display, os::fd::AsRawFd, sync::Arc, time::Instant as TimeInstant};
 #[cfg(target_os = "macos")]
-use std::os::unix::fs::FileTypeExt;
-use std::{os::fd::AsRawFd, sync::Arc};
-use tokio::{io::unix::AsyncFd, sync::Mutex, task::JoinHandle, time::Instant};
+use std::{fs, os::unix::fs::FileTypeExt};
+use tokio::{
+    io::{unix::AsyncFd, Interest},
+    sync::Mutex,
+    task::{self as tokio_task, JoinError, JoinHandle},
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 // Fixed offsets handle one tag without the stateful BPF `vlan` keyword.
@@ -123,7 +129,7 @@ struct OpeningState {
 impl OpeningState {
     fn completed(
         &mut self,
-        result: Result<DriverResult<NativeCapture>, tokio::task::JoinError>,
+        result: Result<DriverResult<NativeCapture>, JoinError>,
     ) -> DriverResult<NativeCapture> {
         self.task.take();
         match result {
@@ -156,7 +162,7 @@ impl Opener {
         let mut state = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline) => return Err(DriverError::Timeout(timeout)),
+            _ = time::sleep_until(deadline) => return Err(DriverError::Timeout(timeout)),
             state = self.state.lock() => state,
         };
         if state.closed {
@@ -166,7 +172,7 @@ impl Opener {
             let preceding = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(deadline) => return Err(DriverError::Timeout(timeout)),
+                _ = time::sleep_until(deadline) => return Err(DriverError::Timeout(timeout)),
                 result = task => result,
             };
             match state.completed(preceding) {
@@ -180,13 +186,13 @@ impl Opener {
         // No suspension between acquiring the physical lease and retaining its worker.
         let interface_index = if_nametoindex(policy.interface.as_str()).map_err(capture_error)?;
         let lease = registry.acquire(interface_index, policy.reserved_native_bytes()?)?;
-        let task = state.task.insert(tokio::task::spawn_blocking(move || {
+        let task = state.task.insert(tokio_task::spawn_blocking(move || {
             NativeCapture::open(policy, interface_index, lease)
         }));
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline) => return Err(DriverError::Timeout(timeout)),
+            _ = time::sleep_until(deadline) => return Err(DriverError::Timeout(timeout)),
             result = task => result,
         };
         let NativeCapture {
@@ -204,9 +210,7 @@ impl Opener {
         // next_packet through mutable access, and never replaces/extracts it.
         // Its fd therefore stays open and unchanged until AsyncFd retires it;
         // both Owner's field order and close() retire it before the native lease.
-        let fd = match unsafe {
-            AsyncFd::register_with_interest(capture, tokio::io::Interest::READABLE)
-        } {
+        let fd = match unsafe { AsyncFd::register_with_interest(capture, Interest::READABLE) } {
             Ok(fd) => fd,
             Err(error) => {
                 let (capture, cause) = error.into_parts();
@@ -309,8 +313,8 @@ impl NativeCapture {
             // libpcap's BPF backend selects the requested interface with BIOCSETIF.
             // Guard the name/index before and after that activation, and require the
             // resulting Ethernet capture to be an actual character-device BPF fd.
-            let metadata = std::fs::metadata(format!("/dev/fd/{}", capture.as_raw_fd()))
-                .map_err(capture_error)?;
+            let metadata =
+                fs::metadata(format!("/dev/fd/{}", capture.as_raw_fd())).map_err(capture_error)?;
             if !metadata.file_type().is_char_device()
                 || if_nametoindex(policy.interface.as_str()).map_err(capture_error)?
                     != interface_index
@@ -349,7 +353,7 @@ pub struct Frame<'a> {
     /// Native frame length before snaplen truncation.
     pub wire_len: u32,
     /// Original native reception qualified into the capture owner's clock domain.
-    pub reception: super::receiver::Reception,
+    pub reception: Reception,
     /// Unmodified libpcap wall-clock seconds; never an IEC source timestamp.
     pub kernel_seconds: i64,
     /// Unmodified libpcap microseconds under its default microsecond precision.
@@ -387,7 +391,7 @@ pub struct Batch {
 
 impl Owner {
     /// Original capture clock origin, required by its source group's immutable time fence.
-    pub fn clock_origin(&self) -> std::time::Instant {
+    pub fn clock_origin(&self) -> TimeInstant {
         self.clock.origin()
     }
 
@@ -402,7 +406,7 @@ impl Owner {
         mut accept: impl FnMut(Frame<'_>) -> DriverResult<()>,
     ) -> DriverResult<Batch> {
         // A perpetually ready socket must not monopolize a current-thread runtime.
-        tokio::task::yield_now().await;
+        tokio_task::yield_now().await;
         let mut batch = Batch {
             stop: Stop::Drained,
             frames: 0,
@@ -414,7 +418,7 @@ impl Owner {
             let mut ready = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => { batch.stop = Stop::Cancelled; return Ok(batch); },
-                _ = tokio::time::sleep_until(deadline) => { batch.stop = Stop::Deadline; return Ok(batch); },
+                _ = time::sleep_until(deadline) => { batch.stop = Stop::Deadline; return Ok(batch); },
                 ready = self.fd.readable_mut() => ready.map_err(capture_error)?,
             };
             loop {
@@ -472,7 +476,7 @@ impl Owner {
                             kernel_microseconds,
                         })?;
                     }
-                    Err(pcap::Error::TimeoutExpired) => {
+                    Err(PcapError::TimeoutExpired) => {
                         ready.clear_ready();
                         if batch.frames > 0 {
                             return Ok(batch);
@@ -506,13 +510,14 @@ impl Owner {
     }
 }
 
-fn capture_error(error: impl std::fmt::Display) -> DriverError {
+fn capture_error(error: impl Display) -> DriverError {
     DriverError::SessionError(format!("GOOSE capture: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{NativeCapture, Opener, Policy};
+    use anyhow::Result as AnyhowResult;
     use ng_gateway_sdk::{
         error::{DriverError, DriverResult},
         southward::transport::{
@@ -520,10 +525,14 @@ mod tests {
         },
     };
     use std::{
+        future,
         sync::{mpsc, Arc},
         time::Duration,
     };
-    use tokio::time::Instant;
+    use tokio::{
+        task as tokio_task,
+        time::{self, Instant},
+    };
     use tokio_util::sync::CancellationToken;
 
     fn policy() -> Policy {
@@ -538,12 +547,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_shutdown_retains_worker_lease_and_closed_admission() -> anyhow::Result<()> {
+    async fn cancelled_shutdown_retains_worker_lease_and_closed_admission() -> AnyhowResult<()> {
         let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
         let lease = registry.acquire(7, policy().reserved_native_bytes()?)?;
         let (release, wait) = mpsc::sync_channel::<()>(1);
         let opener = Opener::default();
-        opener.state.lock().await.task = Some(tokio::task::spawn_blocking(move || {
+        opener.state.lock().await.task = Some(tokio_task::spawn_blocking(move || {
             let _lease = lease;
             wait.recv()
                 .map_err(|error| DriverError::SessionError(error.to_string()))?;
@@ -551,11 +560,9 @@ mod tests {
                 "controlled activation failure".into(),
             ))
         }));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), opener.shutdown())
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(10), opener.shutdown())
+            .await
+            .is_err());
         assert!(opener.state.lock().await.task.is_some());
         assert!(matches!(
             registry.acquire(7, 1),
@@ -580,12 +587,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_open_waiter_does_not_detach_preceding_activation() -> anyhow::Result<()> {
+    async fn dropped_open_waiter_does_not_detach_preceding_activation() -> AnyhowResult<()> {
         let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
         let lease = registry.acquire(7, policy().reserved_native_bytes()?)?;
         let (release, wait) = mpsc::sync_channel::<()>(1);
         let opener = Opener::default();
-        opener.state.lock().await.task = Some(tokio::task::spawn_blocking(move || {
+        opener.state.lock().await.task = Some(tokio_task::spawn_blocking(move || {
             let _lease = lease;
             wait.recv()
                 .map_err(|error| DriverError::SessionError(error.to_string()))?;
@@ -593,7 +600,7 @@ mod tests {
                 "controlled activation failure".into(),
             ))
         }));
-        assert!(tokio::time::timeout(
+        assert!(time::timeout(
             Duration::from_millis(10),
             opener.open(
                 policy(),
@@ -617,9 +624,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn join_failure_is_retained_by_repeated_shutdown() -> anyhow::Result<()> {
+    async fn join_failure_is_retained_by_repeated_shutdown() -> AnyhowResult<()> {
         let opener = Opener::default();
-        let task = tokio::spawn(std::future::pending::<DriverResult<NativeCapture>>());
+        let task = tokio::spawn(future::pending::<DriverResult<NativeCapture>>());
         task.abort();
         opener.state.lock().await.task = Some(task);
         assert!(matches!(
@@ -634,10 +641,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_observing_join_failure_cannot_make_shutdown_green() -> anyhow::Result<()> {
+    async fn open_observing_join_failure_cannot_make_shutdown_green() -> AnyhowResult<()> {
         let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
         let opener = Opener::default();
-        let task = tokio::spawn(std::future::pending::<DriverResult<NativeCapture>>());
+        let task = tokio::spawn(future::pending::<DriverResult<NativeCapture>>());
         task.abort();
         opener.state.lock().await.task = Some(task);
         let result = opener

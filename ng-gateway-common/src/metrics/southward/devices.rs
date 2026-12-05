@@ -7,7 +7,10 @@ use ng_gateway_domain::{
 };
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 
-use std::alloc::Layout;
+use std::{
+    alloc::Layout,
+    fmt::{Debug, Formatter, Result as FmtResult},
+};
 
 /// Counter state is protected by the channel registry's mutex.
 #[derive(Clone, Copy, Default)]
@@ -115,8 +118,8 @@ pub(super) struct DeviceMetrics {
     batch: u64,
 }
 
-impl std::fmt::Debug for DeviceMetrics {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for DeviceMetrics {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("DeviceMetrics")
             .field(

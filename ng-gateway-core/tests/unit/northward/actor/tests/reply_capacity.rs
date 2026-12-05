@@ -1,10 +1,13 @@
 //! Actual isolated host delivery scheduling/admission; no control registration or driver executes.
 
 use super::*;
+use crate::northward::latest_delivery;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::northward::{
     model::{ClientRpcResponse, DeviceConnectedData},
     types::TargetType,
 };
+use tokio::sync::mpsc::Receiver;
 
 /// Construct synthetic reply data; no command is resolved or physically dispatched.
 fn reply(id: &str, device_id: i32) -> Arc<NorthwardData> {
@@ -23,6 +26,15 @@ fn lifecycle(device_id: i32) -> Arc<NorthwardData> {
         device_name: format!("device-{device_id}"),
         device_type: "test".into(),
     }))
+}
+
+/// Observe each boundary with a diagnostic that identifies the missing ticket.
+async fn ticket(receiver: &mut Receiver<Submitted>, stage: &'static str) -> NGResult<Submitted> {
+    timeout(Duration::from_secs(2), receiver.recv())
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| NGError::Error(format!("missing delivery ticket for {stage}")))
 }
 
 #[tokio::test]
@@ -78,8 +90,7 @@ async fn ordinary_queue_refusals_name_the_actual_boundary_and_return_the_reserva
 #[tokio::test]
 async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_order() -> NGResult<()>
 {
-    let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)
-        .map_err(|_| NGError::DataAdmission)?;
+    let original = ByteBudget::try_new(64 * 1024 * 1024).map_err(|_| NGError::DataAdmission)?;
     let policy = QueuePolicy {
         capacity: 2,
         buffer_capacity: 2,
@@ -107,12 +118,12 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
             )))
             .await?
     );
-    let lifecycle = next(&mut submitted).await;
+    let connection_notice = ticket(&mut submitted, "device 7 lifecycle").await?;
     assert!(matches!(
-        lifecycle.request.data.as_ref(),
+        connection_notice.request.data.as_ref(),
         NorthwardData::DeviceConnected(_)
     ));
-    assert!(actor.send_snapshot(snapshot(1, 1)).await?);
+    assert!(actor.send_snapshot(&snapshot(1, 1))?);
     let mut other = snapshot(1, 2);
     other.data = Arc::new(NorthwardData::Telemetry(TelemetryData::new(
         9,
@@ -124,12 +135,12 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
             Utc::now(),
         )],
     )));
-    assert!(actor.send_snapshot(other).await?);
-    let ordinary = next(&mut submitted).await;
+    assert!(actor.send_snapshot(&other)?);
+    let ordinary = ticket(&mut submitted, "unrelated device 9 snapshot").await?;
     assert_eq!(ordinary.request.data.as_ref().device_id(), 9);
     // Both original ordinary tickets are now awaiting confirmation.
     assert!(actor.send_data(reply("first", 7)).await?);
-    let first = next(&mut submitted).await;
+    let first = ticket(&mut submitted, "first reply").await?;
     assert!(
         matches!(first.request.data.as_ref(),NorthwardData::RpcResponse(value) if value.request_id=="first")
     );
@@ -143,7 +154,7 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
     first
         .completion
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
-    let second = next(&mut submitted).await;
+    let second = ticket(&mut submitted, "second reply after the first ACK").await?;
     assert!(
         matches!(second.request.data.as_ref(),NorthwardData::RpcResponse(value) if value.request_id=="second")
     );
@@ -156,28 +167,39 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
             .is_err(),
         "ordinary device snapshot must still wait for its own lifecycle ACK"
     );
-    lifecycle
+    connection_notice
         .completion
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
-    let released = next(&mut submitted).await;
     assert!(
-        matches!(released.request.data.as_ref(),NorthwardData::Telemetry(value) if value.device_id==7)
+        timeout(Duration::from_millis(30), submitted.recv())
+            .await
+            .is_err(),
+        "a second snapshot must preserve the ordinary event slot"
     );
+    assert!(actor.send_data(lifecycle(11)).await?);
+    let independent_event = ticket(&mut submitted, "independent device 11 lifecycle").await?;
+    assert_eq!(independent_event.request.data.as_ref().device_id(), 11);
+    independent_event
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
     ordinary
         .completion
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    let released = ticket(&mut submitted, "device 7 snapshot after the lifecycle ACK").await?;
+    assert!(
+        matches!(released.request.data.as_ref(),NorthwardData::Telemetry(value) if value.device_id==7)
+    );
     released
         .completion
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
-    actor.stop().await?;
+    actor.stop(None).await?;
     Ok(())
 }
 
 /// A full ordinary mailbox and disconnected FIFO cannot consume reply count or flush capacity.
 #[tokio::test]
 async fn replies_admit_and_flush_while_ordinary_mailbox_and_buffer_are_full() -> NGResult<()> {
-    let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)
-        .map_err(|_| NGError::DataAdmission)?;
+    let original = ByteBudget::try_new(64 * 1024 * 1024).map_err(|_| NGError::DataAdmission)?;
     let policy = QueuePolicy {
         capacity: 1,
         buffer_capacity: 1,
@@ -266,10 +288,8 @@ fn reply_ledger_count_and_bytes_recover_independently_of_ordinary_saturation() -
         device_type: "test".into(),
     }));
     let response = reply("logical-budget", 7);
-    let ordinary_bytes =
-        crate::northward::latest_delivery::encoded_size(ordinary.as_ref(), 16 * 1024)?;
-    let reply_bytes =
-        crate::northward::latest_delivery::encoded_size(response.as_ref(), 16 * 1024)?;
+    let ordinary_bytes = latest_delivery::encoded_size(ordinary.as_ref(), 16 * 1024)?;
+    let reply_bytes = latest_delivery::encoded_size(response.as_ref(), 16 * 1024)?;
     let policy = QueuePolicy {
         capacity: 1,
         buffer_capacity: 1,

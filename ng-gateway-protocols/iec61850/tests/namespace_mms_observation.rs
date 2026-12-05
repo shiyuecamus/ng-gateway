@@ -16,6 +16,7 @@ use ng_proto_iec61850::{
         codec::{TypeComponent, TypeSpecification},
         data::{AccessError, AccessResult, Data},
     },
+    scl::{Document, Limits as SclLimits},
 };
 use std::{borrow::Cow, error::Error as StdError};
 
@@ -640,9 +641,7 @@ fn compact_type_absence_failure_and_invalid_indices_are_independent_facts(
 fn declared_ex_fields_cannot_become_actual_mms_type_or_read_evidence(
 ) -> Result<(), Box<dyn StdError>> {
     let xml = br#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="declared-only"/><IED name="IED"><AccessPoint name="AP"><Server><Authentication/><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/><LN lnClass="GGIO" inst="1" lnType="Gio"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="NamPlt" type="Plate"/></LNodeType><LNodeType id="Gio" lnClass="GGIO"><DO name="Ind" type="Sps"/></LNodeType><DOType id="Plate" cdc="LPL"><DA name="vendor" fc="DC" bType="VisString255"/></DOType><DOType id="Sps" cdc="SPS"><DA name="dataNs" fc="EX" bType="VisString255"><Val>Declared:2007B</Val></DA><DA name="stVal" fc="ST" bType="BOOLEAN"/></DOType></DataTypeTemplates></SCL>"#;
-    let model =
-        ng_proto_iec61850::scl::Document::parse(xml, ng_proto_iec61850::scl::Limits::default())?
-            .compile()?;
+    let model = Document::parse(xml, SclLimits::default())?.compile()?;
     let path = [PathComponent {
         name: "Ind".into(),
         indices: vec![],

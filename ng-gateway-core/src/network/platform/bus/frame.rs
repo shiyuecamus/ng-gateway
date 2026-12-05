@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
-use std::{io, os::fd::OwnedFd};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    os::fd::OwnedFd,
+};
 use zbus::{
     connection::socket::ReadHalf,
     message::{EndianSig, PrimaryHeader},
@@ -37,12 +40,12 @@ impl<R> Frame<R> {
     }
 
     /// Include bytes/FDs already received by authentication before the default receiver runs.
-    pub(super) fn begin(&mut self, buffered: &[u8], fds: usize) -> io::Result<()> {
+    pub(super) fn begin(&mut self, buffered: &[u8], fds: usize) -> StdResult<()> {
         self.prefix = buffered.len().min(self.header.len());
         self.header[..self.prefix].copy_from_slice(&buffered[..self.prefix]);
         self.received_fds = fds;
         if fds > self.maximum_fds {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         if self.prefix == self.header.len() {
             self.check_header()?;
@@ -51,24 +54,24 @@ impl<R> Frame<R> {
     }
 
     /// Decode only the fixed header through the selected public codec, with checked sizing.
-    fn check_header(&self) -> io::Result<()> {
-        let endian = Endian::from(EndianSig::try_from(self.header[0]).map_err(io::Error::other)?);
+    fn check_header(&self) -> StdResult<()> {
+        let endian = Endian::from(EndianSig::try_from(self.header[0]).map_err(IoError::other)?);
         let data = Data::new(&self.header, Context::new(endian, 0));
         let (header, consumed) = data
             .deserialize::<PrimaryHeader>()
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
         let (fields, _) = data
             .slice(consumed..)
             .deserialize::<u32>()
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
         let length = 16usize
             .checked_add(fields as usize)
             .and_then(|size| size.checked_add((8 - size % 8) % 8))
             .and_then(|size| size.checked_add(header.body_len() as usize))
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         if length > self.maximum {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "native bus complete frame exceeds admitted limit",
             ));
         }
@@ -79,14 +82,14 @@ impl<R> Frame<R> {
 #[async_trait]
 impl<R: ReadHalf> ReadHalf for Frame<R> {
     /// Return the final fixed-header byte only after its complete declared extent is admitted.
-    async fn recvmsg(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    async fn recvmsg(&mut self, buffer: &mut [u8]) -> StdResult<(usize, Vec<OwnedFd>)> {
         let (read, fds) = self.inner.recvmsg(buffer).await?;
         self.received_fds = self
             .received_fds
             .checked_add(fds.len())
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         if self.received_fds > self.maximum_fds {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         if self.prefix < self.header.len() {
             let copy = read.min(self.header.len() - self.prefix);

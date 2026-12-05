@@ -1,6 +1,9 @@
 //! Bounded plugin storage bridge. Only the host actor touches the database or timers.
 //! Accepted work keeps its count/byte permits through execution and reply handover.
 //! Deadline expiry answers the waiter but never abandons an already-started SQL future.
+use mpsc::{error::TrySendError, Receiver, Sender};
+use oneshot::Sender as OneshotSender;
+use serde_json::Value;
 mod capacity;
 
 use async_trait::async_trait;
@@ -8,7 +11,11 @@ use capacity::{Admission, Capacity};
 use futures::channel::oneshot;
 use ng_gateway_domain::{
     domain::resource_quota::{ExtensionStoreQuotaSnapshot, ExtensionStoreRefusalReason as Reason},
-    error::{NGError, NGResult},
+    error::{
+        storage::{StorageError, WriterError},
+        NGError, NGResult,
+    },
+    lifecycle::StartupContext,
     settings::ExtensionStoreSettings,
 };
 use ng_gateway_native::extension::{ScopedStore, StoredReply};
@@ -23,18 +30,22 @@ use parking_lot::Mutex as PolicyLock;
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::Display,
     future::{pending, Future},
-    io::{self, Write},
+    io::{Error as IoError, Result as StdResult, Write},
+    mem,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
 use tokio::{
-    sync::{mpsc, Mutex},
+    runtime::Handle,
+    sync::{mpsc, Mutex, Notify},
     task::JoinHandle,
+    time,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info_span, Instrument};
@@ -49,10 +60,7 @@ struct State {
     closing: AtomicBool,
     ready: AtomicBool,
     cancel: CancellationToken,
-    #[cfg(test)]
-    started: tokio::sync::Notify,
-    #[cfg(test)]
-    reply_publication_pause: Mutex<Option<Arc<ReplyPublicationPause>>>,
+    observation: OnceLock<Arc<ActorObservation>>,
 }
 
 impl State {
@@ -70,18 +78,24 @@ impl State {
     }
 }
 
-/// Deterministically hold the producer after publication while its observer runs.
-#[cfg(test)]
+/// Observe the actor's SQL start and completed reply at their ownership boundaries.
+#[derive(Default)]
+struct ActorObservation {
+    started: Notify,
+    reply_publication_pause: Mutex<Option<Arc<ReplyPublicationPause>>>,
+}
+
+/// Hold the producer after publication while its observer reads the live admission state.
 #[derive(Default)]
 struct ReplyPublicationPause {
-    published: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
+    published: Notify,
+    resume: Notify,
 }
 /// Retain every constructor input without starting a task or accepting requests.
 struct PreparedActor {
     store: AppExtensionStore,
-    runtime: tokio::runtime::Handle,
-    receiver: mpsc::Receiver<Message>,
+    runtime: Handle,
+    receiver: Receiver<Message>,
 }
 struct Completion {
     prepared: Option<PreparedActor>,
@@ -101,13 +115,13 @@ impl Drop for Owner {
 /// One database actor, retained until the northward manager observes its actual exit.
 #[derive(Clone)]
 pub(crate) struct HostExtensionStoreHub {
-    tx: mpsc::Sender<Message>,
+    tx: Sender<Message>,
     owner: Arc<Owner>,
 }
 impl HostExtensionStoreHub {
     pub(crate) fn new(
         store: AppExtensionStore,
-        runtime: tokio::runtime::Handle,
+        runtime: Handle,
         limits: ExtensionStoreSettings,
     ) -> NGResult<Self> {
         limits.validate()?;
@@ -120,10 +134,7 @@ impl HostExtensionStoreHub {
             closing: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             cancel: CancellationToken::new(),
-            #[cfg(test)]
-            started: tokio::sync::Notify::new(),
-            #[cfg(test)]
-            reply_publication_pause: Mutex::new(None),
+            observation: OnceLock::new(),
         });
         Ok(Self {
             tx,
@@ -168,10 +179,7 @@ impl HostExtensionStoreHub {
     }
 
     /// Start only after the enclosing gateway owner is retained by the process.
-    pub(crate) async fn start(
-        &self,
-        context: &ng_gateway_domain::lifecycle::StartupContext,
-    ) -> NGResult<()> {
+    pub(crate) async fn start(&self, context: &StartupContext) -> NGResult<()> {
         let mut completion = self.owner.completion.lock().await;
         let _policy = self.owner.state.capacity.lock();
         context.check()?;
@@ -237,7 +245,7 @@ impl HostExtensionStoreHub {
 /// The proxy uses no database, spawned task, blocking pool or runtime timer.
 pub(super) struct HostExtensionStore {
     app_id: i32,
-    tx: mpsc::Sender<Message>,
+    tx: Sender<Message>,
     state: Arc<State>,
 }
 
@@ -254,6 +262,21 @@ impl ExtensionStore for HostExtensionStore {
         {
             ExtensionStoreResp::Bool(v) => Ok(v),
             _ => Err(protocol_violation("delete")),
+        }
+    }
+
+    async fn delete_many(&self, keys: &[&str]) -> NorthwardResult<u64> {
+        match self
+            .request(|admission| {
+                Self::validate_keys(admission, keys.iter().copied())?;
+                Ok(ExtensionRequest::DeleteMany {
+                    keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                })
+            })
+            .await?
+        {
+            ExtensionStoreResp::Deleted(count) => Ok(count),
+            _ => Err(protocol_violation("delete_many")),
         }
     }
 
@@ -292,7 +315,7 @@ impl ExtensionStore for HostExtensionStore {
         }
     }
 
-    async fn get_raw(&self, key: &str) -> NorthwardResult<Option<serde_json::Value>> {
+    async fn get_raw(&self, key: &str) -> NorthwardResult<Option<Value>> {
         match self
             .request(|admission| {
                 Ok(ExtensionRequest::GetRaw {
@@ -306,7 +329,7 @@ impl ExtensionStore for HostExtensionStore {
         }
     }
 
-    async fn set_raw(&self, key: &str, value: serde_json::Value) -> NorthwardResult<()> {
+    async fn set_raw(&self, key: &str, value: Value) -> NorthwardResult<()> {
         match self
             .request(|admission| {
                 Ok(ExtensionRequest::SetRaw {
@@ -321,10 +344,7 @@ impl ExtensionStore for HostExtensionStore {
         }
     }
 
-    async fn get_many_raw(
-        &self,
-        keys: &[&str],
-    ) -> NorthwardResult<HashMap<String, serde_json::Value>> {
+    async fn get_many_raw(&self, keys: &[&str]) -> NorthwardResult<HashMap<String, Value>> {
         match self
             .request(|admission| {
                 Self::validate_keys(admission, keys.iter().copied())?;
@@ -447,12 +467,12 @@ impl HostExtensionStore {
                 admission: Arc::new(admission),
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(message) => message.admission.refuse(
+                TrySendError::Full(message) => message.admission.refuse(
                     Reason::QueueFull,
                     Some(1),
                     Some(ExtensionStoreSettings::MAX_PERMITS),
                 ),
-                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+                TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
         receive.await.map_err(|_| NorthwardError::RuntimeError {
             reason: "Extension store owner exited without a response".into(),
@@ -485,7 +505,8 @@ impl ScopedStore for HostExtensionStore {
                     | ExtensionRequest::SetRaw { key, .. } => {
                         Self::validate_key(admission, key)?;
                     }
-                    ExtensionRequest::GetManyRaw { keys } => {
+                    ExtensionRequest::DeleteMany { keys }
+                    | ExtensionRequest::GetManyRaw { keys } => {
                         Self::validate_keys(admission, keys.iter().map(String::as_str))?;
                     }
                     ExtensionRequest::Keys | ExtensionRequest::Clear | ExtensionRequest::Len => {}
@@ -496,6 +517,7 @@ impl ScopedStore for HostExtensionStore {
         let value = match receipt.result? {
             ExtensionStoreResp::Unit => ExtensionReply::Unit,
             ExtensionStoreResp::Bool(value) => ExtensionReply::Bool(value),
+            ExtensionStoreResp::Deleted(count) => ExtensionReply::Deleted(count),
             ExtensionStoreResp::U64(count) => ExtensionReply::Cleared(count),
             ExtensionStoreResp::Usize(count) => ExtensionReply::Length(count as u64),
             ExtensionStoreResp::Keys(keys) => ExtensionReply::Keys(keys),
@@ -524,7 +546,7 @@ struct Message {
     app_id: i32,
     deadline: Instant,
     bytes: Vec<u8>,
-    reply: Option<oneshot::Sender<Reply>>,
+    reply: Option<OneshotSender<Reply>>,
     admission: Arc<Admission>,
 }
 impl Message {
@@ -557,7 +579,7 @@ impl Message {
         }
     }
     fn abandoned(&self) -> bool {
-        self.reply.as_ref().is_none_or(oneshot::Sender::is_canceled)
+        self.reply.as_ref().is_none_or(OneshotSender::is_canceled)
     }
 }
 struct Active {
@@ -565,7 +587,7 @@ struct Active {
     work: Pin<Box<dyn Future<Output = NorthwardResult<ExtensionStoreResp>> + Send>>,
 }
 
-async fn run(store: AppExtensionStore, state: Arc<State>, mut receiver: mpsc::Receiver<Message>) {
+async fn run(store: AppExtensionStore, state: Arc<State>, mut receiver: Receiver<Message>) {
     let mut queue = VecDeque::<Message>::new();
     let mut active: Option<Active> = None;
     let mut input_done = false;
@@ -599,19 +621,20 @@ async fn run(store: AppExtensionStore, state: Arc<State>, mut receiver: mpsc::Re
                 )));
             }
         } else if let Some(mut message) = queue.pop_front() {
-            let input = std::mem::take(&mut message.bytes);
+            let input = mem::take(&mut message.bytes);
             let store = store.clone();
             let admission = Arc::clone(&message.admission);
             let app_id = message.app_id;
-            #[cfg(test)]
-            let execution_state = Arc::clone(&state);
+            let deadline = message.deadline;
+            let observation = state.observation.get().map(Arc::clone);
             active = Some(Active {
                 message,
                 work: Box::pin(
                     async move {
-                        #[cfg(test)]
-                        execution_state.started.notify_one();
-                        handle_msg(&store, app_id, input, &admission).await
+                        if let Some(observation) = observation {
+                            observation.started.notify_one();
+                        }
+                        handle_msg(&store, app_id, input, deadline, &admission).await
                     }
                     .instrument(info_span!("extension-store-request", app_id)),
                 ),
@@ -635,7 +658,8 @@ async fn run(store: AppExtensionStore, state: Arc<State>, mut receiver: mpsc::Re
             _ = state.cancel.cancelled(), if !stopping => { stopping = true; receiver.close(); },
             result = async { match active.as_mut() { Some(active) => active.work.as_mut().await, None => pending().await } }, if active.is_some() => {
                 if let Some(completed) = active.take() {
-                    let result = if Instant::now() >= completed.message.deadline {
+                    let result = if Instant::now() >= completed.message.deadline
+                        && !matches!(&result, Err(NorthwardError::Timeout { .. })) {
                         drop(result);
                         Err(expired(completed.message.admission.limits.request_timeout_ms, true))
                     } else { result };
@@ -644,14 +668,16 @@ async fn run(store: AppExtensionStore, state: Arc<State>, mut receiver: mpsc::Re
                     // completion state. Drop it before publishing the final lease.
                     drop(work);
                     message.finish(result);
-                    #[cfg(test)]
-                    if let Some(pause) = state.reply_publication_pause.lock().await.take() {
-                        pause.published.notify_one();
-                        pause.resume.notified().await;
+                    if let Some(observation) = state.observation.get() {
+                        let pause = observation.reply_publication_pause.lock().await.take();
+                        if let Some(pause) = pause {
+                            pause.published.notify_one();
+                            pause.resume.notified().await;
+                        }
                     }
                 }
             },
-            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline.into()).await, None => pending().await } } => {},
+            _ = async { match deadline { Some(deadline) => time::sleep_until(deadline.into()).await, None => pending().await } } => {},
             message = receiver.recv(), if !input_done => {
                 match message { Some(message) => queue.push_back(message), None => input_done = true }
             },
@@ -663,11 +689,12 @@ async fn run(store: AppExtensionStore, state: Arc<State>, mut receiver: mpsc::Re
 enum ExtensionStoreResp {
     Unit,
     Bool(bool),
+    Deleted(u64),
     U64(u64),
     Usize(usize),
     Keys(Vec<String>),
-    OptValue(Option<serde_json::Value>),
-    Map(HashMap<String, serde_json::Value>),
+    OptValue(Option<Value>),
+    Map(HashMap<String, Value>),
 }
 
 fn protocol_violation(op: &'static str) -> NorthwardError {
@@ -696,7 +723,7 @@ fn expired(timeout_ms: u64, started: bool) -> NorthwardError {
         .into(),
     }
 }
-fn database_error(error: impl std::fmt::Display) -> NorthwardError {
+fn database_error(error: impl Display) -> NorthwardError {
     NorthwardError::StorageError {
         reason: error.to_string(),
     }
@@ -712,15 +739,29 @@ async fn handle_msg(
     store: &AppExtensionStore,
     app_id: i32,
     input: Vec<u8>,
+    deadline: Instant,
     admission: &Admission,
 ) -> NorthwardResult<ExtensionStoreResp> {
     let limits = admission.limits;
+    let write_error = |error| match error {
+        StorageError::Writer(WriterError::Expired) => expired(limits.request_timeout_ms, false),
+        other => database_error(other),
+    };
     let request: ExtensionRequest =
         serde_json::from_slice(&input).map_err(|_| protocol_violation("decode"))?;
     let result = match request {
-        ExtensionRequest::Delete { key } => {
-            ExtensionStoreResp::Bool(store.delete(app_id, &key).await.map_err(database_error)?)
-        }
+        ExtensionRequest::Delete { key } => ExtensionStoreResp::Bool(
+            store
+                .delete(app_id, key, deadline)
+                .await
+                .map_err(write_error)?,
+        ),
+        ExtensionRequest::DeleteMany { keys } => ExtensionStoreResp::Deleted(
+            store
+                .delete_many(app_id, keys, deadline)
+                .await
+                .map_err(write_error)?,
+        ),
         ExtensionRequest::Exists { key } => {
             ExtensionStoreResp::Bool(store.exists(app_id, &key).await.map_err(database_error)?)
         }
@@ -731,7 +772,7 @@ async fn handle_msg(
                 .map_err(|error| read_error(error, admission))?,
         ),
         ExtensionRequest::Clear => {
-            ExtensionStoreResp::U64(store.clear(app_id).await.map_err(database_error)?)
+            ExtensionStoreResp::U64(store.clear(app_id, deadline).await.map_err(write_error)?)
         }
         ExtensionRequest::Len => ExtensionStoreResp::Usize(
             usize::try_from(store.count(app_id).await.map_err(database_error)?)
@@ -746,9 +787,9 @@ async fn handle_msg(
         ),
         ExtensionRequest::SetRaw { key, value } => {
             store
-                .upsert(app_id, key, value)
+                .upsert(app_id, key, value, deadline)
                 .await
-                .map_err(database_error)?;
+                .map_err(write_error)?;
             ExtensionStoreResp::Unit
         }
         ExtensionRequest::GetManyRaw { keys } => {
@@ -788,16 +829,16 @@ struct ResultSize {
     attempted: Option<usize>,
 }
 impl Write for ResultSize {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let next = self.used.saturating_add(bytes.len());
         if next > self.limit {
             self.attempted = Some(next);
-            return Err(io::Error::other("extension result exceeds byte budget"));
+            return Err(IoError::other("extension result exceeds byte budget"));
         }
         self.used = next;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -808,29 +849,29 @@ struct BoundedBuffer {
     attempted: Option<usize>,
 }
 impl Write for BoundedBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let next = self.bytes.len().saturating_add(bytes.len());
         if next > self.limit {
             self.attempted = Some(next);
-            return Err(io::Error::other("extension JSON exceeds byte budget"));
+            return Err(IoError::other("extension JSON exceeds byte budget"));
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
-fn validate_json(value: &serde_json::Value, depth: usize, remaining: &mut usize) -> bool {
+fn validate_json(value: &Value, depth: usize, remaining: &mut usize) -> bool {
     if depth == 0 || *remaining == 0 {
         return false;
     }
     *remaining -= 1;
     match value {
-        serde_json::Value::Array(values) => values
+        Value::Array(values) => values
             .iter()
             .all(|value| validate_json(value, depth - 1, remaining)),
-        serde_json::Value::Object(values) => values
+        Value::Object(values) => values
             .values()
             .all(|value| validate_json(value, depth - 1, remaining)),
         _ => true,

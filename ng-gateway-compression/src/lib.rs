@@ -4,12 +4,16 @@
 //! No codec creates a worker or retains input after returning. Streaming writers
 //! send output only through the writer supplied by their caller.
 
+use miniz_oxide::MZError;
 pub mod brotli;
 mod deflate;
 pub mod native_zstd;
 
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use std::{collections::TryReserveError, fmt};
+use std::{
+    collections::TryReserveError,
+    fmt::{Display, Formatter, Result as FmtResult},
+};
 use thiserror::Error;
 
 /// The supported coded HTTP representations, in server preference order.
@@ -81,8 +85,8 @@ impl Compression {
     }
 }
 
-impl fmt::Display for Compression {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Compression {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(self.as_str())
     }
 }
@@ -115,7 +119,7 @@ pub enum EncodingError {
     Invariant(&'static str),
     /// Miniz rejected the stream; the original status is retained.
     #[error("deflate encoder failed: {0:?}")]
-    Deflate(miniz_oxide::MZError),
+    Deflate(MZError),
     /// Brotli rejected explicit encoding or finalization.
     #[error("brotli encoder rejected the operation")]
     Brotli,

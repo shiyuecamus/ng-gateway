@@ -2,9 +2,11 @@
 use super::{
     configuration::{ConfigurationRevision, ConfigurationView},
     engineering::{MappedDevice, MappedPoint, MappedReport, MappingPreview, MappingRequest},
-    engineering_goose_publication,
 };
 use crate::{
+    domain::engineering_goose_publication::{
+        MappedSource, Mapping, MappingRequest as EngineeringGoosePublicationMappingRequest,
+    },
     enums::common::{CollectionType, ReportType, Status},
     error::{NGError, NGResult},
     ports::topology::{ChannelInput, ChannelTopologyInput},
@@ -53,7 +55,7 @@ pub struct PublicationChannel {
     pub report_type: ReportType,
     pub connection_policy: ConnectionPolicy,
     /// Exact native transport, association and optional limits; no acquisition/source overrides.
-    pub connection_config: serde_json::Value,
+    pub connection_config: Value,
 }
 
 /// The same complete intent is recompiled and checked at preview and commit.
@@ -77,7 +79,7 @@ pub enum PublicationAcquisition {
     },
     /// One complete native source group, with independent exact captured documentary sources.
     Goose {
-        mapping: engineering_goose_publication::MappingRequest,
+        mapping: EngineeringGoosePublicationMappingRequest,
     },
 }
 
@@ -121,7 +123,7 @@ pub enum CompiledAcquisition {
     },
     /// Full source-specific captured declarations and immutable dependencies.
     Goose {
-        sources: Vec<engineering_goose_publication::MappedSource>,
+        sources: Vec<MappedSource>,
         device_names: Vec<String>,
     },
 }
@@ -149,9 +151,9 @@ impl From<MappingPreview> for PublicationMapping {
     }
 }
 
-impl From<engineering_goose_publication::Mapping> for PublicationMapping {
-    fn from(mapping: engineering_goose_publication::Mapping) -> Self {
-        let engineering_goose_publication::Mapping {
+impl From<Mapping> for PublicationMapping {
+    fn from(mapping: Mapping) -> Self {
+        let Mapping {
             digest,
             devices,
             points,
@@ -283,7 +285,7 @@ impl PublicationMapping {
                 name: mapped.name.clone(),
                 key: mapped.key.clone(),
                 r#type: mapped.r#type.into(),
-                data_type: mapped.data_type.into(),
+                data_type: mapped.data_type,
                 access_mode: mapped.access_mode.into(),
                 unit: mapped.unit.clone(),
                 min_value: None,

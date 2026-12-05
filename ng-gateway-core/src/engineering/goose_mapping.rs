@@ -9,29 +9,36 @@ use ng_gateway_domain::{
             CapturedSourceDeclarations, Field, MappedSource, Mapping, MappingRequest, Step, Tag,
         },
     },
-    enums::common::{AccessMode, DataType},
+    enums::common::AccessMode,
     error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::{AssetDigest, DeclarationSource};
+use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_sdk::{
+    engineering::{AssetDigest, Compiled, DeclarationSource},
+    error::DriverError,
+};
 use ng_proto_iec61850::{
     engineering::{
         comparison::Status,
         subscription::{Limits, Plan, Selection},
         MmsScalar, Model,
     },
+    error::ProtocolError,
     mms::model::{Limits as TypeLimits, Shape, Step as ModelStep},
 };
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     mem::size_of,
+    sync::Arc,
 };
 
 /// All graphs and documentary values remain host-admitted throughout the joined compilation.
 pub(super) struct SourceInput {
     /// Complete primary SCL and source-specific observed MMS graph owners are external to the borrow.
-    pub observation: std::sync::Arc<ng_gateway_sdk::engineering::Compiled<Model>>,
+    pub observation: Arc<Compiled<Model>>,
     /// Exact historical declaration values retain their separate host reservation.
     pub declarations: DeclarationSource,
 }
@@ -148,7 +155,7 @@ pub(super) fn validate(
         {
             return Err(invalid("GOOSE point display identity is invalid"));
         }
-        for field in std::iter::once(&point.value)
+        for field in iter::once(&point.value)
             .chain(point.quality.as_ref())
             .chain(point.source_time.as_ref())
         {
@@ -221,21 +228,19 @@ pub(super) fn compile(
                     checkpoint: &mut || {
                         (budget.checkpoint)().map_err(|error| {
                             interruption = Some(error);
-                            ng_gateway_sdk::error::DriverError::ServiceUnavailable
+                            DriverError::ServiceUnavailable
                         })
                     },
                 })
                 .map_err(|error| {
-                    interruption.take().unwrap_or_else(|| {
-                        match ng_gateway_sdk::error::DriverError::from(error) {
-                            ng_gateway_sdk::error::DriverError::ResourceExhausted { .. } => {
-                                EngineeringError::Capacity(
-                                    "GOOSE mapping documentary applicability",
-                                )
-                            }
+                    interruption
+                        .take()
+                        .unwrap_or_else(|| match DriverError::from(error) {
+                            DriverError::ResourceExhausted { .. } => EngineeringError::Capacity(
+                                "GOOSE mapping documentary applicability",
+                            ),
                             error => invalid(&error.to_string()),
-                        }
-                    })
+                        })
                 })?;
                 budget.charge(applicability.reserved_bytes())?;
                 budget.spend(applicability.work_used())?;
@@ -269,14 +274,13 @@ pub(super) fn compile(
             &mut || {
                 (budget.checkpoint)().map_err(|cause| {
                     interruption = Some(cause);
-                    ng_proto_iec61850::error::ProtocolError::Cancelled
+                    ProtocolError::Cancelled
                 })
             },
         )
         .map_err(|cause| {
             interruption.unwrap_or_else(|| match cause {
-                ng_proto_iec61850::error::ProtocolError::LimitExceeded { .. }
-                | ng_proto_iec61850::error::ProtocolError::AllocationFailed => {
+                ProtocolError::LimitExceeded { .. } | ProtocolError::AllocationFailed => {
                     EngineeringError::Capacity("GOOSE complete source member construction")
                 }
                 cause => EngineeringError::InvalidInput(cause.to_string()),
@@ -421,7 +425,7 @@ pub(super) fn compile(
         };
         // Exact selectors use the same native point wire form accepted by the GOOSE converter.
         let mut selector_bytes = 1024 + source.id.len() * 6;
-        for field in std::iter::once(&point.value)
+        for field in iter::once(&point.value)
             .chain(point.quality.as_ref())
             .chain(point.source_time.as_ref())
         {

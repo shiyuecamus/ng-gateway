@@ -16,17 +16,19 @@ use ng_proto_iec61850::{
         data::{AccessError, AccessResult, Data},
     },
     nsd::{
-        namespace::effective::{
-            Context, Origin as EffectiveOrigin, State as Effective, Unknown as EffectiveUnknown,
+        namespace::{
+            effective::{
+                Context, Origin as EffectiveOrigin, State as Effective, Unknown as EffectiveUnknown,
+            },
+            observed::{Comparison, ComparisonUnknown, Conflict, Reference, Unknown},
+            Level, Rules, State as NamespaceState,
         },
-        namespace::observed::{Comparison, ComparisonUnknown, Conflict, Reference, Unknown},
-        namespace::{Level, Rules},
         set::{Limits as SetLimits, NamespaceSet},
         Document, Error, Limits, Role,
     },
     scl::{Document as SclDocument, Limits as SclLimits},
 };
-use std::error::Error as StdError;
+use std::{error::Error as StdError, ptr};
 
 fn original() -> Result<Document, Error> {
     Document::parse(br#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Core" version="2007" revision="B" release="6" namespaceType="private"><Copyright><Notice>Synthetic observation binding</Notice><License uri="https://example.invalid/license" kind="Private"/></Copyright></NS>"#, Role::Data, Limits::default(), &mut || Ok(()))
@@ -242,7 +244,7 @@ fn actual_scalar_binds_exact_original_and_compares_only_original_lexical_values(
     let Reference::Matched(component) = result.data.reference else {
         return Err("actual original missing".into());
     };
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         component,
         original.identity().component().ok_or("component")?
     ));
@@ -684,7 +686,7 @@ fn applicable_rules_inherit_only_complete_absent_actual_fields_and_preserve_the_
     let unknown = set.effective_observed_namespaces(
         &binding,
         &observation,
-        ng_proto_iec61850::nsd::namespace::effective::Context {
+        Context {
             rules: None,
             declaration: &declarations,
         },
@@ -698,7 +700,7 @@ fn applicable_rules_inherit_only_complete_absent_actual_fields_and_preserve_the_
     let result = set.effective_observed_namespaces(
         &binding,
         &observation,
-        ng_proto_iec61850::nsd::namespace::effective::Context {
+        Context {
             rules: Some(Rules::Iec71Edition2),
             declaration: &declarations,
         },
@@ -711,9 +713,9 @@ fn applicable_rules_inherit_only_complete_absent_actual_fields_and_preserve_the_
         };
         assert!(matches!(
             value.origin,
-            ng_proto_iec61850::nsd::namespace::effective::Origin::Hierarchy(Level::LogicalDevice)
+            EffectiveOrigin::Hierarchy(Level::LogicalDevice)
         ));
-        assert!(std::ptr::eq(
+        assert!(ptr::eq(
             value.component,
             original.identity().component().ok_or("component")?
         ));
@@ -746,7 +748,7 @@ fn applicable_rules_inherit_only_complete_absent_actual_fields_and_preserve_the_
         let result = set.effective_observed_namespaces(
             &binding,
             &changed,
-            ng_proto_iec61850::nsd::namespace::effective::Context {
+            Context {
                 rules: Some(Rules::Iec71Edition2),
                 declaration: &declarations,
             },
@@ -794,7 +796,7 @@ fn effective_rule_budget_and_final_cancellation_never_return_partial_hierarchy(
     let result = set.effective_observed_namespaces(
         &binding,
         &observation,
-        ng_proto_iec61850::nsd::namespace::effective::Context {
+        Context {
             rules: Some(Rules::Iec71Edition2),
             declaration: &declarations,
         },
@@ -808,7 +810,7 @@ fn effective_rule_budget_and_final_cancellation_never_return_partial_hierarchy(
         set.effective_observed_namespaces(
             &binding,
             &observation,
-            ng_proto_iec61850::nsd::namespace::effective::Context {
+            Context {
                 rules: Some(Rules::Iec71Edition2),
                 declaration: &declarations,
             },
@@ -824,7 +826,7 @@ fn effective_rule_budget_and_final_cancellation_never_return_partial_hierarchy(
         set.effective_observed_namespaces(
             &binding,
             &observation,
-            ng_proto_iec61850::nsd::namespace::effective::Context {
+            Context {
                 rules: Some(Rules::Iec71Edition2),
                 declaration: &declarations,
             },
@@ -841,7 +843,7 @@ fn effective_rule_budget_and_final_cancellation_never_return_partial_hierarchy(
         set.effective_observed_namespaces(
             &binding,
             &observation,
-            ng_proto_iec61850::nsd::namespace::effective::Context {
+            Context {
                 rules: Some(Rules::Iec71Edition2),
                 declaration: &declarations,
             },
@@ -1002,7 +1004,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
     let Effective::Known(data) = result.data else {
         return Err("nested DATA default".into());
     };
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         data.component,
         domain.identity().component().ok_or("domain")?
     ));
@@ -1013,7 +1015,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
     let Effective::Known(cdc) = result.cdc else {
         return Err("exact CDC definition default".into());
     };
-    assert!(std::ptr::eq(
+    assert!(ptr::eq(
         cdc.component,
         base.identity().component().ok_or("base")?
     ));
@@ -1024,7 +1026,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
     else {
         return Err("definition provenance".into());
     };
-    assert!(std::ptr::eq(namespace, data.component));
+    assert!(ptr::eq(namespace, data.component));
     assert!(matches!(observed_level, Level::LogicalDevice));
     assert!(observation.cdc.value.is_none());
     assert!(matches!(
@@ -1038,7 +1040,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
         &mut || Ok(()),
     )?;
     assert!(
-        matches!(expected.cdc, ng_proto_iec61850::nsd::namespace::State::Definition(definition) if definition.component()==base.identity().component())
+        matches!(expected.cdc, NamespaceState::Definition(definition) if definition.component()==base.identity().component())
     );
 
     let unknown_rules = set.effective_observed_namespaces(
@@ -1053,9 +1055,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
     )?;
     assert!(matches!(
         unknown_rules.data,
-        Effective::Unknown(
-            ng_proto_iec61850::nsd::namespace::effective::Unknown::ProfileUnestablished
-        )
+        Effective::Unknown(EffectiveUnknown::ProfileUnestablished)
     ));
     assert!(!matches!(unknown_rules.cdc, Effective::Known(_)));
     let foreign = SclDocument::parse(
@@ -1084,9 +1084,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
     )?;
     assert!(matches!(
         unknown_definition.cdc,
-        Effective::Unknown(
-            ng_proto_iec61850::nsd::namespace::effective::Unknown::CdcDefinitionUnestablished
-        )
+        Effective::Unknown(EffectiveUnknown::CdcDefinitionUnestablished)
     ));
     for limits in [
         SetLimits {
@@ -1132,7 +1130,7 @@ fn nested_defaults_keep_the_imported_cdc_owner_and_actual_context_provenance(
         &mut || Ok(()),
     )?;
     assert!(
-        matches!(explicit_result.cdc, Effective::Known(value) if matches!(value.origin, EffectiveOrigin::Observed(Level::Cdc)) && std::ptr::eq(value.component, domain.identity().component().ok_or("domain")?))
+        matches!(explicit_result.cdc, Effective::Known(value) if matches!(value.origin, EffectiveOrigin::Observed(Level::Cdc)) && ptr::eq(value.component, domain.identity().component().ok_or("domain")?))
     );
 
     for changed in [

@@ -1,9 +1,11 @@
 //! Complete RoleInfo snapshots, preserving original nullable/decode stage order.
 use crate::{
     native_text::{self, TextError},
-    persistence::integer_enum::{RoleType, Status},
+    persistence::{
+        integer_enum::{RoleType, Status},
+        read_snapshot::ReadSnapshot,
+    },
 };
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::role::RolePageQuery,
     error::storage::StorageError,
@@ -14,11 +16,13 @@ use ng_gateway_runtime::{
     allocation::{Buffer, Shared},
 };
 use sea_orm::{
-    sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Row, Sqlite},
+    sqlx::{self, sqlite::SqliteArguments, Arguments, Row, Sqlite},
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
 use serde_json::Value;
+use sqlx::Error as SqlxError;
+use std::mem;
 
 const COLUMNS: &str =
     r#""id","name","code","sort","type","status","additional_info","created_at","updated_at""#;
@@ -38,15 +42,15 @@ impl From<TextError> for RoleReadError {
 }
 
 /// Preserve native query and field failures.
-fn database(error: sqlx::Error) -> RoleReadError {
+fn database(error: SqlxError) -> RoleReadError {
     storage(DbErr::Query(RuntimeErr::SqlxError(error.into())))
 }
 
 /// Keep the original acquisition failure classification.
-fn acquire(error: sqlx::Error) -> RoleReadError {
+fn acquire(error: SqlxError) -> RoleReadError {
     storage(match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     })
 }
@@ -98,43 +102,45 @@ impl RoleSnapshot {
                 filter.push_str(clause);
             }
         }
-        let total: i64 = {
-            let mut connection = db
-                .get_sqlite_connection_pool()
-                .acquire()
-                .await
-                .map_err(acquire)?;
-            sqlx::query_with::<Sqlite, _>(
-                sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM \"role\"{filter}")),
-                Self::arguments(&params, receiving.budget())?,
-            )
-            .fetch_one(&mut *connection)
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
             .await
-            .map_err(database)?
-            .try_get(0)
-            .map_err(database)?
-        };
-        let total =
-            u64::try_from(total).map_err(|_| storage(DbErr::Type("negative role count".into())))?;
-        let mut arguments = Self::arguments(&params, receiving.budget())?;
-        arguments
-            .add(i64::from(page_size))
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        arguments
-            .add(window.offset())
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        let mut rows = Buffer::default();
-        Self::read_rows(
-            db,
-            receiving.budget(),
-            format!(
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total: i64 = {
+                sqlx::query_with::<Sqlite, _>(
+                    sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM \"role\"{filter}")),
+                    Self::arguments(&params, receiving.budget())?,
+                )
+                .fetch_one(&mut *snapshot.connection)
+                .await
+                .map_err(database)?
+                .try_get(0)
+                .map_err(database)?
+            };
+            let total = u64::try_from(total)
+                .map_err(|_| storage(DbErr::Type("negative role count".into())))?;
+            let mut arguments = Self::arguments(&params, receiving.budget())?;
+            arguments
+                .add(i64::from(page_size))
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            arguments
+                .add(window.offset())
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            let rows = Self::select_rows(
+                snapshot,
+                receiving.budget(),
+                format!(
                 "SELECT {COLUMNS} FROM \"role\"{filter} ORDER BY created_at DESC LIMIT ? OFFSET ?"
             ),
-            arguments,
-            &mut rows,
-        )
+                arguments,
+            )
+            .await?;
+            Ok((total, rows))
+        })
         .await?;
         Ok(Self {
             rows,
@@ -238,11 +244,9 @@ impl RoleSnapshot {
         args.retain_data(&owner)
             .map_err(|_| RoleReadError::Capacity)?;
         owner
-            .grow(std::mem::size_of::<i32>())
+            .grow(mem::size_of::<i32>())
             .map_err(|_| RoleReadError::Capacity)?;
-        args.add(id)
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
+        args.add(id).map_err(SqlxError::Encode).map_err(database)?;
         Ok(args)
     }
     fn arguments(
@@ -275,7 +279,7 @@ impl RoleSnapshot {
             value.push_str(text);
             value.push('%');
             args.add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
             Ok(())
         }
@@ -284,10 +288,10 @@ impl RoleSnapshot {
         }
         if let Some(value) = params.status {
             owner
-                .grow(std::mem::size_of::<i32>())
+                .grow(mem::size_of::<i32>())
                 .map_err(|_| RoleReadError::Capacity)?;
             args.add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         if let Some(value) = &params.code {
@@ -295,28 +299,12 @@ impl RoleSnapshot {
         }
         for value in [params.start_time, params.end_time].into_iter().flatten() {
             args.add(native_text::time_parameter(value, &owner)?)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(args)
     }
-    fn push(
-        rows: &mut Buffer<QueryResult>,
-        original: &ByteBudget,
-        row: QueryResult,
-    ) -> Result<(), RoleReadError> {
-        if rows.len() == rows.capacity() {
-            let next = rows
-                .capacity()
-                .checked_mul(2)
-                .ok_or(RoleReadError::Capacity)?
-                .max(4);
-            rows.try_grow_capacity(original, next)
-                .map_err(|_| RoleReadError::Capacity)?;
-        }
-        rows.try_push_with(|| row)
-            .map_err(|_| RoleReadError::Capacity)
-    }
+
     async fn read_rows(
         db: &DatabaseConnection,
         original: &ByteBudget,
@@ -324,42 +312,34 @@ impl RoleSnapshot {
         arguments: SqliteArguments,
         rows: &mut Buffer<QueryResult>,
     ) -> Result<(), RoleReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        *rows = ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: String,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, RoleReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if let Err(error) = Self::push(rows, original, row.into()) {
-                            first_error = Some(error);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "role snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(())
+                || RoleReadError::Capacity,
+                database,
+                "role snapshot did not produce exactly one completion",
+            )
+            .await
     }
 
     /// Preserve the original prefix, admitted JSON, dates, and required-NULL order.

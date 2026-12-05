@@ -14,7 +14,7 @@ use ng_gateway_domain::{
     web::input::RequestInput,
 };
 use serde_json::Value;
-use std::{io, ops::ControlFlow};
+use std::{convert, io::ErrorKind as StdErrorKind, ops::ControlFlow};
 
 /// Keep original database errors distinct from capacity and invalid paging.
 pub(in crate::api::boot) fn failure(error: PluginReadError) -> WebError {
@@ -99,7 +99,7 @@ fn records<T>(
             }
         });
         if domain_error.is_some() {
-            Err(io::ErrorKind::InvalidData.into())
+            Err(StdErrorKind::InvalidData.into())
         } else {
             Ok((records, scope.into_credit()))
         }
@@ -112,7 +112,7 @@ pub(in crate::api::boot) fn receive_records(
     snapshot: &dyn PluginRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<Vec<PluginInfo>>> {
-    match records(snapshot, &input, std::convert::identity) {
+    match records(snapshot, &input, convert::identity) {
         Ok(rows) => rows.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }

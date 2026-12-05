@@ -8,7 +8,12 @@ use super::{
         DISCONNECT, RPC, TELEMETRY,
     },
 };
+use crate::payload::{
+    wire::{Connected, Disconnected, Reply},
+    AttributesChunker, TelemetryChunker,
+};
 use bytes::Bytes;
+use mpsc::{error::TrySendError, Sender};
 use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -20,7 +25,7 @@ use ng_gateway_sdk::{
 
 use std::{
     collections::VecDeque,
-    fmt::{self, Write as _},
+    fmt::{self, Arguments, Result as FmtResult, Write},
     sync::Arc,
     time::Instant,
 };
@@ -38,8 +43,8 @@ pub(crate) struct MqttPublish {
 /// Count and validate the complete formatted topic before creating owned topic bytes.
 struct TopicLength(usize);
 
-impl fmt::Write for TopicLength {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+impl Write for TopicLength {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         let length = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
         if length > usize::from(u16::MAX) || value.contains(['\0', '+', '#']) {
             return Err(fmt::Error);
@@ -53,7 +58,7 @@ impl MqttPublish {
     /// Admit original topic backing and one native copy before allocating either representation.
     pub(crate) fn new(
         original: &ByteBudget,
-        topic: fmt::Arguments<'_>,
+        topic: Arguments<'_>,
         payload: Bytes,
         retain: bool,
     ) -> NorthwardResult<Self> {
@@ -168,7 +173,7 @@ pub struct ThingsBoardHandle {
     pub(crate) config: Arc<ThingsBoardPluginConfig>,
     /// Original host byte domain, never a numerically equivalent plugin-local replacement.
     pub(crate) allocation_budget: ByteBudget,
-    outbound: mpsc::Sender<OutboundDelivery>,
+    outbound: Sender<OutboundDelivery>,
     /// Ordinary work cannot reserve reply capacity.
     data_slots: Arc<Semaphore>,
     /// Independent reply admission survives a full telemetry lane.
@@ -180,7 +185,7 @@ impl ThingsBoardHandle {
     pub(crate) fn new(
         config: Arc<ThingsBoardPluginConfig>,
         allocation_budget: ByteBudget,
-        outbound: mpsc::Sender<OutboundDelivery>,
+        outbound: Sender<OutboundDelivery>,
     ) -> NorthwardResult<Self> {
         config.communication.validate()?;
         let limits = PublishLimits::try_from(&config.communication)?;
@@ -234,7 +239,7 @@ impl ThingsBoardHandle {
         max_total_bytes: usize,
     ) -> NorthwardResult<VecDeque<MqttPublish>> {
         let mut messages = EncodedDelivery::new(max_total_bytes);
-        let mut chunker = payload::TelemetryChunker::new(
+        let mut chunker = TelemetryChunker::new(
             &self.allocation_budget,
             device,
             self.config
@@ -275,7 +280,7 @@ impl ThingsBoardHandle {
         max_total_bytes: usize,
     ) -> NorthwardResult<VecDeque<MqttPublish>> {
         let mut messages = EncodedDelivery::new(max_total_bytes);
-        let mut chunker = payload::AttributesChunker::new(
+        let mut chunker = AttributesChunker::new(
             &self.allocation_budget,
             device,
             self.config
@@ -359,7 +364,7 @@ impl NorthwardHandle for ThingsBoardHandle {
                         .communication
                         .max_payload_bytes
                         .min(request.max_payload_bytes),
-                    &payload::wire::Connected {
+                    &Connected {
                         device: &data.device_name,
                         device_type: &data.device_type,
                     },
@@ -375,7 +380,7 @@ impl NorthwardHandle for ThingsBoardHandle {
                         .communication
                         .max_payload_bytes
                         .min(request.max_payload_bytes),
-                    &payload::wire::Disconnected {
+                    &Disconnected {
                         device: &data.device_name,
                     },
                 )?,
@@ -394,13 +399,13 @@ impl NorthwardHandle for ThingsBoardHandle {
                                 reason: error.to_string(),
                             }
                         })?;
-                        payload::wire::Reply::SubDevice {
+                        Reply::SubDevice {
                             device: name,
                             id,
                             response,
                         }
                     }
-                    TargetType::Gateway => payload::wire::Reply::Gateway(response),
+                    TargetType::Gateway => Reply::Gateway(response),
                 };
                 let encoded = payload::encode(
                     &self.allocation_budget,
@@ -469,8 +474,8 @@ impl NorthwardHandle for ThingsBoardHandle {
                 slot,
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+                TrySendError::Full(_) => NorthwardError::QueueFull,
+                TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
         Ok(ticket)
     }
@@ -479,15 +484,18 @@ impl NorthwardHandle for ThingsBoardHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{CommunicationConfig, ConnectionConfig};
+    use crate::config::{CommunicationConfig, ConnectionConfig, PublishLimits};
+    use ::chrono::Utc;
     use chrono::{DateTime, Duration};
     use ng_gateway_models::{sample::Freshness, value::NGValue};
     use ng_gateway_sdk::admission::ByteBudget;
+    use serde_json::Value;
+    use std::{error::Error as StdError, io::ErrorKind as StdErrorKind, slice};
 
     /// Real ThingsBoard framing derives every group timestamp from its retained sample evidence.
     #[tokio::test]
     async fn telemetry_selects_source_receipt_and_freshness_clocks_without_retimestamping(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let config = Arc::new(ThingsBoardPluginConfig {
             connection: ConnectionConfig::None {
                 host: "127.0.0.1".into(),
@@ -496,9 +504,8 @@ mod tests {
             },
             communication: CommunicationConfig::default(),
         });
-        let (outbound, _receiver) = mpsc::channel(
-            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-        );
+        let (outbound, _receiver) =
+            mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
         let handle = ThingsBoardHandle::new(config, ByteBudget::try_new(1024 * 1024)?, outbound)?;
         let received = DateTime::UNIX_EPOCH + Duration::days(20_000);
         let source = received - Duration::seconds(10);
@@ -512,7 +519,7 @@ mod tests {
         let initial = PointSample::uninitialized(4, Arc::from("initial"), received);
         let messages = handle.telemetry("device", &[supplied, polled, stale, initial], 8192)?;
         let bytes = &messages.front().ok_or("missing telemetry")?.payload;
-        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        let json: Value = serde_json::from_slice(bytes)?;
         let entries = json["device"]
             .as_array()
             .ok_or("missing telemetry groups")?;
@@ -554,14 +561,14 @@ mod tests {
     /// Reject duplicated framing at the first aggregate overflow while preserving existing data.
     #[tokio::test]
     async fn telemetry_aggregate_limit_stops_the_next_chunk_and_releases_rejected_backing(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let baseline = original.used_bytes();
         let sample = PointSample::observed(
             1,
             Arc::from("bounded"),
             NGValue::String(Arc::from("x".repeat(128))),
-            chrono::Utc::now(),
+            Utc::now(),
         );
         let packet_limit = serde_json::to_vec(&sample)?.len() + 100;
         let config = Arc::new(ThingsBoardPluginConfig {
@@ -575,11 +582,10 @@ mod tests {
                 ..CommunicationConfig::default()
             },
         });
-        let (outbound, _receiver) = mpsc::channel(
-            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-        );
+        let (outbound, _receiver) =
+            mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
         let handle = ThingsBoardHandle::new(config, original.clone(), outbound)?;
-        let accepted = handle.telemetry("meter", std::slice::from_ref(&sample), 8192)?;
+        let accepted = handle.telemetry("meter", slice::from_ref(&sample), 8192)?;
         let aggregate = accepted
             .iter()
             .map(|message| message.payload.len() + message.topic.len())
@@ -603,7 +609,7 @@ mod tests {
     /// Topic validation precedes allocation and the same original reservation survives all native aliases.
     #[test]
     fn publish_topic_reservation_rejects_invalid_input_and_follows_last_native_alias(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(4096)?;
         let baseline = original.used_bytes();
         let oversized = "x".repeat(usize::from(u16::MAX) + 1);
@@ -624,7 +630,7 @@ mod tests {
                 false
             ),
             Err(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory
+                kind: StdErrorKind::OutOfMemory
             })
         ));
         drop(pressure);

@@ -21,6 +21,7 @@ use ng_gateway_domain::{
 use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
+use web::{Data, Path, Query};
 
 /// Read active alarms, recent history, and actual monitor freshness.
 pub(in crate::api::boot::system) const ALARMS: &str = "/alarms";
@@ -88,9 +89,9 @@ pub(in crate::api::boot::system) fn manage_permission() -> Permission {
 
 /// Read the archived directory under the same live grant required for scoped details.
 pub(in crate::api::boot::system) async fn archived_apps(
-    query: web::Query<ArchivedAppQuery>,
+    query: Query<ArchivedAppQuery>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<ArchivedAppAlarmPage>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let before = query.into_inner().before_app_id;
@@ -106,10 +107,10 @@ pub(in crate::api::boot::system) async fn archived_apps(
 
 /// Acknowledge or silence only after a real current permission check in the owned HTTP work.
 pub(in crate::api::boot::system) async fn acknowledge(
-    path: web::Path<Uuid>,
-    selection: web::Query<AlarmSelection>,
+    path: Path<Uuid>,
+    selection: Query<AlarmSelection>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
     json: RequestJson<QuotaAlarmAction>,
 ) -> RequestInput<WebResult<WebResponse<QuotaAlarm>>> {
@@ -144,8 +145,8 @@ pub(in crate::api::boot::system) async fn acknowledge(
 /// Read current monitor health and storage; a missing journal remains an error rather than zero alarms.
 pub(in crate::api::boot::system) async fn latest(
     context: RequestContext,
-    selection: web::Query<AlarmSelection>,
-    state: web::Data<ManagementServices>,
+    selection: Query<AlarmSelection>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<QuotaAlarmView>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let authority = state.authentication.as_ref();
@@ -189,8 +190,8 @@ pub(in crate::api::boot::system) async fn latest(
 /// Read the actual rules that the original sampler selects on each evaluation.
 pub(in crate::api::boot::system) async fn rules(
     context: RequestContext,
-    selection: web::Query<AlarmSelection>,
-    state: web::Data<ManagementServices>,
+    selection: Query<AlarmSelection>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<Vec<QuotaAlarmRule>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let scope = selection.into_inner().scope()?;
@@ -206,8 +207,8 @@ pub(in crate::api::boot::system) async fn rules(
 /// Durably replace one exact rule without promising that the monitor has already observed it.
 pub(in crate::api::boot::system) async fn edit_rule(
     context: RequestContext,
-    selection: web::Query<AlarmSelection>,
-    state: web::Data<ManagementServices>,
+    selection: Query<AlarmSelection>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
     json: RequestJson<QuotaAlarmRuleEdit>,
 ) -> RequestInput<WebResult<WebResponse<QuotaAlarmRule>>> {
@@ -240,10 +241,10 @@ pub(in crate::api::boot::system) async fn edit_rule(
 
 /// Return the exact bounded event fields only after the registered audit rule passed.
 pub(in crate::api::boot::system) async fn events(
-    path: web::Path<Uuid>,
+    path: Path<Uuid>,
     context: RequestContext,
-    selection: web::Query<AlarmSelection>,
-    state: web::Data<ManagementServices>,
+    selection: Query<AlarmSelection>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<Vec<QuotaAlarmEvent>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let scope = selection.into_inner().scope()?;
@@ -264,10 +265,10 @@ pub(in crate::api::boot::system) async fn events(
 
 /// Return the exact before and after configuration for recent authorized changes to one rule.
 pub(in crate::api::boot::system) async fn rule_events(
-    path: web::Path<i32>,
+    path: Path<i32>,
     context: RequestContext,
-    selection: web::Query<AlarmSelection>,
-    state: web::Data<ManagementServices>,
+    selection: Query<AlarmSelection>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<Vec<QuotaAlarmEvent>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let scope = selection.into_inner().scope()?;

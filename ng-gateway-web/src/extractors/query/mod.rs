@@ -4,6 +4,7 @@
 //! authority. The bound covers their transient input-derived text before entry;
 //! only successfully validated values release retired working credit.
 
+use web::Query;
 pub(crate) mod bound;
 use super::{native_text_failure::NativeTextFailure, validation_failure};
 use crate::{
@@ -12,12 +13,13 @@ use crate::{
 };
 use actix_web::{web, Error, HttpMessage, HttpRequest};
 use ng_gateway_contracts::management::{
-    action::ActionPageRequest,
+    action::{ActionListRequest, ActionPageRequest},
     app::{AppDeleteRequest, AppPageRequest},
     app_sub::AppSubPageRequest,
-    channel::ChannelPageRequest,
+    channel::{ChannelListRequest, ChannelPageRequest},
     control::ControlByKeyRequest,
-    device::DevicePageRequest,
+    device::{DeviceListRequest, DevicePageRequest},
+    device_directory::DeviceDirectoryRequest,
     driver::DriverPageRequest,
     plugin::PluginPageRequest,
     point::PointPageRequest,
@@ -35,7 +37,7 @@ use ng_gateway_domain::{
 use ng_gateway_models::query::PageWindow;
 use ng_gateway_runtime::admission::{ByteLease, DataLease};
 use serde::de::DeserializeOwned;
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 use validator::Validate;
 
 /// Only these reviewed DTOs share the pinned native text bound in `bound`.
@@ -43,12 +45,12 @@ use validator::Validate;
 pub(crate) trait Parameters: DeserializeOwned + Validate {
     /// Select the proven native text bound owned by this closed query DTO.
     /// Existing DTOs retain their original byte-for-byte admission formula.
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::text_peak(query_len)
     }
 
     /// Count actual final owned text, after all native temporary values retire.
-    fn retained_bytes(&self) -> io::Result<usize>;
+    fn retained_bytes(&self) -> StdResult<usize>;
 }
 
 /// Preserve the native query/validation failure and its original storage lease.
@@ -57,19 +59,19 @@ pub(super) fn extract<T: Parameters>(request: &HttpRequest) -> Result<RequestInp
         .extensions()
         .get::<RequestArrival>()
         .cloned()
-        .ok_or_else(|| input_error(io::ErrorKind::NotConnected.into()))?;
+        .ok_or_else(|| input_error(StdErrorKind::NotConnected.into()))?;
     let query = request.query_string();
     let original = arrival.business.allocation_budget().clone();
     RequestInput::new(arrival.business, || {
         let mut credit = ByteLease::new(original);
         let peak = T::text_peak(query.len())?;
         if !credit.grow(peak) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         // No QueryConfig is installed on this closed management surface.
         // Calling the public parser retains every original flattened-field,
         // duplicate-key, numeric-adapter, enum and UTF-8 decoding decision.
-        let result = web::Query::<T>::from_query(query)
+        let result = Query::<T>::from_query(query)
             .map_err(Error::from)
             .and_then(|value| {
                 let value = value.into_inner();
@@ -82,7 +84,7 @@ pub(super) fn extract<T: Parameters>(request: &HttpRequest) -> Result<RequestInp
                 // An implementation outside the reviewed bound must never be
                 // published as admitted data. Drop its value before its lease.
                 drop(result);
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
         }
         Ok((result, credit))
@@ -93,16 +95,16 @@ pub(super) fn extract<T: Parameters>(request: &HttpRequest) -> Result<RequestInp
 }
 
 /// Sum concrete String capacities without allocating an accounting collection.
-fn capacities(values: &[Option<&String>]) -> io::Result<usize> {
+fn capacities(values: &[Option<&String>]) -> StdResult<usize> {
     values.iter().try_fold(0usize, |total, value| {
         total
             .checked_add(value.map_or(0, String::capacity))
-            .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+            .ok_or_else(|| StdErrorKind::OutOfMemory.into())
     })
 }
 
 impl Parameters for RolePageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -117,7 +119,7 @@ impl Parameters for RolePageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.code.as_ref(),
@@ -155,7 +157,7 @@ pub(crate) fn page_sort(sort_by: Option<String>, direction: Option<SortDirection
 }
 
 impl Parameters for UserPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -170,7 +172,7 @@ impl Parameters for UserPageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.username.as_ref(),
             self.email.as_ref(),
@@ -181,7 +183,7 @@ impl Parameters for UserPageRequest {
 }
 
 impl Parameters for ActionPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -196,7 +198,7 @@ impl Parameters for ActionPageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.command.as_ref(),
@@ -208,7 +210,7 @@ impl Parameters for ActionPageRequest {
 }
 
 impl Parameters for ChannelPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -222,7 +224,7 @@ impl Parameters for ChannelPageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.page.as_ref(),
@@ -232,8 +234,44 @@ impl Parameters for ChannelPageRequest {
     }
 }
 
+impl Parameters for ActionListRequest {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
+        bound::strict_fields_text_peak(query_len, &["sort_by", "sort_order"])
+    }
+    fn retained_bytes(&self) -> StdResult<usize> {
+        capacities(&[self.sort_by.as_ref()])
+    }
+}
+
+impl Parameters for ChannelListRequest {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
+        bound::strict_fields_text_peak(query_len, &["sort_by", "sort_order"])
+    }
+    fn retained_bytes(&self) -> StdResult<usize> {
+        capacities(&[self.sort_by.as_ref()])
+    }
+}
+
+impl Parameters for DeviceDirectoryRequest {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
+        bound::strict_fields_text_peak(query_len, &["channel_id", "after_id", "page_size"])
+    }
+    fn retained_bytes(&self) -> StdResult<usize> {
+        Ok(0)
+    }
+}
+
+impl Parameters for DeviceListRequest {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
+        bound::strict_fields_text_peak(query_len, &["sort_by", "sort_order"])
+    }
+    fn retained_bytes(&self) -> StdResult<usize> {
+        capacities(&[self.sort_by.as_ref()])
+    }
+}
+
 impl Parameters for DevicePageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -249,7 +287,7 @@ impl Parameters for DevicePageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.device_name.as_ref(),
             self.device_type.as_ref(),
@@ -261,21 +299,21 @@ impl Parameters for DevicePageRequest {
 }
 
 impl Parameters for AppSubPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(query_len, &["app_id", "page", "page_size"])
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[self.page.as_ref(), self.page_size.as_ref()])
     }
 }
 
 impl Parameters for DriverPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::artifact_page_text_peak(query_len, "driver_type")
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.driver_type.as_ref(),
@@ -288,11 +326,11 @@ impl Parameters for DriverPageRequest {
 }
 
 impl Parameters for PluginPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::artifact_page_text_peak(query_len, "plugin_type")
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.plugin_type.as_ref(),
@@ -305,7 +343,7 @@ impl Parameters for PluginPageRequest {
 }
 
 impl Parameters for AppPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -320,7 +358,7 @@ impl Parameters for AppPageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.page.as_ref(),
@@ -330,7 +368,7 @@ impl Parameters for AppPageRequest {
 }
 
 impl Parameters for PointPageRequest {
-    fn text_peak(query_len: usize) -> io::Result<usize> {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
         bound::strict_fields_text_peak(
             query_len,
             &[
@@ -348,7 +386,7 @@ impl Parameters for PointPageRequest {
         )
     }
 
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[
             self.name.as_ref(),
             self.key.as_ref(),
@@ -360,19 +398,19 @@ impl Parameters for PointPageRequest {
 }
 
 impl Parameters for SortParams {
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[self.sort_by.as_ref()])
     }
 }
 
 impl Parameters for TemplateQuery {
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         capacities(&[self.locale.as_ref()])
     }
 }
 
 impl Parameters for AppDeleteRequest {
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         Ok(self.expected_revision.capacity())
     }
 }
@@ -381,7 +419,7 @@ impl Parameters for AppDeleteRequest {
 /// closed default bound. Its field name is shorter than expected_revision;
 /// no validation attributes or backend identity checks are introduced here.
 impl Parameters for ControlByKeyRequest {
-    fn retained_bytes(&self) -> io::Result<usize> {
+    fn retained_bytes(&self) -> StdResult<usize> {
         Ok(self.idempotency_key.capacity())
     }
 }

@@ -214,8 +214,8 @@ mod tests {
         value::{data_type::DataType, NGValue},
     };
     use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
-    use serde_json::{json, Value};
-    use std::{borrow::Cow, collections::BTreeMap, env, error::Error, path::Path, sync::Arc};
+    use serde_json::{json, Error as JsonError, Value};
+    use std::{borrow::Cow, collections::BTreeMap, env, error::Error, iter, path::Path, sync::Arc};
 
     fn nullable(value: Value) -> Value {
         json!({"anyOf": [{"type": "null"}, value]})
@@ -325,7 +325,7 @@ mod tests {
                 .map(|(value, _)| *value as i16)
                 .collect::<Vec<_>>();
             let typed_values = data_types.into_iter().map(|(value, encoding)| (json!(value as i16), encoding))
-                .chain(std::iter::once((Value::Null, json!({"type": "null"}))))
+                .chain(iter::once((Value::Null, json!({"type": "null"}))))
                 .map(|(kind, value)| json!({
                     "if": {"type": "object", "properties": {"value_type": {"const": kind}}, "required": ["value_type"]},
                     "then": {"type": "object", "properties": {"value": value}},
@@ -423,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_uses_named_fields() -> Result<(), serde_json::Error> {
+    fn selection_uses_named_fields() -> Result<(), JsonError> {
         let request = serde_json::from_value::<MonitorRequest>(json!({
             "type": "subscribe", "request_id": "selection", "device_ids": [7, 9]
         }))?;

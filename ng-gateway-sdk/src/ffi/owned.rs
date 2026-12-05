@@ -2,7 +2,11 @@
 
 use crate::admission::{ByteBudget, ByteLease};
 use fallible_collections::FallibleBox;
-use std::{ffi::c_void, io, mem::MaybeUninit};
+use std::{
+    ffi::c_void,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem::MaybeUninit,
+};
 
 struct Stored<T> {
     value: T,
@@ -15,13 +19,13 @@ pub(super) struct Prepared<T> {
 }
 
 impl<T: Send + Sync + 'static> Prepared<T> {
-    pub(super) fn new(budget: &ByteBudget) -> io::Result<Self> {
+    pub(super) fn new(budget: &ByteBudget) -> StdResult<Self> {
         let credit = budget
             .reserve(size_of::<Stored<T>>())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let storage =
             <Box<MaybeUninit<Stored<T>>> as FallibleBox<_>>::try_new(MaybeUninit::uninit())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
         Ok(Self { storage, credit })
     }
 

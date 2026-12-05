@@ -1,17 +1,20 @@
+use tokio::time;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 
-use anyhow::{bail, Context};
+use anyhow::{bail, Context, Result as AnyhowResult};
 use common::{build_init_context, build_test_topology, init_tracing, CapturingIngress};
 use ng_driver_dnp3::connector::Dnp3Connector;
 use ng_gateway_sdk::{
+    ingress::SampleIngress,
     southward::{supervised::SupervisedDriver, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
 };
-use std::{sync::Arc, time::Duration};
+use std::{env, sync::Arc, time::Duration};
 
 /// Integration test for DNP3 driver.
 ///
@@ -22,10 +25,10 @@ use std::{sync::Arc, time::Duration};
 /// - Analog Input (Group 30, Index 0)
 #[tokio::test]
 #[ignore]
-async fn manual_dnp3_stream() -> anyhow::Result<()> {
+async fn manual_dnp3_stream() -> AnyhowResult<()> {
     init_tracing();
 
-    let host = std::env::var("NG_DNP3_MANUAL_HOST")
+    let host = env::var("NG_DNP3_MANUAL_HOST")
         .context("Set NG_DNP3_MANUAL_HOST to an explicitly owned manual simulator")?;
     let port = 20000;
     let master_addr = 2;
@@ -35,7 +38,7 @@ async fn manual_dnp3_stream() -> anyhow::Result<()> {
     let ingress = Arc::new(CapturingIngress::new());
 
     // We cast to the trait object type expected by build_init_context
-    let pub_trait: Arc<dyn ng_gateway_sdk::ingress::SampleIngress> = ingress.clone();
+    let pub_trait: Arc<dyn SampleIngress> = ingress.clone();
 
     let (ctx, _device_arc, _runtime_points) =
         build_init_context(channel, device, points, pub_trait);
@@ -47,7 +50,7 @@ async fn manual_dnp3_stream() -> anyhow::Result<()> {
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<Dnp3Connector> = SupervisedDriver::new(loop_);
@@ -55,12 +58,12 @@ async fn manual_dnp3_stream() -> anyhow::Result<()> {
     driver.start().await.context("Failed to start driver")?;
 
     // Run for a fixed duration after start, then stop.
-    let shutdown_sleep = tokio::time::sleep(Duration::from_secs(60));
+    let shutdown_sleep = time::sleep(Duration::from_secs(60));
     tokio::pin!(shutdown_sleep);
 
     // Wait for connection
     let mut conn_rx = driver.subscribe_connection_state();
-    let wait_connect = tokio::time::timeout(Duration::from_secs(10), async {
+    let wait_connect = time::timeout(Duration::from_secs(10), async {
         loop {
             if conn_rx.borrow().phase.is_connected() {
                 break;
@@ -88,7 +91,7 @@ async fn manual_dnp3_stream() -> anyhow::Result<()> {
     // Poll captured data and print any new items immediately (best-effort).
     // Note: CapturingIngress stores data in-memory; we avoid re-printing by
     // tracking the previously observed length.
-    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    let mut interval = time::interval(Duration::from_millis(200));
     let mut last_len = 0usize;
 
     loop {

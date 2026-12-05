@@ -4,6 +4,7 @@ use crate::ingress::{
     owner::{Origin, Owner},
     RequestArrival,
 };
+use actix_web::rt::{System, SystemRunner};
 use ng_gateway_domain::{
     ports::plugin_read::{PluginRead, PluginReadError, PluginRows},
     web::input::RequestInput,
@@ -21,16 +22,22 @@ use sea_orm::{
     sqlx::{self, ConnectOptions},
     DatabaseConnection,
 };
-use std::{io, time::Instant};
+use std::{
+    error::Error as StdError,
+    future::Future,
+    io::{Error as IoError, Result as StdResult},
+    time::Instant,
+};
+use tokio::runtime::{Builder, Runtime};
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 tokio::task_local! {
     static TEST_EXECUTION: RuntimeContext;
 }
 
 pub(super) struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 
@@ -38,33 +45,31 @@ impl OwnedSystem {
     pub(super) fn new() -> Self {
         let original =
             ByteBudget::try_new(64 * 1024 * 1024).expect("plugin fixture original runtime domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("plugin fixture owned runtime")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("plugin fixture owned runtime")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
 
-    pub(super) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub(super) fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
 
-pub(super) fn web_owner() -> io::Result<Shared<Owner>> {
+pub(super) fn web_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
         Owner::new(execution.clone(), process.into(), 8, 2)
     })
 }
 
-pub(super) fn arrival(owner: &Shared<Owner>) -> io::Result<RequestArrival> {
+pub(super) fn arrival(owner: &Shared<Owner>) -> StdResult<RequestArrival> {
     let received_at = Instant::now();
     let origin = Owner::arrive(owner, received_at)?;
     let business = Origin::business(&origin)?;
@@ -75,7 +80,7 @@ pub(super) fn arrival(owner: &Shared<Owner>) -> io::Result<RequestArrival> {
     })
 }
 
-pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
+pub(super) fn receiving(owner: &Shared<Owner>) -> StdResult<RequestInput<()>> {
     let business = arrival(owner)?.business;
     let original = business.allocation_budget().clone();
     RequestInput::new(business, || Ok(((), ByteLease::new(original))))
@@ -111,6 +116,7 @@ impl<'a> Seed<'a> {
 
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
+    pub(super) seed_db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     native: NativeJoinScope,
     repository: SqliteRepository,
@@ -124,7 +130,10 @@ impl Fixture {
             .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
         let installed = InstalledSqlite::new().await?;
-        let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+        let (repository, db) = InstalledSqlite::open_at_with_reader_pool(installed.path()).await?;
+        let seed_db =
+            InstalledSqlite::fixture_connection(&InstalledSqlite::config(installed.path())?)
+                .await?;
         let pool = db.get_sqlite_connection_pool();
         let options = pool
             .connect_options()
@@ -139,7 +148,10 @@ impl Fixture {
         let initial = pool.acquire().await?;
         pool.set_connect_options(options);
         initial.close().await?;
+        // Make the replacement connection ready before the test exhausts its retained-row budget.
+        drop(pool.acquire().await?);
         Ok(Self {
+            seed_db,
             db,
             rows,
             native,
@@ -191,7 +203,7 @@ impl Fixture {
         .bind(row.metadata)
         .bind("2026-10-31T01:02:03Z")
         .bind("2026-10-31T02:03:04Z")
-        .execute(self.db.get_sqlite_connection_pool())
+        .execute(self.seed_db.get_sqlite_connection_pool())
         .await?;
         assert_eq!(result.rows_affected(), 1);
         Ok(())
@@ -229,12 +241,14 @@ impl Fixture {
     }
 
     pub(super) async fn close(self) -> TestResult {
+        self.seed_db.clone().close().await?;
         let Self {
             _installed,
             db: _,
             rows,
             native,
             repository,
+            ..
         } = self;
         let database_result = repository.close().await;
         let native_result = native.shutdown().await;

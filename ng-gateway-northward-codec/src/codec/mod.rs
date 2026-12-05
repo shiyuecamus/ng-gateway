@@ -10,18 +10,26 @@ use ng_gateway_models::{sample::PointSample, value::data_type::DataType};
 use ng_gateway_plugin_wire::envelope::{
     EnvelopeApp, EnvelopeDevice, EnvelopeKind, EnvelopeMeta, WireEnvelope,
 };
-use ng_gateway_sdk::northward::{
-    envelope::northward::{
-        NorthwardEnvelope, NorthwardEnvelopePayload, NorthwardEnvelopePayloadRef,
-        NorthwardEnvelopeRef,
+use ng_gateway_sdk::{
+    error::NorthwardError,
+    northward::{
+        envelope::northward::{
+            NorthwardEnvelope, NorthwardEnvelopePayload, NorthwardEnvelopePayloadRef,
+            NorthwardEnvelopeRef,
+        },
+        model::PointSnapshot,
+        runtime_api::NorthwardRuntimeApi,
+        NorthwardData, NorthwardEvent,
     },
-    model::PointSnapshot,
-    runtime_api::NorthwardRuntimeApi,
-    NorthwardData, NorthwardEvent,
+    sdk,
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
-use serde_json::Value;
-use std::{collections::BTreeMap, io::Write, sync::Arc};
+use serde_json::{Error as JsonError, Value};
+use std::{
+    collections::BTreeMap,
+    io::{ErrorKind as StdErrorKind, Write},
+    sync::Arc,
+};
 use thiserror::Error;
 
 /// Payload decoration may be omitted if the indexed lookup is temporarily unavailable.
@@ -61,7 +69,7 @@ pub enum NorthwardUplinkFormat {
 pub enum EncodeError {
     /// JSON serialization failed.
     #[error("json encode failed: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[from] JsonError),
     /// Declarative mapping failed (mapped_json).
     #[error("mapping failed: {0}")]
     Mapping(#[from] MappingError),
@@ -72,7 +80,7 @@ pub enum EncodeError {
 pub enum DecodeError {
     /// JSON parse failed.
     #[error("json decode failed: {0}")]
-    Json(#[from] serde_json::Error),
+    Json(#[from] JsonError),
     /// Schema validation failed (e.g. boot_contract mismatch).
     #[error("schema error: {0}")]
     Schema(String),
@@ -123,17 +131,17 @@ pub fn encode_uplink(
     Ok(())
 }
 
-impl From<EncodeError> for ng_gateway_sdk::error::NorthwardError {
+impl From<EncodeError> for NorthwardError {
     /// Keep controlled output allocation refusal separate from serialization or mapping errors.
     fn from(error: EncodeError) -> Self {
         if let EncodeError::Mapping(error) = error {
             return Self::from(error);
         }
-        if matches!(&error,EncodeError::Json(json) if json.io_error_kind()==Some(std::io::ErrorKind::ConnectionAborted))
+        if matches!(&error,EncodeError::Json(json) if json.io_error_kind()==Some(StdErrorKind::ConnectionAborted))
         {
             return Self::NotConnected;
         }
-        if matches!(&error,EncodeError::Json(json) if json.io_error_kind()==Some(std::io::ErrorKind::TimedOut))
+        if matches!(&error,EncodeError::Json(json) if json.io_error_kind()==Some(StdErrorKind::TimedOut))
         {
             return Self::Timeout {
                 timeout_ms: 0,
@@ -141,7 +149,7 @@ impl From<EncodeError> for ng_gateway_sdk::error::NorthwardError {
             };
         }
         if matches!(&error, EncodeError::Mapping(MappingError::Allocation))
-            || matches!(&error, EncodeError::Json(json) if json.io_error_kind() == Some(std::io::ErrorKind::OutOfMemory))
+            || matches!(&error, EncodeError::Json(json) if json.io_error_kind() == Some(StdErrorKind::OutOfMemory))
         {
             Self::out_of_memory()
         } else {
@@ -163,7 +171,7 @@ pub fn decode_downlink_envelope(
     includes: impl FnOnce(EnvelopeKind) -> bool,
 ) -> Result<Option<NorthwardEvent>, DecodeError> {
     let wire: WireEnvelope<Value> = serde_json::from_slice(bytes)?;
-    if wire.boot_contract != ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT {
+    if wire.boot_contract != sdk::SDK_BOOT_CONTRACT {
         return Err(DecodeError::Schema(format!(
             "unsupported boot_contract {}",
             wire.boot_contract
@@ -356,13 +364,23 @@ mod control_schema_tests {
     use super::*;
     use ng_gateway_error::control::WritePointErrorKind;
     use ng_gateway_models::value::NGValue;
-    use ng_gateway_sdk::northward::model::{WritePoint, WritePointError, WritePointResponse};
+    use ng_gateway_sdk::{
+        admission::{ByteBudget, ByteLease, DataLease},
+        allocation::Shared,
+        northward::{
+            model::{
+                Command, WritePoint, WritePointError, WritePointResponse, WritePointResponseTarget,
+            },
+            types::TargetType,
+        },
+    };
+    use std::{alloc::Layout, error::Error as StdError, time::Instant};
 
     #[test]
     fn boot_control_envelopes_keep_exact_values_and_reject_other_contracts(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let request = WritePoint {
-            received_at: std::time::Instant::now(),
+            received_at: Instant::now(),
             request_id: "business-1".into(),
             idempotency_key: "intent-1".into(),
             point_id: 7,
@@ -425,13 +443,13 @@ mod control_schema_tests {
     }
 
     #[test]
-    fn boot_command_carries_distinct_reply_and_business_identity(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let command = ng_gateway_sdk::northward::model::Command::new(
+    fn boot_command_carries_distinct_reply_and_business_identity() -> Result<(), Box<dyn StdError>>
+    {
+        let command = Command::new(
             "1".into(),
             Some("operator-intent-1".into()),
             "operate".into(),
-            ng_gateway_sdk::northward::types::TargetType::SubDevice,
+            TargetType::SubDevice,
             7,
             "device".into(),
             serde_json::json!({"value":"9223372036854775807"}),
@@ -474,18 +492,16 @@ mod control_schema_tests {
 
     #[test]
     fn write_point_response_uses_one_camel_case_contract_without_success_booleans(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024)?;
-        let receiving = ng_gateway_sdk::allocation::Shared::try_new(&original, || {
-            ng_gateway_sdk::admission::DataLease::from(ng_gateway_sdk::admission::ByteLease::new(
-                original.clone(),
-            ))
+    ) -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
         })?;
         let labels = ["device", "point"]
             .into_iter()
             .try_fold(0usize, |total, label| {
-                let layout = std::alloc::Layout::new::<[usize; 2]>()
-                    .extend(std::alloc::Layout::array::<u8>(label.len()).ok()?)
+                let layout = Layout::new::<[usize; 2]>()
+                    .extend(Layout::array::<u8>(label.len()).ok()?)
                     .ok()?
                     .0
                     .pad_to_align();
@@ -494,7 +510,7 @@ mod control_schema_tests {
             .ok_or("label layout")?;
         receiving.grow(labels)?;
         let response = WritePointResponse::rejected(
-            ng_gateway_sdk::northward::model::WritePointResponseTarget {
+            WritePointResponseTarget {
                 request_id: receiving.format(format_args!("business-1"))?,
                 point_id: 7,
                 device_id: 10,

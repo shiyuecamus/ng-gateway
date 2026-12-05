@@ -4,13 +4,13 @@ use super::{field, GatewayProcess, TestResult};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy, sdk::SDK_VERSION};
 use opcua_client::ClientBuilder;
-use opcua_types::MessageSecurityMode;
+use opcua_types::{ContextOwned, MessageSecurityMode};
 use reqwest::{header::CONTENT_TYPE, Method, StatusCode};
 use serde_json::{json, Value};
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{Error as IoError, Read},
     net::TcpListener,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -145,7 +145,7 @@ async fn queue_operator(gateway: &GatewayProcess, admin: &str) -> TestResult<(i6
             "/auth/password",
             field(&initial, "token")?,
             Some(json!({
-                "oldPassword": INITIAL, "newPassword": CURRENT
+                "old_password": INITIAL, "new_password": CURRENT
             })),
         )
         .await?;
@@ -180,7 +180,7 @@ async fn live_queue(gateway: &GatewayProcess, scope: &str, token: &str) -> TestR
 async fn discover(endpoint: &str, pki: &Path) -> TestResult {
     let layout = ByteBudget::control_bytes()?;
     let total = layout
-        .checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+        .checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
         .ok_or("test peer budget overflow")?;
     let client = ClientBuilder::new(pki, ByteBudget::try_new(total)?)
         .application_name("Independent app queue discovery")
@@ -191,7 +191,7 @@ async fn discover(endpoint: &str, pki: &Path) -> TestResult {
         .verify_server_certs(true)
         .session_retry_limit(0)
         .client()
-        .map_err(|errors| std::io::Error::other(format!("Discovery client: {errors:?}")))?;
+        .map_err(|errors| IoError::other(format!("Discovery client: {errors:?}")))?;
     let endpoints = timeout(
         Duration::from_secs(10),
         client.get_server_endpoints_from_url(endpoint),

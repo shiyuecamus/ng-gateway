@@ -8,6 +8,7 @@ use ng_gateway_domain::{
     error::{auth::AuthError, NGError, NGResult},
     ports::capability::{Observation, ObservationPublication},
 };
+use ng_gateway_runtime::admission::{blocking::BlockingWork, future::AdmittedFuture, ByteBudget};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -15,13 +16,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::{sync::watch::Receiver, time};
 
 /// Local facts retain actual session, policy, host lifetime and allocation admission.
 pub(super) struct Publication {
     owner: Arc<CapabilityOwner>,
     session: Arc<AuthenticatedSessionLease>,
     context: Context,
-    policy: tokio::sync::watch::Receiver<i64>,
+    policy: Receiver<i64>,
     verified_revision: AtomicI64,
     native_active: AtomicBool,
 }
@@ -85,16 +87,15 @@ impl Drop for Publication {
 impl ObservationPublication for Publication {
     fn spawn_blocking(
         self: Arc<Self>,
-        work: ng_gateway_runtime::admission::blocking::BlockingWork,
-    ) -> NGResult<ng_gateway_runtime::admission::future::AdmittedFuture<'static, NGResult<()>>>
-    {
+        work: BlockingWork,
+    ) -> NGResult<AdmittedFuture<'static, NGResult<()>>> {
         let owner = Arc::clone(&self.owner);
         owner.spawn_blocking(self, work)
     }
     fn context(&self) -> &Context {
         &self.context
     }
-    fn host_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+    fn host_budget(&self) -> &ByteBudget {
         &self.owner.bytes
     }
     fn check(&self) -> NGResult<()> {
@@ -127,13 +128,9 @@ impl ObservationPublication for Publication {
             }
         }
     }
-    fn revoked(
-        self: Arc<Self>,
-    ) -> ng_gateway_domain::error::NGResult<
-        ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
-    > {
+    fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>> {
         let budget = self.host_budget().clone();
-        ng_gateway_runtime::admission::future::AdmittedFuture::new(&budget, move || async move {
+        AdmittedFuture::new(&budget, move || async move {
             if self.check().is_err() {
                 return;
             }
@@ -142,13 +139,9 @@ impl ObservationPublication for Publication {
                 _ = self.context.cancellation().cancelled() => {},
                 _ = self.owner.stopped.cancelled() => {},
                 _ = policy.changed() => {},
-                _ = tokio::time::sleep_until(self.context.deadline().into()) => {},
+                _ = time::sleep_until(self.context.deadline().into()) => {},
             }
         })
-        .ok_or_else(|| {
-            ng_gateway_domain::error::NGError::ResourceExhausted(
-                "publication revocation future".into(),
-            )
-        })
+        .ok_or_else(|| NGError::ResourceExhausted("publication revocation future".into()))
     }
 }

@@ -1,6 +1,7 @@
 //! Authentication middleware for handling bearer token authentication.
 //! This module provides middleware that validates bearer tokens and attaches grant information to requests.
 
+use crate::{response::error::WebError, ManagementServices};
 use actix_service::{Service, Transform};
 use actix_web::{
     body::{EitherBody, MessageBody},
@@ -120,7 +121,7 @@ where
         let srv = self.service.clone();
         async move {
             if Method::OPTIONS == req.method() { return srv.call(req).await.map(|response| response.map_into_left_body()); }
-            let Some(state) = req.app_data::<Data<crate::ManagementServices>>().cloned() else {
+            let Some(state) = req.app_data::<Data<ManagementServices>>().cloned() else {
                 return Ok(req.into_response(HttpResponse::ServiceUnavailable().finish()).map_into_right_body());
             };
             let Some(token) = extract_bearer_token(&req) else {
@@ -129,7 +130,7 @@ where
             let principal = match state.authentication.authenticate(token).await {
                 Ok(principal) => principal,
                 Err(error) => {
-                    let response = crate::response::error::WebError::from(error).error_response();
+                    let response = WebError::from(error).error_response();
                     return Ok(req.into_response(response).map_into_right_body());
                 }
             };
@@ -164,7 +165,7 @@ fn extract_bearer_token(req: &ServiceRequest) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 
     use actix_web::{
         body::MessageBody as _,
@@ -212,7 +213,7 @@ mod tests {
 
     /// Static privacy metadata must remain present on the original admitted data.
     #[test]
-    fn privacy_header_and_payload_survive_full_original_budget_until_actual_drop() -> io::Result<()>
+    fn privacy_header_and_payload_survive_full_original_budget_until_actual_drop() -> StdResult<()>
     {
         let original = ByteBudget::try_new(65536)?;
         let baseline = original.used_bytes();
@@ -222,7 +223,7 @@ mod tests {
         let request = TestRequest::default().to_http_request();
         let pressure = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let protected = Authentication::protect_response(ServiceResponse::new(request, response));
         assert_eq!(protected.status(), StatusCode::OK);
         assert_eq!(
@@ -236,7 +237,7 @@ mod tests {
         let body = response
             .into_body()
             .try_into_bytes()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
+            .map_err(|_| StdErrorKind::InvalidData)?;
         assert_eq!(body.as_ref(), b"private authenticated response");
         assert_eq!(original.used_bytes(), original.limit());
         drop(body);

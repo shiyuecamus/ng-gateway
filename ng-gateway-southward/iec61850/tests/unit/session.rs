@@ -5,7 +5,12 @@ use crate::{
     association::{budget, Link},
     config::{config_error, Limits, MmsConfig},
 };
-use anyhow::{anyhow, Context, Result};
+use acse::{
+    Apdu, AssociateResponse, AssociateResult, Diagnostic, EntityName, External,
+    Limits as AcseLimits,
+};
+use anyhow::{anyhow, Context, Error as AnyhowError, Result as AnyhowResult};
+use ber::{DecodeBudget as BerDecodeBudget, Limits as BerLimits, Reader, Writer};
 use bytes::Bytes;
 use ng_gateway_sdk::southward::{
     transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
@@ -20,8 +25,16 @@ use ng_proto_iec61850::{
     session::codec as session,
     transport::{Connect, Tpdu, TpduSize},
 };
+use presentation::{
+    ConnectAccept, ContextResult, Limits as PresentationLimits, Pdv, Ppdu, Service, UserData,
+};
+use session::{
+    Connection, DecodeBudget, EncodeBudget, EncodeLimits as SessionEncodeLimits,
+    Limits as SessionLimits, Spdu,
+};
 use std::{
     borrow::Cow,
+    str as std_str,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -33,7 +46,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 /// Read immutable pyasn1 0.6.4 payloads; no product encoder supplies MMS responses.
-fn vector(name: &str) -> Result<Vec<u8>> {
+fn vector(name: &str) -> AnyhowResult<Vec<u8>> {
     let value = include_str!(
         "../../../../ng-gateway-protocols/iec61850/tests/fixtures/mms_named_type_vectors.txt"
     )
@@ -45,12 +58,12 @@ fn vector(name: &str) -> Result<Vec<u8>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
         .collect()
 }
 
 /// Bound every test packet independently of the client's own frame decoder.
-async fn packet(stream: &mut TcpStream) -> Result<Tpdu> {
+async fn packet(stream: &mut TcpStream) -> AnyhowResult<Tpdu> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
     let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
@@ -63,7 +76,7 @@ async fn packet(stream: &mut TcpStream) -> Result<Tpdu> {
 }
 
 /// Envelope codecs are already independently tested; keep the MMS evidence raw.
-async fn send(stream: &mut TcpStream, tsdu: Bytes) -> Result<()> {
+async fn send(stream: &mut TcpStream, tsdu: Bytes) -> AnyhowResult<()> {
     stream
         .write_all(
             &Tpdu::Data {
@@ -77,7 +90,7 @@ async fn send(stream: &mut TcpStream, tsdu: Bytes) -> Result<()> {
 }
 
 /// Complete the real COTP/Session/Presentation/ACSE/MMS Initiate handshake.
-async fn accept(stream: &mut TcpStream, supported: bool) -> Result<()> {
+async fn accept(stream: &mut TcpStream, supported: bool) -> AnyhowResult<()> {
     let Tpdu::ConnectionRequest(request) = packet(stream).await? else {
         return Err(anyhow!("expected COTP CR"));
     };
@@ -100,10 +113,8 @@ async fn accept(stream: &mut TcpStream, supported: bool) -> Result<()> {
     else {
         return Err(anyhow!("expected one CN segment"));
     };
-    let session::Spdu::Connect(cn) = session::decode_tsdu(
-        &payload,
-        &mut session::DecodeBudget::new(session::Limits::default())?,
-    )?
+    let Spdu::Connect(cn) =
+        session::decode_tsdu(&payload, &mut DecodeBudget::new(SessionLimits::default())?)?
     else {
         return Err(anyhow!("expected Session CN"));
     };
@@ -112,64 +123,64 @@ async fn accept(stream: &mut TcpStream, supported: bool) -> Result<()> {
     } else {
         "native_initiate_unsupported"
     })?;
-    let mut decoded = ber::DecodeBudget::new(ber::Limits::default())?;
-    let mut reader = ber::Reader::new(&initiate, &mut decoded)?;
+    let mut decoded = BerDecodeBudget::new(BerLimits::default())?;
+    let mut reader = Reader::new(&initiate, &mut decoded)?;
     let element = reader.read()?.context("empty Initiate vector")?;
     reader.finish()?;
     let aare = acse::encode(
-        &acse::Apdu::AssociateResponse(acse::AssociateResponse {
+        &Apdu::AssociateResponse(AssociateResponse {
             application_context: ObjectIdentifier::new(&[0x28, 0xca, 0x22, 2, 3])?,
-            result: acse::AssociateResult::Accepted,
-            diagnostic: acse::Diagnostic::User(0),
-            responding: acse::EntityName::default(),
+            result: AssociateResult::Accepted,
+            diagnostic: Diagnostic::User(0),
+            responding: EntityName::default(),
             implementation_information: None,
-            information: vec![acse::External {
+            information: vec![External {
                 direct_reference: None,
                 indirect_reference: Some(3),
                 descriptor: None,
                 encoding: EmbeddedValue::SingleAsn1(element),
             }],
         }),
-        acse::Limits::default(),
+        AcseLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;
-    let mut decoded = ber::DecodeBudget::new(ber::Limits::default())?;
-    let mut reader = ber::Reader::new(&aare, &mut decoded)?;
+    let mut decoded = BerDecodeBudget::new(BerLimits::default())?;
+    let mut reader = Reader::new(&aare, &mut decoded)?;
     let element = reader.read()?.context("empty AARE")?;
     reader.finish()?;
     let transfer = ObjectIdentifier::new(&[0x51, 1])?;
     let cpa = presentation::encode(
-        &presentation::Ppdu::ConnectAccept(presentation::ConnectAccept {
+        &Ppdu::ConnectAccept(ConnectAccept {
             responding_selector: None,
-            results: vec![presentation::ContextResult::Accepted(transfer); 2],
+            results: vec![ContextResult::Accepted(transfer); 2],
             user_session_requirements: None,
-            user_data: Some(presentation::UserData::Fully(vec![presentation::Pdv {
+            user_data: Some(UserData::Fully(vec![Pdv {
                 transfer_syntax: None,
                 context_id: 1,
                 value: EmbeddedValue::SingleAsn1(element),
             }])),
         }),
-        presentation::Service::ConnectAccepted,
-        presentation::Limits::default(),
+        Service::ConnectAccepted,
+        PresentationLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;
-    let mut ac = session::Connection::duplex_v2(&cpa);
+    let mut ac = Connection::duplex_v2(&cpa);
     ac.calling_selector = cn.calling_selector;
     ac.called_selector = cn.called_selector;
     send(
         stream,
         session::encode_tsdu(
-            session::Spdu::Accept(ac),
-            &mut session::EncodeBudget::new(session::EncodeLimits::default())?,
+            Spdu::Accept(ac),
+            &mut EncodeBudget::new(SessionEncodeLimits::default())?,
         )?,
     )
     .await
 }
 
 /// Connect both owned endpoints without spawning a detached peer task.
-async fn association(supported: bool) -> Result<(Link, TcpStream, MmsConfig, Instant)> {
+async fn association(supported: bool) -> AnyhowResult<(Link, TcpStream, MmsConfig, Instant)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (client, (mut peer, _)) = tokio::try_join!(TcpStream::connect(address), listener.accept())?;
@@ -192,7 +203,7 @@ async fn association(supported: bool) -> Result<(Link, TcpStream, MmsConfig, Ins
                 &CancellationToken::new(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
         },
         accept(&mut peer, supported)
     )?;
@@ -200,7 +211,7 @@ async fn association(supported: bool) -> Result<(Link, TcpStream, MmsConfig, Ins
 }
 
 /// Compare the client's exact request to independent wire bytes, then return a raw response.
-async fn exchange(peer: &mut TcpStream, scope: &str, response: &str) -> Result<()> {
+async fn exchange(peer: &mut TcpStream, scope: &str, response: &str) -> AnyhowResult<()> {
     let Tpdu::Data {
         end_of_tsdu: true,
         payload,
@@ -208,17 +219,15 @@ async fn exchange(peer: &mut TcpStream, scope: &str, response: &str) -> Result<(
     else {
         return Err(anyhow!("expected named-type data segment"));
     };
-    let session::Spdu::Data(data) = session::decode_tsdu(
-        &payload,
-        &mut session::DecodeBudget::new(session::Limits::default())?,
-    )?
+    let Spdu::Data(data) =
+        session::decode_tsdu(&payload, &mut DecodeBudget::new(SessionLimits::default())?)?
     else {
         return Err(anyhow!("expected Session data"));
     };
-    let presentation::Ppdu::Data(presentation::UserData::Fully(values)) = presentation::decode(
+    let Ppdu::Data(UserData::Fully(values)) = presentation::decode(
         data,
-        presentation::Service::Data { simple: false },
-        presentation::Limits::default(),
+        Service::Data { simple: false },
+        PresentationLimits::default(),
         &mut budget()?,
     )?
     else {
@@ -231,40 +240,40 @@ async fn exchange(peer: &mut TcpStream, scope: &str, response: &str) -> Result<(
     let EmbeddedValue::SingleAsn1(element) = &pdv.value else {
         return Err(anyhow!("expected MMS ASN.1"));
     };
-    let mut encoded = ber::Writer::new(EncodeLimits::default())?;
+    let mut encoded = Writer::new(EncodeLimits::default())?;
     encoded.element(element)?;
     assert_eq!(
         encoded.finish()?.as_ref(),
         vector(&format!("native_request_{scope}"))?
     );
     let response = vector(response)?;
-    let mut decoded = ber::DecodeBudget::new(ber::Limits::default())?;
-    let mut reader = ber::Reader::new(&response, &mut decoded)?;
+    let mut decoded = BerDecodeBudget::new(BerLimits::default())?;
+    let mut reader = Reader::new(&response, &mut decoded)?;
     let element = reader.read()?.context("empty independent response")?;
     reader.finish()?;
     let data = presentation::encode(
-        &presentation::Ppdu::Data(presentation::UserData::Fully(vec![presentation::Pdv {
+        &Ppdu::Data(UserData::Fully(vec![Pdv {
             transfer_syntax: None,
             context_id: 3,
             value: EmbeddedValue::SingleAsn1(element),
         }])),
-        presentation::Service::Data { simple: false },
-        presentation::Limits::default(),
+        Service::Data { simple: false },
+        PresentationLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;
     send(
         peer,
         session::encode_tsdu(
-            session::Spdu::Data(&data),
-            &mut session::EncodeBudget::new(session::EncodeLimits::default())?,
+            Spdu::Data(&data),
+            &mut EncodeBudget::new(SessionEncodeLimits::default())?,
         )?,
     )
     .await
 }
 
 /// A closed native association proves cached reads never issued another physical request.
-async fn eof(peer: &mut TcpStream) -> Result<()> {
+async fn eof(peer: &mut TcpStream) -> AnyhowResult<()> {
     let mut byte = [0];
     assert_eq!(
         peer.read(&mut byte).await?,
@@ -275,7 +284,8 @@ async fn eof(peer: &mut TcpStream) -> Result<()> {
 }
 
 #[tokio::test]
-async fn named_chain_uses_one_native_association_and_fetches_each_exact_scope_once() -> Result<()> {
+async fn named_chain_uses_one_native_association_and_fetches_each_exact_scope_once(
+) -> AnyhowResult<()> {
     timeout(Duration::from_secs(5), async {
         let (mut link, mut peer, config, deadline) = association(true).await?;
         let mut named = NamedTypes::new(&config.limits)?;
@@ -300,7 +310,7 @@ async fn named_chain_uses_one_native_association_and_fetches_each_exact_scope_on
             assert!(!link.poisoned());
             assert_eq!(link.outstanding_count()?, 0);
             drop(link);
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, AnyhowError>(())
         };
         let server = async {
             for scope in ["vmd", "domain", "association"] {
@@ -309,14 +319,14 @@ async fn named_chain_uses_one_native_association_and_fetches_each_exact_scope_on
             eof(&mut peer).await
         };
         tokio::try_join!(client, server)?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     })
     .await??;
     Ok(())
 }
 
 #[tokio::test]
-async fn named_cycle_and_unsupported_service_fail_without_alias_retry() -> Result<()> {
+async fn named_cycle_and_unsupported_service_fail_without_alias_retry() -> AnyhowResult<()> {
     timeout(Duration::from_secs(5), async {
         for supported in [true, false] {
             let (mut link, mut peer, config, deadline) = association(supported).await?;
@@ -341,7 +351,7 @@ async fn named_cycle_and_unsupported_service_fail_without_alias_retry() -> Resul
                     "{error}"
                 );
                 drop(link);
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, AnyhowError>(())
             };
             let server = async {
                 if supported {
@@ -351,14 +361,14 @@ async fn named_cycle_and_unsupported_service_fail_without_alias_retry() -> Resul
             };
             tokio::try_join!(client, server)?;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     })
     .await??;
     Ok(())
 }
 
 #[tokio::test]
-async fn named_budget_expiry_and_cancellation_do_not_transmit_a_dependency() -> Result<()> {
+async fn named_budget_expiry_and_cancellation_do_not_transmit_a_dependency() -> AnyhowResult<()> {
     timeout(Duration::from_secs(5), async {
         for case in 0..3 {
             let (mut link, mut peer, mut config, mut deadline) = association(true).await?;
@@ -388,7 +398,7 @@ async fn named_budget_expiry_and_cancellation_do_not_transmit_a_dependency() -> 
             drop(link);
             eof(&mut peer).await?;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     })
     .await??;
     Ok(())

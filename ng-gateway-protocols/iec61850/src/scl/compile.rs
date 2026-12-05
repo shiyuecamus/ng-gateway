@@ -11,9 +11,11 @@ use crate::{
         AccessPoint, DataNode, DeclaredValue, InstanceValue, LogicalDevice, LogicalNode, Model,
         NodeKind, PathComponent, Server, ValueKind,
     },
+    scl::templates as scl_templates,
     xml::{Document, Node},
 };
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     mem::size_of,
 };
@@ -143,7 +145,7 @@ impl Budget {
     pub fn index<T>(
         &mut self,
         values: &[T],
-        compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+        compare: impl Fn(&T, &T) -> Ordering,
     ) -> Result<Box<[usize]>, Error> {
         let bytes = values
             .len()
@@ -516,7 +518,7 @@ impl<'d, 'a> Compiler<'d, 'a> {
                 )?;
             }
             let declared = declared_values(self.xml, instance, budget)?;
-            super::templates::validate_values(declaration, &declared, instance)?;
+            scl_templates::validate_values(declaration, &declared, instance)?;
             push(
                 values,
                 InstanceValue {

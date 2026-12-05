@@ -6,7 +6,7 @@ use ng_gateway_sdk::ffi::{
     abi::{NgRetainedContext, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
     lease::Publication,
 };
-use std::{ffi::c_void, io, ptr};
+use std::{ffi::c_void, io::Result as StdResult, ptr};
 
 struct Context<T: Send + Sync + 'static> {
     value: T,
@@ -20,7 +20,7 @@ pub struct Endpoint<T: Send + Sync + 'static> {
 
 impl<T: Send + Sync + 'static> Endpoint<T> {
     /// Admit the actual control before constructing a value or publishing an address.
-    pub fn new(budget: &ByteBudget, make: impl FnOnce() -> T) -> io::Result<Self> {
+    pub fn new(budget: &ByteBudget, make: impl FnOnce() -> T) -> StdResult<Self> {
         let context = Shared::try_new(budget, || Context {
             value: make(),
             published: Mutex::new_with_raw_mutex(Publication::default(), Spinlock::new()),

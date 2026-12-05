@@ -1,4 +1,4 @@
-//! Admitted DeviceInfo read responses.
+//! Admitted device management read responses.
 use super::super::topology;
 use crate::{
     ingress::{
@@ -7,25 +7,22 @@ use crate::{
     },
     response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_contracts::management::device::{DevicePageRecord, DevicePageView};
-use ng_gateway_domain::{
-    domain::device::DeviceInfo, ports::topology::DeviceRows, web::input::RequestInput,
-};
-use std::io;
+use ng_gateway_contracts::management::device::{DeviceDetailView, DeviceListView, DevicePageView};
+use ng_gateway_domain::{ports::topology::DeviceRows, web::input::RequestInput};
+use std::io::ErrorKind as StdErrorKind;
 
 fn capacity(_: Failure) -> WebError {
     WebError::TooManyRequests
 }
-fn decode<T>(
+fn decode(
     snapshot: &dyn DeviceRows,
     input: &RequestInput<()>,
-    project: impl Fn(DeviceInfo) -> T,
-) -> WebResult<RequestInput<Vec<T>>> {
+) -> WebResult<RequestInput<Vec<DeviceDetailView>>> {
     let original = input.origin().allocation_budget();
     let mut domain_error = None;
     let result = input.derive(|| {
         let mut scope = Scope::new(original);
-        let decoded = (|| -> WebResult<Vec<T>> {
+        let decoded = (|| -> WebResult<Vec<DeviceDetailView>> {
             let mut records = Vec::new();
             let mut index = 0;
             while let Some(fields) = snapshot.fields_at(index, &mut |bytes| {
@@ -33,7 +30,7 @@ fn decode<T>(
             }) {
                 let fields = fields.map_err(topology::failure)?;
                 index += 1;
-                let value = DeviceInfo {
+                let value = DeviceDetailView {
                     id: fields.id,
                     channel_id: fields.channel_id,
                     device_name: scope
@@ -42,10 +39,10 @@ fn decode<T>(
                     device_type: scope
                         .string::<Failure>(fields.device_type)
                         .map_err(capacity)?,
-                    status: fields.status,
+                    status: fields.status as i16,
                     driver_config: fields.driver_config,
                 };
-                scope.push(&mut records, project(value)).map_err(capacity)?;
+                scope.push(&mut records, value).map_err(capacity)?;
             }
             Ok(records)
         })();
@@ -53,7 +50,7 @@ fn decode<T>(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
@@ -63,8 +60,8 @@ fn decode<T>(
 pub(in crate::api::boot) fn receive_records(
     snapshot: &dyn DeviceRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<Vec<DeviceInfo>>> {
-    match decode(snapshot, &input, std::convert::identity) {
+) -> RequestInput<WebResult<Vec<DeviceDetailView>>> {
+    match decode(snapshot, &input) {
         Ok(rows) => rows.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }
@@ -73,14 +70,15 @@ pub(in crate::api::boot) fn receive_records(
 pub(in crate::api::boot) fn receive_by_channel(
     snapshot: &dyn DeviceRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<Vec<DeviceInfo>>>> {
-    receive_records(snapshot, input).map(|result| result.map(WebResponse::ok))
+) -> RequestInput<WebResult<WebResponse<DeviceListView>>> {
+    receive_records(snapshot, input)
+        .map(|result| result.map(|rows| WebResponse::ok(DeviceListView(rows))))
 }
 /// Retain the actual single-row DTO through normal response publication.
 pub(in crate::api::boot) fn receive_detail(
     snapshot: &dyn DeviceRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<DeviceInfo>>> {
+) -> RequestInput<WebResult<WebResponse<DeviceDetailView>>> {
     receive_records(snapshot, input).map(|result| {
         let mut rows = result?;
         if rows.len() != 1 {
@@ -106,14 +104,7 @@ pub(in crate::api::boot) fn receive_page(
             ))
         });
     };
-    let records = decode(snapshot, &input, |device| DevicePageRecord {
-        id: device.id,
-        channel_id: device.channel_id,
-        device_name: device.device_name,
-        device_type: device.device_type,
-        status: device.status as i16,
-        driver_config: device.driver_config,
-    });
+    let records = decode(snapshot, &input);
     match records {
         Ok(records) => records.map(|records| {
             Ok(WebResponse::ok(DevicePageView {

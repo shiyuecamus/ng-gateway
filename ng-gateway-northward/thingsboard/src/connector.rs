@@ -28,25 +28,34 @@ use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
     error::{NorthwardError, NorthwardResult},
-    mqtt::router::MessageRouter,
-    northward::event_ingress::NorthwardEventSender,
-    northward::{extension::ExtensionStore, NorthwardInitContext},
+    installation::InstallationRoot,
+    mqtt::router::{MessageContext, MessageRouter},
+    northward::{
+        event_ingress::NorthwardEventSender, extension::ExtensionStore, NorthwardInitContext,
+    },
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+use uuid::Uuid;
 
 use std::{
+    future,
+    io::ErrorKind as StdErrorKind,
     sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{mpsc, Mutex},
+    time,
+};
 use tracing::{info, warn};
 
 /// ThingsBoard supervised connector (constructed from init context, no I/O).
 #[derive(Clone)]
 pub struct ThingsBoardConnector {
+    installation_root: InstallationRoot,
     config: Arc<ThingsBoardPluginConfig>,
     /// Original host domain shared through every session and encoded native owner.
     allocation_budget: ByteBudget,
@@ -77,6 +86,7 @@ impl ThingsBoardConnector {
             });
         }
         Ok(Self {
+            installation_root: ctx.installation_root,
             config,
             allocation_budget: ctx.allocation_budget,
             extension_store: ctx.extension_store,
@@ -154,7 +164,7 @@ impl ThingsBoardConnector {
         }
         .and_then(|bytes| bytes.checked_mul(8))
         .ok_or(NorthwardError::MemoryAdmission {
-            kind: std::io::ErrorKind::OutOfMemory,
+            kind: StdErrorKind::OutOfMemory,
         })?;
         let receiving = Shared::try_new(&self.allocation_budget, || {
             DataLease::from(ByteLease::new(self.allocation_budget.clone()))
@@ -212,9 +222,7 @@ impl ThingsBoardConnector {
         transport: &Arc<PreparedTransport>,
         preparation: &Arc<Preparation>,
         store: &CredentialStore<'_>,
-    ) -> NorthwardResult<
-        BackingOwner<ProvisionCredentials, ng_gateway_sdk::mqtt::router::MessageContext>,
-    > {
+    ) -> NorthwardResult<BackingOwner<ProvisionCredentials, MessageContext>> {
         let ConnectionConfig::Provision {
             provision_device_key: key,
             provision_device_secret: secret,
@@ -242,11 +250,11 @@ impl ThingsBoardConnector {
             .and_then(|bytes| bytes.checked_add(256))
             .and_then(|bytes| bytes.checked_mul(4))
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let _request_credit = self.allocation_budget.reserve(request_bytes).ok_or(
             NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             },
         )?;
         let mut request = ProvisionRequest::new(
@@ -259,12 +267,12 @@ impl ThingsBoardConnector {
         // Supply complete locally generated Basic credentials; the confirmed
         // response still owns credentials returned by a pre-provisioned profile.
         if *method == ProvisionMethod::MqttBasic {
-            request.client_id = Some(format!("ng{}", uuid::Uuid::new_v4().simple()));
-            request.username = Some(uuid::Uuid::new_v4().simple().to_string());
+            request.client_id = Some(format!("ng{}", Uuid::new_v4().simple()));
+            request.username = Some(Uuid::new_v4().simple().to_string());
             request.password = Some(format!(
                 "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
             ));
         }
         request.validate()?;
@@ -312,7 +320,7 @@ impl ThingsBoardConnector {
                     warn!(app_id=self.app_id,%error,"provision bootstrap failed before request admission")
                 }
             }
-            tokio::select! {_=ctx.cancel.cancelled()=>return Err(NorthwardError::NotConnected),_=tokio::time::sleep(Duration::from_millis(*retry_delay_ms))=>{}}
+            tokio::select! {_=ctx.cancel.cancelled()=>return Err(NorthwardError::NotConnected),_=time::sleep(Duration::from_millis(*retry_delay_ms))=>{}}
         }
     }
 }
@@ -348,8 +356,8 @@ impl Connector for ThingsBoardConnector {
         };
         let expired = async {
             match deadline {
-                Some((instant, _)) => tokio::time::sleep_until(instant.into()).await,
-                None => std::future::pending().await,
+                Some((instant, _)) => time::sleep_until(instant.into()).await,
+                None => future::pending().await,
             }
         };
         tokio::pin!(expired);
@@ -364,7 +372,11 @@ impl Connector for ThingsBoardConnector {
             .await?;
         let establish = async {
             let transport = preparation
-                .prepare(self.config.transport_input(true)?)
+                .prepare(
+                    self.config
+                        .transport_input(true)?
+                        .for_installation(&self.installation_root),
+                )
                 .await
                 .map_err(checkpoint_error)?;
             let credentials = self
@@ -381,9 +393,8 @@ impl Connector for ThingsBoardConnector {
                 .await?;
             let (client, event_loop) =
                 connect_mqtt_client(&self.config, &credentials, &identity, &transport)?;
-            let (outbound_tx, outbound) = tokio::sync::mpsc::channel(
-                PublishLimits::try_from(&self.config.communication)?.host_queue,
-            );
+            let (outbound_tx, outbound) =
+                mpsc::channel(PublishLimits::try_from(&self.config.communication)?.host_queue);
             Ok::<_, NorthwardError>(ThingsBoardSession {
                 handle: Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&self.config),
@@ -437,10 +448,12 @@ mod tests {
     use ng_gateway_sdk::{
         admission::ByteBudget,
         error::{NorthwardError, NorthwardResult},
+        installation::InstallationRoot,
         northward::{
+            extension::ExtensionStore,
             model::PointSnapshot,
             runtime_api::{NorthwardRuntimeApi, PointChanges, PointList, ScopeChanges},
-            NorthwardInitContext,
+            NorthwardInitContext, PluginConfig,
         },
         retry::RetryPolicy,
         supervision::{
@@ -450,15 +463,18 @@ mod tests {
             state::Phase,
         },
     };
+    use serde_json::Value;
 
     use std::{
+        env,
         error::Error,
+        io::ErrorKind as StdErrorKind,
         sync::{atomic::Ordering, Arc},
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        sync::mpsc,
+        net::{TcpListener, TcpStream},
+        sync::{mpsc, oneshot},
         time::{timeout, Duration},
     };
 
@@ -490,23 +506,31 @@ mod tests {
     async fn local_topic_routes_are_ready_once_before_any_connect_or_runtime_access(
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let (events, _receiver) = mpsc::channel(1);
-        let context = NorthwardInitContext {
-            allocation_budget: ByteBudget::try_new(64 * 1024 * 1024)?,
-            extension_store: MemoryStore::shared(),
-            app_id: 1,
-            app_name: "constructor-fixture".into(),
-            config: Arc::new(ThingsBoardPluginConfig {
-                connection: ConnectionConfig::None {
-                    host: "unused.invalid".into(),
-                    port: 1883,
-                    client_id: None,
-                },
-                communication: CommunicationConfig::default(),
-            }),
-            events_tx: events.into(),
-            runtime: Arc::new(UnusedRuntime),
-            retry_policy: RetryPolicy::default(),
-            observer_factory: Arc::new(NoopObserverFactory),
+        let context = {
+            let allocation_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
+            NorthwardInitContext {
+                installation_root: InstallationRoot::new(
+                    &env::current_dir().expect("test launch directory"),
+                    &allocation_budget,
+                )
+                .expect("admitted test installation root"),
+                allocation_budget,
+                extension_store: MemoryStore::shared(),
+                app_id: 1,
+                app_name: "constructor-fixture".into(),
+                config: Arc::new(ThingsBoardPluginConfig {
+                    connection: ConnectionConfig::None {
+                        host: "unused.invalid".into(),
+                        port: 1883,
+                        client_id: None,
+                    },
+                    communication: CommunicationConfig::default(),
+                }),
+                events_tx: events.into(),
+                runtime: Arc::new(UnusedRuntime),
+                retry_policy: RetryPolicy::default(),
+                observer_factory: Arc::new(NoopObserverFactory),
+            }
         };
         let connector = <ThingsBoardConnector as Connector>::new(context).await?;
         assert_eq!(connector.router.route_count().await, 4);
@@ -516,9 +540,7 @@ mod tests {
         Ok(())
     }
 
-    async fn packet(
-        stream: &mut tokio::net::TcpStream,
-    ) -> Result<(u8, Vec<u8>), Box<dyn Error + Send + Sync>> {
+    async fn packet(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), Box<dyn Error + Send + Sync>> {
         let kind = stream.read_u8().await?;
         let mut remaining = 0usize;
         let mut multiplier = 1usize;
@@ -555,7 +577,7 @@ mod tests {
                         stream.write_all(&[0x90,3,body[0],body[1],1]).await?;
                         let (kind,body)=packet(&mut stream).await?;assert_eq!(kind>>4,3);
                         let topic=usize::from(u16::from_be_bytes([body[0],body[1]]));
-                        let request:serde_json::Value=serde_json::from_slice(&body[4+topic..])?;assert_eq!(request["deviceName"],"supervisor-bootstrap");
+                        let request:Value=serde_json::from_slice(&body[4+topic..])?;assert_eq!(request["deviceName"],"supervisor-bootstrap");
                         stream.write_all(&[0x40,2,body[2+topic],body[3+topic]]).await?;
                         let payload=br#"{"status":"SUCCESS","credentialsType":"ACCESS_TOKEN","credentialsValue":"supervisor-token"}"#;
                         let topic=b"/provision/response";let remaining=2+topic.len()+payload.len();assert!(remaining<128);
@@ -580,10 +602,10 @@ mod tests {
             },communication:CommunicationConfig {clean_session:true,..CommunicationConfig::default()}});
             for _ in 0..2 {
                 let (events,_receiver)=mpsc::channel(1);
-                let connector=<ThingsBoardConnector as Connector>::new(NorthwardInitContext {
-                    allocation_budget:original.clone(),extension_store:Arc::clone(&store),app_id:1,app_name:"supervisor-bootstrap".into(),config:Arc::clone(&config) as Arc<dyn ng_gateway_sdk::northward::PluginConfig>,
+                let connector=<ThingsBoardConnector as Connector>::new({ let allocation_budget=original.clone(); NorthwardInitContext { installation_root:InstallationRoot::new(&env::current_dir().expect("test launch directory"), &allocation_budget).expect("admitted test installation root"),
+                    allocation_budget,extension_store:Arc::clone(&store),app_id:1,app_name:"supervisor-bootstrap".into(),config:Arc::clone(&config) as Arc<dyn PluginConfig>,
                     events_tx: events.into(),runtime:Arc::new(UnusedRuntime),retry_policy:RetryPolicy::default(),observer_factory:Arc::new(NoopObserverFactory),
-                }).await?;
+                } }).await?;
                 let (supervisor,mut state)=SupervisorLoop::new_noop(connector,SupervisorParams::default(),None);let supervisor=Arc::new(supervisor);let handle=Arc::clone(&supervisor).start();
                 loop {let phase=state.borrow().phase;if phase==Phase::Connected {break;}assert_ne!(phase,Phase::Failed,"unexpected supervisor failure: {:?}",state.borrow());state.changed().await?;}
                 let saved=store.get_raw("provision_credentials").await?.ok_or("missing confirmed credentials")?;
@@ -610,8 +632,8 @@ mod tests {
                     .unknown_after_commit
                     .store(marker_unknown, Ordering::Release);
                 let copy = Arc::clone(&concrete);
-                let store: Arc<dyn ng_gateway_sdk::northward::extension::ExtensionStore> = copy;
-                let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+                let store: Arc<dyn ExtensionStore> = copy;
+                let (seen_tx, seen_rx) = oneshot::channel();
                 let mut seen_rx = Some(seen_rx);
                 let peer = tokio::spawn(async move {
                     let (mut stream, _) = listener.accept().await?;
@@ -640,8 +662,8 @@ mod tests {
                                 Err(error)
                                     if matches!(
                                         error.kind(),
-                                        std::io::ErrorKind::ConnectionReset
-                                            | std::io::ErrorKind::ConnectionAborted
+                                        StdErrorKind::ConnectionReset
+                                            | StdErrorKind::ConnectionAborted
                                     ) => {}
                                 other => {
                                     return Err(format!(
@@ -691,20 +713,26 @@ mod tests {
                 });
                 for recreation in 0..2 {
                     let (events, _receiver) = mpsc::channel(1);
-                    let connector =
-                        <ThingsBoardConnector as Connector>::new(NorthwardInitContext {
-                            allocation_budget: original.clone(),
+                    let connector = <ThingsBoardConnector as Connector>::new({
+                        let allocation_budget = original.clone();
+                        NorthwardInitContext {
+                            installation_root: InstallationRoot::new(
+                                &env::current_dir().expect("test launch directory"),
+                                &allocation_budget,
+                            )
+                            .expect("admitted test installation root"),
+                            allocation_budget,
                             extension_store: Arc::clone(&store),
                             app_id: 1,
                             app_name: "uncertain-registration".into(),
-                            config: Arc::clone(&config)
-                                as Arc<dyn ng_gateway_sdk::northward::PluginConfig>,
+                            config: Arc::clone(&config) as Arc<dyn PluginConfig>,
                             events_tx: events.into(),
                             runtime: Arc::new(UnusedRuntime),
                             retry_policy: RetryPolicy::default(),
                             observer_factory: Arc::new(NoopObserverFactory),
-                        })
-                        .await?;
+                        }
+                    })
+                    .await?;
                     let (supervisor, mut state) =
                         SupervisorLoop::new_noop(connector, SupervisorParams::default(), None);
                     let supervisor = Arc::new(supervisor);

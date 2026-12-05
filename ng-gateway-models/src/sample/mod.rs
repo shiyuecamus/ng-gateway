@@ -1,12 +1,22 @@
 //! Source observations and gateway-owned freshness transitions.
 
+use de::Error;
+use serde_json::Value;
 pub mod time;
 
 use self::time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus};
-use crate::value::{data_type::DataType, NGValue};
+use crate::value::{binary::BinaryValue, data_type::DataType, NGValue};
 use chrono::{DateTime, Utc};
-use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
-use std::{alloc::Layout, fmt, sync::Arc};
+use serde::{
+    de,
+    ser::{Error as SerializeError, SerializeStruct},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
+use std::{
+    alloc::Layout,
+    fmt::{Display, Formatter, Result as FmtResult},
+    sync::Arc,
+};
 
 /// Normalized validity supplied by the source protocol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +112,7 @@ pub struct SampleOrigin {
 }
 
 mod epoch {
+    use de::Error;
     use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     struct Decimal(u64);
@@ -133,11 +144,9 @@ mod epoch {
             None => Ok(None),
             Some(Encoded::Legacy(value)) => Ok(Some(value)),
             Some(Encoded::Decimal(text)) => {
-                let value: u64 = text.parse().map_err(de::Error::custom)?;
+                let value: u64 = text.parse().map_err(Error::custom)?;
                 if text != value.to_string() {
-                    return Err(de::Error::custom(
-                        "sample epoch must be canonical decimal text",
-                    ));
+                    return Err(Error::custom("sample epoch must be canonical decimal text"));
                 }
                 Ok(Some(value))
             }
@@ -325,14 +334,17 @@ impl PointSample {
 
 #[cfg(test)]
 mod tests {
-    use super::{time, Freshness, PointSample, QualityValidity, SampleUpdateKind, TimeQuality};
-    use crate::value::{data_type::DataType, NGValue};
+    use super::{Freshness, PointSample, QualityValidity, SampleUpdateKind, TimeQuality};
+    use crate::{
+        sample::time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
+        value::{binary::BinaryValue, data_type::DataType, NGValue},
+    };
     use chrono::{DateTime, Duration, Utc};
-    use std::sync::Arc;
+    use serde_json::{Error, Value};
+    use std::{error::Error as StdError, sync::Arc};
 
     #[test]
-    fn typed_json_round_trip_preserves_wide_integers_and_strings() -> Result<(), serde_json::Error>
-    {
+    fn typed_json_round_trip_preserves_wide_integers_and_strings() -> Result<(), Error> {
         for value in [
             NGValue::Int64(i64::MIN),
             NGValue::Int64(i64::MAX),
@@ -340,7 +352,7 @@ mod tests {
             NGValue::UInt64(9_007_199_254_740_993),
             NGValue::Int128(i128::MIN),
             NGValue::Int128(i128::MAX),
-            NGValue::Binary(crate::value::binary::BinaryValue::from(&[0, 1, 255])),
+            NGValue::Binary(BinaryValue::from(&[0, 1, 255])),
             NGValue::String(Arc::from("170141183460469231731687303715884105727")),
         ] {
             let sample =
@@ -367,7 +379,7 @@ mod tests {
 
     #[test]
     fn non_finite_samples_round_trip_exact_ieee_bits_without_allowing_downlink_objects(
-    ) -> Result<(), serde_json::Error> {
+    ) -> Result<(), Error> {
         let now = DateTime::<Utc>::UNIX_EPOCH;
         for value in [
             NGValue::Float32(f32::from_bits(0x7fc01234)),
@@ -398,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn sample_json_preserves_bits() -> Result<(), Box<dyn std::error::Error>> {
+    fn sample_json_preserves_bits() -> Result<(), Box<dyn StdError>> {
         let now = DateTime::<Utc>::UNIX_EPOCH;
         let values = [
             NGValue::Float32(f32::from_bits(0x8000_0001)),
@@ -434,7 +446,7 @@ mod tests {
 
     /// An observation without a reception instant cannot masquerade as newly collected data.
     #[test]
-    fn observation_requires_reception_time() -> Result<(), Box<dyn std::error::Error>> {
+    fn observation_requires_reception_time() -> Result<(), Box<dyn StdError>> {
         let sample = PointSample::observed(
             1,
             Arc::from("value"),
@@ -442,7 +454,7 @@ mod tests {
             DateTime::<Utc>::UNIX_EPOCH,
         );
         let mut wire = serde_json::to_value(&sample)?;
-        wire["receivedTime"] = serde_json::Value::Null;
+        wire["receivedTime"] = Value::Null;
         assert!(serde_json::from_value::<PointSample>(wire).is_err());
         Ok(())
     }
@@ -450,7 +462,7 @@ mod tests {
     /// Source Test and unknown clock facts survive wire round-trip and independently change state.
     #[test]
     fn test_and_nullable_time_facts_round_trip_without_inventing_false(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut sample = PointSample::observed(
             1,
             Arc::from("value"),
@@ -495,13 +507,13 @@ mod tests {
         );
         let mut received_again = observed.clone();
         received_again.received_time = Some(now + Duration::seconds(3));
-        received_again.protocol_time = Some(time::ProtocolTimestamp {
-            kind: time::ProtocolTimeKind::ReportCreated,
+        received_again.protocol_time = Some(ProtocolTimestamp {
+            kind: ProtocolTimeKind::ReportCreated,
             time: now + Duration::seconds(3),
         });
         assert!(observed.has_same_state(&received_again));
         received_again.source_time = Some(now);
-        received_again.source_time_status = time::SourceTimeStatus::Provided;
+        received_again.source_time_status = SourceTimeStatus::Provided;
         assert!(!observed.has_same_state(&received_again));
     }
 }
@@ -514,7 +526,7 @@ struct WirePointSample {
     /// Point key within its device.
     point_key: Arc<str>,
     /// Last observed value; absent before initialization or when unavailable.
-    value: Option<serde_json::Value>,
+    value: Option<Value>,
     /// Exact logical value type used to preserve integer widths in JSON.
     value_type: Option<DataType>,
     /// Source quality, never synthesized from gateway connectivity.
@@ -549,44 +561,42 @@ impl<'de> Deserialize<'de> for PointSample {
         let wire = WirePointSample::deserialize(deserializer)?;
         let value = match (&wire.value, wire.value_type) {
             (
-                Some(serde_json::Value::Object(object)),
+                Some(Value::Object(object)),
                 Some(data_type @ (DataType::Float32 | DataType::Float64)),
             ) => {
                 if object.len() != 1 {
-                    return Err(de::Error::custom(
+                    return Err(Error::custom(
                         "non-finite sample encoding has unknown fields",
                     ));
                 }
                 let bits = object
                     .get("ieee754Bits")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| de::Error::custom("non-finite sample requires ieee754Bits"))?;
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::custom("non-finite sample requires ieee754Bits"))?;
                 Some(match data_type {
                     DataType::Float32 if bits.len() == 8 => {
-                        let value = f32::from_bits(
-                            u32::from_str_radix(bits, 16).map_err(de::Error::custom)?,
-                        );
+                        let value =
+                            f32::from_bits(u32::from_str_radix(bits, 16).map_err(Error::custom)?);
                         if value.is_finite() {
-                            return Err(de::Error::custom("finite samples must use JSON numbers"));
+                            return Err(Error::custom("finite samples must use JSON numbers"));
                         }
                         NGValue::Float32(value)
                     }
                     DataType::Float64 if bits.len() == 16 => {
-                        let value = f64::from_bits(
-                            u64::from_str_radix(bits, 16).map_err(de::Error::custom)?,
-                        );
+                        let value =
+                            f64::from_bits(u64::from_str_radix(bits, 16).map_err(Error::custom)?);
                         if value.is_finite() {
-                            return Err(de::Error::custom("finite samples must use JSON numbers"));
+                            return Err(Error::custom("finite samples must use JSON numbers"));
                         }
                         NGValue::Float64(value)
                     }
-                    _ => return Err(de::Error::custom("IEEE-754 width does not match valueType")),
+                    _ => return Err(Error::custom("IEEE-754 width does not match valueType")),
                 })
             }
-            (Some(serde_json::Value::String(text)), Some(DataType::Timestamp)) => {
-                let timestamp: i64 = text.parse().map_err(de::Error::custom)?;
+            (Some(Value::String(text)), Some(DataType::Timestamp)) => {
+                let timestamp: i64 = text.parse().map_err(Error::custom)?;
                 if text.as_str() != timestamp.to_string() {
-                    return Err(de::Error::custom(
+                    return Err(Error::custom(
                         "sample timestamp must be canonical decimal text",
                     ));
                 }
@@ -595,18 +605,18 @@ impl<'de> Deserialize<'de> for PointSample {
             (Some(json), Some(DataType::Binary)) => {
                 let encoded = json
                     .as_str()
-                    .ok_or_else(|| de::Error::custom("binary sample must be a hex string"))?;
-                Some(NGValue::Binary(crate::value::binary::BinaryValue::from(
-                    hex::decode(encoded).map_err(de::Error::custom)?,
+                    .ok_or_else(|| Error::custom("binary sample must be a hex string"))?;
+                Some(NGValue::Binary(BinaryValue::from(
+                    hex::decode(encoded).map_err(Error::custom)?,
                 )))
             }
             (Some(json), Some(data_type)) => Some(
                 NGValue::try_from_json_scalar(data_type, json)
-                    .ok_or_else(|| de::Error::custom("sample value does not match value_type"))?,
+                    .ok_or_else(|| Error::custom("sample value does not match value_type"))?,
             ),
             (None, None) => None,
             _ => {
-                return Err(de::Error::custom(
+                return Err(Error::custom(
                     "sample value and value_type must both be present or absent",
                 ))
             }
@@ -627,9 +637,9 @@ impl<'de> Deserialize<'de> for PointSample {
             origin: wire.origin,
             update_kind: wire.update_kind,
         };
-        sample.validate_time().map_err(de::Error::custom)?;
+        sample.validate_time().map_err(Error::custom)?;
         if wire.data_time != sample.data_time() {
-            return Err(de::Error::custom(
+            return Err(Error::custom(
                 "derived data time differs from original clock evidence",
             ));
         }
@@ -660,7 +670,7 @@ struct SampleWireRef<'a> {
 
 impl Serialize for PointSample {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.validate_time().map_err(serde::ser::Error::custom)?;
+        self.validate_time().map_err(SerializeError::custom)?;
         SampleWireRef {
             point_id: self.point_id,
             point_key: &self.point_key,
@@ -688,8 +698,8 @@ enum SampleFloatBits {
     Float64(u64),
 }
 
-impl fmt::Display for SampleFloatBits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SampleFloatBits {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Float32(bits) => write!(formatter, "{bits:08x}"),
             Self::Float64(bits) => write!(formatter, "{bits:016x}"),

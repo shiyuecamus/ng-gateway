@@ -1,10 +1,12 @@
 //! Select one verified immutable public UI tree for compile-time embedding.
 
+use env::VarError;
 use ng_gateway_ui_artifact::{UiArtifact, UiArtifactStore, UiBuildLimits};
 use std::{
     env,
     error::Error,
-    fs, io,
+    fs,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -33,8 +35,8 @@ impl EmbeddedUiInput {
         let package = fs::canonicalize(package)?;
         let output = fs::canonicalize(output)?;
         if output.starts_with(&package) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(IoError::new(
+                StdErrorKind::InvalidInput,
                 "UI Cargo outputs must be outside the watched package",
             )
             .into());
@@ -51,8 +53,8 @@ impl EmbeddedUiInput {
         let empty = output.join("ui-unavailable");
         fs::create_dir_all(&empty)?;
         if fs::read_dir(&empty)?.next().is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "unavailable UI input directory is not empty",
             )
             .into());
@@ -69,8 +71,8 @@ impl EmbeddedUiInput {
             .to_str()
             .filter(|path| !path.contains(['\r', '\n']))
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                IoError::new(
+                    StdErrorKind::InvalidInput,
                     "UI compile input path must be newline-free UTF-8",
                 )
             })?;
@@ -118,7 +120,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let selected = match env::var("NG_UI_ARTIFACT_TREE") {
         Ok(value) => Some(value),
-        Err(env::VarError::NotPresent) => None,
+        Err(VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
     EmbeddedUiInput::resolve(

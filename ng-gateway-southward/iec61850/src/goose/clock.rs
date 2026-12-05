@@ -4,8 +4,8 @@
 //! alone is not an accuracy contract. A fixed activation anchor is never recalibrated
 //! after a clock discontinuity, so a replacement capture is required after uncertainty.
 
-use crate::config::config_error;
-use chrono::{DateTime, Utc};
+use crate::{config::config_error, goose::receiver::Reception};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use std::time::{Duration, Instant};
 
@@ -69,7 +69,7 @@ impl Clock {
         seconds: i64,
         microseconds: i64,
         now: Reading,
-    ) -> DriverResult<super::receiver::Reception> {
+    ) -> DriverResult<Reception> {
         if self.retired {
             return Err(uncertain());
         }
@@ -80,12 +80,7 @@ impl Clock {
         result
     }
 
-    fn qualify(
-        &self,
-        seconds: i64,
-        microseconds: i64,
-        now: Reading,
-    ) -> DriverResult<super::receiver::Reception> {
+    fn qualify(&self, seconds: i64, microseconds: i64, now: Reading) -> DriverResult<Reception> {
         if !(0..1_000_000).contains(&microseconds)
             || now.before < self.anchor.after
             || now.after < now.before
@@ -116,7 +111,7 @@ impl Clock {
             .ok_or_else(uncertain)?;
         let received_utc = DateTime::from_timestamp(seconds, nanos).ok_or_else(uncertain)?;
         let offset = received_utc.signed_duration_since(self.anchor.wall);
-        let mapped = if offset >= chrono::Duration::zero() {
+        let mapped = if offset >= ChronoDuration::zero() {
             self.anchor
                 .before
                 .checked_add(offset.to_std().map_err(|_| uncertain())?)
@@ -130,7 +125,7 @@ impl Clock {
         if received_at < self.origin() || received_at > now.after {
             return Err(uncertain());
         }
-        Ok(super::receiver::Reception {
+        Ok(Reception {
             received_at,
             processed_at: now.after,
             received_utc,
@@ -148,7 +143,7 @@ fn uncertain() -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::{Clock, Reading};
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, Duration as ChronoDuration, Utc};
     use std::{
         error::Error,
         time::{Duration, Instant},
@@ -172,7 +167,7 @@ mod tests {
             20_000,
             Reading {
                 before: before + Duration::from_millis(200),
-                wall: wall + chrono::Duration::milliseconds(200),
+                wall: wall + ChronoDuration::milliseconds(200),
                 after: before + Duration::from_millis(200) + Duration::from_micros(10),
             },
         )?;
@@ -186,11 +181,11 @@ mod tests {
         );
         assert_eq!(
             reception.received_utc,
-            wall + chrono::Duration::milliseconds(20)
+            wall + ChronoDuration::milliseconds(20)
         );
         assert_eq!(
             reception.processed_utc,
-            wall + chrono::Duration::milliseconds(200)
+            wall + ChronoDuration::milliseconds(200)
         );
         Ok(())
     }
@@ -215,7 +210,7 @@ mod tests {
                     50_000,
                     Reading {
                         before: before + Duration::from_millis(100),
-                        wall: wall + chrono::Duration::milliseconds(changed_ms),
+                        wall: wall + ChronoDuration::milliseconds(changed_ms),
                         after: before + Duration::from_millis(100)
                     }
                 )
@@ -226,7 +221,7 @@ mod tests {
                     50_000,
                     Reading {
                         before: before + Duration::from_millis(100),
-                        wall: wall + chrono::Duration::milliseconds(100),
+                        wall: wall + ChronoDuration::milliseconds(100),
                         after: before + Duration::from_millis(100)
                     }
                 )
@@ -242,7 +237,7 @@ mod tests {
         let wall = DateTime::<Utc>::from_timestamp(100, 0).ok_or("wall anchor")?;
         let now = Reading {
             before: before + Duration::from_millis(100),
-            wall: wall + chrono::Duration::milliseconds(100),
+            wall: wall + ChronoDuration::milliseconds(100),
             after: before + Duration::from_millis(100),
         };
         for (seconds, micros) in [
@@ -293,7 +288,7 @@ mod tests {
                 50_000,
                 Reading {
                     before: before + Duration::from_millis(100),
-                    wall: wall + chrono::Duration::milliseconds(100),
+                    wall: wall + ChronoDuration::milliseconds(100),
                     after: before + Duration::from_millis(103)
                 }
             )
@@ -304,7 +299,7 @@ mod tests {
                 50_000,
                 Reading {
                     before: before + Duration::from_millis(100),
-                    wall: wall + chrono::Duration::milliseconds(100),
+                    wall: wall + ChronoDuration::milliseconds(100),
                     after: before + Duration::from_millis(100)
                 }
             )

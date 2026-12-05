@@ -1,3 +1,8 @@
+use mpsc::Sender as MpscSender;
+#[cfg(test)]
+use ng_proto_s7::planner::ReadItemMerged;
+use oneshot::Sender;
+use watch::{Receiver, Sender as WatchSender};
 mod handshake;
 mod io;
 mod write_guard;
@@ -5,8 +10,6 @@ pub mod write_report;
 
 use self::write_report::{WriteBatchResult, WriteReport};
 use super::error::{Error, Result};
-#[cfg(test)]
-use crate::types::CpuType;
 use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
@@ -15,13 +18,13 @@ use ng_gateway_sdk::cancellation::Cancellation;
 use ng_proto_s7::{
     address::Address,
     error::Error as NativeError,
+    negotiation::Setup,
     planner::{PlannerConfig, ReadBatch, ReadItemTyped, ReadPlan, ReadResults, WritePlan},
     value::Value,
     variable::{read_request, response, write_request, Variable},
 };
-#[cfg(test)]
-use std::net::{Ipv4Addr, SocketAddr};
 use std::{
+    result::Result as GenericResult,
     sync::{
         atomic::{AtomicU64, AtomicUsize},
         Arc,
@@ -31,9 +34,11 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+    time,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
+use tracing::{Instrument, Span};
 
 #[cfg(test)]
 #[path = "../../tests/unit/connection/control.rs"]
@@ -67,9 +72,6 @@ pub enum ConnectionLifecycle {
 /// Connection configuration for S7 connection handshake and runtime behavior.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
-    /// Lab socket destination; production transport creation belongs to Connector.
-    #[cfg(test)]
-    pub socket_addr: SocketAddr,
     /// Explicit TSAP override values. If provided, override `tsap`.
     pub tsap_src: u16,
     pub tsap_dst: u16,
@@ -98,16 +100,11 @@ pub struct ConnectionConfig {
     pub maximum_operation_batches: usize,
     /// Peer-compatible ReadVar/WriteVar item limit, independent of PDU byte capacity.
     pub maximum_items_per_request: usize,
-    /// TCP_NODELAY option. Defaults to true for low-latency small PDUs
-    #[cfg(test)]
-    pub tcp_nodelay: bool,
 }
 
 impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
-            #[cfg(test)]
-            socket_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 102)),
             tsap_src: 0x0100,
             tsap_dst: 0x0100,
             preferred_pdu_size: Some(960),
@@ -123,8 +120,6 @@ impl Default for ConnectionConfig {
             maximum_operation_bytes: 8 * 1024 * 1024,
             maximum_operation_batches: 4096,
             maximum_items_per_request: 20,
-            #[cfg(test)]
-            tcp_nodelay: true,
         }
     }
 }
@@ -167,7 +162,7 @@ impl ConnectionConfig {
         {
             return Err(Error::ErrInvalidParam);
         }
-        ng_proto_s7::negotiation::Setup {
+        Setup {
             pdu_len: self.preferred_pdu_size.unwrap_or(960),
             amq_caller: self.preferred_amq_caller.unwrap_or(8),
             amq_callee: self.preferred_amq_callee.unwrap_or(80),
@@ -217,7 +212,7 @@ pub struct SessionRequest {
     pub deadline: Instant,
     pub cancel: Cancellation,
     /// Response channel
-    pub response_tx: oneshot::Sender<Result<ReceivedResponse>>,
+    pub response_tx: Sender<Result<ReceivedResponse>>,
     /// Concurrency permit carried across the lifetime of this request
     pub permit: OwnedSemaphorePermit,
 }
@@ -233,7 +228,7 @@ pub struct SessionRequest {
 #[derive(Debug)]
 struct InflightEntry {
     /// Response channel bound to the specific PDU reference
-    tx: oneshot::Sender<Result<ReceivedResponse>>,
+    tx: Sender<Result<ReceivedResponse>>,
     /// RAII guard for the concurrency slot acquired at API boundary
     _permit: OwnedSemaphorePermit,
     /// Actual complete transport receipt has reached this owner.
@@ -248,13 +243,13 @@ pub struct Connection {
     /// Connection configuration
     config: Arc<ConnectionConfig>,
     /// Request channel for incoming requests
-    request_tx: Arc<ArcSwapOption<mpsc::Sender<SessionRequest>>>,
+    request_tx: Arc<ArcSwapOption<MpscSender<SessionRequest>>>,
     /// Cancellation token for cooperative shutdown
     cancel: CancellationToken,
     /// Lifecycle watch channel (tx side)
-    lifecycle_tx: watch::Sender<ConnectionLifecycle>,
+    lifecycle_tx: WatchSender<ConnectionLifecycle>,
     /// Lifecycle watch channel (rx side)
-    lifecycle_rx: watch::Receiver<ConnectionLifecycle>,
+    lifecycle_rx: Receiver<ConnectionLifecycle>,
     /// Semaphore for controlling concurrent requests (set after handshake)
     request_semaphore: Arc<ArcSwapOption<Semaphore>>,
     /// Metrics: current inflight requests gauge
@@ -266,37 +261,22 @@ pub struct Connection {
 }
 
 /// Actual transport task owned and joined by the supervised attempt.
-/// Only fault and device tests can create a task without an already owned transport.
-enum TransportBinding {
-    Connected(Transport),
-    #[cfg(test)]
-    Connect,
-}
-
 pub struct ConnectionTask {
     session: Arc<Connection>,
     config: Arc<ConnectionConfig>,
-    binding: TransportBinding,
+    transport: Transport,
 }
 
 impl ConnectionTask {
     /// Own the actual IO loop; completion proves the transport owner has exited.
     pub async fn run(self) {
         let cancel = self.session.cancel.child_token();
-        match self.binding {
-            TransportBinding::Connected(stream) => {
-                io::run_connection_with_stream(self.session, stream, self.config, cancel).await
-            }
-            #[cfg(test)]
-            TransportBinding::Connect => {
-                io::run_connection(self.session, self.config, cancel).await
-            }
-        }
+        io::run_connection_with_stream(self.session, self.transport, self.config, cancel).await;
     }
 
     /// Spawn a background task to drain the event stream
-    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
-        let span = tracing::Span::current();
+    pub fn spawn(self) -> JoinHandle<()> {
+        let span = Span::current();
         tokio::spawn(async move { self.run().await }.instrument(span))
     }
 }
@@ -304,7 +284,7 @@ impl ConnectionTask {
 impl Connection {
     /// Create a new session (returns Arc<Self>)
     pub fn new(config: Arc<ConnectionConfig>, cancel: CancellationToken) -> Arc<Self> {
-        let request_tx: Arc<ArcSwapOption<mpsc::Sender<SessionRequest>>> =
+        let request_tx: Arc<ArcSwapOption<MpscSender<SessionRequest>>> =
             Arc::new(ArcSwapOption::from(None));
         let (lifecycle_tx, lifecycle_rx) = watch::channel(ConnectionLifecycle::Idle);
 
@@ -327,7 +307,7 @@ impl Connection {
     }
 
     /// Get a lifecycle watch receiver clone.
-    pub fn lifecycle(&self) -> watch::Receiver<ConnectionLifecycle> {
+    pub fn lifecycle(&self) -> Receiver<ConnectionLifecycle> {
         self.lifecycle_rx.clone()
     }
 
@@ -451,7 +431,7 @@ impl Connection {
         let response_rx = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::ErrRequestCancelledBeforeDispatch),
-            result = tokio::time::timeout_at(deadline.into(), admission) => result.map_err(|_| Error::NotDispatched(NativeError::Deadline {
+            result = time::timeout_at(deadline.into(), admission) => result.map_err(|_| Error::NotDispatched(NativeError::Deadline {
                 operation: "request queue admission",
             }))?,
         }?;
@@ -464,7 +444,7 @@ impl Connection {
             } else {
                 Error::ErrRequestCancelled
             }),
-            result = tokio::time::timeout_at(deadline.into(), response_rx) => result
+            result = time::timeout_at(deadline.into(), response_rx) => result
                 .map_err(|_| Error::ErrRequestTimeout)?
                 .map_err(|_| Error::ErrUseClosedConnection)?,
         };
@@ -514,7 +494,7 @@ impl Connection {
         specs: &[Variable],
         deadline: Instant,
         cancel: impl Into<Cancellation>,
-    ) -> Result<ReadResults<ng_proto_s7::planner::ReadItemMerged>> {
+    ) -> Result<ReadResults<ReadItemMerged>> {
         let cancel: Cancellation = cancel.into();
         let config = self
             .planner_config
@@ -687,22 +667,9 @@ impl Connection {
         let specs: Vec<Variable> = addresses
             .iter()
             .map(|address| Variable::try_from(*address))
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<GenericResult<_, _>>()?;
         self.read_var_typed(&specs, deadline, cancel).await
     }
-}
-
-/// Create a new S7 session and event loop (IEC104-aligned signature)
-#[cfg(test)]
-fn create(config: Arc<ConnectionConfig>) -> (Arc<Connection>, ConnectionTask) {
-    let cancel = CancellationToken::new();
-    let session = Connection::new(Arc::clone(&config), cancel);
-    let ev = ConnectionTask {
-        session: Arc::clone(&session),
-        config: Arc::clone(&config),
-        binding: TransportBinding::Connect,
-    };
-    (session, ev)
 }
 
 /// Create a new S7 session and event loop with a pre-connected TcpStream (IEC104-aligned)
@@ -716,7 +683,7 @@ impl Connection {
         let ev = ConnectionTask {
             session: Arc::clone(&session),
             config: Arc::clone(&config),
-            binding: TransportBinding::Connected(Box::new(stream)),
+            transport: Box::new(stream),
         };
         (session, ev)
     }

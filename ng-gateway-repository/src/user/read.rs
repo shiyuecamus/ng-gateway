@@ -1,9 +1,8 @@
 //! Complete UserInfo snapshots, preserving original nullable/decode stage order.
 use crate::{
     native_text::{self, TextError},
-    persistence::integer_enum::Status as StoredStatus,
+    persistence::{integer_enum::Status as StoredStatus, read_snapshot::ReadSnapshot},
 };
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::user::UserPageQuery,
     enums::common::Status,
@@ -20,10 +19,13 @@ use ng_gateway_runtime::{
 };
 use sea_orm::{
     prelude::DateTimeUtc,
-    sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Row, Sqlite},
+    sqlx::{self, sqlite::SqliteArguments, Arguments, Row, Sqlite},
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use serde_json::{Error as JsonError, Value};
+use sqlx::Error as SqlxError;
+use std::mem;
 const COLUMNS: &str = r#""id","username","nickname","avatar","phone","email","status","additional_info","created_at","updated_at""#;
 /// Typed receiving/storage failures for this complete DTO surface.
 #[derive(Debug, thiserror::Error)]
@@ -61,13 +63,13 @@ impl From<TextError> for ReadError {
         }
     }
 }
-fn database(error: sqlx::Error) -> ReadError {
+fn database(error: SqlxError) -> ReadError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
-fn acquire(error: sqlx::Error) -> ReadError {
+fn acquire(error: SqlxError) -> ReadError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()
@@ -100,7 +102,7 @@ impl<'a> UserPrefix<'a> {
     /// Resolve required NULL in declaration order only after JSON/date attempts.
     fn finish(
         self,
-        additional_info: Option<serde_json::Value>,
+        additional_info: Option<Value>,
         dates: (Option<DateTimeUtc>, Option<DateTimeUtc>),
     ) -> Result<UserProfileFields<'a>, ReadError> {
         fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
@@ -143,7 +145,7 @@ impl<'row> UserRow<'row> {
         Ok(native_text::json(self.row, "additional_info")?)
     }
     /// Preserve the original column and native serde error object.
-    fn json_error(error: serde_json::Error) -> StorageError {
+    fn json_error(error: JsonError) -> StorageError {
         native_text::json_error("additional_info", error)
     }
     /// Try creation then update date, retaining input-bearing diagnostic text.
@@ -215,42 +217,45 @@ impl UserSnapshot {
                 filter.push_str(clause);
             }
         }
-        let total: i64 = {
-            let mut connection = db
-                .get_sqlite_connection_pool()
-                .acquire()
-                .await
-                .map_err(acquire)?;
-            sqlx::query_with::<Sqlite, _>(
-                sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM \"user\"{filter}")),
-                Self::arguments(&params, receiving.budget())?,
-            )
-            .fetch_one(&mut *connection)
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
             .await
-            .map_err(database)?
-            .try_get(0)
-            .map_err(database)?
-        };
-        let total = u64::try_from(total).map_err(|_| DbErr::Type("negative user count".into()))?;
-        let mut arguments = Self::arguments(&params, receiving.budget())?;
-        arguments
-            .add(i64::from(page_size))
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        arguments
-            .add(window.offset())
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        let mut rows = Buffer::default();
-        Self::read_rows(
-            &db,
-            receiving.budget(),
-            format!(
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total: i64 = {
+                sqlx::query_with::<Sqlite, _>(
+                    sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM \"user\"{filter}")),
+                    Self::arguments(&params, receiving.budget())?,
+                )
+                .fetch_one(&mut *snapshot.connection)
+                .await
+                .map_err(database)?
+                .try_get(0)
+                .map_err(database)?
+            };
+            let total =
+                u64::try_from(total).map_err(|_| DbErr::Type("negative user count".into()))?;
+            let mut arguments = Self::arguments(&params, receiving.budget())?;
+            arguments
+                .add(i64::from(page_size))
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            arguments
+                .add(window.offset())
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            let rows = Self::select_rows(
+                snapshot,
+                receiving.budget(),
+                format!(
                 "SELECT {COLUMNS} FROM \"user\"{filter} ORDER BY created_at DESC LIMIT ? OFFSET ?"
             ),
-            arguments,
-            &mut rows,
-        )
+                arguments,
+            )
+            .await?;
+            Ok((total, rows))
+        })
         .await?;
         Ok(Self {
             rows,
@@ -351,11 +356,9 @@ impl UserSnapshot {
         let mut args = SqliteArguments::default();
         args.retain_data(&owner).map_err(|_| ReadError::Capacity)?;
         owner
-            .grow(std::mem::size_of::<i32>())
+            .grow(mem::size_of::<i32>())
             .map_err(|_| ReadError::Capacity)?;
-        args.add(id)
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
+        args.add(id).map_err(SqlxError::Encode).map_err(database)?;
         Ok(args)
     }
     fn arguments(
@@ -387,7 +390,7 @@ impl UserSnapshot {
             value.push_str(text);
             value.push('%');
             args.add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
             Ok(())
         }
@@ -396,10 +399,10 @@ impl UserSnapshot {
         }
         if let Some(value) = params.status {
             owner
-                .grow(std::mem::size_of::<i32>())
+                .grow(mem::size_of::<i32>())
                 .map_err(|_| ReadError::Capacity)?;
             args.add(value)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         if let Some(value) = &params.email {
@@ -407,27 +410,12 @@ impl UserSnapshot {
         }
         for value in [params.start_time, params.end_time].into_iter().flatten() {
             args.add(native_text::time_parameter(value, &owner)?)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(args)
     }
-    fn push(
-        rows: &mut Buffer<QueryResult>,
-        original: &ByteBudget,
-        row: QueryResult,
-    ) -> Result<(), ReadError> {
-        if rows.len() == rows.capacity() {
-            let next = rows
-                .capacity()
-                .checked_mul(2)
-                .ok_or(ReadError::Capacity)?
-                .max(4);
-            rows.try_grow_capacity(original, next)
-                .map_err(|_| ReadError::Capacity)?;
-        }
-        rows.try_push_with(|| row).map_err(|_| ReadError::Capacity)
-    }
+
     async fn read_rows(
         db: &DatabaseConnection,
         original: &ByteBudget,
@@ -435,41 +423,33 @@ impl UserSnapshot {
         arguments: SqliteArguments,
         rows: &mut Buffer<QueryResult>,
     ) -> Result<(), ReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        *rows = ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: String,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, ReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if let Err(error) = Self::push(rows, original, row.into()) {
-                            first_error = Some(error);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "user snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(())
+                || ReadError::Capacity,
+                database,
+                "user snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }

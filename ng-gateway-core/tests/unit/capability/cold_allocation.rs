@@ -1,11 +1,16 @@
 //! Physical allocation observations for the actual Core reservation and SDK caller.
 
 use super::{Authority, ByteBudget, Context, CreditMutex, Reservation, Spinlock};
+use crate::{allocation_observation::ALLOCATION_LABELS, capability::quota::Telemetry};
+use bytes::Bytes;
+use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_sdk::capability::ResponseReservation;
+#[cfg(panic = "unwind")]
+use std::panic;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::{Cell, RefCell},
-    future::Future,
+    error::Error as StdError,
     marker::PhantomData,
     ptr,
     rc::Rc,
@@ -54,28 +59,10 @@ thread_local! {
     static PHASE: Cell<&'static str> = const { Cell::new("unclassified") };
 }
 
-/// Restore the previous synchronous observation label without allocating.
-pub(crate) struct Phase(&'static str);
-
-impl Drop for Phase {
-    fn drop(&mut self) {
-        let _ = PHASE.try_with(|slot| slot.set(self.0));
-    }
-}
-
-/// Attribute the current synchronous operation; callers keep the guard through its real drop.
-pub(crate) fn phase(label: &'static str) -> Phase {
-    Phase(PHASE.with(|slot| slot.replace(label)))
-}
-
-/// Tag only the original future's poll, never unrelated work after a Pending return.
-pub(crate) async fn in_phase<T>(label: &'static str, work: impl Future<Output = T>) -> T {
-    let mut work = std::pin::pin!(work);
-    std::future::poll_fn(|context| {
-        let _phase = phase(label);
-        work.as_mut().poll(context)
-    })
-    .await
+fn change_label(label: &'static str) -> &'static str {
+    PHASE
+        .try_with(|slot| slot.replace(label))
+        .unwrap_or("phase-unavailable")
 }
 
 struct Observer;
@@ -148,13 +135,13 @@ static ALLOCATOR: Observer = Observer;
 
 /// Retain the pre-admitted response and operation slot through the last SDK byte alias.
 #[test]
-fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn real_core_reservation_and_sdk_response_outlive_the_last_alias() -> Result<(), Box<dyn StdError>>
+{
     let root_bytes = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(root_bytes.checked_add(4096).expect("test quota total"))
         .expect("test budget admission");
     let initial_used = budget.used_bytes();
-    let sdk = ng_gateway_native::budget::HostBudgetProvider::retained_sdk(&budget)?;
+    let sdk = HostBudgetProvider::retained_sdk(&budget)?;
     let sdk_control = budget.used_bytes() - initial_used;
     let request_bytes = 32;
     let response_limit = 128;
@@ -170,7 +157,7 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
         budget: sdk.clone(),
         request_bytes,
         response_limit,
-        telemetry: Arc::new(super::quota::Telemetry::new()),
+        telemetry: Arc::new(Telemetry::new()),
     });
     let authority = Authority::new(sdk)?;
     let grant: Arc<dyn ResponseReservation> =
@@ -182,7 +169,7 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
     let observation = Window::open(&budget, 0, 0);
     let response = context.respond(&());
     observation.pause();
-    let bytes = bytes::Bytes::from(response?);
+    let bytes = Bytes::from(response?);
     let alias = bytes.clone();
     assert_eq!(budget.used_bytes(), budget.limit());
     drop(pressure);
@@ -225,6 +212,7 @@ pub(crate) struct Window {
 
 impl Window {
     fn open(budget: &ByteBudget, fail: usize, filter: usize) -> Self {
+        ALLOCATION_LABELS.get_or_init(|| change_label);
         assert!(
             budget.local_state().is_some(),
             "allocation observation requires a local budget"
@@ -325,11 +313,11 @@ pub(crate) fn end_host(window: Window, phase: &str) -> usize {
 
 #[cfg(panic = "unwind")]
 #[test]
-fn observer_retires_on_unwind() -> Result<(), Box<dyn std::error::Error>> {
+fn observer_retires_on_unwind() -> Result<(), Box<dyn StdError>> {
     let budget = ByteBudget::try_new(4096)?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let _window = begin_host(&budget, 0);
-        std::panic::resume_unwind(Box::new("retire allocation observer"));
+        panic::resume_unwind(Box::new("retire allocation observer"));
     }));
     // Keep the real original live and reset any stale state before asserting.
     let after = OBSERVATION.with(|cell| cell.replace(Observation::EMPTY));

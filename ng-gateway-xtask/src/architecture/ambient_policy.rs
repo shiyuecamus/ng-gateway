@@ -4,7 +4,7 @@ use super::{
     semantic_receipt::{Assembly, Callee, Receipt, Span},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -70,7 +70,7 @@ impl<'workspace> Locator<'workspace> {
         package: &str,
         binding: &'static str,
         definition: &'static str,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let member = workspace
             .first_party()
             .find(|member| member.name == package)
@@ -98,7 +98,7 @@ impl Report {
         root: &Path,
         workspace: &Workspace,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(semantic) = Receipt::<QueryResult>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -197,7 +197,7 @@ impl Report {
         Ok(Some(result))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for row in &self.findings {
             writeln!(
                 output,

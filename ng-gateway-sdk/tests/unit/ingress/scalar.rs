@@ -1,7 +1,8 @@
 //! Original scalar conversion and actual new payload ownership only.
 use super::*;
+use std::{error::Error as StdError, io::ErrorKind as StdErrorKind};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
 #[test]
 fn received_scalars_match_native_values_and_release_actual_variable_storage() -> TestResult {
@@ -61,7 +62,7 @@ fn scalar_refusal_recovers_and_into_receiver_never_accepts_equal_but_foreign_bud
             .err()
             .ok_or("foreign accepted")?
             .kind(),
-        io::ErrorKind::InvalidInput
+        StdErrorKind::InvalidInput
     );
     assert_eq!(original.used_bytes(), initial);
     assert_eq!(output.bytes(), 0);

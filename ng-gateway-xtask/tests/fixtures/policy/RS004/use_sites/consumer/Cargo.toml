@@ -1,0 +1,11 @@
+[package]
+name = "path_consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "=1.0.104"
+async-trait = "=0.1.92"
+path_attributes = { path = "../attributes" }
+path_owner = { path = "../owner" }
+tokio = { version = "=1.53.3", features = ["macros", "rt", "time"] }

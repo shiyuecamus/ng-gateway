@@ -18,7 +18,7 @@ use ng_gateway_domain::{
             QuotaPolicyWitness,
         },
     },
-    error::{NGError, NGResult},
+    error::{storage::WriterError, NGError, NGResult},
     json_copy::{self, Source},
     ports::{
         control_history::ControlHistoryReader, control_recovery::ControlRecoveryStore,
@@ -48,7 +48,7 @@ use ng_gateway_sdk::{
 };
 use serde_json::Value;
 use std::{
-    fmt::{self, Write as _},
+    fmt::{Display, Formatter, Result as FmtResult, Write},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -57,8 +57,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{oneshot, Mutex, Notify};
-use tokio_util::sync::CancellationToken;
+use tokio::{
+    runtime::Handle,
+    sync::{oneshot, Mutex, Notify},
+    task::JoinError,
+    time::{self, Instant as TimeInstant},
+};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -130,7 +135,7 @@ pub(crate) struct ControlCoordinator {
     cancel: CancellationToken,
     ready: Arc<AtomicBool>,
     fault: Arc<ControlFault>,
-    runtime: tokio::runtime::Handle,
+    runtime: Handle,
     changed: Arc<Notify>,
     /// Entries exist only while their bounded, joinable original invocation is retained.
     active: Arc<LiveControlRegistry<OperationProgress>>,
@@ -147,7 +152,7 @@ impl ControlCoordinator {
         let task_capacity = limits.task_capacity()?;
         let tasks =
             TaskSet::new(&original, task_capacity).map_err(|_| NGError::ServiceUnavailable)?;
-        let runtime = tokio::runtime::Handle::try_current()
+        let runtime = Handle::try_current()
             .map_err(|error| NGError::InitializationError(error.to_string()))?;
         let fault = Arc::new(ControlFault::new(&original)?);
         Ok(Arc::new(Self {
@@ -183,7 +188,7 @@ impl ControlCoordinator {
             }
         }
         while tasks.len() >= tasks.capacity() {
-            let result = tokio::time::timeout_at(deadline.into(), tasks.join_next())
+            let result = time::timeout_at(deadline.into(), tasks.join_next())
                 .await
                 .map_err(|_| NGError::Timeout(Duration::ZERO))?
                 .ok_or(NGError::ServiceUnavailable)?;
@@ -251,8 +256,7 @@ impl ControlCoordinator {
             Err(error) => return input.map(|_| Err(error)),
         };
         {
-            let mut tasks = match tokio::time::timeout_at(deadline.into(), self.tasks.lock()).await
-            {
+            let mut tasks = match time::timeout_at(deadline.into(), self.tasks.lock()).await {
                 Ok(tasks) => tasks,
                 Err(_) => return input.map(|_| Err(NGError::Timeout(Duration::ZERO))),
             };
@@ -274,7 +278,7 @@ impl ControlCoordinator {
                 return failed.map(|()| Err(NGError::ServiceUnavailable));
             }
         }
-        match tokio::time::timeout_at(deadline.into(), receive).await {
+        match time::timeout_at(deadline.into(), receive).await {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => failed.map(|()| {
                 Err(NGError::ShutdownError(
@@ -397,7 +401,7 @@ impl ControlCoordinator {
         let deadline = origin
             .deadline()
             .map_or(bound, |deadline| deadline.min(bound));
-        let mut tasks = tokio::time::timeout_at(deadline.into(), self.tasks.lock())
+        let mut tasks = time::timeout_at(deadline.into(), self.tasks.lock())
             .await
             .map_err(|_| NGError::Timeout(Duration::ZERO))?;
         self.admission.validate(expected, limits)?;
@@ -505,7 +509,7 @@ impl ControlCoordinator {
     }
 
     /// Gate the original execution entry points with current registry health.
-    fn execution_available(&self) -> bool {
+    pub(crate) fn execution_available(&self) -> bool {
         self.live_registry_ready().is_ok()
             && self.ready.load(Ordering::Acquire)
             && !self.cancel.is_cancelled()
@@ -672,7 +676,7 @@ impl ControlCoordinator {
             }
             tokio::select! {
                 _ = self.cancel.cancelled() => return Ok(operation),
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {},
+                _ = time::sleep_until(TimeInstant::from_std(deadline)) => {},
                 _ = notified => {},
             }
         }
@@ -751,12 +755,9 @@ impl ControlCoordinator {
             let deadline = launch.deadline;
             let (reply, result) = oneshot::channel();
             let owner = Arc::clone(self);
-            let mut tasks = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                self.tasks.lock(),
-            )
-            .await
-            .map_err(|_| NGError::Timeout(Duration::ZERO))?;
+            let mut tasks = time::timeout_at(TimeInstant::from_std(deadline), self.tasks.lock())
+                .await
+                .map_err(|_| NGError::Timeout(Duration::ZERO))?;
             self.prepare_task_slot(&mut tasks, deadline).await?;
             if !self.execution_available() {
                 return Err(NGError::ServiceUnavailable);
@@ -771,8 +772,14 @@ impl ControlCoordinator {
             let task_result = async move {
             let (receiving, launch, execute) = retained.into_parts();
             let execution_admission = launch.execution;
-            let registration = launch.registration;
-            let operation = match owner.store.register(&registration, &owner.capacity, &receiving).await {
+            let registration = match Shared::try_new(receiving.budget(), || launch.registration) {
+                Ok(registration) => registration,
+                Err(_) => {
+                    let _ = reply.send(Err(NGError::DataAdmission));
+                    return Ok(());
+                }
+            };
+            let operation = match owner.store.register(registration.clone(), &owner.capacity, &receiving).await {
                 Ok(RegistrationOutcome::Existing(operation)) => {
                     let result = operation.transfer(&receiving).map_err(|_| NGError::DataAdmission);
                     let _ = reply.send(result);
@@ -780,7 +787,7 @@ impl ControlCoordinator {
                 }
                 Ok(RegistrationOutcome::Created(operation)) => operation,
                 Err(error) => {
-                    let uncertain_commit = matches!(error, ControlError::Database(_));
+                    let uncertain_commit = matches!(error, ControlError::Database(_) | ControlError::Writer(WriterError::CommitUnknown { .. } | WriterError::RollbackUnconfirmed { .. }));
                     let _ = reply.send(Err(error.into_received_error(&receiving)));
                     if uncertain_commit { owner.cancel_unacknowledged_registration(&registration, &receiving).await?; }
                     return Ok(());
@@ -827,7 +834,7 @@ impl ControlCoordinator {
                     biased;
                     _ = owner.cancel.cancelled() => Some(true),
                     _ = context.cancellation().cancelled() => Some(true),
-                    _ = tokio::time::sleep_until(context.deadline().into()) => Some(false),
+                    _ = time::sleep_until(context.deadline().into()) => Some(false),
                     result = &mut execution => {
                         // This branch returns its result without dropping an unfinished driver owner.
                         let completed = owner.complete_operation(&progress, &context, result.unwrap_or_else(|_| Err(DriverError::ExecutionError("Control executor panicked; dispatched effects are unknown".into()))), None).await;
@@ -852,7 +859,7 @@ impl ControlCoordinator {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Err(NGError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Err(NGError::Timeout(Duration::ZERO)),
+                _ = time::sleep_until(TimeInstant::from_std(deadline)) => Err(NGError::Timeout(Duration::ZERO)),
                 result = result => result.map_err(|_| NGError::ShutdownError("Control registration owner ended; retry using the same idempotency key".into()))?,
             }
         }
@@ -867,8 +874,7 @@ impl ControlCoordinator {
                     if error.is_write_retryable()
                         && attempt < self.settings.persistence_max_attempts =>
                 {
-                    tokio::time::sleep(Duration::from_millis(self.settings.persistence_retry_ms))
-                        .await;
+                    time::sleep(Duration::from_millis(self.settings.persistence_retry_ms)).await;
                 }
                 Err(error) => {
                     self.fail_storage(&error);
@@ -955,7 +961,7 @@ impl ControlCoordinator {
                         biased;
                         _ = owner.cancel.cancelled() => { context.cancellation().cancel(); },
                         _ = context.cancellation().cancelled() => {},
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(context.deadline())) => {},
+                        _ = time::sleep_until(TimeInstant::from_std(context.deadline())) => {},
                         _ = progress.changed.notified() => continue,
                     }
                     expired = true;
@@ -976,12 +982,19 @@ impl ControlCoordinator {
                     warn!(operation_id=%progress.id, %error, "Control evidence remains unconfirmed; retrying persistence only");
                     tokio::select! {
                         _ = owner.cancel.cancelled() => return Err(error.into_received_error(&progress.receiving)),
-                        _ = tokio::time::sleep(Duration::from_millis(owner.settings.persistence_retry_ms)) => {}
+                        _ = time::sleep(Duration::from_millis(owner.settings.persistence_retry_ms)) => {}
                     }
                 }
                 Err(error) => {
                     owner.fail_storage(&error);
-                    if matches!(error, ControlError::Database(_)) {
+                    if matches!(
+                        error,
+                        ControlError::Database(_)
+                            | ControlError::Writer(
+                                WriterError::CommitUnknown { .. }
+                                    | WriterError::RollbackUnconfirmed { .. }
+                            )
+                    ) {
                         return Err(error.into_received_error(&progress.receiving));
                     }
                     return progress
@@ -1049,7 +1062,7 @@ impl ControlCoordinator {
                     warn!(operation_id=%id, %error, "Unacknowledged registration cleanup awaits durable storage");
                     tokio::select! {
                         _ = self.cancel.cancelled() => return Err(error.into_received_error(receiving)),
-                        _ = tokio::time::sleep(Duration::from_millis(self.settings.persistence_retry_ms)) => {},
+                        _ = time::sleep(Duration::from_millis(self.settings.persistence_retry_ms)) => {},
                     }
                 }
                 Err(error) => {
@@ -1060,7 +1073,7 @@ impl ControlCoordinator {
         }
     }
 
-    fn fail_storage(&self, reason: &(impl fmt::Display + ?Sized)) {
+    fn fail_storage(&self, reason: &(impl Display + ?Sized)) {
         record_storage_fault(&self.ready, &self.fault, reason);
     }
 
@@ -1205,7 +1218,7 @@ impl OperationProgress {
         &self,
         operation: &ControlOperation,
         state: ControlOperationState,
-        reason: &(impl fmt::Display + Sync + ?Sized),
+        reason: &(impl Display + Sync + ?Sized),
         evidence: TransitionEvidence<'_>,
     ) -> Result<ControlOperation, ControlError> {
         let reason = self
@@ -1226,7 +1239,7 @@ impl OperationProgress {
     /// Project only the state consumed by the coordinator after full reads and persistence.
     async fn quarantine(
         &self,
-        reason: &(impl fmt::Display + Sync + ?Sized),
+        reason: &(impl Display + Sync + ?Sized),
     ) -> Result<ControlOperationState, ControlError> {
         let update_guard = self.updates.lock().await;
         let operation = self.load().await?;
@@ -2052,15 +2065,15 @@ impl ControlProgress for OperationProgress {
 }
 
 /// Stream a bounded number of Unicode scalar values without an intermediate String.
-struct DiagnosticPrefix<'a, T: fmt::Display + ?Sized>(&'a T, usize);
-impl<T: fmt::Display + ?Sized> fmt::Display for DiagnosticPrefix<'_, T> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct PrefixWriter<'a, W: fmt::Write + ?Sized> {
+struct DiagnosticPrefix<'a, T: Display + ?Sized>(&'a T, usize);
+impl<T: Display + ?Sized> Display for DiagnosticPrefix<'_, T> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
+        struct PrefixWriter<'a, W: Write + ?Sized> {
             output: &'a mut W,
             remaining: usize,
         }
-        impl<W: fmt::Write + ?Sized> fmt::Write for PrefixWriter<'_, W> {
-            fn write_str(&mut self, value: &str) -> fmt::Result {
+        impl<W: Write + ?Sized> Write for PrefixWriter<'_, W> {
+            fn write_str(&mut self, value: &str) -> FmtResult {
                 let end = value
                     .char_indices()
                     .nth(self.remaining)
@@ -2101,14 +2114,14 @@ impl ControlFault {
             _capacity: capacity,
         })
     }
-    fn record(&self, reason: &(impl fmt::Display + ?Sized)) {
+    fn record(&self, reason: &(impl Display + ?Sized)) {
         let prefix = DiagnosticPrefix(reason, 1024);
         error!(reason=%prefix, "New control dispatch is blocked by a durable progress failure");
         self.store_first(&prefix);
     }
 
     /// Preserve the first diagnostic within its original fixed-capacity backing.
-    fn store_first(&self, reason: &impl fmt::Display) -> bool {
+    fn store_first(&self, reason: &impl Display) -> bool {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
@@ -2169,7 +2182,7 @@ impl ControlFault {
 fn record_storage_fault(
     ready: &AtomicBool,
     fault: &ControlFault,
-    reason: &(impl fmt::Display + ?Sized),
+    reason: &(impl Display + ?Sized),
 ) {
     ready.store(false, Ordering::Release);
     fault.record(reason);
@@ -2177,17 +2190,13 @@ fn record_storage_fault(
 
 /// Cross the dynamic-library runtime boundary before using host SQLx or Tokio resources.
 struct HostControlProgress {
-    runtime: tokio::runtime::Handle,
+    runtime: Handle,
     inner: Arc<OperationProgress>,
 }
 
 impl HostControlProgress {
     /// Only the existing eight native task labels reach this receiving diagnostic adapter.
-    fn task_error(
-        receiving: &DataLease,
-        label: &str,
-        error: tokio::task::JoinError,
-    ) -> DriverError {
+    fn task_error(receiving: &DataLease, label: &str, error: JoinError) -> DriverError {
         receiving
             .budget()
             .format(format_args!("Host {label} task failed: {error}"))
@@ -2200,7 +2209,7 @@ impl HostControlProgress {
 impl ControlProgress for HostControlProgress {
     async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.validate_completion_evidence(evidence).await }),
         )
@@ -2209,7 +2218,7 @@ impl ControlProgress for HostControlProgress {
     }
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_dispatch(phase).await }),
         )
@@ -2218,7 +2227,7 @@ impl ControlProgress for HostControlProgress {
     }
     async fn record_selected(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_selected(evidence).await }),
         )
@@ -2227,7 +2236,7 @@ impl ControlProgress for HostControlProgress {
     }
     async fn record_awaiting_termination(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_awaiting_termination(evidence).await }),
         )
@@ -2240,7 +2249,7 @@ impl ControlProgress for HostControlProgress {
         evidence: Value,
     ) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_termination(completion, evidence).await }),
         )
@@ -2250,7 +2259,7 @@ impl ControlProgress for HostControlProgress {
 
     async fn record_release_pending(&self, outcome: ControlOutcome) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_release_pending(outcome).await }),
         )
@@ -2260,7 +2269,7 @@ impl ControlProgress for HostControlProgress {
 
     async fn record_selection_released(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_selection_released(evidence).await }),
         )
@@ -2270,7 +2279,7 @@ impl ControlProgress for HostControlProgress {
 
     async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         let inner = Arc::clone(&self.inner);
-        tokio_util::task::AbortOnDropHandle::new(
+        AbortOnDropHandle::new(
             self.runtime
                 .spawn(async move { inner.record_selection_cancelled(evidence).await }),
         )

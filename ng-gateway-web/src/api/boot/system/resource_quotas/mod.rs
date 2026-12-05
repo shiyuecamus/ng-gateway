@@ -4,13 +4,14 @@ use super::{
     super::{app, channel},
     SettingsRead,
 };
+use web::Data;
 
 use crate::{
     extractors::ValidatedPath,
     ingress::{decode::Decode, RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::has_permission,
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{
@@ -112,7 +113,7 @@ use ng_gateway_domain::{
     PermChecker,
 };
 use serde::Serialize;
-use std::future::Future;
+use std::future::{self, Future};
 use uuid::Uuid;
 
 pub(super) mod alarms;
@@ -209,13 +210,11 @@ pub(super) fn configure_policy_routes(cfg: &mut ServiceConfig) {
         .route(app_queue::CATALOG, web::get().to(app_queue::catalog))
         .route(
             app_queue::PREVIEWS,
-            web::post().to(crate::response::handler::RetainedHandler(
-                app_queue::preview,
-            )),
+            web::post().to(handler::RetainedHandler(app_queue::preview)),
         )
         .route(
             app_queue::CHANGES,
-            web::post().to(crate::response::handler::RetainedHandler(app_queue::change)),
+            web::post().to(handler::RetainedHandler(app_queue::change)),
         )
         .route(app_queue::STATUS, web::get().to(app_queue::status))
         .route(app_queue::BY_REQUEST, web::get().to(app_queue::by_request));
@@ -231,17 +230,15 @@ where
 {
     cfg.route(
         &routes.catalog,
-        web::get().to(crate::response::handler::RetainedHandler(catalog::<P>)),
+        web::get().to(handler::RetainedHandler(catalog::<P>)),
     )
     .route(
         &routes.previews,
-        web::post().to(crate::response::handler::RetainedHandler(preview::<P>)),
+        web::post().to(handler::RetainedHandler(preview::<P>)),
     )
     .route(
         &routes.changes,
-        web::post().to(crate::response::handler::RetainedHandler(
-            changes::change::<P>,
-        )),
+        web::post().to(handler::RetainedHandler(changes::change::<P>)),
     )
     .route(&routes.change, web::get().to(changes::status::<P>))
     .route(
@@ -372,7 +369,7 @@ pub(super) fn audit_permission() -> Permission {
 /// Read one bounded view using the original management request owner.
 pub(super) async fn snapshot(
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> WebResult<RequestInput<WebResult<WebResponse<GatewayQuotaSnapshot>>>> {
     context.principal.ok_or(WebError::Unauthorized)?;
@@ -389,7 +386,7 @@ pub(super) async fn snapshot(
 /// Sample one already selected channel without scanning runtime topology or loading driver configuration.
 async fn channel_retained_state(
     path: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> WebResult<WebResponse<Option<ChannelRetainedStateQuotaSnapshot>>> {
     context.principal.ok_or(WebError::Unauthorized)?;
@@ -404,7 +401,7 @@ async fn channel_retained_state(
 /// Read one installed application's original queues without materializing app configuration.
 async fn app_delivery_queue(
     path: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> WebResult<WebResponse<Option<NorthwardAppQueueSnapshot>>> {
     context.principal.ok_or(WebError::Unauthorized)?;
@@ -420,8 +417,8 @@ async fn app_delivery_queue(
 pub(super) async fn catalog<P: LiveQuota>(
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
-    settings_read: web::Data<SettingsRead>,
+    state: Data<ManagementServices>,
+    settings_read: Data<SettingsRead>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<QuotaCatalog<P::Key>>>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let native = arrival.clone();
@@ -490,8 +487,8 @@ pub(super) async fn catalog<P: LiveQuota>(
 pub(super) async fn preview<P: LiveQuota>(
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
-    settings_read: web::Data<SettingsRead>,
+    state: Data<ManagementServices>,
+    settings_read: Data<SettingsRead>,
     request: RequestJson<QuotaEdit<P>>,
 ) -> RequestInput<WebResult<WebResponse<QuotaPreview<P::Key, P::Sample>>>> {
     let request = request.into_inner();
@@ -570,7 +567,7 @@ pub(super) trait LiveQuota: QuotaIntentFamily {
     fn preview_sample(
         gateway: &dyn RuntimeQuotas,
     ) -> impl Future<Output = NGResult<Self::Sample>> + Send {
-        std::future::ready(Self::sample(gateway))
+        future::ready(Self::sample(gateway))
     }
 
     fn facts(sample: &Self::Sample) -> QuotaOwnerFacts;
@@ -592,7 +589,7 @@ pub(super) trait LiveQuota: QuotaIntentFamily {
         _desired: Self::Values,
         _context: QuotaApplyContext,
     ) -> impl Future<Output = NGResult<u64>> + Send {
-        std::future::ready(Err(NGError::InvalidStateError(
+        future::ready(Err(NGError::InvalidStateError(
             "This resource is only activated by verified process startup".into(),
         )))
     }

@@ -3,6 +3,7 @@
 use super::{field, GatewayProcess, TestResult};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use uuid::Uuid;
@@ -39,7 +40,7 @@ async fn control_bindings_survive_restart() -> TestResult {
             Method::PUT,
             "/auth/password",
             field(&login, "token")?,
-            Some(json!({"oldPassword": initial, "newPassword": password})),
+            Some(json!({"old_password": initial, "new_password": password})),
         )
         .await?;
     let login = gateway.login(username, password, Uuid::new_v4()).await?;
@@ -94,7 +95,7 @@ async fn control_bindings_survive_restart() -> TestResult {
         .directory
         .path()
         .join("data/ng-gateway.db.identity/installation.json");
-    let installation = std::fs::read(&marker)?;
+    let installation = fs::read(&marker)?;
     assert!(!installation.is_empty());
     gateway.stop().await?;
     gateway.spawn().await?;
@@ -115,7 +116,7 @@ async fn control_bindings_survive_restart() -> TestResult {
             (original_file.dev(), original_file.ino())
         );
     }
-    assert_eq!(std::fs::read(marker)?, installation);
+    assert_eq!(fs::read(marker)?, installation);
     assert_eq!(
         gateway
             .ok(Method::GET, &authority_path, admin, None)

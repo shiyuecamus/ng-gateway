@@ -18,7 +18,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
@@ -60,7 +60,7 @@ impl ExtensionStoreProvider {
         original: &ByteBudget,
         generation: NonZeroU64,
         scoped: Arc<dyn ScopedStore>,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let operations = HostBudgetProvider::retained_sdk(original)?;
         let endpoint = Endpoint::new(original, || Store {
             generation,
@@ -144,7 +144,7 @@ unsafe extern "C" fn start(
                         Ok(bytes) => {
                             Reply::bytes(NG_STATUS_OK, bytes).with_acknowledgement(acknowledgement)
                         }
-                        Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                        Err(error) if error.kind() == StdErrorKind::OutOfMemory => {
                             Reply::status(NG_STATUS_RESOURCE_LIMIT)
                         }
                         Err(_) => Reply::status(NG_STATUS_PLUGIN_FAILURE),

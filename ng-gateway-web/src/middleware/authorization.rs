@@ -1,12 +1,15 @@
 //! Exact registered route rules backed by current persisted user authority.
 
-use crate::response::WebResponse;
+use crate::{
+    response::{error::WebError, WebResponse},
+    ManagementServices,
+};
 use actix_service::{Service, Transform};
 use actix_web::{
     body::{EitherBody, MessageBody},
     dev::{ServiceRequest, ServiceResponse},
     web::Data,
-    Error, HttpMessage, HttpResponse,
+    Error, HttpMessage, HttpResponse, ResponseError,
 };
 use futures_util::{future::LocalBoxFuture, FutureExt};
 use ng_gateway_domain::{authentication::AuthenticatedPrincipal, rbac::AuthorizationContext};
@@ -82,7 +85,7 @@ where
                         .map_into_right_body())
                 }
             };
-            let Some(state) = req.app_data::<Data<crate::ManagementServices>>().cloned() else {
+            let Some(state) = req.app_data::<Data<ManagementServices>>().cloned() else {
                 return Ok(req
                     .into_response(HttpResponse::ServiceUnavailable().finish())
                     .map_into_right_body());
@@ -101,10 +104,8 @@ where
                             .map_into_right_body(),
                     )),
                 },
-                Err(e) => {
-                    let res = HttpResponse::InternalServerError()
-                        .json(WebResponse::<()>::error(&e.to_string()))
-                        .map_into_right_body();
+                Err(error) => {
+                    let res = WebError::from(error).error_response().map_into_right_body();
                     Ok(req.into_response(res))
                 }
             }

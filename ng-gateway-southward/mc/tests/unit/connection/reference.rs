@@ -8,11 +8,19 @@ use ng_proto_mc::{
     frame::Format,
     planner::ReadStatus,
 };
-use std::{error::Error, io, process::Stdio, str::FromStr};
+use serde_json::Value;
+use std::{
+    env,
+    error::Error,
+    io::{Error as IoError, Result as StdResult},
+    process::Stdio,
+    str::FromStr,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
+    task as tokio_task, time,
 };
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -47,7 +55,7 @@ fn reference_config(format: Format, addressing: Addressing) -> Arc<ConnectionCon
 }
 
 /// The peer handles only the original ordinary 4E batch word read of D100.
-async fn receive_four_e_word(peer: &mut TcpStream, expected_serial: u16) -> io::Result<()> {
+async fn receive_four_e_word(peer: &mut TcpStream, expected_serial: u16) -> StdResult<()> {
     let mut request = [0u8; 25];
     peer.read_exact(&mut request).await?;
     let [serial_low, serial_high] = expected_serial.to_le_bytes();
@@ -79,7 +87,7 @@ async fn receive_four_e_word(peer: &mut TcpStream, expected_serial: u16) -> io::
         0,
     ];
     if request != expected {
-        return Err(io::Error::other(format!(
+        return Err(IoError::other(format!(
             "unexpected original 4E word read at serial {expected_serial}"
         )));
     }
@@ -87,7 +95,7 @@ async fn receive_four_e_word(peer: &mut TcpStream, expected_serial: u16) -> io::
 }
 
 /// Return one normal word for the independently qualified original request.
-async fn reply_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> io::Result<()> {
+async fn reply_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> StdResult<()> {
     let [serial_low, serial_high] = serial.to_le_bytes();
     let [value_low, value_high] = value.to_le_bytes();
     peer.write_all(&[
@@ -112,7 +120,7 @@ async fn reply_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> io:
     .await
 }
 
-async fn independent_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> io::Result<()> {
+async fn independent_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> StdResult<()> {
     receive_four_e_word(peer, serial).await?;
     reply_four_e_word(peer, serial, value).await
 }
@@ -121,7 +129,7 @@ async fn independent_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) 
 #[tokio::test]
 async fn four_e_wire_serial_space_retires_the_tcp_owner_and_a_fresh_connection_starts_at_zero(
 ) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(45), async {
+    time::timeout(Duration::from_secs(45), async {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
         let peer = tokio::spawn(async move {
@@ -131,15 +139,15 @@ async fn four_e_wire_serial_space_retires_the_tcp_owner_and_a_fresh_connection_s
                 independent_four_e_word(&mut first, serial, serial).await?;
             }
             if first.read(&mut [0u8; 1]).await? != 0 {
-                return Err(io::Error::other("retired 4E connection wrote again"));
+                return Err(IoError::other("retired 4E connection wrote again"));
             }
             let (mut next, _) = listener.accept().await?;
             next.set_nodelay(true)?;
             independent_four_e_word(&mut next, 0, 0x1234).await?;
             if next.read(&mut [0u8; 1]).await? != 0 {
-                return Err(io::Error::other("fresh 4E owner did not close normally"));
+                return Err(IoError::other("fresh 4E owner did not close normally"));
             }
-            Ok::<(), io::Error>(())
+            Ok::<(), IoError>(())
         });
         let config = reference_config(Format::FourE, Addressing::Standard);
         let spec = [ReadSpec {
@@ -204,7 +212,7 @@ async fn four_e_wire_serial_space_retires_the_tcp_owner_and_a_fresh_connection_s
 /// A native byte wait can expire with count slots free, without consuming a wire serial.
 #[tokio::test]
 async fn nondefault_four_e_byte_admission_expires_before_wire_then_recovers() -> TestResult {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    time::timeout(Duration::from_secs(12), async {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
         let (first_observed, first_request) = oneshot::channel();
@@ -215,17 +223,15 @@ async fn nondefault_four_e_byte_admission_expires_before_wire_then_recovers() ->
             receive_four_e_word(&mut connection, 0).await?;
             first_observed
                 .send(())
-                .map_err(|_| io::Error::other("original request observer left"))?;
-            release.await.map_err(io::Error::other)?;
+                .map_err(|_| IoError::other("original request observer left"))?;
+            release.await.map_err(IoError::other)?;
             reply_four_e_word(&mut connection, 0, 0x1111).await?;
             independent_four_e_word(&mut connection, 1, 0x2222).await?;
             independent_four_e_word(&mut connection, 2, 0x3333).await?;
             if connection.read(&mut [0u8; 1]).await? != 0 {
-                return Err(io::Error::other(
-                    "unexpected request after native retirement",
-                ));
+                return Err(IoError::other("unexpected request after native retirement"));
             }
-            Ok::<(), io::Error>(())
+            Ok::<(), IoError>(())
         });
         let mut config = reference_config(Format::FourE, Addressing::Standard);
         let limits = Arc::get_mut(&mut config).ok_or("reference configuration is shared")?;
@@ -256,9 +262,9 @@ async fn nondefault_four_e_byte_admission_expires_before_wire_then_recovers() ->
                 .read(&spec, second_deadline, CancellationToken::new())
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(1), async {
+        time::timeout(Duration::from_secs(1), async {
             while owner.bytes.available_permits() != 14 {
-                tokio::task::yield_now().await;
+                tokio_task::yield_now().await;
             }
         })
         .await?;
@@ -320,7 +326,7 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
         (Format::ThreeE, Addressing::Extended),
         (Format::FourE, Addressing::Extended),
     ] {
-        let fixture = std::env::var("NG_MC_REFERENCE_PEER")?;
+        let fixture = env::var("NG_MC_REFERENCE_PEER")?;
         let mut child: Child = Command::new("python3")
             .args(["-u", &fixture])
             .stdout(Stdio::piped())
@@ -329,8 +335,8 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
             .spawn()?;
         let mut stdout = BufReader::new(child.stdout.take().ok_or("peer stdout is absent")?);
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready)).await??;
-        let metadata: serde_json::Value =
+        time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready)).await??;
+        let metadata: Value =
             serde_json::from_str(ready.strip_prefix("READY ").ok_or("peer was not ready")?)?;
         let port = u16::try_from(metadata["port"].as_u64().ok_or("peer port is absent")?)?;
         let output_owner = tokio::spawn(async move {
@@ -339,10 +345,10 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
                 .take(8 * 1024 * 1024)
                 .read_to_string(&mut output)
                 .await?;
-            Ok::<_, io::Error>(output)
+            Ok::<_, IoError>(output)
         });
         let config = reference_config(format, addressing);
-        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let (session, event_loop) = Connection::with_stream(config, stream)?;
         let runner = event_loop.spawn();
         assert!(session.wait_for_active().await);
@@ -491,14 +497,14 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
             [WriteFrameResult::Rejected { .. }]
         ));
         session.shutdown();
-        tokio::time::timeout(Duration::from_secs(2), runner).await??;
+        time::timeout(Duration::from_secs(2), runner).await??;
         let pid = child.id().ok_or("independent peer already ended")?;
         let signal = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status()
             .await?;
         assert!(signal.success());
-        assert!(tokio::time::timeout(Duration::from_secs(5), child.wait())
+        assert!(time::timeout(Duration::from_secs(5), child.wait())
             .await??
             .success());
         let output = output_owner.await??;
@@ -506,7 +512,7 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
             .lines()
             .find_map(|line| line.strip_prefix("FINAL "))
             .ok_or("peer final memory proof is absent")?;
-        let final_memory: serde_json::Value = serde_json::from_str(final_line)?;
+        let final_memory: Value = serde_json::from_str(final_line)?;
         assert_eq!(final_memory["d100"], 15);
         assert_eq!(final_memory["d120"], 65531);
         assert_eq!(final_memory["d121"], 200);

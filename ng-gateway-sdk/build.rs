@@ -1,16 +1,16 @@
 mod build_identity;
 
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::PathBuf};
+use std::{env, error::Error as StdError, fs, io::ErrorKind as StdErrorKind, path::PathBuf};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn StdError>> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let boot_contract_text = fs::read_to_string(manifest_dir.join("boot-contract"))?;
     if boot_contract_text.trim() != "boot" {
         return Err("SDK API contract must be boot".into());
     }
     let boot_contract = "boot";
-    let header = manifest_dir.join("abi/ng_gateway_plugin_v1.h");
+    let header = manifest_dir.join("abi/ng_gateway_plugin_v2.h");
     let native_abi_fingerprint: [u8; 32] = Sha256::digest(fs::read(&header)?).into();
     println!("cargo:rerun-if-changed={}", header.display());
 
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match fs::read(&output) {
         Ok(existing) if existing == generated.as_bytes() => {}
         Ok(_) => fs::write(output, generated)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::write(output, generated)?,
+        Err(error) if error.kind() == StdErrorKind::NotFound => fs::write(output, generated)?,
         Err(error) => return Err(error.into()),
     }
     Ok(())

@@ -1,6 +1,9 @@
 //! Current native generator contracts exercised through the actual OPC UA driver dependencies.
 
-use opcua_types::{BinaryDecodable, BinaryEncodable, ContextOwned, StatusCode};
+use opcua_types::{
+    namespaces::NamespaceMap, BinaryDecodable, BinaryEncodable, ContextOwned, DecodingOptions,
+    IntoVariant, StatusCode, Variant,
+};
 use std::{error::Error, io::Cursor};
 
 #[derive(Debug, opcua_macros::BinaryEncodable, opcua_macros::BinaryDecodable)]
@@ -20,9 +23,8 @@ struct OneOptional {
 #[test]
 fn ignored_optional_fields_do_not_consume_wire_mask_positions() -> Result<(), Box<dyn Error>> {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     for retained in [None, Some(99)] {
@@ -47,9 +49,8 @@ fn ignored_optional_fields_do_not_consume_wire_mask_positions() -> Result<(), Bo
 #[test]
 fn unassigned_binary_optional_bits_are_rejected_before_a_value_is_published() {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     for mask in [2u32, 0x80000000, 0xffffffff] {
@@ -64,9 +65,8 @@ fn unassigned_binary_optional_bits_are_rejected_before_a_value_is_published() {
 fn fixed_optional_vectors_preserve_presence_value_and_exact_consumption(
 ) -> Result<(), Box<dyn Error>> {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     for (bytes, expected) in [
@@ -152,9 +152,8 @@ struct ThirtyTwoOptional {
 #[test]
 fn all_thirty_two_assigned_bits_are_valid_without_shift_overflow() -> Result<(), Box<dyn Error>> {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     let value = ThirtyTwoOptional {
@@ -185,9 +184,8 @@ struct OnlyIgnoredOptional {
 #[test]
 fn truly_empty_and_all_ignored_shapes_have_no_wire_mask_or_payload() -> Result<(), Box<dyn Error>> {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     let empty = Empty {};
@@ -217,9 +215,8 @@ enum OneUnion {
 fn union_generation_preserves_discriminant_length_and_invalid_rejection(
 ) -> Result<(), Box<dyn Error>> {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     for (value, expected) in [
@@ -256,9 +253,8 @@ enum FixedWidthEnum {
 #[test]
 fn ua_enum_uses_int32_wire_and_variant_and_rejects_unknown_values() -> Result<(), Box<dyn Error>> {
     let owner = ContextOwned::new_default(
-        opcua_types::namespaces::NamespaceMap::try_default()
-            .expect("test namespace root admission"),
-        opcua_types::DecodingOptions::default(),
+        NamespaceMap::try_default().expect("test namespace root admission"),
+        DecodingOptions::default(),
     );
     let context = owner.context();
     let value = FixedWidthEnum::Value;
@@ -266,10 +262,7 @@ fn ua_enum_uses_int32_wire_and_variant_and_rejects_unknown_values() -> Result<()
     value.encode(&mut bytes, &context)?;
     assert_eq!(bytes, [7, 0, 0, 0]);
     assert_eq!(value.byte_len(&context), 4);
-    assert_eq!(
-        opcua_types::IntoVariant::into_variant(value),
-        opcua_types::Variant::from(7i32)
-    );
+    assert_eq!(IntoVariant::into_variant(value), Variant::from(7i32));
     assert_eq!(
         FixedWidthEnum::decode(&mut Cursor::new(bytes), &context)?,
         value

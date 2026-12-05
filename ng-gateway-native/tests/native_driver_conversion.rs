@@ -3,6 +3,8 @@
 use ng_gateway_domain::{
     domain::native_artifact::{NativeImageError, NativeImageLimits, PluginKind},
     enums::common::SourceType,
+    json_bound,
+    lifecycle::installation::RuntimePaths,
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_native::{
@@ -27,16 +29,25 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use ng_gateway_test_support::native_logging;
 use serde_json::json;
-use std::{collections::BTreeSet, mem::size_of, num::NonZeroU32, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    env,
+    error::Error as StdError,
+    mem::size_of,
+    path::PathBuf,
+    str,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[tokio::test]
 #[ignore = "requires the exact candidate's separately compiled Modbus product image"]
 async fn modbus_conversion_retains_original_models_and_rejects_invalid_configuration(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing actual Modbus image")?,
-    );
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let path =
+        PathBuf::from(env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing actual Modbus image")?);
     let size = path.metadata()?.len();
     let original = ByteBudget::try_new(64 * 1024 * 1024)?;
     let images = NativeImageRegistry::process(
@@ -47,24 +58,42 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
             max_concurrent_loads: 1,
         },
         &original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let mapped = images.with_image(&path, None, Ok).await?;
     let expected = ExpectedImage::try_from((mapped.checksum(), i64::try_from(size)?))?;
     let factory_original = original.clone();
+    let owner = Arc::clone(&images);
     let (factory, budget) = images
         .with_image(&path, Some(expected), move |image| {
             let budget = HostBudgetProvider::new(&factory_original)
                 .map_err(|error| NativeImageError::Resource(error.kind()))?;
-            let factory = NativeFactory::create(
-                image,
+            let mut factory = None;
+            owner.initialize(
+                &image,
                 PluginKind::Southward,
                 SourceType::BuiltIn,
-                &budget,
-                NonZeroU32::MIN,
-                false,
-            )
-            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                1,
+                |grant, _| {
+                    let callbacks = grant.log_callbacks()?;
+                    // SAFETY: This fixture retains the original verified image and a static sink.
+                    unsafe { native_logging::install_counting_sink(callbacks.set_log_sink) }
+                        .map_err(|status| {
+                            NativeImageError::Initialization(format!(
+                                "test log sink rejected by original image: {status}"
+                            ))
+                        })?;
+                    factory = Some(
+                        NativeFactory::create(grant, &budget, false)
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?,
+                    );
+                    Ok(())
+                },
+            )?;
+            let factory = factory.ok_or_else(|| {
+                NativeImageError::Owner("fixture reused an already issued factory".into())
+            })?;
             Ok((factory, budget))
         })
         .await?;
@@ -167,7 +196,7 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
         assert_eq!(object.kind(), kind);
         if kind == NG_OBJECT_DRIVER_POINT {
             let encoded = serde_json::to_vec(&point)?;
-            let generic_bound = ng_gateway_domain::json_bound::value_bound_from_slice(&encoded, 0)?;
+            let generic_bound = json_bound::value_bound_from_slice(&encoded, 0)?;
             assert!(original.used_bytes() - before_conversion < generic_bound.retained);
         }
         let identity = NgDriverModelIdentity { id, parent_id };
@@ -270,11 +299,15 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
         assert_eq!(outcome.status, NG_STATUS_CONFIGURATION, "{outcome:?}");
         assert!(outcome.object.is_none() && outcome.driver_identity.is_none());
         let detail = outcome.detail.ok_or("original validation detail missing")?;
-        assert!(std::str::from_utf8(&detail)?.contains(message));
+        assert!(str::from_utf8(&detail)?.contains(message));
     }
     factory.retire()?;
     assert!(!budget.drained());
     drop(objects);
+    assert!(!budget.drained());
+    images
+        .retire_log_producers((Instant::now() + Duration::from_secs(4)).into())
+        .await?;
     assert!(budget.drained());
     println!("OBSERVED_NATIVE_DRIVER_MODELS\t{}\tchannel-device-point-action\tfour-original-refusals\tdrained-after-last-model", mapped.checksum());
     println!("OBSERVED_NATIVE_DRIVER_PROPERTIES\t{}\tchannel-device-point-action\texact-wire-logical-types-and-transform\tforeign-identity-and-bound-refused\tlast-property-owner-returns-original-credit", mapped.checksum());
@@ -284,8 +317,8 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires all fourteen independently built product images from one candidate"]
 async fn all_product_images_admit_their_exact_c_factory_and_manifest(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let order = std::env::var("NG_PHASE01_ALL_NATIVE_IMAGES")?;
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let order = env::var("NG_PHASE01_ALL_NATIVE_IMAGES")?;
     let requested: Vec<(String, String, PathBuf)> = serde_json::from_str(&order)?;
     assert_eq!(requested.len(), 14);
     let mut unique = BTreeSet::new();
@@ -309,10 +342,12 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
             max_concurrent_loads: 1,
         },
         &original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let mut kind_counts = [0usize; 2];
-    for (direction, target, file) in requested {
+    let mut loaded = Vec::with_capacity(requested.len());
+    for (id, (direction, target, file)) in (1..).zip(requested) {
         let (kind, checksum, size) = match direction.as_str() {
             "southward" => {
                 kind_counts[0] += 1;
@@ -328,19 +363,30 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
         };
         let expected = ExpectedImage::try_from((checksum.as_str(), size))?;
         let budget = original.clone();
+        let owner = Arc::clone(&images);
         let (factory, host) = images
             .with_image(&file, Some(expected), move |image| {
                 let host = HostBudgetProvider::new(&budget)
                     .map_err(|error| NativeImageError::Resource(error.kind()))?;
-                let factory = NativeFactory::create(
-                    image,
-                    kind,
-                    SourceType::BuiltIn,
-                    &host,
-                    NonZeroU32::MIN,
-                    false,
-                )
-                .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                let mut factory = None;
+                owner.initialize(&image, kind, SourceType::BuiltIn, id, |grant, _| {
+                    let callbacks = grant.log_callbacks()?;
+                    // SAFETY: This fixture retains the original verified image and a static sink.
+                    unsafe { native_logging::install_counting_sink(callbacks.set_log_sink) }
+                        .map_err(|status| {
+                            NativeImageError::Initialization(format!(
+                                "test log sink rejected by original image: {status}"
+                            ))
+                        })?;
+                    factory =
+                        Some(NativeFactory::create(grant, &host, false).map_err(|error| {
+                            NativeImageError::Initialization(error.to_string())
+                        })?);
+                    Ok(())
+                })?;
+                let factory = factory.ok_or_else(|| {
+                    NativeImageError::Owner("fixture reused an already issued factory".into())
+                })?;
                 Ok((factory, host))
             })
             .await?;
@@ -351,11 +397,17 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
         }
         drop(manifest);
         factory.retire()?;
+        loaded.push((direction, target, checksum, count, host));
+    }
+    assert_eq!(kind_counts, [10, 4]);
+    images
+        .retire_log_producers((Instant::now() + Duration::from_secs(8)).into())
+        .await?;
+    for (direction, target, checksum, count, host) in loaded {
         assert!(host.drained());
         println!(
             "OBSERVED_NATIVE_PRODUCT_FACTORY\t{direction}\t{target}\t{checksum}\t{count}\tretired"
         );
     }
-    assert_eq!(kind_counts, [10, 4]);
     Ok(())
 }

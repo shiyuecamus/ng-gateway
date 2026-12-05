@@ -39,7 +39,10 @@ use crate::{
         system_settings::RuntimeSettingKey,
     },
     error::{auth::AuthError, NGResult},
-    settings::{self, NorthwardEventQuotaLimits, SouthwardRetainedStateLimits},
+    settings::{
+        ControlAdmissionQuotaLimits, ExtensionStoreSettings, NorthwardEventQuotaLimits,
+        SouthwardRetainedStateLimits,
+    },
     web::input::RequestInput,
 };
 use async_trait::async_trait;
@@ -47,11 +50,13 @@ use ng_gateway_sdk::northward::model::QueuePolicy;
 use std::sync::Arc;
 use tokio::sync::watch;
 use uuid::Uuid;
+use watch::Receiver;
 
 /// A captured grant checked again by the actual publisher after the old work drains.
+#[derive(Clone)]
 pub struct QuotaPublicationGrant {
     session: Arc<AuthenticatedSessionLease>,
-    revisions: watch::Receiver<i64>,
+    revisions: Receiver<i64>,
     revision: i64,
 }
 
@@ -59,7 +64,7 @@ impl QuotaPublicationGrant {
     /// Bind the exact session and current authorization revision to one operation.
     pub fn new(
         session: Arc<AuthenticatedSessionLease>,
-        revisions: watch::Receiver<i64>,
+        revisions: Receiver<i64>,
         revision: i64,
     ) -> Self {
         Self {
@@ -110,7 +115,7 @@ pub trait RuntimeQuotas: Send + Sync + 'static {
         &self,
         expected_owner: Uuid,
         expected_revision: u64,
-        policy: settings::ExtensionStoreSettings,
+        policy: ExtensionStoreSettings,
     ) -> NGResult<u64>;
 
     /// Sample the original command and RPC event admission and execution owner.
@@ -226,14 +231,14 @@ pub trait RuntimeQuotas: Send + Sync + 'static {
     /// Check that the original runtime domain can accommodate a control registry expansion.
     fn validate_control_admission_capacity(
         &self,
-        limits: settings::ControlAdmissionQuotaLimits,
+        limits: ControlAdmissionQuotaLimits,
     ) -> NGResult<()>;
 
     /// Change original control admission only under the current authorized durable edit.
     async fn publish_control_admission_quota(
         &self,
         expected: QuotaPolicyWitness,
-        limits: settings::ControlAdmissionQuotaLimits,
+        limits: ControlAdmissionQuotaLimits,
         context: QuotaApplyContext,
     ) -> NGResult<u64>;
 

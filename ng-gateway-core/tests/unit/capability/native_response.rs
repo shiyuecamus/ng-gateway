@@ -1,11 +1,14 @@
 //! The actual Core response reservation survives the last encoded body alias.
 
-use super::{Authority, ByteBudget, Context, CreditMutex, Reservation, Spinlock, Telemetry};
+use super::{
+    Authority, ByteBudget, CapabilityOwner, Context, CreditMutex, Reservation, Spinlock, Telemetry,
+};
 use bytes::Bytes;
 use ng_gateway_error::capability::CapabilityError;
 use ng_gateway_native::{
     budget::HostBudgetProvider, capability_response::CapabilityResponseProvider,
 };
+use ng_gateway_runtime::admission::task::TaskSet;
 use ng_gateway_sdk::{admission::ByteBudget as SdkBudget, ffi::budget::HostBudget};
 use std::{
     error::Error,
@@ -13,6 +16,21 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+
+/// Observe the retained authority charge before any calls enter the installed owner.
+pub(crate) async fn retained_authority_bytes(
+    owner: &CapabilityOwner,
+) -> Result<usize, Box<dyn Error>> {
+    let registry = owner.tasks.lock().await;
+    assert!(registry.is_empty());
+    let registry_bytes = TaskSet::<()>::storage_bytes(registry.capacity())?;
+    let (_, used) = owner.admission_state();
+    let bytes = used
+        .checked_sub(registry_bytes)
+        .ok_or("missing registry charge")?;
+    assert!(bytes > 0);
+    Ok(bytes)
+}
 
 pub(crate) async fn original_response(
     budget: &ByteBudget,

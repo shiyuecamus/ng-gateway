@@ -15,8 +15,9 @@ use ng_gateway_models::control::{
     state::ControlOperationState as State,
 };
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use ng_gateway_test_support::sqlite::control_registration;
 use sea_orm::{DatabaseConnection, TransactionTrait};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::error::Error;
 use uuid::Uuid;
 
@@ -48,15 +49,23 @@ async fn object_occupancy_blocks_competing_requests_and_channel_deletion(
     let store = fixture.installed.control_operations();
     let first = operation(
         store
-            .register(&request("one", "object:7"), &limits(), &receiving)
+            .register(
+                control_registration(&request("one", "object:7"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     assert!(
-        matches!(store.register(&request("two","object:7"),&limits(), &receiving).await,Err(ControlError::TargetBusy{operation_id,..}) if operation_id==first.operation_id)
+        matches!(store.register(control_registration(&request("two","object:7"), &receiving)?,&limits(), &receiving).await,Err(ControlError::TargetBusy{operation_id,..}) if operation_id==first.operation_id)
     );
     let separate = operation(
         store
-            .register(&request("three", "object:8"), &limits(), &receiving)
+            .register(
+                control_registration(&request("three", "object:8"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     assert!(channel_occupied(&db, 1).await?);
@@ -103,7 +112,15 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
     let db = fixture.connection();
     let store = fixture.installed.control_operations();
     let original = request("deleted-target", "object:7");
-    let registered = operation(store.register(&original, &limits(), &receiving).await?);
+    let registered = operation(
+        store
+            .register(
+                control_registration(&original, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     store
         .record_transition(
             registered.operation_id,
@@ -143,9 +160,9 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
     retry.deadline = Utc::now() - Duration::days(1);
     retry.channel_id = -1;
     retry.configuration_revision = 0;
-    retry.target_snapshot = serde_json::Value::Null;
+    retry.target_snapshot = Value::Null;
     assert!(
-        matches!(store.register(&retry, &limits(), &receiving).await?, RegistrationOutcome::Existing(operation)
+        matches!(store.register(control_registration(&retry, &receiving)?, &limits(), &receiving).await?, RegistrationOutcome::Existing(operation)
         if operation.operation_id == registered.operation_id)
     );
     Ok(())
@@ -161,7 +178,11 @@ async fn unknown_on_one_route_freezes_engineering_changes_through_every_alias(
     let authorities = fixture.installed.control_authority();
     let operation = operation(
         store
-            .register(&request("unknown", "object"), &limits(), &receiving)
+            .register(
+                control_registration(&request("unknown", "object"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     store
@@ -304,7 +325,7 @@ async fn verification_and_footprint_history_are_immutable_and_capacity_is_not_fr
         assert!(execute(&db, sql).await.is_err());
     }
     let mut invalid_verification = verification();
-    invalid_verification.evidence = serde_json::Value::Null;
+    invalid_verification.evidence = Value::Null;
     assert!(matches!(
         authorities.verify_route(7, 2, invalid_verification, &limits(), &receiving).await,
         Err(NGError::ConfigurationError(message))
@@ -388,7 +409,7 @@ async fn removing_and_recreating_a_route_never_reuses_its_old_verification_revis
     assert!(matches!(
         store
             .register(
-                &request("stale-route-grant", "object"),
+                control_registration(&request("stale-route-grant", "object"), &receiving)?,
                 &limits(),
                 &receiving
             )
@@ -400,6 +421,12 @@ async fn removing_and_recreating_a_route_never_reuses_its_old_verification_revis
     ));
     let mut current = request("current-route-grant", "object");
     current.authority_binding_revision = 4;
-    store.register(&current, &limits(), &receiving).await?;
+    store
+        .register(
+            control_registration(&current, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     Ok(())
 }

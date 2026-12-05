@@ -1,4 +1,5 @@
 //! Explicit supported engineering fields; the converter remains authoritative.
+use crate::config::Limits;
 #[cfg(test)]
 #[path = "../../tests/unit/metadata/import.rs"]
 mod import_tests;
@@ -103,7 +104,7 @@ pub(super) fn build_metadata() -> DriverSchemas {
             "limits",
             ui_text!(en = "Resource limits", zh = "资源限额"),
             UiDataType::Any,
-            Some(json!(crate::config::Limits::default())),
+            Some(json!(Limits::default())),
         ),
     ];
     let mut protocol = field(

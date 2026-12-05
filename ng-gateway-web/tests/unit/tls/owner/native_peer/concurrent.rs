@@ -1,15 +1,22 @@
 //! Observe native signing from concurrent Actix HTTPS workers sharing one admitted identity.
 
 use super::*;
+use ::actix_web::rt;
+use ::rustls::Error as RustlsError;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use ng_gateway_domain::settings::Web;
+use ng_gateway_runtime::execution::ProcessMemory;
 use std::{
     collections::HashSet,
+    env,
+    net::Ipv4Addr,
+    result::Result as GenericResult,
     sync::{Condvar, OnceLock},
     thread::ThreadId,
 };
+use tokio::time;
 
-type TestResult<T> = std::result::Result<T, Box<dyn StdError>>;
+type TestResult<T> = GenericResult<T, Box<dyn StdError>>;
 const WAVE_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default)]
@@ -27,8 +34,8 @@ struct SigningGate {
 }
 
 impl SigningGate {
-    fn enter(&self) -> std::result::Result<(), rustls::Error> {
-        let failed = || rustls::Error::General("concurrent signer fixture gate failed".into());
+    fn enter(&self) -> GenericResult<(), RustlsError> {
+        let failed = || RustlsError::General("concurrent signer fixture gate failed".into());
         let mut wave = self.wave.lock().map_err(|_| failed())?;
         if !wave.workers.insert(thread::current().id()) {
             return Err(failed());
@@ -133,7 +140,7 @@ struct WitnessSigner {
 }
 
 impl Signer for WitnessSigner {
-    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
+    fn sign(&self, message: &[u8]) -> GenericResult<Vec<u8>, RustlsError> {
         self.gate.enter()?;
         self.original.sign(message)
     }
@@ -151,16 +158,21 @@ async fn concurrent_workers_release_their_shared_rsa_identity_after_the_last_sig
     let WebTls::Provided(policy) = fixture_policy()? else {
         return Err("expected a provided RSA identity".into());
     };
-    let workers = match std::env::var("NG_WEB_TLS_WORKERS")?.as_str() {
+    let workers = match env::var("NG_WEB_TLS_WORKERS")?.as_str() {
         "four" => 4,
-        "auto" => Web::default().get_worker_count(),
+        "auto" => Web::default().workers,
         _ => return Err("invalid fixture worker policy".into()),
     };
     if !(2..=16).contains(&workers) {
         return Err("concurrent witness requires 2 to 16 local workers".into());
     }
     let identity_bytes = policy.work_limits.identity_bytes;
-    let owner = TlsOwner::new(&WebTls::Provided(policy), &fixture_startup())?.ok_or("TLS owner")?;
+    let owner = TlsOwner::new(
+        &WebTls::Provided(policy),
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("TLS owner")?;
     let budget = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let installed = root + identity_bytes;
@@ -184,7 +196,7 @@ async fn concurrent_workers_release_their_shared_rsa_identity_after_the_last_sig
     });
     let mut observed = config.as_ref().clone();
     observed.cert_resolver = Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = usize::from(listener.local_addr()?.port());
     let server = HttpServer::new(|| {
         App::new().route(
@@ -197,20 +209,20 @@ async fn concurrent_workers_release_their_shared_rsa_identity_after_the_last_sig
     .listen_rustls_0_23(listener, observed)?
     .run();
     let handle = server.handle();
-    let server = actix_web::rt::spawn(server);
+    let server = rt::spawn(server);
     let waves = async {
         for (listen, admitted, drained) in [
             ("cold-listen", "cold-admitted", "cold-drained"),
             ("warm-listen", "warm-admitted", "warm-drained"),
         ] {
             checkpoint(listen, port)?;
-            tokio::time::timeout(WAVE_DEADLINE, gate.await_workers(workers)).await??;
+            time::timeout(WAVE_DEADLINE, gate.await_workers(workers)).await??;
             assert_eq!(budget.used_bytes(), installed + workers * reservation);
             checkpoint(admitted, budget.used_bytes())?;
             gate.advance()?;
-            tokio::time::timeout(WAVE_DEADLINE, async {
+            time::timeout(WAVE_DEADLINE, async {
                 while budget.used_bytes() != installed {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await?;
@@ -220,7 +232,7 @@ async fn concurrent_workers_release_their_shared_rsa_identity_after_the_last_sig
     }
     .await;
     gate.advance()?;
-    tokio::time::timeout(WAVE_DEADLINE, async {
+    time::timeout(WAVE_DEADLINE, async {
         handle.stop(waves.is_ok()).await;
         server.await
     })

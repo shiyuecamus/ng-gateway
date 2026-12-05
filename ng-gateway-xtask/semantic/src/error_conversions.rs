@@ -4,7 +4,8 @@ use crate::{
     function_body::{binds, parameter_binding},
     Definition,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use ast::{AssocItem, Expr, Impl};
 use ra_ap_hir::{
     db::HirDatabase, CallableKind, HirDisplay, ItemInNs, ModuleDef, Name, Semantics, Trait, Type,
 };
@@ -25,10 +26,10 @@ pub(super) struct Facts {
 
 impl Facts {
     pub(super) fn inspect<DB: HirDatabase>(
-        syntax: &ast::Impl,
+        syntax: &Impl,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let database = semantic.db;
         let implementation = semantic
             .to_impl_def(syntax)
@@ -87,7 +88,7 @@ fn owns_boxed_error<'db>(
     error: Trait,
     database: &'db dyn HirDatabase,
     vfs: &Vfs,
-) -> Result<bool> {
+) -> AnyhowResult<bool> {
     let Some((nominal, arguments)) = source.as_adt_with_args() else {
         return Ok(false);
     };
@@ -107,14 +108,14 @@ fn owns_boxed_error<'db>(
 }
 
 fn keeps_only_display<'db, DB: HirDatabase>(
-    implementation: &ast::Impl,
+    implementation: &Impl,
     destination: &Type<'db>,
     semantic: &Semantics<'db, DB>,
     vfs: &Vfs,
-) -> Result<bool> {
+) -> AnyhowResult<bool> {
     let Some(method) = implementation.assoc_item_list().and_then(|list| {
         list.assoc_items().find_map(|item| match item {
-            ast::AssocItem::Fn(method) => Some(method),
+            AssocItem::Fn(method) => Some(method),
             _ => None,
         })
     }) else {
@@ -144,7 +145,7 @@ fn keeps_only_display<'db, DB: HirDatabase>(
     {
         return Ok(false);
     }
-    let Some(ast::Expr::MethodCallExpr(call)) = only_payload(&tail, semantic) else {
+    let Some(Expr::MethodCallExpr(call)) = only_payload(&tail, semantic) else {
         return Ok(false);
     };
     if !call
@@ -168,12 +169,9 @@ fn keeps_only_display<'db, DB: HirDatabase>(
             == "string::ToString::to_string")
 }
 
-fn only_payload<DB: HirDatabase>(
-    constructor: &ast::Expr,
-    semantic: &Semantics<'_, DB>,
-) -> Option<ast::Expr> {
+fn only_payload<DB: HirDatabase>(constructor: &Expr, semantic: &Semantics<'_, DB>) -> Option<Expr> {
     match constructor {
-        ast::Expr::CallExpr(call) => {
+        Expr::CallExpr(call) => {
             let target = semantic.resolve_expr_as_callable(&call.expr()?)?;
             if !matches!(
                 target.kind(),
@@ -185,7 +183,7 @@ fn only_payload<DB: HirDatabase>(
             let value = arguments.next()?;
             arguments.next().is_none().then_some(value)
         }
-        ast::Expr::RecordExpr(record) => {
+        Expr::RecordExpr(record) => {
             let fields = record.record_expr_field_list()?;
             if fields.dotdot_token().is_some() {
                 return None;

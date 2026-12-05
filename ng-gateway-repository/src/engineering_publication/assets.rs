@@ -1,7 +1,7 @@
 //! Transactional source catalog; callers own prior file durability.
 
 use super::SqlitePublicationStore;
-use crate::persistence::engineering_asset::{self, Entity, Model};
+use crate::persistence::engineering_asset::{ActiveModel, Column, Entity, Model};
 use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::engineering::AssetInfo, error::engineering::EngineeringError,
@@ -38,7 +38,7 @@ pub(super) async fn insert<C: ConnectionTrait>(
             cause,
         )
     })?;
-    let row = engineering_asset::ActiveModel {
+    let row = ActiveModel {
         digest: Set(info.digest.to_string()),
         size_bytes: Set(i64::try_from(info.size_bytes).map_err(|cause| {
             EngineeringError::catalog_conversion(
@@ -103,7 +103,7 @@ async fn list<C: ConnectionTrait>(
             "engineering catalog query limit overflow",
         ))?;
     let rows: Vec<Model> = Entity::find()
-        .order_by_asc(engineering_asset::Column::Digest)
+        .order_by_asc(Column::Digest)
         .limit(limit as u64)
         .all(db)
         .await

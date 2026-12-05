@@ -10,6 +10,7 @@ use super::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
+use mpsc::{error::TrySendError, Sender};
 use ng_gateway_northward_codec::{
     mapping::control::MappingControl,
     payload::{build_context, encode_uplink_payload, UplinkEventKind},
@@ -21,8 +22,9 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle, NorthwardData},
 };
-use pulsar::{producer, SerializeMessage};
-use std::{collections::HashMap, sync::Arc};
+use producer::Message;
+use pulsar::{producer, Error as PulsarError, SerializeMessage};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 
 /// Internal outbound message representation (produced on hot path).
@@ -37,8 +39,8 @@ pub(crate) struct OutboundMessage {
 }
 
 impl SerializeMessage for OutboundMessage {
-    fn serialize_message(input: Self) -> Result<producer::Message, pulsar::Error> {
-        Ok(producer::Message {
+    fn serialize_message(input: Self) -> Result<Message, PulsarError> {
+        Ok(Message {
             payload: input.payload,
             data_owner: input.data_owner,
             properties: input.properties,
@@ -55,7 +57,7 @@ pub(crate) struct OutboundPublish {
     pub(crate) topic: String,
     pub(crate) msg: OutboundMessage,
     pub(crate) completion: DeliveryCompletion,
-    pub(crate) deadline: std::time::Instant,
+    pub(crate) deadline: Instant,
 }
 
 /// Pulsar data-plane handle (hot path).
@@ -65,7 +67,7 @@ pub struct PulsarHandle {
     app_name: Arc<str>,
     plugin_type: Arc<str>,
     runtime: Arc<dyn NorthwardRuntimeApi>,
-    outbound_tx: mpsc::Sender<OutboundPublish>,
+    outbound_tx: Sender<OutboundPublish>,
     /// Original attempt authority; no replacement token is minted.
     cancellation: Cancellation,
     /// Original init authority for actual encoded data capacity.
@@ -79,7 +81,7 @@ impl PulsarHandle {
         app_id: i32,
         app_name: String,
         runtime: Arc<dyn NorthwardRuntimeApi>,
-        outbound_tx: mpsc::Sender<OutboundPublish>,
+        outbound_tx: Sender<OutboundPublish>,
         cancellation: Cancellation,
         allocation_budget: ByteBudget,
     ) -> Self {
@@ -132,7 +134,7 @@ impl NorthwardHandle for PulsarHandle {
             deadline,
             max_payload_bytes,
         } = request;
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
                 operation: "delivery admission".into(),
@@ -151,8 +153,8 @@ impl NorthwardHandle for PulsarHandle {
             .outbound_tx
             .try_reserve()
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+                TrySendError::Full(_) => NorthwardError::QueueFull,
+                TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
 
         let Some(ctx) = build_context(
@@ -219,7 +221,7 @@ impl NorthwardHandle for PulsarHandle {
         if self.cancellation.is_cancelled() || self.outbound_tx.is_closed() {
             return Err(NorthwardError::NotConnected);
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
                 operation: "delivery admission".into(),

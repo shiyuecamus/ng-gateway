@@ -22,9 +22,12 @@ use ng_gateway_northward_codec::downlink::{DownlinkKind, DownlinkRouteTable};
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    cancellation::Cancellation,
     error::{NorthwardError, NorthwardResult},
-    northward::event_ingress::NorthwardEventSender,
-    northward::{runtime_api::NorthwardRuntimeApi, NorthwardInitContext},
+    installation::InstallationRoot,
+    northward::{
+        event_ingress::NorthwardEventSender, runtime_api::NorthwardRuntimeApi, NorthwardInitContext,
+    },
     retry::RetryPolicy,
     supervision::{
         protocol::{Connector, Session, SessionContext},
@@ -32,13 +35,14 @@ use ng_gateway_sdk::{
     },
 };
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tracing::warn;
 
 /// Kafka supervised connector (constructed from init context, no I/O).
 #[derive(Clone)]
 pub struct KafkaConnector {
+    installation_root: InstallationRoot,
     config: Arc<KafkaPluginConfig>,
     app_id: i32,
     app_name: String,
@@ -81,6 +85,7 @@ impl KafkaConnector {
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
         Ok(Self {
+            installation_root: ctx.installation_root,
             config,
             app_id: ctx.app_id,
             app_name: ctx.app_name,
@@ -127,13 +132,34 @@ impl Connector for KafkaConnector {
             outbound_capacity = MAX_OUTBOUND_QUEUE_CAPACITY;
         }
         let (outbound_tx, outbound_rx) = mpsc::channel(outbound_capacity as usize);
+        // This per-session connection is also transferred into the consumer.
+        let mut connection = self.config.connection.clone();
+        if let Some(tls) = connection.security.tls.as_mut() {
+            for path in [
+                &mut tls.ca_location,
+                &mut tls.certificate_location,
+                &mut tls.key_location,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !Path::new(path.as_str()).is_absolute() {
+                    let resolved = self.installation_root.resolve(path.as_str());
+                    *path = resolved.into_os_string().into_string().map_err(|_| {
+                        NorthwardError::ConfigurationError {
+                            message: "librdkafka requires UTF-8 TLS filenames".into(),
+                        }
+                    })?;
+                }
+            }
+        }
         let producer_config = &self.config.uplink.producer;
         let producer = ProducerOwner::start(
             &self.original,
             self.app_id,
-            build_producer_config(self.app_id, &self.config.connection, producer_config),
+            build_producer_config(self.app_id, &connection, producer_config),
             outbound_rx,
-            std::time::Duration::from_millis(producer_config.close_timeout_ms),
+            Duration::from_millis(producer_config.close_timeout_ms),
             &ctx,
         )
         .await?;
@@ -145,12 +171,12 @@ impl Connector for KafkaConnector {
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),
                 outbound_tx,
-                ng_gateway_sdk::cancellation::Cancellation::from(&ctx.cancel),
+                Cancellation::from(&ctx.cancel),
                 self.original.clone(),
             )),
             producer,
             cancel: ctx.cancel.clone(),
-            conn: self.config.connection.clone(),
+            conn: connection,
             downlink: self.downlink.clone(),
             events_tx: self.events_tx.clone(),
             original: self.original.clone(),

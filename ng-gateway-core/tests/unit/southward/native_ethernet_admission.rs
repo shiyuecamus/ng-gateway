@@ -3,11 +3,11 @@
 use ng_gateway_native::ethernet_capture::EthernetCaptureProvider;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{error::DriverError, southward::transport::ethernet::EthernetCaptureRegistry};
-use std::sync::Arc;
+use std::{error::Error as StdError, sync::Arc};
 
 #[test]
 fn native_ethernet_admission_preserves_original_interface_exclusion_and_bytes(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(64 * 1024)?;
     let baseline = original.used_bytes();
     let registry = EthernetCaptureRegistry::new(2, 12000)?;

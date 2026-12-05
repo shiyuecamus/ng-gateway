@@ -1,8 +1,10 @@
 //! Commit failure and sweep boundary controls with the real boot schema.
 
 use super::{statement, AppAlarmSweepCursor, SqliteQuotaAlarms};
+use crate::writer::SqliteWriter;
 use ng_gateway_domain::{domain::resource_alarm::AppAlarmClock, error::NGError};
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
+use ng_gateway_storage::writer_identity;
 use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
 use sea_orm::{
     sqlx::{
@@ -11,10 +13,11 @@ use sea_orm::{
     },
     ConnectionTrait, DatabaseConnection, DbErr, SqlErr, SqlxSqliteConnector,
 };
+use std::{error::Error as StdError, io::Error as IoError};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 
 async fn boot_database() -> TestResult<(
     InstalledSqlite,
@@ -36,6 +39,7 @@ async fn boot_database() -> TestResult<(
         .foreign_keys(true)
         .disable_statement_logging();
     let pool = SqlitePoolOptions::new()
+        .after_connect(|connection, _| Box::pin(writer_identity::install(connection)))
         .max_connections(1)
         .connect_with(options)
         .await?;
@@ -69,7 +73,7 @@ fn continuation(
     after: i32,
     through: i32,
 ) -> TestResult<AppAlarmSweepCursor> {
-    let cursor = cursor.ok_or_else(|| std::io::Error::other("missing app sweep continuation"))?;
+    let cursor = cursor.ok_or_else(|| IoError::other("missing app sweep continuation"))?;
     assert_eq!((cursor.after_app, cursor.through_app), (after, through));
     Ok(cursor)
 }
@@ -77,7 +81,15 @@ fn continuation(
 #[tokio::test]
 async fn failed_page_commit_preserves_previous_pages_and_retries_the_same_sweep() -> TestResult {
     let (_installed, db, native, rows) = boot_database().await?;
-    let alarms = SqliteQuotaAlarms::new(db.clone());
+    let alarms = SqliteQuotaAlarms::new(
+        db.clone(),
+        SqliteWriter::start(
+            db.clone(),
+            db.clone(),
+            Default::default(),
+            &ByteBudget::try_new(4 * 1024 * 1024)?,
+        )?,
+    );
     db.execute_raw(statement(
         "INSERT INTO plugin
              (id,name,plugin_type,version,boot_contract,sdk_version,size,path,checksum,metadata)
@@ -132,7 +144,7 @@ async fn failed_page_commit_preserves_previous_pages_and_retries_the_same_sweep(
             [],
         ))
         .await?
-        .ok_or_else(|| std::io::Error::other("missing fixture commit marker count"))?;
+        .ok_or_else(|| IoError::other("missing fixture commit marker count"))?;
     assert_eq!(marker.try_get::<i64>("", "rows")?, 0);
     drop(marker);
     db.execute_raw(statement("DROP TRIGGER fixture_reject_page_commit", []))

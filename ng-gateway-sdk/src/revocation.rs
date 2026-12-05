@@ -2,7 +2,11 @@
 
 use crate::error::{DriverError, DriverResult};
 use async_trait::async_trait;
-use std::{fmt, str::FromStr, time::Instant};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 /// RFC 5280 unsigned CRL number, preserving all 20 octets without heap sharing.
@@ -35,8 +39,8 @@ impl TryFrom<&[u8]> for CrlNumber {
     }
 }
 
-impl fmt::Display for CrlNumber {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for CrlNumber {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         for byte in self.0 {
             write!(formatter, "{byte:02x}")?;
         }

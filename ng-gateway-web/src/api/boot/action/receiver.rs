@@ -7,14 +7,14 @@ use crate::{
     response::{error::WebError, WebResponse, WebResult},
 };
 use ng_gateway_contracts::management::action::{
-    ActionPageParameter, ActionPageRecord, ActionPageView,
+    ActionDetailView, ActionListView, ActionPageView, ActionParameter,
 };
 use ng_gateway_domain::{
     domain::action::ActionInfo,
     ports::action::{ActionReadError, ActionRows},
     web::input::RequestInput,
 };
-use std::io;
+use std::io::ErrorKind as StdErrorKind;
 
 /// Keep native database failures distinct from receiving capacity and invalid paging.
 pub(super) fn failure(error: ActionReadError) -> WebError {
@@ -50,18 +50,46 @@ fn records<T>(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
     result.map_err(|error| domain_error.unwrap_or_else(|| input_error(error)))
 }
+fn detail_view(action: ActionInfo, scope: &mut Scope) -> WebResult<ActionDetailView> {
+    let mut inputs = Vec::new();
+    for parameter in action.inputs.0 {
+        let value = ActionParameter {
+            name: parameter.name,
+            key: parameter.key,
+            data_type: parameter.data_type,
+            required: parameter.required,
+            default_value: parameter.default_value,
+            max_value: parameter.max_value,
+            min_value: parameter.min_value,
+            transform_data_type: parameter.transform_data_type,
+            transform_scale: parameter.transform_scale,
+            transform_offset: parameter.transform_offset,
+            transform_negate: parameter.transform_negate,
+            driver_config: parameter.driver_config,
+        };
+        scope.push(&mut inputs, value).map_err(capacity)?;
+    }
+    Ok(ActionDetailView {
+        id: action.id,
+        device_id: action.device_id,
+        name: action.name,
+        command: action.command,
+        inputs,
+    })
+}
+
 /// Retain original receiving admission for complete DTOs and native decode errors.
 pub(super) fn receive_records(
     snapshot: &dyn ActionRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<Vec<ActionInfo>>> {
-    match records(snapshot, &input, |value, _| Ok(value)) {
+) -> RequestInput<WebResult<Vec<ActionDetailView>>> {
+    match records(snapshot, &input, detail_view) {
         Ok(rows) => rows.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }
@@ -70,14 +98,15 @@ pub(super) fn receive_records(
 pub(super) fn receive_list(
     snapshot: &dyn ActionRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<Vec<ActionInfo>>>> {
-    receive_records(snapshot, input).map(|result| result.map(WebResponse::ok))
+) -> RequestInput<WebResult<WebResponse<ActionListView>>> {
+    receive_records(snapshot, input)
+        .map(|result| result.map(|rows| WebResponse::ok(ActionListView(rows))))
 }
 /// Publish one fully decoded record without conflating it with an absent lookup.
 pub(super) fn receive_detail(
     snapshot: &dyn ActionRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<ActionInfo>>> {
+) -> RequestInput<WebResult<WebResponse<ActionDetailView>>> {
     receive_records(snapshot, input).map(|result| {
         let mut rows = result?;
         if rows.len() != 1 {
@@ -102,33 +131,7 @@ pub(super) fn receive_page(
             ))
         });
     };
-    let records = records(snapshot, &input, |action, scope| {
-        let mut inputs = Vec::new();
-        for parameter in action.inputs.0 {
-            let value = ActionPageParameter {
-                name: parameter.name,
-                key: parameter.key,
-                data_type: parameter.data_type as i16,
-                required: parameter.required,
-                default_value: parameter.default_value,
-                max_value: parameter.max_value,
-                min_value: parameter.min_value,
-                transform_data_type: parameter.transform_data_type.map(|kind| kind as i16),
-                transform_scale: parameter.transform_scale,
-                transform_offset: parameter.transform_offset,
-                transform_negate: parameter.transform_negate,
-                driver_config: parameter.driver_config,
-            };
-            scope.push(&mut inputs, value).map_err(capacity)?;
-        }
-        Ok(ActionPageRecord {
-            id: action.id,
-            device_id: action.device_id,
-            name: action.name,
-            command: action.command,
-            inputs,
-        })
-    });
+    let records = records(snapshot, &input, detail_view);
     match records {
         Ok(records) => records.map(|records| {
             Ok(WebResponse::ok(ActionPageView {

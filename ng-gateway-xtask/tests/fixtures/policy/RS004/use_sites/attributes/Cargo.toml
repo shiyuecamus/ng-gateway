@@ -1,0 +1,8 @@
+[package]
+name = "path_attributes"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+proc-macro = true

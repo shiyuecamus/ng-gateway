@@ -1,5 +1,6 @@
 //! Strict XML encoding normalization while retaining original asset identity.
 
+use crate::engineering::observed;
 use bytes::Bytes;
 use ng_engineering_iec61850::nsd_input::{self, NamespaceFacts};
 use ng_gateway_domain::{
@@ -12,9 +13,11 @@ use ng_proto_iec61850::{
     nsd,
     scl::{
         encoding::{Encoding, Error as EncodingError, NormalizedXml},
+        error::Error as ErrorError,
         Document, Limits, Profile,
     },
 };
+use nsd::{Document as NsdDocument, Error as NsdError, Limits as NsdLimits};
 use sha2::{Digest, Sha256};
 
 /// An immutable source owns bytes and one validated provenance variant.
@@ -109,11 +112,11 @@ impl Source {
     pub fn parse_nsd(
         original: Bytes,
         role: NsdRole,
-        limits: nsd::Limits,
-        checkpoint: &mut dyn FnMut() -> Result<(), nsd::Error>,
-    ) -> Result<(Self, nsd::Document), nsd::Error> {
+        limits: NsdLimits,
+        checkpoint: &mut dyn FnMut() -> Result<(), NsdError>,
+    ) -> Result<(Self, NsdDocument), NsdError> {
         let kernel_role = nsd_input::role(role);
-        let namespace = nsd::Document::parse(&original, kernel_role, limits, checkpoint)?;
+        let namespace = NsdDocument::parse(&original, kernel_role, limits, checkpoint)?;
         let metadata = AssetSource::Nsd {
             schema: namespace.format().identifier().into(),
             identity: NsdIdentity::from(NamespaceFacts(namespace.identity())),
@@ -190,7 +193,7 @@ impl Source {
                     .map_err(protocol_error)
             }
             ParsedSource::Mms { metadata } => {
-                super::observed::compile(&self.original, metadata, limits.max_model_bytes)
+                observed::compile(&self.original, metadata, limits.max_model_bytes)
             }
         }
     }
@@ -206,6 +209,6 @@ pub(super) fn diagnostic(value: &str, maximum: usize) -> String {
 }
 
 /// Keep protocol rejection semantics at the engineering boundary, without logging input.
-pub(super) fn protocol_error(error: ng_proto_iec61850::scl::error::Error) -> EngineeringError {
+pub(super) fn protocol_error(error: ErrorError) -> EngineeringError {
     EngineeringError::InvalidInput(diagnostic(&error.to_string(), 4096))
 }

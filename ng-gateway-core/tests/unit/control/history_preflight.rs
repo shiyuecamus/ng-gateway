@@ -1,7 +1,10 @@
 //! Local preflight refusal and recovery before reaching the installed control store.
 use super::{tests::closed_control_store, *};
 use ng_gateway_runtime::allocation::Buffer;
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+};
 
 #[tokio::test]
 async fn history_preflight_preserves_count_before_bytes_and_receives_fixed_errors(
@@ -20,7 +23,7 @@ async fn history_preflight_preserves_count_before_bytes_and_receives_fixed_error
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?;
     let pressure = Buffer::try_new(&original, available, |_| 0_u8)?;
     assert!(matches!(
         coordinator.admit_preflight(&receiving),

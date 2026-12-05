@@ -4,7 +4,9 @@ use super::{
     store::{Purpose, RecordId, Stamp, Store},
     Context, Error, Result,
 };
+use crate::tls::store as tls_store;
 use aws_lc_rs::{
+    pkcs8::Document as Pkcs8Document,
     rand::SystemRandom,
     signature::{self, EcdsaKeyPair, KeyPair, UnparsedPublicKey},
 };
@@ -13,18 +15,24 @@ use ng_gateway_domain::{
     settings::{ManagedTls, ProvidedTls, TlsPemLimits, TlsWorkLimits},
 };
 use ng_gateway_pki::pem::{Block, Document, Kind, Limits, Role};
+use pem_rfc7468::LineEnding;
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
-    KeyUsagePurpose, PublicKeyData, SignatureAlgorithm, SigningKey, PKCS_ECDSA_P256_SHA256,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, Error as RcgenError,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyUsagePurpose, PublicKeyData, SignatureAlgorithm,
+    SigningKey, PKCS_ECDSA_P256_SHA256,
 };
 use rustls::{
+    crypto::aws_lc_rs::sign,
     pki_types::{CertificateDer, PrivateKeyDer},
     sign::CertifiedKey,
     SignatureAlgorithm as TlsSignatureAlgorithm,
 };
 use sha2::{Digest, Sha256};
 use std::{
+    mem,
     net::IpAddr,
+    path::Path,
+    result::Result as GenericResult,
     time::{SystemTime, UNIX_EPOCH},
 };
 use time::OffsetDateTime;
@@ -99,7 +107,7 @@ impl CertificateChain {
         let mut der = Vec::new();
         der.try_reserve_exact(entries)
             .map_err(|_| Error::Capacity)?;
-        let backing = der.capacity() * std::mem::size_of::<CertificateDer<'static>>();
+        let backing = der.capacity() * mem::size_of::<CertificateDer<'static>>();
         Ok(Self { der, backing })
     }
 
@@ -161,7 +169,7 @@ impl Bundle {
             key,
             footprint,
         } = self;
-        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key.borrowed()?)?;
+        let signing_key = sign::any_supported_type(&key.borrowed()?)?;
         // The provider owns the imported key. Retire the decoded secret before X.509 work.
         drop(key);
         let (starts, expires) = chain_validity(&chain.der, false)?;
@@ -238,11 +246,11 @@ impl PublicKeyData for ManagedSigner {
     }
 }
 impl SigningKey for ManagedSigner {
-    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
+    fn sign(&self, message: &[u8]) -> GenericResult<Vec<u8>, RcgenError> {
         self.0
             .sign(&SystemRandom::new(), message)
             .map(|s| s.as_ref().to_vec())
-            .map_err(|_| rcgen::Error::RingUnspecified)
+            .map_err(|_| RcgenError::RingUnspecified)
     }
 }
 
@@ -314,7 +322,7 @@ fn encode_bundle(
     private: &[u8],
     p: TlsPemLimits,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let ending = pem_rfc7468::LineEnding::LF;
+    let ending = LineEnding::LF;
     let mut total = pem_rfc7468::encoded_len("PRIVATE KEY", ending, private)
         .map_err(|_| Error::Invalid("private PEM length"))?;
     for certificate in certificates {
@@ -350,7 +358,7 @@ fn encode_bundle(
         .map_err(|_| Error::Invalid("private PEM encoding"))?;
     Ok(output)
 }
-fn generated_key() -> Result<aws_lc_rs::pkcs8::Document> {
+fn generated_key() -> Result<Pkcs8Document> {
     EcdsaKeyPair::generate_pkcs8(
         &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
         &SystemRandom::new(),
@@ -363,7 +371,7 @@ fn create_authority(p: &ManagedTls, context: &Context) -> Result<Zeroizing<Vec<u
     let private = generated_key()?;
     let key = ManagedSigner::parse(private.as_ref())?;
     let mut params = CertificateParams::default();
-    params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.distinguished_name = DistinguishedName::new();
     params
@@ -585,11 +593,7 @@ impl ManagedState {
     }
 
     pub(super) fn open(p: &ManagedTls, context: &Context) -> Result<(Self, Compiled)> {
-        let mut store = Store::open(
-            std::path::Path::new(&p.store),
-            p.pem_limits.max_encoded_bytes,
-            context,
-        )?;
+        let mut store = Store::open(Path::new(&p.store), p.pem_limits.max_encoded_bytes, context)?;
         let mut buffer = record_buffer(p.pem_limits)?;
         let authority_record =
             match store.read_into(Purpose::Authority, false, &mut buffer, context)? {
@@ -764,8 +768,8 @@ impl ManagedState {
 
 pub(super) fn provided(p: &ProvidedTls, context: &Context) -> Result<Compiled> {
     let mut cert = record_buffer(p.pem_limits)?;
-    let certificate = super::store::read_original(
-        std::path::Path::new(&p.certificate),
+    let certificate = tls_store::read_original(
+        Path::new(&p.certificate),
         false,
         &mut cert,
         p.pem_limits.max_encoded_bytes,
@@ -791,8 +795,8 @@ pub(super) fn provided(p: &ProvidedTls, context: &Context) -> Result<Compiled> {
     };
     drop(cert);
     let mut original = record_buffer(p.pem_limits)?;
-    let input = super::store::read_original(
-        std::path::Path::new(&p.private_key),
+    let input = tls_store::read_original(
+        Path::new(&p.private_key),
         true,
         &mut original,
         p.pem_limits.max_encoded_bytes,

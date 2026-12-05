@@ -25,24 +25,6 @@ pub struct DevicePageQuery {
     pub sort: SortParams,
 }
 
-/// Device information used for read-only responses
-#[derive(Debug, Serialize, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceInfo {
-    /// Device id
-    pub id: i32,
-    /// Channel id
-    pub channel_id: i32,
-    /// Device name
-    pub device_name: String,
-    /// Device type
-    pub device_type: String,
-    /// Device status
-    pub status: Status,
-    /// Driver configuration payload
-    pub driver_config: Option<Json>,
-}
-
 /// Payload to create a new device
 #[derive(Clone, Debug, PartialEq, Deserialize, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]

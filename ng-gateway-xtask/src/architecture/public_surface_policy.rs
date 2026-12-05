@@ -1,11 +1,11 @@
 //! Apply storage and runtime ownership rules to compiled public surfaces.
 
 use super::{
-    dependency_graph,
     semantic_receipt::{Assembly, Receipt},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use crate::architecture::dependency_graph::Report as DependencyGraphReport;
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -101,9 +101,9 @@ impl Report {
     pub(super) fn read(
         root: &Path,
         workspace: &Workspace,
-        graph: &dependency_graph::Report,
+        graph: &DependencyGraphReport,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(semantic) = Receipt::<QueryResult>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -149,8 +149,8 @@ impl Report {
         role: Role,
         entry: &Path,
         surface: Surface,
-        graph: &dependency_graph::Report,
-    ) -> Result<()> {
+        graph: &DependencyGraphReport,
+    ) -> AnyhowResult<()> {
         ensure!(
             self.evaluated_modules.insert(EvaluatedModule {
                 package: role.package(),
@@ -236,7 +236,7 @@ impl Report {
         .filter_map(|(rule, inspected)| inspected.then_some(rule))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for row in &self.findings {
             writeln!(
                 output,
@@ -255,7 +255,7 @@ impl Report {
 }
 
 impl Role {
-    fn of(package: &str) -> Result<Self> {
+    fn of(package: &str) -> AnyhowResult<Self> {
         match package {
             ERROR => Ok(Self::Error),
             MODELS => Ok(Self::Models),
@@ -292,7 +292,7 @@ impl Role {
         slot: &str,
         definition: &Definition,
         entry: &Path,
-        graph: &'graph dependency_graph::Report,
+        graph: &'graph DependencyGraphReport,
     ) -> Option<(&'static str, &'graph str)> {
         let storage = graph.storage_owner(&definition.crate_root);
         match self {

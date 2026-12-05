@@ -6,10 +6,12 @@
 
 use super::{ByteBudget, ByteLease};
 use crate::allocation::Buffer;
+use oneshot::{Receiver, Sender};
 use std::{
     alloc::Layout,
     future::Future,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     pin::Pin,
     task::{ready, Context, Poll},
 };
@@ -59,13 +61,13 @@ impl<R> WorkOwner<R> {
 /// Only the real host join/refusal owner publishes this channel.
 #[must_use = "finish the host execution stage before publishing the native result"]
 pub struct BlockingCompletion {
-    sender: oneshot::Sender<io::Result<()>>,
+    sender: Sender<StdResult<()>>,
 }
 
 /// The sole receiver preserves the host publication barrier before reading data.
 pub struct BlockingResult<T> {
-    data: Option<oneshot::Receiver<Buffer<Option<io::Result<T>>>>>,
-    completion: oneshot::Receiver<io::Result<()>>,
+    data: Option<Receiver<Buffer<Option<StdResult<T>>>>>,
+    completion: Receiver<StdResult<()>>,
     host_completed: bool,
     finished: bool,
 }
@@ -79,8 +81,8 @@ trait Job: Send {
 /// The concrete callback and its preallocated result slot retain their own original storage.
 struct ConcreteJob<F, T> {
     work: Option<F>,
-    data: Buffer<Option<io::Result<T>>>,
-    sender: Option<oneshot::Sender<Buffer<Option<io::Result<T>>>>>,
+    data: Buffer<Option<StdResult<T>>>,
+    sender: Option<Sender<Buffer<Option<StdResult<T>>>>>,
 }
 
 impl BlockingWork {
@@ -88,21 +90,21 @@ impl BlockingWork {
     pub fn new<F, T>(
         budget: &ByteBudget,
         make: impl FnOnce() -> F,
-    ) -> io::Result<(Self, BlockingResult<T>)>
+    ) -> StdResult<(Self, BlockingResult<T>)>
     where
-        F: FnOnce() -> io::Result<T> + Send + 'static,
+        F: FnOnce() -> StdResult<T> + Send + 'static,
         T: Send + 'static,
     {
         let bytes = Layout::new::<[ConcreteJob<F, T>; 1]>().size();
-        let credit = budget.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
+        let credit = budget.reserve(bytes).ok_or(StdErrorKind::OutOfMemory)?;
         // A one-element boxed array allows safe fallible concrete allocation
         // and trait erasure without unsafe code or an infallible Box::new.
         let mut storage = Vec::new();
         storage
             .try_reserve_exact(1)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if storage.capacity() != 1 {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let result_slot = Buffer::try_new(budget, 1, |_| None)?;
         let (sender, data) = oneshot::channel();
@@ -115,7 +117,7 @@ impl BlockingWork {
         let job: Box<[ConcreteJob<F, T>; 1]> = storage
             .into_boxed_slice()
             .try_into()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
+            .map_err(|_| StdErrorKind::InvalidData)?;
         Ok((
             Self {
                 job: BlockingJob {
@@ -165,7 +167,7 @@ impl BlockingJob {
 
 impl<F, T> Job for [ConcreteJob<F, T>; 1]
 where
-    F: FnOnce() -> io::Result<T> + Send + 'static,
+    F: FnOnce() -> StdResult<T> + Send + 'static,
     T: Send + 'static,
 {
     fn run(&mut self, cancel_if_unobserved: bool) {
@@ -184,7 +186,7 @@ where
         };
         *slot = Some(work());
         // Failed delivery destroys actual data before Buffer returns its original credit.
-        drop(sender.send(std::mem::take(&mut job.data)));
+        drop(sender.send(mem::take(&mut job.data)));
     }
 }
 
@@ -195,24 +197,24 @@ impl BlockingCompletion {
     }
 
     /// Return exact backend refusal after callback retirement and stage release.
-    pub fn reject(self, error: io::Error) {
+    pub fn reject(self, error: IoError) {
         drop(self.sender.send(Err(error)));
     }
 }
 
 impl<T> Future for BlockingResult<T> {
-    type Output = io::Result<T>;
+    type Output = StdResult<T>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.finished {
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            return Poll::Ready(Err(StdErrorKind::ConnectionAborted.into()));
         }
         if !this.host_completed {
             let failure = match ready!(Pin::new(&mut this.completion).poll(context)) {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(error),
-                Err(_) => Some(io::ErrorKind::ConnectionAborted.into()),
+                Err(_) => Some(StdErrorKind::ConnectionAborted.into()),
             };
             if let Some(error) = failure {
                 this.finished = true;
@@ -224,7 +226,7 @@ impl<T> Future for BlockingResult<T> {
         }
         let Some(data) = this.data.as_mut() else {
             this.finished = true;
-            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            return Poll::Ready(Err(StdErrorKind::ConnectionAborted.into()));
         };
         let result = ready!(Pin::new(data).poll(context));
         this.finished = true;
@@ -233,8 +235,8 @@ impl<T> Future for BlockingResult<T> {
             Ok(mut slot) => slot
                 .first_mut()
                 .and_then(Option::take)
-                .unwrap_or_else(|| Err(io::ErrorKind::ConnectionAborted.into())),
-            Err(_) => Err(io::ErrorKind::ConnectionAborted.into()),
+                .unwrap_or_else(|| Err(StdErrorKind::ConnectionAborted.into())),
+            Err(_) => Err(StdErrorKind::ConnectionAborted.into()),
         })
     }
 }
@@ -244,16 +246,19 @@ mod tests {
     use super::*;
     use std::{
         cell::Cell,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+        mem, panic as std_panic,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
         task::Waker,
+        thread,
     };
 
     /// Cancellation policy must not turn accepted initialization into skipped work.
     #[test]
-    fn accepted_work_runs_after_observer_departure_and_retires_original_result() -> io::Result<()> {
+    fn accepted_work_runs_after_observer_departure_and_retires_original_result() -> StdResult<()> {
         struct ResultData {
             payload: [u8; 2048],
             original: ByteBudget,
@@ -262,7 +267,7 @@ mod tests {
         impl Drop for ResultData {
             fn drop(&mut self) {
                 assert_eq!(self.payload[0], 19);
-                assert!(self.original.used_bytes() >= std::mem::size_of::<Self>());
+                assert!(self.original.used_bytes() >= mem::size_of::<Self>());
                 self.dropped.store(true, Ordering::Release);
             }
         }
@@ -317,7 +322,7 @@ mod tests {
 
     #[test]
     fn actual_work_owner_retires_callback_before_stage_on_refusal_completion_and_panic(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         for mode in 0..3 {
             let root = ByteBudget::control_bytes()?;
             let budget = ByteBudget::try_new(root + 65536)?;
@@ -336,9 +341,9 @@ mod tests {
             if mode == 0 {
                 drop(owner);
                 assert_eq!(order.load(Ordering::Acquire), 2);
-                completed.reject(io::ErrorKind::WouldBlock.into());
+                completed.reject(StdErrorKind::WouldBlock.into());
                 assert!(
-                    matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::WouldBlock)
+                    matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == StdErrorKind::WouldBlock)
                 );
             } else if mode == 1 {
                 let stage = owner.run();
@@ -352,12 +357,12 @@ mod tests {
                 ));
             } else {
                 assert!(
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.run())).is_err()
+                    std_panic::catch_unwind(std_panic::AssertUnwindSafe(|| owner.run())).is_err()
                 );
                 assert_eq!(order.load(Ordering::Acquire), 2);
-                completed.reject(io::ErrorKind::Other.into());
+                completed.reject(StdErrorKind::Other.into());
                 assert!(
-                    matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Other)
+                    matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == StdErrorKind::Other)
                 );
             }
             drop(result);
@@ -369,7 +374,7 @@ mod tests {
 
     /// Refusal precedes factory invocation and the same byte domain admits the healthy retry.
     #[test]
-    fn work_refusal_precedes_factory_and_original_domain_recovers() -> io::Result<()> {
+    fn work_refusal_precedes_factory_and_original_domain_recovers() -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -377,13 +382,13 @@ mod tests {
         };
         let full = budget
             .reserve(budget.limit() - budget.used_bytes())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let called = Cell::new(false);
         let rejected = BlockingWork::new(&budget, || {
             called.set(true);
             || Ok(17_u64)
         });
-        assert!(matches!(rejected, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        assert!(matches!(rejected, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
         assert!(!called.get());
         drop(full);
         let (work, mut result) = BlockingWork::new(&budget, || || Ok(17_u64))?;
@@ -412,7 +417,7 @@ mod tests {
 
     /// A large inline result must be admitted even when callback backing alone fits.
     #[test]
-    fn inline_result_slot_refuses_before_factory_and_recovers_in_original_domain() -> io::Result<()>
+    fn inline_result_slot_refuses_before_factory_and_recovers_in_original_domain() -> StdResult<()>
     {
         let root = ByteBudget::control_bytes()?;
         let budget = ByteBudget::try_new(root + 4096)?;
@@ -421,7 +426,7 @@ mod tests {
             called.set(true);
             || Ok([7_u8; 8192])
         });
-        assert!(matches!(rejected, Err(error) if error.kind()==io::ErrorKind::OutOfMemory));
+        assert!(matches!(rejected, Err(error) if error.kind()==StdErrorKind::OutOfMemory));
         assert!(!called.get());
         assert_eq!(budget.used_bytes(), root);
         let (work, mut result) = BlockingWork::new(&budget, || || Ok([3_u8; 256]))?;
@@ -429,7 +434,7 @@ mod tests {
         job.run();
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut result).poll(&mut context).is_pending());
-        assert!(budget.used_bytes() >= root + std::mem::size_of::<Option<io::Result<[u8; 256]>>>());
+        assert!(budget.used_bytes() >= root + mem::size_of::<Option<StdResult<[u8; 256]>>>());
         completion.finish();
         assert!(
             matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Ok(value)) if value==[3;256])
@@ -440,7 +445,7 @@ mod tests {
 
     /// A receiver leaving a queued task does not release its callback storage or execute it.
     #[test]
-    fn abandoned_queued_callback_keeps_credit_until_actual_retirement() -> io::Result<()> {
+    fn abandoned_queued_callback_keeps_credit_until_actual_retirement() -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -470,7 +475,7 @@ mod tests {
     /// A result cannot escape before the original host publishes its retired execution stage.
     #[test]
     fn retired_callback_waits_for_host_stage_publication_and_dropped_completion_fails_closed(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -496,7 +501,7 @@ mod tests {
         job.run();
         drop(completed);
         assert!(
-            matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted)
+            matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == StdErrorKind::ConnectionAborted)
         );
         drop(result);
         assert_eq!(
@@ -523,7 +528,7 @@ mod tests {
 
     /// Uncollected results retain actual result/control storage through their last owner.
     #[test]
-    fn uncollected_native_result_drops_before_its_original_layout_credit() -> io::Result<()> {
+    fn uncollected_native_result_drops_before_its_original_layout_credit() -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -561,18 +566,18 @@ mod tests {
 
     /// A real worker panic closes its receiver and does not strand original storage credit.
     #[test]
-    fn worker_panic_closes_the_result_and_retires_actual_callback_storage() -> io::Result<()> {
+    fn worker_panic_closes_the_result_and_retires_actual_callback_storage() -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
                 .expect("test budget admission")
         };
         let (work, mut result) = BlockingWork::new(&budget, || {
-            || -> io::Result<()> { panic!("native work fixture panic") }
+            || -> StdResult<()> { panic!("native work fixture panic") }
         })?;
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut result).poll(&mut context).is_pending());
-        assert!(std::thread::spawn(move || {
+        assert!(thread::spawn(move || {
             let (job, completed): (BlockingJob, BlockingCompletion) = work.into();
             job.run();
             completed.finish();
@@ -580,7 +585,7 @@ mod tests {
         .join()
         .is_err());
         assert!(
-            matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted)
+            matches!(Pin::new(&mut result).poll(&mut context), Poll::Ready(Err(error)) if error.kind() == StdErrorKind::ConnectionAborted)
         );
         drop(result);
         assert_eq!(
@@ -591,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_backend_retires_callback_before_exact_error_publication() -> io::Result<()> {
+    fn refused_backend_retires_callback_before_exact_error_publication() -> StdResult<()> {
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -609,9 +614,9 @@ mod tests {
         drop(job);
         let mut context = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut result).poll(&mut context).is_pending());
-        completed.reject(io::ErrorKind::OutOfMemory.into());
+        completed.reject(StdErrorKind::OutOfMemory.into());
         assert!(matches!(Pin::new(&mut result).poll(&mut context),
-            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::OutOfMemory));
+            Poll::Ready(Err(error)) if error.kind() == StdErrorKind::OutOfMemory));
         assert!(!called.load(Ordering::Acquire));
         drop(result);
         assert_eq!(

@@ -1,12 +1,13 @@
 //! Durable control identity, dispatch phases and protocol-evidence states.
 
+use crate::authentication::ControlRegistrationSession;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::control::{
     binding::{ControlBinding, PhysicalAuthorityId},
     phase::ControlSendPhase,
     state::ControlOperationState,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -26,7 +27,7 @@ pub struct ControlCapacity {
 /// Authenticated, resolved input. Only client identity fields determine idempotency.
 #[derive(Debug, Clone)]
 pub struct ControlRegistration {
-    pub session: Option<crate::authentication::ControlRegistrationSession>,
+    pub session: Option<ControlRegistrationSession>,
     pub operation_id: Uuid,
     pub principal: String,
     pub scope: String,
@@ -134,16 +135,16 @@ pub struct ControlCancellation {
 struct DecimalRevision<'a>(&'a u64);
 
 impl Serialize for DecimalRevision<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self.0)
     }
 }
 
-fn decimal_revision<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+fn decimal_revision<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
     DecimalRevision(value).serialize(serializer)
 }
 
-fn optional_decimal_revision<S: serde::Serializer>(
+fn optional_decimal_revision<S: Serializer>(
     value: &Option<u64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {

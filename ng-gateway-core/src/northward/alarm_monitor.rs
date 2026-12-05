@@ -30,7 +30,12 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::Mutex, task::JoinHandle, time::MissedTickBehavior};
+use tokio::{
+    runtime::Handle,
+    sync::Mutex,
+    task::{self as tokio_task, JoinHandle},
+    time::{self, MissedTickBehavior},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn, Instrument};
 use uuid::Uuid;
@@ -134,7 +139,7 @@ impl ExtensionStoreSourceProbe {
         let previous = self.previous.take();
         // The single sampler awaits this native work before it can start another
         // read or retire. The actual file and parse backing drop before credit.
-        let next = tokio::task::spawn_blocking(move || {
+        let next = tokio_task::spawn_blocking(move || {
             let _credit = credit;
             ExtensionStorePolicyObservation::sample(&settings, previous)
         })
@@ -286,7 +291,7 @@ async fn sample(
     mut source: ExtensionStoreSourceProbe,
     metrics: Arc<NGMetricsHub>,
 ) {
-    let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
+    let mut tick = time::interval(SAMPLE_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_extension: Option<(Instant, QuotaAlarmPriorSample)> = None;
     let mut last_management: Option<(Instant, QuotaAlarmPriorSample)> = None;
@@ -329,27 +334,29 @@ async fn sample(
             .management
             .get()
             .and_then(|source| source.sample_quota_management());
+        let extension_at = facts.sampled_at;
+        let extension_prior = QuotaAlarmPriorSample::from(&facts);
+        let management_prior = management_facts
+            .as_ref()
+            .filter(|sample| sample.ingress.accepting)
+            .map(QuotaAlarmPriorSample::from);
+        let sampled_management_at = management_facts
+            .as_ref()
+            .map(|sample| sample.ingress.sampled_at);
         match alarms
             .observe(
-                &facts,
+                facts,
                 recent_prior(last_extension),
                 source_policy,
-                management_facts
-                    .as_ref()
-                    .map(|sample| (sample, recent_prior(last_management))),
+                management_facts.map(|sample| (sample, recent_prior(last_management))),
             )
             .await
         {
             Ok(observation) => {
-                last_extension = Some((sampled_at, QuotaAlarmPriorSample::from(&facts)));
-                last_management = management_facts
-                    .as_ref()
-                    .filter(|sample| sample.ingress.accepting)
-                    .map(|sample| (sampled_at, QuotaAlarmPriorSample::from(sample)));
-                let durable_management_at = management_facts
-                    .as_ref()
-                    .filter(|_| observation.management_current)
-                    .map(|sample| sample.ingress.sampled_at);
+                last_extension = Some((sampled_at, extension_prior));
+                last_management = management_prior.map(|sample| (sampled_at, sample));
+                let durable_management_at =
+                    sampled_management_at.filter(|_| observation.management_current);
                 if let Some(at) = durable_management_at {
                     metrics.record_management_alarm(
                         at.timestamp(),
@@ -357,7 +364,7 @@ async fn sample(
                     );
                 }
                 metrics.record_quota_alarm_observation(
-                    facts.sampled_at.timestamp(),
+                    extension_at.timestamp(),
                     source_policy.is_some(),
                     observation.extension_history_saturated,
                     sampled_at,
@@ -365,7 +372,7 @@ async fn sample(
                 );
                 {
                     let mut state = health.lock();
-                    state.extension_last_success = Some((sampled_at, facts.sampled_at));
+                    state.extension_last_success = Some((sampled_at, extension_at));
                     if let Some(at) = durable_management_at {
                         state.management_last_success = Some((sampled_at, at));
                     }

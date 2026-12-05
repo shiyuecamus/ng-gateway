@@ -5,14 +5,28 @@ use super::{
     fixture::{Fixture, TestResult},
     *,
 };
-use ng_gateway_domain::{error::NGError, ports::control_binding::ControlBindingReader};
-use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
+use crate::{
+    control_authority::{self, SqliteControlBindings},
+    writer::SqliteWriter,
+};
+use ng_gateway_domain::{
+    error::NGError,
+    ports::control_binding::ControlBindingReader,
+    web::input::{RequestInput, RequestOrigin},
+};
+use ng_gateway_runtime::{
+    admission::{output::Output, ByteBudget},
+    allocation::Buffer,
+};
 use serde::Serialize;
-use std::io;
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    time::Instant,
+};
 use uuid::Uuid;
 
 /// Create the actual original-domain receiving capability for this test caller.
-fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -24,11 +38,11 @@ fn quoted(value: &str) -> String {
 }
 
 /// Occupy the actual byte domain rather than mocking an admission result.
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let free = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, free, |_| 0)
 }
 
@@ -61,7 +75,7 @@ fn equivalent<T: Serialize>(
             assert_eq!(category(&actual), category(&expected));
             assert_eq!(actual.to_string(), expected.to_string());
         }
-        _ => return Err(io::Error::other("authority/route read differs from original").into()),
+        _ => return Err(IoError::other("authority/route read differs from original").into()),
     }
     Ok(())
 }
@@ -93,14 +107,14 @@ async fn projection(fixture: &Fixture, authority: bool) -> TestResult {
     let receipt = receiving(&original)?;
     let mut output = ByteLease::new(original.clone());
     if authority {
-        let expected = super::super::authority_from_row(fixture.row(true).await?);
+        let expected = control_authority::authority_from_row(fixture.row(true).await?);
         let row = fixture.row(true).await?;
         equivalent(
             expected,
             Receiving::new(&mut output, &receipt).authority(&row),
         )?;
     } else {
-        let expected = super::super::route_from_row(fixture.row(false).await?);
+        let expected = control_authority::route_from_row(fixture.row(false).await?);
         let row = fixture.row(false).await?;
         equivalent(expected, Receiving::new(&mut output, &receipt).route(&row))?;
     }
@@ -227,10 +241,10 @@ async fn nullable_missing_columns_keep_native_option_and_required_columns_still_
         fixture.route(&[], omitted).await?;
         let expected = ControlAuthorityRepository::get_route(&fixture.db, 2)
             .await?
-            .ok_or_else(|| io::Error::other("native route absent"))?;
+            .ok_or_else(|| IoError::other("native route absent"))?;
         let value = ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt)
             .await?
-            .ok_or_else(|| io::Error::other("received route absent"))?;
+            .ok_or_else(|| IoError::other("received route absent"))?;
         assert_eq!(
             serde_json::to_value(&*value)?,
             serde_json::to_value(&expected)?
@@ -323,7 +337,7 @@ async fn row_and_receiving_refusals_recover_and_complete_result_survives_pool_an
     let error = ControlAuthorityRepository::read_route(&fixture.db, 2, &failed_receipt)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("late date error unexpectedly accepted"))?;
+        .ok_or_else(|| IoError::other("late date error unexpectedly accepted"))?;
     assert_eq!(category(&error), "query");
     assert!(failed_receipt.bytes() < 64 * 1024);
     drop(error);
@@ -339,7 +353,7 @@ async fn row_and_receiving_refusals_recover_and_complete_result_survives_pool_an
         .await?;
     let result = ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt)
         .await?
-        .ok_or_else(|| io::Error::other("route absent after recovery"))?;
+        .ok_or_else(|| IoError::other("route absent after recovery"))?;
     assert!(result.retained().bytes() >= 128 * 1024);
     assert_eq!(receipt.bytes(), 0);
     fixture.close().await?;
@@ -377,11 +391,11 @@ async fn native_active_enum_diagnostic_is_admitted_and_last_error_alias_keeps_it
     let expected = ControlAuthorityRepository::get(&fixture.db, Fixture::id()?)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("native state unexpectedly accepted"))?;
+        .ok_or_else(|| IoError::other("native state unexpectedly accepted"))?;
     let error = ControlAuthorityRepository::read_authority(&fixture.db, Fixture::id()?, &receipt)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("received state unexpectedly accepted"))?;
+        .ok_or_else(|| IoError::other("received state unexpectedly accepted"))?;
     assert_eq!(category(&error), "type");
     assert_eq!(error.to_string(), expected.to_string());
     assert!(receipt.bytes() >= 8192 * 3);
@@ -402,28 +416,28 @@ async fn native_active_enum_diagnostic_is_admitted_and_last_error_alias_keeps_it
 #[derive(Debug)]
 struct BindingReadOrigin {
     original: ByteBudget,
-    arrived: std::time::Instant,
+    arrived: Instant,
 }
 
-impl ng_gateway_domain::web::input::RequestOrigin for BindingReadOrigin {
+impl RequestOrigin for BindingReadOrigin {
     fn allocation_budget(&self) -> &ByteBudget {
         &self.original
     }
 
-    fn received_at(&self) -> std::time::Instant {
+    fn received_at(&self) -> Instant {
         self.arrived
     }
 
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn deadline(&self) -> Option<Instant> {
         None
     }
 
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         Ok(())
     }
 
-    fn output_owner(&self) -> io::Result<ng_gateway_runtime::admission::output::Output> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
     }
 }
 
@@ -431,17 +445,15 @@ impl ng_gateway_domain::web::input::RequestOrigin for BindingReadOrigin {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installed_binding_reads_recover() -> TestResult {
     let fixture = Fixture::new().await?;
-    let reader = super::super::SqliteControlBindings::new(fixture.db.clone());
+    let reader = SqliteControlBindings::new(fixture.db.clone(), SqliteWriter::read_only());
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let baseline = original.used_bytes();
     let source = Shared::try_new(&original, || BindingReadOrigin {
         original: original.clone(),
-        arrived: std::time::Instant::now(),
+        arrived: Instant::now(),
     })?
-    .map(|origin| origin as &dyn ng_gateway_domain::web::input::RequestOrigin);
-    let request = ng_gateway_domain::web::input::RequestInput::new(source, || {
-        Ok(((), ByteLease::new(original.clone())))
-    })?;
+    .map(|origin| origin as &dyn RequestOrigin);
+    let request = RequestInput::new(source, || Ok(((), ByteLease::new(original.clone()))))?;
     let retention = request.into_parts().retention;
     let id = Fixture::id()?;
 

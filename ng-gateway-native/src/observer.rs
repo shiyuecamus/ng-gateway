@@ -13,9 +13,10 @@ use ng_gateway_sdk::{
     },
     supervision::observer::Observer,
 };
+use serde_json::Error as JsonError;
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     panic::{catch_unwind, AssertUnwindSafe},
     slice,
     sync::Arc,
@@ -33,7 +34,7 @@ pub struct ObserverProvider {
 
 impl ObserverProvider {
     /// Retain the actual app or channel callback without changing its scope.
-    pub fn new(original: &ByteBudget, owner: Arc<dyn Observer>) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget, owner: Arc<dyn Observer>) -> StdResult<Self> {
         let endpoint = Endpoint::new(original, || Installed {
             original: original.clone(),
             owner,
@@ -91,7 +92,7 @@ unsafe extern "C" fn report(context: *mut c_void, kind: u32, bytes: NgByteSlice)
         NG_OBSERVER_BACKOFF => {
             let BackoffReport { delay, budget } = serde_json::from_slice(data)?;
             installed.owner.on_backoff(delay, &budget);
-            Ok::<_, serde_json::Error>(())
+            Ok::<_, JsonError>(())
         }
         _ => unreachable!("validated supervision report kind"),
     }));

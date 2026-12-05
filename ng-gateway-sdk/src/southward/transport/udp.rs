@@ -1,5 +1,5 @@
 use super::SouthwardTransportMeter;
-use std::{io::Result as IoResult, net::SocketAddr, sync::Arc};
+use std::{io::Result as StdResult, net::SocketAddr, sync::Arc};
 use tokio::net::UdpSocket;
 
 /// A thin wrapper around `tokio::net::UdpSocket` that meters `send_to`/`recv_from` bytes.
@@ -9,12 +9,12 @@ use tokio::net::UdpSocket;
 /// - This wrapper does not attempt to interpret protocol payload boundaries.
 #[derive(Debug)]
 pub struct MeteredUdpSocket {
-    inner: tokio::net::UdpSocket,
+    inner: UdpSocket,
     meter: Arc<dyn SouthwardTransportMeter>,
 }
 
 impl MeteredUdpSocket {
-    pub fn new(inner: tokio::net::UdpSocket, meter: Arc<dyn SouthwardTransportMeter>) -> Self {
+    pub fn new(inner: UdpSocket, meter: Arc<dyn SouthwardTransportMeter>) -> Self {
         Self { inner, meter }
     }
 
@@ -22,7 +22,7 @@ impl MeteredUdpSocket {
         self.inner
     }
 
-    pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> IoResult<usize> {
+    pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> StdResult<usize> {
         let n = self.inner.send_to(buf, target).await?;
         if n > 0 {
             self.meter.add_bytes_out(n as u64);
@@ -30,7 +30,7 @@ impl MeteredUdpSocket {
         Ok(n)
     }
 
-    pub async fn recv_from(&self, buf: &mut [u8]) -> IoResult<(usize, SocketAddr)> {
+    pub async fn recv_from(&self, buf: &mut [u8]) -> StdResult<(usize, SocketAddr)> {
         let (n, addr) = self.inner.recv_from(buf).await?;
         if n > 0 {
             self.meter.add_bytes_in(n as u64);

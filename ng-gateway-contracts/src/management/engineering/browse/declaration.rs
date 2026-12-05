@@ -1,6 +1,10 @@
 //! Native declaration descriptions shared by browse and comparison.
 
+#[cfg(test)]
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::Serialize;
+#[cfg(test)]
+use std::borrow::Cow;
 
 /// One compact outer-to-inner axis of a native array declaration.
 #[derive(Serialize)]
@@ -194,12 +198,12 @@ pub(in crate::management::engineering) struct AlternateSchema<'a>(
 );
 
 #[cfg(test)]
-impl schemars::JsonSchema for AlternateSchema<'_> {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for AlternateSchema<'_> {
+    fn schema_name() -> Cow<'static, str> {
         "NativeAlternateAccess".into()
     }
 
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         AlternateAccessView::<Vec<AccessEntryView<'_, Self>>>::json_schema(generator)
     }
 }

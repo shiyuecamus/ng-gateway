@@ -1,4 +1,6 @@
 use super::*;
+use ng_gateway_test_support::sqlite;
+use serde_json::Value;
 
 async fn unknown(
     store: &SqliteControlOperations,
@@ -7,7 +9,11 @@ async fn unknown(
 ) -> Result<Uuid, Box<dyn Error>> {
     let id = operation(
         store
-            .register(&request(key, key), &limits(), receiving)
+            .register(
+                sqlite::control_registration(&request(key, key), receiving)?,
+                &limits(),
+                receiving,
+            )
             .await?,
     )
     .operation_id;
@@ -143,11 +149,18 @@ async fn completion_uses_pre_reserved_bytes_when_new_admission_is_full_and_reado
     full.max_bytes = bytes as u64;
     assert!(matches!(
         store
-            .register(&request("no-room", "independent-target"), &full, &receiving)
+            .register(
+                sqlite::control_registration(
+                    &request("no-room", "independent-target"),
+                    &receiving
+                )?,
+                &full,
+                &receiving
+            )
             .await,
         Err(ControlError::CapacityExhausted)
     ));
-    execute(&db, "PRAGMA query_only=ON").await?;
+    execute(&fixture.writer_for_faults, "PRAGMA query_only=ON").await?;
     assert!(matches!(
         store
             .record_completion_evidence(id, json!({"done":true}), &receiving)
@@ -157,7 +170,7 @@ async fn completion_uses_pre_reserved_bytes_when_new_admission_is_full_and_reado
     let unchanged = observed_operation(&db, id).await?.ok_or("operation")?;
     assert_eq!(unchanged.event_count, 3);
     assert!(unchanged.completion_fingerprint.is_none());
-    execute(&db, "PRAGMA query_only=OFF").await?;
+    execute(&fixture.writer_for_faults, "PRAGMA query_only=OFF").await?;
     store
         .record_completion_evidence(id, json!({"done":true}), &receiving)
         .await?;
@@ -194,7 +207,7 @@ async fn completion_cannot_change_state_or_be_forged_by_a_general_transition(
         .await
         .is_err());
     assert!(store
-        .record_completion_evidence(id, serde_json::Value::Null, &receiving)
+        .record_completion_evidence(id, Value::Null, &receiving)
         .await
         .is_err());
     let digest = "a".repeat(64);
@@ -217,10 +230,15 @@ async fn restart_keeps_one_finite_completion_reservation_without_manufacturing_e
     let store = fixture.installed.control_operations();
     let id = operation(
         store
-            .register(&request("never-completed", "idle"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("never-completed", "idle"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     )
     .operation_id;
+    fixture.installed.close().await?;
     let installed =
         InstalledSqlite::open_at(&fixture.directory().path().join("control.db")).await?;
     let recovery = installed.control_recovery();
@@ -264,10 +282,9 @@ async fn concurrent_different_completions_have_one_owner_and_preserve_unknown(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
     let receiving = fixture.receiving.clone();
-    let directory = fixture.directory();
     let db = fixture.connection();
     let store = fixture.installed.control_operations();
-    let other = second_installation(&directory.path().join("control.db")).await?;
+    let other = &fixture.installed;
     let other_store = other.control_operations();
     let id = unknown(&store, "concurrent-completion", &receiving).await?;
     let (first, second) = tokio::join!(

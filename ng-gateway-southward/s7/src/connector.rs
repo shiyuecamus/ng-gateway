@@ -51,8 +51,6 @@ impl S7Connector {
         };
 
         let config = Arc::new(ConnectionConfig {
-            #[cfg(test)]
-            socket_addr: self.socket_addr()?,
             tsap_src: src,
             tsap_dst: dst,
             preferred_pdu_size: self.channel.config.preferred_pdu_size,

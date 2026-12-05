@@ -4,16 +4,17 @@
 //! It MUST keep `submit_delivery()` CPU-only and non-blocking: all Kafka I/O is offloaded
 //! to the session publisher task via a bounded queue.
 
-#[cfg(feature = "phase01-observation")]
+use mapping_observer::Sample;
 mod mapping_observer;
 
 use super::config::{EventUplink, KafkaPluginConfig};
 use async_trait::async_trait;
-#[cfg(feature = "phase01-observation")]
-use ng_gateway_northward_codec::payload::UplinkPayloadConfig;
 use ng_gateway_northward_codec::{
     mapping::control::MappingControl,
-    payload::{build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind},
+    payload::{
+        build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
+    },
+    template::RoutingError,
 };
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{
@@ -22,8 +23,8 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle, NorthwardData},
 };
-use std::{collections::HashMap, io, sync::Arc, time::Instant};
-use tokio::sync::mpsc;
+use std::{collections::HashMap, io::ErrorKind as StdErrorKind, sync::Arc, time::Instant};
+use tokio::sync::mpsc::{error::TrySendError, Sender};
 
 /// Internal outbound message representation (produced on hot path).
 #[derive(Debug)]
@@ -80,7 +81,7 @@ impl OutboundMessage {
             .saturating_add(64);
         let native = record.saturating_add(wire.saturating_mul(2));
         let refused = || NorthwardError::MemoryAdmission {
-            kind: io::ErrorKind::OutOfMemory,
+            kind: StdErrorKind::OutOfMemory,
         };
         let mut lease = original
             .reserve(queued.saturating_add(native))
@@ -103,7 +104,7 @@ pub struct KafkaHandle {
     app_name: Arc<str>,
     plugin_type: Arc<str>,
     runtime: Arc<dyn NorthwardRuntimeApi>,
-    outbound_tx: mpsc::Sender<OutboundPublish>,
+    outbound_tx: Sender<OutboundPublish>,
     original: ByteBudget,
     /// Original attempt authority; no replacement token is minted.
     cancellation: Cancellation,
@@ -116,7 +117,7 @@ impl KafkaHandle {
         app_id: i32,
         app_name: String,
         runtime: Arc<dyn NorthwardRuntimeApi>,
-        outbound_tx: mpsc::Sender<OutboundPublish>,
+        outbound_tx: Sender<OutboundPublish>,
         cancellation: Cancellation,
         original: ByteBudget,
     ) -> Self {
@@ -169,7 +170,7 @@ impl NorthwardHandle for KafkaHandle {
             deadline,
             max_payload_bytes,
         } = request;
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
                 operation: "delivery admission".into(),
@@ -188,8 +189,8 @@ impl NorthwardHandle for KafkaHandle {
             .outbound_tx
             .try_reserve()
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => NorthwardError::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => NorthwardError::NotConnected,
+                TrySendError::Full(_) => NorthwardError::QueueFull,
+                TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
 
         let Some(ctx) = build_context(
@@ -208,11 +209,9 @@ impl NorthwardHandle for KafkaHandle {
         let topic = ctx
             .render_stream_routing(mapping.topic.as_str(), 249)
             .map_err(|error| match error {
-                ng_gateway_northward_codec::template::RoutingError::Limit { .. } => {
-                    NorthwardError::ConfigurationError {
-                        message: "Kafka rendered topic exceeds 249 bytes".into(),
-                    }
-                }
+                RoutingError::Limit { .. } => NorthwardError::ConfigurationError {
+                    message: "Kafka rendered topic exceeds 249 bytes".into(),
+                },
                 error => NorthwardError::from(error),
             })?;
         let key_rendered = ctx
@@ -245,15 +244,10 @@ impl NorthwardHandle for KafkaHandle {
                 .saturating_sub(routing_bytes)
                 .saturating_sub(property_bytes),
         );
-        #[cfg(feature = "phase01-observation")]
-        let observation = matches!(&mapping.payload, UplinkPayloadConfig::MappedJson { .. })
-            .then(|| {
-                mapping_observer::Sample::begin(self.app_id, &topic, ctx.ts.timestamp_millis())
-            })
-            .transpose()
-            .map_err(|error| NorthwardError::RuntimeError {
-                reason: format!("Unable to begin mapping observation: {error}"),
-            })?;
+        let observation = Sample::begin(|| {
+            matches!(&mapping.payload, UplinkPayloadConfig::MappedJson { .. })
+                .then(|| (self.app_id, topic.as_str(), ctx.ts.timestamp_millis()))
+        });
         let encoded = encode_uplink_payload(
             &mapping.payload,
             &ctx,
@@ -261,13 +255,8 @@ impl NorthwardHandle for KafkaHandle {
             &self.runtime,
             &mut payload,
         );
-        #[cfg(feature = "phase01-observation")]
         if let Some(observation) = observation {
-            observation
-                .finish(encoded.is_ok())
-                .map_err(|error| NorthwardError::RuntimeError {
-                    reason: format!("Unable to finish mapping observation: {error}"),
-                })?;
+            observation.finish(encoded.is_ok());
         }
         encoded.map_err(NorthwardError::from)?;
         let payload: Vec<u8> = payload.into();
@@ -278,7 +267,7 @@ impl NorthwardHandle for KafkaHandle {
         if self.cancellation.is_cancelled() || self.outbound_tx.is_closed() {
             return Err(NorthwardError::NotConnected);
         }
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
                 operation: "delivery admission".into(),

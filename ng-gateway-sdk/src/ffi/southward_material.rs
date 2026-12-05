@@ -20,6 +20,7 @@ use crate::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
     error::DriverError,
+    ffi::owned::Prepared as OwnedPrepared,
     southward::{
         preparation::{Context, Prepared},
         DriverFactory, RuntimeChannel,
@@ -37,7 +38,7 @@ enum MaterialWork {
     Prepare {
         admitted: usize,
         reservation: Shared<Retained>,
-        storage: owned::Prepared<Prepared>,
+        storage: OwnedPrepared<Prepared>,
     },
     Verify(Prepared),
 }
@@ -63,8 +64,7 @@ impl MaterialWork {
                 if admitted == 0 || quote != admitted {
                     return Err(NG_STATUS_RESOURCE_LIMIT);
                 }
-                let storage =
-                    owned::Prepared::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+                let storage = OwnedPrepared::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
                 // SAFETY: The host lends the actual pre-admitted retained material token.
                 let reservation = unsafe { Retained::open(request.admission) }?;
                 let reservation = Shared::try_new(original, || reservation)

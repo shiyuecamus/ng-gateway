@@ -6,18 +6,19 @@ use crate::{
     error::{NorthwardError, NorthwardResult},
     ffi::ingress::{NativeIngressReservation, NativeNorthwardIngress},
 };
+use mpsc::{Permit, Sender};
 
 use tokio::sync::mpsc;
 
 /// One application's local queue or retained native ingress.
 #[derive(Clone)]
 pub enum NorthwardEventSender {
-    Local(mpsc::Sender<NorthwardIngress>),
+    Local(Sender<NorthwardIngress>),
     Native(Shared<NativeNorthwardIngress>),
 }
 
-impl From<mpsc::Sender<NorthwardIngress>> for NorthwardEventSender {
-    fn from(sender: mpsc::Sender<NorthwardIngress>) -> Self {
+impl From<Sender<NorthwardIngress>> for NorthwardEventSender {
+    fn from(sender: Sender<NorthwardIngress>) -> Self {
         Self::Local(sender)
     }
 }
@@ -64,7 +65,7 @@ impl NorthwardEventSender {
 
 /// One exclusive slot in the originating application's queue.
 pub enum NorthwardEventPermit<'sender> {
-    Local(mpsc::Permit<'sender, NorthwardIngress>),
+    Local(Permit<'sender, NorthwardIngress>),
     Native(NativeIngressReservation<'sender>),
 }
 

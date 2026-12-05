@@ -15,6 +15,8 @@ global:
 
 # Gateway service configuration
 gateway:
+  # First provision a new data PVC with the one-shot installation Job.
+  initializeEmpty: false
   enabled: true
   # Runtime-editable settings env injection.
   #
@@ -83,7 +85,7 @@ gateway:
   livenessProbe:
     enabled: true
     httpGet:
-      path: /health
+      path: /health/live
       port: http
     initialDelaySeconds: 30
     periodSeconds: 10
@@ -93,7 +95,7 @@ gateway:
   readinessProbe:
     enabled: true
     httpGet:
-      path: /health
+      path: /health/ready
       port: http
     initialDelaySeconds: 10
     periodSeconds: 5
@@ -104,7 +106,7 @@ gateway:
   startupProbe:
     enabled: true
     httpGet:
-      path: /health
+      path: /health/ready
       port: http
     initialDelaySeconds: 0
     periodSeconds: 10
@@ -138,6 +140,17 @@ gateway:
       # Recommendation for this Helm chart:
       # - Keep it as "." because the gateway container image uses WORKDIR=/app.
       runtimeDir: "."
+      runtime:
+        workerThreads: 4
+        cpuThreads: 2
+        maxBlockingThreads: 8
+        pluginWorkerThreads: 1
+        pluginMaxBlockingThreads: 2
+        maxPluginRuntimes: 16
+        maxExecutorThreads: 68
+        managedBytes: 536870912
+        storageBytes: 67108864
+        supervisedTaskLimit: 32
 
 
       shutdownTimeoutMs: 60000
@@ -246,8 +259,9 @@ gateway:
       routerPrefix: "/api"
       host: "0.0.0.0"
       port: 5678
-      # 0 = use CPU count, >0 = exact number, <0 = CPU count / abs(workers)
-      workers: 0
+      # The blocking pool is local to each HTTP worker.
+      workers: 2
+      workerMaxBlockingThreads: 2
 
       # Explicit private identity owner; no pair writer or implicit CA replacement.
       tls:
@@ -328,13 +342,6 @@ gateway:
         issuer: "ng-gateway"
         audience: "ng-gateway-console"
 
-    # Cache configuration
-    cache:
-      # only moka is supported
-      type: "moka"
-      prefix: "ng-gateway"
-      delimiter: ":"
-
     # Database configuration
     db:
       sqlite:
@@ -347,9 +354,15 @@ gateway:
         # milliseconds
         maxLifetime: 5000
         # number of connections
-        maxConnections: 100
-        # auto create database file and directory if not exists
-        autoCreate: true
+        maxReadConnections: 4
+        writer:
+          maxCommands: 128
+          maxBytes: 33554432
+          maxWork: 262144
+          completionCommands: 16
+          completionBytes: 4194304
+          completionWork: 32768
+          recoveryBatch: 32
 
   # Additional environment variables from secrets (optional)
   envFromSecrets: []

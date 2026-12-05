@@ -1,6 +1,6 @@
 use ng_proto_iec61850::{
     error::ProtocolError,
-    goose::supervision::{Decision, Observation, Policy, Supervisor},
+    goose::supervision::{Decision, Observation, Policy, Reception, Supervisor},
 };
 
 fn observation(state_number: u32, sequence_number: u32) -> Observation {
@@ -25,7 +25,7 @@ fn only_accepted_progress_renews_the_explicit_profile_deadline() -> Result<(), P
     assert_eq!(
         source.observe(
             observation(1, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 100,
                 processed_at_ms: 100
             }
@@ -37,7 +37,7 @@ fn only_accepted_progress_renews_the_explicit_profile_deadline() -> Result<(), P
     assert_eq!(
         source.observe(
             observation(1, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2000,
                 processed_at_ms: 2000
             }
@@ -52,7 +52,7 @@ fn only_accepted_progress_renews_the_explicit_profile_deadline() -> Result<(), P
     assert_eq!(
         source.observe(
             observation(1, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2200,
                 processed_at_ms: 2200
             }
@@ -63,7 +63,7 @@ fn only_accepted_progress_renews_the_explicit_profile_deadline() -> Result<(), P
     assert_eq!(
         source.observe(
             observation(1, 1),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2201,
                 processed_at_ms: 2201
             }
@@ -81,7 +81,7 @@ fn nonzero_state_and_sequence_wraps_have_no_synthetic_loss() -> Result<(), Proto
     let mut source = supervisor()?;
     source.observe(
         observation(u32::MAX, u32::MAX),
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -89,7 +89,7 @@ fn nonzero_state_and_sequence_wraps_have_no_synthetic_loss() -> Result<(), Proto
     assert_eq!(
         source.observe(
             observation(u32::MAX, 1),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 1,
                 processed_at_ms: 1
             }
@@ -101,7 +101,7 @@ fn nonzero_state_and_sequence_wraps_have_no_synthetic_loss() -> Result<(), Proto
     assert_eq!(
         source.observe(
             observation(1, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2,
                 processed_at_ms: 2
             }
@@ -111,7 +111,7 @@ fn nonzero_state_and_sequence_wraps_have_no_synthetic_loss() -> Result<(), Proto
     assert_eq!(
         source.observe(
             observation(1, 4),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 3,
                 processed_at_ms: 3
             }
@@ -123,7 +123,7 @@ fn nonzero_state_and_sequence_wraps_have_no_synthetic_loss() -> Result<(), Proto
     assert_eq!(
         source.observe(
             observation(4, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 4,
                 processed_at_ms: 4
             }
@@ -139,7 +139,7 @@ fn late_and_invalid_traffic_cannot_keep_a_dead_source_current() -> Result<(), Pr
     let mut source = supervisor()?;
     source.observe(
         observation(30, 2),
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -152,7 +152,7 @@ fn late_and_invalid_traffic_cannot_keep_a_dead_source_current() -> Result<(), Pr
     ] {
         let result = source.observe(
             frame,
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: now,
                 processed_at_ms: now,
             },
@@ -167,7 +167,7 @@ fn late_and_invalid_traffic_cannot_keep_a_dead_source_current() -> Result<(), Pr
     assert_eq!(
         source.observe(
             observation(30, 1),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2021,
                 processed_at_ms: 2021
             }
@@ -178,7 +178,7 @@ fn late_and_invalid_traffic_cannot_keep_a_dead_source_current() -> Result<(), Pr
     assert_eq!(
         source.observe(
             observation(1, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2022,
                 processed_at_ms: 2022
             }
@@ -190,7 +190,7 @@ fn late_and_invalid_traffic_cannot_keep_a_dead_source_current() -> Result<(), Pr
     assert_eq!(
         source.observe(
             observation(u32::MAX, 1),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 2023,
                 processed_at_ms: 2023
             }
@@ -205,7 +205,7 @@ fn backwards_time_and_overflow_do_not_install_a_new_baseline() -> Result<(), Pro
     let mut source = supervisor()?;
     source.observe(
         observation(3, 1),
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 10,
             processed_at_ms: 10,
         },
@@ -213,7 +213,7 @@ fn backwards_time_and_overflow_do_not_install_a_new_baseline() -> Result<(), Pro
     assert_eq!(
         source.observe(
             observation(3, 2),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: 9,
                 processed_at_ms: 9
             }
@@ -224,7 +224,7 @@ fn backwards_time_and_overflow_do_not_install_a_new_baseline() -> Result<(), Pro
     assert_eq!(
         source.observe(
             observation(4, 0),
-            ng_proto_iec61850::goose::supervision::Reception {
+            Reception {
                 received_at_ms: u64::MAX,
                 processed_at_ms: u64::MAX
             }
@@ -248,14 +248,14 @@ fn real_and_simulated_supervisors_have_separate_timing_and_baselines() -> Result
     })?;
     real.observe(
         observation(3, 0),
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
     )?;
     simulated.observe(
         observation(40, 0),
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 100,
             processed_at_ms: 100,
         },

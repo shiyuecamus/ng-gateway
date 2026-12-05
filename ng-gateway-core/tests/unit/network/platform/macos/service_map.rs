@@ -1,6 +1,7 @@
 //! Isolated SystemConfiguration service selection through the actual native mapper.
 
 use super::{service_map, CFString, SCPreferences};
+use crate::request_input_fixture;
 use ng_gateway_runtime::admission::ByteBudget;
 use std::{error::Error, fs};
 
@@ -61,7 +62,7 @@ fn maps_only_enabled_services() -> Result<(), Box<dyn Error>> {
     let path_text = CFString::new(path.to_str().ok_or("Non-UTF-8 fixture path")?);
     let original = ByteBudget::try_new(64 * 1024)?;
     let baseline = original.used_bytes();
-    let receiving = crate::request_input_fixture::input(&original, || ())?;
+    let receiving = request_input_fixture::input(&original, || ())?;
     let map = {
         let prefs = SCPreferences::group(&name, &path_text);
         service_map(&prefs, &receiving)?

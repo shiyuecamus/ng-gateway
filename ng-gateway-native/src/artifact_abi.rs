@@ -17,8 +17,8 @@ use ng_gateway_domain::{
 };
 use ng_gateway_sdk::{
     ffi::abi::{
-        platform, NgByteSlice, NgIdentityReceiver, NgMetadataReceiver, NgPluginApiV1,
-        NgPluginDescriptor, NgPluginEntryV1, NgPluginIdentityV1, NgPluginMetadataV1, NgSdkContract,
+        platform, NgByteSlice, NgIdentityReceiver, NgMetadataReceiver, NgPluginApiV2,
+        NgPluginDescriptor, NgPluginEntryV2, NgPluginIdentityV2, NgPluginMetadataV2, NgSdkContract,
         NG_ABI_MAJOR, NG_ABI_MINOR, NG_CAPABILITY_FACTORY, NG_CAPABILITY_FACTORY_MANIFEST,
         NG_CAPABILITY_LOG, NG_CAPABILITY_METADATA, NG_CAPABILITY_NORTHWARD_INSTANCE,
         NG_CAPABILITY_OBSERVATION, NG_CAPABILITY_OPERATIONS, NG_CAPABILITY_SOUTHWARD_INSTANCE,
@@ -28,6 +28,7 @@ use ng_gateway_sdk::{
     sdk::{NATIVE_ABI_FINGERPRINT, SDK_BOOT_CONTRACT, SDK_VERSION},
 };
 use serde::de::DeserializeOwned;
+use serde_json::Error as JsonError;
 use std::{
     ffi::c_void,
     mem::{offset_of, size_of},
@@ -36,7 +37,7 @@ use std::{
 };
 use thiserror::Error;
 
-pub(crate) const ENTRY_V1: &[u8] = b"ng_gateway_plugin_v1\0";
+pub(crate) const ENTRY_V2: &[u8] = b"ng_gateway_plugin_v2\0";
 
 #[derive(Debug, Error)]
 pub(crate) enum ReadError {
@@ -59,7 +60,7 @@ pub(crate) enum ReadError {
     #[error("native metadata receiver panicked")]
     ReceiverPanic,
     #[error("failed to parse native schema JSON: {0}")]
-    Json(#[source] serde_json::Error),
+    Json(#[source] JsonError),
 }
 
 impl ReadError {
@@ -71,7 +72,7 @@ impl ReadError {
 /// Table and borrowed code remain available through the verified resident image.
 pub(crate) struct ArtifactApi<'image> {
     image: &'image ResidentImage,
-    table: &'image NgPluginApiV1,
+    table: &'image NgPluginApiV2,
     identity: PluginBuildIdentity,
 }
 
@@ -89,30 +90,30 @@ impl<'image> ArtifactApi<'image> {
         kind: PluginKind,
         source: SourceType,
     ) -> Result<Self, ReadError> {
-        image.verify_exports(&[ENTRY_V1])?;
+        image.verify_exports(&[ENTRY_V2])?;
         // SAFETY: The trusted artifact's export was verified against the retained mapping.
-        let entry = unsafe { image.library().get::<NgPluginEntryV1>(ENTRY_V1) }
+        let entry = unsafe { image.library().get::<NgPluginEntryV2>(ENTRY_V2) }
             .map_err(|error| NativeImageError::Identity(error.to_string()))?;
-        let required = size_of::<NgPluginApiV1>() as u32;
-        // SAFETY: The symbol belongs to this image and has the negotiated v1 entry signature.
+        let required = size_of::<NgPluginApiV2>() as u32;
+        // SAFETY: The symbol belongs to this image and has the negotiated v2 entry signature.
         let pointer = unsafe { entry(NG_ABI_MAJOR, required) };
         if pointer.is_null() || !pointer.is_aligned() {
-            return Err(ReadError::Descriptor("missing or unaligned v1 table"));
+            return Err(ReadError::Descriptor("missing or unaligned v2 table"));
         }
         image.verify_address(pointer.cast())?;
         let base = pointer.cast::<u8>();
-        let header_size = offset_of!(NgPluginApiV1, identity);
+        let header_size = offset_of!(NgPluginApiV2, identity);
         image.verify_address(base.wrapping_add(header_size - 1).cast())?;
-        // SAFETY: A non-null trusted v1 result lends its descriptor and size header.
+        // SAFETY: A non-null trusted v2 result lends its descriptor and size header.
         // Read only that header before considering the full callback table.
         let descriptor = unsafe { pointer.cast::<NgPluginDescriptor>().read() };
         let table_size = unsafe {
-            base.add(offset_of!(NgPluginApiV1, table_size))
+            base.add(offset_of!(NgPluginApiV2, table_size))
                 .cast::<u32>()
                 .read()
         };
         let reserved = unsafe {
-            base.add(offset_of!(NgPluginApiV1, reserved))
+            base.add(offset_of!(NgPluginApiV2, reserved))
                 .cast::<u32>()
                 .read()
         };
@@ -149,7 +150,7 @@ impl<'image> ArtifactApi<'image> {
             ));
         }
         image.verify_address(base.wrapping_add(required as usize - 1).cast())?;
-        // SAFETY: The accepted header declares the full v1 extent. The trusted entry
+        // SAFETY: The accepted header declares the full v2 extent. The trusted entry
         // guarantees the complete table in the retained image for this borrow.
         let table = unsafe { &*pointer };
         let identity = Self::read_identity(image, table)?;
@@ -163,7 +164,7 @@ impl<'image> ArtifactApi<'image> {
 
     fn read_identity(
         image: &ResidentImage,
-        table: &NgPluginApiV1,
+        table: &NgPluginApiV2,
     ) -> Result<PluginBuildIdentity, ReadError> {
         let callback = table
             .identity
@@ -197,9 +198,16 @@ impl<'image> ArtifactApi<'image> {
             .ok_or(ReadError::Required("log level callback"))?;
         self.image.verify_address(set_log_sink as *const c_void)?;
         self.image.verify_address(set_max_level as *const c_void)?;
+        let poll_retirement = self
+            .table
+            .poll_log_retirement
+            .ok_or(ReadError::Required("log retirement callback"))?;
+        self.image
+            .verify_address(poll_retirement as *const c_void)?;
         Ok(NativeLogCallbacks {
             set_log_sink,
             set_max_level,
+            poll_retirement,
         })
     }
 
@@ -515,20 +523,20 @@ impl<T> Receive<T> {
 
 unsafe extern "C" fn receive_identity(
     context: *mut c_void,
-    data: *const NgPluginIdentityV1,
+    data: *const NgPluginIdentityV2,
 ) -> u32 {
     // SAFETY: ArtifactApi::read_identity supplies this exact receiver state and a synchronous reply.
-    let decoder = |view: &NgPluginIdentityV1, limit| unsafe { decode_identity(view, limit) };
+    let decoder = |view: &NgPluginIdentityV2, limit| unsafe { decode_identity(view, limit) };
     unsafe { accept_reply(context, data, decoder) }
 }
 
 unsafe extern "C" fn receive_metadata<Schemas: DeserializeOwned>(
     context: *mut c_void,
-    data: *const NgPluginMetadataV1,
+    data: *const NgPluginMetadataV2,
 ) -> u32 {
     // SAFETY: ArtifactApi::metadata supplies this exact receiver state and a synchronous reply.
     let decoder =
-        |view: &NgPluginMetadataV1, limit| unsafe { decode_metadata::<Schemas>(view, limit) };
+        |view: &NgPluginMetadataV2, limit| unsafe { decode_metadata::<Schemas>(view, limit) };
     unsafe { accept_reply(context, data, decoder) }
 }
 
@@ -589,7 +597,7 @@ unsafe fn strict_text(
 }
 
 unsafe fn decode_identity(
-    data: &NgPluginIdentityV1,
+    data: &NgPluginIdentityV2,
     limit: u64,
 ) -> Result<PluginBuildIdentity, ReadError> {
     let boot = unsafe { strict_text("boot_contract", &data.boot_contract, limit) }?;
@@ -623,7 +631,7 @@ unsafe fn label(field: &'static str, value: &NgByteSlice, limit: u64) -> Result<
 }
 
 unsafe fn decode_metadata<Schemas: DeserializeOwned>(
-    data: &NgPluginMetadataV1,
+    data: &NgPluginMetadataV2,
     limit: u64,
 ) -> Result<ArtifactMetadata<Schemas>, ReadError> {
     let component_type = unsafe { label("type", &data.component_type, limit) }?;

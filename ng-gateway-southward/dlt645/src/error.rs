@@ -2,7 +2,10 @@
 
 use ng_gateway_sdk::error::DriverError;
 use ng_proto_dlt645::error::Error as NativeError;
-use std::{io, time::Duration};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    time::Duration,
+};
 
 /// A bounded bus operation failed before or during its owned transport exchange.
 #[derive(Debug, thiserror::Error)]
@@ -12,7 +15,7 @@ pub enum Error {
     Native(#[from] NativeError),
     /// Actual I/O failed; the associated lease is retired.
     #[error("DL/T645 I/O: {0}")]
-    Io(#[from] io::Error),
+    Io(#[from] IoError),
     /// Original queue/send/read deadline expired.
     #[error("DL/T645 deadline expired after {0:?}")]
     Timeout(Duration),
@@ -34,10 +37,10 @@ impl Error {
     /// Preserve original deadline/cancellation semantics from the actual per-poll I/O fence.
     pub fn normalize(self, cancelled: bool) -> Self {
         match self {
-            Self::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+            Self::Io(error) if error.kind() == StdErrorKind::TimedOut => {
                 Self::Timeout(Duration::ZERO)
             }
-            Self::Io(error) if cancelled && error.kind() == io::ErrorKind::Interrupted => {
+            Self::Io(error) if cancelled && error.kind() == StdErrorKind::Interrupted => {
                 Self::Cancelled
             }
             other => other,

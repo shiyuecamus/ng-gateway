@@ -8,6 +8,7 @@ use pulsar::{
     proto::ServerError,
     Error,
 };
+use rustls::Error as RustlsError;
 
 /// Preserve the typed native cause until its actual SDK boundary chooses the repair scope.
 pub(crate) struct NativeFailure(Error);
@@ -67,7 +68,7 @@ impl NativeFailure {
         matches!(
             self.connection(),
             Some(ConnectionError::Tls(_) | ConnectionError::DnsName(_))
-        ) || matches!(self.connection(), Some(ConnectionError::Io(error)) if error.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()))
+        ) || matches!(self.connection(), Some(ConnectionError::Io(error)) if error.get_ref().is_some_and(|inner| inner.is::<RustlsError>()))
     }
 }
 

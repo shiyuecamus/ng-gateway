@@ -1,36 +1,45 @@
 //! Actual temporary files exercise the admitted renderer, exact publication and rollback owner.
 
 use super::*;
+use crate::{
+    network::ap_config::{current::CurrentApFiles, tests},
+    request_input_fixture,
+};
 use futures::FutureExt;
-use ng_gateway_domain::error::{network::ApFileStage, NGError};
+use ng_gateway_domain::error::{
+    network::{ApFileStage, NetworkAdmissionError},
+    NGError,
+};
 use std::{
+    error::Error as StdError,
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    os::unix::fs::{self as unix_fs, MetadataExt, PermissionsExt},
+    time::Duration,
 };
 
 /// A real input and output fixture share one original data domain without inventing HTTP arrival.
-fn input(original: &ByteBudget) -> io::Result<RequestInput<()>> {
-    crate::request_input_fixture::input(original, || ())
+fn input(original: &ByteBudget) -> StdResult<RequestInput<()>> {
+    request_input_fixture::input(original, || ())
 }
 
 /// Every renderer must supply complete data for all three original targets.
-fn content(file: &ApFile) -> io::Result<&[u8]> {
+fn content(file: &ApFile) -> StdResult<&[u8]> {
     file.content
         .as_ref()
         .map(AsRef::as_ref)
-        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        .ok_or_else(|| StdErrorKind::InvalidData.into())
 }
 
 /// The prepared native owner keeps original bytes/inodes and restores them in one explicit scope.
 #[test]
-fn temporary_backup_write_restore_keeps_the_original_file_bytes(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn temporary_backup_write_restore_keeps_the_original_file_bytes() -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
-    let output = crate::request_input_fixture::output(&original)?;
+    let output = request_input_fixture::output(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
+        &tests::test_ctx(),
         output,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
@@ -58,14 +67,14 @@ fn temporary_backup_write_restore_keeps_the_original_file_bytes(
 
 /// A staging collision cannot cause partial target publication or remove another owner's path.
 #[test]
-fn partial_temporary_write_can_restore_with_no_new_original_quota(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn partial_temporary_write_can_restore_with_no_new_original_quota() -> Result<(), Box<dyn StdError>>
+{
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
-    let output = crate::request_input_fixture::output(&original)?;
+    let output = request_input_fixture::output(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
+        &tests::test_ctx(),
         output,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
@@ -99,13 +108,13 @@ fn partial_temporary_write_can_restore_with_no_new_original_quota(
 /// Original absence is real rollback state: newly published files must be removed, never retained.
 #[test]
 fn absent_original_backups_do_not_create_or_delete_files_during_restore(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
     let mut applied = prepared.apply(&context)?;
@@ -126,19 +135,24 @@ fn absent_original_backups_do_not_create_or_delete_files_during_restore(
 /// Actual native publication failure is compensated with already admitted paths and error storage.
 #[test]
 fn first_published_file_is_really_restored_under_complete_quota_pressure(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let mut prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
     for file in &prepared.files {
         fs::write(&file.path.value, b"before")?;
     }
-    prepared.fail_after_publish = Some(0);
+    prepared.after_publish = Some(Box::new(|index| {
+        if index == 0 {
+            return Err(StdErrorKind::Other.into());
+        }
+        Ok(())
+    }));
     let held = original
         .reserve(original.limit() - original.used_bytes())
         .ok_or("pressure admission")?;
@@ -160,13 +174,13 @@ fn first_published_file_is_really_restored_under_complete_quota_pressure(
 /// One independently replaced target cannot be overwritten by rollback; other originals recover.
 #[test]
 fn replaced_target_keeps_both_original_failure_and_each_recovery_outcome(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
     for file in &prepared.files {
@@ -176,7 +190,7 @@ fn replaced_target_keeps_both_original_failure_and_each_recovery_outcome(
     let foreign = directory.path().join("foreign");
     fs::write(&foreign, b"preserve foreign")?;
     fs::rename(&foreign, &prepared.files[0].path.value)?;
-    let primary = NGError::Timeout(std::time::Duration::from_secs(1));
+    let primary = NGError::Timeout(Duration::from_secs(1));
     let NGError::ApChange(error) = applied.fail(primary) else {
         return Err("primary tree lost".into());
     };
@@ -199,7 +213,7 @@ fn replaced_target_keeps_both_original_failure_and_each_recovery_outcome(
         matches!(prepared.apply(&context),Err(NGError::ApFile(value)) if value.stage==ApFileStage::Pending)
     );
     assert!(
-        matches!(current::CurrentApFiles::read(&context,directory.path().to_str().ok_or("UTF8 path")?),Err(NGError::ApFile(value)) if value.stage==ApFileStage::Pending)
+        matches!(CurrentApFiles::read(&context,directory.path().to_str().ok_or("UTF8 path")?),Err(NGError::ApFile(value)) if value.stage==ApFileStage::Pending)
     );
     Ok(())
 }
@@ -207,13 +221,13 @@ fn replaced_target_keeps_both_original_failure_and_each_recovery_outcome(
 /// Successful commit retires only unique transaction-owned files and keeps secret files private.
 #[test]
 fn prepared_native_file_body_writes_only_the_owned_temporary_fixture(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
     prepared.apply(&context)?.commit()?;
@@ -232,19 +246,18 @@ fn prepared_native_file_body_writes_only_the_owned_temporary_fixture(
 
 /// Original symlink identity survives failed publication without changing its referent.
 #[test]
-fn native_symlink_original_is_restored_as_the_same_symlink(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn native_symlink_original_is_restored_as_the_same_symlink() -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
     let target = directory.path().join("referent");
     fs::write(&target, b"retain target")?;
-    std::os::unix::fs::symlink(&target, &prepared.files[0].path.value)?;
+    unix_fs::symlink(&target, &prepared.files[0].path.value)?;
     let inode = fs::symlink_metadata(&prepared.files[0].path.value)?.ino();
     let mut applied = prepared.apply(&context)?;
     assert!(applied.restore().complete());
@@ -260,14 +273,14 @@ fn native_symlink_original_is_restored_as_the_same_symlink(
 /// An abandoned file generation is explicitly fenced across another candidate/request.
 #[test]
 fn abandoned_native_owner_keeps_durable_intent_and_originals_without_replay(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         path,
     )?;
     for file in &prepared.files {
@@ -276,8 +289,8 @@ fn abandoned_native_owner_keeps_durable_intent_and_originals_without_replay(
     drop(prepared.apply(&context)?);
     assert!(prepared.intent.value.exists());
     let next = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         path,
     )?;
     assert!(
@@ -292,10 +305,10 @@ fn abandoned_native_owner_keeps_durable_intent_and_originals_without_replay(
 /// Renderer argument/path behavior remains complete, while staging names are unique per owner.
 #[test]
 fn admitted_render_preserves_native_text_and_exact_path_join_semantics(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
-    let output = crate::request_input_fixture::output(&original)?;
-    let ctx = super::tests::test_ctx();
+    let output = request_input_fixture::output(&original)?;
+    let ctx = tests::test_ctx();
     for directory in ["", ".", "relative/path", "/tmp/example/"] {
         let prepared = PreparedApConfig::render(&ctx, output.clone(), directory)?;
         for (index, (file, name)) in prepared
@@ -331,14 +344,14 @@ fn admitted_render_preserves_native_text_and_exact_path_join_semantics(
 /// Zero and partial admission fail before directory creation and recover in the same domain.
 #[test]
 fn render_zero_and_partial_refusal_leave_no_files_or_unpublished_credit(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
-    let output = crate::request_input_fixture::output(&original)?;
+    let output = request_input_fixture::output(&original)?;
     let before = original.used_bytes();
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("not-created");
     let text = path.to_str().ok_or("UTF8 path")?;
-    let ctx = super::tests::test_ctx();
+    let ctx = tests::test_ctx();
     let prepared = PreparedApConfig::render(&ctx, output.clone(), text)?;
     let cost = original.used_bytes() - before;
     drop(prepared);
@@ -349,7 +362,7 @@ fn render_zero_and_partial_refusal_leave_no_files_or_unpublished_credit(
             .ok_or("pressure")?;
         let pressured = original.used_bytes();
         assert!(PreparedApConfig::render(&ctx, output.clone(), text)
-            .is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory));
+            .is_err_and(|error| error.kind() == StdErrorKind::OutOfMemory));
         assert_eq!(original.used_bytes(), pressured);
         assert!(!path.exists());
         drop(held);
@@ -362,14 +375,14 @@ fn render_zero_and_partial_refusal_leave_no_files_or_unpublished_credit(
 /// The old requestless native fixture still refuses before any real host work or directory write.
 #[test]
 fn missing_original_native_authority_refuses_before_directory_creation(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("must-not-exist");
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         path.to_str().ok_or("UTF8 path")?,
     )?;
     let result = prepared
@@ -379,7 +392,7 @@ fn missing_original_native_authority_refuses_before_directory_creation(
     assert!(matches!(
         result,
         Err(NGError::NetworkAdmission(
-            ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
+            NetworkAdmissionError::Unavailable(_)
         ))
     ));
     assert!(!path.exists());
@@ -389,13 +402,13 @@ fn missing_original_native_authority_refuses_before_directory_creation(
 /// File restoration and service recovery preserve separate complete typed failures.
 #[tokio::test]
 async fn primary_service_error_and_reload_failure_keep_original_types(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let context = input(&original)?;
     let directory = tempfile::tempdir()?;
     let prepared = PreparedApConfig::render(
-        &super::tests::test_ctx(),
-        crate::request_input_fixture::output(&original)?,
+        &tests::test_ctx(),
+        request_input_fixture::output(&original)?,
         directory.path().to_str().ok_or("UTF8 path")?,
     )?;
     for file in &prepared.files {
@@ -403,7 +416,7 @@ async fn primary_service_error_and_reload_failure_keep_original_types(
     }
     let applied = prepared.apply(&context)?;
     let error = applied
-        .fail_after(NGError::Timeout(std::time::Duration::from_secs(1)), async {
+        .fail_after(NGError::Timeout(Duration::from_secs(1)), async {
             Err(NGError::ServiceUnavailable)
         })
         .await;
@@ -423,14 +436,14 @@ async fn primary_service_error_and_reload_failure_keep_original_types(
 /// Revoked business authority cannot start a file effect and cannot revoke accepted restoration.
 #[test]
 fn cancellation_before_and_after_first_publication_never_leaves_partial_files(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for after in [false, true] {
         let original = ByteBudget::try_new(256 * 1024)?;
-        let (context, control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+        let (context, control) = request_input_fixture::revocable_input(&original, || ())?;
         let directory = tempfile::tempdir()?;
         let owner = context.origin().output_owner()?;
         let mut prepared = PreparedApConfig::render(
-            &super::tests::test_ctx(),
+            &tests::test_ctx(),
             owner,
             directory.path().to_str().ok_or("UTF8 path")?,
         )?;
@@ -438,7 +451,12 @@ fn cancellation_before_and_after_first_publication_never_leaves_partial_files(
             fs::write(&file.path.value, b"retain before")?;
         }
         if after {
-            prepared.cancel_after_publish = Some((0, control));
+            prepared.after_publish = Some(Box::new(move |index| {
+                if index == 0 {
+                    control.cancel();
+                }
+                Ok(())
+            }));
         } else {
             control.cancel();
         }
@@ -456,17 +474,13 @@ fn cancellation_before_and_after_first_publication_never_leaves_partial_files(
             let evidence = error.evidence().ok_or("evidence absent")?;
             assert!(matches!(
                 evidence.primary,
-                NGError::NetworkAdmission(
-                    ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
-                )
+                NGError::NetworkAdmission(NetworkAdmissionError::Unavailable(_))
             ));
             assert!(!evidence.recovery_pending);
         } else {
             assert!(matches!(
                 error,
-                NGError::NetworkAdmission(
-                    ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
-                )
+                NGError::NetworkAdmission(NetworkAdmissionError::Unavailable(_))
             ));
         }
         for file in &prepared.files {

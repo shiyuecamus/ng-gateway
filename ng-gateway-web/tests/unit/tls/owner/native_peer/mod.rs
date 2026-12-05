@@ -1,21 +1,30 @@
 //! Opt-in witness for real TLS handshakes and the final native key owner.
 
 use super::*;
+use crate::api;
+use ::actix_web::rt;
+use ::chrono::Utc;
 use actix_web::{App, HttpServer};
-use rustls::{ProtocolVersion, ServerConnection, StreamOwned};
+use ng_gateway_runtime::execution::ProcessMemory;
+use rustls::{
+    Error as RustlsError, InconsistentKeys, ProtocolVersion, ServerConnection, StreamOwned,
+};
 use std::{
-    fs,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    env,
+    fs::File,
+    io::{self, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    result::Result as GenericResult,
     thread,
 };
+use tokio::{task, time};
 
 #[path = "concurrent.rs"]
 mod concurrent;
 #[path = "rotation.rs"]
 mod rotation;
 
-type ProbeResult<T> = std::result::Result<T, Box<dyn StdError>>;
+type ProbeResult<T> = GenericResult<T, Box<dyn StdError>>;
 
 /// Record the key selected by the original production resolver during the handshake.
 #[derive(Debug)]
@@ -33,7 +42,7 @@ impl ResolvesServerCert for ObservedResolver {
 }
 
 /// Pause this owned process so the external observer can take an allocator snapshot.
-fn checkpoint(name: &str, value: usize) -> io::Result<()> {
+fn checkpoint(name: &str, value: usize) -> StdResult<()> {
     {
         let mut output = io::stdout().lock();
         writeln!(output, "NG_WEB_TLS {name} {value}")?;
@@ -47,9 +56,9 @@ async fn wait_for(
     label: &'static str,
     mut ready: impl FnMut() -> ProbeResult<bool>,
 ) -> ProbeResult<()> {
-    tokio::time::timeout(Duration::from_secs(42), async {
+    time::timeout(Duration::from_secs(42), async {
         while !ready()? {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
         Ok::<(), Box<dyn StdError>>(())
     })
@@ -59,12 +68,12 @@ async fn wait_for(
 
 /// Keep serving the real HTTPS listener while the observer completes its requests.
 async fn serving_checkpoint(name: &'static str, value: usize) -> ProbeResult<()> {
-    tokio::task::spawn_blocking(move || checkpoint(name, value)).await??;
+    task::spawn_blocking(move || checkpoint(name, value)).await??;
     Ok(())
 }
 
 /// Accept only a local peer, with a finite deadline for listener and transport IO.
-fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
+fn accept(listener: &TcpListener) -> StdResult<TcpStream> {
     let timeout = Duration::from_secs(10);
     let deadline = Instant::now() + timeout;
     loop {
@@ -75,9 +84,7 @@ fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
                 socket.set_write_timeout(Some(timeout))?;
                 return Ok(socket);
             }
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
+            Err(error) if error.kind() == StdErrorKind::WouldBlock && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(1));
             }
             Err(error) => return Err(error),
@@ -86,9 +93,9 @@ fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
 }
 
 /// Open the explicit synthetic policy supplied by the external peer runner.
-fn fixture_policy() -> std::result::Result<WebTls, Box<dyn StdError>> {
-    let policy: WebTls = serde_json::from_reader(fs::File::open(
-        std::env::var_os("NG_WEB_TLS_FIXTURE").ok_or("TLS fixture policy path")?,
+fn fixture_policy() -> GenericResult<WebTls, Box<dyn StdError>> {
+    let policy: WebTls = serde_json::from_reader(File::open(
+        env::var_os("NG_WEB_TLS_FIXTURE").ok_or("TLS fixture policy path")?,
     )?)?;
     policy.validate(5678)?;
     Ok(policy)
@@ -105,16 +112,21 @@ fn fixture_startup() -> StartupContext {
 /// Refuse a source-valid owned chain when its configured identity reservation is too small.
 #[tokio::test]
 #[ignore = "requires the generated provided certificate chain and exact startup policy"]
-async fn provided_certificate_retained_admission() -> std::result::Result<(), Box<dyn StdError>> {
+async fn provided_certificate_retained_admission() -> GenericResult<(), Box<dyn StdError>> {
     let WebTls::Provided(policy) = fixture_policy()? else {
         return Err("expected a provided policy".into());
     };
     let identity = policy.work_limits.identity_bytes;
-    let owner = TlsOwner::new(&WebTls::Provided(policy), &fixture_startup())?.ok_or("TLS owner")?;
+    let owner = TlsOwner::new(
+        &WebTls::Provided(policy),
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("TLS owner")?;
     let budget = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let result = owner.prepare().await;
-    if std::env::var_os("NG_WEB_TLS_EXPECT_IDENTITY_REFUSAL").is_some() {
+    if env::var_os("NG_WEB_TLS_EXPECT_IDENTITY_REFUSAL").is_some() {
         let Err(error) = result else {
             return Err("underfunded certificate chain published".into());
         };
@@ -139,14 +151,19 @@ async fn provided_certificate_retained_admission() -> std::result::Result<(), Bo
 /// Exercise the real owner through an authenticated external TLS 1.2 and TLS 1.3 peer.
 #[tokio::test]
 #[ignore = "requires the controlled TLS peer and allocator observer"]
-async fn independent_peer_and_native_retirement() -> std::result::Result<(), Box<dyn StdError>> {
+async fn independent_peer_and_native_retirement() -> GenericResult<(), Box<dyn StdError>> {
     let policy = fixture_policy()?;
     let limits = match &policy {
         WebTls::Provided(p) => p.work_limits,
         WebTls::Managed(p) => p.work_limits,
         WebTls::Disabled => return Err("expected a TLS identity".into()),
     };
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("TLS owner")?;
     let budget = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let identity = root + limits.identity_bytes;
@@ -168,11 +185,11 @@ async fn independent_peer_and_native_retirement() -> std::result::Result<(), Box
     let mut peer_config = config.as_ref().clone();
     peer_config.cert_resolver = Arc::clone(&observed) as Arc<dyn ResolvesServerCert>;
     let peer_config = Arc::new(peer_config);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = usize::from(listener.local_addr()?.port());
-    let tls13_only = std::env::var_os("NG_WEB_TLS_PROBE_TLS13_ONLY").is_some();
-    if std::env::var_os("NG_WEB_TLS_PROBE_SIGNER_REFUSAL").is_some() {
+    let tls13_only = env::var_os("NG_WEB_TLS_PROBE_TLS13_ONLY").is_some();
+    if env::var_os("NG_WEB_TLS_PROBE_SIGNER_REFUSAL").is_some() {
         assert!(limits.signer_bytes < effective);
         let occupied = budget.limit() - identity - limits.signer_bytes;
         let competing_lease = budget.reserve(occupied).ok_or("competing retained owner")?;
@@ -270,7 +287,12 @@ async fn explicit_web_tls_identity_serves_public_health() -> ProbeResult<()> {
     let policy = fixture_policy()?;
     let port = policy.port().ok_or("fixture HTTPS port")?;
     let managed = matches!(policy, WebTls::Managed(_));
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("TLS owner")?;
     let retained = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     assert_eq!(retained.used_bytes(), root);
@@ -304,22 +326,19 @@ async fn explicit_web_tls_identity_serves_public_health() -> ProbeResult<()> {
         .sample_tls()
         .ok_or("public listener TLS observation")?;
     assert!(available.pem.accepting && available.work.accepting);
-    let server = HttpServer::new(|| App::new().configure(crate::api::configure_public_routes))
+    let server = HttpServer::new(|| App::new().configure(api::configure_public_routes))
         .disable_signals()
         .workers(1)
         .shutdown_timeout(2)
-        .bind_rustls_0_23(
-            (std::net::Ipv4Addr::LOCALHOST, port),
-            config.as_ref().clone(),
-        )?
+        .bind_rustls_0_23((Ipv4Addr::LOCALHOST, port), config.as_ref().clone())?
         .run();
     let handle = server.handle();
-    let server = actix_web::rt::spawn(server);
+    let server = rt::spawn(server);
     let observed = async {
         serving_checkpoint("health-ready", usize::from(port)).await?;
         if managed {
             wait_for("managed listener identity expires", || {
-                Ok(chrono::Utc::now().timestamp() >= expiry)
+                Ok(Utc::now().timestamp() >= expiry)
             })
             .await?;
             let expired = quota
@@ -336,7 +355,7 @@ async fn explicit_web_tls_identity_serves_public_health() -> ProbeResult<()> {
         Ok::<(), Box<dyn StdError>>(())
     }
     .await;
-    tokio::time::timeout(Duration::from_secs(12), async {
+    time::timeout(Duration::from_secs(12), async {
         handle.stop(observed.is_ok()).await;
         server.await
     })
@@ -356,7 +375,12 @@ async fn explicit_web_tls_identity_serves_public_health() -> ProbeResult<()> {
 async fn provided_replacement_key_mismatch_is_refused() -> ProbeResult<()> {
     let policy = fixture_policy()?;
     assert!(matches!(policy, WebTls::Provided(_)));
-    let owner = TlsOwner::new(&policy, &fixture_startup())?.ok_or("TLS owner")?;
+    let owner = TlsOwner::new(
+        &policy,
+        &fixture_startup(),
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?
+    .ok_or("TLS owner")?;
     let retained = owner.control.retained.clone();
     let root = ByteBudget::control_bytes()?;
     let Err(refusal) = owner.prepare().await else {
@@ -364,19 +388,14 @@ async fn provided_replacement_key_mismatch_is_refused() -> ProbeResult<()> {
     };
     assert!(matches!(
         *refusal,
-        Error::Rustls(rustls::Error::InconsistentKeys(
-            rustls::InconsistentKeys::KeyMismatch
-        ))
+        Error::Rustls(RustlsError::InconsistentKeys(InconsistentKeys::KeyMismatch))
     ));
     assert!(owner.quota_source().sample_tls().is_none());
     assert!(matches!(
         owner.stop().await,
         Err(error) if Arc::ptr_eq(&error, &refusal)
     ));
-    checkpoint(
-        "key-mismatch",
-        usize::try_from(chrono::Utc::now().timestamp())?,
-    )?;
+    checkpoint("key-mismatch", usize::try_from(Utc::now().timestamp())?)?;
     drop(owner);
     assert_eq!(retained.used_bytes(), root);
     checkpoint("released", root)?;

@@ -37,8 +37,9 @@ workspace = true
 [features]
 # Forward feature for single-binary distribution: embed UI assets into the gateway binary.
 ui-embedded = ["ng-gateway-app/ui-embedded"]
-phase01-observation = ["ng-gateway-app/phase01-observation"]
 
+[dev-dependencies.base64]
+workspace = true
 [dev-dependencies.tempfile]
 workspace = true
 [dev-dependencies.reqwest]
@@ -58,3 +59,6 @@ workspace = true
 
 [dev-dependencies.ng-gateway-repository]
 workspace = true
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../tests/support"

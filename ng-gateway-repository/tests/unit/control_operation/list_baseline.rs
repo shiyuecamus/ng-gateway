@@ -4,6 +4,7 @@ use super::{
     *,
 };
 use sea_orm::ConnectionTrait;
+use serde::de::value::Error as ValueError;
 
 pub(super) async fn original(
     db: &DatabaseConnection,
@@ -91,7 +92,7 @@ fn original_summary(row: QueryResult) -> Result<ControlHistoryRow, ControlError>
         state: row
             .try_get::<String>("", "state")?
             .parse()
-            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+            .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
         created_at: row.try_get("", "created_at")?,
         updated_at: row.try_get("", "updated_at")?,
     })

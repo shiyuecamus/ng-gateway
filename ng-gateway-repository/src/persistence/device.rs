@@ -2,6 +2,9 @@
 //! Modified to support single gateway device credentials storage
 
 use super::integer_enum::Status as StoredStatus;
+use crate::persistence::{
+    action::Entity as ActionEntity, channel::Entity as ChannelEntity, point::Entity as PointEntity,
+};
 use ng_gateway_domain::{
     domain::device::{ChangeDeviceStatus, NewDevice},
     enums::common::Status,
@@ -15,6 +18,7 @@ use sea_orm::{
     ActiveValue, IntoActiveValue,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "device")]
@@ -30,7 +34,7 @@ pub struct Model {
     /// Enabled
     pub status: StoredStatus,
     /// Driver configuration
-    pub driver_config: Option<serde_json::Value>,
+    pub driver_config: Option<Value>,
 }
 
 impl From<Model> for DeviceModel {
@@ -81,19 +85,19 @@ pub enum Relation {
     Action,
 }
 
-impl Related<super::channel::Entity> for Entity {
+impl Related<ChannelEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Channel.def()
     }
 }
 
-impl Related<super::point::Entity> for Entity {
+impl Related<PointEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Point.def()
     }
 }
 
-impl Related<super::action::Entity> for Entity {
+impl Related<ActionEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Action.def()
     }

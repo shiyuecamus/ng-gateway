@@ -6,7 +6,10 @@ use super::{
     set::{Limits, NamespaceSet},
     Definition, Error, Kind,
 };
-use crate::engineering::{BasicType, DataNode, FunctionalConstraint, NodeKind, ValueType};
+use crate::{
+    engineering::{BasicType, DataNode, FunctionalConstraint, NodeKind, ValueType},
+    nsd::set::Budget,
+};
 use std::mem::size_of;
 
 /// One complete original container and actual SCL structure, before visiting its children.
@@ -76,7 +79,7 @@ impl<'original> NamespaceSet<'original> {
         rules: RuleSet,
         initial_depth: usize,
         parameter: Option<Definition<'original>>,
-        budget: &mut super::set::Budget<'_>,
+        budget: &mut Budget<'_>,
     ) -> Result<Declaration<'declaration, 'original>, Error> {
         let limits = budget.limits;
         let mut frames = Vec::new();

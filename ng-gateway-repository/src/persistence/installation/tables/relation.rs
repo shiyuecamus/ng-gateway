@@ -12,6 +12,7 @@ use ng_gateway_macros::SeedableInitializer;
 use sea_orm::{
     sea_query::*, DatabaseBackend, DbErr, DeriveIden, DeriveIntoActiveModel, IntoActiveModel,
 };
+use serde_json::Value;
 
 #[derive(DeriveIden, SeedableInitializer)]
 #[seedable(meta(
@@ -146,14 +147,14 @@ pub(in crate::persistence::installation) struct RelationSeed {
     to_id: i32,
     to_type: EntityType,
     r#type: RelationType,
-    additional_info: Option<serde_json::Value>,
+    additional_info: Option<Value>,
 }
 
 impl SeedableTrait for RelationSeed {
     type ActiveModel = ActiveModel;
     type Entity = RelationEntity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(self.clone().into_active_model())
     }
 }

@@ -18,6 +18,7 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::PluginConfig,
 };
+use opcua_types::ContextOwned;
 use serde::{Deserialize, Serialize};
 
 /// OPC UA Server northward plugin configuration.
@@ -140,7 +141,7 @@ impl OpcuaServerPluginConfig {
     }
 
     fn default_native_allocation_bytes() -> usize {
-        opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES
+        ContextOwned::DEFAULT_ALLOCATION_BYTES
     }
 
     fn default_write_max_pending() -> usize {
@@ -210,6 +211,7 @@ pub enum DropPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn config_accepts_canonical_array() {
@@ -241,12 +243,12 @@ mod tests {
                 "advertised_endpoints",
                 serde_json::json!("[\"opc.tcp://gateway.local:4840/\"]"),
             ),
-            ("advertised_endpoints", serde_json::Value::Null),
+            ("advertised_endpoints", Value::Null),
             (
                 "trusted_client_certs",
                 serde_json::json!("[\"certificate\"]"),
             ),
-            ("trusted_client_certs", serde_json::Value::Null),
+            ("trusted_client_certs", Value::Null),
             (
                 "legacy_certificate_list",
                 serde_json::json!(["certificate"]),

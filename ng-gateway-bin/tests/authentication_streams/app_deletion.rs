@@ -1,11 +1,13 @@
 use super::{GatewayProcess, TestResult};
 use ng_gateway_domain::{
     domain::app::NewApp,
+    enums::common::Status,
+    lifecycle::installation::DatabaseOpen,
     settings::{RuntimeSettings, Sqlite},
 };
 use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy, sdk::SDK_BUILD_ID};
+use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 
@@ -13,21 +15,25 @@ use serde_json::json;
 async fn real_gateway_deletes_only_the_inspected_app_revision() -> TestResult {
     let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     let admin = gateway.bootstrap().await?;
+    gateway.stop().await?;
     let path = gateway.directory.path().join("data/ng-gateway.db");
     let settings = Sqlite {
         path: path
             .to_str()
             .ok_or("fixture database path is not UTF-8")?
             .into(),
-        auto_create: false,
-        max_connections: 1,
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
-    let database = SqliteRepository::open(&settings, budget, SDK_BUILD_ID.parse()?).await?;
-    let apps = database.app_configuration_store();
-    let reader = database.app_queue_reader();
-    let app = apps
+    let seed = SqliteRepository::open(
+        &settings,
+        budget.clone().into(),
+        DatabaseOpen::Run([0x41; 32].into()),
+    )
+    .await?;
+    let apps = seed.app_configuration_store();
+    let created = apps
         .create(NewApp {
             plugin_id: 1,
             name: "Revision-bound deletion".into(),
@@ -37,6 +43,14 @@ async fn real_gateway_deletes_only_the_inspected_app_revision() -> TestResult {
             queue_policy: QueuePolicy::default(),
         })
         .await?;
+    let app = apps
+        .change_status(created.id, Status::Disabled, created.revision)
+        .await?;
+    drop(apps);
+    seed.close().await?;
+    gateway.spawn().await?;
+    let database = SqliteRepository::open(&settings, budget.into(), DatabaseOpen::Client).await?;
+    let reader = database.app_queue_reader();
     let original = reader.source(app.id).await?.ok_or("missing app revision")?;
     let route = format!("/northward-app/{}", app.id);
     let delete = format!("{route}?expected_revision={}", app.revision);
@@ -55,7 +69,7 @@ async fn real_gateway_deletes_only_the_inspected_app_revision() -> TestResult {
             "expected_revision=9223372036854775808",
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
-        ("expected_revision=2", StatusCode::CONFLICT),
+        ("expected_revision=1", StatusCode::CONFLICT),
     ] {
         let response = gateway
             .send_request(
@@ -80,7 +94,6 @@ async fn real_gateway_deletes_only_the_inspected_app_revision() -> TestResult {
     );
     assert!(reader.source(app.id).await?.is_none());
     drop(reader);
-    drop(apps);
     database.close().await?;
     gateway.stop().await?;
     gateway.completed = true;

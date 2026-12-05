@@ -24,7 +24,8 @@ use crate::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
+    iter,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 /// SCL-only reference index, discarded after adapting declarations to domain identity.
@@ -58,10 +59,7 @@ pub(super) fn compile(
             offset: device.offset,
             field: "LN0",
         })?;
-        for (node_index, node) in std::iter::once(ln0)
-            .chain(xml.named(device, "LN"))
-            .enumerate()
-        {
+        for (node_index, node) in iter::once(ln0).chain(xml.named(device, "LN")).enumerate() {
             let mut sets = Vec::new();
             let mut names = BTreeSet::new();
             for data_set in xml.named(node, "DataSet") {
@@ -93,10 +91,7 @@ pub(super) fn compile(
             offset: device.offset,
             field: "LN0",
         })?;
-        for (node_index, node) in std::iter::once(ln0)
-            .chain(xml.named(device, "LN"))
-            .enumerate()
-        {
+        for (node_index, node) in iter::once(ln0).chain(xml.named(device, "LN")).enumerate() {
             let device = &mut server.logical_devices[device_index];
             let domain = &device.domain;
             let logical_node = &mut device.logical_nodes[node_index];
@@ -643,10 +638,10 @@ fn parameters(
             unique(&mut kinds, kind, parameter, "address parameter")?;
             let value = parameter.text().trim();
             match kind {
-                "IP" if value.parse::<std::net::Ipv4Addr>().is_err() => {
+                "IP" if value.parse::<Ipv4Addr>().is_err() => {
                     return Err(parameter.invalid("invalid IPv4 address"))
                 }
-                "IPv6" if value.parse::<std::net::Ipv6Addr>().is_err() => {
+                "IPv6" if value.parse::<Ipv6Addr>().is_err() => {
                     return Err(parameter.invalid("invalid IPv6 address"))
                 }
                 "IP-SUBNET" | "IP-GATEWAY" if value.parse::<IpAddr>().is_err() => {

@@ -2,9 +2,10 @@
 
 use super::{
     super::semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
-    native_macro_test, Finding, Position, SourceFinding, SourceNativeMacroCandidate, NATIVE_SAFETY,
+    Finding, Position, SourceFinding, SourceNativeMacroCandidate, NATIVE_SAFETY,
 };
-use anyhow::{ensure, Context, Result};
+use crate::architecture::authored::native_macro_test::{Report as NativeMacroTestReport, Scope};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -71,7 +72,7 @@ pub(super) struct Report {
     receipt_sha256: Option<String>,
     confirmed: Vec<Confirmed>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    test: Option<native_macro_test::Report>,
+    test: Option<NativeMacroTestReport>,
     pending: Vec<Pending>,
 }
 
@@ -107,10 +108,10 @@ impl Report {
     pub(super) fn bind<'source>(
         root: &Path,
         assembly: &mut Assembly,
-        mut test_scope: Option<&mut native_macro_test::Scope>,
+        mut test_scope: Option<&mut Scope>,
         candidates: &[SourceNativeMacroCandidate<'source>],
         findings: &mut Vec<SourceFinding<'source>>,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let receipt = Receipt::<Query>::read_optional(root, SCOPE, assembly)?;
         let mut report = Self {
             scope: "selected_default_production_native_macro",
@@ -258,7 +259,7 @@ fn reconcile(
     source: &str,
     row: &SourceNativeMacroCandidate<'_>,
     query: &Query,
-) -> Result<Option<Confirmed>> {
+) -> AnyhowResult<Option<Confirmed>> {
     let candidate = &row.candidate;
     let Query::ExpandedMacro {
         span,
@@ -364,7 +365,7 @@ impl Expansion {
         crate_name: &str,
         definition: &str,
         source: &str,
-    ) -> Result<bool> {
+    ) -> AnyhowResult<bool> {
         let Some(origin) = &self.definition_source else {
             return Ok(false);
         };

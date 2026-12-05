@@ -2,7 +2,7 @@ use super::Link;
 use nix::sys::socket::{recv, MsgFlags};
 use std::{
     error::Error,
-    io::{self, Read, Write},
+    io::{Error as IoError, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     time::Duration,
 };
@@ -23,7 +23,7 @@ async fn registration_owns_descriptor() -> Result<(), Box<dyn Error>> {
     let received = timeout(
         Duration::from_secs(3),
         link.socket.async_io(Interest::READABLE, |original| {
-            recv(original.as_raw_fd(), &mut byte, MsgFlags::empty()).map_err(io::Error::from)
+            recv(original.as_raw_fd(), &mut byte, MsgFlags::empty()).map_err(IoError::from)
         }),
     )
     .await??;

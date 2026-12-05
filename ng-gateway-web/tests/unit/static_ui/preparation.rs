@@ -1,12 +1,49 @@
 use super::*;
+#[cfg(feature = "ui-embedded")]
+use crate::static_ui::snapshot::EmbeddedUi;
+use crate::{
+    api::{self, public::health},
+    static_ui::{self, response as static_ui_response},
+    streams::Streams,
+    ServerLifecycle, ServerOwner,
+};
+use ::actix_files::NamedFile;
+use ::actix_web::{rt, web, App, HttpResponse, HttpServer};
+use ::tempfile::TempDir;
+use ::uuid::Uuid;
 use actix_web::{
     body::{to_bytes, MessageBody},
-    http::header,
+    http::{header, Method, StatusCode},
     test,
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_compression::EncodingError;
+use ng_gateway_domain::lifecycle::{tasks::ProcessTasks, StartupContext};
+use ng_gateway_models::lifecycle::TaskExit;
+use ng_gateway_runtime::{
+    admission::ByteBudget, execution::ProcessMemory, supervision::TaskFailure,
+};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
-use std::{error::Error, fs, path::Path, sync::mpsc};
+#[cfg(feature = "ui-embedded")]
+use std::borrow::Cow;
+#[cfg(unix)]
+use std::os::unix::fs as unix_fs;
+use std::{
+    error::Error,
+    fs,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    str as std_str,
+    sync::mpsc,
+};
+use test::TestRequest;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    runtime::{Builder, Handle},
+    task::{JoinError, JoinHandle},
+    time,
+};
 
 fn settings(directory: &Path, store: &Path, extra: &str) -> Result<Settings, Box<dyn Error>> {
     let path = directory.join("gateway.toml");
@@ -15,10 +52,12 @@ fn settings(directory: &Path, store: &Path, extra: &str) -> Result<Settings, Box
 }
 
 struct Fixture {
-    _directory: tempfile::TempDir,
+    _directory: TempDir,
     store: UiArtifactStore,
-    source: std::path::PathBuf,
+    source: PathBuf,
     owner: UiPreparation,
+    memory: ProcessMemory,
+    memory_before_ui: (usize, usize),
 }
 impl Fixture {
     fn new(payload: &[u8]) -> Result<Self, Box<dyn Error>> {
@@ -30,12 +69,20 @@ impl Fixture {
         let root = directory.path().join("ui-store");
         let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
         store.publish(&source)?;
-        let owner = UiPreparation::new(&settings(directory.path(), &root, "")?, &startup()?)?;
+        let memory = ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?;
+        let memory_before_ui = memory.usage();
+        let owner = UiPreparation::new(
+            &settings(directory.path(), &root, "")?,
+            &startup()?,
+            &memory,
+        )?;
         Ok(Self {
             _directory: directory,
             store,
             source,
             owner,
+            memory,
+            memory_before_ui,
         })
     }
 }
@@ -45,36 +92,36 @@ async fn actual_http1_head_keeps_selected_representation_length_and_sends_no_bod
 ) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(&[b'a'; 1024])?;
     let service = fixture.owner.prepare().await?;
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let address = listener.local_addr()?;
-    let server = actix_web::HttpServer::new(move || {
-        actix_web::App::new()
+    let server = HttpServer::new(move || {
+        App::new()
             .app_data(service.clone())
-            .configure(crate::static_ui::configure_ui_routes)
+            .configure(static_ui::configure_ui_routes)
     })
     .workers(1)
     .disable_signals()
     .listen(listener)?
     .run();
     let handle = server.handle();
-    let task = actix_web::rt::spawn(server);
+    let task = rt::spawn(server);
     let observe = |method: &'static str, coding: &'static str| async move {
         let request = format!(
             "{method} /asset.bin HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: {coding}\r\nConnection: close\r\n\r\n"
         );
-        let response = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut connection = tokio::net::TcpStream::connect(address).await?;
-            tokio::io::AsyncWriteExt::write_all(&mut connection, request.as_bytes()).await?;
+        let response = time::timeout(Duration::from_secs(3), async {
+            let mut connection = TcpStream::connect(address).await?;
+            AsyncWriteExt::write_all(&mut connection, request.as_bytes()).await?;
             let mut response = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut connection, &mut response).await?;
-            Ok::<_, std::io::Error>(response)
+            AsyncReadExt::read_to_end(&mut connection, &mut response).await?;
+            Ok::<_, IoError>(response)
         })
         .await??;
         let end = response
             .windows(4)
             .position(|bytes| bytes == b"\r\n\r\n")
             .ok_or("HTTP/1.1 response headers missing")?;
-        let headers = std::str::from_utf8(&response[..end])?;
+        let headers = std_str::from_utf8(&response[..end])?;
         assert!(headers.starts_with("HTTP/1.1 200 "));
         let length = headers
             .lines()
@@ -124,15 +171,12 @@ async fn original_fs_snapshot_survives_pointer_change_and_range_keeps_full_paylo
     let next = fixture.store.publish(&fixture.source)?;
     assert_ne!(next.id, original);
     fs::remove_file(fixture.source.join("asset.bin"))?;
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/asset.bin")
         .insert_header((header::RANGE, "bytes=7-10"))
         .to_http_request();
-    let mut response = super::super::response::serve(&request, &service);
-    assert_eq!(
-        response.status(),
-        actix_web::http::StatusCode::PARTIAL_CONTENT
-    );
+    let mut response = static_ui_response::serve(&request, &service);
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     // The generic to_bytes collector copies. Take the actual immutable chunk,
     // and retire response-head holders so this assertion isolates body ownership.
     response.headers_mut().clear();
@@ -152,11 +196,10 @@ async fn original_fs_snapshot_survives_pointer_change_and_range_keeps_full_paylo
     );
     drop(bytes);
     assert_eq!(budget.used_bytes(), baseline);
-    drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ByteBudget::control_bytes().expect("root layout")
-    );
+    drop(fixture.owner);
+    assert_eq!(budget.used_bytes(), 0);
+    drop(budget);
+    assert_eq!(fixture.memory.usage(), fixture.memory_before_ui);
     Ok(())
 }
 
@@ -196,7 +239,11 @@ async fn missing_store_or_manifest_has_no_raw_directory_fallback() -> Result<(),
     let raw = directory.path().join("raw-dist");
     fs::create_dir(&raw)?;
     fs::write(raw.join("index.html"), b"raw is not a sealed UI")?;
-    let owner = UiPreparation::new(&settings(directory.path(), &raw, "")?, &startup()?)?;
+    let owner = UiPreparation::new(
+        &settings(directory.path(), &raw, "")?,
+        &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?;
     let failure = owner.prepare().await.err().ok_or("raw fallback accepted")?;
     assert!(matches!(
         failure.cause,
@@ -232,17 +279,13 @@ async fn dropped_prepare_and_cancelled_stop_retain_real_worker_until_exit(
         Err(control.failure(UiError::Cancelled))
     })?;
     *owner.state.lock().await = State::Working(worker);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), owner.prepare())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(10), owner.prepare())
+        .await
+        .is_err());
     assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), owner.stop())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(10), owner.stop())
+        .await
+        .is_err());
     assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
     {
         let state = owner.state.lock().await;
@@ -252,7 +295,7 @@ async fn dropped_prepare_and_cancelled_stop_retain_real_worker_until_exit(
         assert_eq!(worker.deadline, deadline);
     }
     release.send(())?;
-    let failure = tokio::time::timeout(Duration::from_secs(2), owner.stop())
+    let failure = time::timeout(Duration::from_secs(2), owner.stop())
         .await?
         .err()
         .ok_or("dropped waiter became green")?;
@@ -306,6 +349,7 @@ async fn quota_refusal_precedes_worker_creation_and_new_owner_can_recover(
     let limited = UiPreparation::new(
         &settings(directory.path(), &root, "max_retained_bytes=1048576")?,
         &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
     )?;
     let budget = limited.control.budget.clone();
     let baseline = budget.used_bytes();
@@ -316,7 +360,11 @@ async fn quota_refusal_precedes_worker_creation_and_new_owner_can_recover(
         .ok_or("native reservation exceeded quota")?;
     assert!(matches!(failure.cause, UiError::Capacity(_)));
     assert_eq!(budget.used_bytes(), baseline);
-    let recovered = UiPreparation::new(&settings(directory.path(), &root, "")?, &startup()?)?;
+    let recovered = UiPreparation::new(
+        &settings(directory.path(), &root, "")?,
+        &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?;
     let service = recovered.prepare().await?;
     assert!(service.index.files.contains_key(b"index.html".as_slice()));
     drop(service);
@@ -333,7 +381,7 @@ async fn declared_symlink_replacement_and_unlisted_private_files_never_escape(
     let outside = fixture._directory.path().join("outside");
     fs::write(&outside, b"outside fixture")?;
     fs::remove_file(artifact.directory.join("asset.bin"))?;
-    std::os::unix::fs::symlink(&outside, artifact.directory.join("asset.bin"))?;
+    unix_fs::symlink(&outside, artifact.directory.join("asset.bin"))?;
     assert!(fixture.owner.prepare().await.is_err());
     let fixture = Fixture::new(b"expected")?;
     let artifact = fixture.store.current()?.ok_or("source missing")?;
@@ -343,12 +391,10 @@ async fn declared_symlink_replacement_and_unlisted_private_files_never_escape(
     )?;
     let service = fixture.owner.prepare().await?;
     assert!(!service.index.files.contains_key(b"private.env".as_slice()));
-    let request = test::TestRequest::get()
-        .uri("/private.env")
-        .to_http_request();
+    let request = TestRequest::get().uri("/private.env").to_http_request();
     assert_eq!(
-        super::super::response::serve(&request, &service).status(),
-        actix_web::http::StatusCode::NOT_FOUND
+        static_ui_response::serve(&request, &service).status(),
+        StatusCode::NOT_FOUND
     );
     drop(service);
     fixture.owner.stop().await?;
@@ -381,62 +427,62 @@ async fn rfc_preconditions_run_before_range_and_etags_supersede_dates() -> Resul
                 (header::IF_MATCH, "*".to_owned()),
                 (header::IF_UNMODIFIED_SINCE, earlier.clone()),
             ],
-            actix_web::http::StatusCode::OK,
+            StatusCode::OK,
         ),
         (
             vec![
                 (header::IF_MATCH, "\"different\"".to_owned()),
                 (header::RANGE, "bytes=invalid".to_owned()),
             ],
-            actix_web::http::StatusCode::PRECONDITION_FAILED,
+            StatusCode::PRECONDITION_FAILED,
         ),
         (
             vec![
                 (header::IF_NONE_MATCH, tag.clone()),
                 (header::RANGE, "bytes=invalid".to_owned()),
             ],
-            actix_web::http::StatusCode::NOT_MODIFIED,
+            StatusCode::NOT_MODIFIED,
         ),
         (
             vec![
                 (header::IF_NONE_MATCH, "\"different\"".to_owned()),
                 (header::IF_MODIFIED_SINCE, later),
             ],
-            actix_web::http::StatusCode::OK,
+            StatusCode::OK,
         ),
         (
             vec![(header::IF_MATCH, weak.clone())],
-            actix_web::http::StatusCode::PRECONDITION_FAILED,
+            StatusCode::PRECONDITION_FAILED,
         ),
         (
             vec![(header::IF_NONE_MATCH, weak.clone())],
-            actix_web::http::StatusCode::NOT_MODIFIED,
+            StatusCode::NOT_MODIFIED,
         ),
         (
             vec![(header::IF_UNMODIFIED_SINCE, earlier.clone())],
-            actix_web::http::StatusCode::PRECONDITION_FAILED,
+            StatusCode::PRECONDITION_FAILED,
         ),
         (
             vec![(header::IF_MODIFIED_SINCE, modified.clone())],
-            actix_web::http::StatusCode::NOT_MODIFIED,
+            StatusCode::NOT_MODIFIED,
         ),
         (
             vec![(header::IF_UNMODIFIED_SINCE, "invalid-date".to_owned())],
-            actix_web::http::StatusCode::OK,
+            StatusCode::OK,
         ),
         (
             vec![
                 (header::IF_RANGE, tag),
                 (header::RANGE, "bytes=0-1".to_owned()),
             ],
-            actix_web::http::StatusCode::PARTIAL_CONTENT,
+            StatusCode::PARTIAL_CONTENT,
         ),
         (
             vec![
                 (header::IF_RANGE, weak),
                 (header::RANGE, "bytes=0-1".to_owned()),
             ],
-            actix_web::http::StatusCode::OK,
+            StatusCode::OK,
         ),
         (
             vec![
@@ -444,26 +490,24 @@ async fn rfc_preconditions_run_before_range_and_etags_supersede_dates() -> Resul
                 (header::RANGE, "bytes=0-1".to_owned()),
             ],
             // Last-Modified has no demonstrated strong uniqueness guarantee.
-            actix_web::http::StatusCode::OK,
+            StatusCode::OK,
         ),
         (
             vec![
                 (header::IF_RANGE, earlier),
                 (header::RANGE, "bytes=0-1".to_owned()),
             ],
-            actix_web::http::StatusCode::OK,
+            StatusCode::OK,
         ),
     ];
     for (headers, status) in cases {
-        let mut request = test::TestRequest::get().uri("/asset.bin");
+        let mut request = TestRequest::get().uri("/asset.bin");
         for pair in headers {
             request = request.insert_header(pair);
         }
-        let response = super::super::response::serve(&request.to_http_request(), &service);
+        let response = static_ui_response::serve(&request.to_http_request(), &service);
         assert_eq!(response.status(), status);
-        if status == actix_web::http::StatusCode::NOT_MODIFIED
-            || status == actix_web::http::StatusCode::PRECONDITION_FAILED
-        {
+        if status == StatusCode::NOT_MODIFIED || status == StatusCode::PRECONDITION_FAILED {
             assert!(to_bytes(response.into_body()).await?.is_empty());
         }
     }
@@ -483,27 +527,21 @@ async fn ranges_head_and_multipart_keep_checked_exact_lengths() -> Result<(), Bo
         ("bytes=15-99999", b"fghij".as_slice()),
         ("bytes=0-1,2-4,3-5", b"012345".as_slice()),
     ] {
-        let request = test::TestRequest::get()
+        let request = TestRequest::get()
             .uri("/asset.bin")
             .insert_header((header::RANGE, range))
             .to_http_request();
-        let response = super::super::response::serve(&request, &service);
-        assert_eq!(
-            response.status(),
-            actix_web::http::StatusCode::PARTIAL_CONTENT
-        );
+        let response = static_ui_response::serve(&request, &service);
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(&to_bytes(response.into_body()).await?[..], expected);
     }
     for range in ["bytes=999-1000", "bytes=-0", "bytes=bad"] {
-        let request = test::TestRequest::get()
+        let request = TestRequest::get()
             .uri("/asset.bin")
             .insert_header((header::RANGE, range))
             .to_http_request();
-        let response = super::super::response::serve(&request, &service);
-        assert_eq!(
-            response.status(),
-            actix_web::http::StatusCode::RANGE_NOT_SATISFIABLE
-        );
+        let response = static_ui_response::serve(&request, &service);
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(
             response
                 .headers()
@@ -512,13 +550,13 @@ async fn ranges_head_and_multipart_keep_checked_exact_lengths() -> Result<(), Bo
             "bytes */20"
         );
     }
-    let request = test::TestRequest::default()
-        .method(actix_web::http::Method::HEAD)
+    let request = TestRequest::default()
+        .method(Method::HEAD)
         .uri("/asset.bin")
         .insert_header((header::RANGE, "bytes=not-valid"))
         .to_http_request();
-    let response = super::super::response::serve(&request, &service);
-    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let response = static_ui_response::serve(&request, &service);
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response
             .headers()
@@ -527,15 +565,12 @@ async fn ranges_head_and_multipart_keep_checked_exact_lengths() -> Result<(), Bo
         "20"
     );
     assert!(to_bytes(response.into_body()).await?.is_empty());
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/asset.bin")
         .insert_header((header::RANGE, "bytes=0-1,10-11"))
         .to_http_request();
-    let response = super::super::response::serve(&request, &service);
-    assert_eq!(
-        response.status(),
-        actix_web::http::StatusCode::PARTIAL_CONTENT
-    );
+    let response = static_ui_response::serve(&request, &service);
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     let kind = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -559,13 +594,13 @@ async fn ranges_head_and_multipart_keep_checked_exact_lengths() -> Result<(), Bo
     fixture.owner.stop().await?;
     let empty = Fixture::new(&[])?;
     let service = empty.owner.prepare().await?;
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/asset.bin")
         .insert_header((header::RANGE, "bytes=0-0"))
         .to_http_request();
     assert_eq!(
-        super::super::response::serve(&request, &service).status(),
-        actix_web::http::StatusCode::RANGE_NOT_SATISFIABLE
+        static_ui_response::serve(&request, &service).status(),
+        StatusCode::RANGE_NOT_SATISFIABLE
     );
     drop(service);
     empty.owner.stop().await?;
@@ -584,6 +619,8 @@ async fn route_prefix_paths_and_spa_fallback_do_not_expose_unclaimed_api_or_asse
         ("/api/unknown", 404),
         ("/%61pi/unknown", 404),
         ("/health", 404),
+        ("/health/live", 404),
+        ("/health/ready", 404),
         ("/metrics", 404),
         ("/missing.js", 404),
         ("/asset/%2e%2e/private", 400),
@@ -591,21 +628,19 @@ async fn route_prefix_paths_and_spa_fallback_do_not_expose_unclaimed_api_or_asse
         ("/%00", 400),
         ("/%ff", 400),
     ] {
-        let request = test::TestRequest::get().uri(path).to_http_request();
+        let request = TestRequest::get().uri(path).to_http_request();
         assert_eq!(
-            super::super::response::serve(&request, &service)
+            static_ui_response::serve(&request, &service)
                 .status()
                 .as_u16(),
             status,
             "{path}"
         );
     }
-    let request = test::TestRequest::post()
-        .uri("/dashboard")
-        .to_http_request();
+    let request = TestRequest::post().uri("/dashboard").to_http_request();
     assert_eq!(
-        super::super::response::serve(&request, &service).status(),
-        actix_web::http::StatusCode::METHOD_NOT_ALLOWED
+        static_ui_response::serve(&request, &service).status(),
+        StatusCode::METHOD_NOT_ALLOWED
     );
     drop(service);
     fixture.owner.stop().await?;
@@ -621,14 +656,14 @@ async fn response_quota_recovers_and_last_header_alias_retires_real_data(
     let occupancy = budget
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining occupancy denied")?;
-    let request = test::TestRequest::get().uri("/asset.bin").to_http_request();
+    let request = TestRequest::get().uri("/asset.bin").to_http_request();
     assert_eq!(
-        super::super::response::serve(&request, &service).status(),
-        actix_web::http::StatusCode::SERVICE_UNAVAILABLE
+        static_ui_response::serve(&request, &service).status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
     drop(occupancy);
-    let response = super::super::response::serve(&request, &service);
-    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    let response = static_ui_response::serve(&request, &service);
+    assert_eq!(response.status(), StatusCode::OK);
     let last = response
         .headers()
         .get(header::ETAG)
@@ -644,7 +679,7 @@ async fn response_quota_recovers_and_last_header_alias_retires_real_data(
     drop(another);
     assert!(budget.used_bytes() < retained);
     let after_last_alias = budget.used_bytes();
-    let reused = actix_web::HttpResponse::Ok().finish();
+    let reused = HttpResponse::Ok().finish();
     assert_eq!(budget.used_bytes(), after_last_alias);
     drop(reused);
     Ok(())
@@ -664,14 +699,14 @@ async fn common_identity_ranges_match_independent_actix_files_reference(
         Some("bytes=-3"),
         Some("bytes=999-1000"),
     ] {
-        let mut request = test::TestRequest::get().uri("/asset.bin");
+        let mut request = TestRequest::get().uri("/asset.bin");
         if let Some(value) = range {
             request = request.insert_header((header::RANGE, value));
         }
         let request = request.to_http_request();
-        let ours = super::super::response::serve(&request, &service);
-        let reference = actix_files::NamedFile::open(artifact.directory.join("asset.bin"))?
-            .into_response(&request);
+        let ours = static_ui_response::serve(&request, &service);
+        let reference =
+            NamedFile::open(artifact.directory.join("asset.bin"))?.into_response(&request);
         assert_eq!(ours.status(), reference.status());
         assert_eq!(
             ours.headers().get(header::CONTENT_RANGE),
@@ -693,7 +728,17 @@ async fn fallible_native_creation_preserves_io_cause_and_retires_reserved_slot(
     let fixture = Fixture::new(b"expected")?;
     let budget = fixture.owner.control.budget.clone();
     let baseline = budget.used_bytes();
-    FAIL_NATIVE_SPAWN.set(true);
+    fixture
+        .owner
+        .control
+        .before_spawn
+        .set(|| {
+            Err(IoError::new(
+                StdErrorKind::WouldBlock,
+                "injected native spawn refusal",
+            ))
+        })
+        .map_err(|_| "native spawn fixture already attached")?;
     let error = fixture
         .owner
         .prepare()
@@ -701,7 +746,7 @@ async fn fallible_native_creation_preserves_io_cause_and_retires_reserved_slot(
         .err()
         .ok_or("injected spawn failure ignored")?;
     assert!(
-        matches!(&error.cause,UiError::Io{source,..} if source.kind()==std::io::ErrorKind::WouldBlock)
+        matches!(&error.cause,UiError::Io{source,..} if source.kind()==StdErrorKind::WouldBlock)
     );
     assert_eq!(budget.used_bytes(), baseline);
     let repeated = fixture
@@ -726,7 +771,7 @@ async fn late_native_io_failure_keeps_original_deadline_and_original_io_cause(
         let _ = wait.recv();
         Err(control.failure(UiError::Io {
             operation: "fixture late read",
-            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "native read denied"),
+            source: IoError::new(StdErrorKind::PermissionDenied, "native read denied"),
         }))
     })?;
     *owner.state.lock().await = State::Working(worker);
@@ -743,7 +788,7 @@ async fn late_native_io_failure_keeps_original_deadline_and_original_io_cause(
     };
     assert!(Arc::ptr_eq(primary, &first));
     assert!(
-        matches!(&retirement.cause,UiError::Io{source,..} if source.kind()==std::io::ErrorKind::PermissionDenied && source.to_string()=="native read denied")
+        matches!(&retirement.cause,UiError::Io{source,..} if source.kind()==StdErrorKind::PermissionDenied && source.to_string()=="native read denied")
     );
     let again = owner
         .stop()
@@ -763,6 +808,8 @@ async fn dropped_entire_owner_keeps_native_and_supervisor_credit_until_physical_
         _directory,
         store,
         source,
+        memory,
+        memory_before_ui,
     } = fixture;
     let budget = owner.control.budget.clone();
     let required = owner.control.limits().native_worker_bytes;
@@ -773,18 +820,23 @@ async fn dropped_entire_owner_keeps_native_and_supervisor_credit_until_physical_
         Err(control.failure(UiError::Cancelled))
     })?;
     *owner.state.lock().await = State::Working(worker);
+    let blocked = budget.used_bytes();
+    assert!(blocked > required);
     drop(owner);
-    assert!(
-        budget.used_bytes() >= required + ByteBudget::control_bytes().expect("root layout"),
+    assert_eq!(
+        budget.used_bytes(),
+        blocked,
         "dropping the waiter/owner released a still blocked native worker"
     );
     release.send(())?;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while budget.used_bytes() != ByteBudget::control_bytes().expect("root layout") {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    time::timeout(Duration::from_secs(2), async {
+        while budget.used_bytes() != 0 {
+            time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await?;
+    drop(budget);
+    assert_eq!(memory.usage(), memory_before_ui);
     drop((_directory, store, source));
     Ok(())
 }
@@ -797,7 +849,11 @@ async fn compiled_embedded_tree_uses_image_backing_and_enforces_original_content
     let file = directory.path().join("gateway.toml");
     fs::write(&file, "[web.ui]\nenabled=true\nmode='embedded'\n")?;
     let settings = Settings::new(file.to_string_lossy().into_owned())?;
-    let owner = UiPreparation::new(&settings, &startup()?)?;
+    let owner = UiPreparation::new(
+        &settings,
+        &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?;
     let budget = owner.control.budget.clone();
     let baseline = budget.used_bytes();
     let service = owner.prepare().await?;
@@ -805,10 +861,10 @@ async fn compiled_embedded_tree_uses_image_backing_and_enforces_original_content
     let mut identity_bytes = 0;
     let mut encoded_bytes = 0;
     for (name, asset) in &service.index.files {
-        let path = std::str::from_utf8(name)?;
-        let image = super::super::snapshot::EmbeddedUi::get(path)
-            .ok_or("served asset is missing from the compiled image")?;
-        let std::borrow::Cow::Borrowed(bytes) = image.data else {
+        let path = std_str::from_utf8(name)?;
+        let image =
+            EmbeddedUi::get(path).ok_or("served asset is missing from the compiled image")?;
+        let Cow::Borrowed(bytes) = image.data else {
             return Err("compiled asset has dynamic backing".into());
         };
         assert_eq!(asset.identity.body.len(), bytes.len(), "{path}");
@@ -828,10 +884,8 @@ async fn compiled_embedded_tree_uses_image_backing_and_enforces_original_content
         budget.used_bytes() < baseline + encoded_bytes + identity_bytes / 2,
         "fixed image was charged as dynamically released payload heap"
     );
-    let request = test::TestRequest::get()
-        .uri("/index.html")
-        .to_http_request();
-    let mut response = super::super::response::serve(&request, &service);
+    let request = TestRequest::get().uri("/index.html").to_http_request();
+    let mut response = static_ui_response::serve(&request, &service);
     assert!(response.headers().get(header::LAST_MODIFIED).is_none());
     response.headers_mut().clear();
     drop(response);
@@ -841,6 +895,7 @@ async fn compiled_embedded_tree_uses_image_backing_and_enforces_original_content
     let denied = UiPreparation::new(
         &Settings::new(file.to_string_lossy().into_owned())?,
         &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
     )?;
     let error = denied
         .prepare()
@@ -870,43 +925,42 @@ async fn actual_listener_retires_before_held_ui_and_cancelled_web_drain_resumes(
         Err(control.failure(UiError::Cancelled))
     })?;
     *owner.state.lock().await = State::Working(worker);
-    let streams = crate::streams::Streams::new(
+    let streams = Streams::new(
         owner.control.settings.web.authentication.clone(),
         Duration::from_millis(owner.control.settings.general.shutdown_timeout_ms),
     )?;
-    let socket = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
     socket.set_nonblocking(true)?;
     let address = socket.local_addr()?;
-    let server = actix_web::HttpServer::new(|| {
-        actix_web::App::new().default_service(actix_web::web::to(|| async {
-            actix_web::HttpResponse::Ok().body("actual listener is active")
+    let server = HttpServer::new(|| {
+        App::new().default_service(web::to(|| async {
+            HttpResponse::Ok().body("actual listener is active")
         }))
     })
     .workers(1)
     .disable_signals()
     .listen(socket)?
     .run();
-    let mut lifecycle =
-        crate::ServerLifecycle::Running(crate::ServerOwner::new(server, startup()?.cancellation));
-    let mut connection = tokio::time::timeout(
-        Duration::from_secs(1),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await??;
-    tokio::io::AsyncWriteExt::write_all(
+    let cancellation = startup()?.cancellation;
+    let ListenerSupervisor { tasks, driver } =
+        supervise_listener(Handle::current(), cancellation.clone())?;
+    let mut lifecycle = ServerLifecycle::Running(ServerOwner::new(server, cancellation, &tasks)?);
+    let mut connection =
+        time::timeout(Duration::from_secs(1), TcpStream::connect(address)).await??;
+    AsyncWriteExt::write_all(
         &mut connection,
         b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await?;
     let mut response = String::new();
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_secs(1),
-        tokio::io::AsyncReadExt::read_to_string(&mut connection, &mut response),
+        AsyncReadExt::read_to_string(&mut connection, &mut response),
     )
     .await??;
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(response.ends_with("actual listener is active"));
-    assert!(tokio::time::timeout(
+    assert!(time::timeout(
         Duration::from_millis(30),
         lifecycle.drain(Some(owner), None, &streams),
     )
@@ -915,16 +969,16 @@ async fn actual_listener_retires_before_held_ui_and_cancelled_web_drain_resumes(
     // The cancelled drain cannot release the held worker's count/backing, but
     // listener shutdown must already have reached the actual network boundary.
     assert!(budget.used_bytes() >= baseline + owner.control.limits().native_worker_bytes);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         loop {
-            match tokio::net::TcpStream::connect(address).await {
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            match TcpStream::connect(address).await {
+                Err(error) if error.kind() == StdErrorKind::ConnectionRefused => break,
                 Err(error) => return Err(error),
                 Ok(connection) => drop(connection),
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            time::sleep(Duration::from_millis(2)).await;
         }
-        Ok::<(), std::io::Error>(())
+        Ok::<(), IoError>(())
     })
     .await??;
     assert!(streams.cancel.is_cancelled());
@@ -937,18 +991,20 @@ async fn actual_listener_retires_before_held_ui_and_cancelled_web_drain_resumes(
         assert!(!worker.task.is_finished());
     }
     release.send(())?;
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_secs(2),
         lifecycle.drain(Some(owner), None, &streams),
     )
     .await??;
     assert!(matches!(
         lifecycle,
-        crate::ServerLifecycle::Stopped { failure: None }
+        ServerLifecycle::Stopped { failure: None }
     ));
     assert_eq!(budget.used_bytes(), baseline);
     lifecycle.drain(Some(owner), None, &streams).await?;
     assert_eq!(budget.used_bytes(), baseline);
+    tasks.registry.close();
+    driver.await??;
     Ok(())
 }
 
@@ -986,11 +1042,11 @@ async fn five_prepared_representations_negotiate_quality_wildcards_and_distinct_
         (", , ", 200, "identity"),
         ("gzip;q=0.4,,br;q=0.8", 200, "br"),
     ] {
-        let request = test::TestRequest::get()
+        let request = TestRequest::get()
             .uri("/asset.bin")
             .insert_header((header::ACCEPT_ENCODING, accepted))
             .to_http_request();
-        let response = super::super::response::serve(&request, &service);
+        let response = static_ui_response::serve(&request, &service);
         assert_eq!(response.status().as_u16(), status, "{accepted}");
         assert_eq!(
             response.headers().get(header::VARY).ok_or("Vary missing")?,
@@ -1029,13 +1085,13 @@ async fn five_prepared_representations_negotiate_quality_wildcards_and_distinct_
         (header::IF_NONE_MATCH, identity_tag.clone(), 200),
         (header::IF_MATCH, identity_tag, 412),
     ] {
-        let request = test::TestRequest::get()
+        let request = TestRequest::get()
             .uri("/asset.bin")
             .insert_header((header::ACCEPT_ENCODING, "gzip,identity;q=0"))
             .insert_header((condition, value))
             .to_http_request();
         assert_eq!(
-            super::super::response::serve(&request, &service)
+            static_ui_response::serve(&request, &service)
                 .status()
                 .as_u16(),
             status
@@ -1057,42 +1113,18 @@ async fn coded_head_and_identity_forbidden_ranges_never_encode_a_multipart_conta
         .get(b"asset.bin".as_slice())
         .ok_or("asset missing")?;
     for (method, accepted, range, coding, status) in [
-        (
-            actix_web::http::Method::GET,
-            "gzip",
-            "bytes=0-7",
-            "identity",
-            206,
-        ),
-        (
-            actix_web::http::Method::GET,
-            "gzip,identity;q=0",
-            "bytes=0-7",
-            "gzip",
-            200,
-        ),
-        (
-            actix_web::http::Method::GET,
-            "br,identity;q=0",
-            "bytes=0-1,8-9",
-            "br",
-            200,
-        ),
-        (
-            actix_web::http::Method::HEAD,
-            "gzip",
-            "bytes=0-1,8-9",
-            "gzip",
-            200,
-        ),
+        (Method::GET, "gzip", "bytes=0-7", "identity", 206),
+        (Method::GET, "gzip,identity;q=0", "bytes=0-7", "gzip", 200),
+        (Method::GET, "br,identity;q=0", "bytes=0-1,8-9", "br", 200),
+        (Method::HEAD, "gzip", "bytes=0-1,8-9", "gzip", 200),
     ] {
-        let request = test::TestRequest::default()
+        let request = TestRequest::default()
             .method(method.clone())
             .uri("/asset.bin")
             .insert_header((header::ACCEPT_ENCODING, accepted))
             .insert_header((header::RANGE, range))
             .to_http_request();
-        let response = super::super::response::serve(&request, &service);
+        let response = static_ui_response::serve(&request, &service);
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(
             response
@@ -1101,7 +1133,7 @@ async fn coded_head_and_identity_forbidden_ranges_never_encode_a_multipart_conta
                 .ok_or("coding missing")?,
             coding
         );
-        if method == actix_web::http::Method::HEAD {
+        if method == Method::HEAD {
             assert_eq!(
                 response
                     .headers()
@@ -1138,18 +1170,19 @@ async fn actual_ui_route_reaches_wildcard_selection_without_global_compress_reje
     let fixture = Fixture::new(&b"x".repeat(65536))?;
     let service = fixture.owner.prepare().await?;
     let app = test::init_service(
-        actix_web::App::new()
+        App::new()
             .app_data(service.clone())
-            .configure(crate::api::configure_public_routes)
-            .configure(super::super::configure_ui_routes),
+            .configure(health::configure)
+            .configure(api::configure_public_routes)
+            .configure(static_ui::configure_ui_routes),
     )
     .await;
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/asset.bin")
         .insert_header((header::ACCEPT_ENCODING, "identity;q=0,*;q=1"))
         .to_request();
     let response = test::call_service(&app, request).await;
-    assert_eq!(response.status(), actix_web::http::StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response
             .headers()
@@ -1167,9 +1200,8 @@ async fn actual_ui_route_reaches_wildcard_selection_without_global_compress_reje
         .clone();
     assert_eq!(test::read_body(response).await, expected);
     let health =
-        test::call_service(&app, test::TestRequest::get().uri("/health").to_request()).await;
-    assert_eq!(health.status(), actix_web::http::StatusCode::OK);
-    assert_eq!(&test::read_body(health).await[..], b"OK");
+        test::call_service(&app, TestRequest::get().uri("/health/ready").to_request()).await;
+    assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
     drop(app);
     drop(service);
     fixture.owner.stop().await?;
@@ -1207,6 +1239,7 @@ async fn coded_slice_retains_full_backing_and_coding_quota_refusal_can_recover(
             "max_retained_bytes=8388608",
         )?,
         &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
     )?;
     let baseline = owner.control.budget.used_bytes();
     let failure = owner
@@ -1216,14 +1249,13 @@ async fn coded_slice_retains_full_backing_and_coding_quota_refusal_can_recover(
         .ok_or("codec workspace exceeded aggregate quota")?;
     assert!(matches!(
         failure.cause,
-        UiError::Compression(ng_gateway_compression::EncodingError::Quota(
-            "codec workspace"
-        ))
+        UiError::Compression(EncodingError::Quota("codec workspace"))
     ));
     assert_eq!(owner.control.budget.used_bytes(), baseline);
     let recovered = UiPreparation::new(
         &settings(fixture._directory.path(), &root, "")?,
         &startup()?,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
     )?;
     let ready = recovered.prepare().await?;
     assert_eq!(
@@ -1255,20 +1287,17 @@ async fn original_http_deadline_fences_body_and_conditional_results() -> Result<
         .etag
         .clone();
     for conditional in [false, true] {
-        let mut request = test::TestRequest::get().uri("/asset.bin");
+        let mut request = TestRequest::get().uri("/asset.bin");
         if conditional {
             request = request.insert_header((header::IF_NONE_MATCH, tag.clone()));
         }
         let request = request.to_http_request();
-        let response = super::super::response::serve_before(
+        let response = static_ui_response::serve_before(
             &request,
             &service,
             Instant::now() - Duration::from_millis(1),
         );
-        assert_eq!(
-            response.status(),
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(to_bytes(response.into_body()).await?.is_empty());
     }
     let sampled = service
@@ -1295,17 +1324,18 @@ async fn cancellation_after_construction_cannot_publish_body_or_not_modified(
             .identity
             .etag
             .clone();
-        let mut request = test::TestRequest::get().uri("/asset.bin");
+        let mut request = TestRequest::get().uri("/asset.bin");
         if conditional {
             request = request.insert_header((header::IF_NONE_MATCH, tag));
         }
         let request = request.to_http_request();
-        super::super::response::REVOKE_BEFORE_PUBLICATION.set(true);
-        let response = super::super::response::serve(&request, &service);
-        assert_eq!(
-            response.status(),
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
-        );
+        service
+            .control
+            .before_publication
+            .set(|control| control.revoke(Reason::Stopping))
+            .map_err(|_| "UI publication fixture already attached")?;
+        let response = static_ui_response::serve(&request, &service);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(to_bytes(response.into_body()).await?.is_empty());
         let sampled = service
             .control
@@ -1318,9 +1348,25 @@ async fn cancellation_after_construction_cannot_publish_body_or_not_modified(
     Ok(())
 }
 
+struct ListenerSupervisor {
+    tasks: ProcessTasks,
+    driver: JoinHandle<StdResult<()>>,
+}
+
+fn supervise_listener(
+    runtime: Handle,
+    cancellation: Cancellation,
+) -> Result<ListenerSupervisor, Box<dyn Error>> {
+    let budget = ByteBudget::try_new(64 * 1024)?;
+    let tasks = ProcessTasks::new(&budget, runtime, Uuid::new_v4(), 1, cancellation)?;
+    let owner = tasks.clone();
+    let driver = tokio::spawn(async move { owner.registry.drive().await });
+    Ok(ListenerSupervisor { tasks, driver })
+}
+
 /// Independent original root for source/HTTP tests; no process singleton is used.
-fn startup() -> Result<ng_gateway_domain::lifecycle::StartupContext, Box<dyn Error>> {
-    Ok(ng_gateway_domain::lifecycle::StartupContext {
+fn startup() -> Result<StartupContext, Box<dyn Error>> {
+    Ok(StartupContext {
         deadline: Instant::now() + Duration::from_secs(60),
         cancellation: Cancellation::scope(None, {
             let root = ByteBudget::control_bytes().expect("test root layout");
@@ -1342,6 +1388,7 @@ async fn process_root_cancellation_refuses_original_ui_before_native_admission(
             "",
         )?,
         &start,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
     )?;
     let budget = owner.control.budget.clone();
     let baseline = budget.used_bytes();
@@ -1368,10 +1415,14 @@ async fn original_process_deadline_is_not_renewed_by_late_ui_preparation(
     )?;
     let mut start = startup()?;
     start.deadline = Instant::now() + Duration::from_secs(1);
-    let owner = UiPreparation::new(&settings, &start)?;
+    let owner = UiPreparation::new(
+        &settings,
+        &start,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
+    )?;
     let budget = owner.control.budget.clone();
     let baseline = budget.used_bytes();
-    tokio::time::sleep_until(start.deadline.into()).await;
+    time::sleep_until(start.deadline.into()).await;
     let error = owner
         .prepare()
         .await
@@ -1399,6 +1450,7 @@ async fn local_ui_retirement_never_cancels_original_process_root() -> Result<(),
             "",
         )?,
         &start,
+        &ProcessMemory::with_limits(512 * 1024 * 1024, 64 * 1024 * 1024)?,
     )?;
     owner.stop().await?;
     assert!(owner.control.cancellation.is_cancelled());
@@ -1410,16 +1462,18 @@ async fn local_ui_retirement_never_cancels_original_process_root() -> Result<(),
 #[tokio::test]
 async fn unsolicited_actual_listener_exit_revokes_original_root_and_retains_failure(
 ) -> Result<(), Box<dyn Error>> {
-    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let server = actix_web::HttpServer::new(actix_web::App::new)
+    let socket = TcpListener::bind("127.0.0.1:0")?;
+    let server = HttpServer::new(App::new)
         .workers(1)
         .disable_signals()
         .listen(socket)?
         .run();
     let start = startup()?;
-    let mut owner = crate::ServerOwner::new(server, start.cancellation.clone());
+    let ListenerSupervisor { tasks, driver } =
+        supervise_listener(Handle::current(), start.cancellation.clone())?;
+    let mut owner = ServerOwner::new(server, start.cancellation.clone(), &tasks)?;
     owner.handle.stop(false).await;
-    tokio::time::timeout(Duration::from_secs(2), start.cancellation.cancelled()).await?;
+    time::timeout(Duration::from_secs(2), start.cancellation.cancelled()).await?;
     let first = owner
         .drain()
         .await
@@ -1440,32 +1494,37 @@ async fn unsolicited_actual_listener_exit_revokes_original_root_and_retains_fail
         .downcast_ref::<Arc<NGError>>()
         .ok_or("missing repeated listener cause")?;
     assert!(Arc::ptr_eq(first, second));
-    assert!(
-        matches!(first.as_ref(), NGError::InvalidStateError(reason) if reason.contains("before original process cancellation"))
-    );
+    let NGError::StdError(cause) = first.as_ref() else {
+        return Err("listener failure lost its supervised task cause".into());
+    };
+    let failure = cause
+        .downcast_ref::<TaskFailure<NGError>>()
+        .ok_or("missing supervised HTTP listener failure")?;
+    assert_eq!(failure.exit(), Some(TaskExit::UnexpectedReturn));
+    tasks.registry.close();
+    driver.await??;
     Ok(())
 }
 
 #[tokio::test]
 async fn unpolled_actual_server_task_drop_revokes_root_and_releases_socket_after_join(
 ) -> Result<(), Box<dyn Error>> {
-    let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let socket = TcpListener::bind("127.0.0.1:0")?;
     let address = socket.local_addr()?;
-    let server = actix_web::HttpServer::new(actix_web::App::new)
+    let server = HttpServer::new(App::new)
         .workers(1)
         .disable_signals()
         .listen(socket)?
         .run();
     let start = startup()?;
-    let mut owner = crate::ServerOwner::new(server, start.cancellation.clone());
-    // No await has occurred on this current-thread runtime: the actual future
-    // cannot have run, yet its admitted socket and root guard are already owned.
-    owner
-        .task
-        .as_ref()
-        .ok_or("actual server task was not retained")?
-        .abort();
-    tokio::time::timeout(Duration::from_secs(2), start.cancellation.cancelled()).await?;
+    let worker_runtime = Builder::new_current_thread().enable_all().build()?;
+    let ListenerSupervisor { tasks, driver } =
+        supervise_listener(worker_runtime.handle().clone(), start.cancellation.clone())?;
+    let mut owner = ServerOwner::new(server, start.cancellation.clone(), &tasks)?;
+    // The dedicated executor never polls the registered server; its shutdown cancels the
+    // actual task without giving a caller authority to abort a join-only component.
+    worker_runtime.shutdown_background();
+    time::timeout(Duration::from_secs(2), start.cancellation.cancelled()).await?;
     let error = owner
         .drain()
         .await
@@ -1477,8 +1536,17 @@ async fn unpolled_actual_server_task_drop_revokes_root_and_releases_socket_after
     let error = error
         .downcast_ref::<Arc<NGError>>()
         .ok_or("actual JoinError was formatted away")?;
-    assert!(matches!(error.as_ref(), NGError::JoinError(error) if error.is_cancelled()));
-    let released = std::net::TcpListener::bind(address)?;
+    let NGError::StdError(failure) = error.as_ref() else {
+        return Err("missing supervised listener failure".into());
+    };
+    let joined = failure
+        .source()
+        .and_then(|cause| cause.downcast_ref::<JoinError>())
+        .ok_or("missing original listener JoinError")?;
+    assert!(joined.is_cancelled());
+    tasks.registry.close();
+    driver.await??;
+    let released = TcpListener::bind(address)?;
     drop(released);
     Ok(())
 }

@@ -1,15 +1,20 @@
 //! Software-only native children exercise the actual probe owner without touching a user radio.
 
 use super::*;
+use crate::network::capability::probe::child::Failure;
+use ::tempfile::{Builder, TempDir};
 use futures::task::AtomicWaker;
-use ng_gateway_domain::web::input::RequestOrigin;
+use ng_gateway_domain::{error::network::NetworkAdmissionError, web::input::RequestOrigin};
 use ng_gateway_runtime::{
     admission::{blocking::BlockingWork, future::AdmittedFuture, output::OutputOwner, ByteBudget},
     allocation::Shared,
 };
+use nix::{libc, sys::signal, unistd::Pid};
 use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
+    error::Error as StdError,
+    fs::{self, Permissions},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    os::unix::fs::{self as unix_fs, PermissionsExt},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,6 +22,7 @@ use std::{
     },
     task::Context,
 };
+use tokio::time;
 
 /// Real original-domain cancellation remains observable after the foreground waiter stops.
 #[derive(Debug)]
@@ -42,7 +48,7 @@ impl Gate {
     fn input(
         original: &ByteBudget,
         received_at: Instant,
-    ) -> io::Result<(RequestInput<()>, Arc<Self>)> {
+    ) -> StdResult<(RequestInput<()>, Arc<Self>)> {
         let gate = Arc::new(Self {
             original: original.clone(),
             received_at,
@@ -69,33 +75,30 @@ impl RequestOrigin for Origin {
     fn deadline(&self) -> Option<Instant> {
         None
     }
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.0.stopped.load(Ordering::Acquire) {
-            Err(io::ErrorKind::ConnectionAborted.into())
+            Err(StdErrorKind::ConnectionAborted.into())
         } else {
             Ok(())
         }
     }
-    fn output_owner(&self) -> io::Result<Output> {
+    fn output_owner(&self) -> StdResult<Output> {
         Output::new(Self(Arc::clone(&self.0)))
     }
 }
 impl OutputOwner for Origin {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_output(&self) -> StdResult<()> {
         self.check()
     }
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.0.wake.register(context.waker());
         self.check()
     }
     fn allocation_budget(&self) -> &ByteBudget {
         &self.0.original
     }
-    fn spawn_blocking(
-        &self,
-        _: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn spawn_blocking(&self, _: BlockingWork) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+        Err(StdErrorKind::Unsupported.into())
     }
     fn cancel_output(&self) {
         self.0.stop();
@@ -105,7 +108,7 @@ impl OutputOwner for Origin {
 /// Private native programs expose real process/status/pipe behavior with no global PATH mutation.
 struct Fixture {
     /// Each test owns every file and child it creates.
-    directory: tempfile::TempDir,
+    directory: TempDir,
     /// A real executable substitutes only iw's OS boundary.
     program: PathBuf,
     /// Settings use an isolated durable path; production defaults remain unchanged.
@@ -118,10 +121,8 @@ struct Fixture {
 
 impl Fixture {
     /// Prepare one finite native scenario, leaving execution to the actual production Probe.
-    fn new(mode: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let directory = tempfile::Builder::new()
-            .prefix("ng-uc20-probe-")
-            .tempdir()?;
+    fn new(mode: &str) -> Result<Self, Box<dyn StdError>> {
+        let directory = Builder::new().prefix("ng-uc20-probe-").tempdir()?;
         let program = directory.path().join("iw-fixture");
         fs::write(directory.path().join("mode"), mode)?;
         fs::write(
@@ -182,15 +183,11 @@ esac
 exit 81
 "#,
         )?;
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&program, Permissions::from_mode(0o700))?;
         let settings = NetworkProbeSettings {
             timeout_ms: 5_000,
             cleanup_timeout_ms: 2_000,
-            intent_path: directory
-                .path()
-                .join("probe.intent")
-                .to_string_lossy()
-                .into_owned(),
+            intent_path: directory.path().join("probe.intent"),
         };
         let original = ByteBudget::try_new(1024 * 1024)?;
         let (input, gate) = Gate::input(&original, Instant::now())?;
@@ -212,11 +209,11 @@ exit 81
     }
 
     /// A concrete child-written handle proves the expected native phase has really started.
-    async fn entered(&self, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    async fn entered(&self, name: &str) -> Result<(), Box<dyn StdError>> {
         let path = self.directory.path().join(name);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        time::timeout(Duration::from_secs(3), async {
             while !path.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
@@ -224,10 +221,10 @@ exit 81
     }
 
     /// Observe only private commands, never the user's radio or original Gateway.
-    fn commands(&self) -> io::Result<String> {
+    fn commands(&self) -> StdResult<String> {
         match fs::read_to_string(self.directory.path().join("commands")) {
             Ok(value) => Ok(value),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) if error.kind() == StdErrorKind::NotFound => Ok(String::new()),
             Err(error) => Err(error),
         }
     }
@@ -264,7 +261,7 @@ fn complete_identity_requires_one_exact_native_interface() {
 /// Both activation and exact native deletion must succeed before a capability is published.
 #[tokio::test]
 async fn complete_probe_uses_short_unique_name_and_exact_wdev_cleanup(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new("normal")?;
     let original = fixture.gate.original.clone();
     let root = original.used_bytes();
@@ -286,8 +283,7 @@ async fn complete_probe_uses_short_unique_name_and_exact_wdev_cleanup(
 
 /// A genuine native busy outcome is negative capability; permission/tool failures are errors.
 #[tokio::test]
-async fn native_busy_is_negative_only_after_confirmed_cleanup(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn native_busy_is_negative_only_after_confirmed_cleanup() -> Result<(), Box<dyn StdError>> {
     for (mode, negative) in [
         ("upbusy", true),
         ("updenied", false),
@@ -305,7 +301,7 @@ async fn native_busy_is_negative_only_after_confirmed_cleanup(
             if mode == "upsignal" {
                 assert_eq!(
                     error.primary.code.map(NonZeroI32::get),
-                    Some(-nix::libc::SIGTERM)
+                    Some(-libc::SIGTERM)
                 );
                 assert!(!error.recovery_pending);
             }
@@ -318,7 +314,7 @@ async fn native_busy_is_negative_only_after_confirmed_cleanup(
 /// A cleanup error can never masquerade as successful concurrent capability or vanish on restart.
 #[tokio::test]
 async fn cleanup_failure_keeps_exact_identity_and_durable_replay_fence(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new("cleanupfail")?;
     let result = fixture.probe()?.run().await;
     let Err(NGError::NetworkProbe(failure)) = result else {
@@ -341,7 +337,7 @@ async fn cleanup_failure_keeps_exact_identity_and_durable_replay_fence(
 /// The original deadline and cancellation reap the actual child before returning either outcome.
 #[tokio::test]
 async fn cancellation_retains_preaccepted_cleanup_under_complete_quota_pressure(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["upwait", "upwait_cleanupfail"] {
         let fixture = Fixture::new(mode)?;
         let original = fixture.gate.original.clone();
@@ -353,7 +349,7 @@ async fn cancellation_retains_preaccepted_cleanup_under_complete_quota_pressure(
                 .reserve(original.limit() - original.used_bytes())
                 .ok_or("could not retain pressure")?;
             fixture.gate.stop();
-            Ok::<_, Box<dyn std::error::Error>>(held)
+            Ok::<_, Box<dyn StdError>>(held)
         });
         let held = held?;
         let Err(NGError::NetworkProbe(failure)) = result else {
@@ -361,16 +357,13 @@ async fn cancellation_retains_preaccepted_cleanup_under_complete_quota_pressure(
         };
         assert_eq!(
             failure.primary.reason,
-            ProbeReason::Interrupted(io::ErrorKind::ConnectionAborted)
+            ProbeReason::Interrupted(StdErrorKind::ConnectionAborted)
         );
         assert_eq!(failure.cleanup.is_some(), mode.contains("cleanupfail"));
         assert_eq!(failure.recovery_pending, mode.contains("cleanupfail"));
         assert!(fixture.directory.path().join("delete.entered").exists());
         let pid = fs::read_to_string(fixture.directory.path().join("up.pid"))?.parse::<i32>()?;
-        assert_eq!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-            Err(Errno::ESRCH)
-        );
+        assert_eq!(signal::kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
         drop(held);
         assert_eq!(original.used_bytes(), baseline);
     }
@@ -379,8 +372,7 @@ async fn cancellation_retains_preaccepted_cleanup_under_complete_quota_pressure(
 
 /// An expired original admission cannot create a child or an intent.
 #[tokio::test]
-async fn expired_arrival_rejects_before_native_creation() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn expired_arrival_rejects_before_native_creation() -> Result<(), Box<dyn StdError>> {
     let mut fixture = Fixture::new("normal")?;
     fixture.settings.timeout_ms = 1;
     let (input, gate) = Gate::input(
@@ -402,19 +394,19 @@ async fn expired_arrival_rejects_before_native_creation() -> Result<(), Box<dyn 
 
 /// Keep the actual activation child and exact cleanup bound to the original deadline.
 #[tokio::test]
-async fn activation_deadline_reaps_the_confirmed_child() -> Result<(), Box<dyn std::error::Error>> {
+async fn activation_deadline_reaps_the_confirmed_child() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new("upwait")?;
     let probe = fixture.probe()?;
     let (result, activation) = tokio::join!(probe.run(), async {
         fixture.entered("up.entered").await?;
         let pid = fs::read_to_string(fixture.directory.path().join("up.pid"))?.parse::<i32>()?;
-        Ok::<_, Box<dyn std::error::Error>>(pid)
+        Ok::<_, Box<dyn StdError>>(pid)
     });
     let Err(NGError::NetworkProbe(failure)) = result else {
         return Err("pending child escaped deadline".into());
     };
     let pid = activation.map_err(|error| {
-        io::Error::other(format!("activation was not observed: {error}; {failure}"))
+        IoError::other(format!("activation was not observed: {error}; {failure}"))
     })?;
     assert_eq!(failure.stage, ProbeStage::Activate, "{failure}");
     assert_eq!(failure.primary.reason, ProbeReason::Deadline, "{failure}");
@@ -431,17 +423,14 @@ async fn activation_deadline_reaps_the_confirmed_child() -> Result<(), Box<dyn s
     assert!(!failure.recovery_pending, "{failure}");
     assert!(fixture.directory.path().join("delete.entered").exists());
     assert!(!Path::new(&fixture.settings.intent_path).exists());
-    assert_eq!(
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-        Err(Errno::ESRCH)
-    );
+    assert_eq!(signal::kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
     Ok(())
 }
 
 /// No identity means no deletion authority; oversized/failed info remains explicitly unresolved.
 #[tokio::test]
 async fn uncertain_identity_and_cancelled_create_block_blind_cleanup_and_replay(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["infofail", "infohuge"] {
         let fixture = Fixture::new(mode)?;
         let Err(NGError::NetworkProbe(failure)) = fixture.probe()?.run().await else {
@@ -461,7 +450,7 @@ async fn uncertain_identity_and_cancelled_create_block_blind_cleanup_and_replay(
     let (result, stopped) = tokio::join!(probe.run(), async {
         fixture.entered("create.entered").await?;
         fixture.gate.stop();
-        Ok::<_, Box<dyn std::error::Error>>(())
+        Ok::<_, Box<dyn StdError>>(())
     });
     stopped?;
     let Err(NGError::NetworkProbe(failure)) = result else {
@@ -483,17 +472,14 @@ async fn uncertain_identity_and_cancelled_create_block_blind_cleanup_and_replay(
     ));
     assert_eq!(fixture.commands()?.lines().count(), 1);
     let pid = fs::read_to_string(fixture.directory.path().join("create.pid"))?.parse::<i32>()?;
-    assert_eq!(
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-        Err(Errno::ESRCH)
-    );
+    assert_eq!(signal::kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
     Ok(())
 }
 
 /// Interrupted identity reading can use only the preaccepted cleanup query, never a new activation.
 #[tokio::test]
 async fn interrupted_identity_read_preserves_primary_and_one_cleanup_deadline(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["infowait", "infoalwayswait"] {
         let mut fixture = Fixture::new(mode)?;
         // Only the intentionally stalled retry needs a short cleanup budget.
@@ -504,7 +490,7 @@ async fn interrupted_identity_read_preserves_primary_and_one_cleanup_deadline(
         let (result, stopped) = tokio::join!(probe.run(), async {
             fixture.entered("info.entered").await?;
             fixture.gate.stop();
-            Ok::<_, Box<dyn std::error::Error>>(())
+            Ok::<_, Box<dyn StdError>>(())
         });
         stopped?;
         let Err(NGError::NetworkProbe(error)) = result else {
@@ -513,7 +499,7 @@ async fn interrupted_identity_read_preserves_primary_and_one_cleanup_deadline(
         assert_eq!(error.stage, ProbeStage::Identity);
         assert_eq!(
             error.primary.reason,
-            ProbeReason::Interrupted(io::ErrorKind::ConnectionAborted)
+            ProbeReason::Interrupted(StdErrorKind::ConnectionAborted)
         );
         assert_eq!(fixture.commands()?.matches(" info").count(), 2);
         assert!(!fixture
@@ -538,10 +524,7 @@ async fn interrupted_identity_read_preserves_primary_and_one_cleanup_deadline(
             assert!(!fixture.directory.path().join("delete.entered").exists());
         }
         let pid = fs::read_to_string(fixture.directory.path().join("info.pid"))?.parse::<i32>()?;
-        assert_eq!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-            Err(Errno::ESRCH)
-        );
+        assert_eq!(signal::kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
     }
     Ok(())
 }
@@ -549,7 +532,7 @@ async fn interrupted_identity_read_preserves_primary_and_one_cleanup_deadline(
 /// Cleanup timeout is an unconfirmed retirement, with the real cleanup child killed and waited.
 #[tokio::test]
 async fn cleanup_deadline_keeps_failure_and_reaps_actual_delete_child(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["cleanupwait", "upwait_cleanupwait"] {
         let mut fixture = Fixture::new(mode)?;
         fixture.settings.cleanup_timeout_ms = 200;
@@ -558,7 +541,7 @@ async fn cleanup_deadline_keeps_failure_and_reaps_actual_delete_child(
             let (result, stopped) = tokio::join!(probe.run(), async {
                 fixture.entered("up.entered").await?;
                 fixture.gate.stop();
-                Ok::<_, Box<dyn std::error::Error>>(())
+                Ok::<_, Box<dyn StdError>>(())
             });
             stopped?;
             result
@@ -572,7 +555,7 @@ async fn cleanup_deadline_keeps_failure_and_reaps_actual_delete_child(
         if mode.starts_with("upwait") {
             assert_eq!(
                 error.primary.reason,
-                ProbeReason::Interrupted(io::ErrorKind::ConnectionAborted)
+                ProbeReason::Interrupted(StdErrorKind::ConnectionAborted)
             );
             assert_eq!(
                 error.cleanup.map(|fault| fault.reason),
@@ -584,10 +567,7 @@ async fn cleanup_deadline_keeps_failure_and_reaps_actual_delete_child(
         }
         let pid =
             fs::read_to_string(fixture.directory.path().join("delete.pid"))?.parse::<i32>()?;
-        assert_eq!(
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
-            Err(Errno::ESRCH)
-        );
+        assert_eq!(signal::kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
         assert!(Path::new(&fixture.settings.intent_path).exists());
     }
     Ok(())
@@ -596,14 +576,14 @@ async fn cleanup_deadline_keeps_failure_and_reaps_actual_delete_child(
 /// Corrupt/oversized/symlink intents cannot manufacture a known identity or authorize new work.
 #[tokio::test]
 async fn corrupt_and_replaced_intents_fail_closed_without_deleting_replacements(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["short", "oversized", "symlink"] {
         let fixture = Fixture::new("normal")?;
         let path = Path::new(&fixture.settings.intent_path);
         if mode == "symlink" {
             let target = fixture.directory.path().join("preserve");
             fs::write(&target, b"preserve")?;
-            std::os::unix::fs::symlink(&target, path)?;
+            unix_fs::symlink(&target, path)?;
         } else {
             fs::write(path, vec![0u8; if mode == "short" { 3 } else { 41 }])?;
         }
@@ -635,8 +615,7 @@ async fn corrupt_and_replaced_intents_fail_closed_without_deleting_replacements(
 
 /// Invalid externally loaded limits/path refuse before any physical native probe is possible.
 #[tokio::test]
-async fn invalid_probe_settings_are_rejected_before_effects(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn invalid_probe_settings_are_rejected_before_effects() -> Result<(), Box<dyn StdError>> {
     for (business, cleanup, path) in [
         (0, 1, "x"),
         (300_001, 1, "x"),
@@ -661,18 +640,18 @@ async fn invalid_probe_settings_are_rejected_before_effects(
 /// Kernel absence cannot retire uncertainty while actual child/group retirement is unconfirmed.
 #[tokio::test]
 async fn unconfirmed_native_child_retirement_keeps_intent_despite_current_kernel_absence(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for (kill, wait) in [
-        (Some(nix::libc::EPERM), None),
-        (None, Some(nix::libc::ECHILD)),
-        (Some(nix::libc::EPERM), Some(nix::libc::ECHILD)),
+        (Some(libc::EPERM), None),
+        (None, Some(libc::ECHILD)),
+        (Some(libc::EPERM), Some(libc::ECHILD)),
     ] {
         let fixture = Fixture::new("normal")?;
         let mut probe = fixture.probe()?;
-        let mut fault = ProbeFault::new(ProbeReason::Native, Some(nix::libc::ECHILD));
+        let mut fault = ProbeFault::new(ProbeReason::Native, Some(libc::ECHILD));
         fault.kill_error = kill.and_then(NonZeroI32::new);
         fault.wait_error = wait.and_then(NonZeroI32::new);
-        probe.create_failure = Some(child::Failure {
+        probe.create_failure = Some(Failure {
             fault,
             spawned: true,
         });
@@ -697,7 +676,7 @@ async fn unconfirmed_native_child_retirement_keeps_intent_despite_current_kernel
 /// Zero/partial headroom refuses before effects and recovers in the same original domain.
 #[tokio::test]
 async fn probe_admission_refuses_before_native_create_then_recovers_without_new_domain(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new("normal")?;
     let original = fixture.gate.original.clone();
     let baseline = original.used_bytes();
@@ -707,9 +686,9 @@ async fn probe_admission_refuses_before_native_create_then_recovers_without_new_
             .ok_or("pressure admission failed")?;
         assert!(matches!(
             fixture.probe(),
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         assert!(fixture.commands()?.is_empty());
         assert!(!Path::new(&fixture.settings.intent_path).exists());

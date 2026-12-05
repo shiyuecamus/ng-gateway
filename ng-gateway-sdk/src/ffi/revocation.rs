@@ -24,6 +24,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+use tokio::time;
 
 type Check = unsafe extern "C" fn(*mut c_void, NgCrlBatch) -> u32;
 type Admit =
@@ -241,7 +242,7 @@ impl Authority for NativeRevocationAuthority {
         let confirmed = tokio::select! {
             biased;
             _ = context.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            result = tokio::time::timeout_at(context.deadline.into(), call.payload()) => result,
+            result = time::timeout_at(context.deadline.into(), call.payload()) => result,
         }
         .map_err(|_| DriverError::Timeout(Duration::ZERO))?
         .map_err(revocation_error)?;

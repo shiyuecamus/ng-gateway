@@ -21,9 +21,11 @@ use sea_orm::{
     sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Sqlite},
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
 };
+use serde::de::value::Error as ValueError;
+use sqlx::Error as SqlxError;
 use std::{
     alloc::Layout,
-    fmt::{self, Write as _},
+    fmt::{self, Arguments as FmtArguments, Result as FmtResult, Write},
     mem::size_of,
 };
 use uuid::Uuid;
@@ -239,18 +241,18 @@ impl ListSql {
                     "control operation list did not produce exactly one completion"
                 ))
                 .map_err(|_| ControlError::ReceivingCapacity)?;
-            return Err(Self::query(sqlx::Error::Protocol(text)));
+            return Err(Self::query(SqlxError::Protocol(text)));
         }
         Ok(rows)
     }
 
-    fn query(error: sqlx::Error) -> ControlError {
+    fn query(error: SqlxError) -> ControlError {
         DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
     }
-    fn acquire(error: sqlx::Error) -> ControlError {
+    fn acquire(error: SqlxError) -> ControlError {
         match error {
-            sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-            sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+            SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+            SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
             other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
         }
         .into()
@@ -304,14 +306,14 @@ impl ListArguments {
         args.long(i64::from(search.limit) + 1)?;
         Ok(args)
     }
-    fn display(&mut self, value: fmt::Arguments<'_>) -> Result<(), ControlError> {
+    fn display(&mut self, value: FmtArguments<'_>) -> Result<(), ControlError> {
         let text = self
             .owner
             .format(value)
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.values
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(ListSql::query)
     }
     fn int(&mut self, value: i32) -> Result<(), ControlError> {
@@ -320,7 +322,7 @@ impl ListArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.values
             .add(value)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(ListSql::query)
     }
     fn long(&mut self, value: i64) -> Result<(), ControlError> {
@@ -329,14 +331,14 @@ impl ListArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.values
             .add(value)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(ListSql::query)
     }
     fn creation_key(&mut self, value: DateTime<Utc>) -> Result<(), ControlError> {
         let text = self.key_text(value)?;
         self.values
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(ListSql::query)
     }
     fn key_text(&self, value: DateTime<Utc>) -> Result<String, ControlError> {
@@ -369,8 +371,8 @@ impl ListArguments {
 
 /// A counting writer is used only by this list's deterministic numeric/time encoders.
 struct Length(usize);
-impl fmt::Write for Length {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+impl Write for Length {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         self.0 = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
         Ok(())
     }
@@ -553,7 +555,7 @@ impl<'a> PageReceiving<'a> {
             .budget()
             .reserve(peak)
             .ok_or(ControlError::ReceivingCapacity)?;
-        value.parse().map_err(|error: serde::de::value::Error| {
+        value.parse().map_err(|error: ValueError| {
             match self.receiving.format(format_args!("{error}")) {
                 Ok(text) => ControlError::Database(DbErr::Type(text)),
                 Err(_) => ControlError::ReceivingCapacity,

@@ -7,7 +7,8 @@ use ng_proto_iec61850::{
     mms::{codec::ObjectName, report::rcb::Kind},
     scl::{error::Error, Document, Limits, Profile},
 };
-use std::{fs, hint::black_box, process::Command, time::Instant};
+use selection::Error as SelectionError;
+use std::{env, error::Error as StdError, fs, hint::black_box, process::Command, time::Instant};
 
 const ENGINEERING: &str = include_str!("fixtures/scl/engineering.scd");
 
@@ -23,8 +24,8 @@ fn symbolic_fixture() -> String {
 
 /// Per-instance overrides must not contaminate another use of the same template.
 #[test]
-fn symbolic_array_counts_resolve_per_instance_before_fcda_bounds(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn symbolic_array_counts_resolve_per_instance_before_fcda_bounds() -> Result<(), Box<dyn StdError>>
+{
     let source = symbolic_fixture();
     let model = Document::parse(source.as_bytes(), Limits::default())?.compile()?;
     let device = &model.servers()[0].logical_devices[0];
@@ -49,7 +50,7 @@ fn symbolic_array_counts_resolve_per_instance_before_fcda_bounds(
 /// Missing evidence is neither zero nor a scalar, and cannot admit an indexed point.
 #[test]
 fn symbolic_unknown_cardinality_remains_evidence_without_runtime_binding(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let source = symbolic_fixture()
         .replace("<Val>2</Val>", "")
         .replace("<Val>5</Val>", "");
@@ -92,15 +93,14 @@ fn symbolic_unknown_cardinality_remains_evidence_without_runtime_binding(
             functional_constraint: Some(FunctionalConstraint::Mx),
             path: &path,
         }),
-        Err(selection::Error::UnresolvedArray)
+        Err(SelectionError::UnresolvedArray)
     ));
     Ok(())
 }
 
 /// A referenced zero remains an empty array and never aliases a scalar or index zero.
 #[test]
-fn symbolic_zero_is_an_empty_array_with_explicit_origin() -> Result<(), Box<dyn std::error::Error>>
-{
+fn symbolic_zero_is_an_empty_array_with_explicit_origin() -> Result<(), Box<dyn StdError>> {
     let source = symbolic_fixture()
         .replace(
             "<DAI name=\"numOfHar\"><Val>2</Val></DAI>",
@@ -141,7 +141,7 @@ fn symbolic_zero_is_an_empty_array_with_explicit_origin() -> Result<(), Box<dyn 
 /// Sparse indexed instances include unoverridden defaults in the uniformity witness.
 #[test]
 fn symbolic_nested_counts_do_not_flatten_nonuniform_indexed_instance_types(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for (override_value, expected, resolution) in [
         (4, Some(4), CountResolution::TemplateAndInstance),
         (2, None, CountResolution::NonUniformInstances),
@@ -175,7 +175,7 @@ fn symbolic_nested_counts_do_not_flatten_nonuniform_indexed_instance_types(
 /// Complete indexed coverage may override a different default without inventing a uniformity conflict.
 #[test]
 fn symbolic_complete_indexed_overrides_exclude_unused_template_lengths(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let source = symbolic_fixture()
         .replace("<DAType id=\"AnalogueValue\">", "<DAType id=\"AnalogueValue\"><BDA name=\"n\" bType=\"INT32\" valKind=\"RO\"><Val>4</Val></BDA><BDA name=\"inner\" bType=\"FLOAT32\" count=\"n\"/>")
         .replace("<SDI name=\"mag\" ix=\"0\">", "<SDI name=\"mag\" ix=\"0\"><DAI name=\"n\"><Val>2</Val></DAI>")
@@ -205,7 +205,7 @@ fn symbolic_complete_indexed_overrides_exclude_unused_template_lengths(
 /// Admission uses actual declared instance multiplicity rather than a template-global expansion guess.
 #[test]
 fn symbolic_expansion_budget_follows_instance_evidence_and_all_supported_part6_formats(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let base = symbolic_fixture().replace(
         "valKind=\"RO\"><Val>2</Val></DA>",
         "valKind=\"RO\"><Val>2147483647</Val></DA>",
@@ -256,7 +256,7 @@ fn symbolic_expansion_budget_follows_instance_evidence_and_all_supported_part6_f
 /// No active setting group is inferred; all available count values remain validated.
 #[test]
 fn symbolic_setting_group_counts_stay_unknown_and_malformed_references_fail_closed(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let source = symbolic_fixture()
         .replace("<DAI name=\"numOfHar\"><Val>2</Val></DAI>", "")
         .replace("<DAI name=\"numOfHar\"><Val>5</Val></DAI>", "")
@@ -305,7 +305,7 @@ fn symbolic_setting_group_counts_stay_unknown_and_malformed_references_fail_clos
 /// Measure compiler cost and policy refusal separately; this is not a runtime or target-device capacity claim.
 #[test]
 #[ignore = "explicit SCL compile capacity evidence"]
-fn symbolic_count_capacity_curve() -> Result<(), Box<dyn std::error::Error>> {
+fn symbolic_count_capacity_curve() -> Result<(), Box<dyn StdError>> {
     let base = include_str!("fixtures/scl/symbolic.scd");
     let start = base
         .find("          <LN lnClass=\"GGIO\"")
@@ -386,8 +386,8 @@ fn fixture(profile: Profile) -> String {
 }
 
 #[test]
-fn four_published_formats_compile_without_guessing_device_editions(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn four_published_formats_compile_without_guessing_device_editions() -> Result<(), Box<dyn StdError>>
+{
     for profile in [
         Profile::Edition1,
         Profile::Edition2,
@@ -483,7 +483,7 @@ fn four_published_formats_compile_without_guessing_device_editions(
 
 #[test]
 fn ordered_members_structures_arrays_and_instance_values_preserve_their_semantics(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(ENGINEERING.as_bytes(), Limits::default())?.compile()?;
     let device = &model.servers()[0].logical_devices[0];
     let members = &device.logical_nodes[0].data_sets[0].members;
@@ -524,8 +524,8 @@ fn ordered_members_structures_arrays_and_instance_values_preserve_their_semantic
 
 /// Redundant SCL indices identify the same zero-based native array element.
 #[test]
-fn fcda_matching_path_and_ix_indices_preserve_exact_native_members(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn fcda_matching_path_and_ix_indices_preserve_exact_native_members() -> Result<(), Box<dyn StdError>>
+{
     for profile in [Profile::Edition2, Profile::Edition2_1, Profile::Edition2_2] {
         for index in [0, 1, 2] {
             let input = fixture(profile).replace(
@@ -548,8 +548,8 @@ fn fcda_matching_path_and_ix_indices_preserve_exact_native_members(
 
 /// A path selects its array axis explicitly; ix never guesses the target axis.
 #[test]
-fn fcda_rejects_conflicting_implicit_and_multiple_array_selections(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn fcda_rejects_conflicting_implicit_and_multiple_array_selections() -> Result<(), Box<dyn StdError>>
+{
     for (selection, reason) in [
         (
             "daName=\"mag(0).f\" fc=\"MX\" ix=\"1\"",
@@ -593,8 +593,7 @@ fn fcda_rejects_conflicting_implicit_and_multiple_array_selections(
 
 /// An unselected final array remains a complete member, not an inferred element.
 #[test]
-fn fcda_whole_arrays_and_explicit_element_paths_remain_distinct(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn fcda_whole_arrays_and_explicit_element_paths_remain_distinct() -> Result<(), Box<dyn StdError>> {
     for (selection, reference) in [
         (
             "daName=\"mag\" fc=\"MX\"",
@@ -625,7 +624,7 @@ fn fcda_whole_arrays_and_explicit_element_paths_remain_distinct(
 /// Object arrays preserve the FCD boundary and component selection below it.
 #[test]
 fn fcda_subdata_object_arrays_compile_whole_fcd_and_explicit_fcda_elements(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let base = ENGINEERING
         .replace(
             "<DOType id=\"VectorType\" cdc=\"MV\">",
@@ -666,8 +665,7 @@ fn fcda_subdata_object_arrays_compile_whole_fcd_and_explicit_fcda_elements(
 }
 
 #[test]
-fn foreign_names_cannot_masquerade_as_protocol_declarations(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn foreign_names_cannot_masquerade_as_protocol_declarations() -> Result<(), Box<dyn StdError>> {
     let input = ENGINEERING
         .replace(
             "<IED name=",
@@ -762,8 +760,7 @@ fn unknown_or_partially_declared_profiles_have_no_fallback() {
 }
 
 #[test]
-fn references_cycles_and_conflicts_reject_the_entire_model(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn references_cycles_and_conflicts_reject_the_entire_model() -> Result<(), Box<dyn StdError>> {
     for (from, to) in [
         ("type=\"SpsType\"", "type=\"Missing\""),
         ("lnType=\"GioType\"", "lnType=\"ZeroType\""),
@@ -787,7 +784,7 @@ fn references_cycles_and_conflicts_reject_the_entire_model(
 }
 
 #[test]
-fn every_input_and_compilation_quota_is_enforced() -> Result<(), Box<dyn std::error::Error>> {
+fn every_input_and_compilation_quota_is_enforced() -> Result<(), Box<dyn StdError>> {
     for limits in [
         Limits {
             max_input_bytes: 1,
@@ -878,7 +875,7 @@ fn every_input_and_compilation_quota_is_enforced() -> Result<(), Box<dyn std::er
 
 #[test]
 fn large_ordered_membership_uses_name_indices_and_constant_time_fc_projection(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let count = 5000;
     let objects: String = (0..count)
         .map(|index| format!("<DO name=\"Ind{index:05}\" type=\"SpsType\"/>"))
@@ -921,7 +918,7 @@ fn large_ordered_membership_uses_name_indices_and_constant_time_fc_projection(
 
 #[test]
 fn even_unused_template_defaults_are_checked_before_any_model_is_returned(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let input = ENGINEERING.replace(
         "    <DAType id=\"AnalogueValue\">",
         "    <DOType id=\"Unused\" cdc=\"SPS\"><DA name=\"stVal\" bType=\"BOOLEAN\" fc=\"ST\"><Val>invalid</Val></DA></DOType>\n    <DAType id=\"AnalogueValue\">",
@@ -938,7 +935,7 @@ fn even_unused_template_defaults_are_checked_before_any_model_is_returned(
 
 #[test]
 fn normalized_strings_character_references_and_numeric_profile_values_follow_xsd_semantics(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let input = ENGINEERING
         .replace("release=\"4\"", "release=\"+04\"")
         .replace("<Val>true</Val>", "<Val>&#116;rue</Val>")
@@ -958,8 +955,8 @@ fn normalized_strings_character_references_and_numeric_profile_values_follow_xsd
 }
 
 #[test]
-fn report_allocation_and_goose_security_remain_declared_evidence(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn report_allocation_and_goose_security_remain_declared_evidence() -> Result<(), Box<dyn StdError>>
+{
     let input = ENGINEERING
         .replace("<RptEnabled max=\"2\"/>", "<RptEnabled max=\"2\"><ClientLN iedName=\"ClientIED\" ldInst=\"ClientLD\" lnClass=\"LLN0\" lnInst=\"\"/></RptEnabled>")
         .replace("<GSEControl name=", "<GSEControl securityEnable=\"Signature\" fixedOffs=\"true\" name=");
@@ -1030,8 +1027,8 @@ fn truncations_and_bounded_byte_mutations_never_escape_the_parser_contract() {
 #[test]
 #[ignore = "requires an explicitly selected external xmllint executable"]
 fn independent_xsd_validator_checks_all_four_formats_and_cross_format_rejection(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let validator = std::env::var("NG_IEC61850_SCL_XSD_VALIDATOR")?;
+) -> Result<(), Box<dyn StdError>> {
+    let validator = env::var("NG_IEC61850_SCL_XSD_VALIDATOR")?;
     let temporary = tempfile::tempdir()?;
     let profiles = [
         Profile::Edition1,
@@ -1105,8 +1102,8 @@ fn independent_xsd_validator_checks_all_four_formats_and_cross_format_rejection(
 
 /// A tDO never owns array count, including zero and unused template declarations.
 #[test]
-fn top_level_do_counts_are_rejected_in_every_admitted_scl_edition(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn top_level_do_counts_are_rejected_in_every_admitted_scl_edition() -> Result<(), Box<dyn StdError>>
+{
     for profile in [
         Profile::Edition1,
         Profile::Edition2,
@@ -1133,8 +1130,7 @@ fn top_level_do_counts_are_rejected_in_every_admitted_scl_edition(
 
 /// SDO arrays were added after the 2003 grammar; even explicit zero is not a 2003 attribute.
 #[test]
-fn sdo_count_is_edition_specific_even_in_unused_templates() -> Result<(), Box<dyn std::error::Error>>
-{
+fn sdo_count_is_edition_specific_even_in_unused_templates() -> Result<(), Box<dyn StdError>> {
     for profile in [
         Profile::Edition1,
         Profile::Edition2,

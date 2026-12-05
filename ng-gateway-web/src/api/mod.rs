@@ -1,5 +1,6 @@
 //! Router module for handling all API routes
 
+use web::ServiceConfig;
 pub mod boot;
 pub mod public;
 
@@ -15,7 +16,7 @@ use tracing::{info, instrument};
 /// # Notes
 /// These routes must be registered at the root scope (e.g. `/favicon.ico`) and
 /// therefore cannot live under `boot` which is mounted under the API router prefix.
-pub fn configure_public_routes(cfg: &mut web::ServiceConfig) {
+pub fn configure_public_routes(cfg: &mut ServiceConfig) {
     cfg.configure(public::configure_public_routes);
 }
 

@@ -1,10 +1,20 @@
 //! Exact IEC104 application identities; reserved octets never become another supported type.
 
-use crate::command::{Message, Request, MAX_BYTES};
+use crate::{
+    command::{Error as CommandError, Format as CommandFormat, Message, Request, MAX_BYTES},
+    file::{self, Format as FileFormat},
+    frame,
+    monitoring::Format,
+    parameter::Format as ParameterFormat,
+    security::Format as SecurityFormat,
+};
 use bitfield_struct::bitfield;
 use bytes::{Bytes, BytesMut};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    iter::FusedIterator,
+};
 
 /// An unsupported wire identity cannot become an accepted application value.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -84,8 +94,8 @@ impl Address {
     }
 }
 
-impl std::fmt::Display for Address {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Address {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         self.0.fmt(formatter)
     }
 }
@@ -395,8 +405,8 @@ impl From<Identifier> for [u8; IDENTIFIER_BYTES] {
         ]
     }
 }
-impl std::fmt::Display for Identifier {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Identifier {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         for octet in <[u8; IDENTIFIER_BYTES]>::from(*self) {
             write!(formatter, "[{octet:02X}]")?;
         }
@@ -407,21 +417,21 @@ impl std::fmt::Display for Identifier {
 impl TypeId {
     /// Exact element width excludes IOA; monitoring formats own their value and time layouts.
     pub fn element_bytes(self) -> Option<usize> {
-        if let Ok(format) = crate::monitoring::Format::try_from(self) {
+        if let Ok(format) = Format::try_from(self) {
             return Some(format.bytes());
         }
-        if let Ok(format) = crate::command::Format::try_from(self) {
+        if let Ok(format) = CommandFormat::try_from(self) {
             return Some(format.bytes());
         }
-        if let Ok(format) = crate::parameter::Format::try_from(self) {
+        if let Ok(format) = ParameterFormat::try_from(self) {
             return Some(format.bytes());
         }
-        if let Ok(format) = crate::file::Format::try_from(self) {
+        if let Ok(format) = FileFormat::try_from(self) {
             return format.bytes();
         }
-        crate::security::Format::try_from(self)
+        SecurityFormat::try_from(self)
             .ok()
-            .map(crate::security::Format::bytes)
+            .map(SecurityFormat::bytes)
     }
 
     /// Process/system commands and single-object file exchanges cannot carry multiple objects.
@@ -479,7 +489,7 @@ impl Identifier {
         } else {
             count * (3 + width)
         };
-        if IDENTIFIER_BYTES + expected > crate::frame::MAX_DATA_BYTES - 4 {
+        if IDENTIFIER_BYTES + expected > frame::MAX_DATA_BYTES - 4 {
             return Err(Error::Payload);
         }
         Ok(expected)
@@ -488,7 +498,7 @@ impl Identifier {
     /// Validate exact fixed payload bounds before allocation, transport admission or receive ACK.
     pub fn validate_payload(self, payload: &[u8]) -> Result<(), Error> {
         if self.type_id == TypeId::F_SG_NA_1 {
-            return crate::file::validate_segment(self, payload);
+            return file::validate_segment(self, payload);
         }
         let expected = self.payload_bytes()?;
         if payload.len() != expected {
@@ -594,7 +604,7 @@ impl<'a> Iterator for Elements<'a> {
     }
 }
 impl ExactSizeIterator for Elements<'_> {}
-impl std::iter::FusedIterator for Elements<'_> {}
+impl FusedIterator for Elements<'_> {}
 
 impl VariableStructure {
     /// Complete explicit address count and SQ continuity are proved before any addresses are omitted.
@@ -628,7 +638,7 @@ pub enum OwnedError {
     Asdu(#[from] Error),
     /// Original native process/system request validation failure.
     #[error(transparent)]
-    Command(#[from] crate::command::Error),
+    Command(#[from] CommandError),
 }
 
 // ASDU format

@@ -3,6 +3,7 @@
 use crate::{
     domain::driver::{DriverArtifactIdentity, DriverInfo, NewDriver, StartupDriver},
     error::{NGResult, StorageResult},
+    ports::artifact_publication::ArtifactPublication,
 };
 use async_trait::async_trait;
 use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
@@ -39,7 +40,9 @@ pub trait DriverArtifactReader: Send + Sync {
 
 /// Check and persist driver registrations through the original installed pool.
 #[async_trait]
-pub trait DriverRegistrationStore: Send + Sync {
+pub trait DriverRegistrationStore: ArtifactPublication {
+    /// Recover the durable id of this exact published file after an inconclusive writer response.
+    async fn registered_artifact(&self, path: &str, checksum: &str) -> StorageResult<Option<i32>>;
     /// Check the driver type and version before publishing its file.
     async fn has_version(&self, driver_type: &str, version: &str) -> StorageResult<bool>;
 

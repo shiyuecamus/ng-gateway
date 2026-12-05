@@ -6,11 +6,14 @@ use ng_gateway_models::value::NGValue;
 use ng_gateway_sdk::northward::{
     event_ingress::NorthwardEventSender, model::WritePoint, NorthwardEvent,
 };
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use std::{
+    error::Error as StdError,
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, time};
 use tokio_util::sync::CancellationToken;
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
 /// Build one caller-owned test intent; it has no physical host or driver.
 fn control(value: bool) -> NorthwardEvent {
@@ -44,7 +47,7 @@ async fn queued_control_waits_for_the_original_durable_receipt() -> TestResult {
     };
     let (_, receipt, _) = received.into_parts();
     let receipt = receipt.ok_or("control omitted durable receipt")?;
-    assert!(tokio::time::timeout(Duration::from_millis(5), &mut future)
+    assert!(time::timeout(Duration::from_millis(5), &mut future)
         .await
         .is_err());
     assert!(receipt.send(Default::default()).is_ok());
@@ -66,7 +69,7 @@ async fn rejected_control_and_closed_ingress_remain_failures() -> TestResult {
     let reject = async {
         let event = receiver.recv().await.ok_or("missing rejected ingress")?;
         drop(event);
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        Ok::<_, Box<dyn StdError + Send + Sync>>(())
     };
     let (result, rejected) = tokio::join!(admission.forward(control(false)), reject);
     rejected?;
@@ -114,7 +117,7 @@ async fn cancelled_registration_preserves_the_unconfirmed_boundary() -> TestResu
     let abort = async {
         let event = receiver.recv().await.ok_or("missing cancelled ingress")?;
         cancel.cancel();
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(event)
+        Ok::<_, Box<dyn StdError + Send + Sync>>(event)
     };
     let (result, event) = tokio::join!(admission.forward(control(true)), abort);
     assert_eq!(result?, IngressOutcome::Cancelled);

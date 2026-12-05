@@ -1,5 +1,18 @@
 //! Authorized offline IEC engineering; ingestion does not connect or activate a driver.
 
+use engineering_goose_publication::{
+    Device, MappingRequest as EngineeringGoosePublicationMappingRequest, Point, Source,
+};
+use goose::MappingRequest as GooseMappingRequest;
+use header::HeaderName;
+use mms::MappingRequest as MmsMappingRequest;
+use publication::{
+    ContractChannel, PublicationAcquisition as PublicationPublicationAcquisition,
+    PublicationChannel as PublicationPublicationChannel,
+    PublicationRequest as PublicationPublicationRequest,
+    PublicationTarget as PublicationPublicationTarget, PublishRequest as PublicationPublishRequest,
+};
+use web::{Data, Path, Query, ServiceConfig};
 mod asset_projection;
 mod browse_projection;
 mod compare_projection;
@@ -18,7 +31,9 @@ use crate::{
     ingress::{ApiJsonLimits, EngineeringJson, RequestJson},
     middleware::RequestContext,
     rbac::{has_any_role, has_scope},
-    response::{engineering::EngineeringResponse, error::WebError, WebResponse, WebResult},
+    response::{
+        engineering::EngineeringResponse, error::WebError, handler, WebResponse, WebResult,
+    },
     ManagementServices,
 };
 use actix_multipart::Multipart;
@@ -59,7 +74,7 @@ use ng_gateway_domain::{
     web::input::RequestInput,
     PermChecker,
 };
-use ng_gateway_sdk::engineering::{declarations::IedContract, AssetDigest};
+use ng_gateway_sdk::engineering::{declarations::IedContract, AssetDigest, NsdRole};
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::time::{timeout_at, Duration, Instant};
@@ -68,7 +83,7 @@ use tokio::time::{timeout_at, Duration, Instant};
 pub(super) const ROUTER_PREFIX: &str = "/engineering/iec61850";
 
 /// Register upload, bounded preview and original-source retrieval.
-pub(crate) fn configure_routes(configuration: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+pub(crate) fn configure_routes(configuration: &mut ServiceConfig, limits: ApiJsonLimits) {
     configuration
         .app_data(limits.engineering_small)
         .route("/status", web::get().to(status))
@@ -83,40 +98,38 @@ pub(crate) fn configure_routes(configuration: &mut web::ServiceConfig, limits: A
         .service(
             web::resource("/snapshots")
                 .app_data(limits.engineering_selection)
-                .route(web::post().to(crate::response::handler::RetainedHandler(capture))),
+                .route(web::post().to(handler::RetainedHandler(capture))),
         )
         .service(
             web::resource("/comparisons")
                 .app_data(limits.engineering_selection)
-                .route(web::post().to(crate::response::handler::RetainedHandler(compare))),
+                .route(web::post().to(handler::RetainedHandler(compare))),
         )
         .route(
             "/goose/source-plans",
-            web::post().to(crate::response::handler::RetainedHandler(goose_source_plan)),
+            web::post().to(handler::RetainedHandler(goose_source_plan)),
         )
         .route("/assets/{digest}/preview", web::get().to(preview))
         .route(
             "/assets/{digest}/browse",
-            web::post().to(crate::response::handler::RetainedHandler(browse)),
+            web::post().to(handler::RetainedHandler(browse)),
         )
         .service(
             web::resource("/assets/{digest}/mapping")
                 .app_data(limits.engineering_mapping)
-                .route(web::post().to(crate::response::handler::RetainedHandler(mapping))),
+                .route(web::post().to(handler::RetainedHandler(mapping))),
         )
         .route("/assets/{digest}/original", web::get().to(original));
     configuration
         .service(
             web::resource("/assets/{digest}/publication-preview")
                 .app_data(limits.engineering_mapping)
-                .route(web::post().to(crate::response::handler::RetainedHandler(
-                    publication_preview,
-                ))),
+                .route(web::post().to(handler::RetainedHandler(publication_preview))),
         )
         .service(
             web::resource("/assets/{digest}/publish")
                 .app_data(limits.engineering_mapping)
-                .route(web::post().to(crate::response::handler::RetainedHandler(publish))),
+                .route(web::post().to(handler::RetainedHandler(publish))),
         );
 }
 
@@ -212,7 +225,7 @@ pub(crate) async fn init_rbac_rules(
 }
 
 /// Report real validator/store readiness before the browser uploads a document.
-async fn status(state: web::Data<ManagementServices>) -> WebResult<HttpResponse> {
+async fn status(state: Data<ManagementServices>) -> WebResult<HttpResponse> {
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .json(WebResponse::ok(state.engineering.status())))
@@ -223,7 +236,7 @@ type CompareInput = ComparisonRequest<AssetDigest, ComparisonStatus>;
 /// Compare two explicit persisted sources under the request's original admission.
 async fn compare(
     input: EngineeringJson<CompareInput>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<EngineeringResponse<ComparisonBody>>> {
     let EngineeringJson {
         value: request,
@@ -253,7 +266,7 @@ async fn compare(
 /// Read-only preflight exposes complete types and open authority gates from actual assets.
 async fn goose_source_plan(
     input: EngineeringJson<SourceRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<EngineeringResponse<SourcePlan>>> {
     let EngineeringJson {
         value: request,
@@ -269,7 +282,7 @@ async fn goose_source_plan(
 /// A live capture accepts a scope selection, never caller-supplied observed JSON.
 async fn capture(
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     input: EngineeringJson<CaptureRequest<ConfigurationRevision>>,
 ) -> RequestInput<WebResult<CustomizeResponder<WebResponse<AssetInfoBody>>>> {
     let EngineeringJson {
@@ -311,7 +324,7 @@ async fn capture(
 /// Consume exactly one named file, with count and byte admission before allocation.
 async fn import(
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     multipart: Multipart,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
@@ -337,9 +350,9 @@ async fn import(
 
 /// Return declaration evidence without allocating an unbounded complete graph DTO.
 async fn preview(
-    path: web::Path<AssetPath<AssetDigest>>,
-    query: web::Query<AssetPreviewQuery>,
-    state: web::Data<ManagementServices>,
+    path: Path<AssetPath<AssetDigest>>,
+    query: Query<AssetPreviewQuery>,
+    state: Data<ManagementServices>,
 ) -> WebResult<EngineeringResponse<AssetPreviewBody>> {
     let service = state.engineering.as_ref();
     service
@@ -357,8 +370,8 @@ async fn preview(
 
 /// Download original bytes; their backing owner retains the output byte reservation.
 async fn original(
-    path: web::Path<AssetPath<AssetDigest>>,
-    state: web::Data<ManagementServices>,
+    path: Path<AssetPath<AssetDigest>>,
+    state: Data<ManagementServices>,
 ) -> WebResult<HttpResponse> {
     let original = state
         .engineering
@@ -371,9 +384,9 @@ async fn original(
         AssetSource::Nsd { identity, .. } => (
             "application/xml",
             match identity.role() {
-                ng_gateway_sdk::engineering::NsdRole::Data => "nsd",
-                ng_gateway_sdk::engineering::NsdRole::Service => "snsd",
-                ng_gateway_sdk::engineering::NsdRole::Applicability => "appns",
+                NsdRole::Data => "nsd",
+                NsdRole::Service => "snsd",
+                NsdRole::Applicability => "appns",
             },
         ),
         AssetSource::Mms { .. } => ("application/json", "json"),
@@ -381,10 +394,7 @@ async fn original(
     Ok(HttpResponse::Ok()
         .insert_header((header::CONTENT_TYPE, content_type))
         .insert_header((header::CACHE_CONTROL, "no-store"))
-        .insert_header((
-            header::HeaderName::from_static("x-content-type-options"),
-            "nosniff",
-        ))
+        .insert_header((HeaderName::from_static("x-content-type-options"), "nosniff"))
         .insert_header((
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{}.{suffix}\"", path.digest),
@@ -395,14 +405,14 @@ async fn original(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NsdImport {
-    role: ng_gateway_sdk::engineering::NsdRole,
+    role: NsdRole,
 }
 
 /// Explicit role selects a schema root; all identity facts still come from verified original bytes.
 async fn import_nsd(
     context: RequestContext,
-    state: web::Data<ManagementServices>,
-    request: web::Query<NsdImport>,
+    state: Data<ManagementServices>,
+    request: Query<NsdImport>,
     multipart: Multipart,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
@@ -431,7 +441,7 @@ async fn import_nsd(
 
 async fn import_document(
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     multipart: Multipart,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
@@ -457,8 +467,8 @@ async fn import_document(
 
 /// Metadata lookup does not reinterpret an opaque supporting asset as an XML model.
 async fn asset_info(
-    path: web::Path<AssetPath<AssetDigest>>,
-    state: web::Data<ManagementServices>,
+    path: Path<AssetPath<AssetDigest>>,
+    state: Data<ManagementServices>,
 ) -> WebResult<HttpResponse> {
     let info = state
         .engineering
@@ -472,8 +482,8 @@ async fn asset_info(
 
 /// Only provenance for the current desired revision can be shown as an active contract.
 async fn current_contract(
-    path: web::Path<publication::ContractChannel>,
-    state: web::Data<ManagementServices>,
+    path: Path<ContractChannel>,
+    state: Data<ManagementServices>,
 ) -> WebResult<EngineeringResponse<Option<PublicationRecordBody>>> {
     state
         .engineering_publication
@@ -537,9 +547,9 @@ type BrowseInput = BrowseRequest<BrowseLocation<String, Vec<NodeComponent>>>;
 
 /// Resolve a native read-only location under the request's original admission.
 async fn browse(
-    path: web::Path<AssetPath<AssetDigest>>,
+    path: Path<AssetPath<AssetDigest>>,
     request: RequestJson<BrowseInput>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<EngineeringResponse<BrowseBody>>> {
     let request = request.into_inner().map(|request| BrowseCommand {
         location: match request.location {
@@ -630,12 +640,8 @@ async fn browse(
         })
 }
 
-type MmsMappingInput = mms::MappingRequest<PointMapping, ReportMapping>;
-type GooseMappingInput = goose::MappingRequest<
-    engineering_goose_publication::Device,
-    engineering_goose_publication::Source,
-    engineering_goose_publication::Point,
->;
+type MmsMappingInput = MmsMappingRequest<PointMapping, ReportMapping>;
+type GooseMappingInput = GooseMappingRequest<Device, Source, Point>;
 
 fn mms_mapping(input: MmsMappingInput) -> MappingRequest {
     MappingRequest {
@@ -648,9 +654,9 @@ fn mms_mapping(input: MmsMappingInput) -> MappingRequest {
 
 /// Complete proposal compilation is authorized as engineering preparation, without activation.
 async fn mapping(
-    path: web::Path<AssetPath<AssetDigest>>,
+    path: Path<AssetPath<AssetDigest>>,
     input: EngineeringJson<MmsMappingInput>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<EngineeringResponse<MappingBody>>> {
     let EngineeringJson {
         value: request,
@@ -667,19 +673,19 @@ async fn mapping(
         })
 }
 
-type PublicationInput = publication::PublicationRequest<
-    publication::PublicationTarget<ConfigurationRevision>,
-    publication::PublicationChannel<Status, ReportType>,
-    publication::PublicationAcquisition<MmsMappingInput, GooseMappingInput, IedContract>,
+type PublicationInput = PublicationPublicationRequest<
+    PublicationPublicationTarget<ConfigurationRevision>,
+    PublicationPublicationChannel<Status, ReportType>,
+    PublicationPublicationAcquisition<MmsMappingInput, GooseMappingInput, IedContract>,
 >;
-type PublishInput = publication::PublishRequest<PublicationInput, AssetDigest>;
+type PublishInput = PublicationPublishRequest<PublicationInput, AssetDigest>;
 
 fn publication_command(request: PublicationInput) -> PublicationRequest {
     let channel = request.channel;
     PublicationRequest {
         target: match request.target {
-            publication::PublicationTarget::Create {} => PublicationTarget::Create,
-            publication::PublicationTarget::Replace {
+            PublicationPublicationTarget::Create {} => PublicationTarget::Create,
+            PublicationPublicationTarget::Replace {
                 channel_id,
                 base_revision,
             } => PublicationTarget::Replace {
@@ -697,30 +703,28 @@ fn publication_command(request: PublicationInput) -> PublicationRequest {
             connection_config: channel.connection_config,
         },
         acquisition: match request.acquisition {
-            publication::PublicationAcquisition::Mms { mapping, contract } => {
+            PublicationPublicationAcquisition::Mms { mapping, contract } => {
                 PublicationAcquisition::Mms {
                     mapping: mms_mapping(mapping),
                     contract,
                 }
             }
-            publication::PublicationAcquisition::Goose { mapping } => {
-                PublicationAcquisition::Goose {
-                    mapping: engineering_goose_publication::MappingRequest {
-                        devices: mapping.devices,
-                        sources: mapping.sources,
-                        points: mapping.points,
-                    },
-                }
-            }
+            PublicationPublicationAcquisition::Goose { mapping } => PublicationAcquisition::Goose {
+                mapping: EngineeringGoosePublicationMappingRequest {
+                    devices: mapping.devices,
+                    sources: mapping.sources,
+                    points: mapping.points,
+                },
+            },
         },
     }
 }
 
 /// Every preview binds the complete source, desired topology and loaded driver identity.
 async fn publication_preview(
-    path: web::Path<AssetPath<AssetDigest>>,
+    path: Path<AssetPath<AssetDigest>>,
     input: EngineeringJson<PublicationInput>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<EngineeringResponse<PublicationPreviewBody>>> {
     let EngineeringJson {
         value: request,
@@ -739,10 +743,10 @@ async fn publication_preview(
 
 /// A receipt acknowledges committed desired state and carries the actual activation outcome.
 async fn publish(
-    path: web::Path<AssetPath<AssetDigest>>,
+    path: Path<AssetPath<AssetDigest>>,
     context: RequestContext,
     input: EngineeringJson<PublishInput>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<CustomizeResponder<WebResponse<PublicationReceiptBody>>>> {
     let EngineeringJson {
         value: request,

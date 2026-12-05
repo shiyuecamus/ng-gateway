@@ -1,12 +1,11 @@
 //! Exercise the four actual publication directions with canonical request and response vectors.
 
+use schemars::JsonSchema;
 mod native_payload;
 
 use self::native_payload::{IedContract, NativeDigest, SourceSelection};
 use super::{
-    mapping::{
-        goose, mms, AcquisitionView, MappedDeviceView, MappedPointView, PublicationMappingView,
-    },
+    mapping::{AcquisitionView, MappedDeviceView, MappedPointView, PublicationMappingView},
     request::{
         ContractChannel, PublicationAcquisition, PublicationChannel, PublicationRequest,
         PublicationTarget, PublishRequest,
@@ -18,7 +17,19 @@ use super::{
 use crate::management::{
     channel::{ChannelConfigurationView, ChannelPublicationView, Sha256Digest},
     connection::{ConfigurationStateView, DecimalU64},
-    engineering::browse::location::BrowseComponent,
+    engineering::{
+        browse::location::BrowseComponent,
+        publication::mapping::{
+            goose::{
+                Device, MappedSourceView, MappingRequest as GooseMappingRequest, Point,
+                Source as GooseSource,
+            },
+            mms::{
+                FieldTarget, MappedReportView, MappingPreviewView, MappingPurpose, MappingRequest,
+                PointMapping, ReportMapping, ReportPointMapping,
+            },
+        },
+    },
     schema,
 };
 use chrono::DateTime;
@@ -26,26 +37,20 @@ use serde_json::{json, Value};
 use std::{env, error::Error, path::Path};
 
 type Component = BrowseComponent<String, Vec<u32>>;
-type Field = mms::FieldTarget<Vec<Component>>;
-type Mms =
-    mms::MappingRequest<mms::PointMapping<i16, mms::MappingPurpose<Field>>, mms::ReportMapping>;
-type Goose =
-    goose::MappingRequest<goose::Device, goose::Source<String, SourceSelection>, goose::Point<i16>>;
+type Field = FieldTarget<Vec<Component>>;
+type Mms = MappingRequest<PointMapping<i16, MappingPurpose<Field>>, ReportMapping>;
+type Goose = GooseMappingRequest<Device, GooseSource<String, SourceSelection>, Point<i16>>;
 type Input = PublicationRequest<
     PublicationTarget<DecimalU64>,
     PublicationChannel<i16, i16>,
     PublicationAcquisition<Mms, Goose, IedContract>,
 >;
 type Publish = PublishRequest<Input, NativeDigest>;
-type Report<'a> = mms::MappedReportView<'a, Vec<mms::ReportPointMapping>>;
+type Report<'a> = MappedReportView<'a, Vec<ReportPointMapping>>;
 type Source =
-    goose::MappedSourceView<goose::Source<String, SourceSelection>, IedContract, Vec<NativeDigest>>;
-type MmsPreview<'a> = mms::MappingPreviewView<
-    'a,
-    Vec<MappedDeviceView<'a>>,
-    Vec<MappedPointView<'a>>,
-    Vec<Report<'a>>,
->;
+    MappedSourceView<GooseSource<String, SourceSelection>, IedContract, Vec<NativeDigest>>;
+type MmsPreview<'a> =
+    MappingPreviewView<'a, Vec<MappedDeviceView<'a>>, Vec<MappedPointView<'a>>, Vec<Report<'a>>>;
 type Mapping<'a> = PublicationMappingView<
     Vec<MappedDeviceView<'a>>,
     Vec<MappedPointView<'a>>,
@@ -295,7 +300,7 @@ fn proposal_positions(root: &mut Value) -> Result<(), Box<dyn Error>> {
     )
 }
 
-fn declarations<R: schemars::JsonSchema, V: schemars::JsonSchema>(
+fn declarations<R: JsonSchema, V: JsonSchema>(
     operation: &str,
     title: &str,
     value: &Value,
@@ -315,14 +320,14 @@ fn declarations<R: schemars::JsonSchema, V: schemars::JsonSchema>(
 fn mapping_matches_wire() -> Result<(), Box<dyn Error>> {
     let mut input = mms_request();
     let parsed: Mms = serde_json::from_value(input.clone())?;
-    let mms::MappingPurpose::Control { policy, .. } = &parsed.points[0].purpose else {
+    let MappingPurpose::Control { policy, .. } = &parsed.points[0].purpose else {
         return Err("expected a control mapping".into());
     };
     assert_eq!(policy.selection_timeout_ms, Some(DecimalU64(u64::MAX)));
     input["points"][0]["purpose"]["policy"]["selection_timeout_ms"] = json!(u64::MAX);
     assert!(serde_json::from_value::<Mms>(input).is_err());
     let payload = json!({"purpose":{"kind":"read"}});
-    let view: MmsPreview<'_> = mms::MappingPreviewView {
+    let view: MmsPreview<'_> = MappingPreviewView {
         digest: Sha256Digest([1; 32]),
         server: 0,
         access_point: Some("AP1"),

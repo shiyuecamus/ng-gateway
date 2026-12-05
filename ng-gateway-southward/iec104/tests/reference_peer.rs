@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use bytes::Bytes;
 use ng_driver_iec104::connection::{
     state::{ConnectionConfig, ConnectionLifecycle},
     Connection, ConnectionTask,
@@ -16,7 +18,13 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
 };
+use serde_json::Value as SerdeJsonValue;
+#[cfg(unix)]
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use ng_proto_iec104::interrogation::Conclusion;
 use ng_proto_iec104::{
     asdu::{Address, Asdu, Cause, Identifier, Transmission, TypeId, VariableStructure},
     command::{
@@ -24,24 +32,35 @@ use ng_proto_iec104::{
         OutputMode, Regulating, Request, SetpointQualifier, Single, StepDirection, SwitchState,
         Value as CommandValue,
     },
+    file::{
+        Acknowledgement, Encoding as FileEncoding, Length, LogBoundary, Message as FileMessage,
+        ReadyQualifier, Status, Value as FileValue,
+    },
     information::{
         CounterReading, DoublePoint, NormalizedValue, OutputCircuits, ProtectionEvent,
         ProtectionQuality, QualityDescriptor, SinglePoint, StartEvents, StepPosition,
     },
     monitoring::{Encoding, Message, Value},
+    parameter::{
+        Encoding as ParameterEncoding, Message as ParameterMessage, Qualifier,
+        Value as ParameterValue,
+    },
+    security::{Encoding as SecurityEncoding, Message as SecurityMessage, Object},
     time::{Elapsed, Full, Partial, Source},
 };
 use std::{
+    env,
     error::Error,
+    net::SocketAddr,
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     process::Command,
-    time::timeout,
+    time::{self as tokio_time, timeout},
 };
 
 /// Native reference evidence has a real retained bound; SQLite behavior is tested by Core/browser gates.
@@ -51,7 +70,7 @@ struct ReferenceProgress {
 }
 #[async_trait::async_trait]
 impl ControlProgress for ReferenceProgress {
-    async fn validate_completion_evidence(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, evidence: SerdeJsonValue) -> DriverResult<()> {
         let bytes = serde_json::to_vec(&evidence)
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
         if bytes.len() > 16384 {
@@ -69,13 +88,13 @@ impl ControlProgress for ReferenceProgress {
         }
         Ok(())
     }
-    async fn record_awaiting_termination(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_awaiting_termination(&self, _: SerdeJsonValue) -> DriverResult<()> {
         Ok(())
     }
     async fn record_termination(
         &self,
         completion: ProtocolCompletion,
-        evidence: serde_json::Value,
+        evidence: SerdeJsonValue,
     ) -> DriverResult<()> {
         if completion != ProtocolCompletion::Succeeded || evidence.is_null() {
             return Err(DriverError::ValidationError(
@@ -84,7 +103,7 @@ impl ControlProgress for ReferenceProgress {
         }
         Ok(())
     }
-    async fn record_selected(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selected(&self, evidence: SerdeJsonValue) -> DriverResult<()> {
         if evidence.is_null() {
             Err(unexpected_progress())
         } else {
@@ -94,10 +113,10 @@ impl ControlProgress for ReferenceProgress {
     async fn record_release_pending(&self, _: ControlOutcome) -> DriverResult<()> {
         Err(unexpected_progress())
     }
-    async fn record_selection_released(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_released(&self, _: SerdeJsonValue) -> DriverResult<()> {
         Err(unexpected_progress())
     }
-    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_cancelled(&self, evidence: SerdeJsonValue) -> DriverResult<()> {
         if evidence.is_null() {
             Err(unexpected_progress())
         } else {
@@ -139,7 +158,7 @@ fn control_context(deny_operate: bool) -> Result<ControlContext, Box<dyn Error>>
             },
         },
         Instant::now() + Duration::from_secs(3),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         Arc::new(ReferenceProgress { deny_operate }),
         receiving,
     ))
@@ -150,7 +169,7 @@ fn control_context(deny_operate: bool) -> Result<ControlContext, Box<dyn Error>>
 #[ignore = "requires the pinned independently built public lib60870 fixture"]
 async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
 ) -> Result<(), Box<dyn Error>> {
-    let binary = std::env::var("NG_IEC104_REFERENCE_PEER_BIN")?;
+    let binary = env::var("NG_IEC104_REFERENCE_PEER_BIN")?;
     for ioa in [7u32, 0x010007, 0xffffff] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -246,7 +265,7 @@ async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
                     .into_iter()
                     .collect::<Vec<_>>();
                 assert_eq!(u32::from(timed_points[0].address), ioa);
-                let Some(ng_proto_iec104::time::Source::Full(time)) = timed_points[0].time else {
+                let Some(Source::Full(time)) = timed_points[0].time else {
                     return Err("complete original CP56 time absent".into());
                 };
                 assert_eq!(<[u8; 7]>::from(time), [0xd2, 4, 0xd2, 0x83, 0xa5, 6, 26]);
@@ -317,7 +336,7 @@ async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
 #[ignore = "requires the source-pinned threadless interrogation peer"]
 async fn independent_interrogation_preserves_monitoring_and_control_progress(
 ) -> Result<(), Box<dyn Error>> {
-    let binary = std::env::var("NG_IEC104_INTERROGATION_PEER_BIN")?;
+    let binary = env::var("NG_IEC104_INTERROGATION_PEER_BIN")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     drop(listener);
@@ -342,7 +361,7 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
         let (session, event_loop) = connect_owned(address).await?;
         let cancel = event_loop.cancel_token();
         let io = event_loop.spawn();
-        let mut queries = tokio::task::JoinSet::new();
+        let mut queries = JoinSet::new();
         let result = async {
             assert!(
                 timeout(
@@ -355,16 +374,15 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
                 .take_asdu_receiver()
                 .await
                 .ok_or("reception source absent")?;
-            let request = Asdu::try_from(bytes::Bytes::from_static(&[
-                100, 1, 6, 0, 0x34, 0x12, 0, 0, 0, 20,
-            ]))?;
+            let request =
+                Asdu::try_from(Bytes::from_static(&[100, 1, 6, 0, 0x34, 0x12, 0, 0, 0, 20]))?;
             let native = Arc::clone(&session);
             queries.spawn(async move {
                 native
                     .interrogate(
                         request,
                         Instant::now() + Duration::from_secs(5),
-                        tokio_util::sync::CancellationToken::new().into(),
+                        CancellationToken::new().into(),
                     )
                     .await
             });
@@ -429,26 +447,19 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
             let completion = timeout(Duration::from_secs(2), queries.join_next())
                 .await?
                 .ok_or("query owner absent")???;
-            assert_eq!(
-                completion.result,
-                ng_proto_iec104::interrogation::Conclusion::Completed
-            );
+            assert_eq!(completion.result, Conclusion::Completed);
             assert_eq!(completion.acceptance.map(|facts| facts.0), Some(7));
             assert_eq!(completion.terminal.0, 10);
-            let counter = Asdu::try_from(bytes::Bytes::from_static(&[
-                101, 1, 6, 0, 0x34, 0x12, 0, 0, 0, 5,
-            ]))?;
+            let counter =
+                Asdu::try_from(Bytes::from_static(&[101, 1, 6, 0, 0x34, 0x12, 0, 0, 0, 5]))?;
             let rejected = session
                 .interrogate(
                     counter,
                     Instant::now() + Duration::from_secs(2),
-                    tokio_util::sync::CancellationToken::new().into(),
+                    CancellationToken::new().into(),
                 )
                 .await?;
-            assert_eq!(
-                rejected.result,
-                ng_proto_iec104::interrogation::Conclusion::Rejected(Cause::ActivationCon)
-            );
+            assert_eq!(rejected.result, Conclusion::Rejected(Cause::ActivationCon));
             assert_eq!(rejected.acceptance, None);
             assert_eq!(rejected.terminal.0, 71);
             Ok::<(), Box<dyn Error>>(())
@@ -481,7 +492,7 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
 async fn independent_sbo_execute_and_cancel_preserve_distinct_native_services(
 ) -> Result<(), Box<dyn Error>> {
     for cancelled in [false, true] {
-        let binary = std::env::var("NG_IEC104_INTERROGATION_PEER_BIN")?;
+        let binary = env::var("NG_IEC104_INTERROGATION_PEER_BIN")?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         drop(listener);
@@ -511,7 +522,7 @@ async fn independent_sbo_execute_and_cancel_preserve_distinct_native_services(
                     )
                     .await?
                 );
-                let request = Asdu::try_from(bytes::Bytes::from_static(&[
+                let request = Asdu::try_from(Bytes::from_static(&[
                     48, 1, 6, 0, 0x34, 0x12, 7, 0, 1, 0, 0x40, 0x80,
                 ]))?;
                 let outcome = timeout(
@@ -691,7 +702,7 @@ impl TryFrom<u8> for ExpectedMonitoring {
 #[tokio::test]
 #[ignore = "requires the freshly built independently pinned lib60870 fixture"]
 async fn it_connects_and_subscribes_asdu_and_sends_single_cmd() -> Result<(), Box<dyn Error>> {
-    let binary = std::env::var("NG_IEC104_REFERENCE_PEER_BIN")?;
+    let binary = env::var("NG_IEC104_REFERENCE_PEER_BIN")?;
     for ioa in [7u32, 0x010007, 0xffffff] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -840,8 +851,8 @@ async fn it_connects_and_subscribes_asdu_and_sends_single_cmd() -> Result<(), Bo
                         session
                             .send_control_asdu(
                                 asdu,
-                                std::time::Instant::now() + Duration::from_secs(3),
-                                tokio_util::sync::CancellationToken::new(),
+                                Instant::now() + Duration::from_secs(3),
+                                CancellationToken::new(),
                             )
                             .await?;
                         for cause in [Cause::ActivationCon, Cause::ActivationTerm] {
@@ -986,7 +997,7 @@ impl TryFrom<u8> for ExpectedCommand {
 #[ignore = "requires the pinned independently built public lib60870 fixture"]
 async fn independent_extension_objects_preserve_complete_wire_fields() -> Result<(), Box<dyn Error>>
 {
-    let binary = std::env::var("NG_IEC104_REFERENCE_PEER_BIN")?;
+    let binary = env::var("NG_IEC104_REFERENCE_PEER_BIN")?;
     for ioa in [7u32, 0x010007, 0xffffff] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -1048,15 +1059,13 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
                     assert_eq!(&asdu.raw[..3], &<[u8; 3]>::from(Address::try_from(ioa)?));
                     match kind {
                         41 => {
-                            let objects = ng_proto_iec104::security::Message::try_from((
-                                asdu.identifier,
-                                asdu.raw.as_ref(),
-                            ))?
-                            .into_iter()
-                            .collect::<Vec<_>>();
+                            let objects =
+                                SecurityMessage::try_from((asdu.identifier, asdu.raw.as_ref()))?
+                                    .into_iter()
+                                    .collect::<Vec<_>>();
                             assert_eq!(
                                 objects,
-                                vec![ng_proto_iec104::security::Object {
+                                vec![Object {
                                     address: Address::try_from(ioa)?,
                                     association_id: 0xbeef,
                                     counter: CounterReading::from([0xc7, 0xcf, 0xff, 0xff, 0xff]),
@@ -1064,7 +1073,7 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
                                 }]
                             );
                             let mut encoded = [0; 256];
-                            let used = ng_proto_iec104::security::Encoding {
+                            let used = SecurityEncoding {
                                 identifier: asdu.identifier,
                                 objects: &objects,
                             }
@@ -1072,32 +1081,30 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
                             assert_eq!(&encoded[6..used], asdu.raw.as_ref());
                         }
                         110..=113 => {
-                            let objects = ng_proto_iec104::parameter::Message::try_from((
-                                asdu.identifier,
-                                asdu.raw.as_ref(),
-                            ))?
-                            .into_iter()
-                            .collect::<Vec<_>>();
+                            let objects =
+                                ParameterMessage::try_from((asdu.identifier, asdu.raw.as_ref()))?
+                                    .into_iter()
+                                    .collect::<Vec<_>>();
                             assert_eq!(objects.len(), 1);
                             assert_eq!(u32::from(objects[0].address), ioa);
                             let expected = match kind {
-                                110 => ng_proto_iec104::parameter::Value::Normalized {
+                                110 => ParameterValue::Normalized {
                                     value: NormalizedValue::from(-16384),
-                                    qualifier: ng_proto_iec104::parameter::Qualifier::from(0xc3),
+                                    qualifier: Qualifier::from(0xc3),
                                 },
-                                111 => ng_proto_iec104::parameter::Value::Scaled {
+                                111 => ParameterValue::Scaled {
                                     value: -12345,
-                                    qualifier: ng_proto_iec104::parameter::Qualifier::from(0x84),
+                                    qualifier: Qualifier::from(0x84),
                                 },
-                                112 => ng_proto_iec104::parameter::Value::ShortFloat {
+                                112 => ParameterValue::ShortFloat {
                                     bits: (-2.5f32).to_bits(),
-                                    qualifier: ng_proto_iec104::parameter::Qualifier::from(0x43),
+                                    qualifier: Qualifier::from(0x43),
                                 },
-                                _ => ng_proto_iec104::parameter::Value::Activation(3),
+                                _ => ParameterValue::Activation(3),
                             };
                             assert_eq!(objects[0].value, expected);
                             let mut encoded = [0; 256];
-                            let used = ng_proto_iec104::parameter::Encoding {
+                            let used = ParameterEncoding {
                                 identifier: asdu.identifier,
                                 objects: &objects,
                             }
@@ -1105,64 +1112,62 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
                             assert_eq!(&encoded[6..used], asdu.raw.as_ref());
                         }
                         _ => {
-                            let objects = ng_proto_iec104::file::Message::try_from((
-                                asdu.identifier,
-                                asdu.raw.as_ref(),
-                            ))?
-                            .into_iter()
-                            .collect::<Vec<_>>();
+                            let objects =
+                                FileMessage::try_from((asdu.identifier, asdu.raw.as_ref()))?
+                                    .into_iter()
+                                    .collect::<Vec<_>>();
                             assert_eq!(objects.len(), 1);
                             assert_eq!(u32::from(objects[0].address), ioa);
                             let expected = match kind {
-                                120 => ng_proto_iec104::file::Value::Ready {
+                                120 => FileValue::Ready {
                                     file_name: 0xabcd,
-                                    length: ng_proto_iec104::file::Length::from([0x56, 0x34, 0x12]),
-                                    qualifier: ng_proto_iec104::file::ReadyQualifier::from(0x83),
+                                    length: Length::from([0x56, 0x34, 0x12]),
+                                    qualifier: ReadyQualifier::from(0x83),
                                 },
-                                121 => ng_proto_iec104::file::Value::SectionReady {
+                                121 => FileValue::SectionReady {
                                     file_name: 0xabcd,
                                     section: 0xef,
-                                    length: ng_proto_iec104::file::Length::from([0x56, 0x34, 0x12]),
-                                    qualifier: ng_proto_iec104::file::ReadyQualifier::from(0x84),
+                                    length: Length::from([0x56, 0x34, 0x12]),
+                                    qualifier: ReadyQualifier::from(0x84),
                                 },
-                                122 => ng_proto_iec104::file::Value::CallSelect {
+                                122 => FileValue::CallSelect {
                                     file_name: 0xabcd,
                                     section: 0xef,
                                     qualifier: 7,
                                 },
-                                123 => ng_proto_iec104::file::Value::Last {
+                                123 => FileValue::Last {
                                     file_name: 0xabcd,
                                     section: 0xef,
                                     qualifier: 4,
                                     checksum: 0xa7,
                                 },
-                                124 => ng_proto_iec104::file::Value::Acknowledgement {
+                                124 => FileValue::Acknowledgement {
                                     file_name: 0xabcd,
                                     section: 0xef,
-                                    qualifier: ng_proto_iec104::file::Acknowledgement::from(0x42),
+                                    qualifier: Acknowledgement::from(0x42),
                                 },
-                                125 => ng_proto_iec104::file::Value::Segment {
+                                125 => FileValue::Segment {
                                     file_name: 0xabcd,
                                     section: 0xef,
                                     data: &[0, 0x68, 0xff, 1, 0],
                                 },
-                                126 => ng_proto_iec104::file::Value::Directory {
+                                126 => FileValue::Directory {
                                     file_name: 0xabcd,
-                                    length: ng_proto_iec104::file::Length::from([0x56, 0x34, 0x12]),
-                                    status: ng_proto_iec104::file::Status::from(0xe3),
+                                    length: Length::from([0x56, 0x34, 0x12]),
+                                    status: Status::from(0xe3),
                                     creation_time: time,
                                 },
-                                _ => ng_proto_iec104::file::Value::QueryLog {
+                                _ => FileValue::QueryLog {
                                     file_name: 0xabcd,
-                                    range_start: ng_proto_iec104::file::LogBoundary::from(time),
-                                    range_stop: ng_proto_iec104::file::LogBoundary::from(
-                                        Full::from([0xff, 0xff, 63, 31, 0, 0, 255]),
-                                    ),
+                                    range_start: LogBoundary::from(time),
+                                    range_stop: LogBoundary::from(Full::from([
+                                        0xff, 0xff, 63, 31, 0, 0, 255,
+                                    ])),
                                 },
                             };
                             assert_eq!(objects[0].value, expected);
                             let mut encoded = [0; 256];
-                            let used = ng_proto_iec104::file::Encoding {
+                            let used = FileEncoding {
                                 identifier: asdu.identifier,
                                 objects: &objects,
                             }
@@ -1197,13 +1202,9 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
 
 /// The test owns its peer transport; production transport creation belongs to Connector.
 async fn connect_owned(
-    address: std::net::SocketAddr,
-) -> Result<(std::sync::Arc<Connection>, ConnectionTask), Box<dyn std::error::Error>> {
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect(address),
-    )
-    .await??;
+    address: SocketAddr,
+) -> Result<(Arc<Connection>, ConnectionTask), Box<dyn Error>> {
+    let stream = tokio_time::timeout(Duration::from_secs(5), TcpStream::connect(address)).await??;
     stream.set_nodelay(true)?;
     Ok(Connection::with_stream(ConnectionConfig::default(), stream))
 }

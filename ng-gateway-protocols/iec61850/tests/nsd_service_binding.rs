@@ -1,10 +1,16 @@
 //! Service applicability and mapping closure retain exact immutable original owners.
 
-use ng_proto_iec61850::nsd::{
-    set::{Limits as SetLimits, MappingPrimitive, NamespaceSet, ServiceBinding},
-    ComponentIdentity, Document, Error, Kind, Limits, Role,
+use ng_proto_iec61850::{
+    engineering::namespace::coverage::{Limits as CoverageLimits, Selection},
+    nsd::{
+        namespace::Rules,
+        presence::RuleSet,
+        set::{Limits as SetLimits, MappingPrimitive, NamespaceSet, ServiceBinding},
+        ComponentIdentity, Document, Error, Kind, Limits, Role,
+    },
+    scl::{Document as SclDocument, Limits as SclLimits},
 };
-use std::{env, error::Error as StdError, fs, path::PathBuf};
+use std::{env, error::Error as StdError, fs, path::PathBuf, ptr};
 
 const DATA: &str = r#"<BasicTypes><BasicType name="BOOLEAN"/><BasicType name="PhyComAddr"/></BasicTypes>
 <FunctionalConstraints><FunctionalConstraint abbreviation="ST"/></FunctionalConstraints>
@@ -57,11 +63,7 @@ fn complete_ln_scsm_parameter_resolves_the_exact_applicable_service_original(
         &mut || Ok(()),
     )?;
     let xml = r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="scsm-parameter"/><IED name="I"><AccessPoint name="AP"><Server><Authentication/><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/><LN lnClass="LTRK" inst="1" lnType="Track"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="NamPlt" type="Plate"/></LNodeType><LNodeType id="Track" lnClass="LTRK"><DO name="NamPlt" type="Plate"/><DO name="GocbTrk" type="TrackCdc"/></LNodeType><DOType id="Plate" cdc="LPL"><DA name="ldNs" bType="VisString255" fc="EX"><Val>Data:2007B</Val></DA></DOType><DOType id="TrackCdc" cdc="GTS"><DA name="dstAddress" bType="Struct" type="LocalAddress" fc="ST"/></DOType><DAType id="LocalAddress"><BDA name="Addr" bType="BOOLEAN"/></DAType></DataTypeTemplates></SCL>"#;
-    let model = ng_proto_iec61850::scl::Document::parse(
-        xml.as_bytes(),
-        ng_proto_iec61850::scl::Limits::default(),
-    )?
-    .compile()?;
+    let model = SclDocument::parse(xml.as_bytes(), SclLimits::default())?.compile()?;
     let server = &model.servers()[0];
     let node = server
         .device("ILD")
@@ -73,13 +75,13 @@ fn complete_ln_scsm_parameter_resolves_the_exact_applicable_service_original(
         .iter()
         .map(|object| {
             server.namespace_coverage(
-                ng_proto_iec61850::engineering::namespace::coverage::Selection {
+                Selection {
                     domain: "ILD",
                     logical_node: "LTRK1",
                     object: &object.name,
                 },
                 &[],
-                ng_proto_iec61850::engineering::namespace::coverage::Limits::default(),
+                CoverageLimits::default(),
                 &mut || Ok(()),
             )
         })
@@ -87,8 +89,8 @@ fn complete_ln_scsm_parameter_resolves_the_exact_applicable_service_original(
     let result = set.assess_logical_node(
         node,
         &inputs,
-        ng_proto_iec61850::nsd::namespace::Rules::Iec71Edition2,
-        ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+        Rules::Iec71Edition2,
+        RuleSet::Tr9010Edition1,
         SetLimits::default(),
         &mut || Ok(()),
     )?;
@@ -101,7 +103,7 @@ fn complete_ln_scsm_parameter_resolves_the_exact_applicable_service_original(
     assert!(target
         .component()
         .zip(service.identity().component())
-        .is_some_and(|(actual, expected)| std::ptr::eq(actual, expected)));
+        .is_some_and(|(actual, expected)| ptr::eq(actual, expected)));
     Ok(())
 }
 
@@ -136,11 +138,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
         &mut || Ok(()),
     )?;
     let xml = r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="service-parameter"/><IED name="I"><AccessPoint name="AP"><Server><Authentication/><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/><LN lnClass="GGIO" inst="1" lnType="Gio"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"/><LNodeType id="Gio" lnClass="GGIO"><DO name="Ctl" type="Spc"/></LNodeType><DOType id="Spc" cdc="SPC"><DA name="stVal" bType="BOOLEAN" fc="ST"/><DA name="Oper" bType="Struct" type="LocalOper" fc="CO"/></DOType><DAType id="LocalOper"><BDA name="ctlVal" bType="BOOLEAN"/></DAType></DataTypeTemplates></SCL>"#;
-    let model = ng_proto_iec61850::scl::Document::parse(
-        xml.as_bytes(),
-        ng_proto_iec61850::scl::Limits::default(),
-    )?
-    .compile()?;
+    let model = SclDocument::parse(xml.as_bytes(), SclLimits::default())?.compile()?;
     let object = &model.servers()[0]
         .device("ILD")
         .ok_or("LD missing")?
@@ -153,7 +151,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
     let result = set.assess_cdc_tree(
         cdc,
         object,
-        ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+        RuleSet::Tr9010Edition1,
         SetLimits::default(),
         &mut || Ok(()),
     )?;
@@ -175,11 +173,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
         "<BDA name=\"ctlVal\" bType=\"BOOLEAN\"/>",
         "<BDA name=\"ctlVal\" bType=\"INT32\"/>",
     );
-    let wrong_model = ng_proto_iec61850::scl::Document::parse(
-        wrong_xml.as_bytes(),
-        ng_proto_iec61850::scl::Limits::default(),
-    )?
-    .compile()?;
+    let wrong_model = SclDocument::parse(wrong_xml.as_bytes(), SclLimits::default())?.compile()?;
     let wrong_object = &wrong_model.servers()[0]
         .device("ILD")
         .ok_or("LD missing")?
@@ -189,7 +183,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
     let wrong = set.assess_cdc_tree(
         cdc,
         wrong_object,
-        ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+        RuleSet::Tr9010Edition1,
         SetLimits::default(),
         &mut || Ok(()),
     )?;
@@ -198,7 +192,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
         set.assess_cdc_tree(
             cdc,
             object,
-            ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+            RuleSet::Tr9010Edition1,
             SetLimits {
                 max_bytes: result.reserved_bytes - 1,
                 ..SetLimits::default()
@@ -211,7 +205,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
     set.assess_cdc_tree(
         cdc,
         object,
-        ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+        RuleSet::Tr9010Edition1,
         SetLimits::default(),
         &mut || {
             calls += 1;
@@ -223,7 +217,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
         set.assess_cdc_tree(
             cdc,
             object,
-            ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+            RuleSet::Tr9010Edition1,
             SetLimits::default(),
             &mut || {
                 current += 1;
@@ -240,11 +234,8 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
         "<DA name=\"Oper\"",
         "<DA name=\"ctlVal\" bType=\"BOOLEAN\" fc=\"CO\"/><DA name=\"Oper\"",
     );
-    let raw_parameter_model = ng_proto_iec61850::scl::Document::parse(
-        raw_parameter_xml.as_bytes(),
-        ng_proto_iec61850::scl::Limits::default(),
-    )?
-    .compile()?;
+    let raw_parameter_model =
+        SclDocument::parse(raw_parameter_xml.as_bytes(), SclLimits::default())?.compile()?;
     let raw_parameter_object = &raw_parameter_model.servers()[0]
         .device("ILD")
         .ok_or("LD missing")?
@@ -256,7 +247,7 @@ fn service_constructed_oper_preserves_its_underlying_parameter() -> Result<(), B
             set.assess_cdc_tree(
                 cdc,
                 raw_parameter_object,
-                ng_proto_iec61850::nsd::presence::RuleSet::Tr9010Edition1,
+                RuleSet::Tr9010Edition1,
                 SetLimits::default(),
                 &mut || Ok(())
             ),

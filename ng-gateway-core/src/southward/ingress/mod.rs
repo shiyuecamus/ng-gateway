@@ -1,5 +1,6 @@
 //! Authoritative, generation-fenced admission of southward point state.
 
+use parking_lot::RwLock;
 pub(crate) mod capacity;
 pub(crate) mod collection;
 mod collection_fences;
@@ -17,7 +18,6 @@ use super::{
     snapshot_cache::{SampleRejection, SnapshotScope},
     DeviceDataSnapshot, PointSnapshotEntry, SouthwardRuntime,
 };
-#[cfg(feature = "phase01-observation")]
 use crate::dirty_observation::DirtyBatch;
 use chrono::Utc;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
@@ -28,20 +28,21 @@ use ng_gateway_models::{
 };
 use ng_gateway_native::sample_batch::{NativeSampleSink, ReceivedSampleEnvelope};
 use ng_gateway_sdk::{
+    collection::CollectionContext,
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::{model::PointMeta, NorthwardData},
-    southward::types::{DataPointType, DeviceState},
+    southward::types::{DataPointType, DeviceState, Status},
     supervision::state::{ConnectionState, FailureKind, FailurePhase, FailureReport, Phase},
 };
 use std::{
-    fmt,
+    fmt::{Debug, Formatter, Result as FmtResult},
     mem::size_of,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier, Mutex, OnceLock, Weak,
     },
     time::Instant,
 };
@@ -61,7 +62,7 @@ impl SampleAllocation {
     fn transfer_to(&mut self, channel: &Arc<ChannelRetainedBudget>) -> bool {
         let same_channel = Arc::ptr_eq(&self.channel, channel);
         if !same_channel {
-            self.channel.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.channel.release(self.bytes);
         }
         self.bytes = 0;
         same_channel
@@ -72,7 +73,7 @@ impl Drop for SampleAllocation {
     fn drop(&mut self) {
         if self.bytes != 0 {
             self.global.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.channel.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.channel.release(self.bytes);
         }
     }
 }
@@ -182,11 +183,32 @@ impl<'a> SampleEnvelope<'a> {
 struct PreparedBatch {
     device_id: i32,
     device_name: String,
-    staged: Vec<(SnapshotScope, super::PointSnapshotEntry, usize)>,
+    staged: Vec<(SnapshotScope, PointSnapshotEntry, usize)>,
     old_bytes: usize,
     old_channel_bytes: usize,
     new_bytes: usize,
     changed_samples: usize,
+}
+
+/// Publication authority belongs to the ingress caller or the original polling attempt.
+enum PublicationAuthority<'a> {
+    Push(Option<Instant>),
+    Poll(&'a CollectionContext),
+}
+
+impl PublicationAuthority<'_> {
+    /// The caller holds the publication lock when it records this admission instant.
+    fn admit(&self, at: Instant) -> Result<(), IngressError> {
+        match self {
+            Self::Push(Some(deadline)) if at >= *deadline => Err(IngressError::AdmissionExpired),
+            Self::Poll(context)
+                if at >= context.deadline() || context.cancellation().is_cancelled() =>
+            {
+                Err(IngressError::CollectionExpired)
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Host capability bound to exactly one channel configuration instance.
@@ -197,20 +219,37 @@ pub(crate) struct ChannelSampleIngress {
     channel_id: i32,
     config_epoch: u64,
     session: Mutex<SessionFence>,
-    pub(crate) snapshot_group_gate: parking_lot::RwLock<()>,
+    pub(crate) snapshot_group_gate: RwLock<()>,
     retained_budget: Arc<ChannelRetainedBudget>,
-    #[cfg(test)]
-    pub(crate) commit_pause: Mutex<Option<Arc<CommitPause>>>,
+    pub(crate) commit_pause: OnceLock<Arc<CommitPause>>,
 }
 
-#[cfg(test)]
 pub(crate) struct CommitPause {
-    pub entered: std::sync::Barrier,
-    pub release: std::sync::Barrier,
+    pub entered: Barrier,
+    pub release: Barrier,
+    armed: AtomicBool,
 }
 
-impl fmt::Debug for ChannelSampleIngress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl CommitPause {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self {
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    fn enter_once(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.entered.wait();
+            self.release.wait();
+        }
+    }
+}
+
+impl Debug for ChannelSampleIngress {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("ChannelSampleIngress")
             .field("channel_id", &self.channel_id)
@@ -254,7 +293,7 @@ impl ChannelSampleIngress {
                     .map(|allocation| Arc::clone(&allocation.channel))
                 })
             })
-            .unwrap_or_else(|| Arc::new(ChannelRetainedBudget::new()));
+            .unwrap_or_else(|| Arc::new(ChannelRetainedBudget::new(&runtime.retained_memory)));
         Ok(Arc::new(Self {
             runtime: Arc::downgrade(runtime),
             bus,
@@ -270,10 +309,9 @@ impl ChannelSampleIngress {
                 next_collection: 0,
                 collections: CollectionFences::new(runtime.pending_ingress.host())?,
             }),
-            snapshot_group_gate: parking_lot::RwLock::new(()),
+            snapshot_group_gate: RwLock::new(()),
             retained_budget,
-            #[cfg(test)]
-            commit_pause: Mutex::new(None),
+            commit_pause: OnceLock::new(),
         }))
     }
 
@@ -367,8 +405,7 @@ impl ChannelSampleIngress {
         for device_id in runtime.index.channel_device_ids(self.channel_id) {
             if let Some(mut device) = runtime.index.devices.get_mut(&device_id) {
                 let was_active = device.state == DeviceState::Active;
-                let active = phase == Phase::Connected
-                    && device.status == ng_gateway_sdk::southward::types::Status::Enabled;
+                let active = phase == Phase::Connected && device.status == Status::Enabled;
                 device.state = if active {
                     DeviceState::Active
                 } else {
@@ -794,13 +831,7 @@ impl ChannelSampleIngress {
                 }
             };
             let result = self
-                .commit_batches(
-                    &runtime,
-                    prepared,
-                    None,
-                    #[cfg(feature = "phase01-observation")]
-                    None,
-                )
+                .commit_batches(&runtime, prepared, PublicationAuthority::Push(None), None)
                 .map(|accepted| accepted.receipt);
             if matches!(
                 &result,
@@ -845,8 +876,7 @@ impl ChannelSampleIngress {
                 BatchInput::Observations(data),
                 work,
             )?,
-            deadline,
-            #[cfg(feature = "phase01-observation")]
+            PublicationAuthority::Push(deadline),
             None,
         )
     }
@@ -855,11 +885,9 @@ impl ChannelSampleIngress {
         &self,
         runtime: &SouthwardRuntime,
         mut batches: PreparedBatches<'_>,
-        deadline: Option<Instant>,
-        #[cfg(feature = "phase01-observation")] mut observation: Option<&mut DirtyBatch>,
+        authority: PublicationAuthority<'_>,
+        mut observation: Option<&mut DirtyBatch>,
     ) -> Result<TimedIngressReceipt, IngressError> {
-        let publication_guard = (deadline.is_some() || batches.batches.len() > 1)
-            .then(|| self.snapshot_group_gate.write());
         let mut old_bytes = 0usize;
         let mut old_channel_bytes = 0usize;
         let mut new_bytes = 0usize;
@@ -891,26 +919,23 @@ impl ChannelSampleIngress {
             new_bytes,
         )?;
         batches.compact()?;
+        let mut commit_pause = self.commit_pause.get();
+        // A single polling device linearizes on its actual shard, including a
+        // vacant entry. Multiple devices publish behind the channel's group gate.
+        let publication_guard = (batches.batches.len() > 1
+            || matches!(authority, PublicationAuthority::Push(Some(_))))
+        .then(|| self.snapshot_group_gate.write());
+        let mut first_slot = batches
+            .batches
+            .first()
+            .map(|batch| runtime.device_snapshots.entry(batch.device_id));
         let now = Utc::now();
-        #[cfg(test)]
-        let mut first_batch = true;
-        #[cfg(test)]
-        let commit_pause = self
-            .commit_pause
-            .lock()
-            .map_err(|_| IngressError::Unavailable)?
-            .clone();
-        // No fallible operation follows this instant while the publication
-        // gate is held. Readers therefore see either the old state or the
-        // entire accepted state, even if the caller resumes after the deadline.
         let admitted_at = Instant::now();
-        if deadline.is_some_and(|deadline| admitted_at >= deadline) {
-            return Err(IngressError::AdmissionExpired);
-        }
+        authority.admit(admitted_at)?;
         for batch in batches.batches.drain(..) {
-            let mut snapshot = runtime
-                .device_snapshots
-                .entry(batch.device_id)
+            let mut snapshot = first_slot
+                .take()
+                .unwrap_or_else(|| runtime.device_snapshots.entry(batch.device_id))
                 .or_insert_with(|| {
                     DeviceDataSnapshot::new(batch.device_id, &batch.device_name, now)
                 });
@@ -929,9 +954,9 @@ impl ChannelSampleIngress {
                     if let Some(mut old) = entries.remove(&point_id) {
                         previous_revision = Some(old.revision);
                         if let Some(allocation) = &mut old.allocation {
-                            if allocation.transfer_to(&self.retained_budget)
+                            if Arc::ptr_eq(&allocation.global, &runtime.ingress_bytes)
+                                && allocation.transfer_to(&self.retained_budget)
                                 && allocation.channel_id == self.channel_id
-                                && Arc::ptr_eq(&allocation.global, &runtime.ingress_bytes)
                             {
                                 reusable_allocation = old.allocation.take();
                             }
@@ -942,7 +967,6 @@ impl ChannelSampleIngress {
                 // Receipt-only renewals preserve the prior semantic revision and clock.
                 if previous_revision != Some(entry.revision) {
                     entry.sample.state_changed_at = now;
-                    #[cfg(feature = "phase01-observation")]
                     if let Some(observer) = observation.as_deref_mut() {
                         let value = match entry.sample.value.as_ref() {
                             Some(NGValue::UInt16(value)) => Some(*value),
@@ -966,13 +990,8 @@ impl ChannelSampleIngress {
             }
             snapshot.last_update = now;
             snapshot.wake_pending |= has_samples;
-            #[cfg(test)]
-            if first_batch {
-                first_batch = false;
-                if let Some(pause) = &commit_pause {
-                    pause.entered.wait();
-                    pause.release.wait();
-                }
+            if let Some(pause) = commit_pause.take() {
+                pause.enter_once();
             }
         }
         reservation.commit();

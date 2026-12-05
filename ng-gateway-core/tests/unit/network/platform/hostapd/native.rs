@@ -1,21 +1,36 @@
 //! Actual Linux datagrams and an independent software peer exercise ownership without a radio.
 
-use super::*;
+use super::Client;
 use futures::task::AtomicWaker;
-use ng_gateway_domain::web::input::RequestOrigin;
+use ng_gateway_domain::{
+    error::{network::NetworkAdmissionError, NGError},
+    settings::NetworkStatusSettings,
+    web::input::{RequestInput, RequestOrigin},
+};
 use ng_gateway_runtime::{
-    admission::{blocking::BlockingWork, future::AdmittedFuture, output::OutputOwner, ByteBudget},
+    admission::{
+        blocking::BlockingWork,
+        future::AdmittedFuture,
+        output::{Output, OutputOwner},
+        ByteBudget, ByteLease,
+    },
     allocation::Shared,
 };
+use serde_json::Value;
 use std::{
+    error::Error as StdError,
     fs,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     task::Context,
+    time::{Duration, Instant},
 };
+use tempfile::{Builder as TempDirBuilder, TempDir};
+use tokio::time;
 
 /// The genuine test input has one original arrival, data domain and cancellation wake.
 #[derive(Debug)]
@@ -43,33 +58,30 @@ impl RequestOrigin for Origin {
     fn deadline(&self) -> Option<Instant> {
         None
     }
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.0.stopped.load(Ordering::Acquire) {
-            Err(io::ErrorKind::ConnectionAborted.into())
+            Err(StdErrorKind::ConnectionAborted.into())
         } else {
             Ok(())
         }
     }
-    fn output_owner(&self) -> io::Result<Output> {
+    fn output_owner(&self) -> StdResult<Output> {
         Output::new(Self(Arc::clone(&self.0)))
     }
 }
 impl OutputOwner for Origin {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_output(&self) -> StdResult<()> {
         self.check()
     }
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.0.wake.register(context.waker());
         self.check()
     }
     fn allocation_budget(&self) -> &ByteBudget {
         &self.0.original
     }
-    fn spawn_blocking(
-        &self,
-        _: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn spawn_blocking(&self, _: BlockingWork) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+        Err(StdErrorKind::Unsupported.into())
     }
     fn cancel_output(&self) {
         self.0.stopped.store(true, Ordering::Release);
@@ -78,7 +90,7 @@ impl OutputOwner for Origin {
 }
 
 /// Keep the exact original test domain alive through each real reply and final receiver drop.
-fn input(original: &ByteBudget, arrival: Instant) -> io::Result<(RequestInput<()>, Arc<Gate>)> {
+fn input(original: &ByteBudget, arrival: Instant) -> StdResult<(RequestInput<()>, Arc<Gate>)> {
     let gate = Arc::new(Gate {
         original: original.clone(),
         arrival,
@@ -94,19 +106,15 @@ fn input(original: &ByteBudget, arrival: Instant) -> io::Result<(RequestInput<()
 /// An owned Python peer speaks the documented native commands over real Linux Unix datagrams.
 struct Peer {
     /// Only this private directory and its server socket belong to this fixture.
-    directory: tempfile::TempDir,
+    directory: TempDir,
     /// The exact child is killed/waited before fixture storage can be retired.
     child: Child,
 }
 
 impl Peer {
     /// Readiness is written by the bound peer; a local file's existence alone is never completion.
-    async fn start(
-        mode: &str,
-        stations: u32,
-        payload: usize,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let directory = tempfile::Builder::new()
+    async fn start(mode: &str, stations: u32, payload: usize) -> Result<Self, Box<dyn StdError>> {
+        let directory = TempDirBuilder::new()
             .prefix("ng-hostapd-owner-")
             .tempdir()?;
         let code = r#"
@@ -164,13 +172,13 @@ assert retired,'client abstract address survived its query'
             if Instant::now() >= deadline {
                 return Err("peer bind deadline".into());
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            time::sleep(Duration::from_millis(5)).await;
         }
         Ok(peer)
     }
 
     /// The concrete bound directory is the only injected production OS boundary.
-    fn path(&self) -> Result<&str, Box<dyn std::error::Error>> {
+    fn path(&self) -> Result<&str, Box<dyn StdError>> {
         self.directory
             .path()
             .to_str()
@@ -178,10 +186,10 @@ assert retired,'client abstract address survived its query'
     }
 
     /// Wait for this live peer's actual first command before revoking the original input.
-    async fn entered(&self) -> Result<(), Box<dyn std::error::Error>> {
-        tokio::time::timeout(Duration::from_secs(3), async {
+    async fn entered(&self) -> Result<(), Box<dyn StdError>> {
+        time::timeout(Duration::from_secs(3), async {
             while !self.directory.path().join("entered").exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
@@ -189,7 +197,7 @@ assert retired,'client abstract address survived its query'
     }
 
     /// Independent sendto after query completion proves automatic abstract-address retirement.
-    async fn finish(&mut self) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    async fn finish(&mut self) -> Result<Value, Box<dyn StdError>> {
         fs::write(self.directory.path().join("release"), b"release")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -200,7 +208,7 @@ assert retired,'client abstract address survived its query'
             if Instant::now() >= deadline {
                 return Err("peer retirement deadline".into());
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            time::sleep(Duration::from_millis(5)).await;
         }
         Ok(serde_json::from_slice(&fs::read(
             self.directory.path().join("peer-result.json"),
@@ -236,7 +244,7 @@ impl Drop for Peer {
 /// A real independent peer returns all 300 stations, then confirms the client address vanished.
 #[tokio::test]
 async fn native_enumeration_counts_past_255_and_retires_exact_abstract_address(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let mut peer = Peer::start("normal", 300, 0).await?;
     let original = ByteBudget::try_new(256 * 1024)?;
     let (context, _gate) = input(&original, Instant::now())?;
@@ -265,7 +273,7 @@ async fn native_enumeration_counts_past_255_and_retires_exact_abstract_address(
 /// Malformed/repeated/oversized replies never become partial success and always close the socket.
 #[tokio::test]
 async fn native_bad_replies_refuse_partial_counts_and_retire_on_every_return(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["malformed", "cycle", "oversize"] {
         let mut peer = Peer::start(mode, 300, 1000).await?;
         let original = ByteBudget::try_new(256 * 1024)?;
@@ -284,9 +292,9 @@ async fn native_bad_replies_refuse_partial_counts_and_retire_on_every_return(
         if mode == "oversize" {
             assert!(matches!(
                 result,
-                Err(NGError::NetworkAdmission(
-                    ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-                ))
+                Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                    _
+                )))
             ));
         } else {
             assert_eq!(result?, None);
@@ -300,7 +308,7 @@ async fn native_bad_replies_refuse_partial_counts_and_retire_on_every_return(
 /// One original deadline spans all replies; neither a late end nor one partial station is success.
 #[tokio::test]
 async fn native_total_deadline_and_partial_timeout_do_not_renew_per_station(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for mode in ["timeout", "partial_timeout", "slow"] {
         let mut peer = Peer::start(mode, 300, 0).await?;
         let original = ByteBudget::try_new(256 * 1024)?;
@@ -317,9 +325,9 @@ async fn native_total_deadline_and_partial_timeout_do_not_renew_per_station(
         .await;
         assert!(matches!(
             result,
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Deadline(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Deadline(
+                _
+            )))
         ));
         assert_eq!(peer.finish().await?["client_address_retired"], true);
     }
@@ -329,7 +337,7 @@ async fn native_total_deadline_and_partial_timeout_do_not_renew_per_station(
 /// Revocation wakes a pending actual socket wait; no fresh input domain is created to recover.
 #[tokio::test]
 async fn native_cancellation_stops_pending_receive_and_releases_original_budget(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let mut peer = Peer::start("timeout", 300, 0).await?;
     let original = ByteBudget::try_new(256 * 1024)?;
     let (context, gate) = input(&original, Instant::now())?;
@@ -348,14 +356,14 @@ async fn native_cancellation_stops_pending_receive_and_releases_original_budget(
             peer.entered().await?;
             gate.stopped.store(true, Ordering::Release);
             gate.wake.wake();
-            Ok::<_, Box<dyn std::error::Error>>(())
+            Ok::<_, Box<dyn StdError>>(())
         }
     );
     observed?;
     assert!(matches!(
         result,
         Err(NGError::NetworkAdmission(
-            ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
+            NetworkAdmissionError::Unavailable(_)
         ))
     ));
     assert_eq!(original.used_bytes(), baseline);
@@ -366,7 +374,7 @@ async fn native_cancellation_stops_pending_receive_and_releases_original_budget(
 /// Zero/partial quota is refused before any native command, then the same domain really recovers.
 #[tokio::test]
 async fn native_receiving_refusal_precedes_send_and_same_domain_recovers(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let mut peer = Peer::start("normal", 0, 0).await?;
     let original = ByteBudget::try_new(256 * 1024)?;
     let (context, _gate) = input(&original, Instant::now())?;
@@ -381,9 +389,9 @@ async fn native_receiving_refusal_precedes_send_and_same_domain_recovers(
             .ok_or("pressure admission")?;
         assert!(matches!(
             Client::read_in(&context, "wlan0", settings, peer.path()?).await,
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         assert!(!peer.directory.path().join("entered").exists());
         drop(held);
@@ -400,7 +408,7 @@ async fn native_receiving_refusal_precedes_send_and_same_domain_recovers(
 /// Original arrival expiration and unavailable native sockets remain different outcomes.
 #[tokio::test]
 async fn native_original_arrival_and_absence_do_not_create_a_new_deadline(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let peer = Peer::start("normal", 0, 0).await?;
     let original = ByteBudget::try_new(256 * 1024)?;
     let (old, _gate) = input(&original, Instant::now() - Duration::from_secs(2))?;
@@ -415,9 +423,9 @@ async fn native_original_arrival_and_absence_do_not_create_a_new_deadline(
             peer.path()?
         )
         .await,
-        Err(NGError::NetworkAdmission(
-            ng_gateway_domain::error::network::NetworkAdmissionError::Deadline(_)
-        ))
+        Err(NGError::NetworkAdmission(NetworkAdmissionError::Deadline(
+            _
+        )))
     ));
     assert!(!peer.directory.path().join("entered").exists());
     let (fresh, _gate) = input(&original, Instant::now())?;

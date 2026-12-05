@@ -1,6 +1,7 @@
 //! Registered read-only interrogation and one canonical native request conversion.
 
 use crate::handle::Iec104Handle;
+use bytes::Bytes;
 use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_sdk::{
     capability::{Context, Definition, Reply, ResourcePermission},
@@ -9,7 +10,7 @@ use ng_gateway_sdk::{
 use ng_proto_iec104::{
     asdu::{Address, Asdu, Cause, Identifier, Transmission, TypeId, VariableStructure},
     command::{CounterQualifier, Freeze, InterrogationQualifier, Message, Object, Request, Value},
-    interrogation::{Conclusion, Kind, Target as NativeTarget},
+    interrogation::{Conclusion, Kind, Target as NativeTarget, Transaction},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -98,7 +99,7 @@ impl TryFrom<Target> for Asdu {
         .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         let request = Request::try_from(message)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-        ng_proto_iec104::interrogation::Transaction::try_from(request)
+        Transaction::try_from(request)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         Asdu::try_from(request).map_err(|error| DriverError::ConfigurationError(error.to_string()))
     }
@@ -142,7 +143,7 @@ impl Iec104Handle {
     pub(crate) async fn query(
         &self,
         id: &str,
-        payload: bytes::Bytes,
+        payload: Bytes,
         context: Context,
     ) -> DriverResult<Reply> {
         if id != INTERROGATE {
@@ -186,12 +187,13 @@ impl Iec104Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as StdError;
 
     /// Observational authority cannot carry a hidden write, an arbitrary station,
     /// an obsolete field or a raw counter freeze/reset qualifier.
     #[test]
     fn wire_request_admission_cannot_smuggle_side_effects_or_broadcasts(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for input in [
             json!({"kind":"counter","ca":1,"qualifier":69}),
             json!({"kind":"counter","ca":1,"qualifier":133}),

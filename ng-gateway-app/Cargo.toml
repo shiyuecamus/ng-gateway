@@ -13,19 +13,21 @@ ng-gateway-core = { workspace = true }
 ng-gateway-domain = { workspace = true }
 ng-gateway-repository = { workspace = true }
 ng-gateway-runtime = { workspace = true }
-ng-gateway-storage = { workspace = true }
 ng-gateway-web = { workspace = true }
 sys-locale = { workspace = true }
 terminal_size = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
-[dev-dependencies]
+chrono = { workspace = true }
+ng-gateway-models = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
 uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [features]
 ui-embedded = ["ng-gateway-web/ui-embedded"]
-phase01-observation = [
-  "ng-gateway-core/phase01-observation",
-  "ng-gateway-web/phase01-observation",
-]

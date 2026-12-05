@@ -1,5 +1,7 @@
 //! Durable, bounded observation of installed northward applications.
 
+use crate::writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit};
+use ng_gateway_runtime::admission::ByteLease;
 #[cfg(test)]
 #[path = "../../../tests/unit/resource_alarm/app_queue.rs"]
 mod tests;
@@ -18,10 +20,12 @@ use ng_gateway_domain::{
         },
         resource_quota::{northward_app_queue::NorthwardAppQueueSnapshot, QuotaAmount},
     },
-    error::{storage::StorageError, NGResult},
+    error::{storage::StorageError, NGError, NGResult},
 };
-use sea_orm::{ConnectionTrait, DatabaseTransaction, QueryResult, TransactionTrait};
-use std::collections::BTreeMap;
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, QueryResult, TransactionTrait,
+};
+use std::{collections::BTreeMap, mem};
 
 impl SqliteQuotaAlarms {
     /// Commit one bounded app page from the current sweep and return its continuation.
@@ -52,11 +56,8 @@ impl SqliteQuotaAlarms {
         };
         let mut apps = txn
             .query_all_raw(statement(
-                "SELECT app.id, app.status, app.desired_revision, app.applied_revision,
-                    app.configuration_state, s.monitor_id, s.monitor_elapsed_ms,
-                    s.owner_id, s.owner_uptime_ms, s.policy_revision, s.refusals_total,
-                    s.progress_handoffs, s.history_saturated
-               FROM app LEFT JOIN quota_alarm_app_sample s ON s.app_id=app.id
+                "SELECT app.id AS id
+               FROM app
               WHERE app.id>? AND app.id<=? ORDER BY app.id LIMIT ?",
                 [
                     after_app.into(),
@@ -66,101 +67,53 @@ impl SqliteQuotaAlarms {
             ))
             .await
             .map_err(StorageError::database)?;
+
         let more = apps.len() > APP_PAGE_SIZE;
         if more {
             apps.pop();
         }
-        let last_app = apps
-            .last()
-            .map(|row| row.try_get("", "id"))
-            .transpose()
-            .map_err(StorageError::database)?;
-        if let Some(last_app) = last_app {
-            let first_app = after_app.checked_add(1).ok_or_else(invalid_record)?;
-            let mut active = active_alarms(&txn, first_app, last_app).await?;
-            let mut rules = app_rules(&txn, first_app, last_app).await?;
-            for row in apps {
-                let app_id = row.try_get("", "id").map_err(StorageError::database)?;
-                let desired = positive(&row, "desired_revision")?;
-                let retired = row
-                    .try_get::<i16>("", "status")
-                    .map_err(StorageError::database)?
-                    == 1
-                    && row
-                        .try_get::<String>("", "configuration_state")
-                        .map_err(StorageError::database)?
-                        == "disabled"
-                    && row
-                        .try_get::<Option<i64>>("", "applied_revision")
-                        .map_err(StorageError::database)?
-                        == Some(signed(desired)?);
-                let sample = sample_app(app_id)
-                    .filter(|sample| sample.configuration_revision.0 <= desired.0);
-                let observed = sample.as_ref().map(|sample| (sample, app_refusals(sample)));
-                let mut saturated = row
-                    .try_get::<Option<bool>>("", "history_saturated")
-                    .map_err(StorageError::database)?
-                    .unwrap_or(false);
-                let scope_rules = rules
-                    .remove(&app_id)
-                    .filter(|rules| rules.len() == APP_RULE_COUNT)
-                    .ok_or_else(invalid_record)?;
-                if let Some((sample, refusals)) = observed {
-                    if sample.app_id != app_id || sample.owner_id.is_nil() {
-                        return Err(invalid_record());
-                    }
-                    let prior = app_prior(&row, sample, clock)?;
-                    let progress = sample.progress;
-                    let completions = progress.completions;
-                    let source = TransitionSource::NorthwardAppQueue {
-                        resource: QuotaAlarmResource::NorthwardAppQueue,
-                        app_id,
-                        desired_revision: desired,
-                        refusals_total: refusals,
-                        broker_acknowledged: completions.broker_acknowledged,
-                        transport_flushed: completions.transport_flushed,
-                        applied_locally: completions.applied_locally,
-                        has_pending_work: progress.has_pending_work,
-                        no_progress_age_ms: progress.no_progress_age_ms,
-                        last_completion_age_ms: progress.last_completion_age_ms,
-                    };
-                    for rule in &scope_rules {
-                        let evidence =
-                            QuotaAlarmEvidence::app_queue(rule, sample, prior, desired, refusals);
-                        let (_, refused) = observe_rule(
-                            &txn,
-                            rule,
-                            active.remove(&rule.id),
-                            RuleObservation {
-                                evidence,
-                                policy_revision: sample.configuration_revision,
-                                source,
-                            },
-                        )
-                        .await?;
-                        saturated |= refused;
-                    }
-                } else if retired {
-                    let at = Utc::now();
-                    for rule in &scope_rules {
-                        if let Some(alarm) = active.remove(&rule.id) {
-                            retire_alarm(&txn, alarm, app_id, at).await?;
-                        }
-                    }
-                }
-                record_app_sample(&txn, app_id, observed, clock, saturated).await?;
-            }
-        }
-        let next = if more {
-            Some(AppAlarmSweepCursor {
-                after_app: last_app.ok_or_else(invalid_record)?,
-                through_app,
-            })
-        } else {
-            None
-        };
+        let ids = apps
+            .iter()
+            .map(|row| row.try_get::<i32>("", "id").map_err(StorageError::database))
+            .collect::<Result<Vec<_>, _>>()?;
         txn.commit().await.map_err(StorageError::database)?;
-        Ok(next)
+        let Some(&page_end) = ids.last() else {
+            return Ok(None);
+        };
+        let bytes = ids
+            .len()
+            .saturating_mul(mem::size_of::<(i32, Option<NorthwardAppQueueSnapshot>)>());
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Maintenance,
+                    bytes,
+                    work: ids.len().saturating_mul(APP_RULE_COUNT).max(1),
+                    deadline: None,
+                },
+                || {
+                    let credit = self.writer.retain_input(bytes)?;
+                    let mut samples = Vec::new();
+                    samples
+                        .try_reserve_exact(ids.len())
+                        .map_err(|_| NGError::DataAdmission)?;
+                    for id in ids {
+                        samples.push((id, sample_app(id)));
+                    }
+                    Ok(AppPage {
+                        after_app,
+                        page_end,
+                        clock,
+                        samples,
+                        _credit: credit,
+                    })
+                },
+            )
+            .await?;
+        Ok(more.then_some(AppAlarmSweepCursor {
+            after_app: page_end,
+            through_app,
+        }))
     }
 
     /// Close active alarms only after app retirement is confirmed and delete the live sample.
@@ -414,4 +367,135 @@ async fn retire_alarm(
         }),
     )
     .await
+}
+
+struct AppPage {
+    after_app: i32,
+    page_end: i32,
+    clock: AppAlarmClock,
+    samples: Vec<(i32, Option<NorthwardAppQueueSnapshot>)>,
+    _credit: ByteLease,
+}
+#[async_trait::async_trait]
+impl WriteCommand for AppPage {
+    type Output = ();
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<()> {
+        let Self {
+            after_app,
+            page_end,
+            clock,
+            mut samples,
+            _credit,
+        } = self;
+        let txn = db.begin().await.map_err(StorageError::database)?;
+        let result: NGResult<()> = async {
+            let apps = txn
+                .query_all_raw(statement(
+                    "SELECT app.id, app.status, app.desired_revision, app.applied_revision,
+                    app.configuration_state, s.monitor_id, s.monitor_elapsed_ms,
+                    s.owner_id, s.owner_uptime_ms, s.policy_revision, s.refusals_total,
+                    s.progress_handoffs, s.history_saturated
+               FROM app LEFT JOIN quota_alarm_app_sample s ON s.app_id=app.id
+              WHERE app.id>? AND app.id<=? ORDER BY app.id LIMIT ?",
+                    [
+                        after_app.into(),
+                        page_end.into(),
+                        ((APP_PAGE_SIZE + 1) as i64).into(),
+                    ],
+                ))
+                .await
+                .map_err(StorageError::database)?;
+
+            let last_app = apps
+                .last()
+                .map(|row| row.try_get("", "id"))
+                .transpose()
+                .map_err(StorageError::database)?;
+            if let Some(last_app) = last_app {
+                let first_app = after_app.checked_add(1).ok_or_else(invalid_record)?;
+                let mut active = active_alarms(&txn, first_app, last_app).await?;
+                let mut rules = app_rules(&txn, first_app, last_app).await?;
+                for row in apps {
+                    let app_id = row.try_get("", "id").map_err(StorageError::database)?;
+                    let desired = positive(&row, "desired_revision")?;
+                    let retired = row
+                        .try_get::<i16>("", "status")
+                        .map_err(StorageError::database)?
+                        == 1
+                        && row
+                            .try_get::<String>("", "configuration_state")
+                            .map_err(StorageError::database)?
+                            == "disabled"
+                        && row
+                            .try_get::<Option<i64>>("", "applied_revision")
+                            .map_err(StorageError::database)?
+                            == Some(signed(desired)?);
+                    let sample = samples
+                        .binary_search_by_key(&app_id, |(id, _)| *id)
+                        .ok()
+                        .and_then(|index| samples[index].1.take())
+                        .filter(|sample| sample.configuration_revision.0 <= desired.0);
+                    let observed = sample.as_ref().map(|sample| (sample, app_refusals(sample)));
+                    let mut saturated = row
+                        .try_get::<Option<bool>>("", "history_saturated")
+                        .map_err(StorageError::database)?
+                        .unwrap_or(false);
+                    let scope_rules = rules
+                        .remove(&app_id)
+                        .filter(|rules| rules.len() == APP_RULE_COUNT)
+                        .ok_or_else(invalid_record)?;
+                    if let Some((sample, refusals)) = observed {
+                        if sample.app_id != app_id || sample.owner_id.is_nil() {
+                            return Err(invalid_record());
+                        }
+                        let prior = app_prior(&row, sample, clock)?;
+                        let progress = sample.progress;
+                        let completions = progress.completions;
+                        let source = TransitionSource::NorthwardAppQueue {
+                            resource: QuotaAlarmResource::NorthwardAppQueue,
+                            app_id,
+                            desired_revision: desired,
+                            refusals_total: refusals,
+                            broker_acknowledged: completions.broker_acknowledged,
+                            transport_flushed: completions.transport_flushed,
+                            applied_locally: completions.applied_locally,
+                            has_pending_work: progress.has_pending_work,
+                            no_progress_age_ms: progress.no_progress_age_ms,
+                            last_completion_age_ms: progress.last_completion_age_ms,
+                        };
+                        for rule in &scope_rules {
+                            let evidence = QuotaAlarmEvidence::app_queue(
+                                rule, sample, prior, desired, refusals,
+                            );
+                            let (_, refused) = observe_rule(
+                                &txn,
+                                rule,
+                                active.remove(&rule.id),
+                                RuleObservation {
+                                    evidence,
+                                    policy_revision: sample.configuration_revision,
+                                    source,
+                                },
+                            )
+                            .await?;
+                            saturated |= refused;
+                        }
+                    } else if retired {
+                        let at = Utc::now();
+                        for rule in &scope_rules {
+                            if let Some(alarm) = active.remove(&rule.id) {
+                                retire_alarm(&txn, alarm, app_id, at).await?;
+                            }
+                        }
+                    }
+                    record_app_sample(&txn, app_id, observed, clock, saturated).await?;
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+        commit.conclude(txn, result).await
+    }
 }

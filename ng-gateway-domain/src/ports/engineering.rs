@@ -19,7 +19,7 @@ use ng_gateway_runtime::admission::output::{Buffer as OutputBuffer, Output};
 use ng_gateway_sdk::engineering::{AssetDigest, NsdRole};
 use serde::{Serialize, Serializer};
 use std::{
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     time::Instant,
 };
 
@@ -74,10 +74,10 @@ impl<T> EngineeringOutput<T> {
         let mut bytes = OutputBuffer::new(owner)
             .map_err(|_| EngineeringError::Capacity("encoded engineering response allocation"))?;
         serde_json::to_writer(&mut bytes, value).map_err(|error| match error.io_error_kind() {
-            Some(io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock) => NGError::from(
+            Some(StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock) => NGError::from(
                 EngineeringError::Capacity("encoded engineering response allocation"),
             ),
-            Some(io::ErrorKind::TimedOut) => NGError::from(EngineeringError::Deadline),
+            Some(StdErrorKind::TimedOut) => NGError::from(EngineeringError::Deadline),
             _ => NGError::from(error),
         })?;
         Ok(bytes)
@@ -96,15 +96,15 @@ struct EncodedLength {
     remaining: usize,
 }
 impl Write for EncodedLength {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("engineering body byte admission exceeded"))?;
+            .ok_or_else(|| IoError::other("engineering body byte admission exceeded"))?;
         self.used += bytes.len();
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }

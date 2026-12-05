@@ -2,7 +2,10 @@
 
 use super::mms_capture::{DirectoryClass, Envelope, Operation, ReadPhase, Record, TypeName};
 use ng_proto_iec61850::{
-    asn1::{BitStringValue, DecodeBudget, Limits as SchemaLimits, ObjectIdentifier},
+    asn1::{
+        retention::{Budget as RetentionBudget, Limits},
+        BitStringValue, DecodeBudget, Limits as SchemaLimits, ObjectIdentifier,
+    },
     engineering::{
         directory::{Name as DirectoryName, Page as DirectoryPage, Stream as DirectoryStream},
         observation,
@@ -18,13 +21,22 @@ use ng_proto_iec61850::{
         report::rcb::{Kind, Layout},
     },
 };
-use serde::Deserialize;
+use observation::{
+    Error as ObservationError, Fcd, Input, Limits as ObservationLimits, ObservedDataSet,
+    ObservedReport, Variables,
+};
+use serde::{
+    de::{Error as DeserializeError, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     collections::{btree_map::Entry as MapEntry, BTreeMap, BTreeSet},
-    fmt,
+    error::Error as StdError,
+    fmt::{Display, Formatter, Result as FmtResult},
     mem::size_of,
+    str as std_str,
 };
 
 /// A bounded replay failure retains its original integrity and capacity category.
@@ -37,8 +49,8 @@ pub enum Error {
     Deadline,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Error {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Capacity(reason) | Self::Integrity(reason) => formatter.write_str(reason),
             Self::InvalidInput(reason) => formatter.write_str(reason),
@@ -48,7 +60,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl StdError for Error {}
 
 /// Retain the unconsumed portion of the actual admitted archive and record scratch.
 pub fn archive_scratch(maximum: usize, original_bytes: usize) -> Result<usize, Error> {
@@ -176,25 +188,22 @@ impl<'a> From<Name<'a>> for ObjectName<'a> {
 }
 struct RawList<'a, const MAX: usize>(Vec<&'a RawValue>);
 impl<'de, const MAX: usize> Deserialize<'de> for RawList<'de, MAX> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Values<const MAX: usize>;
-        impl<'de, const MAX: usize> serde::de::Visitor<'de> for Values<MAX> {
+        impl<'de, const MAX: usize> Visitor<'de> for Values<MAX> {
             type Value = RawList<'de, MAX>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, f: &mut Formatter<'_>) -> FmtResult {
                 f.write_str("bounded complete RCB values")
             }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut values = Vec::new();
                 while let Some(value) = seq.next_element::<&'de RawValue>()? {
                     if values.len() == MAX {
-                        return Err(serde::de::Error::custom(
+                        return Err(DeserializeError::custom(
                             "MMS values exceed their field bound",
                         ));
                     }
-                    values.try_reserve(1).map_err(serde::de::Error::custom)?;
+                    values.try_reserve(1).map_err(DeserializeError::custom)?;
                     values.push(value);
                 }
                 Ok(RawList(values))
@@ -206,21 +215,18 @@ impl<'de, const MAX: usize> Deserialize<'de> for RawList<'de, MAX> {
 
 struct Fields<'a>(BTreeMap<String, &'a RawValue>);
 impl<'de> Deserialize<'de> for Fields<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct FieldsVisitor;
-        impl<'de> serde::de::Visitor<'de> for FieldsVisitor {
+        impl<'de> Visitor<'de> for FieldsVisitor {
             type Value = Fields<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, f: &mut Formatter<'_>) -> FmtResult {
                 f.write_str("unique bounded MMS type fields")
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut fields = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if fields.len() == 5 || fields.contains_key(&key) {
-                        return Err(serde::de::Error::custom(
+                        return Err(DeserializeError::custom(
                             "repeated or excessive MMS type field",
                         ));
                     }
@@ -373,13 +379,11 @@ impl Budget {
                             .map_err(|_| Error::Integrity("captured UTC time"))?,
                     ),
                     "objectIdentifier" => {
-                        let mut retention = ng_proto_iec61850::asn1::retention::Budget::new(
-                            ng_proto_iec61850::asn1::retention::Limits {
-                                max_depth: 64,
-                                max_nodes: 65536,
-                                max_bytes: self.remaining,
-                            },
-                        )
+                        let mut retention = RetentionBudget::new(Limits {
+                            max_depth: 64,
+                            max_nodes: 65536,
+                            max_bytes: self.remaining,
+                        })
                         .map_err(|_| Error::Capacity("captured OID bytes"))?;
                         let oid = ObjectIdentifier::new(&bytes)
                             .and_then(|oid| oid.retain(&mut retention))
@@ -404,8 +408,8 @@ impl Budget {
             .try_reserve_exact(value.len() / 2)
             .map_err(|_| Error::Capacity("MMS octet allocation"))?;
         for pair in value.as_bytes().as_chunks::<2>().0.iter() {
-            let pair = std::str::from_utf8(pair)
-                .map_err(|_| Error::Integrity("invalid MMS hex octets"))?;
+            let pair =
+                std_str::from_utf8(pair).map_err(|_| Error::Integrity("invalid MMS hex octets"))?;
             bytes.push(
                 u8::from_str_radix(pair, 16)
                     .map_err(|_| Error::Integrity("invalid MMS hex octets"))?,
@@ -1191,33 +1195,30 @@ pub fn replay(
         ));
     }
     budget.charge(
-        specifications.len() * size_of::<observation::Fcd<'_, '_>>()
-            + domains.len() * size_of::<&str>(),
+        specifications.len() * size_of::<Fcd<'_, '_>>() + domains.len() * size_of::<&str>(),
     )?;
     let domains = domains.into_iter().collect::<Vec<_>>();
     let roots = specifications
         .iter()
-        .map(
-            |(domain, node, object, fc, specification)| observation::Fcd {
-                domain,
-                logical_node: node,
-                object,
-                functional_constraint: *fc,
-                specification,
-                read: captured_reads.get(&(*domain, *node, *object, *fc as u8)),
-            },
-        )
+        .map(|(domain, node, object, fc, specification)| Fcd {
+            domain,
+            logical_node: node,
+            object,
+            functional_constraint: *fc,
+            specification,
+            read: captured_reads.get(&(*domain, *node, *object, *fc as u8)),
+        })
         .collect::<Vec<_>>();
     budget.charge(
         data_sets
             .len()
-            .checked_mul(size_of::<observation::ObservedDataSet<'_, '_>>())
+            .checked_mul(size_of::<ObservedDataSet<'_, '_>>())
             .ok_or(Error::Capacity("captured data set headers"))?,
     )?;
     let data_sets = data_sets
         .iter()
         .map(
-            |(domain, logical_node, name, deletable, members)| observation::ObservedDataSet {
+            |(domain, logical_node, name, deletable, members)| ObservedDataSet {
                 domain,
                 logical_node,
                 name,
@@ -1234,28 +1235,26 @@ pub fn replay(
     budget.charge(
         reports
             .len()
-            .checked_mul(size_of::<observation::ObservedReport<'_, '_>>())
+            .checked_mul(size_of::<ObservedReport<'_, '_>>())
             .ok_or(Error::Capacity("RCB graph input"))?,
     )?;
     let reports = reports
         .iter()
         .map(
-            |(domain, logical_node, name, kind, specification, _, value)| {
-                observation::ObservedReport {
-                    domain,
-                    logical_node,
-                    name,
-                    kind: *kind,
-                    specification,
-                    value,
-                }
+            |(domain, logical_node, name, kind, specification, _, value)| ObservedReport {
+                domain,
+                logical_node,
+                name,
+                kind: *kind,
+                specification,
+                value,
             },
         )
         .collect::<Vec<_>>();
     budget.charge(
         directory_streams
             .len()
-            .checked_mul(size_of::<observation::Variables<'_, '_>>())
+            .checked_mul(size_of::<Variables<'_, '_>>())
             .ok_or(Error::Capacity("closed variable directory model input"))?,
     )?;
     let mut variable_directories = Vec::new();
@@ -1264,7 +1263,7 @@ pub fn replay(
         .map_err(|_| Error::Capacity("closed variable directory model allocation"))?;
     for ((class, domain), stream) in &directory_streams {
         if *class == DirectoryClass::Variables {
-            variable_directories.push(observation::Variables {
+            variable_directories.push(Variables {
                 domain: domain.ok_or(Error::Integrity("closed variable directory lacks domain"))?,
                 stream,
             });
@@ -1272,7 +1271,7 @@ pub fn replay(
     }
     checkpoint().map_err(protocol_error)?;
     let model = Model::from_observations(
-        observation::Input {
+        Input {
             variable_directories: &variable_directories,
             named_types: &definitions,
             reports: &reports,
@@ -1280,10 +1279,10 @@ pub fn replay(
             domains: &domains,
             fcds: &roots,
         },
-        observation::Limits {
+        ObservationLimits {
             max_bytes: budget.remaining,
             max_depth: 64,
-            ..observation::Limits::default()
+            ..ObservationLimits::default()
         },
     )
     .map_err(observation_error)?;
@@ -1304,9 +1303,9 @@ fn protocol_error(error: ProtocolError) -> Error {
 }
 
 /// Preserve the graph owner's quota/allocation category through the HTTP error boundary.
-fn observation_error(error: observation::Error) -> Error {
+fn observation_error(error: ObservationError) -> Error {
     match error {
-        observation::Error::Limit(_) | observation::Error::Allocation => {
+        ObservationError::Limit(_) | ObservationError::Allocation => {
             Error::Capacity("observed engineering graph")
         }
         other => Error::InvalidInput(other.to_string()),

@@ -1,6 +1,8 @@
 //! Explicit engineering publication intent, separated from the committed topology.
 
 use crate::management::channel::ChannelConnectionPolicyRequest;
+#[cfg(test)]
+use schemars::{Schema, SchemaGenerator};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -46,7 +48,7 @@ pub struct PublicationChannel<Status, ReportMode> {
 }
 
 #[cfg(test)]
-pub(super) fn binary_code(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+pub(super) fn binary_code(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type": "integer", "enum": [0, 1]})
 }
 

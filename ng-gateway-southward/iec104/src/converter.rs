@@ -13,11 +13,12 @@ use ng_gateway_sdk::{
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
         types::AccessMode,
-        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
 };
 use ng_proto_iec104::asdu::{Address, TypeId};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// IEC104 default model converter.
@@ -139,19 +140,17 @@ impl SouthwardModelConverter for Iec104Converter {
             command: action.command,
             input_parameters: inputs
                 .into_iter()
-                .map(|parameter| {
-                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
-                })
+                .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
                 .collect(),
         }))
     }
 }
 
 /// Preserve the independently bounded common address without truncating input.
-fn checked_ca(config: &serde_json::Value) -> DriverResult<u16> {
+fn checked_ca(config: &Value) -> DriverResult<u16> {
     config
         .get("ca")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .and_then(|value| u16::try_from(value).ok())
         .filter(|value| *value != 0)
         .ok_or_else(|| {
@@ -161,10 +160,10 @@ fn checked_ca(config: &serde_json::Value) -> DriverResult<u16> {
         })
 }
 
-fn checked_ioa(config: &serde_json::Value) -> DriverResult<Address> {
+fn checked_ioa(config: &Value) -> DriverResult<Address> {
     let value = config
         .get("ioa")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(|| {
             DriverError::ConfigurationError("IEC104 IOA must be an unsigned 24-bit integer".into())
@@ -172,10 +171,10 @@ fn checked_ioa(config: &serde_json::Value) -> DriverResult<Address> {
     Address::try_from(value).map_err(|error| DriverError::ConfigurationError(error.to_string()))
 }
 
-fn checked_type_id(config: &serde_json::Value) -> DriverResult<TypeId> {
+fn checked_type_id(config: &Value) -> DriverResult<TypeId> {
     let value = config
         .get("typeId")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .and_then(|value| u8::try_from(value).ok())
         .ok_or_else(|| {
             DriverError::ConfigurationError("IEC104 typeId must be an unsigned octet".into())
@@ -186,6 +185,9 @@ fn checked_type_id(config: &serde_json::Value) -> DriverResult<TypeId> {
 #[cfg(test)]
 mod address_tests {
     use super::*;
+    use ng_gateway_sdk::southward::types::Status;
+    use serde_json::Value;
+    use std::error::Error as StdError;
     #[test]
     fn address_and_type_overflow_never_alias_a_valid_target() -> DriverResult<()> {
         for value in [0, 65_535, 65_536, 16_777_215] {
@@ -225,7 +227,7 @@ mod address_tests {
     /// Configuration station identity is nonzero, without narrowing native wire CA facts.
     #[test]
     fn configured_device_ca_admission_keeps_the_documented_full_nonzero_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let cases = [
             (serde_json::json!(0), None),
             (serde_json::json!(1), Some(1)),
@@ -237,7 +239,7 @@ mod address_tests {
             (serde_json::json!(1.5), None),
             (serde_json::json!("1"), None),
             (serde_json::json!(true), None),
-            (serde_json::Value::Null, None),
+            (Value::Null, None),
         ];
         for (value, expected) in cases {
             let model = DeviceModel {
@@ -245,7 +247,7 @@ mod address_tests {
                 channel_id: 2,
                 device_name: "configured-source".into(),
                 device_type: "test".into(),
-                status: ng_gateway_sdk::southward::types::Status::Enabled,
+                status: Status::Enabled,
                 driver_config: Some(serde_json::json!({"ca":value})),
             };
             match Iec104Converter.convert_runtime_device(model) {
@@ -267,6 +269,7 @@ mod address_tests {
 #[cfg(test)]
 mod runtime_type_admission_tests {
     use super::*;
+    use crate::metadata;
     use ng_gateway_models::value::data_type::DataType;
     use ng_gateway_sdk::{
         southward::{model::Parameter, types::DataPointType},
@@ -400,7 +403,7 @@ mod runtime_type_admission_tests {
                 })
                 .collect()
         }
-        let schemas = crate::metadata::build_metadata();
+        let schemas = metadata::build_metadata();
         assert_eq!(
             identities(&schemas.point)?,
             Iec104Point::MONITORING_TYPES

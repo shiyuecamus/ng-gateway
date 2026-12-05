@@ -7,9 +7,12 @@ use super::{
     BasicType, DataNode, DataSet, EnumValue, FunctionalConstraint, LogicalNode, MmsScalar,
     NodeKind, ReportControl, Server, ValueType,
 };
-use crate::mms::{
-    alternate::{AlternateAccess, Selection},
-    codec::{ObjectName, VariableDefinition},
+use crate::{
+    engineering::mapping::Rules,
+    mms::{
+        alternate::{AlternateAccess, Selection},
+        codec::{ObjectName, VariableDefinition},
+    },
 };
 use std::{collections::BTreeMap, mem::size_of};
 
@@ -20,7 +23,7 @@ pub struct Input<'a> {
     pub observation: &'a Server,
     pub domains: &'a [&'a str],
     /// Exact captured applicability, positionally bound to each selected domain.
-    pub mappings: &'a [Option<super::mapping::Rules>],
+    pub mappings: &'a [Option<Rules>],
 }
 
 /// Independent retained-descriptor, byte and semantic-work bounds.
@@ -319,7 +322,7 @@ impl<'a> Comparison<'a> {
                     "mapping requires its captured observed domain",
                 ));
             }
-            budget.admit::<(&str, Option<super::mapping::Rules>)>(4)?;
+            budget.admit::<(&str, Option<Rules>)>(4)?;
             domains.insert(*domain, *mapping);
         }
         let mut fields = BTreeMap::new();
@@ -502,11 +505,7 @@ fn dimensions(left: &DataNode, right: &DataNode) -> Status {
 }
 
 /// Only exact supported representation rules produce agreement, never semantic nameplate claims.
-fn representation(
-    left: &DataNode,
-    right: &DataNode,
-    mapping: Option<super::mapping::Rules>,
-) -> Status {
+fn representation(left: &DataNode, right: &DataNode, mapping: Option<Rules>) -> Status {
     match (&left.kind, &right.kind) {
         (
             NodeKind::Value(ValueType::Declared(BasicType::PhysicalCommunicationAddress)),
@@ -601,11 +600,7 @@ fn field_facts(
 }
 
 /// Preserve type constraints; unsupported semantic mappings remain explicitly unknown.
-pub(super) fn scalar(
-    declared: BasicType,
-    observed: MmsScalar,
-    mapping: Option<super::mapping::Rules>,
-) -> Status {
+pub(super) fn scalar(declared: BasicType, observed: MmsScalar, mapping: Option<Rules>) -> Status {
     let same = match declared {
         BasicType::Boolean => observed == MmsScalar::Boolean,
         BasicType::Signed(width) => observed == MmsScalar::Signed(width),
@@ -644,9 +639,7 @@ pub(super) fn scalar(
             observed == MmsScalar::VisibleString(-i32::from(maximum))
         }
         BasicType::ObjectReference => match mapping {
-            Some(super::mapping::Rules::Iec81Edition2) => {
-                observed == MmsScalar::VisibleString(-129)
-            }
+            Some(Rules::Iec81Edition2) => observed == MmsScalar::VisibleString(-129),
             None => return Status::Unknown,
         },
         BasicType::Octets(maximum) => {

@@ -6,6 +6,7 @@ use ng_gateway_domain::domain::control::{
     ControlCapacity, ControlOperation, ControlOperationEvent,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, QueryResult};
+use serde::de::value::Error as ValueError;
 use uuid::Uuid;
 
 /// The caller owns the original transaction and its later commit/rollback boundary.
@@ -66,16 +67,16 @@ fn event_from_row(row: QueryResult) -> Result<ControlOperationEvent, ControlErro
             .try_get::<Option<String>>("", "previous_state")?
             .map(|value| value.parse())
             .transpose()
-            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+            .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
         state: row
             .try_get::<String>("", "state")?
             .parse()
-            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+            .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
         phase: row
             .try_get::<Option<String>>("", "phase")?
             .map(|value| value.parse())
             .transpose()
-            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+            .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
         actor: row.try_get("", "actor")?,
         reason: row.try_get("", "reason")?,
         evidence: row

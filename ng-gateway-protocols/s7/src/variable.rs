@@ -5,6 +5,7 @@ use crate::{
     error::Error,
     pdu::{Kind, Pdu},
     scalar::{Area, ReturnCode, ScalarType},
+    value::Value,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -261,7 +262,7 @@ pub fn write_request(items: &[(Variable, &[u8])]) -> Result<Bytes, Error> {
             if variable.count != 1 {
                 return Err(Error::Value("string array write"));
             }
-            crate::value::Value::decode(variable.transport_size, payload)?;
+            Value::decode(variable.transport_size, payload)?;
         } else if payload.len() != variable.byte_len() {
             return Err(Error::Value("write memory footprint"));
         }

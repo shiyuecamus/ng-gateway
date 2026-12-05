@@ -5,6 +5,7 @@
 //! independent backing owner, and identity lookup retires its decoded graph.
 //! Existing raw transaction/writer producers retain their separate responsibilities.
 
+use sqlx::Error as SqlxError;
 pub(super) mod decode;
 pub(super) mod typed;
 
@@ -23,7 +24,7 @@ use sea_orm::{
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DatabaseTransaction, DbErr,
     QueryResult, RuntimeErr,
 };
-use std::fmt;
+use std::fmt::Arguments as FmtArguments;
 use uuid::Uuid;
 
 // LIMIT 1 preserves the original fetch_optional native row cap while permitting
@@ -258,14 +259,14 @@ impl HistoryArguments {
         self.display(format_args!("{text}"))
     }
 
-    fn display(&mut self, arguments: fmt::Arguments<'_>) -> Result<(), ControlError> {
+    fn display(&mut self, arguments: FmtArguments<'_>) -> Result<(), ControlError> {
         let value = self
             .owner
             .format(arguments)
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.values
             .add(value)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(query)?;
         Ok(())
     }
@@ -360,13 +361,13 @@ fn completion(count: usize, receiving: &Shared<DataLease>) -> Result<(), Control
     ))
     .into())
 }
-fn query(error: sqlx::Error) -> ControlError {
+fn query(error: SqlxError) -> ControlError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
-fn acquire(error: sqlx::Error) -> ControlError {
+fn acquire(error: SqlxError) -> ControlError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()

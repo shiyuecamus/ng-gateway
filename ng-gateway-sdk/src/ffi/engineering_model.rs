@@ -23,7 +23,9 @@ use crate::{
         Provenance, ReadContext,
     },
     error::{DriverError, DriverResult},
+    ffi::owned::Prepared,
 };
+use tokio::time;
 
 use bytes::Bytes;
 use std::{
@@ -143,7 +145,7 @@ impl NativeEngineeringModelInputs {
         let object = tokio::select! {
             biased;
             _ = context.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(context.deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(context.deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             result = operation.object() => result.map_err(read_error)?,
         };
         let mut raw = MaybeUninit::<NgEngineeringModelInputView>::zeroed();
@@ -317,7 +319,7 @@ pub fn offer(input: ModelInput, original: &ByteBudget) -> Result<Reply, u32> {
         DeclarationSource::NotApplicable | DeclarationSource::Unrecorded => Bytes::new(),
     };
     let storage =
-        owned::Prepared::<HostedModelInput>::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+        Prepared::<HostedModelInput>::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
     Ok(Reply::offered(OfferedObject::model_input(
         storage,
         HostedModelInput { input, declaration },

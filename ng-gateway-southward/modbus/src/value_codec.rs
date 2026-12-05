@@ -1,7 +1,9 @@
 //! SDK projection after complete native field assembly; exactly one uplink transform.
 
-use crate::layout::Layout;
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use crate::layout::{Error as LayoutError, Layout};
+use ng_gateway_models::value::{
+    binary::BinaryValue, data_type::DataType, NGValue, NGValueCastError,
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::codec::ValueCodec,
@@ -58,7 +60,7 @@ pub(crate) fn decode(
         DriverError::CodecError("Modbus field exceeds native address capacity".into())
     })?;
     validate(wire, quantity)?;
-    let layout_error = |error: crate::layout::Error| DriverError::CodecError(error.to_string());
+    let layout_error = |error: LayoutError| DriverError::CodecError(error.to_string());
     let raw = match wire {
         DataType::Boolean => NGValue::Boolean(
             u16::from_be_bytes(layout.scalar::<2>(words).map_err(layout_error)?) != 0,
@@ -113,9 +115,7 @@ pub(crate) fn decode(
                 .map_err(|_| DriverError::CodecError("Modbus String field is not UTF-8".into()))?;
             NGValue::String(Arc::from(text))
         }
-        DataType::Binary => NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
-            layout.bytes(words),
-        )),
+        DataType::Binary => NGValue::Binary(BinaryValue::from(layout.bytes(words))),
         DataType::UInt8 | DataType::Int8 | DataType::Int128 => {
             return Err(DriverError::ConfigurationError(
                 "unqualified native register width".into(),
@@ -140,7 +140,7 @@ pub(crate) fn encode(
             "Modbus normalized wire value has another data type".into(),
         ));
     }
-    let cast = |error: ng_gateway_models::value::NGValueCastError| {
+    let cast = |error: NGValueCastError| {
         DriverError::ValidationError(format!(
             "Modbus wire value cannot be cast to {wire:?}: {error}"
         ))

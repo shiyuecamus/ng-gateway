@@ -1,7 +1,9 @@
 //! Canonical exact original namespace selections shared by Core and native preparation.
 
 use super::AssetDigest;
+use crate::engineering::NsdRole;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Explicit original namespace basis; empty selection grants no namespace qualification.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -32,9 +34,9 @@ impl NamespaceBasis {
         {
             return Err("namespace basis exceeds its complete original count");
         }
-        let mut seen = std::collections::BTreeMap::new();
+        let mut seen = BTreeMap::new();
         for digest in &self.data {
-            if seen.insert(*digest, super::NsdRole::Data).is_some()
+            if seen.insert(*digest, NsdRole::Data).is_some()
                 || [declaration, observation].contains(digest)
             {
                 return Err("namespace data originals must be independent and unique");
@@ -42,12 +44,10 @@ impl NamespaceBasis {
         }
         for binding in &self.services {
             if !self.data.contains(&binding.data)
+                || seen.insert(binding.service, NsdRole::Service).is_some()
                 || seen
-                    .insert(binding.service, super::NsdRole::Service)
-                    .is_some()
-                || seen
-                    .insert(binding.applicability, super::NsdRole::Applicability)
-                    .is_some_and(|role| role != super::NsdRole::Applicability)
+                    .insert(binding.applicability, NsdRole::Applicability)
+                    .is_some_and(|role| role != NsdRole::Applicability)
                 || [declaration, observation].contains(&binding.service)
                 || [declaration, observation].contains(&binding.applicability)
                 || binding.primitives.len() > 2

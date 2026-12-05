@@ -8,7 +8,7 @@ use ng_gateway_sdk::{
 use std::{
     env,
     fs::OpenOptions,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Error as IoError, Result as StdResult, Write},
     path::PathBuf,
     sync::{Mutex, OnceLock},
     time::Instant,
@@ -46,8 +46,8 @@ fn capture() -> Option<&'static Capture> {
     CAPTURE
         .get_or_init(|| {
             Some(Capture {
-                origin: Instant::now(),
                 path: PathBuf::from(env::var_os(OUTPUT_ENV)?),
+                origin: Instant::now(),
                 rows: Mutex::new(Rows {
                     data: Vec::with_capacity(MAX_ROWS),
                     limit_reached: false,
@@ -55,6 +55,10 @@ fn capture() -> Option<&'static Capture> {
             })
         })
         .as_ref()
+}
+
+pub(super) fn enabled() -> bool {
+    capture().is_some()
 }
 
 impl Capture {
@@ -73,13 +77,13 @@ impl Capture {
         }
     }
 
-    fn write(&self, mut output: impl Write) -> io::Result<()> {
+    fn write(&self, mut output: impl Write) -> StdResult<()> {
         let rows = self
             .rows
             .lock()
-            .map_err(|_| io::Error::other("fan-out observation is invalid"))?;
+            .map_err(|_| IoError::other("fan-out observation is invalid"))?;
         if rows.limit_reached || rows.data.is_empty() {
-            return Err(io::Error::other(
+            return Err(IoError::other(
                 "fan-out observation is empty or exceeded its row bound",
             ));
         }
@@ -182,14 +186,14 @@ impl Activity {
 }
 
 /// Write the buffered observations after the owned Gateway has stopped.
-pub fn write() -> io::Result<()> {
+pub fn write() -> StdResult<()> {
     if env::var_os(OUTPUT_ENV).is_none() {
         return Ok(());
     }
     let owner = CAPTURE
         .get()
         .and_then(Option::as_ref)
-        .ok_or_else(|| io::Error::other("fan-out observation never started"))?;
+        .ok_or_else(|| IoError::other("fan-out observation never started"))?;
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)

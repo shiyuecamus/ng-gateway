@@ -1,7 +1,7 @@
 //! Inspect the visible declared type surface of a compiled Rust crate.
 
 use crate::{Definition, TypeOwners};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use ra_ap_hir::{
     db::HirDatabase, Adt, AssocItem, Field, Function, GenericDef, GenericParam, HasVisibility,
     Impl, Module, ModuleDef, Type, Visibility,
@@ -33,7 +33,7 @@ impl Surface {
         database: &dyn HirDatabase,
         vfs: &Vfs,
         module_prefix: Vec<String>,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let krate = root.krate(database);
         ensure!(
             root == krate.root_module(database),
@@ -209,7 +209,7 @@ fn record_field(
     entries: &mut Vec<Entry>,
     database: &dyn HirDatabase,
     vfs: &Vfs,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let edition = item
         .module(database)
         .context("Public field lacks a module")?
@@ -231,7 +231,7 @@ fn record_function(
     entries: &mut Vec<Entry>,
     database: &dyn HirDatabase,
     vfs: &Vfs,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let item = ModuleDef::Function(function);
     for (index, argument) in function.params_without_self(database).iter().enumerate() {
         record(
@@ -255,7 +255,7 @@ fn record_function_bounds(
     entries: &mut Vec<Entry>,
     database: &dyn HirDatabase,
     vfs: &Vfs,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let item = ModuleDef::Function(function);
     let edition = function.module(database).krate(database).edition(database);
     for parameter in GenericDef::from(function).params(database) {
@@ -270,7 +270,7 @@ fn record_function_bounds(
             .trait_bounds(database)
             .into_iter()
             .map(|bound| Definition::resolve(bound.into(), database, vfs))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<AnyhowResult<Vec<_>>>()?;
         if bounds.is_empty() {
             continue;
         }
@@ -300,7 +300,7 @@ fn record(
     entries: &mut Vec<Entry>,
     database: &dyn HirDatabase,
     vfs: &Vfs,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let item = Definition::resolve(item, database, vfs)?;
     let shape = TypeOwners::resolve(&ty, database, vfs)
         .with_context(|| format!("Resolve {} {slot}", item.definition))?;

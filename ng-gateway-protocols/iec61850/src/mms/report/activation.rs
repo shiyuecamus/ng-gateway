@@ -5,7 +5,8 @@
 //! This owner stops after enable acknowledgement: GI ownership, complete
 //! coverage, stream continuity and host acceptance remain separate gates.
 
-use super::{binding::Binding, rcb};
+use super::binding::Binding;
+use crate::mms::report::rcb::{Kind, State, Triggers};
 use std::sync::Arc;
 
 /// The selected policy must be supported by engineering evidence outside this
@@ -27,7 +28,7 @@ pub enum Action {
     WriteResv(bool),
     WriteResvTms(i16),
     WriteEntryId([u8; 8]),
-    WriteTrgOps(rcb::Triggers),
+    WriteTrgOps(Triggers),
     ReadRcb,
     WriteRptEna(bool),
 }
@@ -86,18 +87,14 @@ pub struct Activation {
     binding: Arc<Binding>,
     policy: Policy,
     anchor: Option<[u8; 8]>,
-    desired_triggers: Option<rcb::Triggers>,
+    desired_triggers: Option<Triggers>,
     trigger_configured: bool,
     phase: Phase,
     failure: Option<Issue>,
 }
 
 impl Activation {
-    pub fn new(
-        binding: Arc<Binding>,
-        observed: &rcb::State<'_>,
-        policy: Policy,
-    ) -> Result<Self, Issue> {
+    pub fn new(binding: Arc<Binding>, observed: &State<'_>, policy: Policy) -> Result<Self, Issue> {
         Self::validate_identity(&binding, observed)?;
         if observed.enabled {
             return Err(Issue::AlreadyEnabled);
@@ -106,7 +103,7 @@ impl Activation {
             return Err(Issue::PreexistingGi);
         }
         let anchor = match observed.kind {
-            rcb::Kind::Unbuffered => {
+            Kind::Unbuffered => {
                 match (policy, observed.reservation) {
                     (Policy::UrUnreserved, Some(false)) | (Policy::UrPreconfigured, Some(true)) => {
                     }
@@ -114,7 +111,7 @@ impl Activation {
                 }
                 None
             }
-            rcb::Kind::Buffered => {
+            Kind::Buffered => {
                 // Positive ResvTms can outlive an association. The new client
                 // must request reservation; the server arbitrates ownership.
                 match (policy, observed.reservation_time_seconds) {
@@ -235,7 +232,7 @@ impl Activation {
 
     /// Verify the whole RCB after reservation/anchor and after enable. A
     /// successful write alone does not authorize a report baseline.
-    pub fn readback(&mut self, observed: &rcb::State<'_>) -> Result<(), Issue> {
+    pub fn readback(&mut self, observed: &State<'_>) -> Result<(), Issue> {
         if !matches!(
             self.phase,
             Phase::AwaitStateReadback | Phase::AwaitEnabledReadback
@@ -289,7 +286,7 @@ impl Activation {
     /// A successful read on the same association must still show this exact
     /// enabled RCB use. The caller closes the association on any error.
     /// Owner bytes are diagnostic, never an ownership proof.
-    pub fn live_readback(&self, observed: &rcb::State<'_>) -> Result<(), Issue> {
+    pub fn live_readback(&self, observed: &State<'_>) -> Result<(), Issue> {
         if self.phase != Phase::EnabledWithoutBaseline {
             return Err(Issue::UnexpectedTransition);
         }
@@ -316,8 +313,8 @@ impl Activation {
         }
     }
 
-    fn validate_identity(binding: &Binding, observed: &rcb::State<'_>) -> Result<(), Issue> {
-        if binding.buffered() != (observed.kind == rcb::Kind::Buffered)
+    fn validate_identity(binding: &Binding, observed: &State<'_>) -> Result<(), Issue> {
+        if binding.buffered() != (observed.kind == Kind::Buffered)
             || binding.report_id() != observed.report_id
             || binding.data_set() != observed.data_set
             || binding.conf_rev() != u128::from(observed.conf_rev)
@@ -329,7 +326,7 @@ impl Activation {
             .map_err(|_| Issue::UnsupportedOptions)
     }
 
-    fn reservation_confirmed(&self, observed: &rcb::State<'_>) -> bool {
+    fn reservation_confirmed(&self, observed: &State<'_>) -> bool {
         match self.policy {
             Policy::UrUnreserved | Policy::UrPreconfigured => observed.reservation == Some(true),
             Policy::BrTimed { .. } => observed

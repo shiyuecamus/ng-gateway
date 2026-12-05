@@ -1,11 +1,27 @@
-use crate::{UiArtifactError, UiArtifactStore, UiBuildLimits};
+use crate::{PublicationStep, UiArtifactError, UiArtifactStore, UiBuildLimits};
+use ng_gateway_ui_manifest::{UiManifestDecoder, UiManifestLimits};
 use std::{
     error::Error,
-    fs,
+    fs::{self, File, FileTimes, OpenOptions},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{os::unix::fs as unix_fs, process::Command};
 
-fn source(directory: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn Error>> {
+fn fail_at(expected: PublicationStep) -> impl FnMut(PublicationStep) -> StdResult<()> {
+    move |observed| {
+        if expected == observed {
+            return Err(IoError::other(
+                "injected publication synchronization failure",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn source(directory: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let root = directory.join("dist");
     fs::create_dir(&root)?;
     fs::create_dir(root.join("assets"))?;
@@ -29,8 +45,7 @@ fn complete_snapshot_noop_and_same_length_change_preserve_exact_identity(
         b"const value = 1;\n"
     );
     let stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    fs::File::open(store_root.join("CURRENT"))?
-        .set_times(fs::FileTimes::new().set_modified(stamp))?;
+    File::open(store_root.join("CURRENT"))?.set_times(FileTimes::new().set_modified(stamp))?;
     let pointer_mtime = fs::metadata(store_root.join("CURRENT"))?.modified()?;
     let objects_mtime = fs::metadata(store_root.join("objects"))?.modified()?;
     let second = store.publish(&input)?;
@@ -172,7 +187,7 @@ fn symlink_escape_never_becomes_public() -> Result<(), Box<dyn Error>> {
     let input = source(temporary.path())?;
     let outside = temporary.path().join("outside.js");
     fs::write(&outside, b"outside fixture")?;
-    std::os::unix::fs::symlink(&outside, input.join("leak.js"))?;
+    unix_fs::symlink(&outside, input.join("leak.js"))?;
     let store = UiArtifactStore::new(temporary.path().join("ui-dist"), UiBuildLimits::default())?;
     assert!(matches!(
         store.publish(&input),
@@ -208,24 +223,22 @@ fn object_failure_preserves_selection_and_visible_commit_uncertainty_recovers(
     let store = UiArtifactStore::new(temporary.path().join("ui-dist"), UiBuildLimits::default())?;
     let first = store.publish(&input)?;
     fs::write(input.join("index.html"), b"second complete version")?;
-    crate::faults::inject(crate::faults::Point::ObjectInstalled);
-    let failed = store.publish(&input);
+    let failed = store.publish_with(&input, fail_at(PublicationStep::ObjectInstalled));
     assert!(
-        matches!(failed, Err(UiArtifactError::Io(ref cause)) if cause.kind() == std::io::ErrorKind::Other)
+        matches!(failed, Err(UiArtifactError::Io(ref cause)) if cause.kind() == StdErrorKind::Other)
     );
     assert_eq!(
         store.current()?.ok_or("old selection missing")?.id,
         first.id
     );
-    crate::faults::inject(crate::faults::Point::SelectionReplaced);
     let error = store
-        .publish(&input)
+        .publish_with(&input, fail_at(PublicationStep::SelectionReplaced))
         .err()
         .ok_or("expected uncertain commit")?;
     let UiArtifactError::CommitUncertain { id, source } = error else {
         return Err("incorrect publication failure semantics".into());
     };
-    assert_eq!(source.kind(), std::io::ErrorKind::Other);
+    assert_eq!(source.kind(), StdErrorKind::Other);
     assert_eq!(
         source.to_string(),
         "injected publication synchronization failure"
@@ -253,7 +266,7 @@ fn active_publisher_denies_before_selection_and_releases_for_recovery() -> Resul
     let root = temporary.path().join("ui-dist");
     let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
     let first = store.publish(&input)?;
-    let lock = fs::OpenOptions::new()
+    let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .open(root.join(".publish.lock"))?;
@@ -310,31 +323,28 @@ fn io_admission_rejects_replaced_leaf_parent_fifo_and_store_lock_symlinks(
     let outside = temporary.path().join("outside");
     fs::create_dir(&outside)?;
     fs::write(outside.join("payload.js"), b"private fixture")?;
-    let capability = crate::UiArtifactStore::open_directory(&input)?;
+    let capability = UiArtifactStore::open_directory(&input)?;
     // These replacements model the window between directory discovery and
     // actual open; production reopens every component with the same helper.
-    std::os::unix::fs::symlink(outside.join("payload.js"), input.join("leaf.js"))?;
-    std::os::unix::fs::symlink(&outside, input.join("alias"))?;
+    unix_fs::symlink(outside.join("payload.js"), input.join("leaf.js"))?;
+    unix_fs::symlink(&outside, input.join("alias"))?;
     for key in ["leaf.js", "alias/payload.js"] {
-        assert!(crate::UiArtifactStore::open_regular(
+        assert!(UiArtifactStore::open_regular(
             &capability,
-            std::path::Path::new(key),
-            &crate::UiArtifactStore::read_options()
+            Path::new(key),
+            &UiArtifactStore::read_options()
         )
         .is_err());
     }
     fs::remove_file(input.join("leaf.js"))?;
     fs::remove_file(input.join("alias"))?;
     let fifo = input.join("fifo");
-    assert!(std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()?
-        .success());
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
     assert!(matches!(
-        crate::UiArtifactStore::open_regular(
+        UiArtifactStore::open_regular(
             &capability,
-            std::path::Path::new("fifo"),
-            &crate::UiArtifactStore::read_options()
+            Path::new("fifo"),
+            &UiArtifactStore::read_options()
         ),
         Err(UiArtifactError::Invalid { .. })
     ));
@@ -343,7 +353,7 @@ fn io_admission_rejects_replaced_leaf_parent_fifo_and_store_lock_symlinks(
     let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
     let first = store.publish(&input)?;
     fs::remove_file(root.join(".publish.lock"))?;
-    std::os::unix::fs::symlink(outside.join("payload.js"), root.join(".publish.lock"))?;
+    unix_fs::symlink(outside.join("payload.js"), root.join(".publish.lock"))?;
     assert!(store.publish(&input).is_err());
     assert_eq!(fs::read(outside.join("payload.js"))?, b"private fixture");
     assert_eq!(store.current()?.ok_or("selection missing")?.id, first.id);
@@ -364,12 +374,9 @@ fn manifest_is_complete_external_to_public_tree_and_noop_keeps_its_timestamp(
     assert_eq!(fs::read(root.join("OWNER"))?, crate::STORE_OWNER);
     let bytes = fs::read(&manifest)?;
     let mut lines = bytes.split_inclusive(|b| *b == b'\n');
-    let limits = ng_gateway_ui_manifest::UiManifestLimits::default();
-    let mut decoder = ng_gateway_ui_manifest::UiManifestDecoder::new(
-        lines.next().ok_or("header missing")?,
-        first.id,
-        limits,
-    )?;
+    let limits = UiManifestLimits::default();
+    let mut decoder =
+        UiManifestDecoder::new(lines.next().ok_or("header missing")?, first.id, limits)?;
     let mut observed = 0;
     for line in lines {
         decoder.entry(line)?;
@@ -379,8 +386,8 @@ fn manifest_is_complete_external_to_public_tree_and_noop_keeps_its_timestamp(
     assert_eq!(observed, first.files);
     assert_eq!(summary.files, first.files as u64);
     assert_eq!(summary.bytes, first.content_bytes);
-    fs::File::open(&manifest)?.set_times(
-        fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+    File::open(&manifest)?.set_times(
+        FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
     )?;
     let before = fs::metadata(&manifest)?.modified()?;
     assert_eq!(store.publish(&input)?.id, first.id);
@@ -398,7 +405,7 @@ fn missing_manifest_never_becomes_a_readable_object_and_publication_can_finish_i
     let first = store.publish(&input)?;
     fs::remove_file(root.join("manifests").join(format!("{}.jsonl", first.id)))?;
     assert!(
-        matches!(store.current(),Err(UiArtifactError::Io(ref error)) if error.kind()==std::io::ErrorKind::NotFound)
+        matches!(store.current(),Err(UiArtifactError::Io(ref error)) if error.kind()==StdErrorKind::NotFound)
     );
     assert_eq!(store.publish(&input)?.id, first.id);
     assert_eq!(
@@ -477,8 +484,10 @@ fn failure_after_manifest_install_keeps_old_selection_then_recovers_without_over
     let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
     let first = store.publish(&input)?;
     fs::write(input.join("index.html"), b"later fully hashed version")?;
-    crate::faults::inject(crate::faults::Point::ManifestInstalled);
-    assert!(matches!(store.publish(&input), Err(UiArtifactError::Io(_))));
+    assert!(matches!(
+        store.publish_with(&input, fail_at(PublicationStep::ManifestInstalled)),
+        Err(UiArtifactError::Io(_))
+    ));
     assert_eq!(
         store.current()?.ok_or("old selection missing")?.id,
         first.id
@@ -488,7 +497,7 @@ fn failure_after_manifest_install_keeps_old_selection_then_recovers_without_over
     let before: Vec<_> = retained
         .iter()
         .map(|entry| Ok((entry.path(), fs::read(entry.path())?)))
-        .collect::<Result<_, std::io::Error>>()?;
+        .collect::<Result<_, IoError>>()?;
     let next = store.publish(&input)?;
     assert_ne!(next.id, first.id);
     for (path, bytes) in before {
@@ -521,7 +530,7 @@ fn old_store_marker_and_manifest_symlinks_are_rejected_before_consumption(
     let original = fs::read(&manifest)?;
     fs::write(&outside, &original)?;
     fs::remove_file(&manifest)?;
-    std::os::unix::fs::symlink(&outside, &manifest)?;
+    unix_fs::symlink(&outside, &manifest)?;
     assert!(store.current().is_err());
     assert!(store.publish(&input).is_err());
     assert_eq!(fs::read(outside)?, original);
@@ -536,13 +545,16 @@ fn readonly_verification_does_not_consume_publisher_resync_failure() -> Result<(
     let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
     let first = store.publish(&input)?;
     let pointer = fs::read(root.join("CURRENT"))?;
-    crate::faults::inject(crate::faults::Point::ManifestResync);
+    let resync = fail_at(PublicationStep::ManifestResync);
     assert_eq!(
         store.current()?.ok_or("selected object missing")?.id,
         first.id
     );
     assert_eq!(store.object(first.id)?.id, first.id);
-    assert!(matches!(store.publish(&input), Err(UiArtifactError::Io(_))));
+    assert!(matches!(
+        store.publish_with(&input, resync),
+        Err(UiArtifactError::Io(_))
+    ));
     assert_eq!(fs::read(root.join("CURRENT"))?, pointer);
     assert_eq!(
         store.current()?.ok_or("old selection missing")?.id,

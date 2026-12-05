@@ -3,7 +3,7 @@
 use arc_swap::ArcSwapOption;
 use ng_gateway_sdk::cancellation::Cancellation;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -32,23 +32,23 @@ impl<T> Guarded<T> {
     }
 
     /// A timeout future alone cannot fence repeated ready writes inside one poll.
-    fn admit_write(&self) -> io::Result<()> {
+    fn admit_write(&self) -> StdResult<()> {
         let budget = self.budget.load();
         let budget = budget.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            IoError::new(
+                StdErrorKind::PermissionDenied,
                 "S7 write has no current authority",
             )
         })?;
         if budget.cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+            return Err(IoError::new(
+                StdErrorKind::Interrupted,
                 "S7 original send cancelled",
             ));
         }
         if Instant::now() >= budget.deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
+            return Err(IoError::new(
+                StdErrorKind::TimedOut,
                 "S7 original send deadline elapsed",
             ));
         }
@@ -61,7 +61,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
 }
@@ -71,19 +71,19 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if let Err(error) = self.admit_write() {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut self.inner).poll_write(cx, bytes)
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         if let Err(error) = self.admit_write() {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

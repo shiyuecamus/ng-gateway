@@ -1,5 +1,9 @@
 use crate::error::NGError;
 use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
+use ng_gateway_sdk::southward::types::{
+    AccessMode as TypesAccessMode, CollectionType as TypesCollectionType,
+    DataPointType as TypesDataPointType, ReportType as TypesReportType, Status as TypesStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
@@ -21,20 +25,20 @@ pub enum Status {
     Disabled = 1,
 }
 
-impl From<Status> for ng_gateway_sdk::southward::types::Status {
+impl From<Status> for TypesStatus {
     fn from(value: Status) -> Self {
         match value {
-            Status::Enabled => ng_gateway_sdk::southward::types::Status::Enabled,
-            Status::Disabled => ng_gateway_sdk::southward::types::Status::Disabled,
+            Status::Enabled => TypesStatus::Enabled,
+            Status::Disabled => TypesStatus::Disabled,
         }
     }
 }
 
-impl From<ng_gateway_sdk::southward::types::Status> for Status {
-    fn from(value: ng_gateway_sdk::southward::types::Status) -> Self {
+impl From<TypesStatus> for Status {
+    fn from(value: TypesStatus) -> Self {
         match value {
-            ng_gateway_sdk::southward::types::Status::Enabled => Status::Enabled,
-            ng_gateway_sdk::southward::types::Status::Disabled => Status::Disabled,
+            TypesStatus::Enabled => Status::Enabled,
+            TypesStatus::Disabled => Status::Disabled,
         }
     }
 }
@@ -295,13 +299,11 @@ pub enum CollectionType {
     Collection = 1,
 }
 
-impl From<CollectionType> for ng_gateway_sdk::southward::types::CollectionType {
+impl From<CollectionType> for TypesCollectionType {
     fn from(value: CollectionType) -> Self {
         match value {
-            CollectionType::Report => ng_gateway_sdk::southward::types::CollectionType::Report,
-            CollectionType::Collection => {
-                ng_gateway_sdk::southward::types::CollectionType::Collection
-            }
+            CollectionType::Report => TypesCollectionType::Report,
+            CollectionType::Collection => TypesCollectionType::Collection,
         }
     }
 }
@@ -315,104 +317,15 @@ pub enum ReportType {
     Always = 1,
 }
 
-impl From<ReportType> for ng_gateway_sdk::southward::types::ReportType {
+impl From<ReportType> for TypesReportType {
     fn from(value: ReportType) -> Self {
         match value {
-            ReportType::Change => ng_gateway_sdk::southward::types::ReportType::Change,
-            ReportType::Always => ng_gateway_sdk::southward::types::ReportType::Always,
+            ReportType::Change => TypesReportType::Change,
+            ReportType::Always => TypesReportType::Always,
         }
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
-#[repr(i16)]
-pub enum DataType {
-    Boolean = 0,
-    Int8 = 1,
-    UInt8 = 2,
-    Int16 = 3,
-    UInt16 = 4,
-    Int32 = 5,
-    UInt32 = 6,
-    Int64 = 7,
-    UInt64 = 8,
-    Float32 = 9,
-    Float64 = 10,
-    String = 11,
-    Binary = 12,
-    Timestamp = 13,
-    /// Exact signed 128-bit integer represented as a decimal string.
-    Int128 = 14,
-}
-
-impl TryFrom<i16> for DataType {
-    type Error = NGError;
-
-    fn try_from(value: i16) -> Result<Self, Self::Error> {
-        match value {
-            0 => Ok(DataType::Boolean),
-            1 => Ok(DataType::Int8),
-            2 => Ok(DataType::UInt8),
-            3 => Ok(DataType::Int16),
-            4 => Ok(DataType::UInt16),
-            5 => Ok(DataType::Int32),
-            6 => Ok(DataType::UInt32),
-            7 => Ok(DataType::Int64),
-            14 => Ok(DataType::Int128),
-            8 => Ok(DataType::UInt64),
-            9 => Ok(DataType::Float32),
-            10 => Ok(DataType::Float64),
-            11 => Ok(DataType::String),
-            12 => Ok(DataType::Binary),
-            13 => Ok(DataType::Timestamp),
-            _ => Err(NGError::Error(format!("Unsupported data type: {}", value))),
-        }
-    }
-}
-
-impl From<DataType> for ng_gateway_models::value::data_type::DataType {
-    fn from(value: DataType) -> Self {
-        match value {
-            DataType::Boolean => ng_gateway_models::value::data_type::DataType::Boolean,
-            DataType::Int8 => ng_gateway_models::value::data_type::DataType::Int8,
-            DataType::UInt8 => ng_gateway_models::value::data_type::DataType::UInt8,
-            DataType::Int16 => ng_gateway_models::value::data_type::DataType::Int16,
-            DataType::UInt16 => ng_gateway_models::value::data_type::DataType::UInt16,
-            DataType::Int32 => ng_gateway_models::value::data_type::DataType::Int32,
-            DataType::UInt32 => ng_gateway_models::value::data_type::DataType::UInt32,
-            DataType::Int64 => ng_gateway_models::value::data_type::DataType::Int64,
-            DataType::Int128 => ng_gateway_models::value::data_type::DataType::Int128,
-            DataType::UInt64 => ng_gateway_models::value::data_type::DataType::UInt64,
-            DataType::Float32 => ng_gateway_models::value::data_type::DataType::Float32,
-            DataType::Float64 => ng_gateway_models::value::data_type::DataType::Float64,
-            DataType::String => ng_gateway_models::value::data_type::DataType::String,
-            DataType::Binary => ng_gateway_models::value::data_type::DataType::Binary,
-            DataType::Timestamp => ng_gateway_models::value::data_type::DataType::Timestamp,
-        }
-    }
-}
-
-impl From<ng_gateway_models::value::data_type::DataType> for DataType {
-    fn from(value: ng_gateway_models::value::data_type::DataType) -> Self {
-        match value {
-            ng_gateway_models::value::data_type::DataType::Boolean => DataType::Boolean,
-            ng_gateway_models::value::data_type::DataType::Int8 => DataType::Int8,
-            ng_gateway_models::value::data_type::DataType::UInt8 => DataType::UInt8,
-            ng_gateway_models::value::data_type::DataType::Int16 => DataType::Int16,
-            ng_gateway_models::value::data_type::DataType::UInt16 => DataType::UInt16,
-            ng_gateway_models::value::data_type::DataType::Int32 => DataType::Int32,
-            ng_gateway_models::value::data_type::DataType::UInt32 => DataType::UInt32,
-            ng_gateway_models::value::data_type::DataType::Int64 => DataType::Int64,
-            ng_gateway_models::value::data_type::DataType::Int128 => DataType::Int128,
-            ng_gateway_models::value::data_type::DataType::UInt64 => DataType::UInt64,
-            ng_gateway_models::value::data_type::DataType::Float32 => DataType::Float32,
-            ng_gateway_models::value::data_type::DataType::Float64 => DataType::Float64,
-            ng_gateway_models::value::data_type::DataType::String => DataType::String,
-            ng_gateway_models::value::data_type::DataType::Binary => DataType::Binary,
-            ng_gateway_models::value::data_type::DataType::Timestamp => DataType::Timestamp,
-        }
-    }
-}
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
 #[repr(i16)]
 pub enum AccessMode {
@@ -434,22 +347,22 @@ impl TryFrom<i16> for AccessMode {
     }
 }
 
-impl From<AccessMode> for ng_gateway_sdk::southward::types::AccessMode {
+impl From<AccessMode> for TypesAccessMode {
     fn from(value: AccessMode) -> Self {
         match value {
-            AccessMode::Read => ng_gateway_sdk::southward::types::AccessMode::Read,
-            AccessMode::Write => ng_gateway_sdk::southward::types::AccessMode::Write,
-            AccessMode::ReadWrite => ng_gateway_sdk::southward::types::AccessMode::ReadWrite,
+            AccessMode::Read => TypesAccessMode::Read,
+            AccessMode::Write => TypesAccessMode::Write,
+            AccessMode::ReadWrite => TypesAccessMode::ReadWrite,
         }
     }
 }
 
-impl From<ng_gateway_sdk::southward::types::AccessMode> for AccessMode {
-    fn from(value: ng_gateway_sdk::southward::types::AccessMode) -> Self {
+impl From<TypesAccessMode> for AccessMode {
+    fn from(value: TypesAccessMode) -> Self {
         match value {
-            ng_gateway_sdk::southward::types::AccessMode::Read => AccessMode::Read,
-            ng_gateway_sdk::southward::types::AccessMode::Write => AccessMode::Write,
-            ng_gateway_sdk::southward::types::AccessMode::ReadWrite => AccessMode::ReadWrite,
+            TypesAccessMode::Read => AccessMode::Read,
+            TypesAccessMode::Write => AccessMode::Write,
+            TypesAccessMode::ReadWrite => AccessMode::ReadWrite,
         }
     }
 }
@@ -474,20 +387,20 @@ impl TryFrom<i16> for DataPointType {
     }
 }
 
-impl From<DataPointType> for ng_gateway_sdk::southward::types::DataPointType {
+impl From<DataPointType> for TypesDataPointType {
     fn from(value: DataPointType) -> Self {
         match value {
-            DataPointType::Attribute => ng_gateway_sdk::southward::types::DataPointType::Attribute,
-            DataPointType::Telemetry => ng_gateway_sdk::southward::types::DataPointType::Telemetry,
+            DataPointType::Attribute => TypesDataPointType::Attribute,
+            DataPointType::Telemetry => TypesDataPointType::Telemetry,
         }
     }
 }
 
-impl From<ng_gateway_sdk::southward::types::DataPointType> for DataPointType {
-    fn from(value: ng_gateway_sdk::southward::types::DataPointType) -> Self {
+impl From<TypesDataPointType> for DataPointType {
+    fn from(value: TypesDataPointType) -> Self {
         match value {
-            ng_gateway_sdk::southward::types::DataPointType::Attribute => DataPointType::Attribute,
-            ng_gateway_sdk::southward::types::DataPointType::Telemetry => DataPointType::Telemetry,
+            TypesDataPointType::Attribute => DataPointType::Attribute,
+            TypesDataPointType::Telemetry => DataPointType::Telemetry,
         }
     }
 }

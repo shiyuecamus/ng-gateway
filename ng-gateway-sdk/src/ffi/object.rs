@@ -23,6 +23,7 @@ use crate::{
     capability::Reply as CapabilityReply,
     collection::CollectionOutcome,
     engineering::{Artifact, CompilationOutput, Original},
+    ffi::owned::Prepared,
     northward::{NorthwardIngress, PluginConfig},
     southward::{
         preparation::Prepared as PreparedMaterial, RuntimeAction, RuntimeChannel, RuntimeDevice,
@@ -31,7 +32,7 @@ use crate::{
 };
 
 use std::{
-    io,
+    io::Result as StdResult,
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
@@ -75,10 +76,7 @@ impl DriverModel {
 }
 
 impl OfferedObject {
-    pub(super) fn driver(
-        storage: owned::Prepared<DriverModelOwner>,
-        config: DriverModelOwner,
-    ) -> Self {
+    pub(super) fn driver(storage: Prepared<DriverModelOwner>, config: DriverModelOwner) -> Self {
         let kind = config.value.role();
         Self(NgNativeObject {
             handle: storage.publish(config),
@@ -88,7 +86,7 @@ impl OfferedObject {
     }
 
     pub(super) fn plugin(
-        storage: owned::Prepared<Arc<dyn PluginConfig>>,
+        storage: Prepared<Arc<dyn PluginConfig>>,
         config: Arc<dyn PluginConfig>,
     ) -> Self {
         Self(NgNativeObject {
@@ -99,7 +97,7 @@ impl OfferedObject {
     }
 
     pub(super) fn northward_instance(
-        storage: owned::Prepared<Shared<Instance>>,
+        storage: Prepared<Shared<Instance>>,
         instance: Shared<Instance>,
     ) -> Self {
         Self(NgNativeObject {
@@ -110,7 +108,7 @@ impl OfferedObject {
     }
 
     pub(super) fn southward_instance(
-        storage: owned::Prepared<Shared<DriverInstance>>,
+        storage: Prepared<Shared<DriverInstance>>,
         instance: Shared<DriverInstance>,
     ) -> Self {
         Self(NgNativeObject {
@@ -121,7 +119,7 @@ impl OfferedObject {
     }
 
     pub(super) fn delivery_ticket(
-        storage: owned::Prepared<Shared<Ticket>>,
+        storage: Prepared<Shared<Ticket>>,
         ticket: Shared<Ticket>,
     ) -> Self {
         Self(NgNativeObject {
@@ -132,7 +130,7 @@ impl OfferedObject {
     }
 
     pub(super) fn collection(
-        storage: owned::Prepared<CollectionOutcome>,
+        storage: Prepared<CollectionOutcome>,
         outcome: CollectionOutcome,
     ) -> Self {
         Self(NgNativeObject {
@@ -142,10 +140,7 @@ impl OfferedObject {
         })
     }
 
-    pub(super) fn capability(
-        storage: owned::Prepared<CapabilityReply>,
-        reply: CapabilityReply,
-    ) -> Self {
+    pub(super) fn capability(storage: Prepared<CapabilityReply>, reply: CapabilityReply) -> Self {
         Self(NgNativeObject {
             handle: storage.publish(reply),
             kind: NG_OBJECT_CAPABILITY_REPLY,
@@ -154,7 +149,7 @@ impl OfferedObject {
     }
 
     pub(super) fn material(
-        storage: owned::Prepared<PreparedMaterial>,
+        storage: Prepared<PreparedMaterial>,
         material: PreparedMaterial,
     ) -> Self {
         Self(NgNativeObject {
@@ -165,7 +160,7 @@ impl OfferedObject {
     }
 
     pub(super) fn compilation(
-        storage: owned::Prepared<Arc<CompilationOutput>>,
+        storage: Prepared<Arc<CompilationOutput>>,
         result: Arc<CompilationOutput>,
     ) -> Self {
         Self(NgNativeObject {
@@ -176,7 +171,7 @@ impl OfferedObject {
     }
 
     pub(super) fn model_input(
-        storage: owned::Prepared<HostedModelInput>,
+        storage: Prepared<HostedModelInput>,
         input: HostedModelInput,
     ) -> Self {
         Self(NgNativeObject {
@@ -190,10 +185,7 @@ impl OfferedObject {
         self.0
     }
 
-    pub(super) fn engineering_original(
-        storage: owned::Prepared<Original>,
-        original: Original,
-    ) -> Self {
+    pub(super) fn engineering_original(storage: Prepared<Original>, original: Original) -> Self {
         Self(NgNativeObject {
             handle: storage.publish(original),
             kind: NG_OBJECT_ENGINEERING_ORIGINAL,
@@ -260,12 +252,12 @@ pub struct IngressReservation {
 }
 
 /// Storage admitted before the host reserves a queue slot.
-pub struct PreparedIngressReservation(owned::Prepared<IngressReservation>);
+pub struct PreparedIngressReservation(Prepared<IngressReservation>);
 
 impl PreparedIngressReservation {
     /// Admit the opaque reservation control before touching the host queue.
-    pub fn new(original: &ByteBudget) -> io::Result<Self> {
-        owned::Prepared::new(original).map(Self)
+    pub fn new(original: &ByteBudget) -> StdResult<Self> {
+        Prepared::new(original).map(Self)
     }
 
     /// Offer the original slot without crossing a Tokio type in the C table.

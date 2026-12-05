@@ -1,0 +1,408 @@
+{
+  "publication": [
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+      "name": "southward::ingress::tests::collection_publication::queued_polling_publication_rechecks_its_deadline_and_cancellation"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+      "name": "southward::ingress::tests::collection_publication::abandoned_attempt_publishes_one_group_of_stale_points"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+      "name": "southward::ingress::tests::collection_publication::exhausted_revision_retires_authority_without_publishing_a_stale_prefix"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+      "name": "southward::ingress::tests::collection_publication::retired_session_completion_cannot_stale_new_session_snapshots"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+      "name": "southward::ingress::tests::collection_publication::admitted_pair_can_finish_after_its_deadline_and_cancellation"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+      "name": "southward::ingress::tests::collection_publication::one_device_poll_publishes_on_its_shard_without_waiting_for_the_group"
+    }
+  ],
+  "management": [
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs",
+      "name": "missing_subscription_resources_are_rejected_before_commit"
+    },
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams/app_queue_change.rs",
+      "name": "app_queue_change::receipt_survives_restart"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/point_page_snapshot.rs",
+      "name": "point::page_snapshot::point_page_count_and_rows_share_snapshot_through_pending_writer"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "source": "ng-gateway-web/tests/unit/api/boot/import/resource.rs",
+      "name": "api::boot::import::resource_tests::workbook_cannot_renew_the_original_business_deadline_after_upload"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "source": "ng-gateway-web/tests/unit/api/boot/import/resource.rs",
+      "name": "api::boot::import::resource_tests::aborted_import_waiter_keeps_real_job_slot_and_capacity_until_the_native_join"
+    }
+  ],
+  "process-deadline": [
+    {
+      "package": "ng-gateway-native",
+      "target": "lib",
+      "source": "ng-gateway-native/tests/unit/log_retirement.rs",
+      "name": "plugin_identity::log_retirement::tests::late_poll_fences_peers"
+    },
+    {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "source": "ng-gateway-app/tests/unit/shutdown.rs",
+      "name": "application::shutdown::tests::cold_roles_after_deadline"
+    },
+    {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "source": "ng-gateway-app/tests/unit/shutdown.rs",
+      "name": "application::shutdown::tests::late_file_writer_retirement_keeps_the_original_deadline"
+    },
+    {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "source": "ng-gateway-app/tests/unit/process_deadline.rs",
+      "name": "application::deadline::tests::confirmed_process_retirement_disarms_the_observer"
+    },
+    {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "source": "ng-gateway-app/tests/unit/process_deadline.rs",
+      "name": "application::deadline::tests::repeated_stop_and_late_ready_preserve_the_first_deadline"
+    },
+    {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "source": "ng-gateway-app/tests/unit/process_deadline.rs",
+      "name": "application::deadline::tests::startup_and_retirement_share_the_tighter_live_bound"
+    },
+    {
+      "package": "ng-gateway-bin",
+      "target": "ng-gateway-bin",
+      "source": "ng-gateway-bin/tests/unit/exit_deadline.rs",
+      "name": "exit_deadline::process_exits_while_runtime_drop_waits_for_native_work"
+    }
+  ],
+  "http-startup": [
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "source": "ng-gateway-web/tests/unit/worker_readiness.rs",
+      "name": "middleware::worker_readiness::tests::each_live_service_must_report_real_readiness_before_startup"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "source": "ng-gateway-web/tests/unit/worker_readiness.rs",
+      "name": "middleware::worker_readiness::tests::cancelled_or_expired_startup_does_not_wait_for_a_worker"
+    }
+  ],
+  "cpu-admission": [
+    {
+      "package": "ng-gateway-runtime",
+      "target": "cpu_pool",
+      "source": "ng-gateway-runtime/tests/cpu_pool.rs",
+      "name": "a_cancelled_waiter_cannot_release_an_executing_cpu_job"
+    },
+    {
+      "package": "ng-gateway-runtime",
+      "target": "cpu_pool",
+      "source": "ng-gateway-runtime/tests/cpu_pool.rs",
+      "name": "pool_runs_on_its_configured_native_threads"
+    },
+    {
+      "package": "ng-gateway-runtime",
+      "target": "lib",
+      "source": "ng-gateway-runtime/src/execution.rs",
+      "name": "execution::tests::sibling_and_nested_allocations_cannot_escape_the_original_process_limit"
+    }
+  ],
+  "installation-ownership": [
+    {
+      "package": "ng-gateway-storage",
+      "target": "lib",
+      "source": "ng-gateway-storage/src/installation.rs",
+      "name": "installation::tests::a_competing_process_cannot_acquire_an_owned_installation"
+    },
+    {
+      "package": "ng-gateway-storage",
+      "target": "lib",
+      "source": "ng-gateway-storage/src/installation.rs",
+      "name": "installation::tests::linked_database_and_lock_paths_cannot_redirect_instance_ownership"
+    }
+  ],
+  "session-retirement": [
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/src/northward/latest_delivery.rs",
+      "name": "northward::latest_delivery::tests::retired_session_ack_and_permanent_failure_leave_the_replayed_revision_in_flight"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/northward/actor/tests/mod.rs",
+      "name": "northward::actor::tests::session_repair_replays_latest_and_stop_joins_pending_receipts"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/northward/actor/tests/mod.rs",
+      "name": "northward::actor::tests::an_unconfirmed_receipt_keeps_its_owner_after_the_process_cutoff"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/northward/actor/tests/mod.rs",
+      "name": "northward::actor::tests::a_disconnected_destination_retires_without_claiming_pending_state"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/northward/actor/tests/mod.rs",
+      "name": "northward::actor::tests::late_old_session_ack_does_not_confirm_a_replayed_snapshot"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/northward/actor/tests/reply_capacity.rs",
+      "name": "northward::actor::tests::reply_capacity_tests::replies_use_additional_tickets_without_crossing_ordinary_lifecycle_order"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
+      "name": "northward::extension::tests::deadline_expires_queued_work_but_shutdown_retains_started_sql_until_join"
+    }
+  ],
+  "startup-rollback": [
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams/process_lifecycle.rs",
+      "name": "process_lifecycle::logging_failure_releases_writer"
+    },
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams/process_lifecycle.rs",
+      "name": "process_lifecycle::database_failure_releases_owners"
+    },
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs",
+      "name": "real_partial_gateway_activation_retires_before_failed_ui_start_returns"
+    },
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs",
+      "name": "real_original_startup_deadline_never_publishes_ready"
+    }
+  ],
+  "supervision": [
+    {
+      "package": "ng-gateway-runtime",
+      "target": "task_supervision",
+      "source": "ng-gateway-runtime/tests/task_supervision.rs",
+      "name": "unexpected_resident_return_and_typed_errors_remain_inspectable"
+    },
+    {
+      "package": "ng-gateway-runtime",
+      "target": "task_supervision",
+      "source": "ng-gateway-runtime/tests/task_supervision.rs",
+      "name": "old_generation_failure_and_dropped_waiter_do_not_retire_the_replacement"
+    },
+    {
+      "package": "ng-gateway-runtime",
+      "target": "task_supervision",
+      "source": "ng-gateway-runtime/tests/task_supervision.rs",
+      "name": "repeated_one_shot_jobs_reuse_the_same_single_index_slot"
+    }
+  ],
+  "watchdog": [
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams/process_lifecycle.rs",
+      "name": "process_lifecycle::probes_and_notifications_agree_with_the_prior_run_after_clean_stop_and_kill"
+    }
+  ],
+  "forwarding-watermark": [
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams/process_lifecycle.rs",
+      "name": "process_lifecycle::probes_and_notifications_agree_with_the_prior_run_after_clean_stop_and_kill"
+    }
+  ],
+  "writer-recovery": [
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/revocation.rs",
+      "name": "revocation::tests::queued_revocation_expires_without_committing"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/revocation.rs",
+      "name": "revocation::tests::queued_revocation_cancels_without_committing"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/revocation.rs",
+      "name": "revocation::tests::native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/revocation.rs",
+      "name": "revocation::tests::lost_revocation_waiter_retains_count_bytes_and_real_commit_owner"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/tests/unit/control/mod.rs",
+      "name": "control::tests::failed_restart_recovery_keeps_control_execution_fenced"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/src/quota_recovery.rs",
+      "name": "quota_recovery::tests::boot_reads_exact_committed_event_policy_or_closes_uncommitted_intent"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/writer.rs",
+      "name": "writer::tests::departed_waiter_keeps_its_write_and_completion_can_use_reserved_capacity"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/writer.rs",
+      "name": "writer::tests::failed_commit_without_confirming_receipt_prevents_successor_from_overwriting_evidence"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/writer.rs",
+      "name": "writer::tests::queued_extension_write_expires_without_late_mutation"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/writer.rs",
+      "name": "writer::tests::physical_io_failure_retains_cause_and_prevents_partial_business_publication"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "app_configuration",
+      "source": "ng-gateway-repository/tests/app_configuration.rs",
+      "name": "app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "source": "ng-gateway-repository/tests/control_operation.rs",
+      "name": "readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lose_unknown_evidence"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "source": "ng-gateway-repository/tests/control_operation/discovery.rs",
+      "name": "discovery::retained_operations_have_bounded_owner_scoped_history_and_unresolved_discovery"
+    }
+  ],
+  "native-installation": [
+    {
+      "package": "ng-gateway-sdk",
+      "target": "lib",
+      "source": "ng-gateway-sdk/src/ffi/runtime.rs",
+      "name": "ffi::runtime::tests::blocking_threads_obey_the_original_image_grant"
+    },
+    {
+      "package": "ng-gateway-native",
+      "target": "native_initialization",
+      "source": "ng-gateway-native/tests/native_initialization.rs",
+      "name": "failed_initialization_keeps_callback_and_identity_fence_until_process_exit"
+    },
+    {
+      "package": "ng-gateway-native",
+      "target": "native_residency",
+      "source": "ng-gateway-native/tests/native_residency.rs",
+      "name": "source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "artifact_registration",
+      "source": "ng-gateway-repository/tests/artifact_registration.rs",
+      "name": "installed_artifact_registration_reconciles_identity_and_survives_restart"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/artifact_journal.rs",
+      "name": "artifact_journal::tests::interrupted_publications_reconcile_only_after_a_provable_outcome"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "source": "ng-gateway-repository/tests/unit/artifact_journal.rs",
+      "name": "artifact_journal::tests::unsafe_marker_or_artifact_paths_never_retire_other_files"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "source": "ng-gateway-web/src/api/boot/native_upload.rs",
+      "name": "api::boot::native_upload::tests::publication_and_registration_failure_preserve_exact_file_ownership"
+    }
+  ],
+  "operator-diagnostics": [
+    {
+      "package": "ng-gateway-common",
+      "target": "native_log_generation",
+      "source": "ng-gateway-common/tests/native_log_generation.rs",
+      "name": "both_native_callbacks_retire_with_their_original_logging_run"
+    },
+    {
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "source": "ng-gateway-bin/tests/authentication_streams/process_lifecycle.rs",
+      "name": "process_lifecycle::probes_and_notifications_agree_with_the_prior_run_after_clean_stop_and_kill"
+    }
+  ]
+}

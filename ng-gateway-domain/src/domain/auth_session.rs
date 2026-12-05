@@ -1,5 +1,6 @@
 //! Durable authentication identities and resource policy.
 
+use std::time::Instant;
 use uuid::Uuid;
 
 /// Password verification input is never serialized or debug-printed.
@@ -45,9 +46,15 @@ pub struct AuthorizationPolicy {
     pub kind: String,
 }
 
-/// Limits apply before inserting any new authenticated session.
-#[derive(Clone, Debug)]
-pub struct SessionLimits {
+/// Installed authentication limits for the original SQLite operation.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthenticationWriteLimits {
+    /// Original request deadline, when admission belongs to a timed request.
+    pub deadline: Option<Instant>,
+    /// Policy graph validation row limit.
+    pub max_policy_entries: usize,
+    /// Policy graph validation retained byte limit.
+    pub max_policy_bytes: usize,
     /// Maximum retained active sessions across the gateway.
     pub max_sessions: usize,
     /// Maximum retained active sessions for one user.

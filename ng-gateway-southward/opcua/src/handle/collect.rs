@@ -14,9 +14,12 @@ use ng_gateway_sdk::{
     southward::{CollectItem, RuntimePoint},
 };
 use opcua_client::{services::Read, UARequest};
-use opcua_types::{constants::MAX_ARRAY_LENGTH, NodeId, ReadValueId, TimestampsToReturn};
+use opcua_types::{
+    constants::MAX_ARRAY_LENGTH, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
+};
 use std::{
     collections::{HashMap, VecDeque},
+    iter,
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -169,7 +172,7 @@ impl OpcUaHandle {
                             self.reset_timeout_counter();
                             response.map(Option::unwrap_or_default)
                         }
-                        Err(error) if error.status() == opcua_types::StatusCode::BadTooManyOperations && requested > 1 => {
+                        Err(error) if error.status() == StatusCode::BadTooManyOperations && requested > 1 => {
                             // Part 4 defines this as an unprocessed service request.
                             // Split only that rejected interval; successful reads are
                             // never replayed and every retry keeps the original deadline.
@@ -181,7 +184,7 @@ impl OpcUaHandle {
                             continue;
                         }
                         Err(error) => {
-                            if error.status() == opcua_types::StatusCode::BadTimeout {
+                            if error.status() == StatusCode::BadTimeout {
                                 self.record_timeout_and_maybe_reconnect();
                             }
                             let error = DriverError::ExecutionError(format!("OPC UA Read failed: {error}"));
@@ -199,13 +202,13 @@ impl OpcUaHandle {
                         } else {
                             dv.value.as_ref().map(NativeValue::try_from).transpose()
                                 .and_then(|value| value.map(|value| value.prepare(
-                                    std::iter::once(&group.first).chain(&group.aliases)
+                                    iter::once(&group.first).chain(&group.aliases)
                                         .map(|point| point.wire_data_type())
                                 )).transpose())
                         };
                         let invalid = native.is_err();
                         let project = |output: &mut CollectionOutput, wire: Option<&NGValue>| {
-                            for point in std::iter::once(&group.first).chain(&group.aliases) {
+                            for point in iter::once(&group.first).chain(&group.aliases) {
                                 output.project(point.id, OpcUaCodec::sample_heap_bytes()?, |expected| {
                                     let value = if invalid {
                                         Err(DriverError::ValidationError(

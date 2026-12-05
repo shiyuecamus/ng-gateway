@@ -1,5 +1,6 @@
 //! Complete native identity parsing; names alone never authorize interface deletion.
 
+use std::str as std_str;
 /// Identity confirmed by the successful create acknowledgement and a complete `iw info` reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -12,7 +13,7 @@ pub(super) struct Identity {
 impl Identity {
     /// Require one exact name, AP type, phy, ifindex and wdev; reject duplicate identities.
     pub fn parse(bytes: &[u8], name: &str, phy: &str) -> Option<Self> {
-        let text = std::str::from_utf8(bytes).ok()?;
+        let text = std_str::from_utf8(bytes).ok()?;
         let expected_phy = phy.strip_prefix("phy")?.parse::<u32>().ok()?;
         let mut interface = None;
         let mut ifindex = None;

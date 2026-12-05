@@ -1,7 +1,7 @@
 //! Inspect project-owned Cargo lint declarations and compiler flag settings.
 
 use super::workspace::Workspace;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -68,7 +68,7 @@ impl Report {
         product: &Workspace,
         tool: &Workspace,
         protected_lints: &BTreeSet<String>,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let mut report = Self {
             files_sha256: BTreeMap::new(),
             workspace_lint_inheritors: BTreeMap::new(),
@@ -91,7 +91,7 @@ impl Report {
         Ok(report)
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         writeln!(
             output,
             "Cargo lint declarations: {} inputs, {} findings",
@@ -120,7 +120,7 @@ impl Report {
         workspace_root: &Path,
         workspace: &Workspace,
         protected_lints: &BTreeSet<String>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         let manifest_path = workspace_root.join("Cargo.toml");
         let manifest = self.read(root, &manifest_path)?;
         if let Some(lints) = manifest
@@ -171,7 +171,7 @@ impl Report {
         Ok(())
     }
 
-    fn read(&mut self, root: &Path, path: &Path) -> Result<Input> {
+    fn read(&mut self, root: &Path, path: &Path) -> AnyhowResult<Input> {
         ensure!(
             path.canonicalize()? == path,
             "Aliased Cargo input: {}",
@@ -200,7 +200,7 @@ impl Input {
         package: &str,
         protected_lints: &BTreeSet<String>,
         findings: &mut Vec<Finding>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         for tool in ["rust", "clippy"] {
             let Some(table) = lints.get(tool) else {
                 continue;
@@ -232,7 +232,7 @@ impl Input {
         &self,
         protected_lints: &BTreeSet<String>,
         findings: &mut Vec<Finding>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         if let Some(build) = self.contents.get("build") {
             if let Some(warnings) = build
                 .get("warnings")
@@ -264,7 +264,7 @@ impl Input {
         table: &Item,
         protected_lints: &BTreeSet<String>,
         findings: &mut Vec<Finding>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         for key in ["rustflags", "rustdocflags"] {
             let Some(setting) = table.get(key) else {
                 continue;
@@ -290,7 +290,7 @@ impl Input {
         setting: String,
         range: Option<Range<usize>>,
         argument: Option<usize>,
-    ) -> Result<Finding> {
+    ) -> AnyhowResult<Finding> {
         let range = range.context("Cargo lint setting lacks source offsets")?;
         let prefix = self
             .contents
@@ -322,7 +322,7 @@ impl Input {
 pub(super) fn suppressions<'a>(
     arguments: impl Iterator<Item = &'a str>,
     protected_lints: &BTreeSet<String>,
-) -> Result<Vec<Suppression>> {
+) -> AnyhowResult<Vec<Suppression>> {
     let mut result = Vec::new();
     let mut remaining = arguments.enumerate();
     while let Some((index, value)) = remaining.next() {
@@ -359,7 +359,7 @@ fn protected(name: &str, protected_lints: &BTreeSet<String>) -> bool {
     name.starts_with("clippy::") || protected_lints.contains(&name.replace('-', "_"))
 }
 
-fn arguments(setting: &Item) -> Result<Vec<Argument<'_>>> {
+fn arguments(setting: &Item) -> AnyhowResult<Vec<Argument<'_>>> {
     if let Some(value) = setting.as_str() {
         let span = setting
             .span()
@@ -414,11 +414,13 @@ fn lint_option(argument: &str) -> Option<(Level, Option<&str>)> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use anyhow::Result as AnyhowResult;
     use std::process::Command;
 
     #[test]
-    fn compiled_cargo_lint_settings_match_exact_source_coordinates() -> Result<()> {
+    fn compiled_cargo_lint_settings_match_exact_source_coordinates() -> AnyhowResult<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let fixture =
@@ -433,7 +435,7 @@ mod tests {
         ] {
             let destination = root.join(path);
             fs::create_dir_all(destination.parent().context("fixture parent is missing")?)?;
-            fs::copy(fixture.join(path), destination)?;
+            fs::write(destination, fs::read(fixture.join(path))?)?;
         }
         cargo(&root, &["generate-lockfile", "--offline"])?;
         let invoked = cargo(
@@ -546,7 +548,7 @@ mod tests {
         Ok(())
     }
 
-    fn cargo(root: &Path, arguments: &[&str]) -> Result<String> {
+    fn cargo(root: &Path, arguments: &[&str]) -> AnyhowResult<String> {
         let output = Command::new("cargo")
             .args(arguments)
             .current_dir(root)

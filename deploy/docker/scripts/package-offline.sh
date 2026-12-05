@@ -18,7 +18,7 @@ PLATFORM="${PLATFORM:-linux/arm64}"
 REGISTRY_PREFIX="${REGISTRY:+$REGISTRY/}"
 
 # 镜像名称（单镜像）
-gateway_image="${REGISTRY:+$REGISTRY/}${IMAGE_PREFIX}-gateway:${VERSION}"
+gateway_image="${REGISTRY_PREFIX}${IMAGE_PREFIX}-gateway:${VERSION}"
 
 # 临时打包目录
 PACKAGE_DIR="${REPO_ROOT}/deploy-package-${VERSION}"
@@ -92,53 +92,16 @@ echo "已构建并导出: ${gateway_tar} ($(du -h "${gateway_tar}" | cut -f1))"
 echo ""
 echo "[处理] 环境变量配置..."
 # 离线包通过 `--env-file ${SCRIPT_DIR}/.env` 传入配置（不依赖 compose 内的 env_file）
+env_input="$DEPLOY_DIR/env/.env.template"
 if [ -f "$REPO_ROOT/.env" ]; then
-  echo "使用项目根目录的 .env 文件"
-  cp "$REPO_ROOT/.env" "$PACKAGE_DIR/env/.env"
-  # 同时复制一份到根目录，供部署脚本使用
-  cp "$REPO_ROOT/.env" "$PACKAGE_DIR/.env"
-  # 覆盖镜像相关变量以匹配当前打包的镜像
-  for f in "$PACKAGE_DIR/env/.env" "$PACKAGE_DIR/.env"; do
-    tmp_file="${f}.tmp"
-    grep -vE '^(GATEWAY_IMAGE|GATEWAY_TAG)=' "$f" > "$tmp_file" || true
-    {
-      echo "GATEWAY_IMAGE=${REGISTRY_PREFIX}${IMAGE_PREFIX}-gateway"
-      echo "GATEWAY_TAG=${VERSION}"
-    } >> "$tmp_file"
-    mv "$tmp_file" "$f"
-  done
-elif [ -f "$DEPLOY_DIR/env/.env" ]; then
-  echo "使用 deploy/env/.env 文件"
-  cp "$DEPLOY_DIR/env/.env" "$PACKAGE_DIR/env/.env"
-  # 同时复制一份到根目录，供部署脚本使用
-  cp "$DEPLOY_DIR/env/.env" "$PACKAGE_DIR/.env"
-  # 覆盖镜像相关变量以匹配当前打包的镜像
-  for f in "$PACKAGE_DIR/env/.env" "$PACKAGE_DIR/.env"; do
-    tmp_file="${f}.tmp"
-    grep -vE '^(GATEWAY_IMAGE|GATEWAY_TAG)=' "$f" > "$tmp_file" || true
-    {
-      echo "GATEWAY_IMAGE=${REGISTRY_PREFIX}${IMAGE_PREFIX}-gateway"
-      echo "GATEWAY_TAG=${VERSION}"
-    } >> "$tmp_file"
-    mv "$tmp_file" "$f"
-  done
-else
-  echo "创建示例 .env 文件..."
-  cat > "$PACKAGE_DIR/env/.env" <<EOF
-# Gateway 镜像配置
-GATEWAY_IMAGE=${REGISTRY_PREFIX}${IMAGE_PREFIX}-gateway
-GATEWAY_TAG=${VERSION}
-
-# 端口配置
-GATEWAY_HTTP_PORT=8978
-
-# 运行时环境变量（可选）
-RUST_LOG=info
-TZ=Asia/Shanghai
-EOF
-  # 同时复制一份到根目录，供部署脚本使用
-  cp "$PACKAGE_DIR/env/.env" "$PACKAGE_DIR/.env"
+  env_input="$REPO_ROOT/.env"
 fi
+# Keep site overrides while binding this package to its built image.
+awk '!/^(GATEWAY_IMAGE|GATEWAY_TAG)=/' "$env_input" > "$PACKAGE_DIR/.env"
+printf '\nGATEWAY_IMAGE=%s\nGATEWAY_TAG=%s\n' "${gateway_image%:*}" "${gateway_image##*:}" >> "$PACKAGE_DIR/.env"
+cp "$PACKAGE_DIR/.env" "$PACKAGE_DIR/env/.env"
+docker run --rm --network none --platform "$PLATFORM" --env-file "$PACKAGE_DIR/.env" \
+  "$gateway_image" ./ng-gateway-bin --check-config --config /app/gateway.toml
 
 # 创建部署脚本
 echo ""

@@ -4,11 +4,12 @@ use super::{field, GatewayProcess, TestResult};
 use ng_gateway_domain::{
     domain::app::NewApp,
     enums::common::Status,
+    lifecycle::installation::DatabaseOpen,
     settings::{RuntimeSettings, Sqlite},
 };
 use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy, sdk::SDK_BUILD_ID};
+use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -17,19 +18,24 @@ use uuid::Uuid;
 async fn receipt_survives_restart() -> TestResult {
     let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
     let admin = gateway.bootstrap().await?;
+    gateway.stop().await?;
     let path = gateway.directory.path().join("data/ng-gateway.db");
     let settings = Sqlite {
         path: path
             .to_str()
             .ok_or("fixture database path is not UTF-8")?
             .into(),
-        auto_create: false,
-        max_connections: 1,
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
-    let database = SqliteRepository::open(&settings, budget, SDK_BUILD_ID.parse()?).await?;
-    let apps = database.app_configuration_store();
+    let seed = SqliteRepository::open(
+        &settings,
+        budget.clone().into(),
+        DatabaseOpen::Run([0x41; 32].into()),
+    )
+    .await?;
+    let apps = seed.app_configuration_store();
     let original = QueuePolicy::default();
     let desired_capacity = original.latest_capacity + 1;
     let created = apps
@@ -46,6 +52,10 @@ async fn receipt_survives_restart() -> TestResult {
         .change_status(created.id, Status::Disabled, created.revision)
         .await?;
     assert_eq!(app.status, Status::Disabled);
+    drop(apps);
+    seed.close().await?;
+    gateway.spawn().await?;
+    let database = SqliteRepository::open(&settings, budget.into(), DatabaseOpen::Client).await?;
     let scope = format!("/system/resource-quotas/apps/{}/delivery-queue", app.id);
     let catalog = format!("{scope}/catalog");
     let previews = format!("{scope}/previews");
@@ -149,7 +159,6 @@ async fn receipt_survives_restart() -> TestResult {
         .ok_or("app quota is missing after confirmed update")?;
     assert_eq!(stored.desired_revision.0, new_revision);
     assert_eq!(stored.policy.latest_capacity, desired_capacity);
-    drop(apps);
     database.close().await?;
 
     gateway.stop().await?;

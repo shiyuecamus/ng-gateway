@@ -1,10 +1,17 @@
+use tokio::time;
+use tokio_util::sync::CancellationToken;
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 
 use common::{build_init_context, build_versioned_topology, init_tracing};
 use ng_driver_dlt645::{connector::Dl645Connector, types::Dl645Version};
 use ng_gateway_sdk::{
-    southward::{supervised::SupervisedDriver, Driver},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    error::DriverResult,
+    ingress::IngressGeneration,
+    southward::{supervised::SupervisedDriver, CollectItem, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
@@ -49,7 +56,7 @@ async fn reconnect_and_collect() {
     let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<Dl645Connector> = SupervisedDriver::new(loop_);
@@ -60,7 +67,7 @@ async fn reconnect_and_collect() {
     }
 
     let mut conn_rx = driver.subscribe_connection_state();
-    let wait_res = tokio::time::timeout(Duration::from_secs(10), async move {
+    let wait_res = time::timeout(Duration::from_secs(10), async move {
         loop {
             let state = conn_rx.borrow().clone();
             if state.phase.is_connected() {
@@ -112,7 +119,7 @@ async fn reconnect_and_collect() {
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        time::sleep(Duration::from_secs(1)).await;
     }
 
     // Clean shutdown (best effort).
@@ -127,27 +134,24 @@ async fn reconnect_and_collect() {
 }
 
 /// Issue an explicit collection identity for this external read-only fixture.
-fn collection_context(
-    items: &[ng_gateway_sdk::southward::CollectItem],
-) -> ng_gateway_sdk::error::DriverResult<ng_gateway_sdk::collection::CollectionContext> {
-    ng_gateway_sdk::collection::CollectionContext::new(
-        ng_gateway_sdk::collection::CollectionIdentity {
-            generation: ng_gateway_sdk::ingress::IngressGeneration {
+fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> {
+    CollectionContext::new(
+        CollectionIdentity {
+            generation: IngressGeneration {
                 config_epoch: 1,
                 session_epoch: 1,
             },
             attempt: 1,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::from_items(items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         })?,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
-        tokio_util::sync::CancellationToken::new(),
+        Instant::now() + Duration::from_secs(30),
+        CancellationToken::new(),
     )
 }

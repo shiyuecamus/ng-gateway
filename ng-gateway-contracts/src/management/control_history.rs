@@ -2,7 +2,11 @@
 
 use chrono::{DateTime, Utc};
 use ng_gateway_models::control::{binding::PhysicalAuthorityId, state::ControlOperationState};
+#[cfg(test)]
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::borrow::Cow;
 use uuid::Uuid;
 use validator::Validate;
 
@@ -101,12 +105,12 @@ pub struct ControlHistoryPageView {
 pub(super) struct StateSchema;
 
 #[cfg(test)]
-impl schemars::JsonSchema for StateSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for StateSchema {
+    fn schema_name() -> Cow<'static, str> {
         "ControlHistoryState".into()
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let states: Vec<_> = ControlOperationState::ALL
             .iter()
             .map(|state| state.as_str())
@@ -119,12 +123,12 @@ impl schemars::JsonSchema for StateSchema {
 struct CursorSchema;
 
 #[cfg(test)]
-impl schemars::JsonSchema for CursorSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for CursorSchema {
+    fn schema_name() -> Cow<'static, str> {
         "ControlHistoryCursorText".into()
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
         schemars::json_schema!({
             "type":"string", "pattern":"^[A-Za-z0-9_-]+$",
             "minLength": CURSOR_TEXT_LENGTH, "maxLength": CURSOR_TEXT_LENGTH,

@@ -1,0 +1,747 @@
+{
+  "phase": "P01",
+  "schema_version": 1,
+  "scope": "current_wire_contracts",
+  "cases": [
+    {
+      "id": "lifecycle-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::lifecycle::tests::prior_run_identity_and_forwarding_evidence_keep_full_precision",
+      "source": "ng-gateway-contracts/src/management/lifecycle.rs"
+    },
+    {
+      "id": "topology-update-nullable-sqlite",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "configuration::tests::topology_updates_commit_nullable_changes_and_keep_device_status",
+      "source": "ng-gateway-core/tests/unit/configuration/mod.rs"
+    },
+    {
+      "id": "channel-update-explicit-period-sqlite",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "configuration::tests::complete_channel_update_clears_polling_period_when_switching_to_reports",
+      "source": "ng-gateway-core/tests/unit/configuration/mod.rs"
+    },
+    {
+      "id": "channel-detail-directional-roots",
+      "package": "ng-gateway-contracts", "target":"lib",
+      "name": "management::channel::tests::channel_detail_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/channel.rs"
+    },
+    {
+      "id": "channel-list-directional-roots",
+      "package": "ng-gateway-contracts", "target":"lib",
+      "name": "management::channel::tests::channel_list_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/channel.rs"
+    },
+    {
+      "id": "channel-create-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::channel::tests::channel_create_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/channel.rs"
+    },
+    {
+      "id": "channel-update-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::channel::tests::channel_update_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/channel.rs"
+    },
+    {
+      "id": "device-update-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::device::tests::device_update_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/device.rs"
+    },
+    {
+      "id": "point-update-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::point::tests::point_update_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/point.rs"
+    },
+    {
+      "id": "http-error-wire",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "response::error::tests::admitted_error_wire_preserves_status_headers_escaping_and_body_alias_lifetime",
+      "source": "ng-gateway-web/src/response/error.rs"
+    },
+    {
+      "id": "native-network-admission-wire",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "response::error::tests::native_network_admission_preserves_io_cause_and_admitted_http_response",
+      "source": "ng-gateway-web/src/response/error.rs"
+    },
+    {
+      "id": "app-delete-rollback-cause",
+      "package": "ng-gateway-repository",
+      "target": "app_configuration",
+      "name": "app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout",
+      "source": "ng-gateway-repository/tests/app_configuration.rs"
+    },
+    {
+      "id": "app-delete-rollback-wire",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "response::error::tests::rollback_renders_internal_error",
+      "source": "ng-gateway-web/src/response/error.rs"
+    },
+    {
+      "id": "engineering-catalog-provenance-source",
+      "package": "ng-gateway-repository",
+      "target": "captured_declarations",
+      "name": "invalid_catalog_provenance_preserves_the_original_decode_error",
+      "source": "ng-gateway-repository/tests/captured_declarations.rs"
+    },
+    {
+      "id": "engineering-catalog-trigger-source",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "engineering::service::native_compilation_tests::native_asset_insert_failure_removes_orphan_and_recovers_original_admission",
+      "source": "ng-gateway-core/tests/unit/engineering/native_compilation.rs"
+    },
+    {
+      "id": "wide-revision-decimals",
+      "package": "ng-gateway-domain",
+      "target": "lib",
+      "name": "domain::control::decimal_tests::revision_wire_preserves_exact_required_and_optional_decimal_values",
+      "source": "ng-gateway-domain/tests/unit/domain/control/decimal.rs"
+    },
+    {
+      "id": "delivery-policy-rejects-retired-input",
+      "package": "ng-gateway-sdk",
+      "target": "delivery_policy",
+      "name": "obsolete_wire_policies_are_rejected",
+      "source": "ng-gateway-sdk/tests/delivery_policy.rs"
+    },
+    {
+      "id": "engineering-namespace-identity",
+      "package": "ng-gateway-sdk",
+      "target": "nsd_identity_contract",
+      "name": "role_identity_wire_contract_rejects_namespace_substitution_and_implicit_roles",
+      "source": "ng-gateway-sdk/tests/nsd_identity_contract.rs"
+    },
+    {
+      "id": "control-null-and-optional-fields",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::control::authority_route_tests::route_complete_optional_and_null_wire_survive_output_quota_and_last_alias",
+      "source": "ng-gateway-web/tests/unit/api/boot/control/authority_route.rs"
+    },
+    {
+      "id": "control-retained-decimal-response",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::control::read_tests::retained_details_decimal_wire_and_last_alias_survive_output_refusal_and_recovery",
+      "source": "ng-gateway-web/tests/unit/api/boot/control/read.rs"
+    },
+    {
+      "id": "sqlite-http-error-categories",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::control::list_tests::actual_sqlite_diagnostics_keep_original_500_and_422_wire_categories",
+      "source": "ng-gateway-web/tests/unit/api/boot/control/list/mod.rs"
+    },
+    {
+      "id": "control-history-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::control_history::tests::control_history_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/control_history.rs"
+    },
+    {
+      "id": "control-detail-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::control::wire::control_detail_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/control/wire.rs"
+    },
+    {
+      "id": "control-cancel-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::control::wire::control_cancel_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/control/wire.rs"
+    },
+    {
+      "id": "control-reconcile-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::control::wire::control_reconcile_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/control/wire.rs"
+    },
+    {
+      "id": "ws-monitor-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::monitor::tests::monitor_matches_wire",
+      "source": "ng-gateway-contracts/src/management/monitor.rs"
+    },
+    {
+      "id": "ws-metrics-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::metrics::tests::metrics_matches_wire",
+      "source": "ng-gateway-contracts/src/management/metrics/mod.rs"
+    },
+    {
+      "id": "network-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::network::wire::network_matches_wire",
+      "source": "ng-gateway-contracts/src/management/network/wire.rs"
+    },
+    {
+      "id": "engineering-mapping-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::publication::tests::mapping_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/publication/tests/mod.rs"
+    },
+    {
+      "id": "engineering-publication-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::publication::tests::publication_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/publication/tests/mod.rs"
+    },
+    {
+      "id": "engineering-publish-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::publication::tests::publish_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/publication/tests/mod.rs"
+    },
+    {
+      "id": "engineering-contract-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::publication::tests::current_contract_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/publication/tests/mod.rs"
+    },
+    {
+      "id": "engineering-compare-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::comparison::wire::compare_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/comparison/wire.rs"
+    },
+    {
+      "id": "engineering-browse-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::browse::wire::browse_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/browse/wire.rs"
+    },
+    {
+      "id": "engineering-capture-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::source_wire::capture_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/source_wire.rs"
+    },
+    {
+      "id": "engineering-commit-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::source_wire::commit_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/source_wire.rs"
+    },
+    {
+      "id": "engineering-preview-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::engineering::source_wire::preview_matches_wire",
+      "source": "ng-gateway-contracts/src/management/engineering/source_wire.rs"
+    },
+    {
+      "id": "certificate-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::certificate::tests::preview_matches_wire",
+      "source": "ng-gateway-contracts/src/management/certificate.rs"
+    },
+    {
+      "id": "certificate-borrowed-wire",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::certificate::tests::borrowed_preview_matches_owned_name_and_san_representations",
+      "source": "ng-gateway-web/src/api/boot/certificate/mod.rs"
+    },
+    {
+      "id": "system-logs-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::system_logs::tests::file_list_matches_wire",
+      "source": "ng-gateway-contracts/src/management/system_logs.rs"
+    },
+    {
+      "id": "system-log-cleanup-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::system_logs::tests::cleanup_matches_wire",
+      "source": "ng-gateway-contracts/src/management/system_logs.rs"
+    },
+    {
+      "id": "system-log-download-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::system_logs::tests::download_matches_wire",
+      "source": "ng-gateway-contracts/src/management/system_logs.rs"
+    },
+    {
+      "id": "system-log-download-archive",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::system::log_download_tests::original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_and_disconnect",
+      "source": "ng-gateway-web/tests/unit/api/boot/system/log_download.rs"
+    },
+    {
+      "id": "control-history-receiving",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::control::list_tests::actual_sqlite_page_refuses_recovers_and_keeps_last_body_alias",
+      "source": "ng-gateway-web/tests/unit/api/boot/control/list/mod.rs"
+    },
+    {
+      "id": "control-operation-response",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::control::submit_response_tests::submit_preserves_other_mappings_and_complete_operation_wire",
+      "source": "ng-gateway-web/tests/unit/api/boot/control/submit_response.rs"
+    },
+    {
+      "id": "action-sort-order",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::action::receiving_tests::page_list_and_by_device_preserve_distinct_default_sort_and_all_filters",
+      "source": "ng-gateway-web/tests/unit/api/boot/action/action/mod.rs"
+    },
+    {
+      "id": "point-sort-order",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::point::receiving_tests::sort_whitelist_default_unknown_and_equal_names_preserve_id_tie_order",
+      "source": "ng-gateway-web/tests/unit/api/boot/point/point/mod.rs"
+    },
+    {
+      "id": "role-page-defaults",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "extractors::ingress_tests::query_tests::role_page_contract_accepts_omitted_window",
+      "source": "ng-gateway-web/tests/unit/query.rs"
+    },
+    {
+      "id": "role-page-bounds",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "extractors::ingress_tests::query_tests::role_page_contract_rejects_oversized_window",
+      "source": "ng-gateway-web/tests/unit/query.rs"
+    },
+    {
+      "id": "role-page-sqlite-projection",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::user::receiving_tests::pages_keep_like_status_inclusive_naive_time_encoding_and_original_created_desc",
+      "source": "ng-gateway-web/tests/unit/api/boot/user/user_role/mod.rs"
+    },
+    {
+      "id": "role-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::role::tests::role_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/role.rs"
+    },
+    {
+      "id": "role-page-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_role_page_enforces_window_and_projects_sqlite_rows",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "user-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::user::tests::user_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/user.rs"
+    },
+    {
+      "id": "user-page-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_user_page_keeps_filtered_identity_and_decimal_count",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "app-sub-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::app_sub::tests::app_sub_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/app_sub.rs"
+    },
+    {
+      "id": "app-sub-page-sqlite-projection",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::app_sub::receiving_tests::page_list_exact_app_filter_order_and_bounds_match_original",
+      "source": "ng-gateway-web/tests/unit/api/boot/app_sub/app_sub/mod.rs"
+    },
+    {
+      "id": "app-sub-write-missing-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "missing_subscription_resources_are_rejected_before_commit",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "app-sub-page-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "app-sub-create-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::app_sub::tests::app_sub_create_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/app_sub.rs"
+    },
+    {
+      "id": "app-sub-patch-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::app_sub::tests::app_sub_update_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/app_sub.rs"
+    },
+    {
+      "id": "app-sub-patch-native-json",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::app_sub::receiving_tests::subscription_update_distinguishes_clear_from_omission",
+      "source": "ng-gateway-web/tests/unit/api/boot/app_sub/app_sub/mod.rs"
+    },
+    {
+      "id": "app-sub-patch-durable-routing",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::configuration::tests::cancelled_http_waiter_does_not_detach_app_activation",
+      "source": "ng-gateway-core/src/northward/configuration/mod.rs"
+    },
+    {
+      "id": "point-create-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::point::tests::point_create_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/point.rs"
+    },
+    {
+      "id": "point-detail-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::point::tests::point_detail_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/point.rs"
+    },
+    {
+      "id": "point-list-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::point::tests::point_list_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/point.rs"
+    },
+    {
+      "id": "point-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::point::tests::point_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/point.rs"
+    },
+    {
+      "id": "point-page-sqlite-filters",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::point::receiving_tests::all_filters_like_wildcards_and_exact_keys_match_original_orm",
+      "source": "ng-gateway-web/tests/unit/api/boot/point/point/mod.rs"
+    },
+    {
+      "id": "point-page-sqlite-read-snapshot",
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "point::page_snapshot::point_page_count_and_rows_share_snapshot_through_pending_writer",
+      "source": "ng-gateway-repository/tests/unit/point_page_snapshot.rs"
+    },
+    {
+      "id": "point-page-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_point_page_uses_typed_filters_and_wire_window",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "device-create-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::device::tests::device_create_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/device.rs"
+    },
+    {
+      "id": "device-detail-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::device::tests::device_detail_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/device.rs"
+    },
+    {
+      "id": "device-directory-bounded-sqlite",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::app_sub::receiving_tests::installed_reader::installed_directory_bounds_names_and_preserves_cursor_order",
+      "source": "ng-gateway-web/tests/unit/api/boot/app_sub/installed_reader.rs"
+    },
+    {
+      "id": "device-directory-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::device_directory::tests::device_directory_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/device_directory.rs"
+    },
+    {
+      "id": "device-list-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::device::tests::device_list_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/device.rs"
+    },
+    {
+      "id": "device-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::device::tests::device_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/device.rs"
+    },
+    {
+      "id": "device-page-sqlite-filters",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::device::receiving_tests::sort_whitelist_defaults_ties_and_filters_keep_the_original_sql",
+      "source": "ng-gateway-web/tests/unit/api/boot/device/device.rs"
+    },
+    {
+      "id": "device-page-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_device_page_uses_exact_channel_and_numbered_window",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "driver-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::driver::tests::driver_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/driver.rs"
+    },
+    {
+      "id": "plugin-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::plugin::tests::plugin_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/plugin.rs"
+    },
+    {
+      "id": "driver-page-sqlite-filters",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::driver::receiving_tests::page_and_list_preserve_id_order_all_filters_and_wildcards",
+      "source": "ng-gateway-web/tests/unit/api/boot/driver/driver/mod.rs"
+    },
+    {
+      "id": "plugin-page-sqlite-filters",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::plugin::receiving_tests::page_and_list_preserve_id_order_all_filters_and_wildcards",
+      "source": "ng-gateway-web/tests/unit/api/boot/plugin/plugin/mod.rs"
+    },
+    {
+      "id": "artifact-pages-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_artifact_pages_keep_enum_grammar_and_numbered_windows",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "action-create-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::action::tests::action_create_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/action.rs"
+    },
+    {
+      "id": "action-update-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::action::tests::action_update_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/action.rs"
+    },
+    {
+      "id": "action-detail-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::action::tests::action_detail_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/action.rs"
+    },
+    {
+      "id": "action-list-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::action::tests::action_list_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/action.rs"
+    },
+    {
+      "id": "action-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::action::tests::action_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/action.rs"
+    },
+    {
+      "id": "action-page-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_action_page_uses_exact_device_and_numbered_window",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "channel-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::channel::tests::channel_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/channel.rs"
+    },
+    {
+      "id": "app-page-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::app::tests::app_page_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/app.rs"
+    },
+    {
+      "id": "app-delete-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::app::tests::app_delete_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/app.rs"
+    },
+    {
+      "id": "app-queue-change-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::app_queue::tests::schema_matches_wire",
+      "source": "ng-gateway-contracts/tests/unit/management/app_queue_change.rs"
+    },
+    {
+      "id": "app-queue-change-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "app_queue_change::receipt_survives_restart",
+      "source": "ng-gateway-bin/tests/authentication_streams/app_queue_change.rs"
+    },
+    {
+      "id": "quota-journal-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "quota_journal::receipt_survives_gateway_restart",
+      "source": "ng-gateway-bin/tests/authentication_streams/quota_journal.rs"
+    },
+    {
+      "id": "app-delete-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "app_deletion::real_gateway_deletes_only_the_inspected_app_revision",
+      "source": "ng-gateway-bin/tests/authentication_streams/app_deletion.rs"
+    },
+    {
+      "id": "channel-page-sqlite-filters",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::channel::receiving_tests::page_filters_sort_ties_empty_pages_and_installed_runtime_projection_are_preserved",
+      "source": "ng-gateway-web/tests/unit/api/boot/channel/channel_page/mod.rs"
+    },
+    {
+      "id": "app-page-sqlite-filters",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::app::receiving_tests::filters_native_inclusive_time_fraction_order_and_bounds_match_original_orm",
+      "source": "ng-gateway-web/tests/unit/api/boot/app/app/mod.rs"
+    },
+    {
+      "id": "channel-app-pages-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_gateway_channel_and_app_pages_enforce_window_and_query_authority",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "typed-sample-wide-integers",
+      "package": "ng-gateway-models",
+      "target": "lib",
+      "name": "sample::tests::typed_json_round_trip_preserves_wide_integers_and_strings",
+      "source": "ng-gateway-models/src/sample/mod.rs"
+    },
+    {
+      "id": "wide-integer-driver-codec",
+      "package": "ng-gateway-sdk",
+      "target": "wide_integer_codec",
+      "name": "int128_identity_is_exact_and_transforms_are_rejected",
+      "source": "ng-gateway-sdk/tests/wide_integer_codec.rs"
+    },
+    {
+      "id": "original-scalar-budget",
+      "package": "ng-gateway-sdk",
+      "target": "lib",
+      "name": "ingress::scalar::tests::scalar_refusal_recovers_and_into_receiver_never_accepts_equal_but_foreign_budget",
+      "source": "ng-gateway-sdk/tests/unit/ingress/scalar.rs"
+    },
+    {
+      "id": "auth-login-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::identity::tests::login_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/identity.rs"
+    },
+    {
+      "id": "auth-password-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::identity::tests::password_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/identity.rs"
+    },
+    {
+      "id": "auth-ticket-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::identity::tests::ticket_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/identity.rs"
+    },
+    {
+      "id": "auth-profile-directional-roots",
+      "package": "ng-gateway-contracts",
+      "target": "lib",
+      "name": "management::identity::tests::profile_schema_and_wire_match",
+      "source": "ng-gateway-contracts/src/management/identity.rs"
+    },
+    {
+      "id": "auth-identity-actual-gateway",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_identity_routes_keep_positional_requests_and_private_responses",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    }
+  ]
+}

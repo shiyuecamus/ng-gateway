@@ -100,5 +100,6 @@ pub mod runtime_quotas;
 /// Stored configuration projections for management requests.
 pub mod topology;
 
+pub mod artifact_publication;
 /// Current profile reads and role-dialog subject existence.
 pub mod user_profile;

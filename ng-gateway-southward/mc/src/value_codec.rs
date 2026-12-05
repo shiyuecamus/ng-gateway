@@ -4,7 +4,7 @@ use bytes::{Bytes, BytesMut};
 use ng_gateway_models::value::{data_type::DataType, NGValue, NGValueCastError};
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_mc::device::{Address, Unit};
-use std::{alloc::Layout, sync::Arc};
+use std::{alloc::Layout, str as std_str, sync::Arc};
 
 /// Exact gateway scalar representation; transforms are owned by Core for downlink values.
 pub struct McCodec;
@@ -226,7 +226,7 @@ impl McCodec {
                     return Err(invalid("nonzero bytes after String terminator"));
                 }
                 NGValue::String(Arc::from(
-                    std::str::from_utf8(&payload[..end])
+                    std_str::from_utf8(&payload[..end])
                         .map_err(|_| invalid("String is not valid UTF-8"))?,
                 ))
             }

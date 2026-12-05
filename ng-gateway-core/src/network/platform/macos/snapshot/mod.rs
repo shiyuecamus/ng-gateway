@@ -3,10 +3,11 @@
 //! ABI: the installed Apple `net/if.h`, `net/if_dl.h`, and `net/route.h`.
 //! Routing sockaddrs use Apple's four-byte `NEXT_SA` alignment, not `sizeof(long)`.
 
+use libc::{if_msghdr, ifa_msghdr, sockaddr_dl, sockaddr_in, sockaddr_in6};
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use nix::libc;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     mem::{offset_of, size_of},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr, str,
@@ -67,17 +68,17 @@ impl InterfaceSnapshot {
     /// Size-query first, admit actual caller capacity, then fill without publishing partial data.
     pub(super) fn read(
         original: &ByteBudget,
-        check: impl Fn() -> io::Result<()>,
-    ) -> io::Result<Self> {
+        check: impl Fn() -> StdResult<()>,
+    ) -> StdResult<Self> {
         Self::read_with(original, check, sysctl_interfaces)
     }
 
     /// One size-growth race may be retried only after its old caller buffer has retired.
     fn read_with(
         original: &ByteBudget,
-        check: impl Fn() -> io::Result<()>,
-        mut query: impl FnMut(Option<&mut [u8]>) -> io::Result<usize>,
-    ) -> io::Result<Self> {
+        check: impl Fn() -> StdResult<()>,
+        mut query: impl FnMut(Option<&mut [u8]>) -> StdResult<usize>,
+    ) -> StdResult<Self> {
         for attempt in 0..2 {
             check()?;
             let required = query(None)?;
@@ -95,14 +96,14 @@ impl InterfaceSnapshot {
                         used: actual,
                     });
                 }
-                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                Ok(_) => return Err(StdErrorKind::InvalidData.into()),
                 Err(error) if error.raw_os_error() == Some(libc::ENOMEM) && attempt == 0 => {
                     drop(bytes);
                 }
                 Err(error) => return Err(error),
             }
         }
-        Err(io::ErrorKind::WouldBlock.into())
+        Err(StdErrorKind::WouldBlock.into())
     }
 
     /// Iterate while retaining the actual snapshot and its original byte reservation.
@@ -115,7 +116,7 @@ impl InterfaceSnapshot {
 }
 
 /// Invoke only the public read operation; no kernel setting or interface is changed.
-fn sysctl_interfaces(output: Option<&mut [u8]>) -> io::Result<usize> {
+fn sysctl_interfaces(output: Option<&mut [u8]>) -> StdResult<usize> {
     let mut mib = [
         libc::CTL_NET,
         libc::PF_ROUTE,
@@ -142,12 +143,12 @@ fn sysctl_interfaces(output: Option<&mut [u8]>) -> io::Result<usize> {
     if result == 0 {
         Ok(length)
     } else {
-        Err(io::Error::last_os_error())
+        Err(IoError::last_os_error())
     }
 }
 
 impl<'a> Iterator for Records<'a> {
-    type Item = io::Result<Record<'a>>;
+    type Item = StdResult<Record<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.offset < self.bytes.len() {
@@ -155,9 +156,9 @@ impl<'a> Iterator for Records<'a> {
             let decoded = (|| {
                 let length = usize::from(read_u16(remaining, 0)?);
                 if length < 4 || remaining.get(2).copied() != Some(libc::RTM_VERSION as u8) {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(StdErrorKind::InvalidData.into());
                 }
-                let packet = remaining.get(..length).ok_or(io::ErrorKind::InvalidData)?;
+                let packet = remaining.get(..length).ok_or(StdErrorKind::InvalidData)?;
                 let record = match i32::from(packet[3]) {
                     libc::RTM_IFINFO => Some(interface(packet)?),
                     libc::RTM_NEWADDR => address(packet)?.map(Record::Address),
@@ -183,25 +184,25 @@ impl<'a> Iterator for Records<'a> {
 }
 
 /// Copy one native integer only after the exact field range has been checked.
-fn read_u16(bytes: &[u8], offset: usize) -> io::Result<u16> {
+fn read_u16(bytes: &[u8], offset: usize) -> StdResult<u16> {
     let value = bytes
         .get(offset..offset + 2)
-        .ok_or(io::ErrorKind::InvalidData)?;
+        .ok_or(StdErrorKind::InvalidData)?;
     Ok(u16::from_ne_bytes([value[0], value[1]]))
 }
 
 /// Native address masks are unsigned bitsets even though the C field is an int.
-fn read_u32(bytes: &[u8], offset: usize) -> io::Result<u32> {
+fn read_u32(bytes: &[u8], offset: usize) -> StdResult<u32> {
     let value = bytes
         .get(offset..offset + 4)
-        .ok_or(io::ErrorKind::InvalidData)?;
+        .ok_or(StdErrorKind::InvalidData)?;
     Ok(u32::from_ne_bytes([value[0], value[1], value[2], value[3]]))
 }
 
 /// Walk only the eight installed RTAX slots using Darwin's uint32_t alignment.
-fn sockaddrs(bytes: &[u8], header: usize, mask: u32) -> io::Result<[Option<&[u8]>; 8]> {
+fn sockaddrs(bytes: &[u8], header: usize, mask: u32) -> StdResult<[Option<&[u8]>; 8]> {
     if bytes.len() < header || mask & !0xff != 0 {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(StdErrorKind::InvalidData.into());
     }
     let mut fields = [None; 8];
     let mut offset = header;
@@ -209,25 +210,25 @@ fn sockaddrs(bytes: &[u8], header: usize, mask: u32) -> io::Result<[Option<&[u8]
         if mask & (1 << index) == 0 {
             continue;
         }
-        let length = usize::from(*bytes.get(offset).ok_or(io::ErrorKind::InvalidData)?);
+        let length = usize::from(*bytes.get(offset).ok_or(StdErrorKind::InvalidData)?);
         if length == 1 {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         let stride = length
             .max(1)
             .checked_add(3)
-            .ok_or(io::ErrorKind::InvalidData)?
+            .ok_or(StdErrorKind::InvalidData)?
             & !3;
         let end = offset
             .checked_add(stride)
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         if end > bytes.len() {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         *field = Some(
             bytes
                 .get(offset..offset + length)
-                .ok_or(io::ErrorKind::InvalidData)?,
+                .ok_or(StdErrorKind::InvalidData)?,
         );
         offset = end;
     }
@@ -235,37 +236,37 @@ fn sockaddrs(bytes: &[u8], header: usize, mask: u32) -> io::Result<[Option<&[u8]
 }
 
 /// Decode the installed link header without casting untrusted or unaligned bytes to a C object.
-fn interface(bytes: &[u8]) -> io::Result<Record<'_>> {
-    let index = read_u16(bytes, offset_of!(libc::if_msghdr, ifm_index))?;
+fn interface(bytes: &[u8]) -> StdResult<Record<'_>> {
+    let index = read_u16(bytes, offset_of!(if_msghdr, ifm_index))?;
     let fields = sockaddrs(
         bytes,
-        size_of::<libc::if_msghdr>(),
-        read_u32(bytes, offset_of!(libc::if_msghdr, ifm_addrs))?,
+        size_of::<if_msghdr>(),
+        read_u32(bytes, offset_of!(if_msghdr, ifm_addrs))?,
     )?;
     // RTAX_IFP is slot4 in the installed Apple net/route.h ABI.
-    let link = fields[4].ok_or(io::ErrorKind::InvalidData)?;
+    let link = fields[4].ok_or(StdErrorKind::InvalidData)?;
     if link.get(1).copied() != Some(libc::AF_LINK as u8)
-        || link.len() < offset_of!(libc::sockaddr_dl, sdl_data)
+        || link.len() < offset_of!(sockaddr_dl, sdl_data)
     {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(StdErrorKind::InvalidData.into());
     }
-    let name_length = usize::from(link[offset_of!(libc::sockaddr_dl, sdl_nlen)]);
-    let mac_length = usize::from(link[offset_of!(libc::sockaddr_dl, sdl_alen)]);
-    let name_start = offset_of!(libc::sockaddr_dl, sdl_data);
+    let name_length = usize::from(link[offset_of!(sockaddr_dl, sdl_nlen)]);
+    let mac_length = usize::from(link[offset_of!(sockaddr_dl, sdl_alen)]);
+    let name_start = offset_of!(sockaddr_dl, sdl_data);
     let name_end = name_start + name_length;
     let name = str::from_utf8(
         link.get(name_start..name_end)
-            .ok_or(io::ErrorKind::InvalidData)?,
+            .ok_or(StdErrorKind::InvalidData)?,
     )
-    .map_err(|_| io::ErrorKind::InvalidData)?;
+    .map_err(|_| StdErrorKind::InvalidData)?;
     let hardware = link
         .get(name_end..name_end + mac_length)
-        .ok_or(io::ErrorKind::InvalidData)?;
+        .ok_or(StdErrorKind::InvalidData)?;
     let mac = if hardware.len() >= 6 {
         Some(
             hardware[..6]
                 .try_into()
-                .map_err(|_| io::ErrorKind::InvalidData)?,
+                .map_err(|_| StdErrorKind::InvalidData)?,
         )
     } else {
         None
@@ -274,25 +275,25 @@ fn interface(bytes: &[u8]) -> io::Result<Record<'_>> {
 }
 
 /// Preserve both address families and Darwin's short, zero-padded netmask representation.
-fn address(bytes: &[u8]) -> io::Result<Option<Address>> {
-    let index = read_u16(bytes, offset_of!(libc::ifa_msghdr, ifam_index))?;
+fn address(bytes: &[u8]) -> StdResult<Option<Address>> {
+    let index = read_u16(bytes, offset_of!(ifa_msghdr, ifam_index))?;
     let fields = sockaddrs(
         bytes,
-        size_of::<libc::ifa_msghdr>(),
-        read_u32(bytes, offset_of!(libc::ifa_msghdr, ifam_addrs))?,
+        size_of::<ifa_msghdr>(),
+        read_u32(bytes, offset_of!(ifa_msghdr, ifam_addrs))?,
     )?;
     // RTAX_IFA and RTAX_NETMASK are slots5 and2 in the installed Apple ABI.
-    let source = fields[5].ok_or(io::ErrorKind::InvalidData)?;
-    let family = i32::from(*source.get(1).ok_or(io::ErrorKind::InvalidData)?);
+    let source = fields[5].ok_or(StdErrorKind::InvalidData)?;
+    let family = i32::from(*source.get(1).ok_or(StdErrorKind::InvalidData)?);
     let (offset, width) = match family {
-        libc::AF_INET => (offset_of!(libc::sockaddr_in, sin_addr), 4),
-        libc::AF_INET6 => (offset_of!(libc::sockaddr_in6, sin6_addr), 16),
+        libc::AF_INET => (offset_of!(sockaddr_in, sin_addr), 4),
+        libc::AF_INET6 => (offset_of!(sockaddr_in6, sin6_addr), 16),
         _ => return Ok(None),
     };
     let ip = ip_bytes(
         source
             .get(offset..offset + width)
-            .ok_or(io::ErrorKind::InvalidData)?,
+            .ok_or(StdErrorKind::InvalidData)?,
     )?;
     // Darwin's routing ABI embeds the link-local zone in octets2..4. The existing
     // getifaddrs consumer exposes the address without that zone, and the DTO is IpAddr.
@@ -318,14 +319,14 @@ fn address(bytes: &[u8]) -> io::Result<Option<Address>> {
 }
 
 /// Addresses are network-order octets; no host-endian integer cast is involved.
-fn ip_bytes(bytes: &[u8]) -> io::Result<IpAddr> {
+fn ip_bytes(bytes: &[u8]) -> StdResult<IpAddr> {
     match bytes.len() {
         4 => Ok(IpAddr::V4(Ipv4Addr::from(
-            <[u8; 4]>::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?,
+            <[u8; 4]>::try_from(bytes).map_err(|_| StdErrorKind::InvalidData)?,
         ))),
         16 => Ok(IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?,
+            <[u8; 16]>::try_from(bytes).map_err(|_| StdErrorKind::InvalidData)?,
         ))),
-        _ => Err(io::ErrorKind::InvalidData.into()),
+        _ => Err(StdErrorKind::InvalidData.into()),
     }
 }

@@ -20,7 +20,7 @@ use ng_gateway_sdk::{
 };
 
 use serde::Serialize;
-use std::io::Write as _;
+use std::{io::Write as _, mem};
 
 // === Telemetry framing constants ===
 //
@@ -224,7 +224,7 @@ impl TelemetryChunker {
             self.payload.extend_from_slice(TEL_ENTRY_CLOSE)?;
             self.payload.extend_from_slice(TEL_SUFFIX)?;
             self.current_ts = None;
-            Some(std::mem::replace(&mut self.payload, next).freeze())
+            Some(mem::replace(&mut self.payload, next).freeze())
         };
         if self.current_ts == Some(ts_ms) {
             self.payload.push(b',')?;
@@ -320,7 +320,7 @@ impl AttributesChunker {
             let flushed = if self.wrote_any {
                 self.payload.extend_from_slice(ATTRIBUTES_SUFFIX)?;
                 let next = Buffer::new(self.payload.original(), self.max_payload_bytes)?;
-                let out = std::mem::replace(&mut self.payload, next).freeze();
+                let out = mem::replace(&mut self.payload, next).freeze();
                 self.payload.extend_from_slice(&self.prefix)?;
                 self.wrote_any = false;
                 Some(out)
@@ -370,8 +370,12 @@ impl AttributesChunker {
 #[cfg(test)]
 mod tests {
     use super::{wire::Reply, *};
-    use ng_gateway_models::value::NGValue;
-    use std::sync::Arc;
+    use ::chrono::Utc;
+    use ng_gateway_models::{sample::PointSample, value::NGValue};
+    use ng_gateway_sdk::northward::{model::ClientRpcResponse, types::TargetType};
+    use serde::Serializer;
+    use serde_json::Value;
+    use std::{cell::Cell, error::Error as StdError, io::ErrorKind as StdErrorKind, sync::Arc};
 
     #[test]
     fn telemetry_single_ts_group() {
@@ -389,7 +393,7 @@ mod tests {
             .finish()
             .expect("valid framed payload")
             .expect("nonempty payload");
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
 
         let arr = parsed.get("Device A").unwrap().as_array().unwrap();
         assert_eq!(arr.len(), 1);
@@ -415,7 +419,7 @@ mod tests {
             .finish()
             .expect("valid framed payload")
             .expect("nonempty payload");
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
 
         let arr = parsed.get("Device A").unwrap().as_array().unwrap();
         assert_eq!(arr.len(), 2);
@@ -431,7 +435,7 @@ mod tests {
     /// The wire byte count includes the actual signed timestamp and escaped names.
     #[test]
     fn telemetry_accepts_exact_json_limits_and_refuses_one_byte_short(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let device = "de\"vice";
         let key = "metric\n\"温";
@@ -459,7 +463,7 @@ mod tests {
     /// Refusing a new sample must leave every accepted entry and its budget intact.
     #[test]
     fn telemetry_preserves_the_current_chunk_on_oversize_and_rollover_pressure(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
         let first = serde_json::to_vec(&serde_json::json!({
@@ -511,7 +515,7 @@ mod tests {
             .finish()
             .expect("valid framed payload")
             .expect("nonempty payload");
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
 
         let obj = parsed.get("Device A").unwrap().as_object().unwrap();
         assert_eq!(obj.get("attribute1").unwrap().as_str().unwrap(), "value1");
@@ -520,18 +524,13 @@ mod tests {
 
     #[test]
     fn canonical_samples_keep_wide_type_and_decimal_value_in_thingsboard_json(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for value in [
             NGValue::Int64(i64::MIN),
             NGValue::UInt64(u64::MAX),
             NGValue::Int128(i128::MAX),
         ] {
-            let sample = ng_gateway_models::sample::PointSample::observed(
-                7,
-                Arc::from("wide"),
-                value,
-                chrono::Utc::now(),
-            );
+            let sample = PointSample::observed(7, Arc::from("wide"), value, Utc::now());
             let mut chunker = TelemetryChunker::new(
                 &ByteBudget::try_new(1024 * 1024).expect("test original budget"),
                 "meter",
@@ -539,8 +538,8 @@ mod tests {
             )?;
             assert!(chunker.push("wide", &sample, 0)?.is_none());
             let bytes = chunker.finish()?.ok_or("sample chunk missing")?;
-            let json: serde_json::Value = serde_json::from_slice(&bytes)?;
-            let restored: ng_gateway_models::sample::PointSample =
+            let json: Value = serde_json::from_slice(&bytes)?;
+            let restored: PointSample =
                 serde_json::from_value(json["meter"][0]["values"]["wide"].clone())?;
             assert_eq!(restored, sample);
         }
@@ -550,24 +549,24 @@ mod tests {
     /// Refusal precedes serialization; the final native alias retains the original data charge.
     #[test]
     fn encoded_bytes_refuse_before_serialization_and_retain_original_credit_through_aliases(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        struct Observed<'a>(&'a std::cell::Cell<usize>);
+    ) -> Result<(), Box<dyn StdError>> {
+        struct Observed<'a>(&'a Cell<usize>);
         impl Serialize for Observed<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 self.0.set(self.0.get() + 1);
                 serializer.serialize_str("native-owned")
             }
         }
         let original = ByteBudget::try_new(4096)?;
         let baseline = original.used_bytes();
-        let seen = std::cell::Cell::new(0);
+        let seen = Cell::new(0);
         let pressure = original
             .reserve(original.limit() - baseline)
             .ok_or("pressure admission")?;
         assert!(matches!(
             encode(&original, 256, &Observed(&seen)),
             Err(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory
+                kind: StdErrorKind::OutOfMemory
             })
         ));
         assert_eq!(seen.get(), 0);
@@ -591,7 +590,7 @@ mod tests {
     /// Oversized prefix and sample data stop in bounded original-domain writers.
     #[test]
     fn oversized_prefix_and_sample_fail_without_expanding_past_the_payload_ceiling(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
         assert!(matches!(
@@ -621,12 +620,12 @@ mod tests {
     /// Borrowed RPC views preserve all original success, rejection and fallback wire shapes.
     #[test]
     fn borrowed_reply_views_preserve_platform_correlation_and_complete_json_results(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
-        let mut response = ng_gateway_sdk::northward::model::ClientRpcResponse::success(
+        let mut response = ClientRpcResponse::success(
             "2147483647".into(),
-            ng_gateway_sdk::northward::types::TargetType::SubDevice,
+            TargetType::SubDevice,
             7,
             Some("device-a".into()),
             serde_json::json!({"operationId":"retained-operation", "state":"unknown", "wide":18446744073709551615u64}),
@@ -640,7 +639,7 @@ mod tests {
                 response: &response,
             },
         )?;
-        let wire: serde_json::Value = serde_json::from_slice(&body)?;
+        let wire: Value = serde_json::from_slice(&body)?;
         assert_eq!(
             wire,
             serde_json::json!({"device":"device-a","id":i32::MAX,"data":{"accepted":true,"operation":response.result}})
@@ -648,21 +647,21 @@ mod tests {
         drop(body);
         let body = encode(&original, 8192, &Reply::Gateway(&response))?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::from_slice::<Value>(&body)?,
             response.result.clone().ok_or("result")?
         );
         drop(body);
         response.result = None;
         let body = encode(&original, 8192, &Reply::Gateway(&response))?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::from_slice::<Value>(&body)?,
             serde_json::json!({"success":true})
         );
         drop(body);
         response.error = Some("explicit rejection".into());
         let body = encode(&original, 8192, &Reply::Gateway(&response))?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::from_slice::<Value>(&body)?,
             serde_json::json!({"success":false,"error":"explicit rejection"})
         );
         drop(body);
@@ -676,7 +675,7 @@ mod tests {
             },
         )?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body)?,
+            serde_json::from_slice::<Value>(&body)?,
             serde_json::json!({"device":"device-a","id":-7,"data":{"accepted":false,"error":"explicit rejection"}})
         );
         drop(body);
@@ -687,7 +686,7 @@ mod tests {
     /// A native writer growth refusal remains a typed admission error and can recover safely.
     #[test]
     fn encoded_growth_refusal_preserves_the_original_domain_and_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(4096)?;
         let baseline = original.used_bytes();
         let pressure = original
@@ -697,7 +696,7 @@ mod tests {
         assert!(matches!(
             encode(&original, 256, &value),
             Err(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory
+                kind: StdErrorKind::OutOfMemory
             })
         ));
         assert_eq!(original.used_bytes(), original.limit() - 64);

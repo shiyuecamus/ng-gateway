@@ -1,13 +1,18 @@
 //! Real host NSD admission, namespace provenance, cache/reader ownership and restart evidence.
 
 use super::{EngineeringService, Job};
+use crate::{
+    auth::tests::Fixture,
+    engineering::{tests::Validator, validator::Dialect},
+};
 use ng_engineering_iec61850::{
+    nsd_input, scl_input,
     standard::{StandardOriginal, StandardOwnerInput, StandardOwners},
     Documentary,
 };
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
-    domain::engineering::AssetSource,
+    domain::engineering::{AssetSource, XmlEncoding},
     error::{engineering::EngineeringError, NGError},
     ports::engineering::Engineering,
     settings::EngineeringSettings,
@@ -16,6 +21,7 @@ use ng_gateway_native::{
     budget::HostBudgetProvider, engineering_model::EngineeringModelInputProvider,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     engineering::{
         declarations::{
             DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
@@ -26,13 +32,28 @@ use ng_gateway_sdk::{
     error::DriverError,
     ffi::{budget::HostBudget, engineering_model::NativeEngineeringModelInputs},
 };
+use nsd::{
+    presence::{Evidence, Instances, Observation, RuleSet, Usage},
+    set::{
+        Limits as SetLimits, MappingPrimitive, MemberKey, MemberQuery, MemberResolution,
+        NamespaceSet, ServiceBinding,
+    },
+    Identity, Kind as NsdKind, Limits,
+};
 
 use ng_proto_iec61850::{
     engineering::Model,
-    nsd::{self, Document, Kind, Role},
+    nsd::{
+        self,
+        presence::{Assessment, Fact, Outcome, Requirement},
+        Document, Error as NsdError, Kind, Role,
+    },
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-use std::{env, error::Error, fs, num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env, error::Error, fs, num::NonZeroU64, path::PathBuf, str as std_str, sync::Arc,
+    time::Duration,
+};
 use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -47,10 +68,10 @@ const APPLICATION: &[u8] = br#"<ApplicableServiceNS xmlns="http://www.iec.ch/618
 async fn native_model_inputs_keep_namespace_roles_and_original_bytes() -> Result<(), Box<dyn Error>>
 {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -72,9 +93,8 @@ async fn native_model_inputs_keep_namespace_roles_and_original_bytes() -> Result
     )?;
     let general = HostBudgetProvider::new(original)?;
     // SAFETY: The actual original host budget remains published for this retain.
-    let native_budget = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
-        HostBudget::from_abi(general.callbacks())
-    }?)?;
+    let native_budget =
+        ByteBudget::from_host(unsafe { HostBudget::from_abi(general.callbacks()) }?)?;
     // SAFETY: The actual verified source owner remains published until retained.
     let native =
         unsafe { NativeEngineeringModelInputs::from_abi(provider.callbacks(), &native_budget) }
@@ -109,25 +129,20 @@ async fn native_model_inputs_keep_namespace_roles_and_original_bytes() -> Result
         assert_eq!(limits.max_work, settings.max_source_work as u64);
         assert_eq!(limits.max_bytes, settings.max_model_bytes as u64);
         let mut checkpoints = 0;
-        let graph = ng_engineering_iec61850::nsd_input::compile(&source, &mut || {
+        let graph = nsd_input::compile(&source, &mut || {
             checkpoints += 1;
             Ok(())
         })?;
         assert!(checkpoints > 0);
-        assert_eq!(
-            graph.identity().role(),
-            ng_engineering_iec61850::nsd_input::role(role)
-        );
+        assert_eq!(graph.identity().role(), nsd_input::role(role));
         assert_eq!(graph.format().identifier(), schema);
         assert_eq!(
             graph.identity().component().is_none(),
             role == NsdRole::Applicability
         );
-        assert!(ng_engineering_iec61850::scl_input::compile(&source).is_err());
+        assert!(scl_input::compile(&source).is_err());
         assert!(matches!(
-            ng_engineering_iec61850::nsd_input::compile(&source, &mut || Err(
-                nsd::Error::Cancelled
-            )),
+            nsd_input::compile(&source, &mut || Err(NsdError::Cancelled)),
             Err(DriverError::ServiceUnavailable)
         ));
         aliases.push((source.source.bytes.clone(), bytes));
@@ -160,10 +175,10 @@ async fn native_model_inputs_keep_namespace_roles_and_original_bytes() -> Result
 async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_late_cancellation(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -228,7 +243,7 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
 
         let mut forged = info.clone();
         if let AssetSource::Nsd { encoding, .. } = &mut forged.source {
-            *encoding = ng_gateway_domain::domain::engineering::XmlEncoding::Utf16Le;
+            *encoding = XmlEncoding::Utf16Le;
         }
         assert!(matches!(
             service
@@ -338,10 +353,10 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
 async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -396,7 +411,7 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
                         },
                     ..
                 },
-                nsd::Identity::Data(_),
+                Identity::Data(_),
             ) => {
                 assert_eq!(namespace, "  Facet NS  ");
                 assert_eq!(purpose, "private");
@@ -413,7 +428,7 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
                     identity: NsdIdentity::Applicability { version: 2, date },
                     ..
                 },
-                nsd::Identity::Applicability(_),
+                Identity::Applicability(_),
             ) => assert_eq!(date, "2025-04-28T12:00:00Z"),
             _ => return Err("normalized identity disagrees with actual role original".into()),
         }
@@ -451,10 +466,10 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
 async fn service_and_application_originals_replay_exact_role_identity_without_namespace_substitution(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -575,10 +590,10 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
 async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_model_bytes: 8 * 1024 * 1024,
         model_pool_bytes: 16 * 1024 * 1024,
@@ -651,7 +666,7 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
             release: 4,
             publication_stage: "IS".into(),
         },
-        encoding: ng_gateway_domain::domain::engineering::XmlEncoding::Utf8,
+        encoding: XmlEncoding::Utf8,
     };
     assert!(auth
         .db
@@ -692,7 +707,7 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     // Recreate its actual fixed layout, including NSD, before real startup replay.
     let orphan = settings.asset_dir.join("schemas-boot-crashed-owner");
     fs::create_dir(&orphan)?;
-    for dialect in crate::engineering::validator::Dialect::ALL {
+    for dialect in Dialect::ALL {
         dialect.materialize(&orphan)?;
     }
     let restored = EngineeringService::new(
@@ -735,10 +750,10 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
 async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -751,14 +766,14 @@ async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication
         auth.original_runtime.clone(),
     )
     .await?;
-    let invalid = std::str::from_utf8(ORIGINAL)?.replace(
+    let invalid = std_str::from_utf8(ORIGINAL)?.replace(
         "id=\"ExampleNamespace\"",
         "bogus=\"true\" id=\"ExampleNamespace\"",
     );
     Document::parse(
         invalid.as_bytes(),
         Role::Data,
-        nsd::Limits::default(),
+        Limits::default(),
         &mut || Ok(()),
     )?;
     assert!(matches!(
@@ -788,10 +803,10 @@ async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication
 async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordinate_inference(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -804,7 +819,7 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         auth.original_runtime.clone(),
     )
     .await?;
-    let original = std::str::from_utf8(ORIGINAL)?.replace(
+    let original = std_str::from_utf8(ORIGINAL)?.replace(
         "id=\"ExampleNamespace\"",
         "nsdVersion=\"2017\" nsdRevision=\"B\" nsdRelease=\"5\" namespaceType=\"private\" id=\"ExampleNamespace\"",
     ).into_bytes();
@@ -900,10 +915,10 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
 ) -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(env::var("NG_IEC61850_NSD_COMPONENT_DIR")?);
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let tight_settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1027,10 +1042,10 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
             .ok_or("missing component")?
             .namespace
     );
-    nsd::set::NamespaceSet::resolve(
+    NamespaceSet::resolve(
         [first.model(), second.model()],
         [],
-        nsd::set::Limits::default(),
+        SetLimits::default(),
         &mut || Ok(()),
     )?;
     let mut current = Vec::new();
@@ -1075,7 +1090,7 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         assert!(owner.reserved_bytes < settings.max_model_bytes);
         views.push(owner.model());
     }
-    nsd::set::NamespaceSet::resolve(views, [], nsd::set::Limits::default(), &mut || Ok(()))?;
+    NamespaceSet::resolve(views, [], SetLimits::default(), &mut || Ok(()))?;
     for part in ["7-2", "7-3", "7-4"] {
         let b5 = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B5.Light/IEC_61850-{part}_2007B5.nsd"
@@ -1243,24 +1258,21 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         .sources = vec![selected[0].digest];
     assert!(matches!(
         select(&wrong),
-        Err(ng_gateway_sdk::error::DriverError::ConfigurationError(_))
+        Err(DriverError::ConfigurationError(_))
     ));
     let data = documents[1]
         .identity()
         .component()
         .ok_or("pinned data component")?;
-    let qualified = nsd::set::NamespaceSet::resolve(
+    let qualified = NamespaceSet::resolve(
         documents[..3].iter().copied(),
-        [nsd::set::ServiceBinding {
+        [ServiceBinding {
             service: documents[3],
             applicability: documents[4],
             data,
-            primitives: &[
-                nsd::set::MappingPrimitive::Octet6,
-                nsd::set::MappingPrimitive::Octet16,
-            ],
+            primitives: &[MappingPrimitive::Octet6, MappingPrimitive::Octet16],
         }],
-        nsd::set::Limits::default(),
+        SetLimits::default(),
         &mut || Ok(()),
     )?;
     let mapping = documents[3]
@@ -1270,7 +1282,7 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     assert!(qualified
         .service_definition(
             mapping,
-            nsd::Kind::ServiceTypeRealization,
+            NsdKind::ServiceTypeRealization,
             "PhyComAddrL2",
             None
         )
@@ -1278,26 +1290,26 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     assert!(qualified
         .service_definition(
             mapping,
-            nsd::Kind::ServiceTypeRealization,
+            NsdKind::ServiceTypeRealization,
             "PhyComAddrUDP",
             None
         )
         .is_some());
     let evidence = qualified.member(
-        nsd::set::MemberQuery {
+        MemberQuery {
             namespace: &documents[2]
                 .identity()
                 .component()
                 .ok_or("pinned LN namespace")?
                 .namespace,
-            kind: nsd::Kind::LnClass,
+            kind: NsdKind::LnClass,
             definition: "GGIO",
-            member: nsd::set::MemberKey::DataObject("Beh"),
+            member: MemberKey::DataObject("Beh"),
         },
-        nsd::set::Limits::default(),
+        SetLimits::default(),
         &mut || Ok(()),
     )?;
-    let nsd::set::MemberResolution::Unique(member) = evidence.resolution() else {
+    let MemberResolution::Unique(member) = evidence.resolution() else {
         return Err("actual inherited Beh is not uniquely declared".into());
     };
     assert!(member.depth > 0);
@@ -1306,28 +1318,28 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         member.declaration.component(),
         documents[2].identity().component()
     );
-    assert_eq!(member.declaring_class.kind(), nsd::Kind::AbstractLnClass);
+    assert_eq!(member.declaring_class.kind(), NsdKind::AbstractLnClass);
     let ggio = documents[2]
-        .definition(nsd::Kind::LnClass, "GGIO", None)
+        .definition(NsdKind::LnClass, "GGIO", None)
         .ok_or("actual GGIO original")?;
     let mir = documents[2]
-        .definition(nsd::Kind::AbstractLnClass, "DomainLN", None)
+        .definition(NsdKind::AbstractLnClass, "DomainLN", None)
         .ok_or("actual DomainLN original")?
         .children()
         .find(|member| member.attribute("name") == Some("Mir"))
         .ok_or("actual Mir original")?;
     let ordinary = qualified.presence(
         mir,
-        nsd::presence::Usage::Normal,
-        nsd::presence::RuleSet::Tr9010Edition1,
-        nsd::set::Limits::default(),
+        Usage::Normal,
+        RuleSet::Tr9010Edition1,
+        SetLimits::default(),
         &mut || Ok(()),
     )?;
     let statistical = qualified.presence(
         mir,
-        nsd::presence::Usage::DerivedStatistics,
-        nsd::presence::RuleSet::Tr9010Edition1,
-        nsd::set::Limits::default(),
+        Usage::DerivedStatistics,
+        RuleSet::Tr9010Edition1,
+        SetLimits::default(),
         &mut || Ok(()),
     )?;
     assert_eq!(ordinary.arguments, Some("1"));
@@ -1338,30 +1350,27 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         statistical.argument_documentation
     );
     assert!(matches!(
-        ordinary.evaluate(nsd::presence::Evidence::Text {
+        ordinary.evaluate(Evidence::Text {
             condition: 1,
             documentation: statistical.argument_documentation,
-            fact: nsd::presence::Fact::True
+            fact: Fact::True
         }),
-        Err(nsd::Error::Reference { .. })
+        Err(NsdError::Reference { .. })
     ));
     assert_eq!(
-        ordinary.evaluate(nsd::presence::Evidence::Text {
+        ordinary.evaluate(Evidence::Text {
             condition: 1,
             documentation: ordinary.argument_documentation,
-            fact: nsd::presence::Fact::True
+            fact: Fact::True
         })?,
-        nsd::presence::Outcome::Single(nsd::presence::Requirement::Mandatory)
+        Outcome::Single(Requirement::Mandatory)
     );
-    for usage in [
-        nsd::presence::Usage::Normal,
-        nsd::presence::Usage::DerivedStatistics,
-    ] {
+    for usage in [Usage::Normal, Usage::DerivedStatistics] {
         let scope = qualified.presence_scope(
             ggio,
             usage,
-            nsd::presence::RuleSet::Tr9010Edition1,
-            nsd::set::Limits::default(),
+            RuleSet::Tr9010Edition1,
+            SetLimits::default(),
             &mut || Ok(()),
         )?;
         assert!(scope.conditions().iter().any(|condition| {
@@ -1371,23 +1380,23 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         let observations: Vec<_> = scope
             .conditions()
             .iter()
-            .map(|condition| nsd::presence::Observation {
+            .map(|condition| Observation {
                 member: condition.member,
-                instances: nsd::presence::Instances::Unknown,
-                evidence: nsd::presence::Evidence::Unknown,
+                instances: Instances::Unknown,
+                evidence: Evidence::Unknown,
             })
             .collect();
         assert!(matches!(
-            scope.validate(&observations, nsd::set::Limits::default(), &mut || Ok(()))?,
-            nsd::presence::Assessment::Indeterminate
+            scope.validate(&observations, SetLimits::default(), &mut || Ok(()))?,
+            Assessment::Indeterminate
         ));
         assert!(matches!(
             scope.validate(
                 &observations[..observations.len() - 1],
-                nsd::set::Limits::default(),
+                SetLimits::default(),
                 &mut || Ok(())
             ),
-            Err(nsd::Error::Reference { .. })
+            Err(NsdError::Reference { .. })
         ));
     }
     assert!(matches!(support.source, AssetSource::Document { .. }));

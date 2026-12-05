@@ -34,6 +34,7 @@ use std::{
 };
 use tokio::sync::watch;
 use tracing::warn;
+use watch::{Receiver, Sender};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/northward/native_observer.rs"]
@@ -42,7 +43,7 @@ mod tests;
 /// One app-scoped observation, available to synchronous readers and host waiters.
 pub(crate) struct ConnectionStateCell {
     pub(crate) latest: ArcSwap<ConnectionState>,
-    updates: watch::Sender<Arc<ConnectionState>>,
+    updates: Sender<Arc<ConnectionState>>,
 }
 
 impl Default for ConnectionStateCell {
@@ -65,7 +66,7 @@ impl ConnectionStateCell {
         });
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    pub(crate) fn subscribe(&self) -> Receiver<Arc<ConnectionState>> {
         self.updates.subscribe()
     }
 }

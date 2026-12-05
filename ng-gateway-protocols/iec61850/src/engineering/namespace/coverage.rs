@@ -3,11 +3,12 @@
 use super::{Declarations, Prefix};
 use crate::{
     engineering::{
-        work::Work, DataNode, LogicalDevice, LogicalNode, NodeKind, PathComponent, Server,
+        work::Work, DataNode, FunctionalConstraint, LogicalDevice, LogicalNode, NodeKind,
+        PathComponent, Server,
     },
     error::ProtocolError,
 };
-use std::mem::size_of;
+use std::{mem::size_of, ptr};
 
 /// One actual top-level DO owns all template and concrete namespace scopes below it.
 pub struct Selection<'a> {
@@ -360,7 +361,7 @@ impl Server {
             templates.saturating_mul(2 + (usize::BITS - templates.leading_zeros()) as usize),
         )?;
         template_order
-            .sort_unstable_by_key(|index| std::ptr::from_ref(entries[*index].declarations.object));
+            .sort_unstable_by_key(|index| ptr::from_ref(entries[*index].declarations.object));
         for prefix in concrete {
             path.clear();
             let mut current = root;
@@ -402,8 +403,8 @@ impl Server {
                 .work
                 .visit(1 + (usize::BITS - templates.leading_zeros()) as usize)?;
             let template = template_order
-                .binary_search_by_key(&std::ptr::from_ref(current), |index| {
-                    std::ptr::from_ref(entries[*index].declarations.object)
+                .binary_search_by_key(&ptr::from_ref(current), |index| {
+                    ptr::from_ref(entries[*index].declarations.object)
                 })
                 .map_err(|_| {
                     ProtocolError::InvalidValue("namespace instance has no template owner")
@@ -531,7 +532,7 @@ fn context_prefix<'model>(
         let Some(field) = current.child("ctlModel") else {
             return Ok(None);
         };
-        if field.functional_constraint != Some(crate::engineering::FunctionalConstraint::Cf)
+        if field.functional_constraint != Some(FunctionalConstraint::Cf)
             || !matches!(field.kind, NodeKind::Enumeration { .. })
             || !attribute.indices.is_empty()
         {

@@ -1,16 +1,25 @@
+use serde_json::{Map, Value};
+use web::Data;
 pub(super) mod receiver;
 
 use super::{device::receiver as device_receiver, topology};
 
 use crate::{
+    api::boot::{
+        channel::receiver::{ReadFailure, StoredChannels},
+        import::{
+            self,
+            transport::{self, Service},
+        },
+    },
     extractors::{
         query::{page_sort, page_window},
         ValidatedJson, ValidatedPath, ValidatedQuery,
     },
-    ingress::{decode::copy_for_validation, RequestArrival, RequestJson},
+    ingress::{RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::{has_any_role, has_permission, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     DriverTemplateReads, ManagementServices, ScopedLogService,
 };
 use actix_multipart::Multipart;
@@ -20,21 +29,23 @@ use actix_web::{
 };
 use ng_gateway_contracts::management::{
     channel::{
-        ChannelConnectionPolicyRequest, ChannelPageRequest, ChannelPageView, ChannelUpdateRequest,
-        ChannelUpdateView,
+        ChannelConnectionPolicyRequest, ChannelCreateRequest, ChannelCreateView,
+        ChannelDetailRequest, ChannelDetailView, ChannelListRequest, ChannelListView,
+        ChannelPageRequest, ChannelPageView, ChannelUpdateRequest, ChannelUpdateView,
     },
     connection::DecimalU64,
+    device::{DeviceListRequest, DeviceListView},
 };
 use ng_gateway_domain::{
-    authentication::Permission,
+    authentication::{ChannelCreationGrant, Permission},
     domain::{
         channel::{
-            encoded_connection_policy, ChangeChannelStatus, ChannelInfo, ChannelPageQuery,
+            encoded_connection_policy, ChangeChannelStatus, ChannelCreation, ChannelPageQuery,
             NewChannel, UpdateChannel,
         },
-        common::{PathId, SortParams},
-        configuration::ActivateRequest,
-        device::{DeviceInfo, NewDevice},
+        common::PathId,
+        configuration::{ActivateRequest, ConfigurationView},
+        device::NewDevice,
         import::{
             CommitResult, DeviceGroup, DeviceRef, ImportPreview, ImportedDevicePoints,
             PreparedDeviceCommit, PreparedDevicePointsCommit,
@@ -42,10 +53,10 @@ use ng_gateway_domain::{
         point::NewPoint,
         system_settings::{ChannelLogLevelView, ChannelLogOverrideView, SetChannelLogLevelRequest},
     },
-    enums::common::{CollectionType, EntityType, Operation, ReportType},
-    error::{rbac::RBACError, NGResult},
+    enums::common::{CollectionType, EntityType, Operation, ReportType, Status as ChannelStatus},
+    error::{rbac::RBACError, NGError, NGResult},
     ports::{channel_read::ChannelRead, logging::LogOverrideScope, topology::DeviceRead},
-    rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
+    rbac::{AuthorizationContext, PermRule, SYSTEM_ADMIN_ROLE_CODE},
     web::input::RequestInput,
     PermChecker,
 };
@@ -94,69 +105,46 @@ pub(super) fn read_permission() -> Permission {
 /// - DELETE `/delete/{id}`: Delete channel
 /// - POST `/change-status`: Change channel status
 pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route(
-        "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
-    )
-    .route(
-        "/change-status",
-        web::put().to(crate::response::handler::RetainedHandler(change_status)),
-    )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    )
-    .route(
-        "/{id}/sub-devices",
-        web::get().to(crate::response::handler::RetainedHandler(get_sub_devices)),
-    )
-    .route(
-        "/{id}/activate",
-        web::post().to(crate::response::handler::RetainedHandler(activate)),
-    )
-    .route("/{id}/log-level", web::get().to(get_channel_log_level))
-    .route("/{id}/log-level", web::put().to(set_channel_log_level))
-    .route("/{id}/log-level", web::delete().to(clear_channel_log_level))
-    .route(
-        "{id}/import-device-preview",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_device_preview,
-        )),
-    )
-    .route(
-        "{id}/import-device-commit",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_device_commit,
-        )),
-    )
-    .route(
-        "{id}/import-device-points-preview",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_device_points_preview,
-        )),
-    )
-    .route(
-        "{id}/import-device-points-commit",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_device_points_commit,
-        )),
-    );
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/detail/{id}",
+            web::get().to(handler::RetainedHandler(get_by_id)),
+        )
+        .route(
+            "/change-status",
+            web::put().to(handler::RetainedHandler(change_status)),
+        )
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)))
+        .route(
+            "/{id}/sub-devices",
+            web::get().to(handler::RetainedHandler(get_sub_devices)),
+        )
+        .route(
+            "/{id}/activate",
+            web::post().to(handler::RetainedHandler(activate)),
+        )
+        .route("/{id}/log-level", web::get().to(get_channel_log_level))
+        .route("/{id}/log-level", web::put().to(set_channel_log_level))
+        .route("/{id}/log-level", web::delete().to(clear_channel_log_level))
+        .route(
+            "{id}/import-device-preview",
+            web::post().to(handler::RetainedHandler(import_device_preview)),
+        )
+        .route(
+            "{id}/import-device-commit",
+            web::post().to(handler::RetainedHandler(import_device_commit)),
+        )
+        .route(
+            "{id}/import-device-points-preview",
+            web::post().to(handler::RetainedHandler(import_device_points_preview)),
+        )
+        .route(
+            "{id}/import-device-points-commit",
+            web::post().to(handler::RetainedHandler(import_device_points_commit)),
+        );
 }
 
 /// Initialize RBAC rules for channel module
@@ -338,12 +326,14 @@ pub(crate) async fn init_rbac_rules(
 /// # Returns
 /// A channel list or the original error response, with admitted persisted and runtime fields retained through output.
 pub async fn list(
-    state: web::Data<ManagementServices>,
-    sort: ValidatedQuery<SortParams>,
+    state: Data<ManagementServices>,
+    sort: ValidatedQuery<ChannelListRequest>,
     context: RequestContext,
-) -> WebResult<RequestInput<WebResult<WebResponse<Vec<ChannelInfo>>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<ChannelListView>>>> {
     let can_activate = activation_allowed(context, &state).await?;
-    let input = sort.into_inner().map(ChannelRead::List);
+    let input = sort
+        .into_inner()
+        .map(|request| ChannelRead::List(page_sort(request.sort_by, request.sort_order)));
     let snapshot = match load_collection(&state, input).await? {
         Ok(snapshot) => snapshot,
         Err(error) => return Ok(error.map(Err)),
@@ -365,7 +355,7 @@ pub async fn list(
 /// A page or the original error response, with admitted DTO storage retained through rendering.
 pub async fn page(
     params: ValidatedQuery<ChannelPageRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ChannelPageView>>>> {
     let can_activate = activation_allowed(context, &state).await?;
@@ -392,7 +382,7 @@ pub async fn page(
 async fn load_collection(
     state: &ManagementServices,
     input: RequestInput<ChannelRead>,
-) -> WebResult<Result<receiver::StoredChannels, RequestInput<WebError>>> {
+) -> WebResult<Result<StoredChannels, RequestInput<WebError>>> {
     let parts = input.into_parts();
     let reader = match state.topology.reader() {
         Ok(reader) => reader,
@@ -400,7 +390,7 @@ async fn load_collection(
     };
     match receiver::load(reader, parts.value, &parts.retention).await {
         Ok(snapshot) => Ok(Ok(snapshot)),
-        Err(receiver::ReadFailure::Selection(error)) => {
+        Err(ReadFailure::Selection(error)) => {
             Ok(Err(parts.retention.wrap(topology::failure(error))))
         }
         Err(error) => Err(error.into()),
@@ -419,11 +409,11 @@ async fn load_collection(
 /// # Returns
 /// Channel details or the original error response, retaining admitted persisted and runtime fields through output.
 pub async fn get_by_id(
-    req: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    req: ValidatedPath<ChannelDetailRequest>,
+    state: Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<ChannelInfo>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<ChannelDetailView>>>> {
     let can_activate = activation_allowed(context, &state).await?;
     let receiving = arrival.fixed(())?.into_parts().retention;
     let reader = state.topology.reader()?;
@@ -448,23 +438,78 @@ pub async fn get_by_id(
 /// - Bad Request (400): When channel data is invalid
 /// - Internal Server Error (500): When channel creation fails
 pub async fn create(
-    channel: ValidatedJson<NewChannel>,
-    state: web::Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+    context: RequestContext,
+    channel: ValidatedJson<ChannelCreateRequest>,
+    state: Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<ChannelCreateView>>> {
     let input = channel.into_inner();
-    if let Err(error) = copy_for_validation(&input).and_then(|checked| {
-        encoded_connection_policy(&checked.connection_policy)
-            .map(|_| ())
-            .map_err(|error| WebError::BadRequest(error.to_string()))
-    }) {
-        return input.map(|_| Err(error));
+    let Some(principal) = context.principal else {
+        return input.map(|_| Err(WebError::Unauthorized));
+    };
+    let status = match input.status {
+        0 => ChannelStatus::Enabled,
+        1 => ChannelStatus::Disabled,
+        _ => {
+            return input.map(|_| {
+                Err(WebError::BadRequest(
+                    "invalid initial channel status".into(),
+                ))
+            })
+        }
+    };
+    let creation = Permission::operation(EntityType::Channel, Operation::Create, "channel:create");
+    let required = if status == ChannelStatus::Enabled {
+        Permission::All(vec![creation, activation_permission()])
+    } else {
+        creation
+    };
+    let decision = state
+        .authentication
+        .authorize(
+            principal.user_id,
+            principal.credential_generation,
+            &required,
+        )
+        .await
+        .and_then(|decision| ChannelCreationGrant::granted(&principal, decision));
+    let authority = match decision {
+        Ok(authority) => authority,
+        Err(error) => return input.map(|_| Err(WebError::from(error))),
+    };
+    let connection_policy = connection_settings(input.connection_policy);
+    if let Err(error) = encoded_connection_policy(&connection_policy) {
+        return input.map(|_| Err(WebError::BadRequest(error.to_string())));
     }
-    let result = state.channel_commands.create_channel(input).await;
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    })
+    let command = input.map(|request| ChannelCreation {
+        authority,
+        channel: NewChannel {
+            status,
+            name: request.name,
+            driver_id: request.driver_id,
+            collection_type: if request.collection_type == 0 {
+                CollectionType::Report
+            } else {
+                CollectionType::Collection
+            },
+            period: request.period,
+            report_type: if request.report_type == 0 {
+                ReportType::Change
+            } else {
+                ReportType::Always
+            },
+            connection_policy,
+            driver_config: request.driver_config,
+        },
+    });
+    state
+        .channel_commands
+        .create_channel(command)
+        .await
+        .map(|result| {
+            result
+                .map(|()| WebResponse::ok(ChannelCreateView(true)))
+                .map_err(WebError::from)
+        })
 }
 
 /// Update channel information
@@ -484,7 +529,7 @@ pub async fn create(
 /// - Internal Server Error (500): When channel update fails
 pub async fn update(
     channel: ValidatedJson<ChannelUpdateRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<ChannelUpdateView>>> {
     let input = channel.into_inner();
     let connection_policy = connection_settings(input.connection_policy);
@@ -581,7 +626,7 @@ pub(super) fn connection_settings(request: ChannelConnectionPolicyRequest) -> Co
 /// - Internal Server Error (500): When channel deletion fails
 pub async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
     let input = arrival.fixed(params.id)?;
@@ -613,7 +658,7 @@ pub async fn delete(
 /// - Internal Server Error (500): When channel status change fails
 pub async fn change_status(
     req: ValidatedJson<ChangeChannelStatus>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = req.into_inner();
     let reader = match state.topology.reader() {
@@ -648,16 +693,16 @@ pub async fn change_status(
 /// Channel read permission on the Channel resource type
 ///
 /// # Returns
-/// - `WebResult<WebResponse<Vec<DeviceInfo>>>`: List of sub devices on success
+/// - `WebResult<WebResponse<DeviceListView>>`: List of sub devices on success
 ///   or appropriate error response
 pub async fn get_sub_devices(
     params: ValidatedPath<PathId>,
-    sort: ValidatedQuery<SortParams>,
-    state: web::Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<Vec<DeviceInfo>>>> {
+    sort: ValidatedQuery<DeviceListRequest>,
+    state: Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<DeviceListView>>> {
     let input = sort
         .into_inner()
-        .map(|sort| DeviceRead::ByChannel(params.id, sort));
+        .map(|sort| DeviceRead::ByChannel(params.id, page_sort(sort.sort_by, sort.sort_order)));
     state
         .topology
         .devices(input, device_receiver::receive_by_channel)
@@ -686,7 +731,7 @@ async fn channel_log_level_view(
 #[instrument(name = "get-channel-log-level", skip_all)]
 pub async fn get_channel_log_level(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<ChannelLogLevelView>> {
     let id = params.id;
     Ok(WebResponse::ok(
@@ -698,7 +743,7 @@ pub async fn get_channel_log_level(
 pub async fn set_channel_log_level(
     params: ValidatedPath<PathId>,
     req: RequestJson<SetChannelLogLevelRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<ChannelLogLevelView>> {
     let id = params.id;
     let req = req.into_inner();
@@ -717,7 +762,7 @@ pub async fn set_channel_log_level(
 #[instrument(name = "clear-channel-log-level", skip_all)]
 pub async fn clear_channel_log_level(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<ChannelLogLevelView>> {
     let id = params.id;
 
@@ -744,15 +789,15 @@ pub async fn clear_channel_log_level(
 pub async fn import_device_preview(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    templates: web::Data<DriverTemplateReads>,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    templates: Data<DriverTemplateReads>,
+    imports: Data<Service>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ImportPreview>>>> {
     let driver = templates
         .repository()?
         .channel_template(params.id)
         .await
-        .map_err(ng_gateway_domain::error::NGError::from)?;
+        .map_err(NGError::from)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let driver_type = driver.driver_type;
@@ -775,7 +820,7 @@ pub async fn import_device_preview(
                 let total = rows.len();
                 let validation = template
                     .validate_and_normalize_rows(rows, &metadata.locale, limits, &mut *check)
-                    .map_err(crate::api::boot::import::transport::parse_error)?;
+                    .map_err(transport::parse_error)?;
                 let (valids, errors, warn_count) =
                     (validation.rows, validation.errors, validation.summary.warn);
 
@@ -807,16 +852,16 @@ pub async fn import_device_preview(
 pub async fn import_device_commit(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    state: web::Data<ManagementServices>,
-    templates: web::Data<DriverTemplateReads>,
+    state: Data<ManagementServices>,
+    templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    imports: Data<Service>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
     let driver = templates
         .repository()?
         .channel_template(params.id)
         .await
-        .map_err(super::import::commit_template_error)?;
+        .map_err(import::commit_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let channel_id = params.id;
@@ -840,7 +885,7 @@ pub async fn import_device_commit(
 
                 let total_rows = rows.len();
                 let (valids, errors, warn_count) =
-                    super::import::validate_for_commit(&template, rows, &locale, limits, check)?;
+                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
                 let valid_count = valids.len();
 
                 let devices: Vec<NewDevice> = template
@@ -941,7 +986,7 @@ fn group_rows_by_device(
                 Some(v) => v != &group.ref_device_config,
                 None => !matches!(
                     group.ref_device_config,
-                    serde_json::Value::Object(ref m) if m.is_empty()
+                    Value::Object(ref m) if m.is_empty()
                 ),
             };
             if config_mismatch {
@@ -959,7 +1004,7 @@ fn group_rows_by_device(
             let ref_device_type = current_device_type.map(|s| s.to_string());
             let ref_device_config = current_device_config
                 .cloned()
-                .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                .unwrap_or(Value::Object(Map::new()));
             groups.insert(
                 device_name.to_string(),
                 DeviceGroup {
@@ -1038,7 +1083,7 @@ fn validate_device_group_consistency(rows: &[ValidatedRow]) -> Vec<FieldError> {
                 Some(v) => v != &existing.device_driver_config,
                 None => !matches!(
                     existing.device_driver_config,
-                    serde_json::Value::Object(ref m) if m.is_empty()
+                    Value::Object(ref m) if m.is_empty()
                 ),
             };
             if config_mismatch {
@@ -1054,7 +1099,7 @@ fn validate_device_group_consistency(rows: &[ValidatedRow]) -> Vec<FieldError> {
             let ref_device_type = current_device_type.map(|s| s.to_string());
             let ref_device_config = current_device_config
                 .cloned()
-                .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                .unwrap_or(Value::Object(Map::new()));
             refs.insert(
                 device_name.to_string(),
                 DeviceRef {
@@ -1083,15 +1128,15 @@ fn validate_device_group_consistency(rows: &[ValidatedRow]) -> Vec<FieldError> {
 pub async fn import_device_points_preview(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    templates: web::Data<DriverTemplateReads>,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    templates: Data<DriverTemplateReads>,
+    imports: Data<Service>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ImportPreview>>>> {
     let driver = templates
         .repository()?
         .channel_template(params.id)
         .await
-        .map_err(ng_gateway_domain::error::NGError::from)?;
+        .map_err(NGError::from)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let driver_type = driver.driver_type;
@@ -1114,7 +1159,7 @@ pub async fn import_device_points_preview(
                 let total = rows.len();
                 let validation = template
                     .validate_and_normalize_rows(rows, &metadata.locale, limits, &mut *check)
-                    .map_err(crate::api::boot::import::transport::parse_error)?;
+                    .map_err(transport::parse_error)?;
                 let (valids, errors, warn_count) =
                     (validation.rows, validation.errors, validation.summary.warn);
 
@@ -1167,16 +1212,16 @@ pub async fn import_device_points_preview(
 pub async fn import_device_points_commit(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    state: web::Data<ManagementServices>,
-    templates: web::Data<DriverTemplateReads>,
+    state: Data<ManagementServices>,
+    templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    imports: Data<Service>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
     let driver = templates
         .repository()?
         .channel_template(params.id)
         .await
-        .map_err(super::import::commit_template_error)?;
+        .map_err(import::commit_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let channel_id = params.id;
@@ -1201,7 +1246,7 @@ pub async fn import_device_points_commit(
                 // Validate and normalize
                 let total_rows = rows.len();
                 let (valids, errors, warn_count) =
-                    super::import::validate_for_commit(&template, rows, &locale, limits, check)?;
+                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
 
                 // Group by device and validate device-level consistency in a single pass
                 let grouped = group_rows_by_device(valids).map_err(|group_errors| {
@@ -1256,10 +1301,8 @@ pub async fn import_device_points_commit(
 
                         // Ensure driver_config exists (for point-level driver config)
                         if !point_row_values.contains_key("driver_config") {
-                            point_row_values.insert(
-                                "driver_config".to_string(),
-                                serde_json::Value::Object(serde_json::Map::new()),
-                            );
+                            point_row_values
+                                .insert("driver_config".to_string(), Value::Object(Map::new()));
                         }
 
                         let point_row = ValidatedRow {
@@ -1333,12 +1376,8 @@ pub async fn import_device_points_commit(
 pub async fn activate(
     params: ValidatedPath<PathId>,
     body: ValidatedJson<ActivateRequest>,
-    state: web::Data<ManagementServices>,
-) -> WebResult<
-    RequestInput<
-        WebResult<WebResponse<ng_gateway_domain::domain::configuration::ConfigurationView>>,
-    >,
-> {
+    state: Data<ManagementServices>,
+) -> WebResult<RequestInput<WebResult<WebResponse<ConfigurationView>>>> {
     let body = body.into_inner();
     let revision = u64::from(body.expected_revision);
     let receiving = body.into_parts().retention;
@@ -1357,13 +1396,12 @@ pub async fn activate(
 }
 
 /// Share the exact policy between route enforcement and operator-facing capabilities.
+fn activation_permission() -> Permission {
+    Permission::operation(EntityType::Channel, Operation::Write, "channel:write")
+}
+
 fn activation_rule() -> Result<Box<dyn PermRule>, RBACError> {
-    Ok(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-        .or(has_resource_operation(
-            EntityType::Channel,
-            Operation::Write,
-        )?)
-        .or(has_scope("channel:write")?))
+    Ok(Box::new(has_permission(activation_permission())))
 }
 
 async fn activation_allowed(
@@ -1376,7 +1414,7 @@ async fn activation_allowed(
         .check(
             "POST",
             "/channel/{id}/activate",
-            ng_gateway_domain::rbac::AuthorizationContext {
+            AuthorizationContext {
                 principal: Arc::new(principal),
                 authority: Arc::clone(&state.authentication),
             },

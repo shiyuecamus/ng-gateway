@@ -16,7 +16,10 @@ use ng_gateway_runtime::{
     allocation::{Buffer, Shared},
 };
 use ng_gateway_sdk::ingress::IngressGeneration;
-use std::{io, sync::Arc};
+use std::{
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    sync::Arc,
+};
 
 /// Tracks the last known status of a device for a specific application.
 #[derive(Debug, Clone)]
@@ -78,11 +81,11 @@ impl SyncPlan {
         original: &ByteBudget,
         capacity: usize,
         source: impl Iterator<Item = i32>,
-    ) -> io::Result<Shared<[i32]>> {
+    ) -> StdResult<Shared<[i32]>> {
         let mut data = Buffer::try_new(original, capacity, |_| 0)?;
         let mut length = 0;
         for value in source {
-            let slot = data.get_mut(length).ok_or(io::ErrorKind::WouldBlock)?;
+            let slot = data.get_mut(length).ok_or(StdErrorKind::WouldBlock)?;
             *slot = value;
             length += 1;
         }
@@ -146,7 +149,7 @@ impl SubscriptionSyncTracker {
         original: &ByteBudget,
         app_id: i32,
         include: impl Fn(i32, &DeviceSyncState) -> bool,
-    ) -> io::Result<Option<Shared<[i32]>>> {
+    ) -> StdResult<Option<Shared<[i32]>>> {
         let values = || {
             self.states.iter().filter_map(|entry| {
                 let (key_app_id, id) = *entry.key();
@@ -193,11 +196,11 @@ pub fn compute_sync_plan(
     app_id: i32,
     previous: Option<&Shared<SubscriptionInfo>>,
     current: &Shared<SubscriptionInfo>,
-) -> io::Result<Option<SyncPlan>> {
+) -> StdResult<Option<SyncPlan>> {
     if !current.is_admitted_by(original)
         || previous.is_some_and(|previous| !previous.is_admitted_by(original))
     {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(StdErrorKind::InvalidInput.into());
     }
     let mut connect_filter = None;
     let mut disconnect_ids = None;
@@ -257,24 +260,28 @@ fn difference<'a>(left: &'a [i32], right: &'a [i32]) -> impl Iterator<Item = i32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
+    use std::{
+        array,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+        ptr,
+    };
 
     /// Existing admitted IDs can cross the actual sync boundary without another backing.
     #[test]
-    fn full_original_initial_sync_shares_actual_primary_storage() -> io::Result<()> {
+    fn full_original_initial_sync_shares_actual_primary_storage() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let values: [i32; 4096] = std::array::from_fn(|index| index as i32);
+        let values: [i32; 4096] = array::from_fn(|index| index as i32);
         let current = SubscriptionInfo::new(&original, 7, false, Some(&values), 1)?;
         let tracker = SubscriptionSyncTracker::default();
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let plan = compute_sync_plan(&original, &tracker, 7, None, &current)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::NotFound))?;
         let Some(SubscriptionFilter::DeviceIds(ids)) = &plan.connect_filter else {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         };
-        let alias = std::ptr::eq(ids.as_ptr(), current.device_ids().as_ptr());
+        let alias = ptr::eq(ids.as_ptr(), current.device_ids().as_ptr());
         println!(
             "ACTUAL_SYNC_FULL_ORIGINAL limit={} used={} ids={} shared_primary={alias}",
             original.limit(),
@@ -297,30 +304,30 @@ mod tests {
 
     /// Diff backing is admitted before copy and checked against its exact original.
     #[test]
-    fn changed_sync_ids_refuse_full_capacity_and_preserve_exact_differences() -> io::Result<()> {
+    fn changed_sync_ids_refuse_full_capacity_and_preserve_exact_differences() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let tracker = SubscriptionSyncTracker::default();
         let previous = SubscriptionInfo::new(&original, 7, false, Some(&[1, 3, 5]), 0)?;
         let current = SubscriptionInfo::new(&original, 7, false, Some(&[3, 4, 7]), 0)?;
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         assert!(
             compute_sync_plan(&original, &tracker, 7, Some(&previous), &current)
-                .is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory)
+                .is_err_and(|error| error.kind() == StdErrorKind::OutOfMemory)
         );
         assert_eq!(original.used_bytes(), original.limit());
         drop(occupied);
         let plan = compute_sync_plan(&original, &tracker, 7, Some(&previous), &current)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::NotFound))?;
         let Some(SubscriptionFilter::DeviceIds(ids)) = &plan.connect_filter else {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         };
         assert_eq!(&ids[..], &[4, 7]);
         assert_eq!(plan.disconnect_ids.as_deref(), Some(&[1, 5][..]));
         let before = original.used_bytes();
         assert!(SyncPlan::ids(&original, 1, [1, 2].into_iter())
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
+            .is_err_and(|error| error.kind() == StdErrorKind::WouldBlock));
         assert_eq!(original.used_bytes(), before);
         let foreign = ByteBudget::try_new(original.limit())?;
         assert!(!ids.is_admitted_by(&foreign));
@@ -334,7 +341,7 @@ mod tests {
 
     /// All-to-specific reconciliation keeps original tracker status and selected IDs.
     #[test]
-    fn all_to_specific_tracker_ids_are_admitted_and_filtered() -> io::Result<()> {
+    fn all_to_specific_tracker_ids_are_admitted_and_filtered() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let tracker = SubscriptionSyncTracker::default();
         for id in [4, 7] {
@@ -356,7 +363,7 @@ mod tests {
         let previous = SubscriptionInfo::new(&original, 7, true, None, 0)?;
         let current = SubscriptionInfo::new(&original, 7, false, Some(&[4]), 0)?;
         let plan = compute_sync_plan(&original, &tracker, 7, Some(&previous), &current)?
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::NotFound))?;
         assert_eq!(plan.disconnect_ids.as_deref(), Some(&[7][..]));
         drop(plan);
         drop(previous);

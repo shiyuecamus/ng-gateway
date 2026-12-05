@@ -15,8 +15,8 @@ use ng_gateway_runtime::{
     allocation::BackingOwner,
 };
 use std::{
-    fmt,
-    io::{self, Write},
+    fmt::{Arguments, Display, Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
 };
 #[cfg(test)]
 #[path = "../../../../tests/unit/network/ap_config/update.rs"]
@@ -31,8 +31,8 @@ pub(super) enum Interface<'a> {
     Virtual(&'a str),
 }
 
-impl fmt::Display for Interface<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Interface<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Existing(value) => output.write_str(value),
             Self::Virtual(value) => write!(output, "{value}_ap"),
@@ -50,7 +50,7 @@ impl Interface<'_> {
     }
 
     /// The native name also has one unambiguous whitespace-free journal representation.
-    pub(super) fn validate(self) -> io::Result<Self> {
+    pub(super) fn validate(self) -> StdResult<Self> {
         let (name, extra) = match self {
             Self::Existing(value) => (value, 0),
             Self::Virtual(value) => (value, 3),
@@ -64,7 +64,7 @@ impl Interface<'_> {
                 .checked_add(extra)
                 .is_none_or(|length| length >= 16)
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         Ok(self)
     }
@@ -245,7 +245,7 @@ fn ending(line: &str) -> &'static str {
 }
 
 /// Required absent keys are appended without joining or copying all source lines.
-fn append(output: &mut Buffer, line: fmt::Arguments<'_>) -> io::Result<()> {
+fn append(output: &mut Buffer, line: Arguments<'_>) -> StdResult<()> {
     if output.as_ref().last().is_some_and(|byte| *byte != b'\n') {
         output.write_all(b"\n")?;
     }
@@ -258,7 +258,7 @@ fn environment(
     text: &str,
     interface: Interface<'_>,
     mode: ApMode,
-) -> io::Result<()> {
+) -> StdResult<()> {
     let mut present = [false; 3];
     for line in text.split_inclusive('\n') {
         match key(line) {
@@ -298,7 +298,7 @@ fn environment(
 }
 
 /// Both daemon interface selectors use the same native identity, including originally absent keys.
-fn interface_config(output: &mut Buffer, text: &str, interface: Interface<'_>) -> io::Result<()> {
+fn interface_config(output: &mut Buffer, text: &str, interface: Interface<'_>) -> StdResult<()> {
     let mut present = false;
     for line in text.split_inclusive('\n') {
         if key(line) == Some("interface") {
@@ -315,7 +315,7 @@ fn interface_config(output: &mut Buffer, text: &str, interface: Interface<'_>) -
 }
 
 /// Capability lines describe the selected channel exactly once, after its first occurrence.
-fn capabilities(output: &mut Buffer, channel: u32) -> io::Result<()> {
+fn capabilities(output: &mut Buffer, channel: u32) -> StdResult<()> {
     if super::is_5ghz_channel(channel) {
         append(
             output,
@@ -334,7 +334,7 @@ fn hostapd_config(
     mode_changed: bool,
     hw: &str,
     channel: u32,
-) -> io::Result<()> {
+) -> StdResult<()> {
     let mut present = [false; 3];
     for line in text.split_inclusive('\n') {
         match key(line) {

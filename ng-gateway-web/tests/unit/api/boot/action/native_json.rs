@@ -12,19 +12,23 @@ use crate::{
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
 use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
-use ng_gateway_domain::{
-    domain::action::ActionInfo, ports::action::ActionRead, web::input::RequestInput,
-};
+use ng_gateway_contracts::management::action::ActionDetailView;
+use ng_gateway_domain::{ports::action::ActionRead, web::input::RequestInput};
 use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
 };
 use ng_gateway_test_support::sqlite::database_cause;
 use sea_orm::{sqlx, DbErr, RuntimeErr};
-use serde_json::Value;
-use std::{io, mem::discriminant};
+use serde_json::{Error as JsonError, Value};
+use sqlx::Error as SqlxError;
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::discriminant,
+};
+use test::TestRequest;
 
-type Reply = RequestInput<WebResult<WebResponse<ActionInfo>>>;
+type Reply = RequestInput<WebResult<WebResponse<ActionDetailView>>>;
 const OBJECT: &str = r#"{"name":"n","key":"k","dataType":4,"required":true,"driverConfig":{}}"#;
 
 /// Append raw test JSON without collapsing keys or parsing ignored values.
@@ -38,31 +42,30 @@ fn extra(member: &str) -> TestResult<String> {
 fn inner_error(reply: &Reply) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid Parameters were accepted").into()),
+        Ok(_) => Err(IoError::other("invalid Parameters were accepted").into()),
     }
 }
 
 fn database_error(reply: &Reply) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
         other => {
-            Err(io::Error::other(format!("native database error changed class: {other}")).into())
+            Err(IoError::other(format!("native database error changed class: {other}")).into())
         }
     }
 }
 
 /// Inspect the actual native error, retaining its category and complete source position.
-fn json_error(error: &DbErr) -> TestResult<&serde_json::Error> {
+fn json_error(error: &DbErr) -> TestResult<&JsonError> {
     if let DbErr::Query(RuntimeErr::SqlxError(error)) = error {
-        if let sqlx::Error::ColumnDecode { source, .. } = error.as_ref() {
-            return source.downcast_ref::<serde_json::Error>().ok_or_else(|| {
-                io::Error::other("ColumnDecode source was not serde_json::Error").into()
+        if let SqlxError::ColumnDecode { source, .. } = error.as_ref() {
+            return source.downcast_ref::<JsonError>().ok_or_else(|| {
+                IoError::other("ColumnDecode source was not serde_json::Error").into()
             });
         }
     }
-    Err(io::Error::other(format!("not the native typed JSON column error: {error}")).into())
+    Err(IoError::other(format!("not the native typed JSON column error: {error}")).into())
 }
 
 fn same_error(actual: &DbErr, expected: &DbErr) -> TestResult {
@@ -96,7 +99,7 @@ async fn compare(
         Ok(expected) => {
             let actual = match &*reply {
                 Ok(response) => response.data.as_ref().ok_or("ActionInfo data missing")?,
-                Err(error) => return Err(io::Error::other(format!("{label}: {error}")).into()),
+                Err(error) => return Err(IoError::other(format!("{label}: {error}")).into()),
             };
             assert_eq!(
                 serde_json::to_value(actual)?,
@@ -248,11 +251,11 @@ async fn parameters_keep_native_known_duplicates_types_optional_values_and_struc
     Ok(())
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -345,7 +348,7 @@ async fn footprint_prepass_cannot_replace_native_ignored_values_first_errors_or_
     let message = inner_error(&reply)?.to_string();
     let retained = reply.context();
     assert!(original.used_bytes() > owner_baseline);
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/api/action/detail/1")
         .to_http_request();
     let response = reply.retain_response().respond_to(&request);
@@ -353,7 +356,7 @@ async fn footprint_prepass_cannot_replace_native_ignored_values_first_errors_or_
     let wire = response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("native Parameters error omitted its owned body"))?;
+        .map_err(|_| IoError::other("native Parameters error omitted its owned body"))?;
     let json: Value = serde_json::from_slice(&wire)?;
     assert_eq!(json["message"].as_str(), Some(message.as_str()));
     drop(json);

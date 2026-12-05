@@ -6,10 +6,11 @@ use ng_gateway_runtime::{
     admission::{task::TaskSet, ByteBudget},
     allocation::mutable::Mutable,
 };
+use oneshot::Sender;
 use std::{
     cell::Cell,
-    future::Future,
-    io,
+    future::{self, Future},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -22,7 +23,7 @@ use tokio::{runtime::Builder, sync::oneshot};
 /// A real pending body exposes the executor's waker and keeps its original input data.
 struct PendingBody {
     payload: Mutable,
-    entered: Option<oneshot::Sender<()>>,
+    entered: Option<Sender<()>>,
     late_waker: Arc<Mutex<Option<Waker>>>,
     dropped: Arc<AtomicUsize>,
     credit_at_drop: Arc<AtomicUsize>,
@@ -57,7 +58,7 @@ impl Drop for PendingBody {
 
 #[test]
 fn cancellation_keeps_future_data_until_actual_drop_and_late_waker_does_not_retain_payload(
-) -> io::Result<()> {
+) -> StdResult<()> {
     let runtime = Builder::new_current_thread().build()?;
     let root = ByteBudget::control_bytes()?;
     let original = ByteBudget::try_new(root + 65536)?;
@@ -76,7 +77,7 @@ fn cancellation_keeps_future_data_until_actual_drop_and_late_waker_does_not_reta
         dropped: Arc::clone(&dropped),
         credit_at_drop: Arc::clone(&credit_at_drop),
     })?;
-    runtime.block_on(observed).map_err(io::Error::other)?;
+    runtime.block_on(observed).map_err(IoError::other)?;
     let active = original.used_bytes();
     assert!(active > registry + 64);
     tasks.abort_all();
@@ -85,16 +86,16 @@ fn cancellation_keeps_future_data_until_actual_drop_and_late_waker_does_not_reta
     assert_eq!(tasks.len(), 1);
     let joined = runtime
         .block_on(tasks.join_next())
-        .ok_or(io::ErrorKind::UnexpectedEof)?;
+        .ok_or(StdErrorKind::UnexpectedEof)?;
     assert!(joined.is_err_and(|error| error.is_cancelled()));
     assert_eq!(dropped.load(Ordering::Acquire), 1);
     assert_eq!(credit_at_drop.load(Ordering::Acquire), active);
     assert_eq!(original.used_bytes(), registry);
     let waker = late_waker
         .lock()
-        .map_err(|_| io::ErrorKind::Other)?
+        .map_err(|_| StdErrorKind::Other)?
         .take()
-        .ok_or(io::ErrorKind::UnexpectedEof)?;
+        .ok_or(StdErrorKind::UnexpectedEof)?;
     waker.wake_by_ref();
     assert_eq!(original.used_bytes(), registry);
     tasks.close()?;
@@ -105,7 +106,7 @@ fn cancellation_keeps_future_data_until_actual_drop_and_late_waker_does_not_reta
 
 #[test]
 fn completed_slot_and_received_result_preserve_count_and_original_payload_independently(
-) -> io::Result<()> {
+) -> StdResult<()> {
     let runtime = Builder::new_current_thread().build()?;
     let root = ByteBudget::control_bytes()?;
     let original = ByteBudget::try_new(root + 65536)?;
@@ -122,20 +123,20 @@ fn completed_slot_and_received_result_preserve_count_and_original_payload_indepe
             .expect("fixture observer waits for completion");
         bytes
     })?;
-    runtime.block_on(observed).map_err(io::Error::other)?;
+    runtime.block_on(observed).map_err(IoError::other)?;
     assert_eq!(tasks.len(), 1);
     assert_eq!(original.used_bytes(), registry + 64);
     let called = Cell::new(false);
     assert!(matches!(tasks.try_spawn_on(runtime.handle(), || {
         called.set(true);
-        std::future::ready(Bytes::new())
-    }), Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        future::ready(Bytes::new())
+    }), Err(error) if error.kind() == StdErrorKind::OutOfMemory));
     assert!(!called.get());
-    assert!(matches!(tasks.close(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    assert!(matches!(tasks.close(), Err(error) if error.kind() == StdErrorKind::WouldBlock));
     let bytes = runtime
         .block_on(tasks.join_next())
-        .ok_or(io::ErrorKind::UnexpectedEof)?
-        .map_err(io::Error::other)?;
+        .ok_or(StdErrorKind::UnexpectedEof)?
+        .map_err(IoError::other)?;
     assert_eq!(bytes.as_ptr(), pointer);
     assert_eq!(bytes.as_ref(), &[29; 64]);
     assert_eq!(tasks.len(), 0);

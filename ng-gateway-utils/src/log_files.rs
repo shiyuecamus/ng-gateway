@@ -16,7 +16,7 @@ use ng_gateway_runtime::{
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{self, ErrorKind},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     path::Path,
     time,
 };
@@ -62,25 +62,25 @@ pub struct LogDirScan {
 impl LogDirScan {
     /// Read eligible regular files once, admitting every retained receiving allocation.
     /// Missing directories and entries disappearing during rotation retain cold-start behavior.
-    pub fn read(log_dir: &Path, original: &ByteBudget) -> io::Result<Self> {
+    pub fn read(log_dir: &Path, original: &ByteBudget) -> StdResult<Self> {
         let mut out = Self {
             files: Buffer::default(),
             names: ByteLease::new(original.clone()),
         };
         let entries = match fs::read_dir(log_dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(out),
+            Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(out),
             Err(error) => return Err(error),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == StdErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             let kind = match entry.file_type() {
                 Ok(kind) => kind,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == StdErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             if !kind.is_file() {
@@ -93,7 +93,7 @@ impl LogDirScan {
             }
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == StdErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
             if !metadata.is_file() {
@@ -118,13 +118,13 @@ impl LogDirScan {
         display: &str,
         size: u64,
         modified_at_ms: i64,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         if self.files.len() == self.files.capacity() {
             let next = self
                 .files
                 .capacity()
                 .checked_mul(2)
-                .ok_or(ErrorKind::OutOfMemory)?
+                .ok_or(StdErrorKind::OutOfMemory)?
                 .max(4);
             self.files.try_grow_capacity(original, next)?;
         }
@@ -136,22 +136,22 @@ impl LogDirScan {
         let bytes = display
             .len()
             .checked_add(raw_bytes)
-            .ok_or(ErrorKind::OutOfMemory)?;
-        let mut credit = original.reserve(bytes).ok_or(ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        let mut credit = original.reserve(bytes).ok_or(StdErrorKind::OutOfMemory)?;
         let mut name = String::new();
         name.try_reserve_exact(display.len())
-            .map_err(|_| ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if name.capacity() != display.len() {
-            return Err(ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         name.push_str(display);
         let native_name = if raw_bytes != 0 {
             let mut value = OsString::new();
             value
                 .try_reserve_exact(raw_bytes)
-                .map_err(|_| ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if value.capacity() != raw_bytes {
-                return Err(ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             value.push(native);
             Some(value)
@@ -161,7 +161,7 @@ impl LogDirScan {
         if !self.names.merge(&mut credit) {
             drop(native_name);
             drop(name);
-            return Err(ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let discovery_index = self.files.len();
         self.files.try_push_with(|| LogFileMeta {
@@ -179,23 +179,23 @@ impl LogDirScan {
 /// Rotation NotFound races may depart; other iteration/type failures propagate.
 pub fn visit_allowed_logs(
     log_dir: &Path,
-    mut receive: impl FnMut(&str, &OsStr) -> io::Result<()>,
-) -> io::Result<usize> {
+    mut receive: impl FnMut(&str, &OsStr) -> StdResult<()>,
+) -> StdResult<usize> {
     let entries = match fs::read_dir(log_dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
     let mut count = 0usize;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == StdErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         let kind = match entry.file_type() {
             Ok(kind) => kind,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == StdErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         if !kind.is_file() {
@@ -204,7 +204,7 @@ pub fn visit_allowed_logs(
         let native = entry.file_name();
         let display = native.to_string_lossy();
         if looks_like_log_name(&display) && is_safe_file_name(&display) {
-            count = count.checked_add(1).ok_or(ErrorKind::OutOfMemory)?;
+            count = count.checked_add(1).ok_or(StdErrorKind::OutOfMemory)?;
             receive(&display, &native)?;
         }
     }

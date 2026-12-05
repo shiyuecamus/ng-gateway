@@ -1,3 +1,4 @@
+use anyhow::Result as AnyhowResult;
 use std::time::Duration;
 
 /// Limit an exact measurement series to eight megabytes of raw nanosecond samples.
@@ -28,7 +29,7 @@ impl DurationStats {
     }
 
     /// Preserve every exact sample or reject the measurement when its budget is exhausted.
-    pub fn record(&mut self, duration: Duration) -> anyhow::Result<()> {
+    pub fn record(&mut self, duration: Duration) -> AnyhowResult<()> {
         let nanos = u64::try_from(duration.as_nanos())?;
         self.reserve(1)?;
         self.nanos.push(nanos);
@@ -37,7 +38,7 @@ impl DurationStats {
     }
 
     /// Aggregate complete batches without retaining an arbitrary subset of observations.
-    pub fn merge_from(&mut self, mut other: Self) -> anyhow::Result<()> {
+    pub fn merge_from(&mut self, mut other: Self) -> AnyhowResult<()> {
         self.reserve(other.nanos.len())?;
         self.nanos.append(&mut other.nanos);
         self.sum_ns += other.sum_ns;
@@ -76,7 +77,7 @@ impl DurationStats {
     }
 
     /// Bound geometric growth independently of the system allocator.
-    fn reserve(&mut self, additional: usize) -> anyhow::Result<()> {
+    fn reserve(&mut self, additional: usize) -> AnyhowResult<()> {
         let required = self
             .nanos
             .len()
@@ -103,9 +104,10 @@ pub fn fmt_duration_ms(duration: Option<Duration>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::anyhow::Result as AnyhowResult;
 
     #[test]
-    fn percentile_ranks_and_rollup_use_the_original_samples() -> anyhow::Result<()> {
+    fn percentile_ranks_and_rollup_use_the_original_samples() -> AnyhowResult<()> {
         let mut left = DurationStats::bounded(100);
         let mut right = DurationStats::bounded(100);
         for value in 1..=100 {

@@ -14,10 +14,14 @@ use ng_gateway_sdk::{
         NorthwardData,
     },
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use std::{
+    error::Error as StdError,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, time};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
 /// Global or event-specific disablement cannot acquire or depend on a native queue slot.
 #[tokio::test]
@@ -69,11 +73,11 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
                 .submit_delivery(DeliveryRequest {
                     delivery_id: Default::default(),
                     data: Arc::new(event).into(),
-                    deadline: std::time::Instant::now() + Duration::from_secs(1),
+                    deadline: Instant::now() + Duration::from_secs(1),
                     max_payload_bytes: 16384,
                 })
                 .await?;
-            let outcome = tokio::time::timeout(Duration::from_secs(1), ticket.wait()).await?;
+            let outcome = time::timeout(Duration::from_secs(1), ticket.wait()).await?;
             assert!(
                 matches!(outcome, Ok(ref receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable),
                 "disabled route did not complete locally: {outcome:?}"
@@ -119,7 +123,7 @@ async fn enabled_route_keeps_disconnection_and_cancelled_attempt_errors() -> Tes
                     device_type: "fixture".into(),
                 }))
                 .into(),
-                deadline: std::time::Instant::now() + Duration::from_secs(1),
+                deadline: Instant::now() + Duration::from_secs(1),
                 max_payload_bytes: 16384,
             })
             .await;

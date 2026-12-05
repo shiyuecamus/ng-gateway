@@ -1,0 +1,523 @@
+--- a/ng-gateway-bin/Cargo.toml
++++ b/ng-gateway-bin/Cargo.toml
+@@ -39,6 +39,7 @@
+ workspace = true
+ 
+ [features]
++phase01-observation = ["ng-gateway-core/phase01-observation"]
+ # Forward feature for single-binary distribution: embed UI assets into the gateway binary.
+ ui-embedded = ["ng-gateway-web/ui-embedded"]
+ 
+--- a/ng-gateway-bin/src/main.rs
++++ b/ng-gateway-bin/src/main.rs
+@@ -16,9 +16,20 @@
+ /// mismatch (host frees with jemalloc what the cdylib allocated with
+ /// system malloc), leading to immediate SEGFAULT on driver/plugin load.
+ /// macOS's built-in allocator is already efficient, so no action is needed.
+-#[cfg(target_os = "linux")]
++#[cfg(all(target_os = "linux", not(feature = "phase01-observation")))]
+ #[global_allocator]
+ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
++
++#[cfg(all(target_os = "linux", feature = "phase01-observation"))]
++#[global_allocator]
++static GLOBAL: ng_gateway_core::performance_observer::ObservedAllocator<
++    tikv_jemallocator::Jemalloc,
++> = ng_gateway_core::performance_observer::ObservedAllocator::new(tikv_jemallocator::Jemalloc);
++
++#[cfg(all(not(target_os = "linux"), feature = "phase01-observation"))]
++#[global_allocator]
++static GLOBAL: ng_gateway_core::performance_observer::ObservedAllocator<std::alloc::System> =
++    ng_gateway_core::performance_observer::ObservedAllocator::new(std::alloc::System);
+ 
+ use clap::Parser;
+ use ng_gateway_common::{permission::NGPermChecker, NGAppContext};
+@@ -76,13 +87,19 @@
+     let runtime_storage = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
+     let owner = RuntimeOwner::build(Builder::new_multi_thread().enable_all(), runtime_storage)?;
+     let execution = owner.context().clone();
+-    owner.runtime().block_on(async {
++    let outcome = owner.runtime().block_on(async {
+         NGAppContext::init::<NGDbManager, NGCacheProvider, NGWebServer, NGGateway, NGPermChecker>(
+             settings, execution,
+         )
+         .await?;
+         NGAppContext::wait_for_exit().await
+-    })
++    });
++    drop(owner);
++    #[cfg(feature = "phase01-observation")]
++    if outcome.is_ok() {
++        ng_gateway_core::performance_observer::write_samples().map_err(|cause| NGError::StdError(Box::new(cause)))?;
++    }
++    outcome
+ }
+ 
+ #[cfg(test)]
+--- a/ng-gateway-core/Cargo.toml
++++ b/ng-gateway-core/Cargo.toml
+@@ -4,6 +4,9 @@
+ publish = { workspace = true }
+ version = { workspace = true }
+ rust-version = { workspace = true }
++
++[features]
++phase01-observation = []
+ 
+ # Local
+ [dependencies.ng-gateway-error]
+--- a/ng-gateway-core/src/lib.rs
++++ b/ng-gateway-core/src/lib.rs
+@@ -12,6 +12,8 @@
+ pub mod network;
+ pub mod northward;
+ pub mod observer;
++#[cfg(feature = "phase01-observation")]
++pub mod performance_observer;
+ mod quota_recovery;
+ pub mod realtime;
+ mod revocation;
+--- /dev/null
++++ b/ng-gateway-core/src/performance_observer.rs
+@@ -0,0 +1,383 @@
++//! Capture process-local ingress samples for the Phase-01 dynamic-host comparison.
++
++use std::{
++    alloc::{GlobalAlloc, Layout},
++    cell::Cell,
++    env,
++    fs::File,
++    io::{self, BufWriter, Write},
++    marker::PhantomData,
++    path::PathBuf,
++    rc::Rc,
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Mutex, OnceLock,
++    },
++    time::{Duration, Instant},
++};
++
++const OUTPUT_ENV: &str = "NG_GATEWAY_P01_INGRESS_SAMPLES";
++const WARMUP: Duration = Duration::from_secs(5);
++const END: Duration = Duration::from_secs(25);
++const MAX_BATCHES: usize = 131_072;
++
++static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
++
++#[derive(Clone, Copy, Default)]
++pub(crate) struct AllocationCounts {
++    pub(crate) requests: u64,
++    pub(crate) bytes: u64,
++}
++
++thread_local! {
++    static ALLOCATIONS: Cell<AllocationCounts> = const { Cell::new(AllocationCounts { requests: 0, bytes: 0 }) };
++}
++
++/// Observe successful requests sent to the instrumented host's original global allocator.
++pub struct ObservedAllocator<A>(A);
++
++impl<A> ObservedAllocator<A> {
++    /// Preserve the allocator selected by the executable for this platform.
++    pub const fn new(allocator: A) -> Self {
++        Self(allocator)
++    }
++
++    fn count(pointer: *mut u8, bytes: usize) {
++        if !pointer.is_null() {
++            let _ = ALLOCATIONS.try_with(|cell| {
++                let previous = cell.get();
++                cell.set(AllocationCounts {
++                    requests: previous.requests.saturating_add(1),
++                    bytes: previous.bytes.saturating_add(bytes as u64),
++                });
++            });
++        }
++    }
++}
++
++// SAFETY: Every request and retirement uses the original allocator with its exact inputs.
++// The thread-local counter uses fixed storage and does not allocate itself.
++unsafe impl<A: GlobalAlloc> GlobalAlloc for ObservedAllocator<A> {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: The caller supplies the layout required by the underlying allocator.
++        let pointer = unsafe { self.0.alloc(layout) };
++        Self::count(pointer, layout.size());
++        pointer
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: The caller supplies the layout required by the underlying allocator.
++        let pointer = unsafe { self.0.alloc_zeroed(layout) };
++        Self::count(pointer, layout.size());
++        pointer
++    }
++
++    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
++        // SAFETY: The original allocator receives the same live pointer and layout.
++        let pointer = unsafe { self.0.realloc(pointer, layout, bytes) };
++        Self::count(pointer, bytes);
++        pointer
++    }
++
++    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
++        // SAFETY: The original allocator receives the same live pointer and layout.
++        unsafe { self.0.dealloc(pointer, layout) };
++    }
++}
++
++/// The original synchronous ingress interval and its host allocator counters.
++pub(crate) struct IngressStart {
++    started: Instant,
++    allocations: AllocationCounts,
++    _worker: PhantomData<Rc<()>>,
++}
++
++/// Actual coverage visits and C ABI point-key copies within a collection batch.
++#[derive(Default)]
++pub(crate) struct IngressCounts {
++    pub(crate) checks: usize,
++    pub(crate) dispositions: usize,
++    pub(crate) point_key_copy_bytes: u64,
++}
++
++impl IngressStart {
++    pub(crate) fn now() -> Self {
++        Self {
++            started: Instant::now(),
++            allocations: ALLOCATIONS.get(),
++            _worker: PhantomData,
++        }
++    }
++
++    /// Read the counters at the original publication boundary on this same worker thread.
++    pub(crate) fn published(self, counts: IngressCounts) -> Publication {
++        let published = Instant::now();
++        let current = ALLOCATIONS.get();
++        Publication {
++            started: self.started,
++            published,
++            allocation: AllocationCounts {
++                requests: current.requests - self.allocations.requests,
++                bytes: current.bytes - self.allocations.bytes,
++            },
++            counts,
++        }
++    }
++}
++
++pub(crate) struct Publication {
++    pub(crate) started: Instant,
++    pub(crate) published: Instant,
++    pub(crate) allocation: AllocationCounts,
++    counts: IngressCounts,
++}
++
++/// A completed batch and its timestamps within the measurement window.
++struct Batch {
++    /// Time from the first successful complete publication to this publication.
++    offset: Duration,
++    /// Time from ingress entry to completion of the original publication.
++    latency: Duration,
++    /// Count of observations committed for this batch.
++    accepted: usize,
++    /// Count of missing or unavailable observations returned by the driver.
++    failed: usize,
++    allocation: AllocationCounts,
++    counts: IngressCounts,
++}
++
++/// Hold all timed batches in one bounded, preallocated buffer.
++struct Capture {
++    origin: Instant,
++    path: PathBuf,
++    batches: Mutex<Vec<Batch>>,
++    invalid: AtomicBool,
++}
++
++impl Capture {
++    fn new(origin: Instant, path: PathBuf) -> Self {
++        Self {
++            origin,
++            path,
++            batches: Mutex::new(Vec::with_capacity(MAX_BATCHES)),
++            invalid: AtomicBool::new(false),
++        }
++    }
++
++    fn record(&self, publication: Publication, accepted: usize, failed: usize) {
++        let Some(offset) = publication.published.checked_duration_since(self.origin) else {
++            self.invalid.store(true, Ordering::Release);
++            return;
++        };
++        if !(WARMUP..END).contains(&offset) {
++            return;
++        }
++        let (Some(latency), Ok(mut batches)) = (
++            publication
++                .published
++                .checked_duration_since(publication.started),
++            self.batches.lock(),
++        ) else {
++            self.invalid.store(true, Ordering::Release);
++            return;
++        };
++        if batches.len() == MAX_BATCHES {
++            self.invalid.store(true, Ordering::Release);
++            return;
++        }
++        batches.push(Batch {
++            offset,
++            latency,
++            accepted,
++            failed,
++            allocation: publication.allocation,
++            counts: publication.counts,
++        });
++    }
++
++    fn write(&self, now: Instant) -> io::Result<()> {
++        if self.invalid.load(Ordering::Acquire)
++            || now
++                .checked_duration_since(self.origin)
++                .is_none_or(|elapsed| elapsed < END)
++        {
++            return Err(io::Error::other("ingress observation was incomplete"));
++        }
++        let batches = self
++            .batches
++            .lock()
++            .map_err(|_| io::Error::other("ingress observation buffer is unavailable"))?;
++        if batches.is_empty() {
++            return Err(io::Error::other(
++                "ingress observation contains no measured batch",
++            ));
++        }
++        let mut output = BufWriter::new(File::create_new(&self.path)?);
++        writeln!(
++            output,
++            "batch_id\tpublication_offset_ns\tingress_latency_ns\taccepted\tfailed\tallocation_requests\tallocated_bytes\tcoverage_checks\tcoverage_dispositions\tpoint_key_copy_bytes"
++        )?;
++        // Use the stable position in the completed capture for each observed batch.
++        for (index, batch) in batches.iter().enumerate() {
++            let batch_id = index + 1;
++            writeln!(
++                output,
++                "{batch_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++                batch.offset.as_nanos(),
++                batch.latency.as_nanos(),
++                batch.accepted,
++                batch.failed,
++                batch.allocation.requests,
++                batch.allocation.bytes,
++                batch.counts.checks,
++                batch.counts.dispositions,
++                batch.counts.point_key_copy_bytes
++            )?;
++        }
++        output.flush()
++    }
++}
++
++/// Record the batch after the original publication and session guards have been released.
++pub(crate) fn record(publication: Publication, accepted: usize, failed: usize) {
++    let capture = if accepted > 0 && failed == 0 {
++        Some(CAPTURE.get_or_init(|| {
++            env::var_os(OUTPUT_ENV)
++                .map(|path| Capture::new(publication.published, PathBuf::from(path)))
++        }))
++    } else {
++        CAPTURE.get()
++    };
++    if let Some(Some(capture)) = capture {
++        capture.record(publication, accepted, failed);
++    }
++}
++
++/// Persist the raw window after the gateway has drained its actual runtime owners.
++pub fn write_samples() -> io::Result<()> {
++    if env::var_os(OUTPUT_ENV).is_none() {
++        return Ok(());
++    }
++    CAPTURE
++        .get()
++        .and_then(Option::as_ref)
++        .ok_or_else(|| io::Error::other("ingress observation never started"))?
++        .write(Instant::now())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::alloc::System;
++
++    #[test]
++    fn counts_original_allocations() -> io::Result<()> {
++        let allocator = ObservedAllocator::new(System);
++        let small = Layout::from_size_align(16, 8).map_err(io::Error::other)?;
++        let large = Layout::from_size_align(32, 8).map_err(io::Error::other)?;
++        let before = ALLOCATIONS.get();
++        // SAFETY: Each non-null pointer is owned exclusively by this test. A failed
++        // realloc leaves the original block live; every successful block is freed
++        // with the original allocator, size and alignment before checking results.
++        let (zeroed, preserved) = unsafe {
++            let plain = allocator.alloc(small);
++            if plain.is_null() {
++                return Err(io::ErrorKind::OutOfMemory.into());
++            }
++            allocator.dealloc(plain, small);
++            let initial = allocator.alloc_zeroed(small);
++            if initial.is_null() {
++                return Err(io::ErrorKind::OutOfMemory.into());
++            }
++            let zeroed = std::slice::from_raw_parts(initial, small.size())
++                .iter()
++                .all(|byte| *byte == 0);
++            initial.write(73);
++            let grown = allocator.realloc(initial, small, large.size());
++            if grown.is_null() {
++                allocator.dealloc(initial, small);
++                return Err(io::ErrorKind::OutOfMemory.into());
++            }
++            let preserved = grown.read();
++            allocator.dealloc(grown, large);
++            (zeroed, preserved)
++        };
++        let after = ALLOCATIONS.get();
++        assert!(zeroed);
++        assert_eq!(preserved, 73);
++        assert_eq!(after.requests - before.requests, 3);
++        assert_eq!(after.bytes - before.bytes, 64);
++        Ok(())
++    }
++
++    fn publication(started: Instant, published: Instant) -> Publication {
++        Publication {
++            started,
++            published,
++            allocation: AllocationCounts {
++                requests: 2,
++                bytes: 320,
++            },
++            counts: IngressCounts {
++                checks: 1000,
++                dispositions: 1000,
++                point_key_copy_bytes: 4000,
++            },
++        }
++    }
++
++    #[test]
++    fn window_uses_publication_time_and_retains_actual_counts() -> io::Result<()> {
++        let origin = Instant::now();
++        let capture = Capture::new(origin, PathBuf::new());
++        capture.record(
++            publication(origin, origin + WARMUP - Duration::from_nanos(1)),
++            1000,
++            0,
++        );
++        capture.record(
++            publication(origin + WARMUP - Duration::from_millis(2), origin + WARMUP),
++            997,
++            3,
++        );
++        capture.record(publication(origin + WARMUP, origin + END), 1000, 0);
++        let rows = capture
++            .batches
++            .lock()
++            .map_err(|_| io::Error::other("test buffer poisoned"))?;
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].offset, WARMUP);
++        assert_eq!(rows[0].latency, Duration::from_millis(2));
++        assert_eq!((rows[0].accepted, rows[0].failed), (997, 3));
++        assert_eq!(
++            (rows[0].allocation.requests, rows[0].allocation.bytes),
++            (2, 320)
++        );
++        Ok(())
++    }
++
++    #[test]
++    fn invalid_clock_and_incomplete_window_refuse_flushing() -> io::Result<()> {
++        let origin = Instant::now();
++        let capture = Capture::new(origin, PathBuf::new());
++        assert!(
++            matches!(capture.write(origin + WARMUP), Err(error) if error.kind() == io::ErrorKind::Other)
++        );
++        capture.record(
++            publication(origin + WARMUP + Duration::from_nanos(1), origin + WARMUP),
++            1,
++            0,
++        );
++        assert!(capture.invalid.load(Ordering::Acquire));
++        assert!(capture.write(origin + END).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn unconfigured_observer_is_inert() -> io::Result<()> {
++        assert!(env::var_os(OUTPUT_ENV).is_none());
++        let published = Instant::now();
++        record(publication(published, published), 1000, 0);
++        write_samples()
++    }
++}
+--- a/ng-gateway-core/src/southward/ingress/collection.rs
++++ b/ng-gateway-core/src/southward/ingress/collection.rs
+@@ -277,19 +277,27 @@
+         context: &CollectionContext,
+         outcome: &CollectionOutcome,
+     ) -> Result<CollectionReceipt, IngressError> {
++        #[cfg(feature = "phase01-observation")]
++        let ingress_started = crate::performance_observer::IngressStart::now();
+         let runtime = self.runtime()?;
+         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+         self.validate_collection(&session, context)?;
+         if context.remaining().is_err() {
+             return Err(IngressError::CollectionExpired);
+         }
++        #[cfg(feature = "phase01-observation")]
++        let mut ingress_counts = crate::performance_observer::IngressCounts::default();
+         if outcome.identity() != context.identity()
+             || outcome.coverage().len() != context.expected().len()
+             || !outcome
+                 .coverage()
+                 .iter()
+                 .zip(context.expected())
+-                .all(|(actual, expected)| actual.point_id == expected.point_id)
++                .all(|(actual, expected)| {
++                    #[cfg(feature = "phase01-observation")]
++                    { ingress_counts.checks += 1; }
++                    actual.point_id == expected.point_id
++                })
+         {
+             return Err(IngressError::ObsoleteCollection);
+         }
+@@ -303,6 +311,8 @@
+         let mut failed_points = 0;
+         let mut observations = 0;
+         for (coverage, point) in outcome.coverage().iter().zip(context.expected()) {
++            #[cfg(feature = "phase01-observation")]
++            { ingress_counts.dispositions += 1; }
+             match coverage.status {
+                 PointCollectionStatus::Observed => observations += 1,
+                 PointCollectionStatus::Missing => {
+@@ -318,10 +328,17 @@
+             return Err(IngressError::CollectionExpired);
+         }
+         self.commit_batches(&runtime, batches, None)?;
++        #[cfg(feature = "phase01-observation")]
++        let ingress_published = ingress_started.published(ingress_counts);
+         for point in context.expected() {
+             session.collections.invalidate(point.point_id);
+         }
+         self.bus.notify();
++        #[cfg(feature = "phase01-observation")]
++        {
++            drop(session);
++            crate::performance_observer::record(ingress_published, observations, failed_points);
++        }
+         Ok(CollectionReceipt {
+             accepted_samples: observations,
+             failed_points,

@@ -33,15 +33,15 @@ use crate::{
         websocket_admission::WebSocketAdmissionQuotaPatch,
         websocket_traffic::WebSocketTrafficQuotaPatch,
         ExtensionStoreQuotaPatch, GlobalQuotaPatch, GlobalQuotaResource, QuotaAmount,
-        QuotaChangePhase,
         QuotaChangePhase::{
-            Applied, DesiredCommitted, PermissionRevoked, Prepared, RecoveryRequired,
+            self, Applied, DesiredCommitted, PermissionRevoked, Prepared, RecoveryRequired,
             SourceConflict,
         },
         QuotaChangeReceipt, QuotaEdit, QuotaPendingActivation, QuotaPolicyWitness,
         QuotaWriterAvailability,
     },
     error::{NGError, NGResult},
+    ports::quota_journal::family::Registered,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -77,7 +77,7 @@ mod family {
 }
 
 /// A quota patch admitted by the installed journal's closed production roster.
-pub trait QuotaIntentFamily: GlobalQuotaPatch + family::Registered {
+pub trait QuotaIntentFamily: GlobalQuotaPatch + Registered {
     fn pack(intent: QuotaIntent<Self>) -> QuotaJournalIntent;
 
     fn unpack(intent: QuotaJournalIntent) -> NGResult<QuotaIntent<Self>>;
@@ -202,11 +202,11 @@ impl QuotaJournalRow {
 }
 
 /// The original prepared row and its optional authorization-revision condition.
-pub struct PreparedQuotaChange<'a> {
+pub struct PreparedQuotaChange {
     pub operation_id: Uuid,
     pub actor_id: i32,
     pub request_id: Uuid,
-    pub intent: &'a QuotaJournalIntent,
+    pub intent: QuotaJournalIntent,
     pub at_ms: i64,
 }
 
@@ -232,7 +232,7 @@ pub trait QuotaJournal: Send + Sync {
         selection: QuotaSelection,
     ) -> NGResult<Option<(QuotaJournalRow, QuotaJournalIntent)>>;
 
-    async fn insert(&self, change: PreparedQuotaChange<'_>) -> NGResult<()>;
+    async fn insert(&self, change: PreparedQuotaChange) -> NGResult<QuotaJournalIntent>;
 
     async fn advance(&self, step: QuotaJournalStep) -> NGResult<()>;
 }
@@ -282,12 +282,13 @@ impl QuotaChanges {
         let operation_id = Uuid::new_v4();
         let at_ms = Utc::now().timestamp_millis();
         let intent = P::pack(intent);
-        self.journal
+        let intent = self
+            .journal
             .insert(PreparedQuotaChange {
                 operation_id,
                 actor_id,
                 request_id,
-                intent: &intent,
+                intent,
                 at_ms,
             })
             .await?;

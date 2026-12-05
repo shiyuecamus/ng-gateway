@@ -1,8 +1,29 @@
 //! Serialize admitted network observations without copying their retained rows or strings.
 
+use model::{
+    ApMode, ApStatus, InterfaceKind, IpConfig, IpMethod, Ipv4AddressInfo, Ipv4Config,
+    Ipv6AddressInfo, Ipv6Config, LinkState, NetworkCapabilities, NetworkInterfaceDetail,
+    NetworkInterfaceSummary, PlatformSupport, SavedWifiConnection, StaApCapability,
+    WifiAccessPoint, WifiBand, WifiConnectPreflight, WifiMode, WifiScanResult, WifiScanStatus,
+    WifiSecurity, WifiStaStatus, WiredStatus, WirelessInterfaceCapability,
+};
 use ng_gateway_contracts::management::{connection::DecimalU64, network::response as wire};
 use ng_gateway_domain::domain::network as model;
 use serde::{ser::SerializeSeq, Serialize, Serializer};
+use wire::{
+    ApMode as WireApMode, ApStatus as WireApStatus, InterfaceKind as WireInterfaceKind,
+    IpAddressView, IpConfigView, IpMethod as WireIpMethod, Ipv4Config as WireIpv4Config,
+    Ipv6Config as WireIpv6Config, LinkState as WireLinkState,
+    NetworkCapabilities as WireNetworkCapabilities,
+    NetworkInterfaceDetail as WireNetworkInterfaceDetail,
+    NetworkInterfaceSummary as WireNetworkInterfaceSummary, PlatformSupport as WirePlatformSupport,
+    SavedWifiConnection as WireSavedWifiConnection, StaApCapability as WireStaApCapability,
+    StaticIpView, WifiAccessPoint as WireWifiAccessPoint, WifiBand as WireWifiBand,
+    WifiConnectPreflight as WireWifiConnectPreflight, WifiMode as WireWifiMode,
+    WifiScanResult as WireWifiScanResult, WifiScanStatus as WireWifiScanStatus,
+    WifiSecurity as WireWifiSecurity, WifiStaStatus as WireWifiStaStatus,
+    WiredStatus as WireWiredStatus, WirelessInterfaceCapability as WireWirelessInterfaceCapability,
+};
 
 /// Own the observation until transport has serialized its private view.
 pub(super) struct NetworkBody<T>(pub T);
@@ -45,170 +66,170 @@ impl<T: Project> Project for Vec<T> {
     }
 }
 
-impl Project for model::InterfaceKind {
-    type View<'a> = wire::InterfaceKind;
+impl Project for InterfaceKind {
+    type View<'a> = WireInterfaceKind;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Ethernet => wire::InterfaceKind::Ethernet,
-            Self::Wifi => wire::InterfaceKind::Wifi,
-            Self::Loopback => wire::InterfaceKind::Loopback,
-            Self::Bridge => wire::InterfaceKind::Bridge,
-            Self::Vlan => wire::InterfaceKind::Vlan,
-            Self::Virtual => wire::InterfaceKind::Virtual,
-            Self::Unknown => wire::InterfaceKind::Unknown,
+            Self::Ethernet => WireInterfaceKind::Ethernet,
+            Self::Wifi => WireInterfaceKind::Wifi,
+            Self::Loopback => WireInterfaceKind::Loopback,
+            Self::Bridge => WireInterfaceKind::Bridge,
+            Self::Vlan => WireInterfaceKind::Vlan,
+            Self::Virtual => WireInterfaceKind::Virtual,
+            Self::Unknown => WireInterfaceKind::Unknown,
         }
     }
 }
 
-impl Project for model::IpMethod {
-    type View<'a> = wire::IpMethod;
+impl Project for IpMethod {
+    type View<'a> = WireIpMethod;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Dhcp => wire::IpMethod::Dhcp,
-            Self::Static => wire::IpMethod::Static,
-            Self::Disabled => wire::IpMethod::Disabled,
+            Self::Dhcp => WireIpMethod::Dhcp,
+            Self::Static => WireIpMethod::Static,
+            Self::Disabled => WireIpMethod::Disabled,
         }
     }
 }
 
-impl Project for model::LinkState {
-    type View<'a> = wire::LinkState;
+impl Project for LinkState {
+    type View<'a> = WireLinkState;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Up => wire::LinkState::Up,
-            Self::Down => wire::LinkState::Down,
-            Self::Dormant => wire::LinkState::Dormant,
-            Self::Unknown => wire::LinkState::Unknown,
+            Self::Up => WireLinkState::Up,
+            Self::Down => WireLinkState::Down,
+            Self::Dormant => WireLinkState::Dormant,
+            Self::Unknown => WireLinkState::Unknown,
         }
     }
 }
 
-impl Project for model::WifiSecurity {
-    type View<'a> = wire::WifiSecurity;
+impl Project for WifiSecurity {
+    type View<'a> = WireWifiSecurity;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Open => wire::WifiSecurity::Open,
-            Self::Wep => wire::WifiSecurity::Wep,
-            Self::WpaPsk => wire::WifiSecurity::WpaPsk,
-            Self::Wpa2Psk => wire::WifiSecurity::Wpa2Psk,
-            Self::Wpa3Sae => wire::WifiSecurity::Wpa3Sae,
-            Self::WpaEnterprise => wire::WifiSecurity::WpaEnterprise,
-            Self::Wpa2Enterprise => wire::WifiSecurity::Wpa2Enterprise,
-            Self::Unknown => wire::WifiSecurity::Unknown,
+            Self::Open => WireWifiSecurity::Open,
+            Self::Wep => WireWifiSecurity::Wep,
+            Self::WpaPsk => WireWifiSecurity::WpaPsk,
+            Self::Wpa2Psk => WireWifiSecurity::Wpa2Psk,
+            Self::Wpa3Sae => WireWifiSecurity::Wpa3Sae,
+            Self::WpaEnterprise => WireWifiSecurity::WpaEnterprise,
+            Self::Wpa2Enterprise => WireWifiSecurity::Wpa2Enterprise,
+            Self::Unknown => WireWifiSecurity::Unknown,
         }
     }
 }
 
-impl Project for model::WifiBand {
-    type View<'a> = wire::WifiBand;
+impl Project for WifiBand {
+    type View<'a> = WireWifiBand;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Band2_4Ghz => wire::WifiBand::Band2_4Ghz,
-            Self::Band5Ghz => wire::WifiBand::Band5Ghz,
-            Self::Band6Ghz => wire::WifiBand::Band6Ghz,
-            Self::Unknown => wire::WifiBand::Unknown,
+            Self::Band2_4Ghz => WireWifiBand::Band2_4Ghz,
+            Self::Band5Ghz => WireWifiBand::Band5Ghz,
+            Self::Band6Ghz => WireWifiBand::Band6Ghz,
+            Self::Unknown => WireWifiBand::Unknown,
         }
     }
 }
 
-impl Project for model::WifiMode {
-    type View<'a> = wire::WifiMode;
+impl Project for WifiMode {
+    type View<'a> = WireWifiMode;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Station => wire::WifiMode::Station,
-            Self::Ap => wire::WifiMode::Ap,
-            Self::AdHoc => wire::WifiMode::AdHoc,
-            Self::Unknown => wire::WifiMode::Unknown,
+            Self::Station => WireWifiMode::Station,
+            Self::Ap => WireWifiMode::Ap,
+            Self::AdHoc => WireWifiMode::AdHoc,
+            Self::Unknown => WireWifiMode::Unknown,
         }
     }
 }
 
-impl Project for model::StaApCapability {
-    type View<'a> = wire::StaApCapability;
+impl Project for StaApCapability {
+    type View<'a> = WireStaApCapability;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::SingleCardConcurrent => wire::StaApCapability::SingleCardConcurrent,
-            Self::DualCard => wire::StaApCapability::DualCard,
-            Self::NotSupported => wire::StaApCapability::NotSupported,
-            Self::Unknown => wire::StaApCapability::Unknown,
+            Self::SingleCardConcurrent => WireStaApCapability::SingleCardConcurrent,
+            Self::DualCard => WireStaApCapability::DualCard,
+            Self::NotSupported => WireStaApCapability::NotSupported,
+            Self::Unknown => WireStaApCapability::Unknown,
         }
     }
 }
 
-impl Project for model::ApMode {
-    type View<'a> = wire::ApMode;
+impl Project for ApMode {
+    type View<'a> = WireApMode;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Concurrent => wire::ApMode::Concurrent,
-            Self::DedicatedCard => wire::ApMode::DedicatedCard,
-            Self::Exclusive => wire::ApMode::Exclusive,
-            Self::Unavailable => wire::ApMode::Unavailable,
+            Self::Concurrent => WireApMode::Concurrent,
+            Self::DedicatedCard => WireApMode::DedicatedCard,
+            Self::Exclusive => WireApMode::Exclusive,
+            Self::Unavailable => WireApMode::Unavailable,
         }
     }
 }
 
-impl Project for model::PlatformSupport {
-    type View<'a> = wire::PlatformSupport;
+impl Project for PlatformSupport {
+    type View<'a> = WirePlatformSupport;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Full => wire::PlatformSupport::Full,
-            Self::Partial => wire::PlatformSupport::Partial,
-            Self::ReadOnly => wire::PlatformSupport::ReadOnly,
-            Self::Unavailable => wire::PlatformSupport::Unavailable,
+            Self::Full => WirePlatformSupport::Full,
+            Self::Partial => WirePlatformSupport::Partial,
+            Self::ReadOnly => WirePlatformSupport::ReadOnly,
+            Self::Unavailable => WirePlatformSupport::Unavailable,
         }
     }
 }
 
-impl Project for model::WifiScanStatus {
-    type View<'a> = wire::WifiScanStatus;
+impl Project for WifiScanStatus {
+    type View<'a> = WireWifiScanStatus;
 
     fn project(&self) -> Self::View<'_> {
         match self {
-            Self::Ready => wire::WifiScanStatus::Ready,
-            Self::PermissionRequired => wire::WifiScanStatus::PermissionRequired,
-            Self::PlatformRestricted => wire::WifiScanStatus::PlatformRestricted,
-            Self::UnsupportedContext => wire::WifiScanStatus::UnsupportedContext,
-            Self::Failed => wire::WifiScanStatus::Failed,
+            Self::Ready => WireWifiScanStatus::Ready,
+            Self::PermissionRequired => WireWifiScanStatus::PermissionRequired,
+            Self::PlatformRestricted => WireWifiScanStatus::PlatformRestricted,
+            Self::UnsupportedContext => WireWifiScanStatus::UnsupportedContext,
+            Self::Failed => WireWifiScanStatus::Failed,
         }
     }
 }
 
-impl Project for model::Ipv4AddressInfo {
-    type View<'a> = wire::IpAddressView;
+impl Project for Ipv4AddressInfo {
+    type View<'a> = IpAddressView;
 
     fn project(&self) -> Self::View<'_> {
-        wire::IpAddressView {
+        IpAddressView {
             address: self.address,
             prefix_length: self.prefix_length,
         }
     }
 }
 
-impl Project for model::Ipv6AddressInfo {
-    type View<'a> = wire::IpAddressView;
+impl Project for Ipv6AddressInfo {
+    type View<'a> = IpAddressView;
 
     fn project(&self) -> Self::View<'_> {
-        wire::IpAddressView {
+        IpAddressView {
             address: self.address,
             prefix_length: self.prefix_length,
         }
     }
 }
 
-impl Project for model::Ipv4Config {
-    type View<'a> = wire::Ipv4Config<'a, Rows<'a, model::Ipv4AddressInfo>>;
+impl Project for Ipv4Config {
+    type View<'a> = WireIpv4Config<'a, Rows<'a, Ipv4AddressInfo>>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::Ipv4Config {
+        WireIpv4Config {
             addresses: self.addresses.project(),
             gateway: self.gateway,
             dns: self.dns.as_slice(),
@@ -218,11 +239,11 @@ impl Project for model::Ipv4Config {
     }
 }
 
-impl Project for model::Ipv6Config {
-    type View<'a> = wire::Ipv6Config<'a, Rows<'a, model::Ipv6AddressInfo>>;
+impl Project for Ipv6Config {
+    type View<'a> = WireIpv6Config<'a, Rows<'a, Ipv6AddressInfo>>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::Ipv6Config {
+        WireIpv6Config {
             addresses: self.addresses.project(),
             gateway: self.gateway,
             dns: self.dns.as_slice(),
@@ -231,15 +252,15 @@ impl Project for model::Ipv6Config {
     }
 }
 
-impl Project for model::NetworkInterfaceSummary {
-    type View<'a> = wire::NetworkInterfaceSummary<
+impl Project for NetworkInterfaceSummary {
+    type View<'a> = WireNetworkInterfaceSummary<
         'a,
-        <model::Ipv4Config as Project>::View<'a>,
-        <model::Ipv6Config as Project>::View<'a>,
+        <Ipv4Config as Project>::View<'a>,
+        <Ipv6Config as Project>::View<'a>,
     >;
 
     fn project(&self) -> Self::View<'_> {
-        wire::NetworkInterfaceSummary {
+        WireNetworkInterfaceSummary {
             name: &self.name,
             display_name: self.display_name.as_deref(),
             kind: self.kind.project(),
@@ -259,12 +280,11 @@ impl Project for model::NetworkInterfaceSummary {
     }
 }
 
-impl Project for model::NetworkInterfaceDetail {
-    type View<'a> =
-        wire::NetworkInterfaceDetail<'a, <model::NetworkInterfaceSummary as Project>::View<'a>>;
+impl Project for NetworkInterfaceDetail {
+    type View<'a> = WireNetworkInterfaceDetail<'a, <NetworkInterfaceSummary as Project>::View<'a>>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::NetworkInterfaceDetail {
+        WireNetworkInterfaceDetail {
             summary: self.summary.project(),
             nm_connection_uuid: self.nm_connection_uuid.as_deref(),
             mtu: self.mtu,
@@ -278,11 +298,11 @@ impl Project for model::NetworkInterfaceDetail {
     }
 }
 
-impl Project for model::WifiAccessPoint {
-    type View<'a> = wire::WifiAccessPoint<'a>;
+impl Project for WifiAccessPoint {
+    type View<'a> = WireWifiAccessPoint<'a>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::WifiAccessPoint {
+        WireWifiAccessPoint {
             ssid: &self.ssid,
             bssid: &self.bssid,
             security: self.security.project(),
@@ -297,11 +317,11 @@ impl Project for model::WifiAccessPoint {
     }
 }
 
-impl Project for model::WifiScanResult {
-    type View<'a> = wire::WifiScanResult<'a, Rows<'a, model::WifiAccessPoint>>;
+impl Project for WifiScanResult {
+    type View<'a> = WireWifiScanResult<'a, Rows<'a, WifiAccessPoint>>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::WifiScanResult {
+        WireWifiScanResult {
             access_points: self.access_points.project(),
             status: self.status.project(),
             message: self.message.as_deref(),
@@ -309,11 +329,11 @@ impl Project for model::WifiScanResult {
     }
 }
 
-impl Project for model::WifiStaStatus {
-    type View<'a> = wire::WifiStaStatus<'a>;
+impl Project for WifiStaStatus {
+    type View<'a> = WireWifiStaStatus<'a>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::WifiStaStatus {
+        WireWifiStaStatus {
             connected: self.connected,
             interface_name: self.interface_name.as_deref(),
             ssid: self.ssid.as_deref(),
@@ -333,11 +353,11 @@ impl Project for model::WifiStaStatus {
     }
 }
 
-impl Project for model::SavedWifiConnection {
-    type View<'a> = wire::SavedWifiConnection<'a>;
+impl Project for SavedWifiConnection {
+    type View<'a> = WireSavedWifiConnection<'a>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::SavedWifiConnection {
+        WireSavedWifiConnection {
             uuid: &self.uuid,
             ssid: &self.ssid,
             is_active: self.is_active,
@@ -349,11 +369,11 @@ impl Project for model::SavedWifiConnection {
     }
 }
 
-impl Project for model::WifiConnectPreflight {
-    type View<'a> = wire::WifiConnectPreflight<'a>;
+impl Project for WifiConnectPreflight {
+    type View<'a> = WireWifiConnectPreflight<'a>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::WifiConnectPreflight {
+        WireWifiConnectPreflight {
             ssid: &self.ssid,
             ap_will_stop: self.ap_will_stop,
             connection_will_be_lost: self.connection_will_be_lost,
@@ -363,11 +383,11 @@ impl Project for model::WifiConnectPreflight {
     }
 }
 
-impl Project for model::ApStatus {
-    type View<'a> = wire::ApStatus<'a>;
+impl Project for ApStatus {
+    type View<'a> = WireApStatus<'a>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::ApStatus {
+        WireApStatus {
             active: self.active,
             interface_name: self.interface_name.as_deref(),
             ssid: self.ssid.as_deref(),
@@ -385,11 +405,11 @@ impl Project for model::ApStatus {
     }
 }
 
-impl Project for model::NetworkCapabilities {
-    type View<'a> = wire::NetworkCapabilities<'a, Rows<'a, model::WirelessInterfaceCapability>>;
+impl Project for NetworkCapabilities {
+    type View<'a> = WireNetworkCapabilities<'a, Rows<'a, WirelessInterfaceCapability>>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::NetworkCapabilities {
+        WireNetworkCapabilities {
             platform: self.platform.project(),
             os: &self.os,
             arch: &self.arch,
@@ -406,11 +426,11 @@ impl Project for model::NetworkCapabilities {
     }
 }
 
-impl Project for model::WirelessInterfaceCapability {
-    type View<'a> = wire::WirelessInterfaceCapability<'a, Rows<'a, model::WifiBand>>;
+impl Project for WirelessInterfaceCapability {
+    type View<'a> = WireWirelessInterfaceCapability<'a, Rows<'a, WifiBand>>;
 
     fn project(&self) -> Self::View<'_> {
-        wire::WirelessInterfaceCapability {
+        WireWirelessInterfaceCapability {
             name: &self.name,
             phy: &self.phy,
             supported_modes: self.supported_modes.as_slice(),
@@ -421,14 +441,14 @@ impl Project for model::WirelessInterfaceCapability {
     }
 }
 
-impl Project for model::WiredStatus {
-    type View<'a> = wire::WiredStatus<
-        <model::NetworkInterfaceSummary as Project>::View<'a>,
-        Rows<'a, model::NetworkInterfaceSummary>,
+impl Project for WiredStatus {
+    type View<'a> = WireWiredStatus<
+        <NetworkInterfaceSummary as Project>::View<'a>,
+        Rows<'a, NetworkInterfaceSummary>,
     >;
 
     fn project(&self) -> Self::View<'_> {
-        wire::WiredStatus {
+        WireWiredStatus {
             available: self.available,
             interface: self.interface.as_ref().map(Project::project),
             all_interfaces: self.all_interfaces.project(),
@@ -436,26 +456,26 @@ impl Project for model::WiredStatus {
     }
 }
 
-impl Project for model::IpConfig {
-    type View<'a> = wire::IpConfigView<'a>;
+impl Project for IpConfig {
+    type View<'a> = IpConfigView<'a>;
 
     fn project(&self) -> Self::View<'_> {
         match self {
             Self::Dhcp {
                 dns,
                 search_domains,
-            } => wire::IpConfigView::Dhcp {
+            } => IpConfigView::Dhcp {
                 dns: dns.as_deref(),
                 search_domains: search_domains.as_deref(),
             },
-            Self::Static { config } => wire::IpConfigView::Static(wire::StaticIpView {
+            Self::Static { config } => IpConfigView::Static(StaticIpView {
                 ip_address: config.ip_address,
                 prefix_length: config.prefix_length,
                 gateway: config.gateway,
                 dns: config.dns.as_deref(),
                 search_domains: config.search_domains.as_deref(),
             }),
-            Self::Disabled => wire::IpConfigView::Disabled,
+            Self::Disabled => IpConfigView::Disabled,
         }
     }
 }

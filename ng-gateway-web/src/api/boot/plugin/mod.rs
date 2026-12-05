@@ -1,10 +1,14 @@
+use serde_json::Value;
+use uuid::Uuid;
+use web::{Data, ServiceConfig};
 pub(super) mod receiver;
 
 use crate::{
+    api::boot::native_upload,
     extractors::{query::page_window, ValidatedPath, ValidatedQuery},
     ingress::RequestArrival,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_multipart::Multipart;
@@ -19,6 +23,7 @@ use ng_gateway_domain::{
     enums::common::{EntityType, Operation, SourceType},
     error::{rbac::RBACError, storage::StorageError, StorageResult},
     lifecycle::ApplicationReadiness,
+    ports::artifact_publication::PublicationOutcome,
     ports::{
         plugin_read::{PluginArtifactReader, PluginRead, PluginReader, PluginRows},
         plugin_registration::PluginRegistrationStore,
@@ -29,8 +34,10 @@ use ng_gateway_domain::{
     PermChecker,
 };
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
-use std::{path::PathBuf, sync::Arc};
-use tokio::fs::File;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tracing::{info, instrument};
 
 pub(super) const ROUTER_PREFIX: &str = "/plugin";
@@ -72,7 +79,7 @@ impl PluginCatalog {
         self.artifacts.artifact(id).await
     }
 
-    async fn metadata(&self, id: i32) -> StorageResult<Option<serde_json::Value>> {
+    async fn metadata(&self, id: i32) -> StorageResult<Option<Value>> {
         self.require_ready()?;
         self.artifacts.metadata(id).await
     }
@@ -122,20 +129,14 @@ impl PluginCatalog {
 /// - GET `/detail/{id}`: Retrieve northward plugin details by ID
 /// - GET `/metadata/{id}`: Retrieve northward plugin metadata by ID
 /// - GET `/referenced/{id}`: Check if plugin is referenced by any app
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route("/install", web::post().to(install))
         .route("/probe", web::post().to(probe))
-        .route(
-            "/list",
-            web::get().to(crate::response::handler::RetainedHandler(list)),
-        )
-        .route(
-            "/page",
-            web::get().to(crate::response::handler::RetainedHandler(page)),
-        )
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
         .route(
             "/detail/{id}",
-            web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
+            web::get().to(handler::RetainedHandler(get_by_id)),
         )
         .route("/metadata/{id}", web::get().to(get_metadata_by_id))
         .route("/referenced/{id}", web::get().to(is_referenced))
@@ -226,7 +227,7 @@ pub(crate) async fn init_rbac_rules(
 /// Receive the complete plugin list in its original request domain.
 pub async fn list(
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<PluginInfo>>>>> {
     let input = arrival.fixed(())?;
     Ok(state
@@ -238,7 +239,7 @@ pub async fn list(
 /// Receive a page after the native query surface has admitted its actual input text.
 pub async fn page(
     params: ValidatedQuery<PluginPageRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<PluginPageView>>> {
     let input = params.into_inner();
     let receiving = input.context();
@@ -279,7 +280,7 @@ fn page_query(params: PluginPageRequest, receiving: &DataLease) -> WebResult<Plu
 pub async fn get_by_id(
     req: ValidatedPath<PathId>,
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<PluginInfo>>>> {
     let input = arrival.fixed(())?;
     Ok(state
@@ -292,87 +293,99 @@ pub async fn get_by_id(
 /// An incompatible platform or plugin identity returns HTTP 422 before registration.
 pub async fn install(
     mut multipart: Multipart,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<WebResponse<bool>> {
     // Save upload to target directory as temporary file
-    let (temp_file, upload_permit) = super::native_upload::receive(
+    let (temp_file, upload_permit) = native_upload::receive(
         &mut multipart,
         &arrival,
         &state,
         PluginKind::Northward,
-        Some(PathBuf::from(PLUGIN_DIR).join(CUSTOM_DIR)),
+        Some(state.paths.resolve(PLUGIN_DIR).join(CUSTOM_DIR)),
     )
     .await?;
-    let temp_path = temp_file.path().to_path_buf();
+    let input = arrival.fixed(())?;
+    let result = arrival
+        .run_input(input, move |(), _| async move {
+            let temp_path = temp_file.path().to_path_buf();
 
-    // Probe library
-    let probe = state
-        .plugin_commands
-        .probe_plugin(temp_path.as_path())
-        .await?;
+            // Probe library
+            let probe = state
+                .plugin_commands
+                .probe_plugin(temp_path.as_path())
+                .await?;
 
-    // Generate final filename based on UUID
-    let ext = temp_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("dylib");
-    let final_filename = format!("{}.{}", uuid::Uuid::new_v4(), ext);
-    let final_path = PathBuf::from(PLUGIN_DIR)
-        .join(CUSTOM_DIR)
-        .join(&final_filename);
+            // Generate final filename based on UUID
+            let ext = temp_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("dylib");
+            let final_filename = format!("{}.{}", Uuid::new_v4(), ext);
+            let installed_path = PathBuf::from(PLUGIN_DIR)
+                .join(CUSTOM_DIR)
+                .join(&final_filename);
 
-    let plugin = NewPlugin {
-        name: probe.name,
-        description: probe.description,
-        plugin_type: probe.plugin_type,
-        source: SourceType::Custom,
-        version: probe.version,
-        boot_contract: probe.boot_contract,
-        sdk_version: probe.sdk_version,
-        os_type: probe.os_type.into(),
-        os_arch: probe.os_arch.into(),
-        size: probe.size,
-        path: final_path.to_string_lossy().to_string(),
-        checksum: probe.checksum,
-        metadata: serde_json::to_value(&probe.metadata)
-            .map_err(|e| WebError::InternalError(e.to_string()))?,
-    };
-    if state
-        .plugins
-        .registrations()?
-        .has_version(&plugin.plugin_type, &plugin.version)
-        .await?
-    {
-        return Err(WebError::BadRequest(
-            "duplicate entity for plugin type and version".to_string(),
-        ));
-    }
-
-    let published = temp_file.persist(&final_path).map_err(|error| {
-        WebError::InternalError(format!(
-            "Failed to publish plugin artifact: {}",
-            error.error
-        ))
-    })?;
-    published.sync_all()?;
-    let parent = final_path
-        .parent()
-        .ok_or_else(|| WebError::InternalError("Plugin artifact has no parent".into()))?;
-    File::open(parent).await?.sync_all().await?;
-    let id = state.plugins.registrations()?.register(plugin).await?;
-    state
-        .plugin_commands
-        .install_plugin(id, &final_path)
-        .await?;
-    drop(upload_permit);
-    Ok(WebResponse::ok(true))
+            let final_path = state.paths.resolve(&installed_path);
+            let registered_path = installed_path.to_str().ok_or_else(|| {
+                WebError::InternalError("Native artifact path must be UTF-8".into())
+            })?;
+            let plugin = NewPlugin {
+                name: probe.name,
+                description: probe.description,
+                plugin_type: probe.plugin_type,
+                source: SourceType::Custom,
+                version: probe.version,
+                boot_contract: probe.boot_contract,
+                sdk_version: probe.sdk_version,
+                os_type: probe.os_type.into(),
+                os_arch: probe.os_arch.into(),
+                size: probe.size,
+                path: registered_path.to_owned(),
+                checksum: probe.checksum,
+                metadata: serde_json::to_value(&probe.metadata)
+                    .map_err(|e| WebError::InternalError(e.to_string()))?,
+            };
+            let registrations = state.plugins.registrations()?;
+            if registrations
+                .has_version(&plugin.plugin_type, &plugin.version)
+                .await?
+            {
+                return Err(WebError::Conflict(
+                    "duplicate entity for plugin type and version".into(),
+                ));
+            }
+            let checksum = plugin.checksum.clone();
+            let marker =
+                native_upload::publish(temp_file, &final_path, &checksum, registrations).await?;
+            let id = match registrations.register(plugin).await {
+                Ok(id) => {
+                    marker.resolve(PublicationOutcome::Registered).await?;
+                    id
+                }
+                Err(error) => {
+                    native_upload::registration_failure(marker, error, || {
+                        registrations.registered_artifact(registered_path, &checksum)
+                    })
+                    .await?
+                }
+            };
+            state
+                .plugin_commands
+                .install_plugin(id, &final_path)
+                .await?;
+            drop(upload_permit);
+            Ok(WebResponse::ok(true))
+        })
+        .await;
+    result.into_parts().value
 }
 
 /// Uninstall a northward plugin
 pub async fn uninstall(
     req: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
+    arrival: RequestArrival,
 ) -> WebResult<WebResponse<bool>> {
     let existing_plugin = state
         .plugins
@@ -387,28 +400,29 @@ pub async fn uninstall(
         ));
     }
 
-    let path = PathBuf::from(existing_plugin.path);
-    match state
-        .plugin_commands
-        .uninstall_plugin(req.id, path.as_path())
-        .await
-    {
-        Ok(_) => {
-            state.plugins.registrations()?.remove(req.id).await?;
+    let input = arrival.fixed(req.id)?;
+    arrival
+        .run_input(input, move |id, _| async move {
+            let path = state.plugins.registrations()?.remove(id).await?;
+            state
+                .plugin_commands
+                .uninstall_plugin(id, Path::new(&path))
+                .await?;
             Ok(WebResponse::ok(true))
-        }
-        Err(e) => Err(WebError::from(e)),
-    }
+        })
+        .await
+        .into_parts()
+        .value
 }
 
 /// Probe a northward plugin
 pub async fn probe(
     mut multipart: Multipart,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<WebResponse<NorthwardProbeInfo>> {
     // Save to system temp directory
-    let (temp_file, upload_permit) = super::native_upload::receive(
+    let (temp_file, upload_permit) = native_upload::receive(
         &mut multipart,
         &arrival,
         &state,
@@ -426,7 +440,7 @@ pub async fn probe(
 /// Check if plugin is referenced by any app
 pub async fn is_referenced(
     req: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<bool>> {
     Ok(WebResponse::ok(
         state.app_reads.references_plugin(req.id).await?,
@@ -436,8 +450,8 @@ pub async fn is_referenced(
 /// Get UI metadata (schema) for a given plugin
 pub async fn get_metadata_by_id(
     req: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
-) -> WebResult<WebResponse<serde_json::Value>> {
+    state: Data<ManagementServices>,
+) -> WebResult<WebResponse<Value>> {
     let metadata = state
         .plugins
         .metadata(req.id)

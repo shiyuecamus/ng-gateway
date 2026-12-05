@@ -73,9 +73,10 @@ impl BinaryArch {
 #[cfg(test)]
 mod tests {
     use super::{BinaryArch, BinaryOsType};
+    use serde_json::Error;
 
     #[test]
-    fn target_wire_values() -> Result<(), serde_json::Error> {
+    fn target_wire_values() -> Result<(), Error> {
         for (wire, target) in [
             BinaryOsType::Windows,
             BinaryOsType::Linux,

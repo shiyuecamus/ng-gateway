@@ -99,9 +99,12 @@ export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/aarch
 # 构建后端 + drivers/plugins（开发期建议跳过 UI build）
 cargo xtask build --profile debug --without-ui
 
-# 运行（默认配置文件为 gateway.toml）
-cohort="$(cargo xtask cohort-dir --profile debug)" &&
-  "$cohort/ng-gateway-bin" --config ./gateway.toml
+# 仅首次在选定运行目录初始化空库。
+cohort="$(cargo xtask cohort-dir --profile debug)"
+"$cohort/ng-gateway-bin" --init-empty --config ./gateway.toml
+
+# 启动或重新启动已安装的网关。
+"$cohort/ng-gateway-bin" --config ./gateway.toml
 ```
 
 启动 Web UI（开发期推荐 dev server + HMR）：

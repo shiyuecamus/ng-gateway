@@ -4,15 +4,16 @@ use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::ffi::{
     abi::{
-        NgFactoryBootstrap, NgFactoryResult, NG_STATUS_INVALID_BUFFER, NG_STATUS_NATIVE_IO,
-        NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+        NgByteSlice, NgFactoryBootstrap, NgFactoryResult, NG_STATUS_INVALID_BUFFER,
+        NG_STATUS_NATIVE_IO, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
     },
     factory,
     runtime::LibraryRuntime,
 };
 use std::{
     cell::Cell,
-    io, ptr,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -40,7 +41,7 @@ fn output() -> NgFactoryResult {
 }
 
 #[test]
-fn factory_refuses_then_releases() -> io::Result<()> {
+fn factory_refuses_then_releases() -> StdResult<()> {
     let original = ByteBudget::try_new(16 * 1024)?;
     let root = original.used_bytes();
     let provider = HostBudgetProvider::new(&original)?;
@@ -62,13 +63,19 @@ fn factory_refuses_then_releases() -> io::Result<()> {
         unsafe { factory::create(&runtime, boot, output, "factory-ownership", make) }
     };
     let boot = |provider: &HostBudgetProvider, worker_threads, flags| NgFactoryBootstrap {
+        installation_root: NgByteSlice {
+            data: b"/".as_ptr(),
+            len: 1,
+        },
         budget: provider.callbacks(),
         worker_threads,
+        max_blocking_threads: 1,
+        reserved: 0,
         flags,
     };
     let pressure = original
         .reserve(original.limit() - baseline)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
     assert_eq!(
         invoke(boot(&provider, 1, 0), &mut result),
         NG_STATUS_RESOURCE_LIMIT
@@ -82,6 +89,14 @@ fn factory_refuses_then_releases() -> io::Result<()> {
     assert_eq!(original.used_bytes(), original.limit());
     drop(pressure);
 
+    let mut relative = boot(&provider, 1, 0);
+    relative.installation_root = NgByteSlice {
+        data: b"local".as_ptr(),
+        len: 5,
+    };
+    assert_eq!(invoke(relative, &mut result), NG_STATUS_INVALID_BUFFER);
+    assert!(result.handle.is_null());
+    assert_eq!(original.used_bytes(), baseline);
     assert_eq!(invoke(boot(&provider, 1, 0), &mut result), NG_STATUS_OK);
     let owned = result.handle;
     assert!(!owned.is_null());
@@ -93,6 +108,15 @@ fn factory_refuses_then_releases() -> io::Result<()> {
     );
     assert_eq!(
         invoke(boot(&provider, 2, 0), &mut result),
+        NG_STATUS_INVALID_BUFFER
+    );
+    let mut other_installation = boot(&provider, 1, 0);
+    other_installation.installation_root = NgByteSlice {
+        data: b"/another-installation".as_ptr(),
+        len: b"/another-installation".len() as u64,
+    };
+    assert_eq!(
+        invoke(other_installation, &mut result),
         NG_STATUS_INVALID_BUFFER
     );
     assert!(result.handle.is_null());
@@ -111,7 +135,7 @@ fn factory_refuses_then_releases() -> io::Result<()> {
 }
 
 #[test]
-fn factory_preserves_native_errno() -> io::Result<()> {
+fn factory_preserves_native_errno() -> StdResult<()> {
     let original = ByteBudget::try_new(16 * 1024)?;
     let provider = HostBudgetProvider::new(&original)?;
     let baseline = original.used_bytes();
@@ -122,13 +146,19 @@ fn factory_preserves_native_errno() -> io::Result<()> {
         factory::create::<()>(
             &runtime,
             NgFactoryBootstrap {
+                installation_root: NgByteSlice {
+                    data: b"/".as_ptr(),
+                    len: 1,
+                },
+                max_blocking_threads: 1,
+                reserved: 0,
                 budget: provider.callbacks(),
                 worker_threads: 1,
                 flags: 0,
             },
             &mut result,
             "factory-native-error",
-            |_, _| Err(io::Error::from_raw_os_error(5)),
+            |_, _| Err(IoError::from_raw_os_error(5)),
         )
     };
     assert_eq!(code, NG_STATUS_NATIVE_IO);

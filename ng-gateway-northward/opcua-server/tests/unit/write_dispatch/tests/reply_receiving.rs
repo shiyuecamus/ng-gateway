@@ -1,9 +1,13 @@
 //! Pure reply receiving ownership; no control execution or Session is started.
 
 use super::*;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{
+    error::Error as StdError,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    panic::{catch_unwind, AssertUnwindSafe},
+};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn StdError>>;
 
 /// Typed reply status is independent of message text and retains the original storage owner.
 #[test]
@@ -55,7 +59,7 @@ fn received_reply_mapping_and_fixed_failures_keep_receipts_without_control_execu
         let before = original.used_bytes();
         let pressure = original
             .reserve(original.limit() - before)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         assert_eq!(failure.status_code(), expected);
         drop(pressure);
         assert_eq!(original.used_bytes(), before);
@@ -64,7 +68,7 @@ fn received_reply_mapping_and_fixed_failures_keep_receipts_without_control_execu
     let before = original.used_bytes();
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let failure = WriteDispatchFailure::formatted(
         &receiving,
         StatusCode::BadInternalError,
@@ -137,7 +141,7 @@ fn received_reply_mapping_and_fixed_failures_keep_receipts_without_control_execu
         // the same source reply and original domain without running control.
         let pressure = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let refused = dispatcher
             .on_write_point_response(Arc::clone(&data).into())
             .err()

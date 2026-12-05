@@ -19,9 +19,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "policy" / "phase-01"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
 from check import ROOT, digest, require
-from public_release import DIGEST
+from release.public_release import DIGEST
 
 FIXTURES = ROOT / "ng-gateway-xtask/tests/fixtures/policy/AR005/sdk_installation"
 BROKER_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
@@ -122,7 +122,22 @@ def pin_images(archive_path, index, docker):
     return images
 
 
-def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
+def retain_container_output(docker, container, directory, label):
+    """Preserve the owned process output and exit state before removing its container."""
+    try:
+        with (directory / f"{label}.log").open("wb") as output:
+            logs = subprocess.run(docker + ["logs", container], stdout=output, stderr=subprocess.STDOUT,
+                                  timeout=15, check=False)
+        with (directory / f"{label}-state.json").open("wb") as output:
+            state = subprocess.run(docker + ["inspect", "--format", "{{json .State}}", container],
+                                   stdout=output, stderr=subprocess.DEVNULL, timeout=12, check=False)
+        receipt = {"logs_exit_code": logs.returncode, "inspect_exit_code": state.returncode}
+    except (OSError, subprocess.SubprocessError) as error:
+        receipt = {"capture_error": str(error)}
+    (directory / f"{label}-capture.json").write_text(json.dumps(receipt) + "\n")
+
+
+def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version, commit):
     """Observe the actual field write, original SQLite restart and pre-installation restore."""
     catalog = json.loads((modules / f"linux_{arch}/staging.json").read_bytes())
     binaries = {}
@@ -131,11 +146,16 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
         expected = catalog["consumers"][role]
         require(digest(lib) == expected["module_sha256"], f"Linux {arch} {role} module changed")
         fixture = FIXTURES / role
-        require(
-            expected["inputs_sha256"]
-            == {name: digest(fixture / name) for name in ("Cargo.toml", "src/lib.rs")},
-            f"Linux {arch} {role} source changed after the isolated build",
-        )
+        source_names = ("Cargo.toml", "src/lib.rs")
+        if commit:
+            source = {
+                name: hashlib.sha256(subprocess.check_output(
+                    ["git", "--no-replace-objects", "cat-file", "blob", f"{commit}:{(fixture / name).relative_to(ROOT)}"],
+                    cwd=ROOT, timeout=15)).hexdigest() for name in source_names
+            }
+        else:
+            source = {name: digest(fixture / name) for name in source_names}
+        require(expected["inputs_sha256"] == source, f"Linux {arch} {role} source differs from its release")
         binaries[role] = lib
     topic = f"phase01/sdk/{arch}/{uuid4().hex}"
     data = work / f"{arch}-data"
@@ -155,6 +175,14 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
         ).strip()
         == arch
     )
+    current_contract = version == "0.3.0"
+    require(current_contract or version == "0.2.0", "No qualified reference journey exists for this SDK version")
+    if current_contract:
+        subprocess.run(docker + [
+            "run", "--rm", "--network", "none", "--pull", "never", "--platform", f"linux/{arch}",
+            "--mount", f"type=bind,src={data},dst=/app/data", image,
+            "./bin/ng-gateway-bin", "--init-empty", "--config", "/app/gateway.toml",
+        ], check=True, stdout=subprocess.DEVNULL, timeout=90)
     container = subprocess.check_output(
         docker
         + [
@@ -201,7 +229,25 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
         with urlopen(Request(origin + path, data=body, headers=headers, method=method), timeout=16) as result:
             return result.status, result.read()
 
+    def management_fields(fields):
+        if current_contract:
+            return fields
+        historical = {}
+        for key, value in fields.items():
+            old_key = re.sub(r"_([a-z])", lambda match: match[1].upper(), key)
+            if key == "connection_policy":
+                value = management_fields(value)
+            elif key in {"connect_timeout_ms", "read_timeout_ms", "write_timeout_ms"}:
+                value = int(value)
+            historical[old_key] = value
+        return historical
+
     def api(method, path, payload=None, file=None):
+        if payload is not None and (method, path) in {
+            ("POST", "/channel"), ("POST", "/device"), ("POST", "/point"),
+            ("POST", "/northward-sub"), ("POST", "/auth/login"), ("PUT", "/auth/password"),
+        }:
+            payload = management_fields(payload)
         try:
             status, body = connectivity(method, "/api" + path, payload, file)
         except HTTPError as failure:
@@ -217,8 +263,8 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
         except HTTPError as failure:
             with failure:
                 assert (
-                    failure.code == 400
-                    and b"duplicate entity for driver type and version" in failure.read(2048)
+                    failure.code == (409 if current_contract else 400)
+                    and (current_contract or b"duplicate entity for driver type and version" in failure.read(2048))
                 )
             return
         raise ValueError("The already installed driver version was accepted twice")
@@ -234,7 +280,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
 
         def healthy():
             try:
-                with urlopen(target + "/health", timeout=2) as check:
+                with urlopen(target + ("/health/ready" if current_contract else "/health"), timeout=2) as check:
                     return check.status == 200
             except (OSError, URLError):
                 return False
@@ -244,7 +290,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
 
     def login(secret):
         return api(
-            "POST", "/auth/login", {"username": "system_admin", "password": secret, "requestId": str(uuid4())}
+            "POST", "/auth/login", {"username": "system_admin", "password": secret, "request_id": str(uuid4())}
         )["token"]
 
     def sample(expected):
@@ -304,7 +350,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                 ]
                 password = f"Isolated Linux SDK operator {uuid4()}"
                 token = login(bootstrap)
-                api("PUT", "/auth/password", {"oldPassword": bootstrap, "newPassword": password})
+                api("PUT", "/auth/password", {"old_password": bootstrap, "new_password": password})
                 token = login(password)
                 installation = command("sha256sum", "data/ng-gateway.db.identity/installation.json").split()[
                     0
@@ -346,17 +392,17 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                     "/channel",
                     {
                         "name": "linux-sdk-reference",
-                        "driverId": external_driver["id"],
+                        "driver_id": external_driver["id"],
                         "status": 1,
-                        "collectionType": 1,
-                        "reportType": 1,
+                        "collection_type": 1,
+                        "report_type": 1,
                         "period": 500,
-                        "connectionPolicy": {
-                            "connectTimeoutMs": 1000,
-                            "readTimeoutMs": 1000,
-                            "writeTimeoutMs": 1000,
+                        "connection_policy": {
+                            "connect_timeout_ms": "1000",
+                            "read_timeout_ms": "1000",
+                            "write_timeout_ms": "1000",
                         },
-                        "driverConfig": {"endpoint": f"{proxy}:{modbus_port}"},
+                        "driver_config": {"endpoint": f"{proxy}:{modbus_port}"},
                     },
                 )
                 (channel,) = api("GET", "/channel/list")
@@ -366,10 +412,10 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                     "POST",
                     "/device",
                     {
-                        "channelId": channel_id,
-                        "deviceName": "sdk-linux-peer",
-                        "deviceType": "reference",
-                        "driverConfig": {"unit": 1},
+                        "channel_id": channel_id,
+                        "device_name": "sdk-linux-peer",
+                        "device_type": "reference",
+                        "driver_config": {"unit": 1},
                     },
                 )
                 (device,) = api("GET", f"/channel/{channel_id}/sub-devices")
@@ -377,20 +423,20 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                     "POST",
                     "/point",
                     {
-                        "deviceId": device["id"],
+                        "device_id": device["id"],
                         "name": "Staged SDK register",
                         "key": "sdk-linux-register",
                         "type": 1,
-                        "dataType": 4,
-                        "accessMode": 2,
+                        "data_type": 4,
+                        "access_mode": 2,
                         "unit": None,
-                        "minValue": None,
-                        "maxValue": None,
-                        "transformDataType": None,
-                        "transformScale": None,
-                        "transformOffset": None,
-                        "transformNegate": False,
-                        "driverConfig": {"address": 11},
+                        "min_value": None,
+                        "max_value": None,
+                        "transform_data_type": None,
+                        "transform_scale": None,
+                        "transform_offset": None,
+                        "transform_negate": False,
+                        "driver_config": {"address": 11},
                     },
                 )
                 api(
@@ -417,14 +463,14 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                 api(
                     "POST",
                     "/northward-sub",
-                    {"appId": app["id"], "allDevices": True, "deviceIds": None, "priority": 0},
+                    {"app_id": app["id"], "all_devices": True, "device_ids": None, "priority": 0},
                 )
                 api("PUT", "/channel/change-status", {"id": channel_id, "status": 0})
                 first = sample(11)
                 revision = api("GET", f"/channel/detail/{channel_id}")["configuration"]
                 assert (
                     revision["state"] == "active"
-                    and revision["appliedRevision"] == revision["desiredRevision"]
+                    and revision["applied_revision" if current_contract else "appliedRevision"] == revision["desired_revision" if current_contract else "desiredRevision"]
                 )
                 (point,) = api("GET", "/point/list")
                 authority = str(uuid4())
@@ -466,7 +512,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                 control = {
                     "expectedChannelId": channel_id,
                     "expectedDeviceId": device["id"],
-                    "expectedConfigurationRevision": revision["appliedRevision"],
+                    "expectedConfigurationRevision": revision["applied_revision" if current_contract else "appliedRevision"],
                     "pointId": point["id"],
                     "value": 542,
                     "timeoutMs": 8000,
@@ -577,6 +623,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                             stdout=subprocess.DEVNULL,
                             timeout=17,
                         )
+                    retain_container_output(docker, rollback, work, f"{arch}-rollback")
                     subprocess.run(
                         docker + ["rm", rollback], check=True, stdout=subprocess.DEVNULL, timeout=12
                     )
@@ -616,6 +663,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image):
                 stdout=subprocess.DEVNULL,
                 timeout=17,
             )
+        retain_container_output(docker, container, work, f"{arch}-gateway")
         subprocess.run(docker + ["rm", container], check=True, stdout=subprocess.DEVNULL, timeout=12)
 
 
@@ -630,7 +678,7 @@ def anonymous_docker(work):
     return ["docker", "--config", str(credentials), "--host", endpoint]
 
 
-def replay_images(docker, work, peer, broker_image, images, modules):
+def replay_images(docker, work, peer, broker_image, images, modules, *, version, commit=None):
     """Run both isolated hosts against the same independent broker implementation."""
     require(__debug__, "The SDK host replay requires enabled Python assertions")
     require(BROKER_IMAGE.fullmatch(broker_image), "Run the independent broker by image digest")
@@ -658,10 +706,11 @@ def replay_images(docker, work, peer, broker_image, images, modules):
         ).strip()
         require(address.startswith("127.0.0.1:"), "The owned broker must publish on loopback")
         return [
-            replay(docker, work, broker, int(address.rsplit(":", 1)[1]), peer, modules, arch, image)
+            replay(docker, work, broker, int(address.rsplit(":", 1)[1]), peer, modules, arch, image, version, commit)
             for arch, image in sorted(images.items())
         ]
     finally:
+        retain_container_output(docker, broker, work, "mqtt-peer")
         subprocess.run(
             docker + ["stop", "--timeout", "5", broker], check=True, stdout=subprocess.DEVNULL, timeout=12
         )
@@ -669,6 +718,7 @@ def replay_images(docker, work, peer, broker_image, images, modules):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk-version", choices=("0.2.0", "0.3.0"), required=True)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--index", required=True)
     parser.add_argument(
@@ -692,6 +742,7 @@ def main():
                 args.broker_image,
                 images,
                 args.modules.resolve(strict=True),
+                version=args.sdk_version,
             )
         for result in replays:
             print(json.dumps({"scope": "linux_staged_sdk_and_preinstallation_restore", **result}), flush=True)

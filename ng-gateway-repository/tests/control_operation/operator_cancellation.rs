@@ -4,6 +4,7 @@ use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, ControlRegistrationSession, DispatchAuthorization},
     domain::{auth::Claims, control_request::CancelControlRequest},
 };
+use ng_gateway_test_support::sqlite;
 
 async fn operator(
     db: &DatabaseConnection,
@@ -77,7 +78,11 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
     let (principal, witness) = operator(&db).await?;
     let original = operation(
         store
-            .register(&human_request(&principal, "queued")?, &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&human_request(&principal, "queued")?, &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let request = cancellation(&original, "cancel-queued");
@@ -164,7 +169,10 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
     let other = operation(
         store
             .register(
-                &human_request(&principal, "another-target")?,
+                sqlite::control_registration(
+                    &human_request(&principal, "another-target")?,
+                    &receiving,
+                )?,
                 &limits(),
                 &receiving,
             )
@@ -198,7 +206,10 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
         let original = operation(
             store
                 .register(
-                    &human_request(&principal, "selected")?,
+                    sqlite::control_registration(
+                        &human_request(&principal, "selected")?,
+                        &receiving,
+                    )?,
                     &limits(),
                     &receiving,
                 )
@@ -315,12 +326,16 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
         let receiving = fixture.receiving.clone();
         let db = fixture.connection();
         let store = fixture.installed.control_operations();
-        let other = second_installation(&fixture.directory().path().join("control.db")).await?;
+        let other = &fixture.installed;
         let other_store = other.control_operations();
         let (principal, witness) = operator(&db).await?;
         let original = operation(
             store
-                .register(&human_request(&principal, "race")?, &limits(), &receiving)
+                .register(
+                    sqlite::control_registration(&human_request(&principal, "race")?, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
                 .await?,
         );
         store
@@ -376,7 +391,6 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
             current.cancellation.is_some(),
             current.phase_mask & Phase::Operate.bit() != 0
         );
-        other.close().await?;
     }
     Ok(())
 }
@@ -392,7 +406,14 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
         let (principal, witness) = operator(&db).await?;
         let original = operation(
             store
-                .register(&human_request(&principal, "reject")?, &limits(), &receiving)
+                .register(
+                    sqlite::control_registration(
+                        &human_request(&principal, "reject")?,
+                        &receiving,
+                    )?,
+                    &limits(),
+                    &receiving,
+                )
                 .await?,
         );
         match reason {

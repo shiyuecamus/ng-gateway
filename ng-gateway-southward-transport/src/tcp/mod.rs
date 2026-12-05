@@ -7,10 +7,12 @@ use ng_gateway_sdk::{
     southward::transport::{connect_tcp_metered, stream::MeteredStream, SouthwardTransportMeter},
 };
 use std::{
-    error,
-    fmt::{self, Write},
-    io,
+    error::Error as StdError,
+    fmt::{self, Display, Formatter, Result as FmtResult, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs},
+    str as std_str,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, LazyLock,
@@ -21,6 +23,7 @@ use tokio::{
     net::TcpStream,
     runtime::{Handle, PreparedBlockingTask},
     sync::{Mutex, Semaphore},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -139,12 +142,12 @@ enum Kind {
     Cancelled,
     Deadline,
     Resolution(Shared<Lookup>),
-    Connect(io::Error),
+    Connect(IoError),
     Worker,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Error {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         match &self.0 {
             Kind::Invalid(message) => output.write_str(message),
             Kind::Capacity => {
@@ -167,8 +170,8 @@ impl fmt::Display for Error {
     }
 }
 
-impl error::Error for Error {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match &self.0 {
             Kind::Connect(error) => Some(error),
             _ => None,
@@ -203,7 +206,7 @@ struct Diagnostic {
 
 impl Diagnostic {
     /// Copy formatted diagnostics without allocating project-owned variable storage.
-    fn capture(source: impl fmt::Display) -> Self {
+    fn capture(source: impl Display) -> Self {
         let mut value = Self {
             bytes: [0; 256],
             len: 0,
@@ -216,8 +219,8 @@ impl Diagnostic {
     }
 }
 
-impl fmt::Write for Diagnostic {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
+impl Write for Diagnostic {
+    fn write_str(&mut self, text: &str) -> FmtResult {
         let remaining = self.bytes.len() - self.len;
         let mut count = remaining.min(text.len());
         while !text.is_char_boundary(count) {
@@ -230,9 +233,9 @@ impl fmt::Write for Diagnostic {
     }
 }
 
-impl fmt::Display for Diagnostic {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = std::str::from_utf8(&self.bytes[..self.len]).map_err(|_| fmt::Error)?;
+impl Display for Diagnostic {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
+        let text = std_str::from_utf8(&self.bytes[..self.len]).map_err(|_| fmt::Error)?;
         output.write_str(text)?;
         if self.truncated {
             output.write_str(" [truncated]")?;
@@ -271,7 +274,7 @@ struct Lookup {
 
 impl Lookup {
     /// Preserve an error in the same fixed publication layout as successful results.
-    fn failed(error: impl fmt::Display) -> Self {
+    fn failed(error: impl Display) -> Self {
         Self {
             outcome: Outcome::Failed,
             addresses: Addresses {
@@ -288,7 +291,7 @@ impl Lookup {
             return Self::failed("resolver was given a literal endpoint");
         }
         let name = endpoint.name;
-        let host = match std::str::from_utf8(&name.bytes[..usize::from(name.len)]) {
+        let host = match std_str::from_utf8(&name.bytes[..usize::from(name.len)]) {
             Ok(host) => host,
             Err(error) => return Self::failed(error),
         };
@@ -341,7 +344,7 @@ pub struct Connector {
     /// Authoritative transport byte observer for the returned stream.
     meter: Arc<dyn SouthwardTransportMeter>,
     /// One actual handle, including abandoned or completed but unreaped work.
-    lookups: Mutex<Option<TaskSet<io::Result<Shared<Lookup>>>>>,
+    lookups: Mutex<Option<TaskSet<StdResult<Shared<Lookup>>>>>,
     /// Native execution permission outlives cancellation of the caller.
     limiter: Arc<Semaphore>,
     /// Shutdown permanently closes endpoint admission.
@@ -428,8 +431,8 @@ impl Connector {
                     prepared.initialize(resolve(endpoint))
                 };
                 let credit = budget
-                    .reserve(std::mem::size_of_val(&work))
-                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                    .reserve(mem::size_of_val(&work))
+                    .ok_or(StdErrorKind::OutOfMemory)?;
                 let task = PreparedBlockingTask::new(&Handle::current(), move || {
                     let _credit = credit;
                     work()
@@ -444,7 +447,7 @@ impl Connector {
             biased;
             _ = self.stopped.cancelled() => return Err(Error(Kind::Cancelled)),
             _ = cancel.cancelled() => return Err(Error(Kind::Cancelled)),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(Error(Kind::Deadline)),
+            _ = time::sleep_until(deadline.into()) => return Err(Error(Kind::Deadline)),
             result = tasks.join_next() => result,
         };
         self.check(deadline, cancel)?;
@@ -506,7 +509,7 @@ impl Connector {
                 biased;
                 _ = self.stopped.cancelled() => return Err(Error(Kind::Cancelled)),
                 _ = cancel.cancelled() => return Err(Error(Kind::Cancelled)),
-                _ = tokio::time::sleep_until(deadline.into()) => return Err(Error(Kind::Deadline)),
+                _ = time::sleep_until(deadline.into()) => return Err(Error(Kind::Deadline)),
                 result = connect_tcp_metered(address, Arc::clone(&self.meter)) => result,
             };
             match result {
@@ -520,7 +523,7 @@ impl Connector {
             }
         }
         Err(Error(Kind::Connect(
-            first_error.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()),
+            first_error.unwrap_or_else(|| StdErrorKind::AddrNotAvailable.into()),
         )))
     }
 

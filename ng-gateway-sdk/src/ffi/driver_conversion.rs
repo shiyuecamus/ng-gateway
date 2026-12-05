@@ -16,13 +16,15 @@ use crate::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
     error::{DriverError, DriverResult},
+    ffi::owned::Prepared,
     southward::DriverFactory,
 };
+use serde_json::Error as JsonError;
 
 use serde::de::DeserializeOwned;
 use std::{
     alloc::Layout,
-    fmt,
+    fmt::Display,
     panic::{catch_unwind, AssertUnwindSafe},
     slice,
     sync::atomic::AtomicUsize,
@@ -114,7 +116,7 @@ pub unsafe extern "C" fn convert(
                         }
                     }
                 }
-                let Ok(storage) = owned::Prepared::new(original) else {
+                let Ok(storage) = Prepared::new(original) else {
                     return NG_STATUS_RESOURCE_LIMIT;
                 };
                 let model = DriverModelOwner {
@@ -187,12 +189,12 @@ fn parse<T: DeserializeOwned>(
 }
 
 enum ConversionError {
-    Decode(serde_json::Error),
+    Decode(JsonError),
     Driver(DriverError),
 }
 
 impl ConversionError {
-    fn diagnostic(&self) -> (u32, Option<&dyn fmt::Display>) {
+    fn diagnostic(&self) -> (u32, Option<&dyn Display>) {
         match self {
             Self::Decode(error) => (NG_STATUS_INVALID_BUFFER, Some(error)),
             Self::Driver(DriverError::DataAdmission | DriverError::ResourceExhausted { .. }) => {
@@ -212,7 +214,7 @@ struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn new(original: &ByteBudget, value: &dyn fmt::Display) -> Option<Self> {
+    fn new(original: &ByteBudget, value: &dyn Display) -> Option<Self> {
         let credit = DataLease::from(ByteLease::new(original.clone()));
         let text = credit.format(format_args!("{value}")).ok()?;
         Some(Self {

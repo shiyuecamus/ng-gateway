@@ -2,11 +2,11 @@
 
 use super::{
     authored::FORWARDING_IMPORT,
-    dependency_graph,
     semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use crate::architecture::dependency_graph::Report as DependencyGraphReport;
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -116,9 +116,9 @@ impl Report {
     pub(super) fn read(
         root: &Path,
         workspace: &Workspace,
-        graph: &dependency_graph::Report,
+        graph: &DependencyGraphReport,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(semantic) = Receipt::<Query>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -232,7 +232,7 @@ impl Report {
         Ok(Some(result))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         writeln!(
             output,
             "{RULE}: {} expansions, {} absolute roots, {} unresolved",
@@ -284,7 +284,7 @@ impl Forwarding {
         root: &Path,
         workspace: &Workspace,
         assembly: &Assembly,
-    ) -> Result<bool> {
+    ) -> AnyhowResult<bool> {
         let Some(definition) = &self.definition_source else {
             return Ok(false);
         };

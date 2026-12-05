@@ -9,9 +9,13 @@ use schannel::{cert_context::ValidUses, cert_store::CertStore};
 use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
 #[cfg(not(windows))]
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::io::Error as IoError;
 #[cfg(all(unix, not(target_os = "macos")))]
-use std::{collections::HashSet, fs, os::unix::fs::MetadataExt, path::Path};
-use std::{io, sync::atomic::AtomicBool};
+use std::{
+    collections::HashSet, fs, io::ErrorKind as StdErrorKind, os::unix::fs::MetadataExt, path::Path,
+};
+use std::{io::Result as StdResult, sync::atomic::AtomicBool};
 
 /// Load the platform trust store without consulting process environment overrides.
 pub(super) fn load_platform(
@@ -19,7 +23,7 @@ pub(super) fn load_platform(
     receiving: &DataLease,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Vec<CertificateDer<'static>>> {
+) -> StdResult<Vec<CertificateDer<'static>>> {
     check(cancel, stop)?;
     receiving.grow(
         settings
@@ -42,7 +46,7 @@ struct TrustFiles<'a> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 impl TrustFiles<'_> {
-    fn read_file(&mut self, path: &Path) -> io::Result<()> {
+    fn read_file(&mut self, path: &Path) -> StdResult<()> {
         check(self.cancel, self.stop)?;
         let input = open_material(path)?;
         let metadata = input.metadata()?;
@@ -64,7 +68,7 @@ impl TrustFiles<'_> {
         Ok(())
     }
 
-    fn read_directory(&mut self, dir: &Path) -> io::Result<()> {
+    fn read_directory(&mut self, dir: &Path) -> StdResult<()> {
         check(self.cancel, self.stop)?;
         for entry in fs::read_dir(dir)? {
             check(self.cancel, self.stop)?;
@@ -72,7 +76,7 @@ impl TrustFiles<'_> {
             // OpenSSL CA directories commonly contain rehash links and subdirectories.
             match path.metadata() {
                 Ok(metadata) if metadata.is_file() => self.read_file(&path)?,
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                Err(error) if error.kind() != StdErrorKind::NotFound => return Err(error),
                 _ => (),
             }
         }
@@ -99,7 +103,7 @@ impl<'a> TrustRoots<'a> {
         }
     }
 
-    fn record(&mut self, certificate: CertificateDer<'static>, trusted: bool) -> io::Result<()> {
+    fn record(&mut self, certificate: CertificateDer<'static>, trusted: bool) -> StdResult<()> {
         if self.seen.contains_key(&certificate) {
             return Ok(());
         }
@@ -119,7 +123,7 @@ impl<'a> TrustRoots<'a> {
         Ok(())
     }
 
-    fn into_certificates(self) -> io::Result<Vec<CertificateDer<'static>>> {
+    fn into_certificates(self) -> StdResult<Vec<CertificateDer<'static>>> {
         let mut certificates = Vec::new();
         certificates
             .try_reserve_exact(self.seen.len())
@@ -155,7 +159,7 @@ fn load_system(
     settings: &TransportSettings,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Vec<CertificateDer<'static>>> {
+) -> StdResult<Vec<CertificateDer<'static>>> {
     const BUNDLE_NAMES: &[&str] = &[
         "cert.pem",
         "certs.pem",
@@ -207,16 +211,16 @@ fn load_system(
     settings: &TransportSettings,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Vec<CertificateDer<'static>>> {
+) -> StdResult<Vec<CertificateDer<'static>>> {
     let mut roots = TrustRoots::new(settings);
     for domain in [Domain::User, Domain::Admin, Domain::System] {
         check(cancel, stop)?;
         let settings = TrustSettings::new(domain);
-        for cert in settings.iter().map_err(io::Error::other)? {
+        for cert in settings.iter().map_err(IoError::other)? {
             check(cancel, stop)?;
             let decision = settings
                 .tls_trust_settings_for_certificate(&cert)
-                .map_err(io::Error::other)?;
+                .map_err(IoError::other)?;
             let trusted = matches!(
                 decision,
                 None | Some(
@@ -236,7 +240,7 @@ fn load_system(
     limits: &TransportSettings,
     cancel: &AtomicBool,
     stop: &AtomicBool,
-) -> io::Result<Vec<CertificateDer<'static>>> {
+) -> StdResult<Vec<CertificateDer<'static>>> {
     let store = CertStore::open_current_user("ROOT")?;
     let mut certificates = Vec::new();
     let mut der_bytes = 0usize;

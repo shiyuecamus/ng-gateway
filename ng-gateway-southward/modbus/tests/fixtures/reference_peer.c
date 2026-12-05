@@ -27,13 +27,15 @@ int main(int argc, char **argv) {
     int listener = -1;
     if (serial) {
         if (modbus_connect(ctx) < 0) { perror("rtu connect"); return 5; }
-        printf("{\"mode\":\"rtu\",\"library\":\"%s\",\"ready\":true}\n", LIBMODBUS_VERSION_STRING);
+        printf("{\"fixture\":\"modbus-driver-reference\",\"mode\":\"rtu\",\"library\":\"%s\",\"ready\":true}\n",
+               LIBMODBUS_VERSION_STRING);
     } else {
         listener = modbus_tcp_listen(ctx, 1);
         if (listener < 0) return 6;
         struct sockaddr_in address; socklen_t length = sizeof address;
         if (getsockname(listener, (struct sockaddr *)&address, &length) < 0) return 7;
-        printf("{\"mode\":\"tcp\",\"library\":\"%s\",\"port\":%u}\n", LIBMODBUS_VERSION_STRING, ntohs(address.sin_port));
+        printf("{\"fixture\":\"modbus-driver-reference\",\"mode\":\"tcp\",\"library\":\"%s\",\"port\":%u}\n",
+               LIBMODBUS_VERSION_STRING, ntohs(address.sin_port));
     }
     fflush(stdout);
     unsigned reads = 0, writes = 0;

@@ -1,5 +1,6 @@
 //! Submit a native CPU job to the original host and claim its result in the issuing image.
 
+use tokio::time;
 pub mod job;
 
 use super::{
@@ -21,6 +22,7 @@ use crate::{
     allocation::Shared,
     engineering::{Artifact, Compilation, CompilationOutput},
     error::{DriverError, DriverResult},
+    ffi::owned::Prepared,
 };
 
 use bytes::Bytes;
@@ -140,7 +142,7 @@ impl NativeEngineeringCompiler {
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             response = request.object() => response.map_err(compile_error)?,
         };
         check(deadline, &cancel)?;
@@ -178,8 +180,8 @@ pub fn offer(result: Arc<CompilationOutput>, original: &ByteBudget) -> Result<Re
     if result.value::<ForeignArtifact>().is_none() {
         return Err(NG_STATUS_INVALID_BUFFER);
     }
-    let storage = owned::Prepared::<Arc<CompilationOutput>>::new(original)
-        .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+    let storage =
+        Prepared::<Arc<CompilationOutput>>::new(original).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
     Ok(Reply::offered(OfferedObject::compilation(storage, result)))
 }
 

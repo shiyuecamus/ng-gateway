@@ -7,7 +7,7 @@ use ng_gateway_test_support::sqlite_rows::SqliteInteger;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
     FromQueryResult, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
-    Statement, Value as SqlValue,
+    Select, Statement, Value as SqlValue,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -89,7 +89,7 @@ pub(super) async fn role_detail(
         .await?.ok_or("baseline role absent")?;
     Ok(OriginalRoleInfo::from_query_result(&row, ""))
 }
-fn users() -> sea_orm::Select<User> {
+fn users() -> Select<User> {
     User::find().select_only().columns([
         UserColumn::Id,
         UserColumn::Username,

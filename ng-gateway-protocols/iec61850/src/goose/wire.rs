@@ -1,10 +1,10 @@
 //! Bounded ordinary BER GOOSE carried in an Ethernet capture, without I/O.
 
 use crate::{
-    asn1::{children, context, string_octets, DecodeBudget},
+    asn1::{children, context, retention::Budget, string_octets, DecodeBudget},
     ber::{Class, Element, Tag},
     error::ProtocolError,
-    mms::data::{self, Data},
+    mms::data::{self, Data, Limits as DataLimits},
 };
 use std::{borrow::Cow, mem::size_of, str};
 
@@ -90,10 +90,7 @@ pub struct Frame<'a> {
 impl Frame<'_> {
     /// Transfer complete Ethernet/PDU evidence into a bounded owner before capture reuse.
     /// The owning receiver separately fences source identity, epoch and host receipts.
-    pub fn retain(
-        self,
-        budget: &mut crate::asn1::retention::Budget,
-    ) -> Result<Frame<'static>, ProtocolError> {
+    pub fn retain(self, budget: &mut Budget) -> Result<Frame<'static>, ProtocolError> {
         budget.allocation(size_of::<Frame<'static>>())?;
         let mut members = budget.vector::<Data<'static>>(self.pdu.members.len())?;
         for member in self.pdu.members {
@@ -129,7 +126,7 @@ pub struct Limits {
     /// Maximum ordered data-set slot count.
     pub max_members: usize,
     /// Recursive Data policy under the same decode budget.
-    pub data: data::Limits,
+    pub data: DataLimits,
 }
 
 impl Default for Limits {
@@ -138,7 +135,7 @@ impl Default for Limits {
             max_frame_bytes: 9216,
             max_reference_bytes: 512,
             max_members: 4096,
-            data: data::Limits::default(),
+            data: DataLimits::default(),
         }
     }
 }

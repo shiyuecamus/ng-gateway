@@ -10,12 +10,14 @@ use ng_gateway_native::{
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    engineering,
     error::NorthwardError,
     ffi::{
         abi::NG_STATUS_RESOURCE_RETIRED, northward_runtime::NativeRuntimeApi,
         point_metadata::NativePointMetadata, runtime_changes::NativeRuntimeChanges,
     },
     northward::runtime_api::{PointChange, ScopeChange},
+    revocation,
     southward::{
         types::{AccessMode, DataPointType, Status},
         RuntimeDelta, RuntimeDevice, RuntimePoint,
@@ -23,7 +25,11 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 use std::{error::Error, num::NonZeroU64, time::Duration};
-use tokio::{runtime::Builder, time::timeout};
+use tokio::{
+    runtime::{Builder, Handle},
+    task,
+    time::timeout,
+};
 
 #[derive(Debug)]
 struct Device(i32);
@@ -97,15 +103,15 @@ impl RuntimePoint for Point {
 
 fn runtime_scope(
     original: &ByteBudget,
-    runtime: &tokio::runtime::Handle,
+    runtime: &Handle,
 ) -> Result<(Arc<NGSouthwardManager>, Arc<SubscriptionRouter>), Box<dyn Error>> {
     let manager = Arc::new(NGSouthwardManager::new(
         Arc::new(DashMap::new()),
         Arc::new(NGMetricsHub::new()?),
         Arc::new(Southward::default()),
-        Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        Arc::new(ng_gateway_sdk::engineering::Unavailable),
-        original.clone(),
+        Arc::new(revocation::Unavailable),
+        Arc::new(engineering::Unavailable),
+        original.clone().into(),
         runtime.clone(),
     )?);
     let router = Arc::new(SubscriptionRouter::new(original.clone()));
@@ -217,7 +223,7 @@ fn native_scope_notices_rescan_lag_and_end() -> Result<(), Box<dyn Error>> {
     let baseline = original.used_bytes();
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
     let installed = Arc::new(CoreNorthwardRuntimeApi::new(
-        manager,
+        Arc::clone(&manager),
         Arc::clone(&router),
         7,
         sdk.clone(),
@@ -269,6 +275,9 @@ fn native_scope_notices_rescan_lag_and_end() -> Result<(), Box<dyn Error>> {
     router.clear();
     drop(sdk);
     assert_eq!(original.used_bytes(), baseline);
+    drop(router);
+    drop(manager);
+    assert_eq!(original.used_bytes(), ByteBudget::control_bytes()?);
     Ok(())
 }
 
@@ -282,7 +291,7 @@ fn native_point_changes_disclose_only_authorized_ids() -> Result<(), Box<dyn Err
     let index = manager.runtime_index();
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
     let installed = Arc::new(CoreNorthwardRuntimeApi::new(
-        manager,
+        Arc::clone(&manager),
         Arc::clone(&router),
         7,
         sdk.clone(),
@@ -348,7 +357,7 @@ fn native_point_changes_disclose_only_authorized_ids() -> Result<(), Box<dyn Err
 
     emit(4, [406, 407, 408])?;
     emit(4, [409, 410, 411])?;
-    runtime.block_on(async { tokio::task::yield_now().await });
+    runtime.block_on(async { task::yield_now().await });
     let coalesced = runtime
         .block_on(async { timeout(Duration::from_secs(2), changes.next()).await })?
         .map_err(lookup_error)?;
@@ -363,5 +372,9 @@ fn native_point_changes_disclose_only_authorized_ids() -> Result<(), Box<dyn Err
     router.clear();
     drop(sdk);
     assert_eq!(original.used_bytes(), baseline);
+    drop(index);
+    drop(router);
+    drop(manager);
+    assert_eq!(original.used_bytes(), ByteBudget::control_bytes()?);
     Ok(())
 }

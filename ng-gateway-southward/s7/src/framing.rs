@@ -2,7 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 use ng_proto_s7::transport::{Boundary, Packet};
-use std::io;
+use std::io::Error as IoError;
 use tokio_util::codec::{Decoder, Encoder};
 
 /// Framing retains one declared bounded packet. Application assembly belongs
@@ -28,20 +28,20 @@ impl Codec {
 
 impl Decoder for Codec {
     type Item = Bytes;
-    type Error = io::Error;
-    fn decode(&mut self, input: &mut BytesMut) -> Result<Option<Bytes>, io::Error> {
-        let bytes = match Boundary::inspect(input, self.maximum_tpdu).map_err(io::Error::other)? {
+    type Error = IoError;
+    fn decode(&mut self, input: &mut BytesMut) -> Result<Option<Bytes>, IoError> {
+        let bytes = match Boundary::inspect(input, self.maximum_tpdu).map_err(IoError::other)? {
             Boundary::More { .. } => return Ok(None),
             Boundary::Complete { bytes } => bytes,
         };
-        Packet::decode(&input[..bytes], self.maximum_tpdu).map_err(io::Error::other)?;
+        Packet::decode(&input[..bytes], self.maximum_tpdu).map_err(IoError::other)?;
         Ok(Some(input.split_to(bytes).freeze()))
     }
 }
 
 impl Encoder<Bytes> for Codec {
-    type Error = io::Error;
-    fn encode(&mut self, packet: Bytes, output: &mut BytesMut) -> Result<(), io::Error> {
+    type Error = IoError;
+    fn encode(&mut self, packet: Bytes, output: &mut BytesMut) -> Result<(), IoError> {
         output.extend_from_slice(&packet);
         Ok(())
     }

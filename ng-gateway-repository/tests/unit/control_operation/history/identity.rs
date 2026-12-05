@@ -2,6 +2,7 @@
 
 use super::{ControlError, SqliteControlOperations};
 use crate::registration_database::{database, limits, operation, request};
+use ng_gateway_test_support::sqlite::control_registration;
 use std::error::Error;
 
 #[tokio::test]
@@ -14,8 +15,14 @@ async fn body_free_recovery_returns_only_the_authenticated_principals_original_i
     let mut original = request("lost-response", "physical-original");
     original.scope = "control".into();
     let registered = operation(
-        SqliteControlOperations::new(db.clone())
-            .register(&original, &limits(), &receiving)
+        fixture
+            .installed
+            .control_operations()
+            .register(
+                control_registration(&original, &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let recovered = SqliteControlOperations::find_by_identity(
@@ -68,5 +75,7 @@ async fn body_free_recovery_returns_only_the_authenticated_principals_original_i
             Err(ControlError::InvalidInput(_))
         ));
     }
+    db.close().await?;
+    fixture.close().await?;
     Ok(())
 }

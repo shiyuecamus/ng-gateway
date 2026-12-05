@@ -13,12 +13,17 @@ use crate::{
             Syntax, Target,
         },
         namespace::coverage::Position,
-        BasicType, DeclaredValue, FunctionalConstraint, LogicalDevice, LogicalNode, MmsScalar,
-        NodeKind, Server, ValueType,
+        BasicType, DataNode, DeclaredValue, FunctionalConstraint, LogicalDevice, LogicalNode,
+        MmsScalar, NodeKind, PathComponent, Server, ValueType,
     },
     mms::data::{AccessResult, Data},
+    nsd::{presence::Fact, set::Budget, ComponentIdentity},
 };
-use std::mem::size_of;
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    mem::size_of,
+    ptr,
+};
 
 /// Null/missing hierarchy evidence is independent of a proven absence of GrRef.
 enum Parent<'model> {
@@ -29,10 +34,7 @@ enum Parent<'model> {
 
 impl<'model> Parent<'model> {
     /// Exact original values never select an active setting group or first duplicate.
-    fn declared(
-        node: &'model LogicalNode,
-        budget: &mut super::set::Budget<'_>,
-    ) -> Result<Self, Error> {
+    fn declared(node: &'model LogicalNode, budget: &mut Budget<'_>) -> Result<Self, Error> {
         let Some(object) = node.object("GrRef") else {
             return Ok(Self::Absent);
         };
@@ -73,10 +75,7 @@ impl<'model> Parent<'model> {
         Self::values(values, budget)
     }
 
-    fn values(
-        values: &'model [DeclaredValue],
-        budget: &mut super::set::Budget<'_>,
-    ) -> Result<Self, Error> {
+    fn values(values: &'model [DeclaredValue], budget: &mut Budget<'_>) -> Result<Self, Error> {
         budget.spend(1 + values.len())?;
         match values {
             [value] if value.setting_group.is_none() && !value.lexical.is_empty() => {
@@ -88,10 +87,7 @@ impl<'model> Parent<'model> {
     }
 
     /// Resolve the actual SP wire projection before borrowing its exact captured read value.
-    fn observed(
-        node: &'model LogicalNode,
-        budget: &mut super::set::Budget<'_>,
-    ) -> Result<Self, Error> {
+    fn observed(node: &'model LogicalNode, budget: &mut Budget<'_>) -> Result<Self, Error> {
         let Some(object) = node.object("GrRef") else {
             return Ok(Self::Absent);
         };
@@ -124,7 +120,7 @@ impl<'model> Parent<'model> {
         let Some(position) = projection
             .child_order
             .iter()
-            .position(|index| std::ptr::eq(&object.children[*index], field))
+            .position(|index| ptr::eq(&object.children[*index], field))
         else {
             return Ok(Self::Unknown);
         };
@@ -152,7 +148,7 @@ impl<'model> Parent<'model> {
         self,
         server: &'model Server,
         origin: ReferenceOrigin,
-        budget: &mut super::set::Budget<'_>,
+        budget: &mut Budget<'_>,
     ) -> Result<Option<&'model LogicalDevice>, Error> {
         let Self::Reference(value) = self else {
             return Ok(None);
@@ -232,7 +228,7 @@ pub struct Object<'query> {
     /// Exact LN instance.
     pub logical_node: &'query str,
     /// Complete original object path and explicit indices.
-    pub path: Box<[crate::engineering::PathComponent]>,
+    pub path: Box<[PathComponent]>,
 }
 
 /// A caller supplies a cited PICS statement; complete model evidence is still assessed internally.
@@ -251,13 +247,13 @@ pub struct Substitution<'query> {
 #[derive(Clone, Copy)]
 pub struct Context<'model, 'query> {
     /// Explicit captured-domain mapping applicability; namespace coordinates never supply it.
-    pub mapping: Option<crate::engineering::mapping::Rules>,
+    pub mapping: Option<MappingRules>,
     /// Complete declared IED server owns relative-instance reference resolution.
-    pub declaration_server: &'model crate::engineering::Server,
+    pub declaration_server: &'model Server,
     /// Same-generation actual server owns absolute LD target and hierarchy evidence.
-    pub observation_server: &'model crate::engineering::Server,
+    pub observation_server: &'model Server,
     /// Same-generation complete observed LD, including its internally compiled directory witness.
-    pub observation: &'model crate::engineering::LogicalDevice,
+    pub observation: &'model LogicalDevice,
     /// Original-backed declarations; empty means unknown, not Unsupported.
     pub substitution: &'query [Substitution<'query>],
 }
@@ -268,16 +264,16 @@ impl Context<'_, '_> {
     pub(super) fn root_logical_device(
         self,
         logical_node: &LogicalNode,
-        budget: &mut super::set::Budget<'_>,
-    ) -> Result<super::presence::Fact, Error> {
+        budget: &mut Budget<'_>,
+    ) -> Result<Fact, Error> {
         budget.spend(1 + logical_node.name.len())?;
         if logical_node.declared_class.as_deref() != Some("LLN0")
             || logical_node.name.as_ref() != "LLN0"
         {
-            return Ok(super::presence::Fact::Unknown);
+            return Ok(Fact::Unknown);
         }
         let Some(mut current) = self.declaration_server.device(&self.observation.domain) else {
-            return Ok(super::presence::Fact::Unknown);
+            return Ok(Fact::Unknown);
         };
         let mut visited = Vec::new();
         loop {
@@ -288,10 +284,7 @@ impl Context<'_, '_> {
                 });
             }
             budget.spend(1 + visited.len())?;
-            if visited
-                .iter()
-                .any(|previous| std::ptr::eq(*previous, current))
-            {
+            if visited.iter().any(|previous| ptr::eq(*previous, current)) {
                 return Err(Error::Reference {
                     offset: 0,
                     reason: "GrRef logical-device hierarchy contains a loop",
@@ -309,10 +302,10 @@ impl Context<'_, '_> {
                 ),
             )?;
             let Some(actual) = self.observation_server.device(&current.domain) else {
-                return Ok(super::presence::Fact::Unknown);
+                return Ok(Fact::Unknown);
             };
             if actual.observed_directory.is_none() {
-                return Ok(super::presence::Fact::Unknown);
+                return Ok(Fact::Unknown);
             }
             budget.spend(
                 2 + (usize::BITS - current.logical_nodes.len().leading_zeros()) as usize
@@ -320,7 +313,7 @@ impl Context<'_, '_> {
             )?;
             let (Some(declared), Some(observed)) = (current.node("LLN0"), actual.node("LLN0"))
             else {
-                return Ok(super::presence::Fact::Unknown);
+                return Ok(Fact::Unknown);
             };
             match (
                 Parent::declared(declared, budget)?,
@@ -328,9 +321,9 @@ impl Context<'_, '_> {
             ) {
                 (Parent::Absent, Parent::Absent) => {
                     return Ok(if visited.len() == 1 {
-                        super::presence::Fact::True
+                        Fact::True
                     } else {
-                        super::presence::Fact::False
+                        Fact::False
                     })
                 }
                 (declared @ Parent::Reference(_), observed @ Parent::Reference(_)) => {
@@ -350,7 +343,7 @@ impl Context<'_, '_> {
                         budget,
                     )?
                     else {
-                        return Ok(super::presence::Fact::Unknown);
+                        return Ok(Fact::Unknown);
                     };
                     budget.spend(1 + declared.domain.len() + observed.domain.len())?;
                     if declared.domain != observed.domain {
@@ -361,7 +354,7 @@ impl Context<'_, '_> {
                     }
                     current = declared;
                 }
-                _ => return Ok(super::presence::Fact::Unknown),
+                _ => return Ok(Fact::Unknown),
             }
         }
     }
@@ -369,8 +362,8 @@ impl Context<'_, '_> {
     /// Every cited scope must resolve in the complete declared device before any predicate is used.
     pub(super) fn validate(
         self,
-        device: &crate::engineering::LogicalDevice,
-        budget: &mut super::set::Budget<'_>,
+        device: &LogicalDevice,
+        budget: &mut Budget<'_>,
     ) -> Result<(), Error> {
         if self.observation.domain != device.domain {
             return Err(Error::Reference {
@@ -397,11 +390,11 @@ impl Context<'_, '_> {
         if !self
             .declaration_server
             .device(&device.domain)
-            .is_some_and(|actual| std::ptr::eq(actual, device))
+            .is_some_and(|actual| ptr::eq(actual, device))
             || !self
                 .observation_server
                 .device(&device.domain)
-                .is_some_and(|actual| std::ptr::eq(actual, self.observation))
+                .is_some_and(|actual| ptr::eq(actual, self.observation))
         {
             return Err(Error::Reference {
                 offset: 0,
@@ -439,13 +432,13 @@ impl Context<'_, '_> {
                     budget.spend(1 + part.name.len() + part.indices.len())?;
                     let next = match selected {
                         None => node.object(&part.name),
-                        Some(parent) => crate::engineering::DataNode::child(parent, &part.name),
+                        Some(parent) => DataNode::child(parent, &part.name),
                     }
                     .ok_or(Error::Reference {
                         offset: 0,
                         reason: "PICS object path is absent from the complete declaration",
                     })?;
-                    if !matches!(next.kind, crate::engineering::NodeKind::DataObject { .. }) {
+                    if !matches!(next.kind, NodeKind::DataObject { .. }) {
                         return Err(Error::Reference {
                             offset: 0,
                             reason:
@@ -532,8 +525,8 @@ impl TryFrom<u8> for ControlModel {
         }
     }
 }
-impl std::fmt::Display for ControlModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ControlModel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str(match self {
             Self::StatusOnly => "status-only",
             Self::DirectNormal => "direct-with-normal-security",
@@ -627,7 +620,7 @@ pub enum Conflict<'original> {
     /// An effective CDC namespace contradicts the selected standardized owner.
     CdcNamespace(Definition<'original>),
     /// Complete observed effective CDC namespace contradicts selected part 7-3.
-    ObservedCdcNamespace(&'original super::ComponentIdentity),
+    ObservedCdcNamespace(&'original ComponentIdentity),
 }
 
 /// Owner closure is one assessed slice, not service/security/runtime certification.
@@ -786,7 +779,7 @@ impl<'original> NamespaceSet<'original> {
                         State::Unknown { .. } => None,
                     };
                     match (actual, expected) {
-                        (Some(actual), Some(expected)) if !std::ptr::eq(actual, expected) => {
+                        (Some(actual), Some(expected)) if !ptr::eq(actual, expected) => {
                             budget.push(&mut conflicts, Conflict::CdcNamespace(definition))?;
                         }
                         (None, _) | (_, None) => unresolved = true,
@@ -809,7 +802,7 @@ impl<'original> NamespaceSet<'original> {
                         .data_classes
                         .identity()
                         .component()
-                        .is_some_and(|expected| std::ptr::eq(value.component, expected))
+                        .is_some_and(|expected| ptr::eq(value.component, expected))
                     {
                         budget.push(
                             &mut conflicts,

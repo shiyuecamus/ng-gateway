@@ -7,9 +7,9 @@ use crate::{
         integer_enum::{
             OsArch as StoredOsArch, OsType as StoredOsType, SourceType as StoredSource,
         },
+        read_snapshot::ReadSnapshot,
     },
 };
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::driver::{DriverInfo, DriverPageQuery},
     enums::common::{OsArch, OsType, SourceType},
@@ -26,12 +26,14 @@ use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
-        Arguments, Either, Executor, Row, Sqlite, Type, TypeInfo, ValueRef,
+        Arguments, Row, Sqlite, Type, TypeInfo, ValueRef,
     },
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
-use std::ops::ControlFlow;
+use serde_json::{Error as JsonError, Value};
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
+use std::{mem, ops::ControlFlow};
 
 pub(super) const COLUMNS: &str = "id,name,description,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata,created_at,updated_at";
 
@@ -43,13 +45,13 @@ impl From<TextError> for DriverReadError {
         }
     }
 }
-fn database(error: sqlx::Error) -> DriverReadError {
+fn database(error: SqlxError) -> DriverReadError {
     StorageError::database(DbErr::Query(RuntimeErr::SqlxError(error.into()))).into()
 }
-fn acquire(error: sqlx::Error) -> DriverReadError {
+fn acquire(error: SqlxError) -> DriverReadError {
     let source = match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     };
     StorageError::database(source).into()
@@ -67,9 +69,9 @@ fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, Drive
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked(column).map_err(database)
@@ -142,7 +144,7 @@ struct DriverFields<'a> {
     /// Original resolved checksum field.
     pub checksum: &'a str,
     /// Native Value already materialized under the receiving Scope.
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
     /// Original nullable creation timestamp.
     pub created_at: Option<DateTimeUtc>,
     /// Original nullable update timestamp.
@@ -154,7 +156,7 @@ impl<'a> DriverPrefix<'a> {
     /// Repository owns the original SQL column diagnostics; Web only copies payloads.
     fn finish(
         self,
-        metadata: Option<serde_json::Value>,
+        metadata: Option<Value>,
         dates: (Option<DateTimeUtc>, Option<DateTimeUtc>),
     ) -> Result<DriverFields<'a>, DriverReadError> {
         fn required<T>(value: Option<T>, column: &str) -> Result<T, DriverReadError> {
@@ -261,12 +263,10 @@ impl<'a> DriverRow<'a> {
         if raw.is_null() {
             return Ok(None);
         }
-        if !<sqlx::types::Json<serde_json::Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
-            return Err(database(sqlx::Error::ColumnDecode {
+        if !<Json<Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
+            return Err(database(SqlxError::ColumnDecode {
                 index: format!("{:?}", "metadata"),
-                source: sqlx::error::mismatched_types::<Sqlite, Option<serde_json::Value>>(
-                    &raw.type_info(),
-                ),
+                source: sqlx_error::mismatched_types::<Sqlite, Option<Value>>(&raw.type_info()),
             }));
         }
         row.try_get_unchecked("metadata")
@@ -274,9 +274,9 @@ impl<'a> DriverRow<'a> {
             .map_err(database)
     }
     /// Attribute the unchanged native Value parser error to its original SQL column.
-    fn metadata_error(error: serde_json::Error) -> StorageError {
+    fn metadata_error(error: JsonError) -> StorageError {
         StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
-            sqlx::Error::ColumnDecode {
+            SqlxError::ColumnDecode {
                 index: format!("{:?}", "metadata"),
                 source: Box::new(error),
             }
@@ -358,36 +358,40 @@ impl DriverSnapshot {
         let page_size = window.page_size();
         Self::sqlite(db)?;
         let filter = Self::filter_sql(&params);
-        let total: i64 = {
-            let mut connection = db
-                .get_sqlite_connection_pool()
-                .acquire()
-                .await
-                .map_err(acquire)?;
-            sqlx::query_with::<Sqlite, _>(
-                sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM driver{filter}")),
-                Self::arguments(&params, receiving.budget())?,
-            )
-            .fetch_one(&mut *connection)
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
             .await
-            .map_err(database)?
-            .try_get(0)
-            .map_err(database)?
-        };
-        let total = u64::try_from(total)
-            .map_err(|_| StorageError::database(DbErr::Type("negative driver count".into())))?;
-        let mut arguments = Self::arguments(&params, receiving.budget())?;
-        arguments
-            .add(i64::from(page_size))
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        arguments
-            .add(window.offset())
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        let sql = format!("SELECT {COLUMNS} FROM driver{filter} ORDER BY id ASC LIMIT ? OFFSET ?");
-        let mut rows = Buffer::default();
-        Self::read_rows(db, receiving.budget(), sql, arguments, &mut rows).await?;
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total: i64 = {
+                sqlx::query_with::<Sqlite, _>(
+                    sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM driver{filter}")),
+                    Self::arguments(&params, receiving.budget())?,
+                )
+                .fetch_one(&mut *snapshot.connection)
+                .await
+                .map_err(database)?
+                .try_get(0)
+                .map_err(database)?
+            };
+            let total = u64::try_from(total)
+                .map_err(|_| StorageError::database(DbErr::Type("negative driver count".into())))?;
+            let mut arguments = Self::arguments(&params, receiving.budget())?;
+            arguments
+                .add(i64::from(page_size))
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            arguments
+                .add(window.offset())
+                .map_err(SqlxError::Encode)
+                .map_err(database)?;
+            let sql =
+                format!("SELECT {COLUMNS} FROM driver{filter} ORDER BY id ASC LIMIT ? OFFSET ?");
+            let rows = Self::select_rows(snapshot, receiving.budget(), sql, arguments).await?;
+            Ok((total, rows))
+        })
+        .await?;
         Ok(Self {
             rows,
             receiving: receiving.clone(),
@@ -436,11 +440,11 @@ impl DriverSnapshot {
             .retain_data(&owner)
             .map_err(|_| DriverReadError::Capacity)?;
         owner
-            .grow(std::mem::size_of::<i32>())
+            .grow(mem::size_of::<i32>())
             .map_err(|_| DriverReadError::Capacity)?;
         arguments
             .add(id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
         let mut rows = Buffer::default();
         Self::read_rows(
@@ -537,7 +541,7 @@ impl DriverSnapshot {
                 }
                 arguments
                     .add(value)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(database)?;
             }
         }
@@ -547,28 +551,12 @@ impl DriverSnapshot {
         {
             arguments
                 .add(number)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(arguments)
     }
-    fn push(
-        rows: &mut Buffer<QueryResult>,
-        original: &ByteBudget,
-        row: QueryResult,
-    ) -> Result<(), DriverReadError> {
-        if rows.len() == rows.capacity() {
-            let next = rows
-                .capacity()
-                .checked_mul(2)
-                .ok_or(DriverReadError::Capacity)?
-                .max(4);
-            rows.try_grow_capacity(original, next)
-                .map_err(|_| DriverReadError::Capacity)?;
-        }
-        rows.try_push_with(|| row)
-            .map_err(|_| DriverReadError::Capacity)
-    }
+
     async fn read_rows(
         db: &DatabaseConnection,
         original: &ByteBudget,
@@ -576,42 +564,34 @@ impl DriverSnapshot {
         arguments: SqliteArguments,
         rows: &mut Buffer<QueryResult>,
     ) -> Result<(), DriverReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        *rows = ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: String,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, DriverReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if let Err(error) = Self::push(rows, original, row.into()) {
-                            first_error = Some(error);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "driver snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(())
+                || DriverReadError::Capacity,
+                database,
+                "driver snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 

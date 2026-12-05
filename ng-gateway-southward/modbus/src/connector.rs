@@ -12,6 +12,7 @@ use super::{
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
+    installation::InstallationRoot,
     southward::{
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
@@ -32,6 +33,7 @@ use tokio_serial::{ClearBuffer, SerialPort};
 /// Modbus connector built from `SouthwardInitContext` (no I/O).
 #[derive(Clone)]
 pub struct ModbusConnector {
+    installation_root: InstallationRoot,
     channel: Arc<ModbusChannel>,
     transport_meter: Arc<dyn SouthwardTransportMeter>,
     tcp: Arc<TcpConnector>,
@@ -88,6 +90,7 @@ impl ModbusConnector {
                         stop_bits: (*stop_bits).into(),
                         parity: (*parity).into(),
                     },
+                    &self.installation_root,
                     Arc::clone(&self.transport_meter),
                 )
                 .map_err(|e| {
@@ -151,6 +154,7 @@ impl Connector for ModbusConnector {
             Arc::clone(&ctx.transport_meter),
         ));
         Ok(Self {
+            installation_root: ctx.installation_root,
             channel,
             transport_meter: ctx.transport_meter,
             tcp,

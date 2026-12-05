@@ -114,7 +114,7 @@ async fn alarm_reads_keep_authority() -> TestResult {
             Method::PUT,
             "/auth/password",
             field(&temporary, "token")?,
-            Some(json!({"oldPassword":INITIAL,"newPassword":CURRENT})),
+            Some(json!({"old_password":INITIAL,"new_password":CURRENT})),
         )
         .await?;
     let login = gateway.login(USERNAME, CURRENT, Uuid::new_v4()).await?;

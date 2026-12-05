@@ -7,7 +7,7 @@ use super::{
 use ng_engineering_iec61850::{nsd_input::NamespaceFacts, Documentary};
 use ng_gateway_domain::{
     domain::{
-        engineering::AssetSource,
+        engineering::{AssetInfo, AssetSource},
         engineering_goose::{
             NamespaceAttributeDeclaration, NamespaceComparisonUnknown, NamespaceControlModel,
             NamespaceControlModelObservation, NamespaceDeclarations, NamespaceDeclaredValue,
@@ -26,9 +26,13 @@ use ng_gateway_domain::{
     error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::{
-    declarations::{Edition, StandardPart},
-    namespaces::{MappingPrimitive, NamespaceBasis, NamespaceRules, PresenceRules},
+use ng_gateway_sdk::{
+    engineering::{
+        declarations::{Edition, StandardPart, SupportDeclaration},
+        namespaces::{MappingPrimitive, NamespaceBasis, NamespaceRules, PresenceRules},
+        AssetDigest, NsdIdentity,
+    },
+    error::DriverError,
 };
 use ng_proto_iec61850::{
     engineering::{
@@ -38,45 +42,54 @@ use ng_proto_iec61850::{
                 Evidence as ObservedEvidence, ReadEvidence, SelectionEvidence,
                 State as ObservedState, TypeEvidence,
             },
-            Attribute, Origin, Resolution,
+            Attribute, Declarations, Limits as EngineeringNamespaceLimits, Origin, Resolution,
+            Selection as NamespaceSelection,
         },
+        type_qualification::Assessment,
         PathComponent, Server,
     },
     error::ProtocolError,
-    mms::data::{BinaryTime, Data, FloatingPoint},
+    mms::{
+        data::{BinaryTime, Data, FloatingPoint},
+        model::Limits as ModelLimits,
+    },
     nsd::{
+        logical_node::{DeviceContext, NamespaceScope as LogicalNodeNamespaceScope},
         namespace::{
             effective::{
-                Origin as NativeEffectiveOrigin, State as NativeEffectiveState,
-                Unknown as NativeEffectiveUnknown,
+                Context as EffectiveContext, Origin as NativeEffectiveOrigin,
+                State as NativeEffectiveState, Unknown as NativeEffectiveUnknown,
             },
             observed::{
                 Comparison as NativeComparison, ComparisonUnknown as NativeComparisonUnknown,
                 Conflict as NativeObservedConflict, Field as NativeField,
                 Reference as NativeReference, Unknown as NativeObservedUnknown,
             },
-            Rules, State as NativeState, Unknown as NativeUnknown, Value as NativeValue,
+            Level, Rules, State as NativeState, Unknown as NativeUnknown, Value as NativeValue,
         },
         presence::{Assessment as PresenceAssessment, RuleSet, Violation as PresenceViolation},
+        profile::{
+            Context, ControlModelEvidence, ControlModelObservation, SubstitutionEvidence, Support,
+        },
         set::{Limits, MappingPrimitive as NativePrimitive, NamespaceSet, ServiceBinding},
-        Role,
+        ComponentIdentity, Document, Error as NsdError, Role,
     },
 };
-use std::mem::size_of;
+use std::{mem::size_of, ptr};
 
 /// The real protocol-to-host enum boundary preserves every established conflict cause.
 struct ConflictEvidence(NativeObservedConflict);
 
 /// Context-free protocol level conversion has one host boundary owner.
-struct LevelEvidence(ng_proto_iec61850::nsd::namespace::Level);
+struct LevelEvidence(Level);
 
 impl From<LevelEvidence> for NamespaceLevel {
     fn from(value: LevelEvidence) -> Self {
         match value.0 {
-            ng_proto_iec61850::nsd::namespace::Level::LogicalDevice => Self::LogicalDevice,
-            ng_proto_iec61850::nsd::namespace::Level::LogicalNode => Self::LogicalNode,
-            ng_proto_iec61850::nsd::namespace::Level::Data => Self::Data,
-            ng_proto_iec61850::nsd::namespace::Level::Cdc => Self::Cdc,
+            Level::LogicalDevice => Self::LogicalDevice,
+            Level::LogicalNode => Self::LogicalNode,
+            Level::Data => Self::Data,
+            Level::Cdc => Self::Cdc,
         }
     }
 }
@@ -210,7 +223,7 @@ impl<'a> Planner<'a> {
             original.info.source.validate()?;
             if !matches!(&original.info.source, AssetSource::Nsd { schema, identity, .. }
             if schema == original.model.format().identifier()
-                && *identity == ng_gateway_sdk::engineering::NsdIdentity::from(
+                && *identity == NsdIdentity::from(
                     NamespaceFacts(original.model.identity())
                 ))
             {
@@ -218,11 +231,7 @@ impl<'a> Planner<'a> {
                     "namespace original identity/provenance mismatch",
                 ));
             }
-            output.charge(
-                size_of::<ng_gateway_domain::domain::engineering::AssetInfo>()
-                    + original.info.imported_by.len()
-                    + 512,
-            )?;
+            output.charge(size_of::<AssetInfo>() + original.info.imported_by.len() + 512)?;
             original_infos
                 .try_reserve(1)
                 .map_err(|_| EngineeringError::Capacity("namespace original output"))?;
@@ -243,7 +252,7 @@ impl<'a> Planner<'a> {
                 .basis
                 .data
                 .len()
-                .saturating_mul(size_of::<&ng_proto_iec61850::nsd::Document>()),
+                .saturating_mul(size_of::<&Document>()),
         )?;
         for digest in &input.basis.data {
             let original = find(*digest)?;
@@ -313,7 +322,7 @@ impl<'a> Planner<'a> {
         let set_result = NamespaceSet::resolve(data, services, limits, &mut || {
             checkpoint().map_err(|error| {
                 termination = Some(protocol_error(error));
-                ng_proto_iec61850::nsd::Error::Cancelled
+                NsdError::Cancelled
             })
         });
         let set = set_result
@@ -340,7 +349,7 @@ impl<'a> Planner<'a> {
                         &mut || {
                             checkpoint().map_err(|error| {
                                 documentary_termination = Some(protocol_error(error));
-                                ng_gateway_sdk::error::DriverError::ValidationError(
+                                DriverError::ValidationError(
                                     "documentary caller authority expired".into(),
                                 )
                             })
@@ -350,9 +359,9 @@ impl<'a> Planner<'a> {
                         documentary_termination
                             .take()
                             .unwrap_or_else(|| match error {
-                                ng_gateway_sdk::error::DriverError::ResourceExhausted {
-                                    ..
-                                } => EngineeringError::Capacity("documentary source conversion"),
+                                DriverError::ResourceExhausted { .. } => {
+                                    EngineeringError::Capacity("documentary source conversion")
+                                }
                                 error => EngineeringError::InvalidInput(error.to_string()),
                             })
                     })?,
@@ -458,21 +467,22 @@ impl<'a> Planner<'a> {
             PresenceRules::Iec71Amendment2020 => RuleSet::Iec71Amendment2020,
         };
         let profile = documentary.as_ref().and_then(|documentary| {
-            input.observation.device(input.domain).map(|observation| {
-                ng_proto_iec61850::nsd::profile::Context {
+            input
+                .observation
+                .device(input.domain)
+                .map(|observation| Context {
                     mapping: documentary.mapping(),
                     declaration_server: input.declaration,
                     observation_server: input.observation,
                     observation,
                     substitution: documentary.substitution(),
-                }
-            })
+                })
         });
         let result = set
             .assess_logical_device(
                 domain,
                 &inputs,
-                ng_proto_iec61850::nsd::logical_node::DeviceContext {
+                DeviceContext {
                     namespace_rules,
                     presence_rules,
                     profile,
@@ -495,7 +505,7 @@ impl<'a> Planner<'a> {
                 &mut || {
                     checkpoint().map_err(|error| {
                         termination = Some(protocol_error(error));
-                        ng_proto_iec61850::nsd::Error::Cancelled
+                        NsdError::Cancelled
                     })
                 },
             )
@@ -507,11 +517,11 @@ impl<'a> Planner<'a> {
                     "joined namespace diagnostic work",
                 ))?;
         output.charge(result.reserved_bytes)?;
-        let types = ng_proto_iec61850::engineering::type_qualification::Assessment::compile(
+        let types = Assessment::compile(
             domain,
             input.observation,
             documentary.as_ref().and_then(Documentary::mapping),
-            ng_proto_iec61850::mms::model::Limits {
+            ModelLimits {
                 max_depth: limits.max_depth,
                 max_array_elements: u32::MAX,
                 max_bytes: output.remaining(),
@@ -652,8 +662,8 @@ impl Projection<'_, '_> {
     /// Return only the exact retained original owning this native component pointer.
     fn original_digest(
         &mut self,
-        component: &ng_proto_iec61850::nsd::ComponentIdentity,
-    ) -> Result<ng_gateway_sdk::engineering::AssetDigest, EngineeringError> {
+        component: &ComponentIdentity,
+    ) -> Result<AssetDigest, EngineeringError> {
         for original in self.originals {
             (self.checkpoint)().map_err(protocol_error)?;
             *self.remaining_work =
@@ -666,7 +676,7 @@ impl Projection<'_, '_> {
                 .model
                 .identity()
                 .component()
-                .is_some_and(|actual| std::ptr::eq(actual, component))
+                .is_some_and(|actual| ptr::eq(actual, component))
             {
                 return Ok(original.info.digest);
             }
@@ -679,17 +689,17 @@ impl Projection<'_, '_> {
     fn observations(
         &mut self,
         path: &[PathComponent],
-        declaration: &ng_proto_iec61850::engineering::namespace::Declarations<'_>,
+        declaration: &Declarations<'_>,
     ) -> Result<NamespaceObservations, EngineeringError> {
         let evidence = self
             .observation
             .namespace_observations(
-                ng_proto_iec61850::engineering::namespace::Selection {
+                NamespaceSelection {
                     domain: self.domain,
                     logical_node: self.logical_node,
                     object: path,
                 },
-                ng_proto_iec61850::engineering::namespace::Limits {
+                EngineeringNamespaceLimits {
                     max_work: *self.remaining_work,
                     max_depth: 64,
                 },
@@ -712,7 +722,7 @@ impl Projection<'_, '_> {
                 &mut || {
                     (self.checkpoint)().map_err(|error| {
                         termination = Some(protocol_error(error));
-                        ng_proto_iec61850::nsd::Error::Cancelled
+                        NsdError::Cancelled
                     })
                 },
             )
@@ -726,7 +736,7 @@ impl Projection<'_, '_> {
             .effective_observed_namespaces(
                 &binding,
                 &evidence,
-                ng_proto_iec61850::nsd::namespace::effective::Context {
+                EffectiveContext {
                     rules: self.applicable_rules,
                     declaration,
                 },
@@ -737,7 +747,7 @@ impl Projection<'_, '_> {
                 &mut || {
                     (self.checkpoint)().map_err(|error| {
                         termination = Some(protocol_error(error));
-                        ng_proto_iec61850::nsd::Error::Cancelled
+                        NsdError::Cancelled
                     })
                 },
             )
@@ -1041,7 +1051,7 @@ impl Projection<'_, '_> {
     /// Compact scope descriptors preserve independent axes and actual concrete prefix identity.
     fn scopes(
         &mut self,
-        values: &[ng_proto_iec61850::nsd::logical_node::NamespaceScope<'_, '_>],
+        values: &[LogicalNodeNamespaceScope<'_, '_>],
     ) -> Result<Vec<NamespaceScope>, EngineeringError> {
         self.output.charge(
             values
@@ -1178,24 +1188,51 @@ impl Projection<'_, '_> {
                 observations,
                 presence,
                 substitution: match scope.substitution {
-                    ng_proto_iec61850::nsd::profile::SubstitutionEvidence::Unknown => NamespaceSubstitution::Unknown,
-                    ng_proto_iec61850::nsd::profile::SubstitutionEvidence::Declared { support, source, observed_sv } => NamespaceSubstitution::Declared {
-                        source: source.into(), observed_sv,
-                        locator: self.output.text(scope.substitution_locator.as_deref().ok_or(EngineeringError::Integrity("PICS source locator missing from declared scope"))?)?,
-                        support: match support { ng_proto_iec61850::nsd::profile::Support::Supported => ng_gateway_sdk::engineering::declarations::SupportDeclaration::Supported, ng_proto_iec61850::nsd::profile::Support::Unsupported => ng_gateway_sdk::engineering::declarations::SupportDeclaration::Unsupported },
+                    SubstitutionEvidence::Unknown => NamespaceSubstitution::Unknown,
+                    SubstitutionEvidence::Declared {
+                        support,
+                        source,
+                        observed_sv,
+                    } => NamespaceSubstitution::Declared {
+                        source: source.into(),
+                        observed_sv,
+                        locator: self
+                            .output
+                            .text(scope.substitution_locator.as_deref().ok_or(
+                                EngineeringError::Integrity(
+                                    "PICS source locator missing from declared scope",
+                                ),
+                            )?)?,
+                        support: match support {
+                            Support::Supported => SupportDeclaration::Supported,
+                            Support::Unsupported => SupportDeclaration::Unsupported,
+                        },
                     },
                 },
                 control_model: match scope.control_model {
-                    ng_proto_iec61850::nsd::profile::ControlModelEvidence::NotApplicable=>NamespaceControlModel::NotApplicable,
-                    ng_proto_iec61850::nsd::profile::ControlModelEvidence::Unknown=>NamespaceControlModel::Unknown,
-                    evidence @ ng_proto_iec61850::nsd::profile::ControlModelEvidence::Declared {declared,observation}=>NamespaceControlModel::Declared {
-                        value:self.output.text(&declared.to_string())?,
-                        conflict:evidence.conflict(),
-                        observation:match observation {
-                            ng_proto_iec61850::nsd::profile::ControlModelObservation::Unestablished=>NamespaceControlModelObservation::Unestablished,
-                            ng_proto_iec61850::nsd::profile::ControlModelObservation::ReadFailure=>NamespaceControlModelObservation::ReadFailure,
-                            ng_proto_iec61850::nsd::profile::ControlModelObservation::Invalid=>NamespaceControlModelObservation::Invalid,
-                            ng_proto_iec61850::nsd::profile::ControlModelObservation::Value(value)=>NamespaceControlModelObservation::Value {value:self.output.text(&value.to_string())?},
+                    ControlModelEvidence::NotApplicable => NamespaceControlModel::NotApplicable,
+                    ControlModelEvidence::Unknown => NamespaceControlModel::Unknown,
+                    evidence @ ControlModelEvidence::Declared {
+                        declared,
+                        observation,
+                    } => NamespaceControlModel::Declared {
+                        value: self.output.text(&declared.to_string())?,
+                        conflict: evidence.conflict(),
+                        observation: match observation {
+                            ControlModelObservation::Unestablished => {
+                                NamespaceControlModelObservation::Unestablished
+                            }
+                            ControlModelObservation::ReadFailure => {
+                                NamespaceControlModelObservation::ReadFailure
+                            }
+                            ControlModelObservation::Invalid => {
+                                NamespaceControlModelObservation::Invalid
+                            }
+                            ControlModelObservation::Value(value) => {
+                                NamespaceControlModelObservation::Value {
+                                    value: self.output.text(&value.to_string())?,
+                                }
+                            }
                         },
                     },
                 },
@@ -1322,22 +1359,14 @@ impl Projection<'_, '_> {
         Ok(NamespaceValue {
             lexical: self.output.text(&value.declaration.lexical)?,
             origin: match value.origin {
-                ng_proto_iec61850::engineering::namespace::Origin::Template(_) => {
-                    NamespaceOrigin::Template
-                }
-                ng_proto_iec61850::engineering::namespace::Origin::Instance(_) => {
-                    NamespaceOrigin::Instance
-                }
+                Origin::Template(_) => NamespaceOrigin::Template,
+                Origin::Instance(_) => NamespaceOrigin::Instance,
             },
             level: match value.level {
-                ng_proto_iec61850::nsd::namespace::Level::LogicalDevice => {
-                    NamespaceLevel::LogicalDevice
-                }
-                ng_proto_iec61850::nsd::namespace::Level::LogicalNode => {
-                    NamespaceLevel::LogicalNode
-                }
-                ng_proto_iec61850::nsd::namespace::Level::Data => NamespaceLevel::Data,
-                ng_proto_iec61850::nsd::namespace::Level::Cdc => NamespaceLevel::Cdc,
+                Level::LogicalDevice => NamespaceLevel::LogicalDevice,
+                Level::LogicalNode => NamespaceLevel::LogicalNode,
+                Level::Data => NamespaceLevel::Data,
+                Level::Cdc => NamespaceLevel::Cdc,
             },
         })
     }
@@ -1356,12 +1385,10 @@ fn protocol_error(error: ProtocolError) -> EngineeringError {
 }
 
 /// Original graph failures remain input evidence failures; no partially qualified output is returned.
-fn namespace_error(error: ng_proto_iec61850::nsd::Error) -> EngineeringError {
+fn namespace_error(error: NsdError) -> EngineeringError {
     match error {
-        ng_proto_iec61850::nsd::Error::Cancelled => EngineeringError::Stopping,
-        ng_proto_iec61850::nsd::Error::Capacity { .. } => {
-            EngineeringError::Capacity("namespace source graph/instance")
-        }
+        NsdError::Cancelled => EngineeringError::Stopping,
+        NsdError::Capacity { .. } => EngineeringError::Capacity("namespace source graph/instance"),
         other => EngineeringError::InvalidInput(other.to_string()),
     }
 }
@@ -1372,7 +1399,9 @@ mod tests {
         super::{goose::NamespaceOriginal, input::Source},
         PageBudget, Projection,
     };
+    use crate::engineering::namespace::{Input as NamespaceInput, Planner};
     use bytes::Bytes;
+    use chrono::Utc;
     use ng_gateway_domain::{
         domain::{
             engineering::AssetInfo,
@@ -1386,7 +1415,7 @@ mod tests {
         declarations::{
             DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
         },
-        namespaces::NamespaceBasis,
+        namespaces::{NamespaceBasis, NamespaceRules, PresenceRules},
         AssetDigest, NsdRole,
     };
     use ng_proto_iec61850::{
@@ -1410,9 +1439,11 @@ mod tests {
                 Level,
             },
             set::{Limits as SetLimits, NamespaceSet},
+            Limits as NsdLimits,
         },
+        scl::{Document, Limits as SclLimits},
     };
-    use serde_json::json;
+    use serde_json::{json, Value as SerdeJsonValue};
     use std::error::Error;
 
     /// Definition defaults keep the resolved original and actual context independent on the wire.
@@ -1426,7 +1457,7 @@ mod tests {
             Source::parse_nsd(
                 Bytes::from(bytes),
                 NsdRole::Data,
-                ng_proto_iec61850::nsd::Limits::default(),
+                NsdLimits::default(),
                 &mut || Ok(()),
             )
         };
@@ -1437,7 +1468,7 @@ mod tests {
             size_bytes: source.original.len() as u64,
             source: source.metadata(),
             imported_by: "user:1".into(),
-            created_at: chrono::Utc::now(),
+            created_at: Utc::now(),
         };
         let base_info = info(&base_source);
         let context_info = info(&context_source);
@@ -1508,7 +1539,7 @@ mod tests {
             json!({"status":"unknown","reason":"attributeAbsent"})
         );
         assert_eq!(wire["readEvidence"], json!({"status":"success"}));
-        assert_eq!(wire["value"], serde_json::Value::Null);
+        assert_eq!(wire["value"], SerdeJsonValue::Null);
         Ok(())
     }
 
@@ -1616,7 +1647,7 @@ mod tests {
             );
             assert_eq!(template["data"]["selection"], "required");
             assert_eq!(template["cdc"]["selection"], "required");
-            assert_eq!(template["data"]["value"], serde_json::Value::Null);
+            assert_eq!(template["data"]["value"], SerdeJsonValue::Null);
             let expected = if matches!(read, AccessResult::Success(_)) {
                 json!({"status":"success"})
             } else {
@@ -1632,7 +1663,7 @@ mod tests {
                 if matches!(read, AccessResult::Success(_)) {
                     json!({"kind":"boolean","value":true})
                 } else {
-                    serde_json::Value::Null
+                    SerdeJsonValue::Null
                 }
             );
         }
@@ -1657,11 +1688,11 @@ mod tests {
         let mut work = 100_000;
         let mut checkpoint = || Ok(());
         let namespaces = NamespaceSet::resolve([], [], SetLimits::default(), &mut || Ok(()))?;
-        let declared = ng_proto_iec61850::scl::Document::parse(
+        let declared = Document::parse(
             include_bytes!(
                 "../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd"
             ),
-            ng_proto_iec61850::scl::Limits::default(),
+            SclLimits::default(),
         )?
         .compile()?;
         let declaration = declared.servers()[0].namespace_declarations(
@@ -1729,11 +1760,11 @@ mod tests {
     #[test]
     fn capture_time_71_declaration_scope_and_exact_edition_control_rule_applicability(
     ) -> Result<(), Box<dyn Error>> {
-        let declared = ng_proto_iec61850::scl::Document::parse(
+        let declared = Document::parse(
             include_bytes!(
                 "../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd"
             ),
-            ng_proto_iec61850::scl::Limits::default(),
+            SclLimits::default(),
         )?
         .compile()?;
         let actual = Model::from_observations(
@@ -1748,8 +1779,8 @@ mod tests {
             Limits::default(),
         )?;
         let basis = NamespaceBasis {
-            rules: ng_gateway_sdk::engineering::namespaces::NamespaceRules::Iec71Edition2,
-            presence_rules: ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+            rules: NamespaceRules::Iec71Edition2,
+            presence_rules: PresenceRules::Tr9010Edition1,
             data: vec![],
             services: vec![],
         };
@@ -1797,7 +1828,7 @@ mod tests {
                         source_digest: AssetDigest::from([1; 32]),
                         preview_digest: AssetDigest::from([2; 32]),
                         published_by: "user:1".into(),
-                        created_at: chrono::Utc::now(),
+                        created_at: Utc::now(),
                     },
                     contract: IedContract {
                         substitution: vec![],
@@ -1824,8 +1855,8 @@ mod tests {
                 }),
             };
             claims.validate(9, "3".parse()?)?;
-            let result = super::Planner::new(&EngineeringSettings::default()).compile(
-                super::Input {
+            let result = Planner::new(&EngineeringSettings::default()).compile(
+                NamespaceInput {
                     captured_declarations: &claims,
                     declaration: &declared.servers()[0],
                     observation: &actual.servers()[0],
@@ -1848,7 +1879,7 @@ mod tests {
                 .all(|node| node["unresolved"] == true));
             for (rules, edition, expected) in [
                 (
-                    ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+                    PresenceRules::Tr9010Edition1,
                     Edition {
                         major: 2,
                         amendment: 0,
@@ -1856,7 +1887,7 @@ mod tests {
                     "declaredForRules",
                 ),
                 (
-                    ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+                    PresenceRules::Tr9010Edition1,
                     Edition {
                         major: 2,
                         amendment: 1,
@@ -1864,7 +1895,7 @@ mod tests {
                     "unqualifiedEdition",
                 ),
                 (
-                    ng_gateway_sdk::engineering::namespaces::PresenceRules::Iec71Amendment2020,
+                    PresenceRules::Iec71Amendment2020,
                     Edition {
                         major: 2,
                         amendment: 1,
@@ -1872,7 +1903,7 @@ mod tests {
                     "declaredForRules",
                 ),
                 (
-                    ng_gateway_sdk::engineering::namespaces::PresenceRules::Iec71Amendment2020,
+                    PresenceRules::Iec71Amendment2020,
                     Edition {
                         major: 2,
                         amendment: 0,
@@ -1894,8 +1925,8 @@ mod tests {
                 let mut selected = basis.clone();
                 selected.presence_rules = rules;
                 captured.validate(9, "3".parse()?)?;
-                let result = super::Planner::new(&EngineeringSettings::default()).compile(
-                    super::Input {
+                let result = Planner::new(&EngineeringSettings::default()).compile(
+                    NamespaceInput {
                         captured_declarations: &captured,
                         declaration: &declared.servers()[0],
                         observation: &actual.servers()[0],

@@ -1,13 +1,16 @@
 //! Exact monitoring objects borrow a fully bounded ASDU; decoding never allocates or reads a clock.
 
 use crate::{
-    asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES},
+    asdu::{
+        Address, Elements, Error as AsduError, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES,
+    },
     information::{
         CounterReading, DoublePoint, NormalizedValue, OutputCircuits, ProtectionEvent,
         ProtectionQuality, QualityDescriptor, SinglePoint, StartEvents, StepPosition,
     },
     time::{Elapsed, Full, Partial, Source},
 };
+use std::iter::FusedIterator;
 
 /// Monitoring admission never substitutes another type, time layout or object count.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -17,7 +20,7 @@ pub enum Error {
     Type(TypeId),
     /// The complete identifier, address sequence or payload shape is invalid.
     #[error(transparent)]
-    Asdu(#[from] crate::asdu::Error),
+    Asdu(#[from] AsduError),
     /// An object value or time belongs to a different ASDU format.
     #[error("IEC104 object value or time does not match {0:?}")]
     Object(TypeId),
@@ -388,7 +391,7 @@ impl Iterator for Objects<'_> {
     }
 }
 impl ExactSizeIterator for Objects<'_> {}
-impl std::iter::FusedIterator for Objects<'_> {}
+impl FusedIterator for Objects<'_> {}
 
 /// Explicit protocol-native values are validated together before any caller-owned output changes.
 pub struct Encoding<'a> {

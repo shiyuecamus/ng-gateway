@@ -14,7 +14,7 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
-        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
 };
@@ -119,9 +119,7 @@ impl SouthwardModelConverter for OpcUaConverter {
             command: action.command,
             input_parameters: inputs
                 .into_iter()
-                .map(|parameter| {
-                    Arc::new(parameter) as Arc<dyn ng_gateway_sdk::southward::RuntimeParameter>
-                })
+                .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
                 .collect(),
         }))
     }
@@ -131,6 +129,7 @@ impl SouthwardModelConverter for OpcUaConverter {
 mod tests {
     use super::{ChannelModel, OpcUaChannel, OpcUaConverter, SouthwardModelConverter};
     use crate::metadata::build_metadata;
+    use anyhow::Result as AnyhowResult;
     use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
         error::DriverError,
@@ -152,7 +151,7 @@ mod tests {
     fn certificate_channel(
         certificate: &str,
         private_key: &str,
-    ) -> anyhow::Result<Arc<OpcUaChannel>> {
+    ) -> AnyhowResult<Arc<OpcUaChannel>> {
         let channel = OpcUaConverter.convert_runtime_channel(ChannelModel {
             id: 1,
             driver_id: 1,
@@ -177,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_x509_channel_checks_pair_before_native_signing() -> anyhow::Result<()> {
+    fn inline_x509_channel_checks_pair_before_native_signing() -> AnyhowResult<()> {
         let metadata = build_metadata();
         let certificate_case = metadata
             .channel

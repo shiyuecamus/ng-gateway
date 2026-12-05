@@ -1,6 +1,6 @@
 //! Decode a borrowed producer batch into the original host's pending ingress domain.
 
-use crate::{budget::HostBudgetProvider, endpoint::Endpoint};
+use crate::{budget::HostBudgetProvider, collection_observation, endpoint::Endpoint};
 use ng_gateway_models::sample::PointSample;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
@@ -8,6 +8,7 @@ use ng_gateway_runtime::{
 };
 use ng_gateway_sdk::{
     admission::ByteBudget as SdkBudget,
+    collection::plan::CollectionPlan,
     ffi::{
         abi::{
             self, NgDeadline, NgHostSampleBatch, NgHostSampleWork, NgPointPatch,
@@ -21,10 +22,11 @@ use ng_gateway_sdk::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
+    southward::types::DataPointType,
 };
 use std::{
     ffi::c_void,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     mem::MaybeUninit,
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -81,9 +83,9 @@ pub struct PendingIngress {
 }
 
 impl TryFrom<ByteBudget> for PendingIngress {
-    type Error = io::Error;
+    type Error = IoError;
 
-    fn try_from(host: ByteBudget) -> io::Result<Self> {
+    fn try_from(host: ByteBudget) -> StdResult<Self> {
         let sdk = HostBudgetProvider::retained_sdk(&host)?;
         Ok(Self { host, sdk })
     }
@@ -114,13 +116,13 @@ impl SampleBatchProvider {
         original: &ByteBudget,
         pending: PendingIngress,
         ingress: Arc<dyn NativeSampleSink>,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let identity = NEXT_SCOPE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let scope = NonZeroU64::new(identity).ok_or(io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
+        let scope = NonZeroU64::new(identity).ok_or(StdErrorKind::OutOfMemory)?;
         let allocation = if pending.host().is_same_domain(original) {
             pending.sdk().clone()
         } else {
@@ -200,7 +202,6 @@ unsafe extern "C" fn open_work(
 pub(crate) struct ReceivedBatch {
     entries: Buffer<ReceivedSampleEnvelope>,
     _samples: ByteLease,
-    #[cfg(feature = "phase01-observation")]
     pub(crate) point_key_copy_bytes: u64,
 }
 
@@ -209,9 +210,14 @@ impl ReceivedBatch {
         &self.entries
     }
 
-    #[cfg(feature = "phase01-observation")]
-    pub(crate) fn lease_bytes(&self) -> usize {
-        self._samples.bytes()
+    pub(crate) fn admitted_bytes(&self) -> usize {
+        let sample_arrays = self
+            .entries
+            .iter()
+            .flat_map(|envelope| &envelope.groups)
+            .map(Buffer::admitted_bytes)
+            .sum::<usize>();
+        self.entries.admitted_bytes() + sample_arrays + self._samples.bytes()
     }
 
     /// # Safety
@@ -219,6 +225,7 @@ impl ReceivedBatch {
     pub(crate) unsafe fn decode(
         source: NgSampleBatchSource,
         pending: &ByteBudget,
+        plan: Option<&CollectionPlan>,
     ) -> Result<Self, u32> {
         let (Some(envelope), Some(point)) = (source.envelope, source.point) else {
             return Err(NG_STATUS_INVALID_BUFFER);
@@ -229,7 +236,7 @@ impl ReceivedBatch {
         let count =
             usize::try_from(source.envelope_count).map_err(|_| abi::NG_STATUS_SAMPLE_CAPACITY)?;
         let mut values = ByteLease::new(pending.clone());
-        #[cfg(feature = "phase01-observation")]
+        let measure_copies = collection_observation::measure_copies();
         let mut point_key_copy_bytes = 0_u64;
         let mut entries = Buffer::try_with_capacity(pending, count)
             .map_err(|_| abi::NG_STATUS_SAMPLE_CAPACITY)?;
@@ -274,17 +281,30 @@ impl ReceivedBatch {
                     let mut credit = ByteLease::new(values.budget().clone());
                     let limit = credit.budget().limit();
                     // SAFETY: The synchronous producer keeps the raw fields borrowed through this copy.
-                    let sample = unsafe { raw.copy_with(limit, &mut |bytes| credit.grow(bytes)) }
-                        .map_err(|code| {
+                    let registered = plan.and_then(|plan| {
+                        let point = &plan.points()[plan.point_index(raw.point_id)?];
+                        (point.device_id == candidate.device_id
+                            && point.kind
+                                == if telemetry {
+                                    DataPointType::Telemetry
+                                } else {
+                                    DataPointType::Attribute
+                                })
+                        .then_some(&point.point_key)
+                    });
+                    let sample = unsafe {
+                        raw.copy_with(limit, registered, &mut |bytes| credit.grow(bytes))
+                    }
+                    .map_err(|code| {
                         if code == abi::NG_STATUS_RESOURCE_LIMIT {
                             abi::NG_STATUS_SAMPLE_CAPACITY
                         } else {
                             code
                         }
                     })?;
-                    #[cfg(feature = "phase01-observation")]
+                    if measure_copies
+                        && !registered.is_some_and(|key| Arc::ptr_eq(key, &sample.point_key))
                     {
-                        // Successful copy_with has copied this validated string into the host sample.
                         point_key_copy_bytes += raw.point_key.len;
                     }
                     if !values.merge(&mut credit) {
@@ -306,7 +326,6 @@ impl ReceivedBatch {
         Ok(Self {
             entries,
             _samples: values,
-            #[cfg(feature = "phase01-observation")]
             point_key_copy_bytes,
         })
     }
@@ -377,9 +396,10 @@ unsafe extern "C" fn accept(
             generation,
             result,
             |installed, generation, receipt| {
-                let batch = ReceivedBatch::decode(source, installed.pending.host()).inspect_err(
-                    |code| receiving_limit(*code, installed.pending.host(), receipt),
-                )?;
+                let batch = ReceivedBatch::decode(source, installed.pending.host(), None)
+                    .inspect_err(|code| {
+                        receiving_limit(*code, installed.pending.host(), receipt)
+                    })?;
                 installed
                     .ingress
                     .accept_decoded(generation, &batch.entries, None, None)
@@ -431,9 +451,10 @@ unsafe extern "C" fn accept_before(
             result,
             |installed, generation, receipt| {
                 let deadline = authority.read()?.ok_or(NG_STATUS_INVALID_BUFFER)?;
-                let batch = ReceivedBatch::decode(source, installed.pending.host()).inspect_err(
-                    |code| receiving_limit(*code, installed.pending.host(), receipt),
-                )?;
+                let batch = ReceivedBatch::decode(source, installed.pending.host(), None)
+                    .inspect_err(|code| {
+                        receiving_limit(*code, installed.pending.host(), receipt)
+                    })?;
                 let confirmed = installed
                     .ingress
                     .accept_decoded(generation, &batch.entries, Some(deadline), None)
@@ -462,10 +483,10 @@ unsafe extern "C" fn accept_with_work(
                 let (outcome, reserved) =
                     HostSampleWork::with_scope(work, installed.scope, generation, |work| {
                         let deadline = authority.read()?;
-                        let batch = ReceivedBatch::decode(source, installed.pending.host())
+                        let batch = ReceivedBatch::decode(source, installed.pending.host(), None)
                             .inspect_err(|code| {
-                                receiving_limit(*code, installed.pending.host(), receipt)
-                            })?;
+                            receiving_limit(*code, installed.pending.host(), receipt)
+                        })?;
                         let confirmed = installed
                             .ingress
                             .accept_decoded(generation, &batch.entries, deadline, Some(work))

@@ -12,6 +12,7 @@ use uuid::Uuid;
 /// A private installed pool preserves the real boot constraints and triggers.
 pub(super) struct Fixture {
     db: DatabaseConnection,
+    reader: DatabaseConnection,
     pub(super) history: Arc<dyn ControlHistoryReader>,
     rows: ByteBudget,
     repository: SqliteRepository,
@@ -28,17 +29,19 @@ impl Fixture {
                 .to_str()
                 .ok_or("temporary SQLite path must be UTF-8")?
                 .into(),
-            max_connections: 1,
+            max_read_connections: 1,
             max_value_bytes: 8 * 1024 * 1024,
             max_result_rows: 2048,
             max_result_bytes: 8 * 1024 * 1024,
             result_storage_bytes: rows.limit(),
             ..Sqlite::default()
         };
-        let (repository, db) =
-            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let (repository, reader) =
+            InstalledSqlite::open_with_reader_pool(&config, native_budget, [0x41; 32].into())
+                .await?;
+        let db = InstalledSqlite::fixture_connection(&config).await?;
         let history = repository.control_history_reader();
-        let pool = db.get_sqlite_connection_pool();
+        let pool = reader.get_sqlite_connection_pool();
         let initial = pool.acquire().await?;
         // Retain the installed pool and observe the next member's actual row receipt.
         let options = pool
@@ -60,6 +63,7 @@ impl Fixture {
             .execute(db.get_sqlite_connection_pool()).await?;
         Ok(Self {
             db,
+            reader,
             history,
             rows,
             repository,
@@ -105,12 +109,12 @@ impl Fixture {
             .collect::<Vec<_>>()
             .join(",");
         sqlx::query("DROP VIEW IF EXISTS temp.control_operation")
-            .execute(self.db.get_sqlite_connection_pool())
+            .execute(self.reader.get_sqlite_connection_pool())
             .await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TEMP VIEW control_operation AS SELECT {fields} FROM main.control_operation"
         )))
-        .execute(self.db.get_sqlite_connection_pool())
+        .execute(self.reader.get_sqlite_connection_pool())
         .await?;
         Ok(())
     }

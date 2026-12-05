@@ -1,3 +1,4 @@
+use regex::Regex;
 #[cfg(test)]
 #[path = "../../tests/unit/ui_schema/cell.rs"]
 mod cell_tests;
@@ -10,20 +11,21 @@ mod union_tests;
 pub mod workbook;
 
 use self::workbook::TemplateReadLimits;
-use calamine::{Data as CData, Reader};
+use calamine::{Data as CData, Range, Reader, Xlsx};
 use rust_xlsxwriter::{
     workbook::Workbook, Color, DataValidation, DataValidationErrorStyle, DataValidationRule,
     Format, FormatPattern, Formula,
 };
 // Dedicated UI condition/operator types; decoupled from legacy metadata
 use crate::{error::DriverError, sdk::SDK_BOOT_CONTRACT};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value as Json;
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
+use serde_json::{map::Entry, Map, Number, Value as Json};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
-    fmt::{self, Display, Formatter},
+    fmt::{Display, Error as FmtError, Formatter},
     io::{Read as IoRead, Seek as IoSeek, Write as IoWrite},
+    mem,
     path::Path,
     sync::Arc,
 };
@@ -127,7 +129,7 @@ impl DriverSchemas {
         F: FnMut() -> Result<(), DriverError>,
     {
         workbook::preflight(&mut reader, limits, &mut check)?;
-        let mut workbook = calamine::Xlsx::new(reader)
+        let mut workbook = Xlsx::new(reader)
             .map_err(|error| DriverError::ExecutionError(format!("xlsx open: {error}")))?;
         let metadata = TemplateMetadata::try_from(&mut workbook)?;
         metadata.validate(driver_type, entity)?;
@@ -683,7 +685,7 @@ impl DriverSchemas {
     fn enum_items_datapoint_type(_locale: &str) -> Vec<EnumItem> {
         vec![
             EnumItem {
-                key: serde_json::Value::from(0),
+                key: Json::from(0),
                 label: UiText::Localized {
                     locales: BTreeMap::from([
                         ("zh-CN".to_string(), "属性".to_string()),
@@ -692,7 +694,7 @@ impl DriverSchemas {
                 },
             },
             EnumItem {
-                key: serde_json::Value::from(1),
+                key: Json::from(1),
                 label: UiText::Localized {
                     locales: BTreeMap::from([
                         ("zh-CN".to_string(), "遥测".to_string()),
@@ -707,7 +709,7 @@ impl DriverSchemas {
     fn enum_items_access_mode(_locale: &str) -> Vec<EnumItem> {
         vec![
             EnumItem {
-                key: serde_json::Value::from(0),
+                key: Json::from(0),
                 label: UiText::Localized {
                     locales: BTreeMap::from([
                         ("zh-CN".to_string(), "只读".to_string()),
@@ -716,7 +718,7 @@ impl DriverSchemas {
                 },
             },
             EnumItem {
-                key: serde_json::Value::from(1),
+                key: Json::from(1),
                 label: UiText::Localized {
                     locales: BTreeMap::from([
                         ("zh-CN".to_string(), "只写".to_string()),
@@ -725,7 +727,7 @@ impl DriverSchemas {
                 },
             },
             EnumItem {
-                key: serde_json::Value::from(2),
+                key: Json::from(2),
                 label: UiText::Localized {
                     locales: BTreeMap::from([
                         ("zh-CN".to_string(), "读写".to_string()),
@@ -757,7 +759,7 @@ impl DriverSchemas {
         ]
         .into_iter()
         .map(|(k, zh, en)| EnumItem {
-            key: serde_json::Value::from(k),
+            key: Json::from(k),
             label: UiText::Localized {
                 locales: BTreeMap::from([
                     ("zh-CN".to_string(), zh.to_string()),
@@ -788,14 +790,14 @@ pub struct TemplateMetadata {
 }
 
 impl TemplateMetadata {
-    fn from_range(range: &calamine::Range<calamine::Data>) -> Result<Self, DriverError> {
+    fn from_range(range: &Range<CData>) -> Result<Self, DriverError> {
         let mut rows = range.rows();
         let header = rows.next().ok_or_else(|| {
             DriverError::ExecutionError("Template metadata sheet is empty".into())
         })?;
         if header.len() != 2
-            || !matches!(&header[0], calamine::Data::String(value) if value == "key")
-            || !matches!(&header[1], calamine::Data::String(value) if value == "value")
+            || !matches!(&header[0], CData::String(value) if value == "key")
+            || !matches!(&header[1], CData::String(value) if value == "value")
         {
             return Err(DriverError::ExecutionError(
                 "Template metadata header is invalid".into(),
@@ -885,14 +887,14 @@ impl TemplateMetadata {
     }
 }
 
-impl<R> TryFrom<&mut calamine::Xlsx<R>> for TemplateMetadata
+impl<R> TryFrom<&mut Xlsx<R>> for TemplateMetadata
 where
     R: IoRead + IoSeek,
 {
     type Error = DriverError;
 
     /// Read and qualify the exact metadata sheet without reopening the workbook.
-    fn try_from(workbook: &mut calamine::Xlsx<R>) -> Result<Self, Self::Error> {
+    fn try_from(workbook: &mut Xlsx<R>) -> Result<Self, Self::Error> {
         // The metadata grammar has five fields and its two-column header. Refuse
         // sparse coordinates before constructing even this small dense Range.
         let limits = TemplateReadLimits {
@@ -941,7 +943,7 @@ pub struct Union {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnionCase {
-    pub case_value: serde_json::Value,
+    pub case_value: Json,
     pub children: Vec<Node>,
 }
 
@@ -950,7 +952,7 @@ pub struct Field {
     pub path: String,
     pub label: UiText,
     pub data_type: UiDataType,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Json>,
     pub order: Option<i32>,
     pub ui: Option<UiProps>,
     pub rules: Option<Rules>,
@@ -970,19 +972,12 @@ pub enum UiDataType {
 
 impl UiDataType {
     /// Localize the enum items into (key,label) pairs using the same locale strategy
-    pub fn localize_enum_items(
-        items: &[EnumItem],
-        locale: &str,
-    ) -> Vec<(serde_json::Value, String)> {
+    pub fn localize_enum_items(items: &[EnumItem], locale: &str) -> Vec<(Json, String)> {
         items.iter().map(|i| i.localize(locale)).collect()
     }
 
     /// Find enum key by its localized label. Falls back to raw key string match.
-    pub fn enum_key_by_label(
-        items: &[EnumItem],
-        locale: &str,
-        label: &str,
-    ) -> Option<serde_json::Value> {
+    pub fn enum_key_by_label(items: &[EnumItem], locale: &str, label: &str) -> Option<Json> {
         items
             .iter()
             .find(|i| i.label.resolve(locale) == label)
@@ -992,7 +987,7 @@ impl UiDataType {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumItem {
-    pub key: serde_json::Value,
+    pub key: Json,
     pub label: UiText,
 }
 
@@ -1030,7 +1025,7 @@ impl EnumItem {
     }
 
     /// Localize the enum item into (key,label) pairs using the same locale strategy
-    pub fn localize(&self, locale: &str) -> (serde_json::Value, String) {
+    pub fn localize(&self, locale: &str) -> (Json, String) {
         (self.key.clone(), self.label.resolve(locale))
     }
 }
@@ -1068,11 +1063,11 @@ where
 {
     // Keep serde_json's number representation through untagged buffering.
     // A workspace consumer can enable arbitrary_precision for this dependency.
-    let rule = Option::<RuleValue<serde_json::Number>>::deserialize(deserializer)?;
-    let finite = |value: serde_json::Number| -> Result<f64, D::Error> {
+    let rule = Option::<RuleValue<Number>>::deserialize(deserializer)?;
+    let finite = |value: Number| -> Result<f64, D::Error> {
         value
             .as_f64()
-            .ok_or_else(|| serde::de::Error::custom("numeric rule is outside the finite f64 range"))
+            .ok_or_else(|| DeserializeError::custom("numeric rule is outside the finite f64 range"))
     };
     match rule {
         None => Ok(None),
@@ -1099,7 +1094,7 @@ pub enum RuleValue<T> {
 pub struct When {
     pub target: String,
     pub operator: Operator,
-    pub value: serde_json::Value,
+    pub value: Json,
     pub effect: WhenEffect,
 }
 
@@ -1190,7 +1185,7 @@ pub enum FlattenEntity {
 }
 
 impl Display for FlattenEntity {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
         match self {
             FlattenEntity::Device => write!(f, "device"),
             FlattenEntity::Point => write!(f, "point"),
@@ -1221,7 +1216,7 @@ pub struct ValidateRowContext<'a> {
     /// Current locale (e.g., "zh-CN")
     pub locale: &'a str,
     /// Map of fully-qualified keys to values (e.g., "driver_config.host")
-    pub values: &'a serde_json::Map<String, serde_json::Value>,
+    pub values: &'a Map<String, Json>,
 }
 
 /// One immutable selected case, retaining every outer branch owner.
@@ -1261,7 +1256,7 @@ impl UnionCondition {
         }
     }
     /// Visit the original ancestry without recursive stack growth.
-    fn matches(&self, values: &serde_json::Map<String, Json>) -> bool {
+    fn matches(&self, values: &Map<String, Json>) -> bool {
         let mut current = Some(self);
         while let Some(gate) = current {
             if !DriverEntityTemplate::get_value_by_path(values, &gate.discriminator)
@@ -1304,7 +1299,7 @@ pub struct FlattenColumn {
     /// Complete immutable branch ancestry; shared metadata never discards an outer gate.
     pub union_condition: Option<Arc<UnionCondition>>,
     /// Localized enum items for UI/Excel dropdowns (key,label)
-    pub enum_items_localized: Option<Vec<(serde_json::Value, String)>>,
+    pub enum_items_localized: Option<Vec<(Json, String)>>,
 }
 
 impl FlattenColumn {
@@ -1326,13 +1321,9 @@ impl FlattenColumn {
         }
         Ok(DriverEntityTemplate::map_cell_to_json(cell, self, locale))
     }
-    fn evaluate_when(
-        op: &Operator,
-        lhs: Option<&serde_json::Value>,
-        rhs: &serde_json::Value,
-    ) -> bool {
+    fn evaluate_when(op: &Operator, lhs: Option<&Json>, rhs: &Json) -> bool {
         match op {
-            Operator::NotNull => lhs.is_some() && !matches!(lhs, Some(serde_json::Value::Null)),
+            Operator::NotNull => lhs.is_some() && !matches!(lhs, Some(Json::Null)),
             Operator::Eq => Self::compare(lhs, rhs, |o| o == 0),
             Operator::Neq => Self::compare(lhs, rhs, |o| o != 0),
             Operator::Gt => Self::compare(lhs, rhs, |o| o > 0),
@@ -1350,18 +1341,16 @@ impl FlattenColumn {
         }
     }
 
-    fn loosely_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    fn loosely_equal(a: &Json, b: &Json) -> bool {
         match (a, b) {
-            (serde_json::Value::String(x), serde_json::Value::String(y)) => x == y,
-            (serde_json::Value::Bool(x), serde_json::Value::Bool(y)) => x == y,
-            (serde_json::Value::Number(x), serde_json::Value::Number(y)) => {
-                x.to_string() == y.to_string()
-            }
+            (Json::String(x), Json::String(y)) => x == y,
+            (Json::Bool(x), Json::Bool(y)) => x == y,
+            (Json::Number(x), Json::Number(y)) => x.to_string() == y.to_string(),
             _ => a == b,
         }
     }
 
-    fn compare<F>(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value, f: F) -> bool
+    fn compare<F>(lhs: Option<&Json>, rhs: &Json, f: F) -> bool
     where
         F: FnOnce(i8) -> bool,
     {
@@ -1386,72 +1375,70 @@ impl FlattenColumn {
         false
     }
 
-    fn to_f64(v: &serde_json::Value) -> Option<f64> {
+    fn to_f64(v: &Json) -> Option<f64> {
         match v {
-            serde_json::Value::Number(n) => n.as_f64(),
-            serde_json::Value::String(s) => s.parse::<f64>().ok(),
-            serde_json::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Json::Number(n) => n.as_f64(),
+            Json::String(s) => s.parse::<f64>().ok(),
+            Json::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
             _ => None,
         }
     }
 
-    fn to_string(v: &serde_json::Value) -> Option<String> {
+    fn to_string(v: &Json) -> Option<String> {
         match v {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Number(n) => Some(n.to_string()),
-            serde_json::Value::Bool(b) => Some(b.to_string()),
+            Json::String(s) => Some(s.clone()),
+            Json::Number(n) => Some(n.to_string()),
+            Json::Bool(b) => Some(b.to_string()),
             _ => None,
         }
     }
 
-    fn to_bool(v: &serde_json::Value) -> Option<bool> {
+    fn to_bool(v: &Json) -> Option<bool> {
         match v {
-            serde_json::Value::Bool(b) => Some(*b),
-            serde_json::Value::String(s) => match s.as_str() {
+            Json::Bool(b) => Some(*b),
+            Json::String(s) => match s.as_str() {
                 "true" | "1" | "yes" | "on" => Some(true),
                 "false" | "0" | "no" | "off" => Some(false),
                 _ => None,
             },
-            serde_json::Value::Number(n) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
+            Json::Number(n) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
             _ => None,
         }
     }
 
-    fn contains(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value) -> bool {
+    fn contains(lhs: Option<&Json>, rhs: &Json) -> bool {
         match (lhs, rhs) {
-            (Some(serde_json::Value::String(a)), serde_json::Value::String(b)) => a.contains(b),
-            (Some(serde_json::Value::Array(arr)), _) => {
-                arr.iter().any(|v| Self::loosely_equal(v, rhs))
-            }
+            (Some(Json::String(a)), Json::String(b)) => a.contains(b),
+            (Some(Json::Array(arr)), _) => arr.iter().any(|v| Self::loosely_equal(v, rhs)),
             _ => false,
         }
     }
 
-    fn prefix(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value) -> bool {
+    fn prefix(lhs: Option<&Json>, rhs: &Json) -> bool {
         match (lhs, rhs) {
-            (Some(serde_json::Value::String(a)), serde_json::Value::String(b)) => a.starts_with(b),
+            (Some(Json::String(a)), Json::String(b)) => a.starts_with(b),
             _ => false,
         }
     }
 
-    fn suffix(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value) -> bool {
+    fn suffix(lhs: Option<&Json>, rhs: &Json) -> bool {
         match (lhs, rhs) {
-            (Some(serde_json::Value::String(a)), serde_json::Value::String(b)) => a.ends_with(b),
+            (Some(Json::String(a)), Json::String(b)) => a.ends_with(b),
             _ => false,
         }
     }
 
-    fn regex(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value) -> bool {
+    fn regex(lhs: Option<&Json>, rhs: &Json) -> bool {
         // Only support string target and string pattern for performance and clarity
         let (target, pattern_spec) = match (lhs, rhs) {
-            (Some(serde_json::Value::String(s)), serde_json::Value::String(p)) => (s, p),
+            (Some(Json::String(s)), Json::String(p)) => (s, p),
             _ => return false,
         };
 
         // Support two styles:
         // 1) Raw pattern or inline flags:    "^abc$", "(?i)^abc$"
         // 2) JS-like delimiter with flags:  "/^abc$/i", "/foo.bar/msx"
-        fn build_regex(spec: &str) -> Option<regex::Regex> {
+        fn build_regex(spec: &str) -> Option<Regex> {
             if spec.starts_with('/') {
                 // Find last '/' as delimiter end; allow pattern to contain '/'
                 if let Some(end) = spec.rfind('/') {
@@ -1472,12 +1459,12 @@ impl FlattenColumn {
                         } else {
                             format!("(?{}){}", mods, pat)
                         };
-                        return regex::Regex::new(&final_pat).ok();
+                        return Regex::new(&final_pat).ok();
                     }
                 }
             }
             // Fallback: accept inline-flag patterns or plain patterns
-            regex::Regex::new(spec).ok()
+            Regex::new(spec).ok()
         }
 
         if let Some(re) = build_regex(pattern_spec) {
@@ -1487,10 +1474,10 @@ impl FlattenColumn {
         }
     }
 
-    fn in_list(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value, positive: bool) -> bool {
+    fn in_list(lhs: Option<&Json>, rhs: &Json, positive: bool) -> bool {
         let mut found = false;
         match (lhs, rhs) {
-            (Some(lv), serde_json::Value::Array(arr)) => {
+            (Some(lv), Json::Array(arr)) => {
                 for v in arr {
                     if Self::loosely_equal(lv, v) {
                         found = true;
@@ -1498,7 +1485,7 @@ impl FlattenColumn {
                     }
                 }
             }
-            (Some(lv), serde_json::Value::String(s)) => {
+            (Some(lv), Json::String(s)) => {
                 // comma separated
                 for part in s.split(',') {
                     if Self::to_string(lv).as_deref() == Some(part.trim()) {
@@ -1516,8 +1503,8 @@ impl FlattenColumn {
         }
     }
 
-    fn between(lhs: Option<&serde_json::Value>, rhs: &serde_json::Value, positive: bool) -> bool {
-        if let (Some(a), serde_json::Value::Array(arr)) = (lhs, rhs) {
+    fn between(lhs: Option<&Json>, rhs: &Json, positive: bool) -> bool {
+        if let (Some(a), Json::Array(arr)) = (lhs, rhs) {
             if arr.len() == 2 {
                 if let (Some(v), Some(min), Some(max)) = (
                     Self::to_f64(a),
@@ -1540,10 +1527,7 @@ impl FlattenColumn {
     /// - Enum matching is case-insensitive on both labels and string keys
     /// - Arrays are not supported
     /// - `when` effects are ignored except `Require`/`Optional`, which override required
-    pub fn validate(
-        &self,
-        ctx: &ValidateRowContext<'_>,
-    ) -> Result<Option<serde_json::Value>, FieldError> {
+    pub fn validate(&self, ctx: &ValidateRowContext<'_>) -> Result<Option<Json>, FieldError> {
         // Required after applying `when` overrides
         let required = self.resolve_required(ctx);
 
@@ -1602,7 +1586,7 @@ impl FlattenColumn {
         &self,
         ctx: &ValidateRowContext<'_>,
         required: bool,
-    ) -> Result<Option<serde_json::Value>, FieldError> {
+    ) -> Result<Option<Json>, FieldError> {
         match DriverEntityTemplate::get_value_by_path(ctx.values, &self.key) {
             Some(v) => {
                 if let Json::String(s) = v {
@@ -1642,9 +1626,9 @@ impl FlattenColumn {
 
     fn normalize_value_for_type(
         &self,
-        value: &serde_json::Value,
+        value: &Json,
         ctx: &ValidateRowContext<'_>,
-    ) -> Result<serde_json::Value, FieldError> {
+    ) -> Result<Json, FieldError> {
         let normalized = match &self.data_type {
             UiDataType::String => match value {
                 Json::String(s) => Json::String(s.clone()),
@@ -1782,7 +1766,7 @@ impl FlattenColumn {
 
     fn validate_rules_on(
         &self,
-        normalized: &serde_json::Value,
+        normalized: &Json,
         ctx: &ValidateRowContext<'_>,
     ) -> Result<(), FieldError> {
         if let Some(rules) = &self.rules {
@@ -1858,7 +1842,7 @@ impl FlattenColumn {
                         RuleValue::Value(p) => p,
                         RuleValue::WithMessage { value, .. } => value,
                     };
-                    if let Ok(re) = regex::Regex::new(pat) {
+                    if let Ok(re) = Regex::new(pat) {
                         if !re.is_match(&s) {
                             return Err(FieldError {
                                 row: ctx.row_index + 2,
@@ -1939,7 +1923,7 @@ impl FlattenColumn {
                             RuleValue::Value(p) => p,
                             RuleValue::WithMessage { value, .. } => value,
                         };
-                        if let Ok(re) = regex::Regex::new(pat) {
+                        if let Ok(re) = Regex::new(pat) {
                             if !re.is_match(&s) {
                                 return Err(FieldError {
                                     row: ctx.row_index + 2,
@@ -1986,7 +1970,7 @@ pub struct TemplateRow {
     /// One-based physical Excel row, retaining gaps and an offset header.
     pub row_index: usize,
     /// Raw mapped values awaiting this entity template's complete validation.
-    pub values: serde_json::Map<String, Json>,
+    pub values: Map<String, Json>,
 }
 
 impl DriverEntityTemplate {
@@ -2249,7 +2233,7 @@ impl DriverEntityTemplate {
     fn read_rows_from_range<F>(
         &self,
         locale: &str,
-        range: calamine::Range<calamine::Data>,
+        range: Range<CData>,
         limits: &TemplateReadLimits,
         check: &mut F,
     ) -> Result<Vec<TemplateRow>, DriverError>
@@ -2328,7 +2312,7 @@ impl DriverEntityTemplate {
             if !has_any {
                 continue;
             }
-            let mut selections = serde_json::Map::new();
+            let mut selections = Map::new();
             for (discriminator, index) in self.discriminators.iter().zip(&selector_columns) {
                 check()?;
                 if discriminator
@@ -2359,7 +2343,7 @@ impl DriverEntityTemplate {
                     }
                 }
             }
-            let mut obj = serde_json::Map::new();
+            let mut obj = Map::new();
             let mut active = BTreeSet::new();
             for (index, column) in self.columns.iter().enumerate() {
                 check()?;
@@ -2409,7 +2393,7 @@ impl DriverEntityTemplate {
 
     /// Count application JSON data only; opaque tree/allocator control blocks remain unmeasured.
     fn mapped_value_bytes(value: &Json) -> Option<usize> {
-        let own = std::mem::size_of::<Json>();
+        let own = mem::size_of::<Json>();
         match value {
             Json::String(value) => own.checked_add(value.capacity()),
             Json::Number(value) => own.checked_add(value.to_string().len()),
@@ -2434,7 +2418,7 @@ impl DriverEntityTemplate {
     /// - Integer/Float: prefer numeric cells; fallback parse from string; bool -> 1/0
     /// - Integer conversion is exact; nonempty invalid scalar text reaches field validation
     /// - Any: preserve native cell types; for String use parse_any_str for rich parsing
-    fn map_cell_to_json(cell: &calamine::Data, col: &FlattenColumn, locale: &str) -> Option<Json> {
+    fn map_cell_to_json(cell: &CData, col: &FlattenColumn, locale: &str) -> Option<Json> {
         // Normalize Empty and whitespace-only strings to None
         match cell {
             CData::Empty => return None,
@@ -2933,7 +2917,7 @@ impl DriverEntityTemplate {
     /// e.g., "driver_config.connect.policy.timeout" becomes
     /// { "driver_config": { "connect": { "policy": { "timeout": v }}}}
     /// Also supports "device_driver_config." prefix for device+points combined templates.
-    fn fold_special_prefixes(obj: &mut serde_json::Map<String, Json>) {
+    fn fold_special_prefixes(obj: &mut Map<String, Json>) {
         for prefix in ["driver_config.", "device_driver_config."] {
             let mut taken: Vec<(String, Json)> = Vec::new();
             // Collect and remove prefixed entries first to avoid borrow issues
@@ -2973,7 +2957,7 @@ impl DriverEntityTemplate {
     }
 
     /// Insert a value into a nested object using dotted path (unlimited depth).
-    fn insert_nested(root: &mut serde_json::Map<String, Json>, path: &str, value: Json) {
+    fn insert_nested(root: &mut Map<String, Json>, path: &str, value: Json) {
         let mut current = root;
         let parts: Vec<&str> = path.split('.').collect();
         let mut to_insert = Some(value);
@@ -2990,18 +2974,18 @@ impl DriverEntityTemplate {
 
     /// Ensure a child key exists as an object and return its mutable map reference.
     fn ensure_child_map<'a>(
-        parent: &'a mut serde_json::Map<String, Json>,
+        parent: &'a mut Map<String, Json>,
         key: &str,
-    ) -> &'a mut serde_json::Map<String, Json> {
+    ) -> &'a mut Map<String, Json> {
         // Ensure the entry is initialized as an object
         match parent.entry(key.to_string()) {
-            serde_json::map::Entry::Occupied(mut occ) => {
+            Entry::Occupied(mut occ) => {
                 if !matches!(occ.get(), Json::Object(_)) {
-                    occ.insert(Json::Object(serde_json::Map::new()));
+                    occ.insert(Json::Object(Map::new()));
                 }
             }
-            serde_json::map::Entry::Vacant(vac) => {
-                vac.insert(Json::Object(serde_json::Map::new()));
+            Entry::Vacant(vac) => {
+                vac.insert(Json::Object(Map::new()));
             }
         }
         // Now safely get the mutable object reference
@@ -3012,10 +2996,7 @@ impl DriverEntityTemplate {
     }
 
     /// Get a value from a nested object using dotted path, e.g., "driver_config.ca".
-    fn get_value_by_path<'a>(
-        obj: &'a serde_json::Map<String, Json>,
-        path: &str,
-    ) -> Option<&'a Json> {
+    fn get_value_by_path<'a>(obj: &'a Map<String, Json>, path: &str) -> Option<&'a Json> {
         let mut current_map = obj;
         let mut iter = path.split('.').peekable();
         while let Some(seg) = iter.next() {
@@ -3034,7 +3015,7 @@ impl DriverEntityTemplate {
     }
 
     /// Remove a value from a nested object using dotted path. Returns removed value if any.
-    fn remove_by_path(obj: &mut serde_json::Map<String, Json>, path: &str) -> Option<Json> {
+    fn remove_by_path(obj: &mut Map<String, Json>, path: &str) -> Option<Json> {
         let mut current_map = obj;
         let mut iter = path.split('.').peekable();
         while let Some(seg) = iter.next() {
@@ -3117,7 +3098,7 @@ impl FieldDiagnostics {
         if self.values.len() >= limits.max_errors {
             return Ok(());
         }
-        let bytes = std::mem::size_of::<FieldError>()
+        let bytes = mem::size_of::<FieldError>()
             .checked_add(error.field.capacity())
             .and_then(|n| n.checked_add(error.message.capacity()))
             .and_then(|n| self.bytes.checked_add(n))
@@ -3140,14 +3121,14 @@ impl FieldDiagnostics {
 pub struct ImportValidationPreview {
     pub summary: ValidationSummary,
     pub error_preview: Vec<FieldError>,
-    pub preview: Vec<serde_json::Map<String, Json>>, // normalized rows (first N)
+    pub preview: Vec<Map<String, Json>>, // normalized rows (first N)
 }
 
 /// A row that passed validation (or only with warnings)
 #[derive(Debug, Clone)]
 pub struct ValidatedRow {
     pub row_index: usize,
-    pub values: serde_json::Map<String, Json>,
+    pub values: Map<String, Json>,
 }
 
 /// Domain mapping trait for converting a normalized `ValidatedRow` into a domain model.
@@ -3197,7 +3178,8 @@ mod boot_template_tests {
         EnumItem, Field, FlattenEntity, Json, Node, TemplateMetadata, UiDataType,
         ValidateRowContext, ValidationCode, Workbook,
     };
-    use calamine::{Reader, Xlsx};
+    use calamine::{Data, Reader, Xlsx};
+    use serde_json::Map;
     use std::{error::Error, io::Cursor};
 
     impl DriverSchemas {
@@ -3466,7 +3448,7 @@ mod boot_template_tests {
             let cell = options
                 .get_value((index, u32::try_from(column_index)?))
                 .ok_or("missing built-in enum label")?;
-            assert_eq!(cell, &calamine::Data::String(label.into()));
+            assert_eq!(cell, &Data::String(label.into()));
             assert_eq!(
                 DriverEntityTemplate::map_cell_to_json(cell, column, locale),
                 Some(Json::from(code))
@@ -3502,14 +3484,11 @@ mod boot_template_tests {
             .get_column("data_type")
             .ok_or("missing numeric enum column")?;
         for value in [4.5, 9999.0] {
-            let mapped = DriverEntityTemplate::map_cell_to_json(
-                &calamine::Data::Float(value),
-                column,
-                "en-US",
-            )
-            .ok_or("unmatched numeric cell was dropped")?;
+            let mapped =
+                DriverEntityTemplate::map_cell_to_json(&Data::Float(value), column, "en-US")
+                    .ok_or("unmatched numeric cell was dropped")?;
             assert_eq!(mapped, Json::from(value));
-            let values = serde_json::Map::from_iter([(column.key.clone(), mapped)]);
+            let values = Map::from_iter([(column.key.clone(), mapped)]);
             let context = ValidateRowContext {
                 row_index: 0,
                 locale: "en-US",

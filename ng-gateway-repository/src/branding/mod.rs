@@ -1,6 +1,9 @@
 //! Selected branding data retains its database row until its final borrowed consumer.
 
-use crate::persistence::branding::{Column, Entity};
+use crate::{
+    persistence::branding::{Column, Entity},
+    writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
+};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use ng_gateway_domain::{
@@ -13,9 +16,11 @@ use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use sea_orm::{
     prelude::DateTimeUtc,
     sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Row, Sqlite},
-    ConnAcquireErr, ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DbErr,
-    EntityTrait, QueryResult, QuerySelect, QueryTrait, RuntimeErr,
+    ConnectionTrait, DatabaseConnection, DatabaseConnectionType, DbErr, EntityTrait, QueryResult,
+    QuerySelect, QueryTrait, RuntimeErr, TransactionTrait,
 };
+use sqlx::{sqlite::SqliteRow, Error as SqlxError};
+use std::sync::Arc;
 
 /// Fixed primary key used for the system branding singleton row.
 const BRANDING_SINGLETON_ID: i32 = 1;
@@ -86,7 +91,7 @@ impl BrandingAsset {
     }
 }
 
-fn sqlite_row(row: &QueryResult) -> StorageResult<&sqlx::sqlite::SqliteRow> {
+fn sqlite_row(row: &QueryResult) -> StorageResult<&SqliteRow> {
     row.try_as_sqlite_row().ok_or_else(|| {
         StorageError::database(DbErr::BackendNotSupported {
             db: "non-SQLite",
@@ -95,18 +100,19 @@ fn sqlite_row(row: &QueryResult) -> StorageResult<&sqlx::sqlite::SqliteRow> {
     })
 }
 
-fn decode_error(error: sqlx::Error) -> StorageError {
+fn decode_error(error: SqlxError) -> StorageError {
     StorageError::database(DbErr::Query(RuntimeErr::SqlxError(error.into())))
 }
 
 /// Preserve the existing SeaORM mutation error category at the owned SQLx boundary.
-fn execution_error(error: sqlx::Error) -> StorageError {
+fn execution_error(error: SqlxError) -> StorageError {
     StorageError::database(DbErr::Exec(RuntimeErr::SqlxError(error.into())))
 }
 
 /// Branding reads and writes share the pool retained by the installed repository.
 pub(crate) struct SqliteBranding {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 #[async_trait(?Send)]
@@ -136,75 +142,37 @@ impl BrandingReader for SqliteBranding {
 #[async_trait]
 impl BrandingWriter for SqliteBranding {
     async fn update_title(&self, title: String, owner: &Shared<DataLease>) -> StorageResult<()> {
-        let mut arguments = Self::parameters(owner)?;
-        arguments
-            .add(title)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        arguments
-            .add(BRANDING_SINGLETON_ID)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        self.execute_update("UPDATE branding SET app_title=? WHERE id=?", arguments)
-            .await
+        self.write(BrandingChange::Title(title), owner).await
     }
-
     async fn update_logo(
         &self,
         mime: String,
         bytes: Vec<u8>,
         owner: &Shared<DataLease>,
     ) -> StorageResult<()> {
-        let mut arguments = Self::parameters(owner)?;
-        arguments
-            .add(mime)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        arguments
-            .add(bytes)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        arguments
-            .add(BRANDING_SINGLETON_ID)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        self.execute_update(
-            "UPDATE branding SET logo_mime=?,logo_bytes=? WHERE id=?",
-            arguments,
+        self.write(
+            BrandingChange::Asset(BrandingAssetKind::Logo, mime, bytes),
+            owner,
         )
         .await
     }
-
     async fn update_favicon(
         &self,
         mime: String,
         bytes: Vec<u8>,
         owner: &Shared<DataLease>,
     ) -> StorageResult<()> {
-        let mut arguments = Self::parameters(owner)?;
-        arguments
-            .add(mime)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        arguments
-            .add(bytes)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        arguments
-            .add(BRANDING_SINGLETON_ID)
-            .map_err(sqlx::Error::Encode)
-            .map_err(execution_error)?;
-        self.execute_update(
-            "UPDATE branding SET favicon_mime=?,favicon_bytes=? WHERE id=?",
-            arguments,
+        self.write(
+            BrandingChange::Asset(BrandingAssetKind::Favicon, mime, bytes),
+            owner,
         )
         .await
     }
 }
 
 impl SqliteBranding {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 
     /// Select public metadata without selecting either image BLOB.
@@ -246,92 +214,152 @@ impl SqliteBranding {
         let mut arguments = SqliteArguments::default();
         arguments
             .retain_data(owner)
-            .map_err(sqlx::Error::Io)
+            .map_err(SqlxError::Io)
             .map_err(execution_error)?;
         arguments.reserve(3, 0);
         Ok(arguments)
     }
 
-    /// Drain real results without discarding the first error or guessing from early EOF.
-    async fn execute_update(
+    async fn write(
         &self,
-        statement: &'static str,
-        arguments: SqliteArguments,
+        change: BrandingChange,
+        receiving: &Shared<DataLease>,
     ) -> StorageResult<()> {
-        if !matches!(
-            self.db.inner,
-            DatabaseConnectionType::SqlxSqlitePoolConnection(_)
-        ) {
-            return Err(StorageError::database(match &self.db.inner {
-                DatabaseConnectionType::Disconnected => {
-                    DbErr::Conn(RuntimeErr::Internal("Disconnected".into()))
-                }
-                _ => DbErr::BackendNotSupported {
-                    db: "non-SQLx-SQLite",
-                    ctx: "owned branding parameters",
-                },
-            }));
-        }
-        let mut connection = self
-            .db
-            .get_sqlite_connection_pool()
-            .acquire()
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-                sqlx::Error::PoolClosed => {
-                    DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed)
-                }
-                error => DbErr::Conn(RuntimeErr::SqlxError(error.into())),
-            })
-            .map_err(StorageError::database)?;
-        let mut first_error = None;
-        let mut count = 0_usize;
-        let mut affected = 0;
-        let mut unexpected_row = false;
-        {
-            let mut results =
-                (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(statement, arguments));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Left(done)) => {
-                        count = count.saturating_add(1);
-                        if count == 1 {
-                            affected = done.rows_affected();
-                        }
-                    }
-                    Ok(Either::Right(_row)) => unexpected_row = true,
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
-                }
+        let bytes = match &change {
+            BrandingChange::Title(title) => title.capacity(),
+            BrandingChange::Asset(_, mime, bytes) => {
+                mime.capacity().saturating_add(bytes.capacity())
             }
-        }
-        if let Some(error) = first_error {
-            return Err(execution_error(error));
-        }
-        if count != 1 || unexpected_row {
-            // A cancelled native transport may close before publishing a result.
-            // Keep its connection out of the pool and collect actual native shutdown.
-            connection.close().await.map_err(execution_error)?;
-            return Err(execution_error(sqlx::Error::Protocol(
-                "branding update did not produce exactly one completion".into(),
-            )));
-        }
-        match affected {
-            1 => Ok(()),
-            0 => Err(StorageError::EntityNotFound("branding".into())),
-            affected => Err(StorageError::UnexpectedMutationCount {
-                entity: "branding",
-                expected: 1,
-                affected,
-            }),
-        }
+        };
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes,
+                    work: 1,
+                    deadline: None,
+                },
+                || {
+                    Ok(WriteBranding {
+                        change,
+                        receiving: receiving.clone(),
+                    })
+                },
+            )
+            .await
     }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/branding.rs"]
 mod tests;
+
+enum BrandingChange {
+    Title(String),
+    Asset(BrandingAssetKind, String, Vec<u8>),
+}
+struct WriteBranding {
+    change: BrandingChange,
+    receiving: Shared<DataLease>,
+}
+
+#[async_trait]
+impl WriteCommand for WriteBranding {
+    type Output = ();
+    type Error = StorageError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> StorageResult<()> {
+        if matches!(db.inner, DatabaseConnectionType::Disconnected) {
+            return Err(StorageError::database(DbErr::Conn(RuntimeErr::Internal(
+                "Disconnected".into(),
+            ))));
+        }
+        let mut arguments = SqliteBranding::parameters(&self.receiving)?;
+        let statement = match self.change {
+            BrandingChange::Title(title) => {
+                arguments
+                    .add(title)
+                    .map_err(SqlxError::Encode)
+                    .map_err(execution_error)?;
+                "UPDATE branding SET app_title=? WHERE id=?"
+            }
+            BrandingChange::Asset(kind, mime, bytes) => {
+                arguments
+                    .add(mime)
+                    .map_err(SqlxError::Encode)
+                    .map_err(execution_error)?;
+                arguments
+                    .add(bytes)
+                    .map_err(SqlxError::Encode)
+                    .map_err(execution_error)?;
+                match kind {
+                    BrandingAssetKind::Logo => {
+                        "UPDATE branding SET logo_mime=?,logo_bytes=? WHERE id=?"
+                    }
+                    BrandingAssetKind::Favicon => {
+                        "UPDATE branding SET favicon_mime=?,favicon_bytes=? WHERE id=?"
+                    }
+                }
+            }
+        };
+        arguments
+            .add(BRANDING_SINGLETON_ID)
+            .map_err(SqlxError::Encode)
+            .map_err(execution_error)?;
+        let tx = db.begin().await.map_err(StorageError::database)?;
+        let result = tx
+            .with_sqlite_connection(move |connection| {
+                Box::pin(async move {
+                    let mut first_error = None;
+                    let mut count = 0_usize;
+                    let mut affected = 0;
+                    let mut unexpected_row = false;
+                    {
+                        let mut results =
+                            (&mut *connection)
+                                .fetch_many(sqlx::query_with::<Sqlite, _>(statement, arguments));
+                        while let Some(result) = results.next().await {
+                            match result {
+                                Ok(Either::Left(done)) => {
+                                    count = count.saturating_add(1);
+                                    if count == 1 {
+                                        affected = done.rows_affected();
+                                    }
+                                }
+                                Ok(Either::Right(_row)) => unexpected_row = true,
+                                Err(error) => {
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(error) = first_error {
+                        return Err(DbErr::Exec(RuntimeErr::SqlxError(error.into())));
+                    }
+                    if count != 1 || unexpected_row {
+                        return Err(DbErr::Exec(RuntimeErr::SqlxError(
+                            SqlxError::Protocol(
+                                "branding update did not produce exactly one completion".into(),
+                            )
+                            .into(),
+                        )));
+                    }
+                    Ok(affected)
+                })
+            })
+            .await
+            .map_err(StorageError::database)
+            .and_then(|affected| match affected {
+                1 => Ok(()),
+                0 => Err(StorageError::EntityNotFound("branding".into())),
+                affected => Err(StorageError::UnexpectedMutationCount {
+                    entity: "branding",
+                    expected: 1,
+                    affected,
+                }),
+            });
+        commit.conclude(tx, result).await
+    }
+}

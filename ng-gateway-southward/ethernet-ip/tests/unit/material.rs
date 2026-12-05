@@ -1,17 +1,22 @@
 use super::*;
-use crate::{pool::EipSessionPool, test_support::fixture::connected};
+use crate::{
+    connector::EthernetIpConnector, pool::EipSessionPool, test_support::fixture::connected,
+};
+use ::anyhow::Result as AnyhowResult;
 use ng_gateway_sdk::{
+    engineering, revocation,
     southward::{
         model::ConnectionPolicy,
         types::{CollectionType, ReportType, Status},
     },
     supervision::protocol::Connector,
 };
+use rust_ethernet_ip::client::MessagingMode;
 use std::time::{Duration, Instant};
-use tokio::{io::AsyncReadExt, sync::Semaphore};
+use tokio::{io::AsyncReadExt, sync::Semaphore, time};
 use tokio_util::sync::CancellationToken;
 
-fn channel(pool_size: u8) -> anyhow::Result<EthernetIpChannel> {
+fn channel(pool_size: u8) -> AnyhowResult<EthernetIpChannel> {
     Ok(EthernetIpChannel {
         id: 1,
         name: "host catalog quota".into(),
@@ -28,7 +33,7 @@ fn channel(pool_size: u8) -> anyhow::Result<EthernetIpChannel> {
     })
 }
 
-fn admitted(channel: &EthernetIpChannel, budget: &Arc<Semaphore>) -> anyhow::Result<Prepared> {
+fn admitted(channel: &EthernetIpChannel, budget: &Arc<Semaphore>) -> AnyhowResult<Prepared> {
     let bytes = channel.config.catalog_capacity_bytes()?;
     let permit = Arc::clone(budget).try_acquire_many_owned(u32::try_from(bytes)?)?;
     let resources: Arc<dyn Resources> = Arc::new(CatalogCapacity::new(channel)?);
@@ -36,7 +41,7 @@ fn admitted(channel: &EthernetIpChannel, budget: &Arc<Semaphore>) -> anyhow::Res
 }
 
 #[tokio::test]
-async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> anyhow::Result<()> {
+async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> AnyhowResult<()> {
     let channel = channel(1)?;
     let bytes = channel.config.catalog_capacity_bytes()?;
     let budget = Arc::new(Semaphore::new(bytes));
@@ -48,8 +53,7 @@ async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> anyho
         CatalogCapacity::claim(&prepared, &channel),
         Err(DriverError::ResourceExhausted { .. })
     ));
-    let (client, mut peer) =
-        connected(rust_ethernet_ip::client::MessagingMode::UnconnectedSend).await?;
+    let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let pool = Arc::new(EipSessionPool::new(
         vec![client],
         CancellationToken::new(),
@@ -58,17 +62,15 @@ async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> anyho
     let slot = pool.pick()?;
     let locked = slot.client.lock().await;
     let mut closing = Box::pin(pool.close());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut closing)
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(20), &mut closing)
+        .await
+        .is_err());
     assert!(policy.active_pool.load(Ordering::Acquire));
     drop(locked);
     closing.await;
     let mut byte = [0];
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+        time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
         0
     );
     drop(prepared);
@@ -88,10 +90,10 @@ async fn actual_host_quota_survives_close_until_the_last_slot_retires() -> anyho
 }
 
 #[tokio::test]
-async fn compilation_binds_capacity_policy_without_network_or_business_identity(
-) -> anyhow::Result<()> {
+async fn compilation_binds_capacity_policy_without_network_or_business_identity() -> AnyhowResult<()>
+{
     let original = channel(2)?;
-    let bytes = <crate::connector::EthernetIpConnector as Connector>::preparation_bytes(&original)?;
+    let bytes = <EthernetIpConnector as Connector>::preparation_bytes(&original)?;
     let budget = Arc::new(Semaphore::new(bytes));
     let prepared = admitted(&original, &budget)?;
     let mut same = original.clone();
@@ -112,8 +114,8 @@ async fn compilation_binds_capacity_policy_without_network_or_business_identity(
     }
     let expired = Context {
         channel: Arc::new(original),
-        originals: Arc::new(ng_gateway_sdk::engineering::Unavailable),
-        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
+        originals: Arc::new(engineering::Unavailable),
+        revocations: Arc::new(revocation::Unavailable),
         deadline: Instant::now() - Duration::from_secs(1),
         cancel: CancellationToken::new(),
     };
@@ -122,7 +124,7 @@ async fn compilation_binds_capacity_policy_without_network_or_business_identity(
 }
 
 #[test]
-fn a_slot_count_cannot_expand_the_admitted_pool() -> anyhow::Result<()> {
+fn a_slot_count_cannot_expand_the_admitted_pool() -> AnyhowResult<()> {
     let channel = channel(2)?;
     let bytes = channel.config.catalog_capacity_bytes()?;
     let budget = Arc::new(Semaphore::new(bytes));
@@ -142,7 +144,7 @@ fn a_slot_count_cannot_expand_the_admitted_pool() -> anyhow::Result<()> {
 }
 
 #[test]
-fn channel_generations_share_one_host_byte_limit_before_compilation() -> anyhow::Result<()> {
+fn channel_generations_share_one_host_byte_limit_before_compilation() -> AnyhowResult<()> {
     let first = channel(1)?;
     let mut next = channel(2)?;
     next.id = 2;
@@ -163,7 +165,7 @@ fn channel_generations_share_one_host_byte_limit_before_compilation() -> anyhow:
 /// A full cached/model allowance can coexist with its old buffer during resize.
 /// The host must refuse that possible peak before a driver can create a native pool.
 #[test]
-fn catalog_resize_peak_is_reserved_before_any_native_pool() -> anyhow::Result<()> {
+fn catalog_resize_peak_is_reserved_before_any_native_pool() -> AnyhowResult<()> {
     let channel = channel(1)?;
     let peak = channel
         .config

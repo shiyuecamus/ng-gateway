@@ -6,8 +6,8 @@
 use dashmap::{mapref::entry::Entry, DashMap};
 use ng_gateway_domain::error::{NGError, NGResult};
 use prometheus::{
-    opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
-    Registry,
+    core::Collector, opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Registry,
 };
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -47,11 +47,7 @@ impl DropReason {
     }
 }
 
-fn register_collector_into(
-    registry: &Registry,
-    collector: Box<dyn prometheus::core::Collector>,
-    name: &'static str,
-) {
+fn register_collector_into(registry: &Registry, collector: Box<dyn Collector>, name: &'static str) {
     if let Err(e) = registry.register(collector) {
         // Duplicate registration should not crash the gateway.
         warn!(metric_name = name, error = %e, "Failed to register Prometheus collector");

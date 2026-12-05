@@ -1,7 +1,13 @@
 //! Stable protocol control phase names and grant bits.
 
-use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use serde::{
+    de::value::{Error, StrDeserializer},
+    Deserialize, Serialize,
+};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// Every control phase requires a durable grant before any of its declared side effects.
 /// An Action grant covers one fully validated batch; it never authorizes automatic replay.
@@ -16,8 +22,8 @@ pub enum ControlSendPhase {
     Cancel,
 }
 
-impl fmt::Display for ControlSendPhase {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ControlSendPhase {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(match self {
             Self::ParameterWrite => "parameterWrite",
             Self::Action => "action",
@@ -30,10 +36,10 @@ impl fmt::Display for ControlSendPhase {
 }
 
 impl FromStr for ControlSendPhase {
-    type Err = serde::de::value::Error;
+    type Err = Error;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::<Self::Err>::new(value))
+        Self::deserialize(StrDeserializer::<Self::Err>::new(value))
     }
 }
 

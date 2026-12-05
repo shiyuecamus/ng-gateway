@@ -4,8 +4,7 @@
 //! commit per-member ordering, and obtain the host ingress receipt before it
 //! tells this gate that the source may become Current.
 
-use super::order;
-use crate::mms::owner::Ticket;
+use crate::mms::{owner::Ticket, report::order::Plan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -115,7 +114,7 @@ impl Gate {
         &mut self,
         association: u64,
         source_epoch: u64,
-        plan: &order::Plan<'_>,
+        plan: &Plan<'_>,
         now_ms: u64,
     ) -> Result<Observation, Issue> {
         self.check_time(now_ms)?;

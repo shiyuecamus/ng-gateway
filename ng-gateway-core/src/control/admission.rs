@@ -9,7 +9,11 @@ use ng_gateway_domain::{
     settings::ControlAdmissionQuotaLimits,
 };
 use parking_lot::Mutex;
-use std::{fmt, sync::Arc, time::SystemTime};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    sync::Arc,
+    time::SystemTime,
+};
 use uuid::Uuid;
 
 /// The two original stages retire independently.
@@ -32,8 +36,8 @@ pub(crate) struct ControlAdmission {
     request_bytes: usize,
 }
 
-impl fmt::Debug for ControlAdmission {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for ControlAdmission {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("ControlAdmission")
             .field("request_bytes", &self.request_bytes)
             .finish_non_exhaustive()

@@ -5,7 +5,9 @@
 
 use self::capacity::{EventAdmission, EventCapacity, EventExecutionPermit, ValidationRefusal};
 use super::actor::AppActor;
+use crate::northward::bus::processor::QueueReplacement;
 use arc_swap::ArcSwap;
+use mpsc::{Receiver, Sender as MpscSender};
 use ng_gateway_common::metrics::channel::InstrumentedSender;
 use ng_gateway_domain::{
     domain::resource_quota::{
@@ -20,10 +22,12 @@ use ng_gateway_sdk::{
     allocation::Shared,
     northward::{NorthwardEvent, NorthwardIngress},
 };
+use oneshot::Sender;
+use serde_json::Value;
 
 use parking_lot::Mutex;
 use std::{
-    io::{self, Write},
+    io::{Error as IoError, Result as StdResult, Write},
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -47,7 +51,7 @@ pub struct NorthwardEventEnvelope {
     /// Protocol-independent command/RPC payload.
     pub event: NorthwardEvent,
     /// Passed to the control handler for acknowledgement at durable registration.
-    pub(crate) control_receipt: Option<oneshot::Sender<Uuid>>,
+    pub(crate) control_receipt: Option<Sender<Uuid>>,
     /// Host monotonic ingress time, retained through every queue wait.
     pub received_at: Instant,
     pub(crate) admission: EventAdmission,
@@ -58,7 +62,7 @@ pub(crate) struct NorthwardEventSubmission {
     /// None records handoff to the send, including a subsequently cancelled send.
     event: Option<NorthwardEvent>,
     /// Retained with the event on refused submission.
-    control_receipt: Option<oneshot::Sender<Uuid>>,
+    control_receipt: Option<Sender<Uuid>>,
     transport: Option<Shared<DataLease>>,
     /// Admission and queue waits never replace the original host ingress time.
     received_at: Instant,
@@ -93,8 +97,8 @@ impl NorthwardEventSubmission {
 pub struct NorthwardEventsBus {
     sender: ArcSwap<InstrumentedSender<NorthwardEventEnvelope>>,
     capacity: Arc<EventCapacity>,
-    queue_updates: mpsc::Sender<processor::QueueReplacement>,
-    queue_commands: Mutex<Option<mpsc::Receiver<processor::QueueReplacement>>>,
+    queue_updates: MpscSender<QueueReplacement>,
+    queue_commands: Mutex<Option<Receiver<QueueReplacement>>>,
 }
 
 impl NorthwardEventsBus {
@@ -258,23 +262,23 @@ struct EventSize {
 }
 
 impl Write for EventSize {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let next = self
             .used
             .checked_add(bytes.len())
             .filter(|next| *next <= self.limit)
-            .ok_or_else(|| io::Error::other("maximum event bytes exceeded"))?;
+            .ok_or_else(|| IoError::other("maximum event bytes exceeded"))?;
         self.used = next;
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 
 fn validate_json_work(
-    value: &serde_json::Value,
+    value: &Value,
     remaining_depth: usize,
     remaining_nodes: &mut usize,
 ) -> NGResult<()> {
@@ -285,12 +289,12 @@ fn validate_json_work(
     }
     *remaining_nodes -= 1;
     match value {
-        serde_json::Value::Array(values) => {
+        Value::Array(values) => {
             for value in values {
                 validate_json_work(value, remaining_depth - 1, remaining_nodes)?;
             }
         }
-        serde_json::Value::Object(values) => {
+        Value::Object(values) => {
             for value in values.values() {
                 validate_json_work(value, remaining_depth - 1, remaining_nodes)?;
             }

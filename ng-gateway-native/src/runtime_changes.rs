@@ -22,7 +22,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
@@ -56,11 +56,11 @@ impl RuntimeChangeProvider {
         runtime: Handle,
         generation: NonZeroU64,
         scoped: Arc<dyn ScopedRuntimeChanges>,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         if scoped.app_id() <= 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
-        let stop = Authority::new(original.clone()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let stop = Authority::new(original.clone()).map_err(|_| StdErrorKind::OutOfMemory)?;
         let operations = HostBudgetProvider::retained_sdk(original)?;
         let endpoint = Endpoint::new(original, || Installed {
             original: operations,

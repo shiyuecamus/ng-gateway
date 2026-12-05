@@ -1,11 +1,15 @@
 //! Actual complete reads and local wait ownership only; no control execution or Session.
 use super::*;
+use mpsc::Sender;
 #[path = "../read_inputs.rs"]
 mod fixture;
 use fixture::{Fixture, TestResult};
-use sea_orm::sqlx;
-use std::{io, sync::mpsc};
-use tokio::time::timeout;
+use sea_orm::sqlx::{self, Error as SqlxError};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    sync::mpsc,
+};
+use tokio::{task, time::timeout};
 
 const DEADLOCK_GUARD: Duration = Duration::from_secs(10);
 
@@ -166,7 +170,7 @@ async fn repeated_reads_refuse_recover_and_keep_only_the_live_result_owner() -> 
     let pressure = fixture
         .original
         .reserve(fixture.original.limit() - baseline)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         fixture.coordinator.get(fixture.id, &receiving).await,
         Err(NGError::DataAdmission)
@@ -219,7 +223,7 @@ async fn repeated_reads_refuse_recover_and_keep_only_the_live_result_owner() -> 
 }
 
 /// Dropping the sole sender always releases a blocked native callback, including assertion unwinds.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -292,7 +296,7 @@ async fn aborted_wait_keeps_native_arguments_until_reset_and_actual_join() -> Te
             .await?;
         let mut handle = connection.lock_handle().await?;
         handle.remove_progress_handler();
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), SqlxError>(())
     })
     .await;
     let after_reset = original.used_bytes();
@@ -348,13 +352,13 @@ async fn notified_wait_rereads_without_accumulating_the_previous_snapshot() -> T
         timeout(DEADLOCK_GUARD, async {
             while original.used_bytes() != baseline + retained {
                 if waiter.is_finished() {
-                    return Err(io::Error::other(
+                    return Err(IoError::other(
                         "registered snapshot left the real wait loop",
                     ));
                 }
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
-            Ok::<(), io::Error>(())
+            Ok::<(), IoError>(())
         })
         .await??;
         // Acquiring and locking the sole native connection also orders after the
@@ -363,9 +367,7 @@ async fn notified_wait_rereads_without_accumulating_the_previous_snapshot() -> T
             let mut connection = fixture.db.get_sqlite_connection_pool().acquire().await?;
             let mut handle = connection.lock_handle().await?;
             if original.used_bytes() != baseline + retained {
-                return Err(
-                    io::Error::other("first complete wait snapshot was not retained").into(),
-                );
+                return Err(IoError::other("first complete wait snapshot was not retained").into());
             }
             let native_entered = Arc::clone(&entered);
             let mut gate = Some(receiver);
@@ -398,9 +400,7 @@ async fn notified_wait_rereads_without_accumulating_the_previous_snapshot() -> T
         waiter.abort();
         let cleanup = timeout(DEADLOCK_GUARD, &mut waiter).await;
         if cleanup.is_err() {
-            return Err(
-                io::Error::new(io::ErrorKind::TimedOut, "wait cleanup did not join").into(),
-            );
+            return Err(IoError::new(StdErrorKind::TimedOut, "wait cleanup did not join").into());
         }
     }
     drop(waiter);
@@ -410,7 +410,7 @@ async fn notified_wait_rereads_without_accumulating_the_previous_snapshot() -> T
             .fetch_one(&mut *connection)
             .await?;
         connection.lock_handle().await?.remove_progress_handler();
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), SqlxError>(())
     })
     .await;
     drop(receiving);

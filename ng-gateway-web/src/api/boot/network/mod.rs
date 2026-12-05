@@ -5,6 +5,13 @@
 //! Phase 3: Wi-Fi scanning and connection.
 //! Phase 4: AP hotspot management.
 
+use commands::{
+    ConfigureApRequest as CommandsConfigureApRequest,
+    ConfigureInterfaceRequest as CommandsConfigureInterfaceRequest, IpConfig, StaticIpConfig,
+    WifiConnectRequest as CommandsWifiConnectRequest,
+    WifiDisconnectRequest as CommandsWifiDisconnectRequest,
+};
+use web::{Data, Path, Query, ServiceConfig};
 mod projection;
 
 use self::projection::NetworkBody;
@@ -13,7 +20,7 @@ use crate::{
     ingress::{RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::has_any_role,
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
 };
 use actix_web::{http::Method, web};
 use ng_gateway_contracts::management::network::request::{
@@ -39,80 +46,73 @@ pub(super) const ROUTER_PREFIX: &str = "/network";
 type NetworkReply<T> = WebResult<RequestInput<WebResult<WebResponse<NetworkBody<T>>>>>;
 
 /// Configure network routes.
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg
         // Phase 1: Discovery
         .route(
             "/interfaces",
-            web::get().to(crate::response::handler::RetainedHandler(list_interfaces)),
+            web::get().to(handler::RetainedHandler(list_interfaces)),
         )
         .route(
             "/interfaces/{name}",
-            web::get().to(crate::response::handler::RetainedHandler(get_interface)),
+            web::get().to(handler::RetainedHandler(get_interface)),
         )
         .route(
             "/capabilities",
-            web::get().to(crate::response::handler::RetainedHandler(get_capabilities)),
+            web::get().to(handler::RetainedHandler(get_capabilities)),
         )
         // Aggregated status (best-interface selection by backend)
         .route(
             "/wired/status",
-            web::get().to(crate::response::handler::RetainedHandler(wired_status)),
+            web::get().to(handler::RetainedHandler(wired_status)),
         )
         // Phase 2: Interface configuration
         .route(
             "/interfaces/{name}",
-            web::put().to(crate::response::handler::RetainedHandler(
-                configure_interface,
-            )),
+            web::put().to(handler::RetainedHandler(configure_interface)),
         )
         // Phase 3: Wi-Fi
         .route(
             "/wifi/scan",
-            web::get().to(crate::response::handler::RetainedHandler(scan_wifi)),
+            web::get().to(handler::RetainedHandler(scan_wifi)),
         )
         .route(
             "/wifi/preflight",
-            web::post().to(crate::response::handler::RetainedHandler(
-                wifi_connect_preflight,
-            )),
+            web::post().to(handler::RetainedHandler(wifi_connect_preflight)),
         )
         .route(
             "/wifi/connect",
-            web::post().to(crate::response::handler::RetainedHandler(connect_wifi)),
+            web::post().to(handler::RetainedHandler(connect_wifi)),
         )
         .route(
             "/wifi/disconnect",
-            web::post().to(crate::response::handler::RetainedHandler(disconnect_wifi)),
+            web::post().to(handler::RetainedHandler(disconnect_wifi)),
         )
         .route(
             "/wifi/status",
-            web::get().to(crate::response::handler::RetainedHandler(wifi_status)),
+            web::get().to(handler::RetainedHandler(wifi_status)),
         )
         .route(
             "/wifi/saved",
-            web::get().to(crate::response::handler::RetainedHandler(list_saved_wifi)),
+            web::get().to(handler::RetainedHandler(list_saved_wifi)),
         )
         .route(
             "/wifi/saved/{uuid}",
-            web::delete().to(crate::response::handler::RetainedHandler(forget_wifi)),
+            web::delete().to(handler::RetainedHandler(forget_wifi)),
         )
         // Phase 4: AP Hotspot
         .route(
             "/ap",
-            web::get().to(crate::response::handler::RetainedHandler(get_ap_status)),
+            web::get().to(handler::RetainedHandler(get_ap_status)),
         )
-        .route(
-            "/ap",
-            web::put().to(crate::response::handler::RetainedHandler(configure_ap)),
-        )
+        .route("/ap", web::put().to(handler::RetainedHandler(configure_ap)))
         .route(
             "/ap/start",
-            web::post().to(crate::response::handler::RetainedHandler(start_ap)),
+            web::post().to(handler::RetainedHandler(start_ap)),
         )
         .route(
             "/ap/stop",
-            web::post().to(crate::response::handler::RetainedHandler(stop_ap)),
+            web::post().to(handler::RetainedHandler(stop_ap)),
         );
 }
 
@@ -222,7 +222,7 @@ pub(crate) async fn init_rbac_rules(
 async fn list_interfaces(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> NetworkReply<Vec<NetworkInterfaceSummary>> {
     let input = arrival.fixed(())?;
     Ok(arrival
@@ -248,8 +248,8 @@ async fn list_interfaces(
 async fn get_interface(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
-    path: web::Path<InterfaceNamePath>,
+    network: Data<dyn NetworkManagement>,
+    path: Path<InterfaceNamePath>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<NetworkInterfaceDetail>>>>> {
     let input = arrival.copy_input(&path.name)?;
     Ok(arrival
@@ -272,7 +272,7 @@ async fn get_interface(
 async fn get_capabilities(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<NetworkCapabilities>>>>> {
     let input = arrival.fixed(())?;
     Ok(arrival
@@ -296,7 +296,7 @@ async fn get_capabilities(
 async fn wired_status(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<WiredStatus>>>>> {
     let input = arrival.fixed(())?;
     Ok(arrival
@@ -318,17 +318,17 @@ async fn wired_status(
 // ─── Phase 2: Interface Configuration ───
 
 /// Move a decoded addressing selection into the platform command.
-fn ip_command(request: IpConfigRequest) -> commands::IpConfig {
+fn ip_command(request: IpConfigRequest) -> IpConfig {
     match request {
         IpConfigRequest::Dhcp {
             dns,
             search_domains,
-        } => commands::IpConfig::Dhcp {
+        } => IpConfig::Dhcp {
             dns,
             search_domains,
         },
-        IpConfigRequest::Static(config) => commands::IpConfig::Static {
-            config: commands::StaticIpConfig {
+        IpConfigRequest::Static(config) => IpConfig::Static {
+            config: StaticIpConfig {
                 ip_address: config.ip_address,
                 prefix_length: config.prefix_length,
                 gateway: config.gateway,
@@ -336,13 +336,13 @@ fn ip_command(request: IpConfigRequest) -> commands::IpConfig {
                 search_domains: config.search_domains,
             },
         },
-        IpConfigRequest::Disabled {} => commands::IpConfig::Disabled,
+        IpConfigRequest::Disabled {} => IpConfig::Disabled,
     }
 }
 
 /// Reuse the already admitted credential and configuration backing.
-fn wifi_command(request: WifiConnectRequest) -> commands::WifiConnectRequest {
-    commands::WifiConnectRequest {
+fn wifi_command(request: WifiConnectRequest) -> CommandsWifiConnectRequest {
+    CommandsWifiConnectRequest {
         ssid: request.ssid,
         password: request.password,
         bssid: request.bssid,
@@ -357,13 +357,13 @@ fn wifi_command(request: WifiConnectRequest) -> commands::WifiConnectRequest {
 async fn configure_interface(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
-    path: web::Path<InterfaceNamePath>,
+    network: Data<dyn NetworkManagement>,
+    path: Path<InterfaceNamePath>,
     payload: ValidatedJson<ConfigureInterfaceRequest>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload
         .into_inner()
-        .map(|input| commands::ConfigureInterfaceRequest {
+        .map(|input| CommandsConfigureInterfaceRequest {
             ip_config: ip_command(input.ip_config),
         });
     arrival
@@ -391,8 +391,8 @@ async fn configure_interface(
 async fn scan_wifi(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
-    query: web::Query<WifiInterfaceQuery>,
+    network: Data<dyn NetworkManagement>,
+    query: Query<WifiInterfaceQuery>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<WifiScanResult>>>>> {
     let input = arrival.copy_input(&query.interface)?;
     Ok(arrival
@@ -413,7 +413,7 @@ async fn scan_wifi(
 async fn wifi_connect_preflight(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
     payload: ValidatedJson<WifiConnectRequest>,
 ) -> RequestInput<WebResult<WebResponse<RequestInput<NetworkBody<WifiConnectPreflight>>>>> {
     arrival
@@ -444,7 +444,7 @@ async fn wifi_connect_preflight(
 async fn connect_wifi(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
     payload: ValidatedJson<WifiConnectRequest>,
 ) -> RequestInput<WebResult<WebResponse<NetworkBody<WifiStaStatus>>>> {
     arrival
@@ -477,12 +477,12 @@ async fn connect_wifi(
 async fn disconnect_wifi(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
     payload: RequestJson<WifiDisconnectRequest>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload
         .into_inner()
-        .map(|request| commands::WifiDisconnectRequest {
+        .map(|request| CommandsWifiDisconnectRequest {
             interface_name: request.interface_name,
             disable_autoconnect: request.disable_autoconnect,
         });
@@ -506,8 +506,8 @@ async fn disconnect_wifi(
 async fn wifi_status(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
-    query: web::Query<WifiInterfaceQuery>,
+    network: Data<dyn NetworkManagement>,
+    query: Query<WifiInterfaceQuery>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<WifiStaStatus>>>>> {
     let input = arrival.copy_input(&query.interface)?;
     Ok(arrival
@@ -531,7 +531,7 @@ async fn wifi_status(
 async fn list_saved_wifi(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> NetworkReply<Vec<SavedWifiConnection>> {
     let input = arrival.fixed(())?;
     Ok(arrival
@@ -555,8 +555,8 @@ async fn list_saved_wifi(
 async fn forget_wifi(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
-    path: web::Path<WifiUuidPath>,
+    network: Data<dyn NetworkManagement>,
+    path: Path<WifiUuidPath>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
     let input = arrival
         .copy_input(&path.uuid)?
@@ -583,7 +583,7 @@ async fn forget_wifi(
 async fn get_ap_status(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<ApStatus>>>>> {
     let input = arrival.fixed(())?;
     Ok(arrival
@@ -605,12 +605,12 @@ async fn get_ap_status(
 async fn configure_ap(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
     payload: ValidatedJson<ConfigureApRequest>,
 ) -> RequestInput<WebResult<WebResponse<NetworkBody<ApStatus>>>> {
     let input = payload
         .into_inner()
-        .map(|request| commands::ConfigureApRequest {
+        .map(|request| CommandsConfigureApRequest {
             ssid: request.ssid,
             password: request.password,
             channel: request.channel,
@@ -640,7 +640,7 @@ async fn configure_ap(
 async fn start_ap(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<ApStatus>>>>> {
     info!("AP start requested");
     let input = arrival.fixed(())?;
@@ -663,7 +663,7 @@ async fn start_ap(
 async fn stop_ap(
     _ctx: RequestContext,
     arrival: RequestArrival,
-    network: web::Data<dyn NetworkManagement>,
+    network: Data<dyn NetworkManagement>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<NetworkBody<ApStatus>>>>> {
     info!("AP stop requested");
     let input = arrival.fixed(())?;

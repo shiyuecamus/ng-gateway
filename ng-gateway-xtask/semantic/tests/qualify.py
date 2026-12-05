@@ -12,7 +12,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent / "fixtures"
 ROOT = BASE.parents[3]
 POLICY = ROOT / "ng-gateway-xtask/tests/fixtures/policy"
-sys.path.insert(0, str(ROOT / "ng-gateway-xtask/policy/phase-01"))
+sys.path.insert(0, str(ROOT / "ng-gateway-xtask/verification"))
 
 from fixture_inputs import materialize
 
@@ -696,8 +696,6 @@ def verify_serde_flows(binary, workspace, env):
 def verify_native_macro_arguments(binary, workspace, env):
     """Check exact expression origins in actual default, feature and test contexts."""
     materialize(POLICY / "RS007/macro_arguments", workspace)
-    locked = cargo_output(workspace, env, "generate-lockfile", "--offline")
-    assert locked.returncode == 0, locked.stderr.decode()
     file = "src/lib.rs"
     source = (workspace / file).read_bytes()
     placements = {
@@ -856,12 +854,11 @@ def verify_attributed_native_macro(binary, workspace, env):
 def compile_policy_fixture(name, workspace, env):
     """Compile the independent rule inputs before accepting a diagnostic."""
     materialize(POLICY / name, workspace)
-    for args in (
-        ("generate-lockfile", "--offline"),
-        ("check", "--locked", "--offline", "--workspace", "--all-targets"),
-    ):
-        outcome = cargo_output(workspace, env, *args)
+    if not (workspace / "Cargo.lock").is_file():
+        outcome = cargo_output(workspace, env, "generate-lockfile", "--offline")
         assert outcome.returncode == 0, outcome.stderr.decode()
+    outcome = cargo_output(workspace, env, "check", "--locked", "--offline", "--workspace", "--all-targets")
+    assert outcome.returncode == 0, outcome.stderr.decode()
 
 
 def verify_runtime_fields(binary, workspace, env):
@@ -882,6 +879,178 @@ def verify_runtime_fields(binary, workspace, env):
                                            if row["definition"] == "Handle"}
     assert actual == {"Local": {workspace / path}, "Foreign": {workspace / "runtime/src/lib.rs"}}, actual
     print("AR004: same-named nested fields resolve to the actual local or runtime Cargo library")
+
+
+def verify_rust_use_sites(binary, workspace, env):
+    """Exercise the default and test targets, including source tokens passed into macros."""
+    compile_policy_fixture("RS004/use_sites", workspace, env)
+    for arguments, case in (
+        (("--lib",), "positive::tests::exported_macro_retains_its_defining_crate"),
+        (("--lib",), "positive::tests::projections_keep_their_owning_trait_and_impl_bindings"),
+        (("--lib",), "positive::tests::attributed_projections_use_compiled_generic_bindings"),
+        (("--lib",), "positive::generated_tests::separate_module_is_allowed"),
+        (("--lib",), "negative::tests::conditional_source_still_compiles"),
+        (("--lib",), "negative::tests::attributed_and_derived_bodies_switch_in_the_test_target"),
+        (("--lib",), "negative::tests::a_nested_macro_keeps_the_original_type_binding"),
+        (("--lib",), "positive::tests::nested_record_uses_alias"),
+        (("--lib",), "negative::tests::nested_record_uses_enum"),
+        (("--lib",), "positive::tests::attributed_macro_uses_short_variant"),
+        (("--lib",), "negative::tests::attributed_macro_uses_qualified_variant"),
+        (("--test", "default_library"), "an_external_test_uses_the_default_library_body_and_exported_macro"),
+    ):
+        result = cargo_output(workspace, env, "test", "--locked", "--offline", "-p", "path_consumer",
+                              *arguments, case, "--", "--exact")
+        assert result.returncode == 0, result.stderr.decode()
+        assert f"test {case} ... ok".encode() in result.stdout.splitlines(), result.stdout
+        assert b"test result: ok. 1 passed; 0 failed; 0 ignored;" in result.stdout
+
+    owner, consumer = ("owner/src/lib.rs", "consumer/src/lib.rs")
+    positive = "consumer/src/positive.rs"
+    negative = "consumer/src/negative.rs"
+    for harness in (False, True):
+        files = [{"file": file, "queries": [{"kind": "crate_rust_use_sites"}]} for file in (owner, consumer)]
+        files.append({"file": positive, "queries": [{"kind": "resolve_module_binding", "name": name}
+                                                   for name in ("Builder", "TokioRuntimeBuilder")]})
+        outcome = invoke(binary, {"workspace": str(workspace), "all_targets": harness,
+                                   "test_cfg": harness, "files": files}, env)
+        assert outcome.returncode == 0, outcome.stderr.decode()
+        report = json.loads(outcome.stdout)
+        assert report["test_cfg"] is harness and report["all_targets"] is harness
+        resolved = {}
+        advice = {}
+        definitions = {}
+        for entry in report["files"][:2]:
+            found, = entry["results"]
+            assert found["kind"] == "crate_rust_use_sites"
+            krate, = found["crates"]
+            assert Path(krate["crate_root"]) == workspace / entry["file"]
+            assert ("test" in krate["cfg_flags"]) is harness
+            for module in krate["modules"]:
+                name = Path(module["file"]).relative_to(workspace).as_posix()
+                assert name not in resolved, name
+                source = (workspace / name).read_bytes()
+                resolved[name] = [
+                    (row["rule"], source[row["span"]["start"]:row["span"]["end"]].decode(),
+                     row.get("expected_name"))
+                    for row in module["findings"]
+                ]
+                advice[name] = {row["import"]["path"] for row in module["findings"] if "import" in row}
+                definitions[name] = {source[row["span"]["start"]:row["span"]["end"]].decode(): row["definition"]
+                                     for row in module["findings"] if "definition" in row}
+        assert set(resolved) == {owner, consumer, positive, negative}, resolved
+        assert not any(resolved[name] for name in (owner, consumer, positive)), resolved
+        rejected = resolved[negative]
+        for reason, source in (
+            ("qualified_type", "Projection::Item"),
+            ("qualified_type", "path_owner::backend::Builder"),
+            ("qualified_type", "anyhow::Result<path_owner::backend::Builder>"),
+            ("qualified_call_or_value", "path_owner::backend::Builder::begin"),
+            ("qualified_call_or_value", "path_owner::backend::Packet::Receipt"),
+            ("qualified_call_or_value", "tokio::time::sleep"),
+            ("expanded_test_configuration", "selects_test!()"),
+        ):
+            assert (reason, source, None) in rejected, rejected
+        assert rejected.count(("qualified_type", "Projection::Item", None)) == 3, rejected
+        assert rejected.count(("qualified_type", "path_owner::backend::Builder", None)) == 4, rejected
+        assert ("expanded_test_configuration", "#[test_body]\npub struct Attribute;", None) in rejected, rejected
+        assert ("expanded_test_configuration", "#[derive(TestBody)]", None) in rejected, rejected
+        for bad, expected in (("Result as IoResult", "StdResult"), ("ErrorKind as StdIoErrorKind", "StdErrorKind"),
+                              ("anyhow::Result as ContextResult", "AnyhowResult"), ("IoResult<()>", "StdResult"),
+                              ("StdIoErrorKind", "StdErrorKind"),
+                              ("ContextResult<Option<StdIoErrorKind>>", "AnyhowResult")):
+            assert ("standard_error_alias", bad, expected) in rejected, rejected
+        assert "tokio::time" in advice[negative], advice[negative]
+        variant = definitions[negative]["path_owner::backend::Packet::Receipt"]
+        assert variant == {"crate_root": str(workspace / owner), "definition": "backend::Packet::Receipt"}, variant
+        assert (("qualified_call_or_value", "std::io::ErrorKind::Other", None) in rejected) is harness
+        assert (("qualified_call_or_value", "std::io::ErrorKind::TimedOut", None) in rejected) is harness
+        builders = {}
+        for found in report["files"][2]["results"]:
+            context, = found["contexts"]
+            identity, = (binding for binding in context["bindings"] if binding["namespace"] == "type")
+            builders[found["name"]] = (Path(identity["crate_root"]), identity["definition"])
+        assert builders["Builder"] == (workspace / owner, "backend::Builder")
+        path, definition = builders["TokioRuntimeBuilder"]
+        assert "tokio-1.53.3" in path.parts and definition.endswith("::Builder"), builders
+    print("RS001/RS004 and function test-mode branching: Cargo default and harness, two Builder identities, "
+          "three error aliases, attributed generic projections and twelve executed behaviors across macro forms")
+
+
+def verify_aliases_and_use_sites(binary, workspace, env):
+    verify_aliases(binary, workspace / "bindings", env)
+    verify_rust_use_sites(binary, workspace / "use-sites", env)
+
+
+def verify_sdk_use_sites(binary, output, compiler):
+    """Compile the actual distribution consumers against the current staged SDK."""
+    from build_receipt import BuildReceipt
+    from check import digest, require
+    from release.sdk_staging import FIXTURES, check_archived_sources, lock_consumer, registry, stage_consumer
+
+    output.mkdir()
+    release = BuildReceipt.load(output, copy_events=False)
+    require(release is not None, "Consumer use-site checking needs the current shared Release")
+    target = Path(release.manifest["target"])
+    packages = target / "package"
+    expected = check_archived_sources(packages, release.manifest["inputs_sha256"])
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("NG_", "CARGO_", "RUSTUP_", "RUSTFLAGS"))}
+    env.update(RUSTUP_TOOLCHAIN=compiler, CARGO_BUILD_JOBS="2", CARGO_TARGET_DIR=str(target / "sdk-use-sites-cargo"))
+    # All three workspaces resolve the same original SDK source and the four staged archives.
+    cargo_home = output / "cargo-home"
+    cargo_home.mkdir()
+    env["CARGO_HOME"] = str(cargo_home)
+    cases, violations = {}, []
+    with registry(packages) as (index, sums):
+        require(sums == expected, "Staged SDK use-site inputs changed")
+        for role in ("budget", "northward", "southward"):
+            work = output / role
+            inputs = stage_consumer(role, work, index)
+            lock = lock_consumer(role, work, index, sums, env)
+            command = ["cargo", "check", "--locked", "--all-targets"]
+            with (work / "check.stdout").open("xb") as out, (work / "check.stderr").open("xb") as err:
+                checked = subprocess.run(command, cwd=work, env=env, stdout=out, stderr=err, check=False, timeout=420)
+            require(checked.returncode == 0, f"Staged SDK {role} Cargo check failed, see {err.name}")
+            file = "src/lib.rs"
+            reports = {}
+            for mode, test in (("default", False), ("test", True)):
+                request = {"workspace": str(work), "all_targets": test, "test_cfg": test,
+                           "files": [{"file": file, "queries": [{"kind": "crate_rust_use_sites"}]}]}
+                (work / f"{mode}-request.json").write_text(json.dumps(request) + "\n")
+                raw = invoke(binary, request, env)
+                log = work / f"{mode}.json"
+                log.write_bytes(raw.stdout)
+                (work / f"{mode}.stderr").write_bytes(raw.stderr)
+                require(raw.returncode == 0, f"Staged SDK {role} {mode} did not resolve: {raw.stderr.decode(errors='replace')}")
+                report = json.loads(raw.stdout)
+                item, = report["files"]
+                result, = item["results"]
+                krate, = result["crates"]
+                require(item["file"] == file and report["test_cfg"] is test and report["all_targets"] is test
+                        and Path(krate["crate_root"]) == work / file and ("test" in krate["cfg_flags"]) is test,
+                        f"Wrong Cargo {mode} root for the staged SDK {role}")
+                count = sum(module["inspected_paths"] for module in krate["modules"])
+                require(count > 0, f"No inspected Rust paths in the staged SDK {role} {mode}")
+                for module in krate["modules"]:
+                    relative = Path(module["file"]).relative_to(work)
+                    violations.extend((FIXTURES / role / relative, mode, finding) for finding in module["findings"])
+                reports[mode] = {"inspected_paths": count, "report_sha256": digest(log)}
+            require(all(digest(work / name) == inputs[name] for name in inputs if name.endswith(".rs")),
+                    f"Staged SDK {role} source changed during use-site inspection")
+            cases[role] = {"inputs_sha256": inputs, "cargo_lock_sha256": digest(lock), "cargo_check_exit": checked.returncode,
+                           "cargo_check_stdout_sha256": digest(work / "check.stdout"),
+                           "cargo_check_stderr_sha256": digest(work / "check.stderr"), "modes": reports}
+    require(check_archived_sources(packages, release.manifest["inputs_sha256"]) == expected,
+            "Staged SDK archives changed during use-site inspection")
+    for file, mode, finding in violations:
+        line = file.read_bytes().count(b"\n", 0, finding["span"]["start"]) + 1
+        print(f"{file.relative_to(ROOT)}:{line}: {mode}: {finding}", file=sys.stderr)
+    require(not violations, f"{len(violations)} staged SDK consumer use-site diagnostics")
+    with (output / "terminal.json").open("x") as stream:
+        json.dump({"schema_version": 1, "release_sha256": digest(release.path), "archives_sha256": expected,
+                   "exit_code": 0, "consumers": cases}, stream, indent=2)
+        stream.write("\n")
+    print(f"RS004: {len(cases)} actual staged SDK consumers checked under default and test Cargo modes")
 
 
 def verify_ambient_calls(binary, workspace, env):
@@ -906,7 +1075,7 @@ def verify_policy_fixtures(binary, workspace, env):
     qualified = []
     for name, verify in (
         ("rs003", verify_import_origins),
-        ("rs004", verify_aliases),
+        ("rs004", verify_aliases_and_use_sites),
         ("rs005", verify_fallible_methods),
         ("ar005", verify_consumers),
         ("ar002", verify_public_surface),
@@ -941,15 +1110,20 @@ def main():
     parser.add_argument("--cross-target")
     parser.add_argument("--suite", choices=("complete", "compiler", "policy"), default="complete")
     parser.add_argument("--rule-results", type=Path, help="write the rule IDs after their compiler fixtures pass")
+    parser.add_argument("--sdk-use-sites", type=Path, help="retain compiler results for the actual staged SDK workspaces")
     args = parser.parse_args()
     if args.suite == "policy" and args.cross_target:
         parser.error("The cross target belongs to the compiler suite")
+    if args.sdk_use_sites and args.suite != "complete":
+        parser.error("The staging SDK checks belong to the complete qualifier")
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory(prefix="ng-semantic-qualification-") as owned:
         workspace = Path(owned).resolve()
         channel = subprocess.check_output(["rustup", "show", "active-toolchain"], cwd=ROOT, text=True).split()[0]
         env = {**os.environ, "CARGO_TARGET_DIR": str(workspace / "target"), "RUSTUP_TOOLCHAIN": channel}
         print(subprocess.check_output(["rustc", "--version"], cwd=workspace, env=env, text=True).strip())
+        if args.sdk_use_sites:
+            verify_sdk_use_sites(binary, args.sdk_use_sites, channel)
         if args.suite == "policy":
             write_rules(args.rule_results, verify_policy_fixtures(binary, workspace, env))
             return

@@ -1,7 +1,8 @@
 //! Shared wire-schema generation for the development tool.
 
+use ng_gateway_models::value::data_type::DataType;
 use schemars::{generate::SchemaSettings, json_schema, JsonSchema, Schema, SchemaGenerator};
-use serde_json::{json, Value};
+use serde_json::{json, Result as JsonResult, Value};
 use std::{borrow::Cow, error::Error, fs, path::Path};
 
 /// Describe all recursively representable `serde_json::Value` variants.
@@ -24,6 +25,22 @@ impl JsonSchema for JsonValue {
                 {"type": "object", "additionalProperties": value},
             ],
         })
+    }
+}
+
+/// Canonical configured value type shared by point and action contracts.
+pub(super) struct DataTypeCode;
+
+impl JsonSchema for DataTypeCode {
+    fn schema_name() -> Cow<'static, str> {
+        "DataTypeCode".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let codes: Vec<_> = (0..=DataType::Int128 as i16)
+            .filter(|&code| DataType::try_from(code).is_ok())
+            .collect();
+        schemars::json_schema!({"type": "integer", "enum": codes})
     }
 }
 
@@ -66,7 +83,7 @@ pub(super) fn numeric_filter_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Describe the named JSON request in its deserialization direction.
-pub(super) fn request<Request: JsonSchema>() -> serde_json::Result<Value> {
+pub(super) fn request<Request: JsonSchema>() -> JsonResult<Value> {
     let schema = SchemaSettings::draft2020_12()
         .for_deserialize()
         .into_generator()
@@ -75,7 +92,7 @@ pub(super) fn request<Request: JsonSchema>() -> serde_json::Result<Value> {
 }
 
 /// Generate each named root with its own Serde direction.
-pub(super) fn roots<Request: JsonSchema, View: JsonSchema>() -> serde_json::Result<(Value, Value)> {
+pub(super) fn roots<Request: JsonSchema, View: JsonSchema>() -> JsonResult<(Value, Value)> {
     let output = SchemaSettings::draft2020_12()
         .for_serialize()
         .into_generator()

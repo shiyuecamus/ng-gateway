@@ -5,8 +5,9 @@ use crate::{
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use ng_gateway_models::{
     control::write::WriteValueError,
-    value::{data_type::DataType, NGValue, NGValueCastError},
+    value::{binary::BinaryValue, data_type::DataType, NGValue, NGValueCastError},
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Protocol-agnostic value coercion utilities.
@@ -486,9 +487,7 @@ impl ValueCodec {
             DataType::Float32 => Some(NGValue::Float32(value as f32)),
             DataType::Float64 => Some(NGValue::Float64(value)),
             DataType::String => Some(NGValue::String(Arc::<str>::from(value.to_string()))),
-            DataType::Binary => Some(NGValue::Binary(
-                ng_gateway_models::value::binary::BinaryValue::from(&value.to_be_bytes()),
-            )),
+            DataType::Binary => Some(NGValue::Binary(BinaryValue::from(&value.to_be_bytes()))),
             DataType::Timestamp => {
                 // Timestamp is represented as Unix epoch milliseconds in `i64`.
                 // Avoid float-to-int wrap on extreme values.
@@ -517,13 +516,11 @@ impl ValueCodec {
             } else {
                 "false"
             }))),
-            DataType::Binary => Some(NGValue::Binary(
-                ng_gateway_models::value::binary::BinaryValue::from(if value {
-                    &[1u8; 1]
-                } else {
-                    &[0u8; 1]
-                }),
-            )),
+            DataType::Binary => Some(NGValue::Binary(BinaryValue::from(if value {
+                &[1u8; 1]
+            } else {
+                &[0u8; 1]
+            }))),
             DataType::Timestamp => None,
             // All other types are numeric-like here; delegate to the unified numeric path.
             _ => Self::coerce_f64_to_value(if value { 1.0 } else { 0.0 }, expected, t),
@@ -565,9 +562,7 @@ impl ValueCodec {
             DataType::Float32 => Some(NGValue::Float32(value as f32)),
             DataType::Float64 => Some(NGValue::Float64(value as f64)),
             DataType::String => Some(NGValue::String(Arc::<str>::from(value.to_string()))),
-            DataType::Binary => Some(NGValue::Binary(
-                ng_gateway_models::value::binary::BinaryValue::from(&value.to_be_bytes()),
-            )),
+            DataType::Binary => Some(NGValue::Binary(BinaryValue::from(&value.to_be_bytes()))),
             DataType::Timestamp => {
                 // Avoid u64 -> i64 wrap.
                 if value > i64::MAX as u64 {
@@ -601,9 +596,7 @@ impl ValueCodec {
             DataType::Float32 => Some(NGValue::Float32(value as f32)),
             DataType::Float64 => Some(NGValue::Float64(value as f64)),
             DataType::String => Some(NGValue::String(Arc::<str>::from(value.to_string()))),
-            DataType::Binary => Some(NGValue::Binary(
-                ng_gateway_models::value::binary::BinaryValue::from(&value.to_be_bytes()),
-            )),
+            DataType::Binary => Some(NGValue::Binary(BinaryValue::from(&value.to_be_bytes()))),
             DataType::Timestamp => Some(NGValue::Timestamp(value)),
         }
     }
@@ -666,7 +659,7 @@ impl ValueCodec {
     /// Parse a JSON value as epoch milliseconds (UTC).
     /// - String: RFC3339 parsed in any offset, converted to UTC ms
     /// - Number: treated as epoch milliseconds
-    pub fn json_to_timestamp_ms(v: &serde_json::Value) -> Option<i64> {
+    pub fn json_to_timestamp_ms(v: &Value) -> Option<i64> {
         if let Some(s) = v.as_str() {
             if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
                 return Some(dt.timestamp_millis());
@@ -695,12 +688,11 @@ impl ValueCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_models::value::binary::BinaryValue;
 
     #[test]
     fn rejected_uplink_diagnostic_does_not_expand_the_untrusted_payload() {
-        let value = NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
-            &[0xab; 8192],
-        ));
+        let value = NGValue::Binary(BinaryValue::from(&[0xab; 8192]));
         let error = ValueCodec::wire_to_logical_value(
             &value,
             DataType::Binary,

@@ -1,32 +1,38 @@
+use web::{Data, ServiceConfig};
 pub(super) mod receiver;
 
 use super::topology;
 
 use crate::{
+    api::boot::import::{
+        self,
+        transport::{self, Service},
+    },
     extractors::{
         query::{page_sort, page_window},
         ValidatedJson, ValidatedPath, ValidatedQuery,
     },
     ingress::{decode::copy_for_validation, RequestArrival},
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     DriverTemplateReads, ManagementServices,
 };
 use actix_multipart::Multipart;
 use actix_web::{http::Method, web};
 use ng_gateway_contracts::management::device::{
+    DeviceCreateRequest, DeviceCreateView, DeviceDetailRequest, DeviceDetailView,
     DevicePageRequest, DevicePageView, DeviceUpdateRequest, DeviceUpdateView,
 };
 use ng_gateway_domain::{
     domain::{
         action::NewAction,
         common::{BatchDeletePayload, ClearByChannelPayload, PathId},
-        device::{ChangeDeviceStatus, DeviceInfo, DevicePageQuery, NewDevice, UpdateDevice},
+        device::{ChangeDeviceStatus, DevicePageQuery, NewDevice, UpdateDevice},
         import::{CommitResult, ImportPreview, PreparedActionCommit, PreparedPointCommit},
         point::NewPoint,
     },
     enums::common::{EntityType, Operation},
-    error::{rbac::RBACError, NGResult},
+    error::{rbac::RBACError, NGError, NGResult},
     ports::topology::DeviceRead,
     rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
     web::input::RequestInput,
@@ -56,63 +62,40 @@ async fn require_unique_name(
     Ok(())
 }
 
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route(
-        "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
-    )
-    .route(
-        "/change-status",
-        web::put().to(crate::response::handler::RetainedHandler(change_status)),
-    )
-    .route(
-        "/batch-delete",
-        web::post().to(crate::response::handler::RetainedHandler(batch_delete)),
-    )
-    .route(
-        "/clear",
-        web::post().to(crate::response::handler::RetainedHandler(clear)),
-    )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    )
-    .route(
-        "{id}/import-point-preview",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_point_preview,
-        )),
-    )
-    .route(
-        "{id}/import-point-commit",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_point_commit,
-        )),
-    )
-    .route(
-        "{id}/import-action-preview",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_action_preview,
-        )),
-    )
-    .route(
-        "{id}/import-action-commit",
-        web::post().to(crate::response::handler::RetainedHandler(
-            import_action_commit,
-        )),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/detail/{id}",
+            web::get().to(handler::RetainedHandler(get_by_id)),
+        )
+        .route(
+            "/change-status",
+            web::put().to(handler::RetainedHandler(change_status)),
+        )
+        .route(
+            "/batch-delete",
+            web::post().to(handler::RetainedHandler(batch_delete)),
+        )
+        .route("/clear", web::post().to(handler::RetainedHandler(clear)))
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)))
+        .route(
+            "{id}/import-point-preview",
+            web::post().to(handler::RetainedHandler(import_point_preview)),
+        )
+        .route(
+            "{id}/import-point-commit",
+            web::post().to(handler::RetainedHandler(import_point_commit)),
+        )
+        .route(
+            "{id}/import-action-preview",
+            web::post().to(handler::RetainedHandler(import_action_preview)),
+        )
+        .route(
+            "{id}/import-action-commit",
+            web::post().to(handler::RetainedHandler(import_action_commit)),
+        );
 }
 
 #[instrument(name = "init-device-rbac", skip(router_prefix, perm_checker))]
@@ -245,7 +228,7 @@ pub(crate) async fn init_rbac_rules(
 /// Retrieve a device page with a decimal total and an optional exact channel filter.
 pub async fn page(
     params: ValidatedQuery<DevicePageRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<DevicePageView>>> {
     let parts = params.into_inner().into_parts();
     match page_query(parts.value, parts.retention.storage_credit()) {
@@ -274,10 +257,10 @@ fn page_query(params: DevicePageRequest, receiving: &DataLease) -> WebResult<Dev
     })
 }
 pub async fn get_by_id(
-    req: ValidatedPath<PathId>,
+    req: ValidatedPath<DeviceDetailRequest>,
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
-) -> WebResult<RequestInput<WebResult<WebResponse<DeviceInfo>>>> {
+    state: Data<ManagementServices>,
+) -> WebResult<RequestInput<WebResult<WebResponse<DeviceDetailView>>>> {
     let input = arrival.fixed(())?.map(|()| DeviceRead::Detail(req.id));
     Ok(state
         .topology
@@ -286,9 +269,9 @@ pub async fn get_by_id(
 }
 
 pub async fn create(
-    device: ValidatedJson<NewDevice>,
-    state: web::Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+    device: ValidatedJson<DeviceCreateRequest>,
+    state: Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<DeviceCreateView>>> {
     let input = device.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -299,7 +282,13 @@ pub async fn create(
         return input.map(|_| Err(error));
     }
     let result = {
-        let input = match input.singleton().transpose() {
+        let command = input.map(|request| NewDevice {
+            channel_id: request.channel_id,
+            device_name: request.device_name,
+            device_type: request.device_type,
+            driver_config: request.driver_config,
+        });
+        let input = match command.singleton().transpose() {
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
@@ -307,14 +296,14 @@ pub async fn create(
     };
     result.map(|result| {
         result
-            .map(|()| WebResponse::ok(true))
+            .map(|()| WebResponse::ok(DeviceCreateView(true)))
             .map_err(WebError::from)
     })
 }
 
 pub async fn update(
     device: ValidatedJson<DeviceUpdateRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<DeviceUpdateView>>> {
     let input = device.into_inner();
     let validation = async {
@@ -348,7 +337,7 @@ pub async fn update(
 
 pub async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
     let input = match arrival.fixed(params.id)?.singleton().transpose() {
@@ -375,7 +364,7 @@ pub async fn delete(
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
     payload: ValidatedJson<BatchDeletePayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
         .device_commands
@@ -390,7 +379,7 @@ pub async fn batch_delete(
 
 pub async fn change_status(
     req: ValidatedJson<ChangeDeviceStatus>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = req.into_inner();
     let reader = match state.topology.reader() {
@@ -425,7 +414,7 @@ pub async fn change_status(
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
     payload: ValidatedJson<ClearByChannelPayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload.into_inner();
     let reader = match state.topology.reader() {
@@ -463,15 +452,15 @@ pub async fn clear(
 pub async fn import_point_preview(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    templates: web::Data<DriverTemplateReads>,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    templates: Data<DriverTemplateReads>,
+    imports: Data<Service>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ImportPreview>>>> {
     let driver = templates
         .repository()?
         .device_template(params.id)
         .await
-        .map_err(ng_gateway_domain::error::NGError::from)?;
+        .map_err(NGError::from)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let driver_type = driver.driver_type;
@@ -494,7 +483,7 @@ pub async fn import_point_preview(
                 let total = rows.len();
                 let validation = template
                     .validate_and_normalize_rows(rows, &metadata.locale, limits, &mut *check)
-                    .map_err(crate::api::boot::import::transport::parse_error)?;
+                    .map_err(transport::parse_error)?;
                 let (valids, errors, warn_count) =
                     (validation.rows, validation.errors, validation.summary.warn);
 
@@ -535,16 +524,16 @@ pub async fn import_point_preview(
 pub async fn import_point_commit(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    state: web::Data<ManagementServices>,
-    templates: web::Data<DriverTemplateReads>,
+    state: Data<ManagementServices>,
+    templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    imports: Data<Service>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
     let driver = templates
         .repository()?
         .device_template(params.id)
         .await
-        .map_err(super::import::commit_template_error)?;
+        .map_err(import::commit_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let entity_id = params.id;
@@ -568,7 +557,7 @@ pub async fn import_point_commit(
 
                 let total_rows = rows.len();
                 let (valids, errors, warn_count) =
-                    super::import::validate_for_commit(&template, rows, &locale, limits, check)?;
+                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
                 let valid_count = valids.len();
 
                 let points: Vec<NewPoint> = template
@@ -633,15 +622,15 @@ pub async fn import_point_commit(
 pub async fn import_action_preview(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    templates: web::Data<DriverTemplateReads>,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    templates: Data<DriverTemplateReads>,
+    imports: Data<Service>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ImportPreview>>>> {
     let driver = templates
         .repository()?
         .device_template(params.id)
         .await
-        .map_err(ng_gateway_domain::error::NGError::from)?;
+        .map_err(NGError::from)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let driver_type = driver.driver_type;
@@ -663,7 +652,7 @@ pub async fn import_action_preview(
                 let total = rows.len();
                 let validation = template
                     .validate_and_normalize_rows(rows, &metadata.locale, limits, &mut *check)
-                    .map_err(crate::api::boot::import::transport::parse_error)?;
+                    .map_err(transport::parse_error)?;
                 let (valids, errors, warn_count) =
                     (validation.rows, validation.errors, validation.summary.warn);
 
@@ -700,16 +689,16 @@ pub async fn import_action_preview(
 pub async fn import_action_commit(
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
-    state: web::Data<ManagementServices>,
-    templates: web::Data<DriverTemplateReads>,
+    state: Data<ManagementServices>,
+    templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
-    imports: web::Data<crate::api::boot::import::transport::Service>,
+    imports: Data<Service>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
     let driver = templates
         .repository()?
         .device_template(params.id)
         .await
-        .map_err(super::import::commit_template_error)?;
+        .map_err(import::commit_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let entity_id = params.id;
@@ -733,7 +722,7 @@ pub async fn import_action_commit(
 
                 let total_rows = rows.len();
                 let (valids, errors, warn_count) =
-                    super::import::validate_for_commit(&template, rows, &locale, limits, check)?;
+                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
                 let valid_count = valids.len();
 
                 // Map each row to NewAction (single parameter)

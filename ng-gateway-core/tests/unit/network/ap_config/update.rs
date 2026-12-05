@@ -1,37 +1,38 @@
 //! Complete native-source transformations exercise candidate admission before file effects.
 
 use super::*;
-use ng_gateway_domain::domain::network::{
-    PlatformSupport, StaApCapability, WifiBand, WirelessInterfaceCapability,
+use crate::request_input_fixture;
+use ng_gateway_domain::{
+    domain::network::{PlatformSupport, StaApCapability, WifiBand, WirelessInterfaceCapability},
+    error::NGError,
 };
 use ng_gateway_runtime::admission::ByteBudget;
-use std::fs;
+use std::{error::Error as StdError, fs, io::ErrorKind as StdErrorKind};
 
 /// A required malformed source preserves the real native encoding fault, not a fabricated absence.
 #[test]
 fn required_native_source_failure_is_preserved_before_any_output_or_transaction(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(directory.path().join(AP_ENV_FILE), [0xff, 0xfe])?;
     fs::write(directory.path().join(HOSTAPD_CONF_FILE), "channel=6\n")?;
-    let Err(ng_gateway_domain::error::NGError::ApFile(error)) =
-        plan(&context, path, &caps(ApMode::Concurrent), &channels())
+    let Err(NGError::ApFile(error)) = plan(&context, path, &caps(ApMode::Concurrent), &channels())
     else {
         return Err("required source fault was hidden".into());
     };
     assert_eq!(error.file, 0);
-    assert_eq!(error.kind, io::ErrorKind::InvalidData);
+    assert_eq!(error.kind, StdErrorKind::InvalidData);
     assert_eq!(fs::read(directory.path().join(AP_ENV_FILE))?, [0xff, 0xfe]);
     assert!(!directory.path().join(".ap-config.intent").exists());
     fs::remove_file(directory.path().join(AP_ENV_FILE))?;
-    let Err(ng_gateway_domain::error::NGError::ApFile(error)) = restore_plan(&context, path) else {
+    let Err(NGError::ApFile(error)) = restore_plan(&context, path) else {
         return Err("missing required source was hidden".into());
     };
     assert_eq!(error.file, 0);
-    assert_eq!(error.kind, io::ErrorKind::NotFound);
+    assert_eq!(error.kind, StdErrorKind::NotFound);
     assert!(!directory.path().join(".ap-config.intent").exists());
     Ok(())
 }
@@ -113,9 +114,9 @@ fn channels() -> [ApUsableChannel; 1] {
 /// Dedicated mode chooses a real AP card and its phy even when the STA is enumerated first.
 #[test]
 fn dedicated_card_target_phy_and_all_three_interface_fields_share_one_snapshot(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(
@@ -158,9 +159,9 @@ fn dedicated_card_target_phy_and_all_three_interface_fields_share_one_snapshot(
 /// A configured suitable dedicated card wins; same-phy aliases and STA-only cards never qualify.
 #[test]
 fn dedicated_selection_is_stable_and_rejects_same_radio_or_missing_ap_role(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(
@@ -201,9 +202,9 @@ fn dedicated_selection_is_stable_and_rejects_same_radio_or_missing_ap_role(
 /// The snapshot remains the source of target and candidates even if an outside writer changes disk.
 #[test]
 fn target_query_and_preparation_do_not_reopen_a_different_source_generation(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(
@@ -246,9 +247,9 @@ fn target_query_and_preparation_do_not_reopen_a_different_source_generation(
 /// All mode/channel targets derive from the same complete source snapshot; custom bytes survive.
 #[test]
 fn streamed_mode_and_channel_rewrite_preserves_unrelated_credentials_comments_and_fields(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     let env=b"# retained\r\nSTA_IFACE=\"wlan0\"\r\n AP_IFACE = \"wlan0\"\r\nAP_EXCLUSIVE=\"true\"\r\nCUSTOM=keep\r\n";
@@ -287,9 +288,9 @@ fn streamed_mode_and_channel_rewrite_preserves_unrelated_credentials_comments_an
 /// Missing runtime-owned keys are made coherent rather than silently publishing an incomplete plan.
 #[test]
 fn rewrite_upserts_required_keys_and_preserves_optional_native_absence(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(
@@ -318,10 +319,9 @@ fn rewrite_upserts_required_keys_and_preserves_optional_native_absence(
 
 /// A coherent existing configuration produces no write plan and no new filesystem names.
 #[test]
-fn matching_runtime_mode_and_usable_channel_are_a_real_noop(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn matching_runtime_mode_and_usable_channel_are_a_real_noop() -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let context = crate::request_input_fixture::input(&original, || ())?;
+    let context = request_input_fixture::input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(
@@ -342,9 +342,9 @@ fn matching_runtime_mode_and_usable_channel_are_a_real_noop(
 /// Candidate admission/refusal cannot alter originals; exactly the same domain later succeeds.
 #[test]
 fn transformation_zero_and_partial_quota_leave_exact_source_then_same_domain_recovers(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     let env = b"STA_IFACE=wlan0\nAP_IFACE=wlan0\nAP_EXCLUSIVE=true\n";
@@ -383,9 +383,9 @@ fn transformation_zero_and_partial_quota_leave_exact_source_then_same_domain_rec
 /// Unusable/missing native identity and unreadable optional files never trigger lossy publication.
 #[test]
 fn invalid_native_identity_refuses_and_optional_invalid_utf8_is_not_overwritten(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(256 * 1024)?;
-    let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+    let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
     let directory = tempfile::tempdir()?;
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(

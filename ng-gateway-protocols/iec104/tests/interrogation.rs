@@ -3,8 +3,9 @@ use ng_proto_iec104::{
     command::{Message, Request},
     interrogation::{Conclusion, Error, Kind, Progress, Transaction},
 };
+use std::error::Error as StdError;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 fn request(type_id: u8, qualifier: u8, ca: u16) -> TestResult<(Request, Identifier, [u8; 4])> {
     let common = ca.to_le_bytes();

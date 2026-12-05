@@ -10,6 +10,7 @@
 //! - Prefer snapshotting owned driver handles before awaiting.
 
 use super::{super::lifecycle::StartPolicy, NGSouthwardManager};
+use crate::southward::native_driver::RuntimeDriver;
 use chrono::Utc;
 use ng_gateway_domain::error::{
     lifecycle::{ShutdownComponent, ShutdownStageFailure},
@@ -23,11 +24,7 @@ impl NGSouthwardManager {
     /// Wait until a driver's connection reaches Connected or Failed, with timeout.
     ///
     /// This is a thin wrapper used by lifecycle helpers to provide a unified "start + wait" semantic.
-    async fn wait_for_final(
-        &self,
-        driver: &super::native_driver::RuntimeDriver,
-        timeout_ms: u64,
-    ) -> NGResult<()> {
+    async fn wait_for_final(&self, driver: &RuntimeDriver, timeout_ms: u64) -> NGResult<()> {
         let mut rx = driver.subscribe_connection_state();
 
         match timeout(Duration::from_millis(timeout_ms), async move {
@@ -105,6 +102,17 @@ impl NGSouthwardManager {
     /// Retain the fenced runtime owner and diagnostics if retirement fails.
     /// Every wait uses the caller's original deadline, independent of connection establishment.
     pub async fn shutdown(&self, deadline: Instant) -> NGResult<()> {
+        self.quiesce(deadline).await?;
+        self.release_quiescent_channels()
+    }
+
+    /// Keep final snapshots and channel metadata readable until the forwarder seals its prefix.
+    pub(crate) fn release_quiescent_channels(&self) -> NGResult<()> {
+        self.remove_revoked_channels(&self.get_channel_ids())
+    }
+
+    /// Close and join every producer without releasing the last published snapshots.
+    pub(crate) async fn quiesce(&self, deadline: Instant) -> NGResult<()> {
         self.runtime.snapshot_gc.request_stop(deadline);
         let mut failures = Vec::new();
         let channel_ids = self.get_channel_ids();
@@ -127,7 +135,7 @@ impl NGSouthwardManager {
                                 "Channel {channel_id} did not retire before the original process shutdown deadline"
                             ))
                         })??;
-                    self.remove_revoked_channels(&[channel_id])
+                    Ok::<(), NGError>(())
                 }
                 .await;
                 if let Err(error) = result {

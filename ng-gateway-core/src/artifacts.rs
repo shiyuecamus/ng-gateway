@@ -11,7 +11,6 @@ use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::error::{DriverError, NorthwardError};
 use std::{
-    env,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -48,10 +47,16 @@ impl BuiltinArtifacts {
         tracing::info!("Starting builtin artifacts synchronization...");
 
         // Complete both bounded native scans before opening the database transaction.
-        let drivers =
-            Self::scan_builtin_drivers(&images, &Path::new(DRIVER_DIR).join(BUILTIN_DIR)).await?;
-        let plugins =
-            Self::scan_builtin_plugins(&images, &Path::new(PLUGIN_DIR).join(BUILTIN_DIR)).await?;
+        let drivers = Self::scan_builtin_drivers(
+            &images,
+            &images.paths().resolve(DRIVER_DIR).join(BUILTIN_DIR),
+        )
+        .await?;
+        let plugins = Self::scan_builtin_plugins(
+            &images,
+            &images.paths().resolve(PLUGIN_DIR).join(BUILTIN_DIR),
+        )
+        .await?;
         store
             .synchronize(DiscoveredArtifacts { drivers, plugins }, limits, receiving)
             .await?;
@@ -95,7 +100,16 @@ impl BuiltinArtifacts {
                 os_type: probe.os_type.into(),
                 os_arch: probe.os_arch.into(),
                 size: probe.size,
-                path: normalize_runtime_relative_path(&path),
+                path: Path::new(DRIVER_DIR)
+                    .join(BUILTIN_DIR)
+                    .join(entry.file_name())
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| {
+                        NGError::ConfigurationError(
+                            "Builtin artifact registration path must be UTF-8".into(),
+                        )
+                    })?,
                 checksum: probe.checksum,
                 metadata,
             });
@@ -139,7 +153,16 @@ impl BuiltinArtifacts {
                 os_type: probe.os_type.into(),
                 os_arch: probe.os_arch.into(),
                 size: probe.size,
-                path: normalize_runtime_relative_path(&path),
+                path: Path::new(PLUGIN_DIR)
+                    .join(BUILTIN_DIR)
+                    .join(entry.file_name())
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| {
+                        NGError::ConfigurationError(
+                            "Builtin artifact registration path must be UTF-8".into(),
+                        )
+                    })?,
                 checksum: probe.checksum,
                 metadata,
             });
@@ -148,31 +171,16 @@ impl BuiltinArtifacts {
     }
 }
 
-/// Normalize an artifact path so it can be stored in the database safely.
-///
-/// # Design
-/// - Always prefer runtime-root-relative paths (e.g. `drivers/builtin/libng_driver_xxx.so`).
-/// - If an absolute path is provided, we try to strip the current working directory prefix.
-///   This makes the path stable when users relocate `general.runtime_dir`.
-fn normalize_runtime_relative_path(path: &Path) -> String {
-    if path.is_absolute() {
-        if let Ok(cwd) = env::current_dir() {
-            if let Ok(rel) = path.strip_prefix(&cwd) {
-                return rel.to_string_lossy().to_string();
-            }
-        }
-    }
-    path.to_string_lossy().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{BuiltinArtifacts, InspectError, NGError, NativeImageRegistry};
-    use ng_gateway_domain::domain::native_artifact::NativeImageLimits;
+    use ng_gateway_domain::{
+        domain::native_artifact::NativeImageLimits, lifecycle::installation::RuntimePaths,
+    };
     use ng_gateway_models::artifact_platform::BinaryOsType;
     use ng_gateway_sdk::error::{DriverError, NorthwardError};
     use ng_gateway_test_support::native_budget;
-    use std::{error::Error, io::ErrorKind};
+    use std::{error::Error, io::ErrorKind as StdErrorKind};
     use tempfile::TempDir;
     use tokio::fs;
 
@@ -187,7 +195,8 @@ mod tests {
                 max_concurrent_loads: 1,
             },
             &native_budget::original(),
-            1,
+            Default::default(),
+            &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;
         let file = directory.path().join("not-a-directory");
         fs::write(&file, b"not a directory").await?;
@@ -196,7 +205,7 @@ mod tests {
             .err()
             .ok_or("the directory scan accepted an ordinary file")?;
         assert!(
-            matches!(error, NGError::IoError(error) if error.kind() == ErrorKind::NotADirectory)
+            matches!(error, NGError::IoError(error) if error.kind() == StdErrorKind::NotADirectory)
         );
 
         let artifact = directory

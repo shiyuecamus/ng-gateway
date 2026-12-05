@@ -1,12 +1,14 @@
 //! Observe preparation of the original collection batches in the isolated performance host.
 
-use crate::performance_observer::{AllocationCounts, IngressCounts, IngressStart, Publication};
+use crate::performance_observer::{IngressCounts, IngressStart, Publication};
 use ng_gateway_native::operation::CollectionPrepareCall;
-use ng_gateway_sdk::collection::CollectionIdentity;
+use ng_gateway_sdk::{
+    collection::CollectionIdentity, ffi::allocation_observation::AllocationCounts,
+};
 use std::{
     env,
-    fs::{self, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    fs::{File, OpenOptions},
+    io::{BufWriter, Error as IoError, Read, Result as StdResult, Write},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -55,21 +57,20 @@ struct Row {
 }
 
 /// Admit the bounded recording and its private phase marker before the isolated host starts.
-pub fn initialize() -> io::Result<()> {
+pub fn initialize() -> StdResult<()> {
     let Some(output) = env::var_os(OUTPUT_ENV).map(PathBuf::from) else {
         return Ok(());
     };
     let phase = env::var_os(PHASE_ENV)
         .map(PathBuf::from)
-        .ok_or_else(|| io::Error::other("collection phase marker is required"))?;
+        .ok_or_else(|| IoError::other("collection phase marker is required"))?;
     if !output.is_absolute() || !phase.is_absolute() || output.exists() || !phase.is_file() {
-        return Err(io::Error::other(
+        return Err(IoError::other(
             "invalid collection preparation observer paths",
         ));
     }
     let mut rows = Vec::new();
-    rows.try_reserve_exact(MAX_EVENTS)
-        .map_err(io::Error::other)?;
+    rows.try_reserve_exact(MAX_EVENTS).map_err(IoError::other)?;
     RECORDER
         .set(Recorder {
             output,
@@ -79,7 +80,7 @@ pub fn initialize() -> io::Result<()> {
             incomplete: AtomicBool::new(false),
             rows: Mutex::new(rows),
         })
-        .map_err(|_| io::Error::other("collection preparation recorder is already initialized"))
+        .map_err(|_| IoError::other("collection preparation recorder is already initialized"))
 }
 
 impl Probe {
@@ -87,8 +88,8 @@ impl Probe {
     pub(crate) fn offer() -> Option<Self> {
         let recorder = RECORDER.get()?;
         let mut marker = String::new();
-        let read = fs::File::open(&recorder.phase)
-            .and_then(|file| file.take(32).read_to_string(&mut marker));
+        let read =
+            File::open(&recorder.phase).and_then(|file| file.take(32).read_to_string(&mut marker));
         let phase = match read.ok().filter(|bytes| *bytes < 32).map(|_| marker.trim()) {
             Some("off") => return None,
             Some("initial") => "initial",
@@ -210,21 +211,21 @@ fn optional(value: Option<u64>) -> String {
 }
 
 /// Flush the owned trace after the normal Application shutdown has joined its producers.
-pub fn write() -> io::Result<()> {
+pub fn write() -> StdResult<()> {
     let Some(recorder) = RECORDER.get() else {
         return Ok(());
     };
     if recorder.incomplete.load(Ordering::Relaxed) {
-        return Err(io::Error::other(
+        return Err(IoError::other(
             "collection preparation observation was incomplete",
         ));
     }
     let rows = recorder
         .rows
         .lock()
-        .map_err(|_| io::Error::other("collection preparation recorder was poisoned"))?;
+        .map_err(|_| IoError::other("collection preparation recorder was poisoned"))?;
     if rows.is_empty() {
-        return Err(io::Error::other("no collection preparations were observed"));
+        return Err(IoError::other("no collection preparations were observed"));
     }
     let mut output = BufWriter::new(
         OpenOptions::new()
@@ -235,9 +236,9 @@ pub fn write() -> io::Result<()> {
     output.write_all(HEADER.as_bytes())?;
     for row in rows.iter() {
         let begin = u64::try_from(row.begin.duration_since(recorder.origin).as_nanos())
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
         let end = u64::try_from(row.end.duration_since(recorder.origin).as_nanos())
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
         writeln!(
             output,
             "{}\t{}\t{}\t{}\t{}\t{}\t{begin}\t{end}\t{}\t{}\t{}\t-\t-\t{}\t{}",

@@ -1,5 +1,7 @@
 //! Complete AppInfo receiving against its original hand-written SQLite oracle.
 //! No provider, capability inventory, certificate Session, or raw runtime model is started.
+use test::TestRequest;
+use uuid::Uuid;
 #[path = "../baseline.rs"]
 mod baseline;
 #[path = "../owned_system.rs"]
@@ -15,6 +17,7 @@ use super::{
     receiver, AppReads,
 };
 use crate::{
+    api::boot::app::{receiver::Received, receiving_tests::baseline::OriginalAppPage},
     ingress::{input_error, owner::Owner},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
@@ -26,14 +29,19 @@ use ng_gateway_contracts::management::{
     connection::DecimalU64,
 };
 use ng_gateway_domain::{
-    domain::app::{AppInfo, AppPageQuery},
+    domain::{
+        app::{AppInfo, AppPageQuery},
+        resource_alarm::{AppAlarmClock, QuotaAlarmHealth, QuotaAlarmResource},
+        resource_quota::ExtensionStoreQuotaSnapshot,
+    },
     enums::common::EntityType,
-    error::storage::StorageError,
+    error::{storage::StorageError, NGError, NGResult},
     lifecycle::ApplicationReadiness,
     ports::{
         app_read::{AppRead, AppReadError, AppReader},
         plugin_read::PluginRead,
     },
+    settings::ExtensionStoreSettings,
     web::input::RequestInput,
     NorthwardManager,
 };
@@ -49,17 +57,20 @@ use ng_gateway_test_support::sqlite::{database_cause, sqlite_row_limit};
 use sea_orm::{sqlx, DbErr};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sqlx::sqlite::SqliteResultLimitError;
 use std::{
-    io,
-    mem::discriminant,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::{self, discriminant},
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
         Arc, Mutex,
     },
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time};
+
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
 /// Only the synchronous runtime metadata getter is substituted. DB and output are real.
@@ -70,7 +81,7 @@ struct States {
 }
 impl States {
     fn take_calls(&self) -> Vec<i32> {
-        std::mem::take(&mut *self.calls.lock().expect("state fixture call lock"))
+        mem::take(&mut *self.calls.lock().expect("state fixture call lock"))
     }
 }
 impl NorthwardManager for States {
@@ -82,33 +93,24 @@ impl NorthwardManager for States {
             .map(|(_, state)| Arc::clone(state))
     }
 
-    fn extension_store_quota(
-        &self,
-    ) -> ng_gateway_domain::error::NGResult<
-        ng_gateway_domain::domain::resource_quota::ExtensionStoreQuotaSnapshot,
-    > {
-        Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
+    fn extension_store_quota(&self) -> NGResult<ExtensionStoreQuotaSnapshot> {
+        Err(NGError::ServiceUnavailable)
     }
 
     fn publish_extension_store_quota(
         &self,
-        _expected_owner: uuid::Uuid,
+        _expected_owner: Uuid,
         _expected_revision: u64,
-        _policy: ng_gateway_domain::settings::ExtensionStoreSettings,
-    ) -> ng_gateway_domain::error::NGResult<u64> {
-        Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
+        _policy: ExtensionStoreSettings,
+    ) -> NGResult<u64> {
+        Err(NGError::ServiceUnavailable)
     }
 
-    fn quota_alarm_health(
-        &self,
-        _resource: ng_gateway_domain::domain::resource_alarm::QuotaAlarmResource,
-    ) -> ng_gateway_domain::domain::resource_alarm::QuotaAlarmHealth {
-        ng_gateway_domain::domain::resource_alarm::QuotaAlarmHealth::default()
+    fn quota_alarm_health(&self, _resource: QuotaAlarmResource) -> QuotaAlarmHealth {
+        QuotaAlarmHealth::default()
     }
 
-    fn app_quota_alarm_clock(
-        &self,
-    ) -> Option<ng_gateway_domain::domain::resource_alarm::AppAlarmClock> {
+    fn app_quota_alarm_clock(&self) -> Option<AppAlarmClock> {
         None
     }
 }
@@ -139,7 +141,7 @@ async fn page(
     let input = receiving(owner).map_err(input_error)?;
     let received = fixture
         .read_rows(AppRead::Page(params), &input, |rows| {
-            receiver::Received::from_snapshot(rows, input.context(), true)
+            Received::from_snapshot(rows, input.context(), true)
         })
         .await
         .map_err(receiver::failure)?
@@ -154,7 +156,7 @@ async fn list(
     let input = receiving(owner).map_err(input_error)?;
     let received = fixture
         .read_rows(AppRead::List, &input, |rows| {
-            receiver::Received::from_snapshot(rows, input.context(), false)
+            Received::from_snapshot(rows, input.context(), false)
         })
         .await
         .map_err(receiver::failure)?
@@ -170,7 +172,7 @@ async fn detail(
     let input = receiving(owner).map_err(input_error)?;
     let received = fixture
         .read_rows(AppRead::Detail(id), &input, |rows| {
-            receiver::Received::from_snapshot(rows, input.context(), false)
+            Received::from_snapshot(rows, input.context(), false)
         })
         .await
         .map_err(receiver::failure)?
@@ -185,7 +187,7 @@ async fn metadata(
     let input = receiving(owner)?;
     let received = fixture
         .read_rows(AppRead::Detail(id), &input, |rows| {
-            receiver::Received::from_snapshot(rows, input.context(), false)
+            Received::from_snapshot(rows, input.context(), false)
         })
         .await?
         .ok_or("metadata fixture missing")?;
@@ -196,49 +198,46 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(value) => value
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("app response data absent").into()),
-        Err(error) => {
-            Err(io::Error::other(format!("unexpected app receiver error: {error}")).into())
-        }
+            .ok_or_else(|| IoError::other("app response data absent").into()),
+        Err(error) => Err(IoError::other(format!("unexpected app receiver error: {error}")).into()),
     }
 }
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid app projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid app projection was accepted").into()),
     }
 }
 fn database_error<T>(reply: &Reply<T>) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        other => Err(io::Error::other(format!("wrong app DB error: {other}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        other => Err(IoError::other(format!("wrong app DB error: {other}")).into()),
     }
 }
 fn accepted<T>(input: RequestInput<WebResult<T>>) -> TestResult<RequestInput<T>> {
     match input.transpose() {
         Ok(value) => Ok(value),
         Err(error) => {
-            Err(io::Error::other(format!("app receiving fixture failed: {}", *error)).into())
+            Err(IoError::other(format!("app receiving fixture failed: {}", *error)).into())
         }
     }
 }
 fn wire<T: Serialize>(reply: Reply<T>, status: StatusCode) -> TestResult<Bytes> {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), status);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("app response is not owned Bytes").into())
+        .map_err(|_| IoError::other("app response is not owned Bytes").into())
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let bytes = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, bytes, |_| 0)
 }
 fn ids(rows: &[AppInfo]) -> Vec<i32> {
@@ -249,7 +248,7 @@ fn page_ids(page: &AppPageView) -> Vec<i32> {
     page.records.iter().map(|row| row.id).collect()
 }
 
-fn assert_page_matches(page: &AppPageView, original: baseline::OriginalAppPage) -> TestResult {
+fn assert_page_matches(page: &AppPageView, original: OriginalAppPage) -> TestResult {
     assert_eq!(
         (page.total, page.pages, page.page, page.page_size),
         (
@@ -490,11 +489,7 @@ async fn immediate_null_left_join_count_and_sql_cast_keep_original_unvalidated_c
                 &input,
                 |rows| -> TestResult<_> {
                     assert_eq!(rows.pagination().ok_or("page bounds missing")?.total, 1);
-                    Ok(receiver::Received::from_snapshot(
-                        rows,
-                        input.context(),
-                        true,
-                    ))
+                    Ok(Received::from_snapshot(rows, input.context(), true))
                 },
             )
             .await?
@@ -754,7 +749,7 @@ async fn filters_native_inclusive_time_fraction_order_and_bounds_match_original_
     Ok(())
 }
 
-struct Release(Option<std::sync::mpsc::Sender<()>>);
+struct Release(Option<Sender<()>>);
 impl Release {
     fn finish(mut self) -> TestResult {
         self.0
@@ -839,7 +834,7 @@ async fn metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joi
     let input = arrival.fixed(())?;
     let selected = fixture
         .read_rows(AppRead::Detail(2), &input, |rows| {
-            receiver::Received::from_snapshot(rows, input.context(), false)
+            Received::from_snapshot(rows, input.context(), false)
         })
         .await?
         .ok_or("app fixture missing")?;
@@ -875,7 +870,7 @@ async fn metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joi
     let finished = Arc::clone(&completed);
     let original = budget.clone();
     let (entered, entering) = oneshot::channel();
-    let (release, releasing) = std::sync::mpsc::channel();
+    let (release, releasing) = mpsc::channel();
     let release = Release(Some(release));
     let waiter = tokio::spawn(async move {
         arrival
@@ -899,7 +894,7 @@ async fn metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joi
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), entering).await??;
+    time::timeout(Duration::from_secs(5), entering).await??;
     waiter.abort();
     assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
     assert!(!completed.load(Ordering::Acquire));
@@ -909,7 +904,7 @@ async fn metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joi
     assert!(!owner.is_retired());
     drop(stopped);
     release.finish()?;
-    tokio::time::timeout(Duration::from_secs(5), owner.stop()).await??;
+    time::timeout(Duration::from_secs(5), owner.stop()).await??;
     assert!(completed.load(Ordering::Acquire));
     assert!(owner.is_retired());
     drop(owner);
@@ -970,7 +965,7 @@ async fn three_normal_shapes_refuse_row_receiving_and_output_then_keep_final_ali
             .err()
             .ok_or("native row quota bypassed")?;
         assert!(matches!(&refused, AppReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
         drop(refused);
         drop(pressure);
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -979,7 +974,7 @@ async fn three_normal_shapes_refuse_row_receiving_and_output_then_keep_final_ali
             .read_rows(shape.selection()?, &input, |rows| -> TestResult<_> {
                 let pressure = occupy(&original)?;
                 Ok((
-                    receiver::Received::from_snapshot(rows, input.context(), page),
+                    Received::from_snapshot(rows, input.context(), page),
                     pressure,
                 ))
             })
@@ -997,7 +992,7 @@ async fn three_normal_shapes_refuse_row_receiving_and_output_then_keep_final_ali
         let input = same_origin.context();
         let selected = fixture
             .read_rows(shape.selection()?, &input, |rows| {
-                receiver::Received::from_snapshot(rows, input.context(), page)
+                Received::from_snapshot(rows, input.context(), page)
             })
             .await?
             .ok_or("app quota fixture missing")?;
@@ -1018,7 +1013,7 @@ async fn three_normal_shapes_refuse_row_receiving_and_output_then_keep_final_ali
         ));
         let selected = fixture
             .read_rows(shape.selection()?, &input, |rows| {
-                receiver::Received::from_snapshot(rows, input.context(), page)
+                Received::from_snapshot(rows, input.context(), page)
             })
             .await?
             .ok_or("app quota fixture missing")?;

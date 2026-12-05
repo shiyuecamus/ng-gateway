@@ -4,6 +4,7 @@ use sea_orm::{
     ActiveModelBehavior, DeriveEntityModel, DerivePrimaryKey, DeriveRelation, EntityTrait,
     EnumIter, PrimaryKeyTrait,
 };
+use serde_json::Value;
 
 /// Stored JSON extension value keyed by its owning application and name.
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -20,7 +21,7 @@ pub struct Model {
     pub key: String,
 
     /// Extension value as JSON
-    pub value: serde_json::Value,
+    pub value: Value,
 }
 
 /// Application deletion owns extension cleanup in the same transaction.

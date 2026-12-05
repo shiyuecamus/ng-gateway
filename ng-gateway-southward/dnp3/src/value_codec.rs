@@ -1,13 +1,13 @@
 //! Strict projection of native measurement values; exactly one configured SDK Transform.
 
 use crate::points::PointMeta;
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::value::{binary::BinaryValue, data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::codec::ValueCodec,
     transform::Transform,
 };
-use std::sync::Arc;
+use std::{mem, str, sync::Arc};
 
 /// Native normalized measurement, before configured wire/logical projection.
 pub(crate) enum Value<'a> {
@@ -25,7 +25,7 @@ impl Value<'_> {
     pub fn maximum_heap_bytes(&self) -> usize {
         match self {
             // Reserve both reference-count headers as the projection may share the backing.
-            Self::Octets(bytes) => bytes.len().saturating_add(4 * std::mem::size_of::<usize>()),
+            Self::Octets(bytes) => bytes.len().saturating_add(4 * mem::size_of::<usize>()),
             _ => 0,
         }
     }
@@ -41,11 +41,9 @@ impl Value<'_> {
                 ))
             }
             Self::Octets(bytes) => match meta.wire_data_type() {
-                ng_gateway_models::value::data_type::DataType::Binary => {
-                    NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(*bytes))
-                }
-                ng_gateway_models::value::data_type::DataType::String => {
-                    NGValue::String(Arc::from(std::str::from_utf8(bytes).map_err(|_| {
+                DataType::Binary => NGValue::Binary(BinaryValue::from(*bytes)),
+                DataType::String => {
+                    NGValue::String(Arc::from(str::from_utf8(bytes).map_err(|_| {
                         DriverError::CodecError("DNP3 octet string is not UTF-8".into())
                     })?))
                 }

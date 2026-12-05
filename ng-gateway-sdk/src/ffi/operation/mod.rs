@@ -14,12 +14,13 @@ use crate::{
     admission::{future::AdmittedFuture, ByteBudget},
     allocation::Shared,
     cancellation::Authority,
+    ffi::owned::Prepared,
 };
 use bytes::Bytes;
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use std::{
     ffi::c_void,
-    fmt,
+    fmt::Arguments,
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
@@ -217,7 +218,7 @@ impl Reply {
         self
     }
 
-    pub(super) fn diagnostic(status: u32, budget: &ByteBudget, detail: fmt::Arguments<'_>) -> Self {
+    pub(super) fn diagnostic(status: u32, budget: &ByteBudget, detail: Arguments<'_>) -> Self {
         match budget.format(detail) {
             Ok(bytes) => Self::bytes(status, Bytes::from_owner(bytes)),
             Err(_) => Self::status(status),
@@ -404,8 +405,7 @@ where
         return NG_STATUS_INVALID_BUFFER;
     }
     let started = (|| {
-        let control =
-            owned::Prepared::<Control>::new(budget).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+        let control = Prepared::<Control>::new(budget).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         let cancel = Authority::new(budget.clone()).map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         let confirmation = match acknowledgement {
             AcknowledgementMode::Direct => None,

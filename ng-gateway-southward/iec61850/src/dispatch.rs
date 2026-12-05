@@ -1,7 +1,7 @@
 //! One factory discriminates complete MMS and Ethernet acquisition lifecycles.
 
 use crate::{
-    config::config_error, connector::MmsConnector, handle::MmsHandle, model::MmsChannel,
+    config::config_error, connector::MmsConnector, handle::MmsHandle, model::MmsChannel, query,
     session::MmsSession,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -9,6 +9,7 @@ use crate::{
     goose::connector::{GooseConnector, GooseSession, Handle as GooseHandle},
     model::GooseChannel,
 };
+use bytes::Bytes;
 use ng_gateway_models::{
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::NGValue,
@@ -227,7 +228,7 @@ impl Connector for IecConnector {
         }
     }
     fn driver_capabilities() -> &'static [Definition] {
-        crate::query::DEFINITIONS
+        query::DEFINITIONS
     }
     fn collector_concurrency_profile_hint(&self) -> CollectorConcurrencyProfile {
         match self {
@@ -239,7 +240,7 @@ impl Connector for IecConnector {
     async fn invoke_driver_capability(
         &self,
         id: &str,
-        payload: bytes::Bytes,
+        payload: Bytes,
         context: CapabilityContext,
     ) -> DriverResult<Reply> {
         match self {

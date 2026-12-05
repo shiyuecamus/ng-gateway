@@ -4,14 +4,22 @@
 //! All foreign execution runs in bounded blocking jobs. Cancelling a waiter does
 //! not detach the library's lifetime from the process-owned registry.
 
+use super::log_retirement::{Callback as LogCallback, CallbackBatch, LogRetirement};
 use crate::{
-    artifact_abi::{ArtifactApi, ENTRY_V1},
+    artifact_abi::{ArtifactApi, ENTRY_V2},
     bin_inspect::{check_platform_bytes, inspect_binary},
+    plugin_identity::PluginBuildIdentity,
 };
+use libc::c_void;
+#[cfg(unix)]
+use libc::Dl_info;
 use libloading::Library;
 use ng_gateway_domain::{
-    domain::native_artifact::{NativeImageError, NativeImageLimits, PluginKind},
+    domain::native_artifact::{
+        NativeImageError, NativeImageLimits, PluginKind, PluginRuntimeLimits,
+    },
     enums::common::SourceType,
+    lifecycle::installation::RuntimePaths,
 };
 use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
 use ng_gateway_runtime::{
@@ -27,11 +35,11 @@ use sha2::{Digest, Sha256};
 use std::{
     any::Any,
     collections::HashMap,
+    env::{self, consts},
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
+    io::{ErrorKind as StdErrorKind, Read, Seek, SeekFrom, Write},
     mem::ManuallyDrop,
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
 };
@@ -44,9 +52,11 @@ use std::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
 };
+use tempfile::Builder;
 use tokio::{
-    runtime::PreparedBlockingTask,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    runtime::{Handle, PreparedBlockingTask},
+    sync::{Mutex as SyncMutex, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
 };
 use uuid::Uuid;
 
@@ -92,6 +102,45 @@ pub struct NativeLogCallbacks {
     pub set_log_sink: unsafe extern "C" fn(NgLogSink) -> u32,
     /// Apply the maximum allowed logging level for this image.
     pub set_max_level: unsafe extern "C" fn(u8) -> u32,
+    pub(crate) poll_retirement: unsafe extern "C" fn() -> u32,
+}
+
+/// Authority to construct a factory on this exact admitted image and host owner.
+pub struct RuntimeGrant<'a> {
+    registry: &'a NativeImageRegistry,
+    key: RegistrationKey,
+    pub(crate) image: &'a Arc<ResidentImage>,
+    pub(crate) owner: &'a ByteBudget,
+    pub(crate) kind: PluginKind,
+    pub(crate) source: SourceType,
+    pub(crate) limits: PluginRuntimeLimits,
+    pub(crate) installation_root: &'a Path,
+}
+
+impl RuntimeGrant<'_> {
+    /// Resolve the log table only after runtime-slot admission.
+    pub fn log_callbacks(&self) -> Result<NativeLogCallbacks, NativeImageError> {
+        let callbacks = ArtifactApi::load(self.image, self.kind, self.source)
+            .and_then(|api| api.log_callbacks())
+            .map_err(|error| NativeImageError::Identity(error.to_string()))?;
+        self.remember_log_retirement(callbacks.poll_retirement)?;
+        Ok(callbacks)
+    }
+
+    pub(crate) fn remember_log_retirement(
+        &self,
+        poll: unsafe extern "C" fn() -> u32,
+    ) -> Result<(), NativeImageError> {
+        let mut state =
+            self.registry.state.lock().map_err(|_| {
+                NativeImageError::Owner("native log ownership lock poisoned".into())
+            })?;
+        let binding = state.ids.get_mut(&self.key).ok_or_else(|| {
+            NativeImageError::Owner("native log producer lacks a runtime slot".into())
+        })?;
+        binding.log = Some(poll);
+        Ok(())
+    }
 }
 
 /// Callback storage is installed before a raw callback pointer is handed to a DLL.
@@ -153,7 +202,7 @@ impl ResidentImage {
         }
         for name in names {
             let pointer =
-                *unsafe { self.library.get::<*const libc::c_void>(*name) }.map_err(|error| {
+                *unsafe { self.library.get::<*const c_void>(*name) }.map_err(|error| {
                     NativeImageError::Identity(format!(
                         "Missing native export {}: {error}",
                         String::from_utf8_lossy(name)
@@ -164,36 +213,22 @@ impl ResidentImage {
         Ok(())
     }
 
-    pub(crate) fn verify_address(
-        &self,
-        address: *const libc::c_void,
-    ) -> Result<(), NativeImageError> {
+    pub(crate) fn verify_address(&self, address: *const c_void) -> Result<(), NativeImageError> {
         verify_address_origin(address, &self.mapped_path)
     }
 
     /// Borrow the process-owned mapping. Verify each export's origin before invoking it.
-    pub fn library(&self) -> &Library {
+    pub(crate) fn library(&self) -> &Library {
         &self.library
     }
-    /// Read identity from the verified v1 table without querying schema metadata.
+    /// Read identity from the verified v2 table without querying schema metadata.
     pub fn artifact_identity(
         &self,
         kind: PluginKind,
         source: SourceType,
-    ) -> Result<super::PluginBuildIdentity, NativeImageError> {
+    ) -> Result<PluginBuildIdentity, NativeImageError> {
         ArtifactApi::load(self, kind, source)
             .map(ArtifactApi::into_identity)
-            .map_err(|error| NativeImageError::Identity(error.to_string()))
-    }
-
-    /// Verify the logging callbacks against this same retained native image.
-    pub fn log_callbacks(
-        &self,
-        kind: PluginKind,
-        source: SourceType,
-    ) -> Result<NativeLogCallbacks, NativeImageError> {
-        ArtifactApi::load(self, kind, source)
-            .and_then(|api| api.log_callbacks())
             .map_err(|error| NativeImageError::Identity(error.to_string()))
     }
 
@@ -224,11 +259,12 @@ impl ResidentImage {
 
     /// Initialize one logical runtime identity once, retaining failed callback installs.
     fn initialize<T: Any + Send + Sync>(
-        &self,
+        self: &Arc<Self>,
         registry: &NativeImageRegistry,
         kind: PluginKind,
+        source: SourceType,
         id: i32,
-        initialize: impl FnOnce(&ResidentImage, &mut RuntimeResources) -> Result<T, NativeImageError>,
+        initialize: impl FnOnce(RuntimeGrant<'_>, &mut RuntimeResources) -> Result<T, NativeImageError>,
     ) -> Result<Arc<T>, NativeImageError> {
         let key = RegistrationKey { kind, id };
         let mut state = self
@@ -251,9 +287,22 @@ impl ResidentImage {
             .as_mut()
             .ok_or_else(|| NativeImageError::Owner("missing image runtime binding".into()))?;
         if binding.result.is_none() {
+            let _initialization = InProgress { registry, key };
             binding.result = Some(
-                initialize(self, &mut binding.resources)
-                    .map(|value| Arc::new(value) as Arc<dyn Any + Send + Sync>),
+                initialize(
+                    RuntimeGrant {
+                        registry,
+                        key,
+                        image: self,
+                        owner: &registry.original,
+                        kind,
+                        source,
+                        limits: registry.runtime_limits,
+                        installation_root: registry.paths.root(),
+                    },
+                    &mut binding.resources,
+                )
+                .map(|value| Arc::new(value) as Arc<dyn Any + Send + Sync>),
             );
         }
         match binding.result.as_ref() {
@@ -332,7 +381,8 @@ impl ImageCell {
 struct RegistryState {
     images: HashMap<String, Arc<ImageCell>>,
     bytes: u64,
-    ids: HashMap<RegistrationKey, String>,
+    ids: HashMap<RegistrationKey, RegisteredRuntime>,
+    draining_logs: bool,
     peak_images: usize,
     peak_bytes: u64,
     peak_loads: usize,
@@ -340,6 +390,28 @@ struct RegistryState {
     refused_total_bytes: u64,
     refused_image_bytes: u64,
     refused_loads: u64,
+    refused_runtimes: u64,
+}
+
+struct InProgress<'a> {
+    registry: &'a NativeImageRegistry,
+    key: RegistrationKey,
+}
+
+impl Drop for InProgress<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.registry.state.lock() {
+            if let Some(runtime) = state.ids.get_mut(&self.key) {
+                runtime.initializing = false;
+            }
+        }
+    }
+}
+
+struct RegisteredRuntime {
+    initializing: bool,
+    checksum: String,
+    log: Option<unsafe extern "C" fn() -> u32>,
 }
 
 /// Artifact accounting includes mapped images and reserved mapping jobs.
@@ -351,6 +423,8 @@ pub struct NativeImageStats {
     pub artifact_bytes: u64,
     /// Blocking owner jobs that have not completed, including cancelled waiters.
     pub active_loads: usize,
+    /// Runtime slots bound before first initialization, including sticky failures.
+    pub bound_runtimes: usize,
 }
 
 /// Observation of the process owner used for both native directions and metadata probes.
@@ -360,6 +434,8 @@ pub struct NativeImageObservation {
     pub owner_id: Uuid,
     /// Policy captured by the original owner at startup.
     pub limits: NativeImageLimits,
+    /// Immutable runtime policy for both native directions.
+    pub runtime_limits: PluginRuntimeLimits,
     /// Original lease and file reservation readings.
     pub active: NativeImageStats,
     /// Peak distinct native artifacts admitted for mapping.
@@ -376,21 +452,24 @@ pub struct NativeImageObservation {
     pub refused_image_bytes: u64,
     /// Loads or probes refused before accepting a native job.
     pub refused_loads: u64,
+    /// New runtime identities refused at the process slot limit.
+    pub refused_runtimes: u64,
 }
 
 /// One process-wide native image owner; there is deliberately no unload operation.
 pub struct NativeImageRegistry {
+    log_retirement: LogRetirement,
+    paths: RuntimePaths,
     owner_id: Uuid,
     /// Actual process authority shared by load tasks and all initialized libraries.
     original: ByteBudget,
-    /// Applied worker topology of the admitted host runtime, frozen with its domain.
-    worker_threads: NonZeroUsize,
+    runtime_limits: PluginRuntimeLimits,
     limits: NativeImageLimits,
     slots: Arc<Semaphore>,
     state: Mutex<RegistryState>,
     cache_ready: OnceCell<PathBuf>,
-    southward_registration: Arc<tokio::sync::Mutex<()>>,
-    northward_registration: Arc<tokio::sync::Mutex<()>>,
+    southward_registration: Arc<SyncMutex<()>>,
+    northward_registration: Arc<SyncMutex<()>>,
 }
 static PROCESS_IMAGES: OnceCell<Arc<NativeImageRegistry>> = OnceCell::new();
 
@@ -408,35 +487,39 @@ impl Drop for LoadPermit {
 }
 
 impl NativeImageRegistry {
+    /// Installation whose relocatable artifact identities and factory paths this registry owns.
+    pub fn paths(&self) -> &RuntimePaths {
+        &self.paths
+    }
+
     /// Freeze explicit startup limits. All subsequent callers must present the same policy.
     pub fn process(
         limits: NativeImageLimits,
         original: &ByteBudget,
-        worker_threads: usize,
+        runtime_limits: PluginRuntimeLimits,
+        paths: &RuntimePaths,
     ) -> Result<Arc<Self>, NativeImageError> {
         limits.validate()?;
-        let worker_threads = NonZeroUsize::new(worker_threads).ok_or_else(|| {
-            NativeImageError::Configuration("native worker count must be positive".into())
-        })?;
+        runtime_limits.validate()?;
         let registry = PROCESS_IMAGES.get_or_try_init(|| {
             Ok::<_, NativeImageError>(Arc::new(Self {
+                log_retirement: LogRetirement::new(),
                 owner_id: Uuid::new_v4(),
+                paths: paths.clone(),
                 original: original.clone(),
-                worker_threads,
+                runtime_limits,
                 slots: Arc::new(Semaphore::new(limits.max_concurrent_loads)),
                 limits: limits.clone(),
                 state: Mutex::new(RegistryState::default()),
                 cache_ready: OnceCell::new(),
-                southward_registration: Arc::new(tokio::sync::Mutex::new(())),
-                northward_registration: Arc::new(tokio::sync::Mutex::new(())),
+                southward_registration: Arc::new(SyncMutex::new(())),
+                northward_registration: Arc::new(SyncMutex::new(())),
             }))
         })?;
-        if registry.limits != limits
-            || !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
-                &registry.original,
-                original,
-            )
-            || registry.worker_threads != worker_threads
+        if registry.paths.root() != paths.root()
+            || registry.limits != limits
+            || !ByteBudget::is_same_domain(&registry.original, original)
+            || registry.runtime_limits != runtime_limits
         {
             return Err(NativeImageError::Configuration(
                 "native policy, applied workers and original process owner are frozen until process restart".into(),
@@ -448,11 +531,6 @@ impl NativeImageRegistry {
     /// Borrow the exact original owner before handing resources to verified code.
     pub fn allocation_budget(&self) -> &ByteBudget {
         &self.original
-    }
-
-    /// Borrow the already-applied host topology without a new environment read or authority.
-    pub const fn worker_threads(&self) -> NonZeroUsize {
-        self.worker_threads
     }
 
     /// Return current admission accounting without inspecting foreign runtime state.
@@ -467,6 +545,7 @@ impl NativeImageRegistry {
     fn stats_from(&self, state: &RegistryState) -> NativeImageStats {
         NativeImageStats {
             images: state.images.len(),
+            bound_runtimes: state.ids.len(),
             artifact_bytes: state.bytes,
             active_loads: self.limits.max_concurrent_loads - self.slots.available_permits(),
         }
@@ -481,6 +560,7 @@ impl NativeImageRegistry {
         Ok(NativeImageObservation {
             owner_id: self.owner_id,
             limits: self.limits.clone(),
+            runtime_limits: self.runtime_limits,
             active: self.stats_from(&state),
             peak_images: state.peak_images,
             peak_bytes: state.peak_bytes,
@@ -489,6 +569,7 @@ impl NativeImageRegistry {
             refused_total_bytes: state.refused_total_bytes,
             refused_image_bytes: state.refused_image_bytes,
             refused_loads: state.refused_loads,
+            refused_runtimes: state.refused_runtimes,
         })
     }
 
@@ -497,6 +578,11 @@ impl NativeImageRegistry {
             .state
             .lock()
             .map_err(|_| NativeImageError::Owner("native registry lock poisoned".into()))?;
+        if state.draining_logs {
+            return Err(NativeImageError::Owner(
+                "native load admission closed for shutdown".into(),
+            ));
+        }
         let permit = Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
             state.refused_loads = state.refused_loads.saturating_add(1);
             NativeImageError::Limit("native loading/probing concurrency is exhausted".into())
@@ -509,9 +595,75 @@ impl NativeImageRegistry {
         })
     }
 
+    /// Fence new native work and join image log producers without unloading any retained mapping.
+    pub async fn retire_log_producers(
+        self: &Arc<Self>,
+        deadline: Instant,
+    ) -> Result<(), NativeImageError> {
+        self.log_retirement.wait(self, deadline).await
+    }
+
+    pub(super) fn close_native_admission(&self) -> Result<(), NativeImageError> {
+        self.state
+            .lock()
+            .map_err(|_| NativeImageError::Owner("native admission lock poisoned".into()))?
+            .draining_logs = true;
+        Ok(())
+    }
+
+    pub(super) fn log_snapshot(&self) -> Result<Option<CallbackBatch>, NativeImageError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| NativeImageError::Owner("native admission lock poisoned".into()))?;
+        if self.slots.available_permits() != self.limits.max_concurrent_loads
+            || state.ids.values().any(|runtime| runtime.initializing)
+        {
+            return Ok(None);
+        }
+        let count = state
+            .ids
+            .values()
+            .filter(|binding| binding.log.is_some())
+            .count();
+        let credit = self
+            .original
+            .reserve(
+                count
+                    .checked_mul(size_of::<LogCallback>())
+                    .ok_or(NativeImageError::Resource(StdErrorKind::OutOfMemory))?,
+            )
+            .ok_or(NativeImageError::Resource(StdErrorKind::OutOfMemory))?;
+        let mut callbacks = Vec::new();
+        callbacks
+            .try_reserve_exact(count)
+            .map_err(|_| NativeImageError::Resource(StdErrorKind::OutOfMemory))?;
+        for (key, binding) in &state.ids {
+            if let Some(poll) = binding.log {
+                callbacks.push(LogCallback {
+                    kind: key.kind,
+                    id: key.id,
+                    poll,
+                });
+            }
+        }
+        let slot = if callbacks.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(&self.slots).try_acquire_owned().map_err(|_| {
+                NativeImageError::Owner("native log worker permit unavailable".into())
+            })?)
+        };
+        Ok(Some(CallbackBatch {
+            callbacks,
+            backing: credit,
+            slot,
+        }))
+    }
+
     /// Shared publication/removal boundary, including across loader instances.
     /// A load owner retains its guard through publication even if its waiter leaves.
-    pub fn registration_mutex(&self, kind: PluginKind) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn registration_mutex(&self, kind: PluginKind) -> Arc<SyncMutex<()>> {
         match kind {
             PluginKind::Southward => Arc::clone(&self.southward_registration),
             PluginKind::Northward => Arc::clone(&self.northward_registration),
@@ -531,8 +683,9 @@ impl NativeImageRegistry {
             ));
         }
         let permit = self.admit_load()?;
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|error| NativeImageError::Owner(error.to_string()))?;
+        let runtime =
+            Handle::try_current().map_err(|error| NativeImageError::Owner(error.to_string()))?;
+        let source = self.paths.resolve(source);
         let source =
             Shared::<[u8]>::try_from_slice(&self.original, source.as_os_str().as_encoded_bytes())
                 .map_err(|error| NativeImageError::Resource(error.kind()))?;
@@ -571,11 +724,11 @@ impl NativeImageRegistry {
     /// Bind a validated native runtime once, under the process identity fence.
     pub fn initialize<T: Any + Send + Sync>(
         &self,
-        image: &ResidentImage,
+        image: &Arc<ResidentImage>,
         kind: PluginKind,
         source: SourceType,
         id: i32,
-        initialize: impl FnOnce(&ResidentImage, &mut RuntimeResources) -> Result<T, NativeImageError>,
+        initialize: impl FnOnce(RuntimeGrant<'_>, &mut RuntimeResources) -> Result<T, NativeImageError>,
     ) -> Result<Arc<T>, NativeImageError> {
         image.artifact_identity(kind, source)?;
         if id <= 0 {
@@ -583,7 +736,7 @@ impl NativeImageRegistry {
                 "native runtime id must be positive".into(),
             ));
         }
-        image.initialize(self, kind, id, initialize)
+        image.initialize(self, kind, source, id, initialize)
     }
 
     /// A logical id cannot be rebound, even after its discoverable entry is removed.
@@ -593,15 +746,37 @@ impl NativeImageRegistry {
             .lock()
             .map_err(|_| NativeImageError::Owner("native registry lock poisoned".into()))?;
         let key = RegistrationKey { kind, id };
+        if state.draining_logs {
+            return Err(NativeImageError::Owner(
+                "native runtime initialization closed for shutdown".into(),
+            ));
+        }
         if let Some(bound) = state.ids.get(&key) {
-            if bound != checksum {
+            if bound.checksum != checksum {
                 return Err(NativeImageError::Identity(
                     "logical native id cannot be rebound to different bytes before process restart"
                         .into(),
                 ));
             }
         } else {
-            state.ids.insert(key, checksum.into());
+            if state.ids.len() >= usize::from(self.runtime_limits.max_runtimes) {
+                state.refused_runtimes = state.refused_runtimes.saturating_add(1);
+                return Err(NativeImageError::RuntimeSlots {
+                    limit: self.runtime_limits.max_runtimes,
+                });
+            }
+            state
+                .ids
+                .try_reserve(1)
+                .map_err(|_| NativeImageError::Resource(StdErrorKind::OutOfMemory))?;
+            state.ids.insert(
+                key,
+                RegisteredRuntime {
+                    initializing: true,
+                    checksum: checksum.into(),
+                    log: None,
+                },
+            );
         }
         Ok(())
     }
@@ -704,10 +879,10 @@ impl NativeImageRegistry {
     ) -> Result<Arc<ResidentImage>, NativeImageError> {
         let cache = self.cache_ready.get_or_try_init(prepare_cache)?;
         let coordination = coordinate(cache)?;
-        let mut builder = tempfile::Builder::new();
+        let mut builder = Builder::new();
         builder.prefix("load-");
         #[cfg(unix)]
-        builder.permissions(fs::Permissions::from_mode(0o700));
+        builder.permissions(Permissions::from_mode(0o700));
         let directory = builder.tempdir_in(cache)?;
         let lease = OpenOptions::new()
             .read(true)
@@ -718,7 +893,7 @@ impl NativeImageRegistry {
         drop(coordination);
         let snapshot_path = directory
             .path()
-            .join(format!("{checksum}{}", std::env::consts::DLL_SUFFIX));
+            .join(format!("{checksum}{}", consts::DLL_SUFFIX));
         let mut snapshot = OpenOptions::new()
             .read(true)
             .write(true)
@@ -837,17 +1012,17 @@ fn coordinate(root: &Path) -> Result<File, NativeImageError> {
 
 fn prepare_cache() -> Result<PathBuf, NativeImageError> {
     #[cfg(unix)]
-    let root = std::env::temp_dir().join(format!("ng-gateway-native-images-{}", unsafe {
+    let root = env::temp_dir().join(format!("ng-gateway-native-images-{}", unsafe {
         libc::geteuid()
     }));
     #[cfg(not(unix))]
     let root = std::env::temp_dir().join("ng-gateway-native-images");
-    let mut builder = fs::DirBuilder::new();
+    let mut builder = DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     match builder.create(&root) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == StdErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
     let metadata = fs::symlink_metadata(&root)?;
@@ -880,10 +1055,10 @@ fn prepare_cache() -> Result<PathBuf, NativeImageError> {
                 Ok(()) => {
                     remove_stale_directory(&directory)?;
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error.into()),
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 remove_stale_directory(&directory)?;
             }
             Err(error) => return Err(error.into()),
@@ -917,20 +1092,17 @@ fn remove_stale_directory(directory: &Path) -> Result<(), NativeImageError> {
 #[cfg(unix)]
 fn validate_mapped_origin(library: &Library, snapshot: &Path) -> Result<(), NativeImageError> {
     let expected = snapshot.canonicalize()?;
-    let pointer = *unsafe { library.get::<*const libc::c_void>(ENTRY_V1) }.map_err(|error| {
+    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V2) }.map_err(|error| {
         NativeImageError::Identity(format!(
-            "Missing native export ng_gateway_plugin_v1: {error}"
+            "Missing native export ng_gateway_plugin_v2: {error}"
         ))
     })?;
     verify_address_origin(pointer, &expected)
 }
 
 #[cfg(unix)]
-fn verify_address_origin(
-    pointer: *const libc::c_void,
-    expected: &Path,
-) -> Result<(), NativeImageError> {
-    let mut information = MaybeUninit::<libc::Dl_info>::uninit();
+fn verify_address_origin(pointer: *const c_void, expected: &Path) -> Result<(), NativeImageError> {
+    let mut information = MaybeUninit::<Dl_info>::uninit();
     if unsafe { libc::dladdr(pointer, information.as_mut_ptr()) } == 0 {
         return Err(NativeImageError::Identity(
             "the native export has no mapped image origin".into(),
@@ -943,7 +1115,7 @@ fn verify_address_origin(
         ));
     }
     let bytes = unsafe { CStr::from_ptr(information.dli_fname) }.to_bytes();
-    let actual = Path::new(std::ffi::OsStr::from_bytes(bytes));
+    let actual = Path::new(OsStr::from_bytes(bytes));
     // The loader received a canonical absolute path. It remains a witness after
     // unlink; re-reading a mutable source pathname would not provide one.
     if actual != expected {
@@ -953,7 +1125,7 @@ fn verify_address_origin(
 }
 
 #[cfg(not(unix))]
-fn verify_address_origin(_: *const libc::c_void, _: &Path) -> Result<(), NativeImageError> {
+fn verify_address_origin(_: *const c_void, _: &Path) -> Result<(), NativeImageError> {
     Err(NativeImageError::Configuration(
         "native mapped-origin verification is not implemented for this platform".into(),
     ))

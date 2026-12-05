@@ -2,12 +2,13 @@
 
 #[cfg(target_pointer_width = "64")]
 use core::mem::{align_of, offset_of, size_of};
-use core::{ffi::c_void, ptr};
+use core::{array::TryFromSliceError, ffi::c_void, mem, ptr};
+use std::borrow::Cow;
 
-pub const NG_ABI_MAJOR: u16 = 1;
+pub const NG_ABI_MAJOR: u16 = 2;
 pub const NG_ABI_MINOR: u16 = 0;
 pub const NG_SDK_CONTRACT_MAJOR: u16 = 0;
-pub const NG_SDK_CONTRACT_MINOR: u16 = 2;
+pub const NG_SDK_CONTRACT_MINOR: u16 = 3;
 pub const NG_SDK_CONTRACT_PATCH: u16 = 0;
 
 pub const NG_PLUGIN_SOUTHWARD: u32 = 1;
@@ -262,7 +263,7 @@ impl NgPluginDescriptor {
     /// Bind the descriptor to one role and generated ABI contract.
     pub const fn new(kind: u32, abi_fingerprint: [u8; 32]) -> Self {
         Self {
-            struct_size: core::mem::size_of::<Self>() as u32,
+            struct_size: mem::size_of::<Self>() as u32,
             abi_major: NG_ABI_MAJOR,
             abi_minor: NG_ABI_MINOR,
             sdk: NgSdkContract::CURRENT,
@@ -429,7 +430,7 @@ impl NgByteSlice {
 
 /// Build identity available before schema generation or runtime initialization.
 #[repr(C)]
-pub struct NgPluginIdentityV1 {
+pub struct NgPluginIdentityV2 {
     pub boot_contract: NgByteSlice,
     pub sdk_version: NgByteSlice,
     pub build_id: NgByteSlice,
@@ -437,7 +438,7 @@ pub struct NgPluginIdentityV1 {
 
 /// Metadata queried only after the host accepts the artifact identity.
 #[repr(C)]
-pub struct NgPluginMetadataV1 {
+pub struct NgPluginMetadataV2 {
     pub version: NgByteSlice,
     pub component_type: NgByteSlice,
     pub name: NgByteSlice,
@@ -448,17 +449,15 @@ pub struct NgPluginMetadataV1 {
 /// Host callback consuming the identity before the synchronous call returns.
 #[repr(C)]
 pub struct NgIdentityReceiver {
-    pub context: *mut core::ffi::c_void,
-    pub receive:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const NgPluginIdentityV1) -> u32>,
+    pub context: *mut c_void,
+    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPluginIdentityV2) -> u32>,
 }
 
 /// Host callback consuming metadata before the library retires its borrow.
 #[repr(C)]
 pub struct NgMetadataReceiver {
-    pub context: *mut core::ffi::c_void,
-    pub receive:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const NgPluginMetadataV1) -> u32>,
+    pub context: *mut c_void,
+    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPluginMetadataV2) -> u32>,
 }
 
 /// One definition borrowed only while delivering its synchronous visitor call.
@@ -481,9 +480,8 @@ pub struct NgCapabilityDefinition {
 /// Enumerate the exact installed factory definitions. An empty factory makes no visits.
 #[repr(C)]
 pub struct NgCapabilityVisitor {
-    pub context: *mut core::ffi::c_void,
-    pub visit:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const NgCapabilityDefinition) -> u32>,
+    pub context: *mut c_void,
+    pub visit: Option<unsafe extern "C" fn(*mut c_void, *const NgCapabilityDefinition) -> u32>,
 }
 
 /// Current aggregate accounting from the original host byte domain.
@@ -498,13 +496,13 @@ pub struct NgBudgetUsage {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NgHostBudget {
-    pub context: *mut core::ffi::c_void,
+    pub context: *mut c_void,
     pub generation: u64,
-    pub retain_context: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> u32>,
-    pub release_context: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> u32>,
-    pub reserve: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64) -> u32>,
-    pub relinquish: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u64) -> u32>,
-    pub usage: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> NgBudgetUsage>,
+    pub retain_context: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+    pub release_context: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+    pub reserve: Option<unsafe extern "C" fn(*mut c_void, u64) -> u32>,
+    pub relinquish: Option<unsafe extern "C" fn(*mut c_void, u64) -> u32>,
+    pub usage: Option<unsafe extern "C" fn(*mut c_void) -> NgBudgetUsage>,
 }
 
 /// Applied host topology and retained accounting for one factory creation.
@@ -512,11 +510,15 @@ pub struct NgHostBudget {
 pub struct NgFactoryBootstrap {
     pub budget: NgHostBudget,
     pub worker_threads: u32,
+    pub max_blocking_threads: u32,
     pub flags: u32,
+    pub reserved: u32,
+    /// Absolute installation directory, borrowed for factory creation. Unix uses native path bytes.
+    pub installation_root: NgByteSlice,
 }
 
 /// One plugin-owned factory. The creating table releases the opaque address.
-pub type NgFactoryHandle = *mut core::ffi::c_void;
+pub type NgFactoryHandle = *mut c_void;
 
 /// Caller storage for an owned handle or the original native I/O error number.
 #[repr(C)]
@@ -538,9 +540,9 @@ pub struct NgOperationKey {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NgRetainedContext {
-    pub context: *mut core::ffi::c_void,
-    pub retain: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> u32>,
-    pub release: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> u32>,
+    pub context: *mut c_void,
+    pub retain: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+    pub release: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
 }
 
 /// Immutable input backed by the retained allocation through actual consumption.
@@ -555,7 +557,7 @@ pub struct NgOperationInput {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NgNativeObject {
-    pub handle: *mut core::ffi::c_void,
+    pub handle: *mut c_void,
     pub kind: u32,
     pub reserved: u32,
 }
@@ -606,9 +608,8 @@ pub struct NgDriverPropertiesView {
 /// The original host owns every copied field and any resulting admission.
 #[repr(C)]
 pub struct NgDriverPropertiesReceiver {
-    pub context: *mut core::ffi::c_void,
-    pub visit:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const NgDriverPropertiesView) -> u32>,
+    pub context: *mut c_void,
+    pub visit: Option<unsafe extern "C" fn(*mut c_void, *const NgDriverPropertiesView) -> u32>,
 }
 
 /// Pure synchronous conversion of one closed southward model input.
@@ -633,19 +634,16 @@ pub struct NgDriverConversionResult {
 
 #[repr(C)]
 pub struct NgDriverConversionReceiver {
-    pub context: *mut core::ffi::c_void,
-    pub accept: Option<
-        unsafe extern "C" fn(*mut core::ffi::c_void, *const NgDriverConversionResult) -> u32,
-    >,
+    pub context: *mut c_void,
+    pub accept: Option<unsafe extern "C" fn(*mut c_void, *const NgDriverConversionResult) -> u32>,
 }
 
 /// Retained host receipt for exactly one terminal completion.
 #[repr(C)]
 pub struct NgOperationReceiver {
     pub owner: NgRetainedContext,
-    pub finish: Option<
-        unsafe extern "C" fn(*mut core::ffi::c_void, NgOperationKey, NgOperationOutcome) -> u32,
-    >,
+    pub finish:
+        Option<unsafe extern "C" fn(*mut c_void, NgOperationKey, NgOperationOutcome) -> u32>,
 }
 
 /// One native operation with its owned asynchronous lifetimes.
@@ -659,7 +657,7 @@ pub struct NgOperationRequest {
 }
 
 /// Plugin-owned cancellation permission for a single accepted operation.
-pub type NgOperationHandle = *mut core::ffi::c_void;
+pub type NgOperationHandle = *mut c_void;
 
 /// An app-scoped extension store given to a retained native instance by the host.
 #[derive(Clone, Copy)]
@@ -668,11 +666,7 @@ pub struct NgHostExtensionStore {
     pub owner: NgRetainedContext,
     pub generation: u64,
     pub start: Option<
-        unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            NgOperationRequest,
-            *mut NgOperationHandle,
-        ) -> u32,
+        unsafe extern "C" fn(*mut c_void, NgOperationRequest, *mut NgOperationHandle) -> u32,
     >,
     pub cancel: Option<unsafe extern "C" fn(NgOperationHandle, NgOperationKey) -> u32>,
     pub acknowledge: Option<unsafe extern "C" fn(NgOperationHandle, NgOperationKey) -> u32>,
@@ -684,7 +678,7 @@ pub struct NgHostExtensionStore {
 #[repr(C)]
 pub struct NgHostObserver {
     pub owner: NgRetainedContext,
-    pub report: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, NgByteSlice) -> u32>,
+    pub report: Option<unsafe extern "C" fn(*mut c_void, u32, NgByteSlice) -> u32>,
 }
 
 /// The original channel's transport counters. Reports borrow the retained owner.
@@ -692,7 +686,7 @@ pub struct NgHostObserver {
 #[repr(C)]
 pub struct NgHostTransportMeter {
     pub owner: NgRetainedContext,
-    pub add: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, u64) -> u32>,
+    pub add: Option<unsafe extern "C" fn(*mut c_void, u32, u64) -> u32>,
 }
 
 /// One exact configuration and connection association issued by the original channel.
@@ -708,9 +702,8 @@ pub struct NgSampleGeneration {
 #[derive(Clone, Copy)]
 pub struct NgHostSampleGeneration {
     pub owner: NgRetainedContext,
-    pub current:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, *mut NgSampleGeneration) -> u32>,
-    pub retire: Option<unsafe extern "C" fn(*mut core::ffi::c_void, NgSampleGeneration) -> u32>,
+    pub current: Option<unsafe extern "C" fn(*mut c_void, *mut NgSampleGeneration) -> u32>,
+    pub retire: Option<unsafe extern "C" fn(*mut c_void, NgSampleGeneration) -> u32>,
 }
 
 /// The original source's device and point groups. Only the actual sample
@@ -726,23 +719,20 @@ pub struct NgSampleBatchEnvelope {
 /// the host until the callback returns, with dynamic fields valid through accept.
 #[repr(C)]
 pub struct NgSampleBatchSource {
-    pub context: *const core::ffi::c_void,
+    pub context: *const c_void,
     pub envelope_count: u64,
-    pub envelope: Option<
-        unsafe extern "C" fn(*const core::ffi::c_void, u64, *mut NgSampleBatchEnvelope) -> u32,
-    >,
-    pub point: Option<
-        unsafe extern "C" fn(*const core::ffi::c_void, u64, u32, u64, *mut NgPointSample) -> u32,
-    >,
+    pub envelope:
+        Option<unsafe extern "C" fn(*const c_void, u64, *mut NgSampleBatchEnvelope) -> u32>,
+    pub point:
+        Option<unsafe extern "C" fn(*const c_void, u64, u32, u64, *mut NgPointSample) -> u32>,
 }
 
 /// One synchronous partial observation list borrowed through host admission.
 #[repr(C)]
 pub struct NgPointPatchSource {
-    pub context: *const core::ffi::c_void,
+    pub context: *const c_void,
     pub count: u64,
-    pub point:
-        Option<unsafe extern "C" fn(*const core::ffi::c_void, u64, *mut NgPointPatch) -> u32>,
+    pub point: Option<unsafe extern "C" fn(*const c_void, u64, *mut NgPointPatch) -> u32>,
 }
 
 /// Counts on successful atomic acceptance, typed detail on refusal.
@@ -762,12 +752,12 @@ pub struct NgSampleBatchResult {
 /// Zero remaining time represents an already elapsed deadline.
 #[repr(C)]
 pub struct NgDeadline {
-    pub context: *const core::ffi::c_void,
-    pub remaining_ns: Option<unsafe extern "C" fn(*const core::ffi::c_void, *mut u64) -> u32>,
+    pub context: *const c_void,
+    pub remaining_ns: Option<unsafe extern "C" fn(*const c_void, *mut u64) -> u32>,
 }
 
 /// Original owner of a producer's reusable pending-ingress working credit.
-pub type NgSampleWorkHandle = *mut core::ffi::c_void;
+pub type NgSampleWorkHandle = *mut c_void;
 
 /// Allocate, adjust and retire a source-owned working reservation.
 #[repr(C)]
@@ -775,11 +765,7 @@ pub type NgSampleWorkHandle = *mut core::ffi::c_void;
 pub struct NgHostSampleWork {
     pub owner: NgRetainedContext,
     pub open: Option<
-        unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            NgSampleGeneration,
-            *mut NgSampleWorkHandle,
-        ) -> u32,
+        unsafe extern "C" fn(*mut c_void, NgSampleGeneration, *mut NgSampleWorkHandle) -> u32,
     >,
     pub resize: Option<
         unsafe extern "C" fn(NgSampleWorkHandle, NgSampleGeneration, u32, u64, *mut u64) -> u32,
@@ -820,13 +806,9 @@ pub struct NgHostRevocationRead {
 pub struct NgHostRevocationAuthority {
     pub owner: NgRetainedContext,
     pub generation: u64,
-    pub check: Option<unsafe extern "C" fn(*mut core::ffi::c_void, NgCrlBatch) -> u32>,
+    pub check: Option<unsafe extern "C" fn(*mut c_void, NgCrlBatch) -> u32>,
     pub admit: Option<
-        unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            NgRevocationAdmission,
-            *mut NgOperationHandle,
-        ) -> u32,
+        unsafe extern "C" fn(*mut c_void, NgRevocationAdmission, *mut NgOperationHandle) -> u32,
     >,
     pub cancel: Option<unsafe extern "C" fn(NgOperationHandle, NgOperationKey) -> u32>,
     pub release: Option<unsafe extern "C" fn(NgOperationHandle) -> u32>,
@@ -867,7 +849,7 @@ pub struct NgEthernetCaptureObservation {
     pub refused_runtime_bytes: u64,
 }
 
-pub type NgEthernetLeaseHandle = *mut core::ffi::c_void;
+pub type NgEthernetLeaseHandle = *mut c_void;
 
 /// The original host-wide capture and runtime admission registry.
 #[repr(C)]
@@ -876,14 +858,13 @@ pub struct NgHostEthernetCapture {
     pub owner: NgRetainedContext,
     pub acquire: Option<
         unsafe extern "C" fn(
-            *mut core::ffi::c_void,
+            *mut c_void,
             NgEthernetLeaseRequest,
             *mut NgEthernetLeaseHandle,
         ) -> u32,
     >,
-    pub observe: Option<
-        unsafe extern "C" fn(*mut core::ffi::c_void, *mut NgEthernetCaptureObservation) -> u32,
-    >,
+    pub observe:
+        Option<unsafe extern "C" fn(*mut c_void, *mut NgEthernetCaptureObservation) -> u32>,
     pub release: Option<unsafe extern "C" fn(NgEthernetLeaseHandle) -> u32>,
 }
 
@@ -894,7 +875,7 @@ pub struct NgHostSampleBatch {
     pub owner: NgRetainedContext,
     pub accept: Option<
         unsafe extern "C" fn(
-            *mut core::ffi::c_void,
+            *mut c_void,
             NgSampleGeneration,
             NgSampleBatchSource,
             *mut NgSampleBatchResult,
@@ -902,7 +883,7 @@ pub struct NgHostSampleBatch {
     >,
     pub accept_patches: Option<
         unsafe extern "C" fn(
-            *mut core::ffi::c_void,
+            *mut c_void,
             NgSampleGeneration,
             NgPointPatchSource,
             *mut NgSampleBatchResult,
@@ -910,7 +891,7 @@ pub struct NgHostSampleBatch {
     >,
     pub accept_before: Option<
         unsafe extern "C" fn(
-            *mut core::ffi::c_void,
+            *mut c_void,
             NgSampleGeneration,
             NgSampleBatchSource,
             NgDeadline,
@@ -919,7 +900,7 @@ pub struct NgHostSampleBatch {
     >,
     pub accept_with_work: Option<
         unsafe extern "C" fn(
-            *mut core::ffi::c_void,
+            *mut c_void,
             NgSampleGeneration,
             NgSampleBatchSource,
             NgDeadline,
@@ -965,9 +946,8 @@ pub struct NgPointMetadata {
 /// The receiving subsystem may read this contiguous batch during one callback.
 #[repr(C)]
 pub struct NgPointReceiver {
-    pub context: *mut core::ffi::c_void,
-    pub receive:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const NgPointMetadata, u64) -> u32>,
+    pub context: *mut c_void,
+    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPointMetadata, u64) -> u32>,
 }
 
 /// Point metadata lookups are bound to the host-installed application's authority.
@@ -975,8 +955,7 @@ pub struct NgPointReceiver {
 #[repr(C)]
 pub struct NgHostPointMetadata {
     pub owner: NgRetainedContext,
-    pub lookup:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, NgPointLookup, NgPointReceiver) -> u32>,
+    pub lookup: Option<unsafe extern "C" fn(*mut c_void, NgPointLookup, NgPointReceiver) -> u32>,
 }
 
 /// One borrowed contiguous array of point identities.
@@ -1033,7 +1012,7 @@ impl NgRuntimeNotice {
 #[repr(C)]
 pub struct NgRuntimeSink {
     pub owner: NgRetainedContext,
-    pub deliver: Option<unsafe extern "C" fn(*mut core::ffi::c_void, NgRuntimeNotice) -> u32>,
+    pub deliver: Option<unsafe extern "C" fn(*mut c_void, NgRuntimeNotice) -> u32>,
 }
 
 /// One long-lived application subscription and its terminal receipt.
@@ -1053,11 +1032,7 @@ pub struct NgHostRuntimeChanges {
     pub owner: NgRetainedContext,
     pub generation: u64,
     pub subscribe: Option<
-        unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            NgRuntimeSubscribe,
-            *mut NgOperationHandle,
-        ) -> u32,
+        unsafe extern "C" fn(*mut c_void, NgRuntimeSubscribe, *mut NgOperationHandle) -> u32,
     >,
     pub cancel: Option<unsafe extern "C" fn(NgOperationHandle, NgOperationKey) -> u32>,
     pub release: Option<unsafe extern "C" fn(NgOperationHandle) -> u32>,
@@ -1086,23 +1061,15 @@ pub struct NgReservedNorthwardSubmission {
 pub struct NgHostNorthwardIngress {
     pub owner: NgRetainedContext,
     pub generation: u64,
-    pub now_ns: Option<unsafe extern "C" fn(*mut core::ffi::c_void, *mut u64) -> u32>,
+    pub now_ns: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> u32>,
     pub submit: Option<
-        unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            NgNorthwardSubmission,
-            *mut NgOperationHandle,
-        ) -> u32,
+        unsafe extern "C" fn(*mut c_void, NgNorthwardSubmission, *mut NgOperationHandle) -> u32,
     >,
     pub reserve: Option<
-        unsafe extern "C" fn(
-            *mut core::ffi::c_void,
-            NgOperationRequest,
-            *mut NgOperationHandle,
-        ) -> u32,
+        unsafe extern "C" fn(*mut c_void, NgOperationRequest, *mut NgOperationHandle) -> u32,
     >,
     pub publish_reserved:
-        Option<unsafe extern "C" fn(*mut core::ffi::c_void, NgReservedNorthwardSubmission) -> u32>,
+        Option<unsafe extern "C" fn(*mut c_void, NgReservedNorthwardSubmission) -> u32>,
     pub release_reservation: Option<unsafe extern "C" fn(NgNativeObject) -> u32>,
     pub cancel: Option<unsafe extern "C" fn(NgOperationHandle, NgOperationKey) -> u32>,
     pub release: Option<unsafe extern "C" fn(NgOperationHandle) -> u32>,
@@ -1572,7 +1539,7 @@ pub struct NgNorthwardOperationRequest {
     pub max_payload_bytes: u64,
     pub receiving_bytes: u64,
     pub retained_bytes: u64,
-    pub remaining_ns: Option<unsafe extern "C" fn(*mut core::ffi::c_void, *mut u64) -> u32>,
+    pub remaining_ns: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> u32>,
 }
 
 /// Successful wait result in NgOperationOutcome.bytes. Admission instead
@@ -1592,7 +1559,7 @@ impl From<NgDeliveryReceipt> for [u8; NG_DELIVERY_RECEIPT_SIZE] {
 }
 
 impl TryFrom<&[u8]> for NgDeliveryReceipt {
-    type Error = core::array::TryFromSliceError;
+    type Error = TryFromSliceError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let [delivery_id @ .., confirmation] = <[u8; NG_DELIVERY_RECEIPT_SIZE]>::try_from(bytes)?;
@@ -1607,14 +1574,14 @@ impl TryFrom<&[u8]> for NgDeliveryReceipt {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct NgLogSink {
-    pub user_data: *mut core::ffi::c_void,
-    pub emit_json: Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, u64)>,
-    pub emit_batch_json: Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, u64)>,
+    pub user_data: *mut c_void,
+    pub emit_json: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
+    pub emit_batch_json: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
 }
 
 /// Versioned table returned by the single native bootstrap symbol.
 #[repr(C)]
-pub struct NgPluginApiV1 {
+pub struct NgPluginApiV2 {
     pub descriptor: NgPluginDescriptor,
     pub table_size: u32,
     pub reserved: u32,
@@ -1720,10 +1687,12 @@ pub struct NgPluginApiV1 {
             NgDriverConversionReceiver,
         ) -> u32,
     >,
+    /// Fence image-local logging and poll its original producer until the flush task joins.
+    pub poll_log_retirement: Option<unsafe extern "C" fn() -> u32>,
 }
 
-/// Signature of the exported native symbol ng_gateway_plugin_v1.
-pub type NgPluginEntryV1 = unsafe extern "C" fn(u16, u32) -> *const NgPluginApiV1;
+/// Signature of the exported native symbol ng_gateway_plugin_v2.
+pub type NgPluginEntryV2 = unsafe extern "C" fn(u16, u32) -> *const NgPluginApiV2;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -1752,8 +1721,8 @@ const _: () = {
     assert!(offset_of!(NgPointPatch, value) == 24);
     assert!(offset_of!(NgPointPatch, source_time) == 208);
     assert!(offset_of!(NgPointPatch, flags) == 256);
-    assert!(size_of::<NgPluginIdentityV1>() == 48);
-    assert!(size_of::<NgPluginMetadataV1>() == 80);
+    assert!(size_of::<NgPluginIdentityV2>() == 48);
+    assert!(size_of::<NgPluginMetadataV2>() == 80);
     assert!(size_of::<NgIdentityReceiver>() == 16);
     assert!(size_of::<NgMetadataReceiver>() == 16);
     assert!(size_of::<NgCapabilityDefinition>() == 128);
@@ -1762,8 +1731,12 @@ const _: () = {
     assert!(size_of::<NgCapabilityVisitor>() == 16);
     assert!(size_of::<NgBudgetUsage>() == 16);
     assert!(size_of::<NgHostBudget>() == 56);
-    assert!(size_of::<NgFactoryBootstrap>() == 64);
+    assert!(size_of::<NgFactoryBootstrap>() == 88);
     assert!(offset_of!(NgFactoryBootstrap, worker_threads) == 56);
+    assert!(offset_of!(NgFactoryBootstrap, max_blocking_threads) == 60);
+    assert!(offset_of!(NgFactoryBootstrap, flags) == 64);
+    assert!(offset_of!(NgFactoryBootstrap, reserved) == 68);
+    assert!(offset_of!(NgFactoryBootstrap, installation_root) == 72);
     assert!(size_of::<NgFactoryResult>() == 16);
     assert!(offset_of!(NgFactoryResult, os_error) == 8);
     assert!(size_of::<NgOperationKey>() == 16);
@@ -1933,61 +1906,62 @@ const _: () = {
     assert!(size_of::<NgDriverConversionResult>() == 48);
     assert!(offset_of!(NgDriverConversionResult, object) == 16);
     assert!(size_of::<NgDriverConversionReceiver>() == 16);
-    assert!(size_of::<NgPluginApiV1>() == 296);
-    assert!(offset_of!(NgPluginApiV1, project_driver_properties) == 280);
-    assert!(offset_of!(NgPluginApiV1, convert_driver_model) == 288);
-    assert!(offset_of!(NgPluginApiV1, set_log_sink) == 88);
-    assert!(offset_of!(NgPluginApiV1, identity) == 72);
-    assert!(offset_of!(NgPluginApiV1, metadata) == 80);
-    assert!(offset_of!(NgPluginApiV1, create_factory) == 104);
-    assert!(offset_of!(NgPluginApiV1, release_factory) == 112);
-    assert!(offset_of!(NgPluginApiV1, start_factory_operation) == 120);
-    assert!(offset_of!(NgPluginApiV1, cancel_operation) == 128);
-    assert!(offset_of!(NgPluginApiV1, release_operation) == 136);
-    assert!(offset_of!(NgPluginApiV1, release_object) == 144);
-    assert!(offset_of!(NgPluginApiV1, create_northward_instance) == 152);
-    assert!(offset_of!(NgPluginApiV1, start_northward_operation) == 160);
-    assert!(offset_of!(NgPluginApiV1, visit_factory_capabilities) == 168);
-    assert!(offset_of!(NgPluginApiV1, create_southward_instance) == 176);
-    assert!(offset_of!(NgPluginApiV1, start_southward_operation) == 184);
-    assert!(offset_of!(NgPluginApiV1, southward_schedule) == 192);
-    assert!(offset_of!(NgPluginApiV1, prepare_southward_collection) == 200);
-    assert!(offset_of!(NgPluginApiV1, start_southward_collection) == 208);
-    assert!(offset_of!(NgPluginApiV1, visit_collection) == 216);
-    assert!(offset_of!(NgPluginApiV1, resolve_southward_control) == 224);
-    assert!(offset_of!(NgPluginApiV1, start_southward_control) == 232);
-    assert!(offset_of!(NgPluginApiV1, invoke_capability) == 240);
-    assert!(offset_of!(NgPluginApiV1, borrow_capability_reply) == 248);
-    assert!(offset_of!(NgPluginApiV1, southward_preparation_bytes) == 256);
-    assert!(offset_of!(NgPluginApiV1, start_southward_material) == 264);
-    assert!(offset_of!(NgPluginApiV1, retained_material_bytes) == 272);
+    assert!(size_of::<NgPluginApiV2>() == 304);
+    assert!(offset_of!(NgPluginApiV2, poll_log_retirement) == 296);
+    assert!(offset_of!(NgPluginApiV2, project_driver_properties) == 280);
+    assert!(offset_of!(NgPluginApiV2, convert_driver_model) == 288);
+    assert!(offset_of!(NgPluginApiV2, set_log_sink) == 88);
+    assert!(offset_of!(NgPluginApiV2, identity) == 72);
+    assert!(offset_of!(NgPluginApiV2, metadata) == 80);
+    assert!(offset_of!(NgPluginApiV2, create_factory) == 104);
+    assert!(offset_of!(NgPluginApiV2, release_factory) == 112);
+    assert!(offset_of!(NgPluginApiV2, start_factory_operation) == 120);
+    assert!(offset_of!(NgPluginApiV2, cancel_operation) == 128);
+    assert!(offset_of!(NgPluginApiV2, release_operation) == 136);
+    assert!(offset_of!(NgPluginApiV2, release_object) == 144);
+    assert!(offset_of!(NgPluginApiV2, create_northward_instance) == 152);
+    assert!(offset_of!(NgPluginApiV2, start_northward_operation) == 160);
+    assert!(offset_of!(NgPluginApiV2, visit_factory_capabilities) == 168);
+    assert!(offset_of!(NgPluginApiV2, create_southward_instance) == 176);
+    assert!(offset_of!(NgPluginApiV2, start_southward_operation) == 184);
+    assert!(offset_of!(NgPluginApiV2, southward_schedule) == 192);
+    assert!(offset_of!(NgPluginApiV2, prepare_southward_collection) == 200);
+    assert!(offset_of!(NgPluginApiV2, start_southward_collection) == 208);
+    assert!(offset_of!(NgPluginApiV2, visit_collection) == 216);
+    assert!(offset_of!(NgPluginApiV2, resolve_southward_control) == 224);
+    assert!(offset_of!(NgPluginApiV2, start_southward_control) == 232);
+    assert!(offset_of!(NgPluginApiV2, invoke_capability) == 240);
+    assert!(offset_of!(NgPluginApiV2, borrow_capability_reply) == 248);
+    assert!(offset_of!(NgPluginApiV2, southward_preparation_bytes) == 256);
+    assert!(offset_of!(NgPluginApiV2, start_southward_material) == 264);
+    assert!(offset_of!(NgPluginApiV2, retained_material_bytes) == 272);
 };
 
 /// Sanitize a length-delimited artifact label using the original host-facing text rules.
-pub fn artifact_label(value: &'static str) -> std::borrow::Cow<'static, str> {
+pub fn artifact_label(value: &'static str) -> Cow<'static, str> {
     if value.as_bytes().contains(&0) {
-        std::borrow::Cow::Owned(value.replace('\0', " "))
+        Cow::Owned(value.replace('\0', " "))
     } else {
-        std::borrow::Cow::Borrowed(value)
+        Cow::Borrowed(value)
     }
 }
 
 #[doc(hidden)]
 #[macro_export]
-macro_rules! ng_native_artifact_entry_v1 {
+macro_rules! ng_native_artifact_entry_v2 {
     ($kind:expr, $component:expr, $name:expr, $description:expr, $schemas:ident,
-     $set_sink:path, $set_level:path, $create_factory:path, $release_factory:path,
+     $set_sink:path, $set_level:path, $poll_logs:path, $create_factory:path, $release_factory:path,
      $start_factory_operation:expr, $create_northward:expr, $run_northward:expr,
      $visit_factory_capabilities:path, $create_southward:expr, $run_southward:expr,
      $southward_schedule:expr, $prepare_collection:expr, $start_collection:expr,
      $visit_collection:expr, $resolve_southward_control:expr, $start_southward_control:expr) => {
-        unsafe extern "C" fn ng_gateway_identity_v1(
+        unsafe extern "C" fn ng_gateway_identity_v2(
             receiver: $crate::ffi::abi::NgIdentityReceiver,
         ) -> u32 {
             let ::core::option::Option::Some(receive) = receiver.receive else {
                 return $crate::ffi::abi::NG_STATUS_INVALID_BUFFER;
             };
-            let identity = $crate::ffi::abi::NgPluginIdentityV1 {
+            let identity = $crate::ffi::abi::NgPluginIdentityV2 {
                 boot_contract: $crate::ffi::abi::NgByteSlice::from_static(
                     $crate::sdk::SDK_BOOT_CONTRACT.as_bytes(),
                 ),
@@ -2002,7 +1976,7 @@ macro_rules! ng_native_artifact_entry_v1 {
             unsafe { receive(receiver.context, &identity) }
         }
 
-        unsafe extern "C" fn ng_gateway_metadata_v1(
+        unsafe extern "C" fn ng_gateway_metadata_v2(
             receiver: $crate::ffi::abi::NgMetadataReceiver,
         ) -> u32 {
             let ::core::option::Option::Some(receive) = receiver.receive else {
@@ -2019,7 +1993,7 @@ macro_rules! ng_native_artifact_entry_v1 {
             static DESCRIPTION: ::std::sync::LazyLock<
                 ::core::option::Option<::std::borrow::Cow<'static, str>>,
             > = ::std::sync::LazyLock::new(|| ($description).map($crate::ffi::abi::artifact_label));
-            let data = ::std::panic::catch_unwind(|| $crate::ffi::abi::NgPluginMetadataV1 {
+            let data = ::std::panic::catch_unwind(|| $crate::ffi::abi::NgPluginMetadataV2 {
                 version: $crate::ffi::abi::NgByteSlice::from_static(VERSION.as_bytes()),
                 component_type: $crate::ffi::abi::NgByteSlice::from_static(COMPONENT.as_bytes()),
                 name: $crate::ffi::abi::NgByteSlice::from_static(NAME.as_bytes()),
@@ -2036,7 +2010,7 @@ macro_rules! ng_native_artifact_entry_v1 {
             unsafe { receive(receiver.context, &metadata) }
         }
 
-        unsafe extern "C" fn ng_gateway_log_sink_v1(sink: $crate::ffi::abi::NgLogSink) -> u32 {
+        unsafe extern "C" fn ng_gateway_log_sink_v2(sink: $crate::ffi::abi::NgLogSink) -> u32 {
             let result = ::std::panic::catch_unwind(|| {
                 // SAFETY: The host stores this context for as long as the image can emit logs.
                 unsafe { ($set_sink)(sink) }
@@ -2044,18 +2018,24 @@ macro_rules! ng_native_artifact_entry_v1 {
             result.unwrap_or($crate::ffi::abi::NG_STATUS_PLUGIN_FAILURE)
         }
 
-        unsafe extern "C" fn ng_gateway_log_level_v1(level: u8) -> u32 {
+        unsafe extern "C" fn ng_gateway_log_level_v2(level: u8) -> u32 {
             let result = ::std::panic::catch_unwind(|| ($set_level)(level));
             result.unwrap_or($crate::ffi::abi::NG_STATUS_PLUGIN_FAILURE)
         }
 
+        unsafe extern "C" fn ng_gateway_poll_logs_v2() -> u32 {
+            ::std::panic::catch_unwind(|| ($poll_logs)())
+                .unwrap_or($crate::ffi::abi::NG_STATUS_PLUGIN_FAILURE)
+        }
+
         /// Discover the native table belonging to this plugin artifact.
         #[unsafe(no_mangle)]
-        pub extern "C" fn ng_gateway_plugin_v1(
+        pub extern "C" fn ng_gateway_plugin_v2(
             requested_major: u16,
             minimum_size: u32,
-        ) -> *const $crate::ffi::abi::NgPluginApiV1 {
-            static API: $crate::ffi::abi::NgPluginApiV1 = $crate::ffi::abi::NgPluginApiV1 {
+        ) -> *const $crate::ffi::abi::NgPluginApiV2 {
+            static API: $crate::ffi::abi::NgPluginApiV2 = $crate::ffi::abi::NgPluginApiV2 {
+                poll_log_retirement: Some(ng_gateway_poll_logs_v2),
                 descriptor: $crate::ffi::abi::NgPluginDescriptor {
                     capabilities: $crate::ffi::abi::NG_CAPABILITY_METADATA
                         | $crate::ffi::abi::NG_CAPABILITY_LOG
@@ -2073,12 +2053,12 @@ macro_rules! ng_native_artifact_entry_v1 {
                         $crate::sdk::NATIVE_ABI_FINGERPRINT,
                     )
                 },
-                table_size: ::core::mem::size_of::<$crate::ffi::abi::NgPluginApiV1>() as u32,
+                table_size: ::core::mem::size_of::<$crate::ffi::abi::NgPluginApiV2>() as u32,
                 reserved: 0,
-                identity: ::core::option::Option::Some(ng_gateway_identity_v1),
-                metadata: ::core::option::Option::Some(ng_gateway_metadata_v1),
-                set_log_sink: ::core::option::Option::Some(ng_gateway_log_sink_v1),
-                set_max_log_level: ::core::option::Option::Some(ng_gateway_log_level_v1),
+                identity: ::core::option::Option::Some(ng_gateway_identity_v2),
+                metadata: ::core::option::Option::Some(ng_gateway_metadata_v2),
+                set_log_sink: ::core::option::Option::Some(ng_gateway_log_sink_v2),
+                set_max_log_level: ::core::option::Option::Some(ng_gateway_log_level_v2),
                 create_factory: ::core::option::Option::Some($create_factory),
                 release_factory: ::core::option::Option::Some($release_factory),
                 start_factory_operation: $start_factory_operation,

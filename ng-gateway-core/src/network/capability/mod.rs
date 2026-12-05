@@ -10,6 +10,14 @@
 //! for any required temporary-AP creation, activation, cleanup and durable uncertainty.
 //! Native absence is distinct from quota, cancellation and uncertain physical effects.
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use crate::network::capability::probe::Probe;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use ng_gateway_domain::settings::NetworkProbeSettings;
+#[cfg(any(test, target_os = "linux"))]
+use nix::libc;
+#[cfg(any(test, target_os = "linux"))]
+use std::{io::ErrorKind as StdErrorKind, str as std_str};
 mod data;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod probe;
@@ -24,11 +32,7 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::{admission::ByteLease, allocation::Buffer};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::{
-    fs::OpenOptions,
-    io::{self, Read},
-    path::Path,
-};
+use std::{fs::OpenOptions, io::Read, path::Path};
 #[cfg(any(target_os = "linux", all(test, unix)))]
 use tracing::debug;
 use tracing::warn;
@@ -57,7 +61,7 @@ pub async fn detect_phy_capabilities(
     receiving: &RequestInput<()>,
     iface_name: &str,
     phy_name: &str,
-    probe_settings: &ng_gateway_domain::settings::NetworkProbeSettings,
+    probe_settings: &NetworkProbeSettings,
 ) -> NGResult<Option<WirelessInterfaceCapability>> {
     let owner = receiving
         .origin()
@@ -89,7 +93,7 @@ pub async fn detect_phy_capabilities(
             "No interface combinations advertised — probing virtual AP support"
         );
         cap.supports_sta_ap_concurrent =
-            probe::Probe::prepare(receiving, probe_settings, iface_name, phy_name)?
+            Probe::prepare(receiving, probe_settings, iface_name, phy_name)?
                 .run()
                 .await?;
         if cap.supports_sta_ap_concurrent {
@@ -157,7 +161,7 @@ fn read_phy_name(receiving: &RequestInput<()>, path: &Path) -> NGResult<Option<S
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    options.custom_flags(nix::libc::O_NONBLOCK);
+    options.custom_flags(libc::O_NONBLOCK);
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(_) => return Ok(None),
@@ -169,7 +173,7 @@ fn read_phy_name(receiving: &RequestInput<()>, path: &Path) -> NGResult<Option<S
     let original = receiving.origin().allocation_budget();
     let _staging = original
         .reserve(8192)
-        .ok_or_else(|| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
+        .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
     let mut stage = [0u8; 8192];
     let mut bytes = Buffer::default();
     loop {
@@ -177,7 +181,7 @@ fn read_phy_name(receiving: &RequestInput<()>, path: &Path) -> NGResult<Option<S
         let count = match file.read(&mut stage) {
             Ok(0) => break,
             Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == StdErrorKind::Interrupted => continue,
             Err(_) => return Ok(None),
         };
         let needed = bytes
@@ -200,7 +204,7 @@ fn read_phy_name(receiving: &RequestInput<()>, path: &Path) -> NGResult<Option<S
                 .map_err(NGError::network_admission)?;
         }
     }
-    let value = match std::str::from_utf8(&bytes) {
+    let value = match std_str::from_utf8(&bytes) {
         Ok(value) => value.trim(),
         Err(_) => return Ok(None),
     };
@@ -340,12 +344,15 @@ pub fn determine_ap_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request_input_fixture;
+    use ng_gateway_domain::error::network::NetworkAdmissionError;
     use ng_gateway_runtime::admission::ByteBudget;
+    use std::{error::Error as StdError, fs, io::Result as StdResult};
 
     /// An actual typed receiver keeps the original fixture data domain alive through the result.
-    fn input() -> io::Result<RequestInput<()>> {
+    fn input() -> StdResult<RequestInput<()>> {
         let original = ByteBudget::try_new(256 * 1024)?;
-        crate::request_input_fixture::input(&original, || ())
+        request_input_fixture::input(&original, || ())
     }
 
     /// Independent alternatives, shared-group capacity, total and exact interface types all matter.
@@ -371,10 +378,10 @@ mod tests {
     /// A large mode section preserves every ordered field and all advertised bands without a cutoff.
     #[test]
     fn full_phy_projection_receives_all_modes_bands_names_and_releases_with_actual_context(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(512 * 1024)?;
         let baseline = original.used_bytes();
-        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let receiving = request_input_fixture::input(&original, || ())?;
         let mut document = String::from("Supported interface modes:\n * managed\n * AP\n");
         for index in 0..256 {
             document.push_str(&format!(" * vendor-mode-{index}\n"));
@@ -404,25 +411,25 @@ mod tests {
     /// Quota refusal does not turn into empty modes or missing hardware; original-domain retry works.
     #[test]
     fn phy_projection_refuses_zero_and_partial_quota_without_truncating_then_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(256 * 1024)?;
         let baseline = original.used_bytes();
         for spare in [0, 8] {
-            let receiving = crate::request_input_fixture::input(&original, || ())?;
+            let receiving = request_input_fixture::input(&original, || ())?;
             let pressure = original
                 .reserve(original.limit() - original.used_bytes() - spare)
                 .ok_or("phy pressure")?;
             assert!(matches!(
                 PhyInfo::from(SAMPLE_IW_OUTPUT).receive(&receiving, "wlan0", "phy0"),
-                Err(NGError::NetworkAdmission(
-                    ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-                ))
+                Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                    _
+                )))
             ));
             drop(pressure);
             drop(receiving);
             assert_eq!(original.used_bytes(), baseline);
         }
-        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let receiving = request_input_fixture::input(&original, || ())?;
         let value = PhyInfo::from(SAMPLE_IW_OUTPUT).receive(&receiving, "wlan0", "phy0")?;
         assert_eq!(value.supported_modes.len(), 5);
         assert!(value.supports_sta_ap_concurrent);
@@ -435,22 +442,22 @@ mod tests {
     /// Sysfs-like data is read to real EOF, keeps complete text, and distinguishes native absence.
     #[test]
     fn phy_file_complete_data_invalid_utf8_and_same_domain_pressure_recovery(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(256 * 1024)?;
         let baseline = original.used_bytes();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("name");
         let expected = "phy".repeat(6000);
-        std::fs::write(&path, format!(" \n{expected}\n "))?;
-        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        fs::write(&path, format!(" \n{expected}\n "))?;
+        let receiving = request_input_fixture::input(&original, || ())?;
         let pressure = original
             .reserve(original.limit() - original.used_bytes())
             .ok_or("file pressure")?;
         assert!(matches!(
             read_phy_name(&receiving, &path),
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         drop(pressure);
         let value = read_phy_name(&receiving, &path)?.ok_or("phy file unexpectedly absent")?;
@@ -463,11 +470,11 @@ mod tests {
             (b"\xff".as_slice(), false),
             (b" \n".as_slice(), false),
         ] {
-            std::fs::write(&path, bytes)?;
-            let receiving = crate::request_input_fixture::input(&original, || ())?;
+            fs::write(&path, bytes)?;
+            let receiving = request_input_fixture::input(&original, || ())?;
             assert_eq!(read_phy_name(&receiving, &path)?.is_some(), present);
         }
-        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let receiving = request_input_fixture::input(&original, || ())?;
         assert!(read_phy_name(&receiving, &directory.path().join("missing"))?.is_none());
         assert!(read_phy_name(&receiving, directory.path())?.is_none());
         drop(receiving);
@@ -497,7 +504,7 @@ Wiphy phy0
 "#;
 
     #[test]
-    fn test_parse_supported_modes() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_parse_supported_modes() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let modes = PhyInfo::from(SAMPLE_IW_OUTPUT).modes(&receiving)?;
         assert!(modes.contains(&"managed".to_string()));
@@ -512,7 +519,7 @@ Wiphy phy0
     }
 
     #[test]
-    fn test_parse_supported_bands() -> Result<(), Box<dyn std::error::Error>> {
+    fn test_parse_supported_bands() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let bands = PhyInfo::from(SAMPLE_IW_OUTPUT).bands(&receiving)?;
         assert!(bands.contains(&WifiBand::Band2_4Ghz));
@@ -532,7 +539,7 @@ Wiphy phy0
     }
 
     #[test]
-    fn reject_incompatible_interface_combinations() -> Result<(), Box<dyn std::error::Error>> {
+    fn reject_incompatible_interface_combinations() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let output = r#"
 	Supported interface modes:
@@ -721,7 +728,7 @@ Wiphy phy0
 "#;
 
     #[test]
-    fn filter_dfs_ap_channels() -> Result<(), Box<dyn std::error::Error>> {
+    fn filter_dfs_ap_channels() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let channels = PhyInfo::from(SAMPLE_IW_WITH_DFS).channels(&receiving)?;
         let ch_nums: Vec<u32> = channels.iter().map(|c| c.channel).collect();
@@ -740,7 +747,7 @@ Wiphy phy0
     }
 
     #[test]
-    fn assign_ap_channel_bands() -> Result<(), Box<dyn std::error::Error>> {
+    fn assign_ap_channel_bands() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let channels = PhyInfo::from(SAMPLE_IW_WITH_DFS).channels(&receiving)?;
         let ch6 = channels
@@ -760,7 +767,7 @@ Wiphy phy0
     }
 
     #[test]
-    fn all_dfs_channels_filtered() -> Result<(), Box<dyn std::error::Error>> {
+    fn all_dfs_channels_filtered() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let output = r#"
     Band 2:
@@ -773,7 +780,7 @@ Wiphy phy0
     }
 
     #[test]
-    fn exclude_disabled_ap_channels() -> Result<(), Box<dyn std::error::Error>> {
+    fn exclude_disabled_ap_channels() -> Result<(), Box<dyn StdError>> {
         let receiving = input()?;
         let output = r#"
     Band 1:

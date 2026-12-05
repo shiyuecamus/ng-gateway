@@ -4,7 +4,8 @@ use super::{future::AdmittedFuture, ByteBudget, ByteLease};
 use std::{
     alloc::Layout,
     future::{poll_fn, Future},
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
@@ -47,8 +48,8 @@ impl<T: Send + 'static> TaskSet<T> {
     ///
     /// Called on a policy edit rather than on task admission. Both allocations stay
     /// charged through the move; a failed reserve leaves every original handle installed.
-    pub fn try_grow(&mut self, capacity: usize) -> io::Result<()> {
-        let credit = self.credit.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+    pub fn try_grow(&mut self, capacity: usize) -> StdResult<()> {
+        let credit = self.credit.as_ref().ok_or(StdErrorKind::BrokenPipe)?;
         if capacity <= self.capacity() {
             return Ok(());
         }
@@ -58,7 +59,7 @@ impl<T: Send + 'static> TaskSet<T> {
         }
         replacement.cursor = self.cursor;
         replacement.len = self.len;
-        drop(std::mem::replace(self, replacement));
+        drop(mem::replace(self, replacement));
         Ok(())
     }
 
@@ -81,26 +82,26 @@ impl<T: Send + 'static> TaskSet<T> {
     }
 
     /// Exact original backing required for a nonempty registry.
-    pub fn storage_bytes(capacity: usize) -> io::Result<usize> {
+    pub fn storage_bytes(capacity: usize) -> StdResult<usize> {
         if capacity == 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         Layout::array::<Option<JoinHandle<T>>>(capacity)
             .map(|layout| layout.size())
-            .map_err(|_| io::ErrorKind::OutOfMemory.into())
+            .map_err(|_| StdErrorKind::OutOfMemory.into())
     }
 
     /// Admit and allocate a fixed host registry before any task factory.
-    pub fn new(budget: &ByteBudget, capacity: usize) -> io::Result<Self> {
+    pub fn new(budget: &ByteBudget, capacity: usize) -> StdResult<Self> {
         let credit = budget
             .reserve(Self::storage_bytes(capacity)?)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(capacity)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if slots.capacity() != capacity {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         slots.resize_with(capacity, || None);
         Ok(Self {
@@ -112,13 +113,13 @@ impl<T: Send + 'static> TaskSet<T> {
     }
 
     /// Admit a fixed slot and the actual future before its factory, then register its real handle.
-    pub fn try_spawn_on<F, Make>(&mut self, handle: &Handle, make: Make) -> io::Result<()>
+    pub fn try_spawn_on<F, Make>(&mut self, handle: &Handle, make: Make) -> StdResult<()>
     where
         F: Future<Output = T> + Send + 'static,
         Make: FnOnce() -> F,
     {
         self.try_register(|budget| {
-            let future = AdmittedFuture::new(budget, make).ok_or(io::ErrorKind::OutOfMemory)?;
+            let future = AdmittedFuture::new(budget, make).ok_or(StdErrorKind::OutOfMemory)?;
             Ok(handle.spawn(future))
         })
     }
@@ -127,18 +128,18 @@ impl<T: Send + 'static> TaskSet<T> {
     /// A refused submission must leave no work in the scheduler.
     pub fn try_register(
         &mut self,
-        start: impl FnOnce(&ByteBudget) -> io::Result<JoinHandle<T>>,
-    ) -> io::Result<()> {
+        start: impl FnOnce(&ByteBudget) -> StdResult<JoinHandle<T>>,
+    ) -> StdResult<()> {
         let budget = self
             .credit
             .as_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
+            .ok_or(StdErrorKind::BrokenPipe)?
             .budget();
         let slot = self
             .slots
             .iter()
             .position(Option::is_none)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         self.slots[slot] = Some(start(budget)?);
         self.len += 1;
         Ok(())
@@ -146,11 +147,11 @@ impl<T: Send + 'static> TaskSet<T> {
 
     /// Retire empty registry storage before its receipt; live handles require a drain.
     /// A closed registry is terminal and refuses all subsequent task factories.
-    pub fn close(&mut self) -> io::Result<()> {
+    pub fn close(&mut self) -> StdResult<()> {
         if self.len != 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
+            return Err(StdErrorKind::WouldBlock.into());
         }
-        drop(std::mem::take(&mut self.slots));
+        drop(mem::take(&mut self.slots));
         drop(self.credit.take());
         self.cursor = 0;
         Ok(())
@@ -231,24 +232,29 @@ impl<T> Drop for TaskSet<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        future,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    };
+    use tokio::{runtime::Builder, sync::oneshot};
 
     #[test]
-    fn registry_storage_and_task_refusal_keep_the_same_original_domain() -> io::Result<()> {
+    fn registry_storage_and_task_refusal_keep_the_same_original_domain() -> StdResult<()> {
         let bytes = Layout::array::<Option<JoinHandle<()>>>(2)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .map_err(|_| StdErrorKind::OutOfMemory)?
             .size();
         let root = ByteBudget::control_bytes()?;
         let original = ByteBudget::try_new(root.checked_add(bytes).expect("test quota total"))
             .expect("test budget admission");
         let mut tasks = TaskSet::new(&original, 2)?;
         assert_eq!(original.used_bytes(), root + bytes);
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let runtime = Builder::new_current_thread().build()?;
         let called = Cell::new(false);
         assert!(matches!(tasks.try_spawn_on(runtime.handle(), || {
             called.set(true);
-            std::future::ready(())
-        }), Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+            future::ready(())
+        }), Err(error) if error.kind() == StdErrorKind::OutOfMemory));
         assert!(!called.get());
         assert_eq!(original.used_bytes(), root + bytes);
         drop(tasks);
@@ -260,33 +266,33 @@ mod tests {
     }
 
     #[test]
-    fn registry_growth_preserves_live_handles_and_retires_the_original_backing() -> io::Result<()> {
-        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    fn registry_growth_preserves_live_handles_and_retires_the_original_backing() -> StdResult<()> {
+        let rt = Builder::new_current_thread().build()?;
         let original = ByteBudget::try_new(65536)?;
         let root = original.used_bytes();
         let mut tasks = TaskSet::new(&original, 1)?;
-        let (release, wait) = tokio::sync::oneshot::channel();
+        let (release, wait) = oneshot::channel();
         tasks.try_spawn_on(rt.handle(), || async move { wait.await.ok() })?;
         let occupied = original.used_bytes();
         let pressure = original
             .reserve(original.limit() - occupied)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        assert!(matches!(tasks.try_grow(2), Err(err) if err.kind() == io::ErrorKind::OutOfMemory));
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
+        assert!(matches!(tasks.try_grow(2), Err(err) if err.kind() == StdErrorKind::OutOfMemory));
         assert_eq!((tasks.len(), tasks.capacity()), (1, 1));
         drop(pressure);
         assert_eq!(original.used_bytes(), occupied);
         tasks.try_grow(2)?;
         assert_eq!((tasks.len(), tasks.capacity()), (1, 2));
-        tasks.try_spawn_on(rt.handle(), || std::future::ready(Some(9)))?;
+        tasks.try_spawn_on(rt.handle(), || future::ready(Some(9)))?;
         release
             .send(7)
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            .map_err(|_| IoError::from(StdErrorKind::BrokenPipe))?;
         let mut values = rt.block_on(async {
             let mut values = Vec::new();
             while let Some(result) = tasks.join_next().await {
-                values.push(result.map_err(io::Error::other)?);
+                values.push(result.map_err(IoError::other)?);
             }
-            Ok::<_, io::Error>(values)
+            Ok::<_, IoError>(values)
         })?;
         values.sort_unstable();
         assert_eq!(values, [Some(7), Some(9)]);
@@ -296,8 +302,8 @@ mod tests {
     }
 
     #[test]
-    fn full_registry_refuses_before_factory_and_reuses_physically_joined_slot() -> io::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    fn full_registry_refuses_before_factory_and_reuses_physically_joined_slot() -> StdResult<()> {
+        let runtime = Builder::new_current_thread().build()?;
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
@@ -305,18 +311,18 @@ mod tests {
         };
         let mut tasks = TaskSet::new(&original, 1)?;
         let baseline = original.used_bytes();
-        tasks.try_spawn_on(runtime.handle(), || std::future::ready(17usize))?;
+        tasks.try_spawn_on(runtime.handle(), || future::ready(17usize))?;
         let called = Cell::new(false);
         assert!(tasks
             .try_spawn_on(runtime.handle(), || {
                 called.set(true);
-                std::future::ready(19usize)
+                future::ready(19usize)
             })
             .is_err());
         assert!(!called.get());
         assert!(matches!(runtime.block_on(tasks.join_next()), Some(Ok(17))));
         assert_eq!(original.used_bytes(), baseline);
-        tasks.try_spawn_on(runtime.handle(), || std::future::ready(23usize))?;
+        tasks.try_spawn_on(runtime.handle(), || future::ready(23usize))?;
         assert!(matches!(runtime.block_on(tasks.join_next()), Some(Ok(23))));
         assert!(tasks.try_join_next().is_none());
         drop(tasks);
@@ -329,8 +335,8 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_drain_waiter_keeps_pending_real_task_and_recovers() -> io::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    fn cancelled_drain_waiter_keeps_pending_real_task_and_recovers() -> StdResult<()> {
+        let runtime = Builder::new_current_thread().build()?;
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
@@ -338,7 +344,7 @@ mod tests {
         };
         let mut tasks = TaskSet::new(&original, 2)?;
         let baseline = original.used_bytes();
-        let (release, receiver) = tokio::sync::oneshot::channel::<usize>();
+        let (release, receiver) = oneshot::channel::<usize>();
         tasks.try_spawn_on(runtime.handle(), move || receiver)?;
         let retained = original.used_bytes();
         let mut waiter = Box::pin(tasks.join_next());
@@ -346,10 +352,10 @@ mod tests {
         assert!(waiter.as_mut().poll(&mut context).is_pending());
         drop(waiter);
         assert_eq!(original.used_bytes(), retained);
-        release.send(29usize).map_err(|_| io::ErrorKind::Other)?;
+        release.send(29usize).map_err(|_| StdErrorKind::Other)?;
         let result = runtime
             .block_on(tasks.join_next())
-            .ok_or(io::ErrorKind::Other)?;
+            .ok_or(StdErrorKind::Other)?;
         assert!(matches!(result, Ok(Ok(29))));
         assert_eq!(original.used_bytes(), baseline);
         drop(tasks);
@@ -362,8 +368,8 @@ mod tests {
     }
 
     #[test]
-    fn close_requires_real_drain_then_releases_backing_and_refuses_factories() -> io::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    fn close_requires_real_drain_then_releases_backing_and_refuses_factories() -> StdResult<()> {
+        let runtime = Builder::new_current_thread().build()?;
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
@@ -371,12 +377,12 @@ mod tests {
         };
         let mut tasks = TaskSet::new(&original, 2)?;
         let baseline = original.used_bytes();
-        let (release, receiver) = tokio::sync::oneshot::channel::<usize>();
+        let (release, receiver) = oneshot::channel::<usize>();
         tasks.try_spawn_on(runtime.handle(), move || receiver)?;
         let retained = original.used_bytes();
-        assert!(matches!(tasks.close(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        assert!(matches!(tasks.close(), Err(error) if error.kind() == StdErrorKind::WouldBlock));
         assert_eq!(original.used_bytes(), retained);
-        release.send(31usize).map_err(|_| io::ErrorKind::Other)?;
+        release.send(31usize).map_err(|_| StdErrorKind::Other)?;
         assert!(matches!(
             runtime.block_on(tasks.join_next()),
             Some(Ok(Ok(31)))
@@ -390,8 +396,8 @@ mod tests {
         let called = Cell::new(false);
         assert!(matches!(tasks.try_spawn_on(runtime.handle(), || {
             called.set(true);
-            std::future::ready(Ok(37usize))
-        }), Err(error) if error.kind() == io::ErrorKind::BrokenPipe));
+            future::ready(Ok(37usize))
+        }), Err(error) if error.kind() == StdErrorKind::BrokenPipe));
         assert!(!called.get());
         tasks.close()?;
         assert!(runtime.block_on(tasks.join_next()).is_none());

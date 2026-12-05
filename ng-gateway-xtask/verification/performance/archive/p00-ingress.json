@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "p00_commit": "4a60f5659dea89761e947d323e8a271a7924fef1",
+  "p01_product_revision": "f96e681e65d67238898affaa2caae858a83c048b",
+  "verification_revision": "51944fdf1240f6549b9e3b91f0a505e138d261b4",
+  "original_tool_blob": "5b49389c5e04fa9292f7021cb002bfb00ea33c61",
+  "original_tool_sha256": "d9625261a7f1ec5b411c04e1e09a02a387d1b7e8b694299c56992fbfa6cc169b",
+  "patch": "p00-ingress-observer.patch",
+  "patch_sha256": "29a4f19de4994c5128b3e28bd66f08824e9d5898f79d81efd2a40e71763a96f0",
+  "cargo_features": [
+    "ng-gateway-bin/phase01-observation"
+  ],
+  "before_sha256": {
+    "ng-gateway-core/src/lib.rs": "994086d91dda8d6bb7684a436fde9a743ae2fc266bfa303d4445ff24c948017e",
+    "ng-gateway-core/Cargo.toml": "035a194da673df9eb10f6ff461c85917109c4e8bce15e2bc2d5df1cdeeda901a",
+    "ng-gateway-bin/Cargo.toml": "b258e76dcc78a2ea3647c4dc98c7e54c67a5da193b90e118ff27267fc9b9d5a0",
+    "ng-gateway-core/src/southward/ingress/collection.rs": "41982015e84d65c640891a4b2ec7446078eee70a5a3f5229c2c82b2018e24653",
+    "ng-gateway-bin/src/main.rs": "16fd56abff6a9a1a4a42b5b9bda400aada847324f1c00fc33ae801c6364ca6c3"
+  },
+  "after_sha256": {
+    "ng-gateway-core/src/lib.rs": "65d5a54106b619aeb2f54a07fb8ad9ce0e3c2c3a3f8557f15c33497b486dc266",
+    "ng-gateway-core/Cargo.toml": "2d597c44803e2500a598e85f9b357f77746e0e9ebc512ffe2df4b8ea4977e006",
+    "ng-gateway-bin/Cargo.toml": "5da8dbe1c70a37134df290db8a2c5b92580f9463631e5b3868e4ea130f68dd22",
+    "ng-gateway-core/src/southward/ingress/collection.rs": "1edf63e525d066f870eb4d1d898dfa567c82f1d12a5822f6b13cd6c9ba8045c5",
+    "ng-gateway-bin/src/main.rs": "fca2125d5c84fb9c4da8ad502fc737e51b8f14c47f9ac68d2b796bd066665cad",
+    "ng-gateway-core/src/performance_observer.rs": "74862c08cad9b90763b0df26e0395fd96ee7aaa45a328346f6ddbfdc7783e449"
+  }
+}

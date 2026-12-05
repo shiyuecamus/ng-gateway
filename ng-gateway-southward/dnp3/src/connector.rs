@@ -11,17 +11,20 @@ use super::{
     tls::PreparedTls,
     types::{Dnp3Channel, Dnp3Connection},
 };
+use crate::points::Points;
 use dnp3::{
-    app::{ConnectStrategy, Listener, MaybeAsync},
+    app::{ConnectStrategy, Listener, MaybeAsync, Timeout},
     link::{EndpointAddress, LinkErrorMode, LinkReadMode},
     master::{
         control::OwnedMaster, AssociationConfig, AssociationHandle, AssociationHandler,
         AssociationInformation, EventClasses, MasterBuilder, MasterChannelConfig, UdpMasterBuilder,
     },
-    serial::{PortState, SerialSettings},
+    physical::PhysicalObserver,
+    serial::{FlowControl, PortState, SerialSettings},
     tcp::{ClientState, ConnectOptions, EndpointList},
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     error::{DriverError, DriverResult},
     southward::{
         model::SouthwardInitContext,
@@ -34,6 +37,7 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase},
     },
 };
+use preparation::Context;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -45,7 +49,7 @@ impl AssociationHandler for NoOpAssociationHandler {}
 
 #[derive(Debug)]
 struct PhysicalMeter(Arc<dyn SouthwardTransportMeter>);
-impl dnp3::physical::PhysicalObserver for PhysicalMeter {
+impl PhysicalObserver for PhysicalMeter {
     fn received(&self, bytes: usize) {
         self.0.add_bytes_in(bytes as u64);
     }
@@ -76,7 +80,7 @@ impl Listener<PortState> for NoopPortListener {
 pub struct Dnp3Connector {
     channel: Arc<Dnp3Channel>,
     handle: Arc<Dnp3Handle>,
-    staging: ng_gateway_sdk::admission::ByteBudget,
+    staging: ByteBudget,
     meter: Arc<dyn SouthwardTransportMeter>,
     tls: Option<Arc<Prepared>>,
 }
@@ -102,7 +106,7 @@ impl Dnp3Connector {
         })?;
 
         let association_config = AssociationConfig {
-            response_timeout: dnp3::app::Timeout::from_millis(cfg.response_timeout_ms)
+            response_timeout: Timeout::from_millis(cfg.response_timeout_ms)
                 .map_err(|error| DriverError::ConfigurationError(error.to_string()))?,
             max_read_fragments: cfg.max_read_fragments,
             max_read_bytes: cfg.max_read_bytes,
@@ -240,7 +244,7 @@ impl Dnp3Connector {
                     data_bits: (*data_bits).into(),
                     stop_bits: (*stop_bits).into(),
                     parity: (*parity).into(),
-                    flow_control: dnp3::serial::FlowControl::None,
+                    flow_control: FlowControl::None,
                 };
                 let (mut builder, channel) = MasterBuilder::new(master_config);
                 builder.enable();
@@ -287,9 +291,7 @@ impl Connector for Dnp3Connector {
         )
     }
 
-    async fn prepare_configuration(
-        context: preparation::Context,
-    ) -> DriverResult<Option<Arc<dyn Resources>>> {
+    async fn prepare_configuration(context: Context) -> DriverResult<Option<Arc<dyn Resources>>> {
         context.check()?;
         if Self::preparation_bytes(context.channel.as_ref())? == 0 {
             return Ok(None);
@@ -331,10 +333,7 @@ impl Connector for Dnp3Connector {
         } else {
             None
         };
-        let points = Arc::new(crate::points::Points::from_context(
-            &ctx,
-            channel.config.max_points,
-        )?);
+        let points = Arc::new(Points::from_context(&ctx, channel.config.max_points)?);
         let handle = Arc::new(Dnp3Handle::new(
             Arc::clone(&channel),
             Arc::clone(&ctx.ingress),

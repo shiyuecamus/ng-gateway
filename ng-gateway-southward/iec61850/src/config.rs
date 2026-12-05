@@ -1,5 +1,8 @@
 //! Explicit engineering and resource policy. Unsupported feature fields are errors.
 
+use crate::goose::configuration::{GooseConfig, PointConfig as ConfigurationPointConfig};
+use activation::Policy;
+use model::{Limits as ModelLimits, Step};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{types::CollectionType, DriverConfig},
@@ -11,12 +14,16 @@ use ng_proto_iec61850::mms::{
     model,
     report::{activation, rcb},
 };
+use rcb::Kind;
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fmt,
+    fmt::{Display, Formatter, Result as FmtResult},
+    iter, mem,
     net::IpAddr,
     path::{Component, PathBuf},
+    str as std_str,
     sync::Arc,
 };
 
@@ -53,7 +60,7 @@ pub enum ReportKind {
     Unbuffered,
 }
 
-impl From<ReportKind> for rcb::Kind {
+impl From<ReportKind> for Kind {
     fn from(value: ReportKind) -> Self {
         match value {
             ReportKind::Buffered => Self::Buffered,
@@ -70,7 +77,7 @@ pub enum ReservationPolicy {
     BrImplicitNoReservationField,
 }
 
-impl From<ReservationPolicy> for activation::Policy {
+impl From<ReservationPolicy> for Policy {
     fn from(value: ReservationPolicy) -> Self {
         match value {
             ReservationPolicy::UrUnreserved => Self::UrUnreserved,
@@ -154,8 +161,8 @@ impl ReportMember {
     }
 }
 
-impl fmt::Display for ReportMember {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ReportMember {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         write!(output, "{}/{}", self.variable.domain, self.variable.item)?;
         for step in &self.selection {
             match step {
@@ -367,17 +374,17 @@ impl TlsConfig {
         if encoded_bytes > self.limits.max_material_bytes {
             return Err(config_error("TLS encoded material exceeds its admission"));
         }
-        let mut policy_bytes = std::mem::size_of::<Self>()
+        let mut policy_bytes = mem::size_of::<Self>()
             + self.server_name.len()
-            + self.versions.len() * std::mem::size_of::<TlsVersion>();
-        for source in std::iter::once(&self.client_certificate)
-            .chain(std::iter::once(&self.private_key))
+            + self.versions.len() * mem::size_of::<TlsVersion>();
+        for source in iter::once(&self.client_certificate)
+            .chain(iter::once(&self.private_key))
             .chain(&self.trust_anchors)
             .chain(&self.revocation_issuers)
             .chain(&self.revocation_lists)
         {
             policy_bytes = policy_bytes
-                .checked_add(std::mem::size_of::<TlsFile>())
+                .checked_add(mem::size_of::<TlsFile>())
                 .and_then(|bytes| bytes.checked_add(source.path.as_os_str().len()))
                 .and_then(|bytes| bytes.checked_add(source.sha256.len()))
                 .ok_or_else(|| config_error("TLS policy byte reservation overflow"))?;
@@ -403,7 +410,7 @@ impl TlsConfig {
         }
         if self.server_name.is_empty()
             || self.server_name.len() > 255
-            || rustls::pki_types::ServerName::try_from(self.server_name.as_str()).is_err()
+            || ServerName::try_from(self.server_name.as_str()).is_err()
             || !(1..=16).contains(&self.trust_anchors.len())
             || !(1..=16).contains(&self.revocation_lists.len())
             || !(1..=16).contains(&self.revocation_issuers.len())
@@ -422,8 +429,8 @@ impl TlsConfig {
             ));
         }
         let mut paths = HashSet::new();
-        for file in std::iter::once(&self.client_certificate)
-            .chain(std::iter::once(&self.private_key))
+        for file in iter::once(&self.client_certificate)
+            .chain(iter::once(&self.private_key))
             .chain(&self.trust_anchors)
             .chain(&self.revocation_lists)
             .chain(&self.revocation_issuers)
@@ -565,7 +572,7 @@ pub enum ChannelConfig {
     Mms(Box<MmsConfig>),
     /// Ordinary multicast subscription has separate immutable source and capture policy.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Goose(Box<crate::goose::configuration::GooseConfig>),
+    Goose(Box<GooseConfig>),
 }
 
 impl DriverConfig for MmsConfig {}
@@ -711,7 +718,7 @@ pub enum PathStep {
     Index(u32),
 }
 
-impl<'a> From<&'a PathStep> for model::Step<'a> {
+impl<'a> From<&'a PathStep> for Step<'a> {
     fn from(step: &'a PathStep) -> Self {
         match step {
             PathStep::Component(name) => Self::Component(name),
@@ -720,7 +727,7 @@ impl<'a> From<&'a PathStep> for model::Step<'a> {
     }
 }
 
-impl From<&Limits> for model::Limits {
+impl From<&Limits> for ModelLimits {
     fn from(limits: &Limits) -> Self {
         Self {
             max_depth: usize::from(limits.max_nesting),
@@ -743,7 +750,7 @@ pub enum PointConfig {
     Control(ControlPointConfig),
     /// Ordered GOOSE member projection; this purpose is always read-only.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    GooseRead(crate::goose::configuration::PointConfig),
+    GooseRead(ConfigurationPointConfig),
 }
 
 /// The read-only MMS value and optional quality/time projection.
@@ -989,7 +996,7 @@ pub(crate) fn selector(value: &str, max: usize) -> DriverResult<Vec<u8>> {
         .0
         .iter()
         .map(|part| {
-            let text = std::str::from_utf8(part)
+            let text = std_str::from_utf8(part)
                 .map_err(|_| config_error("selector is not hexadecimal"))?;
             u8::from_str_radix(text, 16).map_err(|_| config_error("selector is not hexadecimal"))
         })
@@ -1011,7 +1018,7 @@ pub(crate) fn oid(text: &str) -> DriverResult<Vec<u8>> {
         .and_then(|value| value.checked_add(arcs[1]))
         .ok_or_else(|| config_error("AP-title OID first subidentifier overflow"))?;
     let mut bytes = Vec::new();
-    for mut arc in std::iter::once(first).chain(arcs[2..].iter().copied()) {
+    for mut arc in iter::once(first).chain(arcs[2..].iter().copied()) {
         let mut encoded = [0u8; 10];
         let mut start = 9;
         encoded[start] = (arc & 0x7f) as u8;

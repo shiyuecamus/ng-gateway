@@ -4,7 +4,7 @@ use ng_gateway_sdk::collection::CollectionIdentity;
 use std::{
     env,
     fs::OpenOptions,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Error as IoError, Result as StdResult, Write},
     path::PathBuf,
     sync::{Mutex, OnceLock},
     time::Instant,
@@ -90,8 +90,8 @@ fn capture() -> Option<&'static Capture> {
     CAPTURE
         .get_or_init(|| {
             Some(Capture {
-                origin: Instant::now(),
                 path: PathBuf::from(env::var_os(OUTPUT_ENV)?),
+                origin: Instant::now(),
                 rows: Mutex::new(Rows {
                     entries: Vec::with_capacity(MAX_ROWS),
                     full: false,
@@ -99,6 +99,10 @@ fn capture() -> Option<&'static Capture> {
             })
         })
         .as_ref()
+}
+
+pub(crate) fn enabled() -> bool {
+    capture().is_some()
 }
 
 fn record(event: Event, at: Instant) {
@@ -116,9 +120,15 @@ fn record(event: Event, at: Instant) {
 }
 
 impl DirtyBatch {
-    pub(crate) fn offered(channel: i32, identity: CollectionIdentity) -> Option<Self> {
+    pub(crate) fn offered(
+        channel: i32,
+        identity: impl FnOnce() -> CollectionIdentity,
+    ) -> Option<Self> {
         capture()?;
-        let batch = Batch { channel, identity };
+        let batch = Batch {
+            channel,
+            identity: identity(),
+        };
         record(Event::Offer { batch }, Instant::now());
         Some(Self {
             batch,
@@ -235,7 +245,7 @@ pub(crate) fn superseded(
     }
 }
 
-fn write_points(output: &mut impl Write, points: &[Point]) -> io::Result<()> {
+fn write_points(output: &mut impl Write, points: &[Point]) -> StdResult<()> {
     for point in points {
         write!(output, "\t{}=", point.id)?;
         if let Some(value) = point.value {
@@ -248,20 +258,20 @@ fn write_points(output: &mut impl Write, points: &[Point]) -> io::Result<()> {
 }
 
 /// Flush the complete workload only after the original runtime has joined.
-pub fn write() -> io::Result<()> {
+pub fn write() -> StdResult<()> {
     if env::var_os(OUTPUT_ENV).is_none() {
         return Ok(());
     }
     let capture = CAPTURE
         .get()
         .and_then(Option::as_ref)
-        .ok_or_else(|| io::Error::other("dirty collection observation never started"))?;
+        .ok_or_else(|| IoError::other("dirty collection observation never started"))?;
     let rows = capture
         .rows
         .lock()
-        .map_err(|_| io::Error::other("dirty observations are unavailable"))?;
+        .map_err(|_| IoError::other("dirty observations are unavailable"))?;
     if rows.full || rows.entries.is_empty() {
-        return Err(io::Error::other(
+        return Err(IoError::other(
             "dirty observation is incomplete, inconsistent or beyond its bound",
         ));
     }

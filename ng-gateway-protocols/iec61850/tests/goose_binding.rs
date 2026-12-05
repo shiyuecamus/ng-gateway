@@ -1,17 +1,20 @@
+use asn1::Limits as Asn1Limits;
 use ng_proto_iec61850::{
     asn1::{
         self,
         retention::{Budget as RetentionBudget, Limits as RetentionLimits},
         BitStringValue, DecodeBudget,
     },
+    error::ProtocolError,
     goose::{
-        binding::{Binding, Declaration, Rejection, StateConsistency},
-        supervision::{Observation, Policy, Supervisor},
+        binding::{Binding, Declaration, Limits, Rejection, StateConsistency},
+        supervision::{Observation, Policy, Reception, Supervisor},
         wire::{self, EthernetHeader, Header, Vlan},
     },
     mms::{data::Data, model::Shape},
 };
-use std::{borrow::Cow, error::Error, sync::Arc};
+use std::{borrow::Cow, env, error::Error, fs, sync::Arc};
+use wire::{Envelope, Limits as WireLimits};
 
 /// Large array cardinalities stay compact while all complete type nodes are counted.
 #[test]
@@ -28,7 +31,7 @@ fn owned_catalog_enforces_cumulative_nodes_depth_and_exact_byte_boundary() -> Te
             }),
         },
     ]);
-    let limits = ng_proto_iec61850::goose::binding::Limits {
+    let limits = Limits {
         max_depth: 2,
         max_nodes: 6,
         ..binding_limits()
@@ -38,21 +41,21 @@ fn owned_catalog_enforces_cumulative_nodes_depth_and_exact_byte_boundary() -> Te
     let exact = admitted.retained_bytes();
     for (policy, resource) in [
         (
-            ng_proto_iec61850::goose::binding::Limits {
+            Limits {
                 max_nodes: 5,
                 ..limits
             },
             "GOOSE catalog type nodes",
         ),
         (
-            ng_proto_iec61850::goose::binding::Limits {
+            Limits {
                 max_depth: 1,
                 ..limits
             },
             "GOOSE catalog type depth",
         ),
         (
-            ng_proto_iec61850::goose::binding::Limits {
+            Limits {
                 max_bytes: exact - 1,
                 ..limits
             },
@@ -60,11 +63,11 @@ fn owned_catalog_enforces_cumulative_nodes_depth_and_exact_byte_boundary() -> Te
         ),
     ] {
         assert!(matches!(Binding::new(declaration(&members), policy),
-            Err(ng_proto_iec61850::error::ProtocolError::LimitExceeded { resource: actual, .. }) if actual == resource));
+            Err(ProtocolError::LimitExceeded { resource: actual, .. }) if actual == resource));
     }
     assert!(Binding::new(
         declaration(&members),
-        ng_proto_iec61850::goose::binding::Limits {
+        Limits {
             max_bytes: exact,
             ..limits
         }
@@ -92,14 +95,14 @@ fn owned_catalog_charges_reserved_structure_capacity_and_validates_anonymous_slo
     ]);
     // Named validation must admit its minimum table before allocating it;
     // the equivalent anonymous catalog has no name-table allocation.
-    let tight = ng_proto_iec61850::goose::binding::Limits {
+    let tight = Limits {
         max_bytes: small_bytes + 100,
         ..binding_limits()
     };
     assert!(Binding::new(declaration(&members), tight).is_ok());
     assert!(matches!(
         Binding::new(declaration(&named), tight),
-        Err(ng_proto_iec61850::error::ProtocolError::LimitExceeded {
+        Err(ProtocolError::LimitExceeded {
             resource: "GOOSE catalog bytes",
             ..
         })
@@ -115,12 +118,12 @@ fn owned_catalog_charges_reserved_structure_capacity_and_validates_anonymous_slo
     assert!(matches!(
         Binding::new(
             declaration(&members),
-            ng_proto_iec61850::goose::binding::Limits {
+            Limits {
                 max_bytes: small_bytes + 1024,
                 ..binding_limits()
             }
         ),
-        Err(ng_proto_iec61850::error::ProtocolError::LimitExceeded {
+        Err(ProtocolError::LimitExceeded {
             resource: "GOOSE catalog bytes",
             ..
         })
@@ -154,7 +157,7 @@ fn owned_catalog_charges_reserved_structure_capacity_and_validates_anonymous_slo
         } else {
             assert!(matches!(
                 result,
-                Err(ng_proto_iec61850::error::ProtocolError::InvalidSchema {
+                Err(ProtocolError::InvalidSchema {
                     layer: "GOOSE complete catalog",
                     ..
                 })
@@ -167,13 +170,9 @@ fn owned_catalog_charges_reserved_structure_capacity_and_validates_anonymous_slo
 #[test]
 fn same_state_requires_unchanged_abstract_payload_and_state_change_time() -> TestResult {
     let bytes = captured("vlan_zero")?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let baseline = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+    let baseline = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
     let binding = Binding::new(declaration(&members), binding_limits())?;
@@ -187,13 +186,10 @@ fn same_state_requires_unchanged_abstract_payload_and_state_change_time() -> Tes
         (3, StateConsistency::DifferentState),
         (4, StateConsistency::Consistent),
     ] {
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        let mut current = wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+        let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+        let mut current =
+            Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+                .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
         current.pdu.sequence_number = 3;
         current.pdu.time_allowed_to_live = 3000;
         match case {
@@ -225,13 +221,9 @@ fn retained_complete_frame_can_validate_retransmission_after_original_capture_is
 {
     let retained = {
         let mut bytes = captured("vlan_zero")?;
-        let mut decode = DecodeBudget::new(asn1::Limits::default())?;
-        let frame = wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut decode))?;
+        let mut decode = DecodeBudget::new(Asn1Limits::default())?;
+        let frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+            .and_then(|envelope| envelope.decode(WireLimits::default(), &mut decode))?;
         let mut budget = RetentionBudget::new(RetentionLimits {
             max_depth: 16,
             max_nodes: 4096,
@@ -248,13 +240,9 @@ fn retained_complete_frame_can_validate_retransmission_after_original_capture_is
         .match_frame(&retained)
         .map_err(|reason| format!("retained mismatch {reason:?}"))?;
     let bytes = captured("vlan_zero")?;
-    let mut decode = DecodeBudget::new(asn1::Limits::default())?;
-    let mut frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut decode))?;
+    let mut decode = DecodeBudget::new(Asn1Limits::default())?;
+    let mut frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut decode))?;
     frame.pdu.sequence_number = 2;
     let new = binding
         .match_frame(&frame)
@@ -308,13 +296,9 @@ fn declaration(members: &Arc<[Shape]>) -> Declaration {
 #[test]
 fn exact_binding_preserves_quality_test_source_time_and_repeated_slots() -> TestResult {
     let bytes = captured("vlan_zero")?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+    let frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
     let binding = Binding::new(declaration(&members), binding_limits())?;
@@ -345,13 +329,10 @@ fn identity_fields_and_default_flags_cannot_be_normalized_or_ignored() -> TestRe
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
     let binding = Binding::new(declaration(&members), binding_limits())?;
     for altered in 0..8 {
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        let mut frame = wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+        let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+        let mut frame =
+            Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+                .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
         match altered {
             0 => frame.ethernet.source[5] ^= 1,
             1 => frame.ethernet.destination[5] ^= 1,
@@ -374,13 +355,9 @@ fn identity_fields_and_default_flags_cannot_be_normalized_or_ignored() -> TestRe
             Err(Rejection::Identity)
         ));
     }
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let mut frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+    let mut frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
     frame.pdu.flag = None;
     frame.pdu.needs_commissioning = None;
     assert!(binding.match_frame(&frame).is_ok());
@@ -398,13 +375,9 @@ fn commission_revision_and_every_member_reject_before_a_timer_can_be_renewed() -
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
     let binding = Binding::new(declaration(&members), binding_limits())?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let mut frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+    let mut frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
     assert!(binding.match_frame(&frame).is_ok());
     let mut supervisor = Supervisor::new(Policy {
         tal_multiplier: 1,
@@ -417,7 +390,7 @@ fn commission_revision_and_every_member_reject_before_a_timer_can_be_renewed() -
             sequence_number: 0,
             time_allowed_to_live: 1000,
         },
-        ng_proto_iec61850::goose::supervision::Reception {
+        Reception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -430,13 +403,10 @@ fn commission_revision_and_every_member_reject_before_a_timer_can_be_renewed() -
         (4, Rejection::Members),
         (5, Rejection::Members),
     ] {
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        let mut other = wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+        let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+        let mut other =
+            Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+                .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
         match altered {
             0 => other.pdu.needs_commissioning = Some(true),
             1 => other.pdu.configuration_revision = 43,
@@ -465,13 +435,9 @@ fn commission_revision_and_every_member_reject_before_a_timer_can_be_renewed() -
 #[test]
 fn raw_flag_pattern_matching_does_not_conflate_header_pdu_or_member_test() -> TestResult {
     let bytes = captured("simulation")?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let mut frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+    let mut frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
     let mut expected = declaration(&members);
@@ -495,8 +461,8 @@ fn raw_flag_pattern_matching_does_not_conflate_header_pdu_or_member_test() -> Te
 }
 
 /// Explicit test catalog policy, independent of frame and retention allowances.
-fn binding_limits() -> ng_proto_iec61850::goose::binding::Limits {
-    ng_proto_iec61850::goose::binding::Limits {
+fn binding_limits() -> Limits {
+    Limits {
         max_depth: 64,
         max_nodes: 65_536,
         max_bytes: 8 * 1024 * 1024,
@@ -529,8 +495,8 @@ fn both_goose_appid_types_are_admitted_and_other_ethertype_bands_reject() -> Tes
 #[test]
 #[ignore = "requires newly built fixed independent publisher vectors"]
 fn independent_type1a_publisher_binds_without_normalizing_appid() -> TestResult {
-    let path = std::env::var("NG_IEC61850_GOOSE_NETWORK_VECTORS")?;
-    let text = std::fs::read_to_string(path)?;
+    let path = env::var("NG_IEC61850_GOOSE_NETWORK_VECTORS")?;
+    let text = fs::read_to_string(path)?;
     let hex = text
         .lines()
         .find_map(|line| line.strip_prefix("type1a="))
@@ -539,10 +505,9 @@ fn independent_type1a_publisher_binds_without_normalizing_appid() -> TestResult 
         .step_by(2)
         .map(|offset| u8::from_str_radix(&hex[offset..offset + 2], 16))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let frame =
-        wire::Envelope::parse(&bytes, bytes.len(), wire::Limits::default().max_frame_bytes)?
-            .decode(wire::Limits::default(), &mut budget)?;
+    let mut budget = DecodeBudget::new(Asn1Limits::default())?;
+    let frame = Envelope::parse(&bytes, bytes.len(), WireLimits::default().max_frame_bytes)?
+        .decode(WireLimits::default(), &mut budget)?;
     assert_eq!(frame.header.app_id, 0x8001);
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);

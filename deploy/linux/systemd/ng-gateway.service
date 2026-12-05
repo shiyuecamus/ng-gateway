@@ -1,10 +1,16 @@
 [Unit]
 Description=NG Gateway (IoT Gateway)
-After=network-online.target
+After=network-online.target ng-gateway-installation.service
+Requires=ng-gateway-installation.service
 Wants=network-online.target
+StartLimitIntervalSec=90s
+StartLimitBurst=3
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=30s
+TimeoutStartSec=90s
 
 # We intentionally run as root (per project decision).
 User=root
@@ -24,12 +30,12 @@ ExecStartPre=/bin/bash /opt/ng-gateway/scripts/verify-builtin.sh
 ExecStartPre=/usr/bin/test -f /var/lib/ng-gateway/config/gateway.toml
 ExecStartPre=/usr/bin/test ! -L /var/lib/ng-gateway/config/gateway.toml
 ExecStart=/opt/ng-gateway/bin/ng-gateway-bin --config /var/lib/ng-gateway/config/gateway.toml
-Restart=always
+Restart=on-failure
 RestartSec=2
 
 # Let the gateway drain its child work before systemd cleans up the service group.
 KillMode=mixed
-TimeoutStopSec=301s
+TimeoutStopSec=90s
 
 # Hardening defaults (must keep writable paths explicitly)
 NoNewPrivileges=true

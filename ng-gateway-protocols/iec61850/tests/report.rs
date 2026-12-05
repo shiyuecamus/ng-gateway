@@ -1,3 +1,4 @@
+use codec::Limits;
 use ng_proto_iec61850::{
     asn1::{BitStringValue, DecodeBudget, Limits as BudgetLimits},
     ber::BitString,
@@ -17,7 +18,9 @@ use ng_proto_iec61850::{
         },
     },
 };
-use std::{borrow::Cow, sync::Arc};
+use order::{Guard, Limits as OrderLimits};
+use report::{Limits as ReportLimits, Reason};
+use std::{borrow::Cow, error::Error as StdError, str as std_str, sync::Arc};
 
 const CAPTURE: &str = include_str!("fixtures/mms_peer_r1_vectors.txt");
 
@@ -32,7 +35,7 @@ fn vector(name: &str) -> Vec<u8> {
         .0
         .iter()
         .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair).expect("fixture ASCII"), 16)
+            u8::from_str_radix(std_str::from_utf8(pair).expect("fixture ASCII"), 16)
                 .expect("fixture hex")
         })
         .collect()
@@ -40,7 +43,7 @@ fn vector(name: &str) -> Vec<u8> {
 
 fn decode_information(bytes: &[u8]) -> Result<InformationReport<'_>, ProtocolError> {
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    match codec::decode(bytes, codec::Limits::default(), &mut budget)? {
+    match codec::decode(bytes, Limits::default(), &mut budget)? {
         Pdu::Unconfirmed(report) => Ok(report),
         _ => Err(ProtocolError::InvalidMms(
             "fixture is not InformationReport",
@@ -55,14 +58,11 @@ fn active_binding(buffered: bool) -> Result<Binding, ProtocolError> {
         1,
         vec!["a".into(), "b".into(), "c".into()],
         buffered,
-        report::Limits::default(),
+        ReportLimits::default(),
     )
 }
 
-fn commit_report(
-    owner: &mut order::Guard,
-    report: Report<'_>,
-) -> Result<Vec<Disposition>, ProtocolError> {
+fn commit_report(owner: &mut Guard, report: Report<'_>) -> Result<Vec<Disposition>, ProtocolError> {
     match owner.plan(&[report]) {
         OrderOutcome::Plan(plan) => {
             let dispositions = plan
@@ -88,7 +88,7 @@ fn independent_editions_preserve_brcb_report_fields_and_member_order() -> Result
         "information_report_ed21",
     ] {
         let bytes = vector(name);
-        let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+        let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
         assert_eq!(report.id, "LLN0$RP$brcbEV1");
         assert!(report.options.sequence_number);
         assert!(report.options.report_time_stamp);
@@ -142,11 +142,11 @@ fn independent_editions_preserve_urcb_report_fields_and_binding() -> Result<(), 
             "SampleIEDDevice1/MMXU1$CF$Mod$ctlModel".into(),
         ],
         false,
-        report::Limits::default(),
+        ReportLimits::default(),
     )?;
     for edition in ["ed1", "ed2", "ed21"] {
         let bytes = vector(&format!("information_report_urcb_{edition}"));
-        let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+        let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
         assert_eq!(report.id, "LLN0$RP$urcbEV1");
         assert_eq!(report.sequence_number, Some(0));
         assert_eq!(report.conf_rev, Some(1));
@@ -174,7 +174,7 @@ fn independent_gi_reports_are_distinct_from_earlier_integrity_reports() -> Resul
         "information_report_gi_ed21",
     ] {
         let bytes = vector(name);
-        let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+        let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
         assert_eq!(report.buffer_overflow, Some(false));
         assert_eq!(report.members.len(), 3);
         for member in &report.members {
@@ -191,9 +191,9 @@ fn independent_gi_reports_are_distinct_from_earlier_integrity_reports() -> Resul
 #[test]
 fn gi_report_before_write_ack_needs_host_receipt_before_current() -> Result<(), ProtocolError> {
     let binding = Arc::new(active_binding(true)?);
-    let mut order = order::Guard::new(binding, order::Limits::default())?;
+    let mut order = Guard::new(binding, OrderLimits::default())?;
     let bytes = vector("information_report_gi_ed2");
-    let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     let OrderOutcome::Plan(plan) = order.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms(
             "independent GI report required resync",
@@ -220,8 +220,8 @@ fn gi_report_before_write_ack_needs_host_receipt_before_current() -> Result<(), 
         .map_err(|_| ProtocolError::InvalidMms("GI gate reconstruction failed"))?;
     gate.send_started(ticket, 1)
         .map_err(|_| ProtocolError::InvalidMms("GI send start failed"))?;
-    let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
-    let mut order = order::Guard::new(Arc::new(active_binding(true)?), order::Limits::default())?;
+    let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
+    let mut order = Guard::new(Arc::new(active_binding(true)?), OrderLimits::default())?;
     let OrderOutcome::Plan(plan) = order.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms(
             "independent GI report required resync",
@@ -263,8 +263,8 @@ fn gi_gate_rejects_other_epochs_rejection_and_deadline() -> Result<(), ProtocolE
     assert_eq!(gate.expire(4), Err(BaselineIssue::ClockRegression));
     assert_eq!(gate.association_lost(), BaselineIssue::ClockRegression);
     let bytes = vector("information_report_gi_ed21");
-    let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
-    let mut order = order::Guard::new(Arc::new(active_binding(true)?), order::Limits::default())?;
+    let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
+    let mut order = Guard::new(Arc::new(active_binding(true)?), OrderLimits::default())?;
     let OrderOutcome::Plan(plan) = order.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms("GI report required resync"));
     };
@@ -297,13 +297,9 @@ fn integrity_before_gi_and_host_rejection_never_produce_current() -> Result<(), 
         .map_err(|_| ProtocolError::InvalidMms("GI send start failed"))?;
     gate.write_result(ticket, true, 2)
         .map_err(|_| ProtocolError::InvalidMms("GI write was rejected"))?;
-    let mut order = order::Guard::new(Arc::new(active_binding(true)?), order::Limits::default())?;
+    let mut order = Guard::new(Arc::new(active_binding(true)?), OrderLimits::default())?;
     let integrity = vector("information_report_ed21");
-    let mut report = report::decode(
-        decode_information(&integrity)?,
-        3,
-        report::Limits::default(),
-    )?;
+    let mut report = report::decode(decode_information(&integrity)?, 3, ReportLimits::default())?;
     // The independent first integrity report advertises overflow; isolate the
     // GI gate while the binding tests separately require resynchronization.
     report.buffer_overflow = Some(false);
@@ -316,7 +312,7 @@ fn integrity_before_gi_and_host_rejection_never_produce_current() -> Result<(), 
     plan.commit();
     assert_eq!(gate.state(), BaselineState::AwaitEvidence);
     let gi = vector("information_report_gi_ed21");
-    let report = report::decode(decode_information(&gi)?, 3, report::Limits::default())?;
+    let report = report::decode(decode_information(&gi)?, 3, ReportLimits::default())?;
     let OrderOutcome::Plan(plan) = order.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms("GI report required resync"));
     };
@@ -344,11 +340,11 @@ fn independent_urcb_gi_requires_the_same_host_baseline_gates() -> Result<(), Pro
             "SampleIEDDevice1/MMXU1$CF$Mod$ctlModel".into(),
         ],
         false,
-        report::Limits::default(),
+        ReportLimits::default(),
     )?);
-    let mut order = order::Guard::new(binding, order::Limits::default())?;
+    let mut order = Guard::new(binding, OrderLimits::default())?;
     let bytes = vector("information_report_urcb_ed21");
-    let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     let OrderOutcome::Plan(plan) = order.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms(
             "independent URCB GI required resync",
@@ -383,11 +379,11 @@ fn replayed_gi_sequence_cannot_bootstrap_a_new_request() -> Result<(), ProtocolE
             "SampleIEDDevice1/MMXU1$CF$Mod$ctlModel".into(),
         ],
         false,
-        report::Limits::default(),
+        ReportLimits::default(),
     )?);
-    let mut guard = order::Guard::new(binding, order::Limits::default())?;
+    let mut guard = Guard::new(binding, OrderLimits::default())?;
     let bytes = vector("information_report_urcb_ed21");
-    let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     let OrderOutcome::Plan(first) = guard.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms(
             "initial GI report required resync",
@@ -395,7 +391,7 @@ fn replayed_gi_sequence_cannot_bootstrap_a_new_request() -> Result<(), ProtocolE
     };
     assert!(first.gi_coverage_candidate());
     first.commit();
-    let report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     let OrderOutcome::Plan(replayed) = guard.plan(&[report]) else {
         return Err(ProtocolError::InvalidMms(
             "replayed GI report required resync",
@@ -428,24 +424,24 @@ fn report_member_count_and_result_quotas_are_distinct_from_read_batch_limits(
 ) -> Result<(), ProtocolError> {
     let bytes = vector("information_report");
     let mut decode = DecodeBudget::new(BudgetLimits::default())?;
-    let limits = codec::Limits {
+    let limits = Limits {
         max_variables: 1,
         max_report_results: 32,
-        ..codec::Limits::default()
+        ..Limits::default()
     };
     let Pdu::Unconfirmed(information) = codec::decode(&bytes, limits, &mut decode)? else {
         return Err(ProtocolError::InvalidMms("expected report"));
     };
     assert!(matches!(
-        report::decode(information, 2, report::Limits::default()),
+        report::decode(information, 2, ReportLimits::default()),
         Err(ProtocolError::InvalidMms(
             "inclusion bit count differs from the bound data-set size"
         ))
     ));
     let mut decode = DecodeBudget::new(BudgetLimits::default())?;
-    let limits = codec::Limits {
+    let limits = Limits {
         max_report_results: 8,
-        ..codec::Limits::default()
+        ..Limits::default()
     };
     assert!(matches!(
         codec::decode(&bytes, limits, &mut decode),
@@ -470,7 +466,7 @@ fn segmented_report_fields_follow_reported_option_bit_not_sequence_number(
     information
         .results
         .insert(9, AccessResult::Success(Data::Boolean(true)));
-    let report = report::decode(information, 3, report::Limits::default())?;
+    let report = report::decode(information, 3, ReportLimits::default())?;
     assert!(report.options.segmentation);
     assert_eq!(report.sub_sequence_number, Some(7));
     assert_eq!(report.more_segments_follow, Some(true));
@@ -491,7 +487,7 @@ fn data_references_and_invalid_report_shapes_do_not_shift_member_values(
             AccessResult::Success(Data::VisibleString(Cow::Borrowed(reference))),
         );
     }
-    let report = report::decode(information, 3, report::Limits::default())?;
+    let report = report::decode(information, 3, ReportLimits::default())?;
     assert!(report.options.data_reference);
     assert_eq!(report.members[0].reference.as_deref(), Some("a"));
     assert_eq!(report.members[2].reference.as_deref(), Some("c"));
@@ -503,7 +499,7 @@ fn data_references_and_invalid_report_shapes_do_not_shift_member_values(
     let mut information = decode_information(&bytes)?;
     information.results.pop();
     assert!(matches!(
-        report::decode(information, 3, report::Limits::default()),
+        report::decode(information, 3, ReportLimits::default()),
         Err(ProtocolError::InvalidMms("missing reason for inclusion"))
     ));
     let mut information = decode_information(&bytes)?;
@@ -511,7 +507,7 @@ fn data_references_and_invalid_report_shapes_do_not_shift_member_values(
         .results
         .push(AccessResult::Success(Data::Boolean(true)));
     assert!(matches!(
-        report::decode(information, 3, report::Limits::default()),
+        report::decode(information, 3, ReportLimits::default()),
         Err(ProtocolError::InvalidMms(
             "extra report access results after members"
         ))
@@ -519,7 +515,7 @@ fn data_references_and_invalid_report_shapes_do_not_shift_member_values(
     let mut information = decode_information(&bytes)?;
     information.access = VariableAccess::Named(ObjectName::Vmd(Cow::Borrowed("OTHER")));
     assert!(matches!(
-        report::decode(information, 3, report::Limits::default()),
+        report::decode(information, 3, ReportLimits::default()),
         Err(ProtocolError::InvalidMms(
             "IEC report must use the VMD-specific RPT variable-list name"
         ))
@@ -528,20 +524,20 @@ fn data_references_and_invalid_report_shapes_do_not_shift_member_values(
     information.results[1] =
         AccessResult::Success(Data::BitString(BitString::new(6, &[0xfb, 0x80])?.into()));
     assert!(matches!(
-        report::decode(information, 3, report::Limits::default()),
+        report::decode(information, 3, ReportLimits::default()),
         Err(ProtocolError::InvalidMms(
             "reported OptFlds must have ten bits and a clear reserved bit"
         ))
     ));
     let mut information = decode_information(&bytes)?;
     information.results[10] = AccessResult::Failure(AccessError::AccessDenied);
-    let report = report::decode(information, 3, report::Limits::default())?;
+    let report = report::decode(information, 3, ReportLimits::default())?;
     assert!(matches!(
         report.members[1].value,
         AccessResult::Failure(AccessError::AccessDenied)
     ));
     let raw: BitStringValue<'_> = BitString::new(1, &[0x06])?.into();
-    let extended = report::Reason::try_from(raw)?;
+    let extended = Reason::try_from(raw)?;
     assert!(extended.general_interrogation);
     assert!(extended.unknown_set);
     Ok(())
@@ -552,13 +548,13 @@ fn active_brcb_binding_rejects_overflow_identity_drift_and_reserved_entry_id(
 ) -> Result<(), ProtocolError> {
     let binding = active_binding(true)?;
     let first = vector("information_report");
-    let mut report = report::decode(decode_information(&first)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(&first)?, 3, ReportLimits::default())?;
     assert_eq!(binding.validate(&report), Err(Issue::BufferOverflow));
     report.members[0].reference = Some(Cow::Borrowed("wrong-member"));
     assert_eq!(binding.validate(&report), Err(Issue::DataReference(0)));
 
     let gi = vector("information_report_gi_ed2");
-    let mut report = report::decode(decode_information(&gi)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(&gi)?, 3, ReportLimits::default())?;
     assert_eq!(binding.validate(&report), Ok(()));
     assert_eq!(
         active_binding(false)?.validate(&report),
@@ -590,9 +586,9 @@ fn active_brcb_binding_rejects_overflow_identity_drift_and_reserved_entry_id(
 
 #[test]
 fn binding_counts_owned_capacity_and_rejects_unknown_reason_bits() -> Result<(), ProtocolError> {
-    let limits = report::Limits {
+    let limits = ReportLimits {
         max_binding_bytes: 1,
-        ..report::Limits::default()
+        ..ReportLimits::default()
     };
     assert!(matches!(
         Binding::new("r".into(), "d".into(), 1, vec!["m".into()], true, limits,),
@@ -607,12 +603,12 @@ fn binding_counts_owned_capacity_and_rejects_unknown_reason_bits() -> Result<(),
         0,
         vec!["m".into()],
         true,
-        report::Limits::default(),
+        ReportLimits::default(),
     )
     .is_err());
     let binding = active_binding(true)?;
     let bytes = vector("information_report_gi_ed2");
-    let mut report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     report.members[0]
         .reason
         .as_mut()
@@ -626,18 +622,18 @@ fn binding_counts_owned_capacity_and_rejects_unknown_reason_bits() -> Result<(),
 fn buffered_sequence_wrap_skips_old_values_and_rejects_half_range_ambiguity(
 ) -> Result<(), ProtocolError> {
     let bytes = vector("information_report_gi_ed2");
-    let mut order = order::Guard::new(Arc::new(active_binding(true)?), order::Limits::default())?;
-    let mut report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let mut order = Guard::new(Arc::new(active_binding(true)?), OrderLimits::default())?;
+    let mut report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     report.sequence_number = Some(u128::from(u16::MAX));
     assert_eq!(commit_report(&mut order, report)?, [Disposition::Use; 3]);
-    let mut report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     report.sequence_number = Some(0);
     assert_eq!(commit_report(&mut order, report)?, [Disposition::Use; 3]);
-    let mut report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     report.sequence_number = Some(u128::from(u16::MAX));
     assert_eq!(commit_report(&mut order, report)?, [Disposition::Older; 3]);
     assert_eq!(order.last_sequence(0), Some(0));
-    let mut report = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     report.sequence_number = Some(1 << 15);
     assert!(matches!(
         order.plan(&[report]),
@@ -651,7 +647,7 @@ fn buffered_sequence_wrap_skips_old_values_and_rejects_half_range_ambiguity(
 }
 
 fn urcb_report<'a>(bytes: &'a [u8], sequence: u128) -> Result<Report<'a>, ProtocolError> {
-    let mut report = report::decode(decode_information(bytes)?, 3, report::Limits::default())?;
+    let mut report = report::decode(decode_information(bytes)?, 3, ReportLimits::default())?;
     report.options.buffer_overflow = false;
     report.options.entry_id = false;
     report.buffer_overflow = None;
@@ -669,7 +665,7 @@ fn unbuffered_sequence_width_and_uncommitted_stage_are_fail_closed() -> Result<(
         binding.validate(&urcb_report(&bytes, 1 << 8)?),
         Err(Issue::SequenceRange)
     );
-    let mut order = order::Guard::new(Arc::clone(&binding), order::Limits::default())?;
+    let mut order = Guard::new(Arc::clone(&binding), OrderLimits::default())?;
     assert_eq!(
         commit_report(&mut order, urcb_report(&bytes, u128::from(u8::MAX))?)?,
         [Disposition::Use; 3]
@@ -699,9 +695,9 @@ fn unbuffered_sequence_width_and_uncommitted_stage_are_fail_closed() -> Result<(
 /// TISSUE 1808's indexed MMS reference syntax remains a required identity when present.
 #[test]
 fn indexed_data_references_bind_exact_slots_and_reject_base_only_or_other_element(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let bytes = vector("information_report_urcb_ed2");
-    let mut decoded = report::decode(decode_information(&bytes)?, 3, report::Limits::default())?;
+    let mut decoded = report::decode(decode_information(&bytes)?, 3, ReportLimits::default())?;
     let names = [
         "PlantDomain/GGIO1$MX$Vector$mag(0)$f",
         "PlantDomain/GGIO1$MX$Vector$mag(1)$f",
@@ -720,7 +716,7 @@ fn indexed_data_references_bind_exact_slots_and_reject_base_only_or_other_elemen
         7,
         names.into_iter().map(str::to_owned).collect(),
         false,
-        report::Limits::default(),
+        ReportLimits::default(),
     )?;
     binding.validate(&decoded)?;
     let first = decoded

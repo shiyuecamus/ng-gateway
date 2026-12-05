@@ -1,7 +1,10 @@
 //! One native source compiler over host-owned, digest-verified immutable engineering graphs.
 //! Catalog evidence remains independent of namespace/profile/clock and activation authority.
 
-use crate::config::config_error;
+use crate::{
+    config::config_error,
+    goose::receiver::{Limits as ReceiverLimits, Model as ReceiverModel, PointBinding},
+};
 use ng_engineering_iec61850::{model, Applicability, ApplicabilityInput};
 use ng_gateway_sdk::{
     engineering::{
@@ -12,12 +15,15 @@ use ng_gateway_sdk::{
 };
 use ng_proto_iec61850::{
     engineering::{
-        subscription::{Limits, Plan, Selection},
+        comparison::Status,
+        network::GooseNetwork,
+        subscription::{Limits, Plan, Relationship, Selection},
         DataSet, DataSetMember, GooseAddress, GooseControl, Model,
     },
     error::ProtocolError,
     goose::{
         binding::Declaration,
+        source::Policy,
         wire::{EthernetHeader, Header, Vlan},
     },
     mms::model::{Limits as TypeLimits, Shape},
@@ -140,12 +146,12 @@ impl Wire {
     /// handoff never establishes the independent runtime qualification/publication gates.
     pub fn into_receiver(
         self,
-        policy: ng_proto_iec61850::goose::source::Policy,
-        points: Vec<super::receiver::PointBinding>,
-        limits: super::receiver::Limits,
-    ) -> super::receiver::Model {
+        policy: Policy,
+        points: Vec<PointBinding>,
+        limits: ReceiverLimits,
+    ) -> ReceiverModel {
         let selection = WireSelection::from(&self.declaration);
-        super::receiver::Model {
+        ReceiverModel {
             declaration: self.declaration,
             policy,
             points,
@@ -218,7 +224,7 @@ pub struct View<'a> {
     /// Complete compact type descriptions; no raw Arc can detach their host byte owner.
     pub types: &'a [Shape],
     /// Per-slot abstract evidence remains distinct from activation authority.
-    pub relationships: &'a [ng_proto_iec61850::engineering::subscription::Relationship],
+    pub relationships: &'a [Relationship],
     /// Actual captured association provenance, without an inferred mapping edition.
     pub observation: &'a Provenance,
     /// Complete capture-time documentary values remain admitted independently of runtime grants.
@@ -228,7 +234,7 @@ pub struct View<'a> {
     /// Complete original AP/subnetwork address parameters and decimal timing.
     pub address: &'a GooseAddress,
     /// Explicit communication facts compiled through the shared complete-source work envelope.
-    pub network: ng_proto_iec61850::engineering::network::GooseNetwork,
+    pub network: GooseNetwork,
     /// Complete original declared data set.
     pub data_set: &'a DataSet,
     /// Native variable/access trees in their original ordered and repeated positions.
@@ -242,13 +248,13 @@ pub struct Catalog {
     /// Complete ordered abstract member shapes, never expanded array elements.
     types: Arc<[Shape]>,
     /// Complete abstract evidence remains distinct from runtime activation authority.
-    relationships: Vec<ng_proto_iec61850::engineering::subscription::Relationship>,
+    relationships: Vec<Relationship>,
     /// Observational provenance is retained without granting it an IEC edition.
     observation: Provenance,
     declarations: DeclarationSource,
     /// Exact shared source compilation work for a joined preparation budget.
     work_used: usize,
-    network: ng_proto_iec61850::engineering::network::GooseNetwork,
+    network: GooseNetwork,
     control_block_reference: Arc<str>,
     data_set_reference: Arc<str>,
     goose_id: Arc<str>,
@@ -315,10 +321,11 @@ impl Catalog {
                 "GOOSE wire identity exceeds its exact binding limits",
             ));
         }
-        if view.relationships.iter().any(|value| {
-            value.unknown != 0
-                || value.status != ng_proto_iec61850::engineering::comparison::Status::Agreement
-        }) {
+        if view
+            .relationships
+            .iter()
+            .any(|value| value.unknown != 0 || value.status != Status::Agreement)
+        {
             return Err(config_error(
                 "GOOSE wire compilation requires every complete type relationship",
             ));
@@ -662,9 +669,7 @@ impl Compilation for Job {
             .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
             .and_then(|bytes| {
                 (plan.relationships.capacity() - plan.relationships.len())
-                    .checked_mul(size_of::<
-                        ng_proto_iec61850::engineering::subscription::Relationship,
-                    >())
+                    .checked_mul(size_of::<Relationship>())
                     .and_then(|spare| bytes.checked_add(spare))
             })
             .ok_or_else(|| DriverError::ResourceExhausted {

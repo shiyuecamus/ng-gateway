@@ -7,11 +7,12 @@ use ng_gateway_runtime::{
     allocation::{mutable::Mutable, BackingOwner},
 };
 use std::{
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Barrier,
     },
     thread,
 };
@@ -29,7 +30,7 @@ struct PinnedPayload {
 impl AsRef<[u8]> for PinnedPayload {
     fn as_ref(&self) -> &[u8] {
         self.published
-            .store(std::ptr::from_ref(self) as usize, Ordering::Release);
+            .store(ptr::from_ref(self) as usize, Ordering::Release);
         assert!(!self.panic_in_ref, "controlled payload projection panic");
         &self.data
     }
@@ -39,7 +40,7 @@ impl Drop for PinnedPayload {
     fn drop(&mut self) {
         assert_eq!(
             self.published.load(Ordering::Acquire),
-            std::ptr::from_ref(self) as usize
+            ptr::from_ref(self) as usize
         );
         assert_eq!(self.budget.used_bytes(), self.budget.limit());
         self.drops.fetch_add(1, Ordering::AcqRel);
@@ -48,11 +49,11 @@ impl Drop for PinnedPayload {
 }
 
 #[test]
-fn pinned_payload_and_original_credit_survive_projection_and_destructor_unwind() -> io::Result<()> {
+fn pinned_payload_and_original_credit_survive_projection_and_destructor_unwind() -> StdResult<()> {
     for (panic_in_ref, panic_in_drop) in [(false, false), (true, false), (false, true)] {
         let baseline = ByteBudget::control_bytes()?;
         let budget = ByteBudget::try_new(baseline + 8)?;
-        let credit = budget.reserve(8).ok_or(io::ErrorKind::OutOfMemory)?;
+        let credit = budget.reserve(8).ok_or(StdErrorKind::OutOfMemory)?;
         let drops = Arc::new(AtomicUsize::new(0));
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let bytes = Bytes::from_owner(BackingOwner::new(
@@ -82,7 +83,7 @@ fn pinned_payload_and_original_credit_survive_projection_and_destructor_unwind()
 }
 
 #[test]
-fn empty_mutable_buffer_can_grow_in_its_original_domain() -> io::Result<()> {
+fn empty_mutable_buffer_can_grow_in_its_original_domain() -> StdResult<()> {
     let baseline = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(baseline + 8)?;
     let mut buffer = Mutable::with_capacity(&budget, 0)?;
@@ -97,7 +98,7 @@ fn empty_mutable_buffer_can_grow_in_its_original_domain() -> io::Result<()> {
 }
 
 #[test]
-fn mutable_splits_and_frozen_slices_retain_original_payload_without_copying() -> io::Result<()> {
+fn mutable_splits_and_frozen_slices_retain_original_payload_without_copying() -> StdResult<()> {
     let baseline = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(baseline + 128)?;
     let mut buffer = Mutable::with_capacity(&budget, 128)?;
@@ -118,7 +119,7 @@ fn mutable_splits_and_frozen_slices_retain_original_payload_without_copying() ->
 }
 
 #[test]
-fn growth_refuses_before_copy_and_recovers_after_the_old_alias_is_released() -> io::Result<()> {
+fn growth_refuses_before_copy_and_recovers_after_the_old_alias_is_released() -> StdResult<()> {
     let baseline = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(baseline + 96)?;
     let mut buffer = Mutable::with_capacity(&budget, 64)?;
@@ -126,7 +127,7 @@ fn growth_refuses_before_copy_and_recovers_after_the_old_alias_is_released() -> 
     let alias = buffer.split_to(32)?.freeze();
     let pointer = buffer.as_slice().as_ptr();
     assert!(
-        matches!(buffer.extend(&[5; 32]), Err(error) if error.kind() == io::ErrorKind::OutOfMemory)
+        matches!(buffer.extend(&[5; 32]), Err(error) if error.kind() == StdErrorKind::OutOfMemory)
     );
     assert_eq!(buffer.as_slice(), &[3; 32]);
     assert_eq!(buffer.as_slice().as_ptr(), pointer);
@@ -141,7 +142,7 @@ fn growth_refuses_before_copy_and_recovers_after_the_old_alias_is_released() -> 
 }
 
 #[test]
-fn admitted_replacement_holds_both_backings_until_their_last_consumers() -> io::Result<()> {
+fn admitted_replacement_holds_both_backings_until_their_last_consumers() -> StdResult<()> {
     let baseline = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(baseline + 96)?;
     let mut buffer = Mutable::with_capacity(&budget, 32)?;
@@ -160,18 +161,18 @@ fn admitted_replacement_holds_both_backings_until_their_last_consumers() -> io::
 }
 
 #[test]
-fn concurrent_final_aliases_release_the_original_credit_once() -> io::Result<()> {
+fn concurrent_final_aliases_release_the_original_credit_once() -> StdResult<()> {
     let baseline = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(baseline + 256)?;
-    let credit = budget.reserve(256).ok_or(io::ErrorKind::OutOfMemory)?;
+    let credit = budget.reserve(256).ok_or(StdErrorKind::OutOfMemory)?;
     let mut data = Vec::new();
     data.try_reserve_exact(256)
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
     data.extend_from_slice(&[19; 256]);
     let pointer = data.as_ptr();
     let bytes = Bytes::from_owner(BackingOwner::new(data, credit));
     assert_eq!(bytes.as_ptr(), pointer);
-    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let barrier = Arc::new(Barrier::new(3));
     thread::scope(|scope| {
         for _ in 0..2 {
             let alias = bytes.clone();

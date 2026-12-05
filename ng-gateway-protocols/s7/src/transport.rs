@@ -1,6 +1,6 @@
 //! RFC1006 packet boundaries and class0 transport objects. No S7 parse guessing.
 
-use crate::error::Error;
+use crate::{error::Error, pdu::Pdu};
 use bytes::{BufMut, Bytes, BytesMut};
 
 /// RFC1006 permits one class0 TPDU in a packet of at most 65535 octets.
@@ -269,7 +269,7 @@ impl<'a> Packet<'a> {
 /// octets are outside the TPDU limit; every fragment has its own three-octet
 /// DT header, and only the final fragment carries EOT.
 pub fn data_packets(payload: &[u8], maximum_tpdu: usize) -> Result<Bytes, Error> {
-    crate::pdu::Pdu::try_from(payload)?;
+    Pdu::try_from(payload)?;
     if !(128..=MAX_TPDU_BYTES).contains(&maximum_tpdu) || payload.len() > usize::from(u16::MAX) {
         return Err(Error::Value("outgoing TSDU or TPDU size"));
     }

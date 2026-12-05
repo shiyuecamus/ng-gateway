@@ -1,5 +1,7 @@
-use chrono::{DateTime, NaiveDateTime, NaiveTime, Utc};
-use ng_gateway_models::value::{data_type::DataType, text::BoundedText, NGValue};
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Utc};
+use ng_gateway_models::value::{
+    binary::BinaryValue, data_type::DataType, text::BoundedText, NGValue,
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::codec::ValueCodec,
@@ -46,14 +48,8 @@ impl From<PreparedValue<'_>> for NGValue {
         match value.0 {
             PreparedKind::Scalar(value) => value,
             PreparedKind::Text(text) => Self::String(Arc::from(text)),
-            PreparedKind::Byte(value) => {
-                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(&[
-                    value,
-                ]))
-            }
-            PreparedKind::DoubleBytes(value) => {
-                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(&value))
-            }
+            PreparedKind::Byte(value) => Self::Binary(BinaryValue::from(&[value])),
+            PreparedKind::DoubleBytes(value) => Self::Binary(BinaryValue::from(&value)),
         }
     }
 }
@@ -151,7 +147,7 @@ impl S7Codec {
                 _ => ValueCodec::coerce_f64_to_value(((*c as u32).min(0xFF)) as f64, logical_dt, t),
             },
             Value::String(s) | Value::WString(s) => match logical_dt {
-                DataType::Timestamp => chrono::DateTime::parse_from_rfc3339(s.as_str())
+                DataType::Timestamp => DateTime::parse_from_rfc3339(s.as_str())
                     .ok()
                     .map(|dt| NGValue::Timestamp(dt.timestamp_millis())),
                 _ => s
@@ -327,7 +323,7 @@ impl S7Codec {
                         "native duration requires exact signed milliseconds".into(),
                     )
                 })?;
-                let duration = chrono::Duration::milliseconds(i64::from(millis));
+                let duration = Duration::milliseconds(i64::from(millis));
                 match ts {
                     ScalarType::Time => Ok(Value::Time(duration)),
                     ScalarType::S5Time => Ok(Value::S5Time(duration)),
@@ -379,11 +375,14 @@ impl S7Codec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::chrono::NaiveDate;
     use bytes::BytesMut;
+    use ng_gateway_models::value::binary::BinaryValue;
+    use std::error::Error as StdError;
 
     #[test]
     fn prepared_variable_profiles_preserve_target_transform_policy_and_calendar_text(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut text = BoundedText::default();
         let transform = Transform {
             transform_scale: Some(5.0),
@@ -399,15 +398,13 @@ mod tests {
             .ok_or("binary preparation failed")?;
         assert_eq!(
             NGValue::from(prepared),
-            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
-                &0.5_f64.to_be_bytes()
-            ))
+            NGValue::Binary(BinaryValue::from(&0.5_f64.to_be_bytes()))
         );
         let prepared = S7Codec::prepare(&input, DataType::Float64, &transform, &mut text)
             .ok_or("numeric preparation failed")?;
         assert_eq!(prepared.heap_bytes()?, 0);
         assert_eq!(NGValue::from(prepared), NGValue::Float64(3.5));
-        let calendar = chrono::NaiveDate::from_ymd_opt(2026, 1, 8)
+        let calendar = NaiveDate::from_ymd_opt(2026, 1, 8)
             .and_then(|date| date.and_hms_nano_opt(6, 30, 15, 123_000_000))
             .ok_or("invalid test calendar")?;
         let native = Value::DateTime(calendar);
@@ -422,7 +419,7 @@ mod tests {
 
     #[test]
     fn prepared_utf8_and_extreme_real_text_stay_in_the_fixed_buffer(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut text = BoundedText::default();
         for (native, expected) in [
             (Value::String("设备".into()), "设备".to_owned()),
@@ -447,7 +444,7 @@ mod tests {
     /// Reused bounded preparation must retain decoded clock precision and leap seconds.
     #[test]
     fn prepared_time_of_day_preserves_fractional_whole_and_leap_second_text(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut text = BoundedText::default();
         for (hour, minute, second, nanos, expected) in [
             (12, 34, 56, 789_000_000, "12:34:56.789"),

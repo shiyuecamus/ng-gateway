@@ -6,6 +6,7 @@ use crate::{
     frame::{self, Expectation, Format, Route},
 };
 use bytes::{BufMut, Bytes, BytesMut};
+use std::iter;
 
 /// Explicit random-access width; device identity alone does not define transfer width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,10 +304,9 @@ impl Read {
         }
         let mut values = Vec::with_capacity(self.words.len() + self.double_words.len());
         let mut offset = 0;
-        for width in std::iter::repeat_n(Width::Word, self.words.len()).chain(std::iter::repeat_n(
-            Width::DoubleWord,
-            self.double_words.len(),
-        )) {
+        for width in iter::repeat_n(Width::Word, self.words.len())
+            .chain(iter::repeat_n(Width::DoubleWord, self.double_words.len()))
+        {
             values.push(payload.slice(offset..offset + width.bytes()));
             offset += width.bytes();
         }

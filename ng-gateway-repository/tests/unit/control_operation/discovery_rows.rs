@@ -9,10 +9,11 @@ use sea_orm::{
     },
     DatabaseConnection, SqlxSqliteConnector,
 };
+use std::error::Error as StdError;
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 
 /// A private native SQLite worker preserves the real boot constraints and triggers.
 pub(super) struct Fixture {

@@ -4,8 +4,13 @@ use ng_gateway_sdk::{
     northward::event_ingress::NorthwardEventSender,
     northward::{NorthwardEvent, NorthwardIngress},
 };
+use tokio::time;
 
-use std::{fmt, time::Duration};
+use std::{
+    error::Error as StdError,
+    fmt::{Display, Formatter, Result as FmtResult},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Exact local milestone reached before the subscription applies its acknowledgement policy.
@@ -30,8 +35,8 @@ pub(crate) enum IngressFailure {
     Deadline,
 }
 
-impl fmt::Display for IngressFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for IngressFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(match self {
             Self::Closed => "Core ingress closed before admission",
             Self::NotRegistered => "Core did not durably register control",
@@ -42,7 +47,7 @@ impl fmt::Display for IngressFailure {
     }
 }
 
-impl std::error::Error for IngressFailure {}
+impl StdError for IngressFailure {}
 
 /// Borrow the original bounded queue, cancellation and configured registration deadline.
 pub(crate) struct CoreIngress<'a> {
@@ -64,7 +69,7 @@ impl CoreIngress<'_> {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Ok(IngressOutcome::Cancelled),
-            result = tokio::time::timeout(self.registration_timeout, async {
+            result = time::timeout(self.registration_timeout, async {
                 self.sender.send(event).await.map_err(|_| IngressFailure::Closed)?;
                 if let Some(receipt) = receipt {
                     let operation_id = receipt.await.map_err(|_| IngressFailure::NotRegistered)?;

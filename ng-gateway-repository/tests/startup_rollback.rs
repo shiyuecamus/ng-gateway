@@ -1,8 +1,10 @@
 //! A rejected foreign database is never adopted or silently rewritten.
 use ng_gateway_domain::{
-    error::{init::InitContextError, lifecycle::StartupStage, NGError},
+    error::{init::InitContextError, NGError},
+    lifecycle::installation::DatabaseOpen,
     settings::Settings,
 };
+use ng_gateway_models::lifecycle::StartupStage;
 use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_test_support::sqlite::database_cause;
@@ -43,8 +45,12 @@ async fn rejected_boot_retains_original_cause_after_pool_retirement() -> Result<
         .expect("test budget admission")
     };
     let settings = Settings::new(config.to_string_lossy().into_owned())?;
-    let result =
-        SqliteRepository::open(&settings.db.sqlite, original.clone(), [0x41; 32].into()).await;
+    let result = SqliteRepository::open(
+        &settings.db.sqlite,
+        original.clone().into(),
+        DatabaseOpen::Client,
+    )
+    .await;
     let error = match result {
         Err(InitContextError::Component {
             stage: "database boot",
@@ -63,7 +69,7 @@ async fn rejected_boot_retains_original_cause_after_pool_retirement() -> Result<
         if failure.stage == StartupStage::Database && failure.cleanup.is_none()
         && matches!(&failure.primary, NGError::StorageError(error)
             if matches!(database_cause(error), Some(DbErr::Custom(message))
-                if message.contains("not a boot installation")))));
+                if message.contains("has no Gateway installation")))));
     let reopened = Database::connect(&url).await?;
     let row = reopened
         .query_one_raw(Statement::from_string(

@@ -5,7 +5,11 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::Buffer,
 };
-use std::{fmt, io, net::Ipv4Addr};
+use std::{
+    fmt::{self, Arguments as FmtArguments, Display, Formatter, Result as FmtResult, Write},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    net::Ipv4Addr,
+};
 
 /// One interface change owns all of its argument records and text before effects.
 pub(super) struct InterfaceCommands {
@@ -24,26 +28,24 @@ pub(super) struct Arguments {
 }
 
 impl Text {
-    fn new(original: &ByteBudget, value: fmt::Arguments<'_>) -> io::Result<Self> {
+    fn new(original: &ByteBudget, value: FmtArguments<'_>) -> StdResult<Self> {
         struct Count(usize);
-        impl fmt::Write for Count {
-            fn write_str(&mut self, value: &str) -> fmt::Result {
+        impl Write for Count {
+            fn write_str(&mut self, value: &str) -> FmtResult {
                 self.0 = self.0.checked_add(value.len()).ok_or(fmt::Error)?;
                 Ok(())
             }
         }
         let mut count = Count(0);
-        fmt::write(&mut count, value).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let credit = original
-            .reserve(count.0)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+        fmt::write(&mut count, value).map_err(|_| StdErrorKind::OutOfMemory)?;
+        let credit = original.reserve(count.0).ok_or(StdErrorKind::OutOfMemory)?;
         let mut text = String::new();
         text.try_reserve_exact(count.0)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if text.capacity() != count.0 {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
-        fmt::write(&mut text, value).map_err(|_| io::ErrorKind::InvalidData)?;
+        fmt::write(&mut text, value).map_err(|_| StdErrorKind::InvalidData)?;
         Ok(Self {
             value: text,
             _credit: credit,
@@ -52,17 +54,17 @@ impl Text {
 }
 
 impl Arguments {
-    fn new(original: &ByteBudget, count: usize) -> io::Result<Self> {
+    fn new(original: &ByteBudget, count: usize) -> StdResult<Self> {
         Ok(Self {
             values: Buffer::try_with_capacity(original, count)?,
         })
     }
 
-    fn text(&mut self, original: &ByteBudget, value: &str) -> io::Result<()> {
+    fn text(&mut self, original: &ByteBudget, value: &str) -> StdResult<()> {
         self.formatted(original, format_args!("{value}"))
     }
 
-    fn formatted(&mut self, original: &ByteBudget, value: fmt::Arguments<'_>) -> io::Result<()> {
+    fn formatted(&mut self, original: &ByteBudget, value: FmtArguments<'_>) -> StdResult<()> {
         let text = Text::new(original, value)?;
         self.values.try_push_with(move || text)
     }
@@ -79,19 +81,19 @@ impl Arguments {
 /// Match the existing release-profile IPv4 mask projection without allocating a String.
 struct Netmask(u8);
 
-impl fmt::Display for Netmask {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Netmask {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let mask = if self.0 >= 32 {
             u32::MAX
         } else {
             u32::MAX.wrapping_shl(32 - u32::from(self.0))
         };
-        fmt::Display::fmt(&Ipv4Addr::from(mask), output)
+        Display::fmt(&Ipv4Addr::from(mask), output)
     }
 }
 
 impl InterfaceCommands {
-    fn new(context: &RequestInput<()>, count: usize) -> io::Result<Self> {
+    fn new(context: &RequestInput<()>, count: usize) -> StdResult<Self> {
         context.check()?;
         Ok(Self {
             commands: Buffer::try_with_capacity(context.origin().allocation_budget(), count)?,
@@ -99,7 +101,7 @@ impl InterfaceCommands {
         })
     }
 
-    fn push(&mut self, value: Arguments) -> io::Result<()> {
+    fn push(&mut self, value: Arguments) -> StdResult<()> {
         self.commands.try_push_with(move || value)
     }
 
@@ -109,7 +111,7 @@ impl InterfaceCommands {
         context: &RequestInput<()>,
         name: &str,
         config: &IpConfig,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let original = context.origin().allocation_budget();
         let (count, dns, domains) = match config {
             IpConfig::Dhcp {
@@ -161,7 +163,7 @@ impl InterfaceCommands {
                 .len()
                 .max(1)
                 .checked_add(2)
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let mut args = Arguments::new(original, count)?;
             args.text(original, "-setdnsservers")?;
             args.text(original, name)?;
@@ -178,7 +180,7 @@ impl InterfaceCommands {
                 .len()
                 .max(1)
                 .checked_add(2)
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let mut args = Arguments::new(original, count)?;
             args.text(original, "-setsearchdomains")?;
             args.text(original, name)?;
@@ -205,7 +207,7 @@ impl InterfaceCommands {
         context: &RequestInput<()>,
         interface: &str,
         ssid: &str,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         let original = context.origin().allocation_budget();
         let mut result = Self::new(context, 1)?;
         let mut args = Arguments::new(original, 3)?;
@@ -222,7 +224,7 @@ impl InterfaceCommands {
     }
 
     /// One bounded reference array is admitted before the first command executes.
-    pub(super) fn views(&self) -> io::Result<Buffer<&str>> {
+    pub(super) fn views(&self) -> StdResult<Buffer<&str>> {
         let count = self.commands.iter().map(Arguments::len).max().unwrap_or(0);
         Buffer::try_new(self.context.origin().allocation_budget(), count, |_| "")
     }
@@ -231,12 +233,17 @@ impl InterfaceCommands {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use crate::request_input_fixture;
     use ng_gateway_domain::domain::network::StaticIpConfig;
+    use std::{
+        error::Error as StdError,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+    };
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult = Result<(), Box<dyn StdError>>;
 
-    fn context(original: &ByteBudget) -> io::Result<RequestInput<()>> {
-        crate::request_input_fixture::input(original, || ())
+    fn context(original: &ByteBudget) -> StdResult<RequestInput<()>> {
+        request_input_fixture::input(original, || ())
     }
 
     #[test]
@@ -268,7 +275,7 @@ mod native_input_tests {
             .collect()
     }
 
-    fn static_config() -> Result<StaticIpConfig, Box<dyn std::error::Error>> {
+    fn static_config() -> Result<StaticIpConfig, Box<dyn StdError>> {
         Ok(StaticIpConfig {
             ip_address: "192.0.2.8".parse()?,
             prefix_length: 24,
@@ -378,7 +385,7 @@ mod native_input_tests {
             let error = InterfaceCommands::macos(&context, "name", &config)
                 .err()
                 .ok_or("unfunded command data was published")?;
-            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(error.kind(), StdErrorKind::OutOfMemory);
             assert_eq!(original.used_bytes(), pressured);
             drop(pressure);
         }

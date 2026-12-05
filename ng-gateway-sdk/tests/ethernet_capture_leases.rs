@@ -7,8 +7,7 @@ use std::{
 
 /// Runtime and native capacity share one host budget but retain independent lifetimes.
 #[test]
-fn runtime_owners_remain_charged_after_their_interface_closes(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn runtime_owners_remain_charged_after_their_interface_closes() -> Result<(), Box<dyn Error>> {
     let host = EthernetCaptureRegistry::new(2, 64)?;
     let model = host.reserve_runtime(48)?;
     assert!(matches!(
@@ -55,10 +54,10 @@ fn runtime_owners_remain_charged_after_their_interface_closes(
 /// A cloned injected registry cannot create a private per-driver allocation escape.
 #[test]
 fn runtime_and_capture_admission_is_atomic_across_host_registry_clones(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn Error>> {
     let host = EthernetCaptureRegistry::new(2, 64)?;
     let first = host.reserve_runtime(31)?;
-    let peer = std::sync::Arc::clone(&host);
+    let peer = Arc::clone(&host);
     let second = peer.reserve_runtime(31)?;
     assert!(matches!(
         peer.acquire(1, 3),

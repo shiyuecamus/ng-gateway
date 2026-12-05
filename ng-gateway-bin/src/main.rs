@@ -1,3 +1,31 @@
+use clap::Parser;
+use ng_gateway_app::{
+    application::{deadline::ProcessDeadline, Application},
+    installation,
+    observations::ObservationRun,
+};
+use ng_gateway_domain::{
+    error::{lifecycle::StartupInterrupted, NGError, NGResult},
+    lifecycle::host_build::HostBuildFingerprint,
+    settings::{Settings, DEFAULT_CONFIG_FILE_NAME},
+};
+use ng_gateway_runtime::execution::{ProcessMemory, RuntimeOwner};
+use ng_gateway_sdk::{ffi::allocation_observation::ObservedAllocator, sdk::SDK_BUILD_ID};
+#[cfg(not(target_os = "linux"))]
+use std::alloc::System;
+use std::{
+    env::current_dir,
+    fs,
+    io::Error as IoError,
+    path::{Path, PathBuf},
+    process,
+    sync::Arc,
+    thread::Builder as ThreadBuilder,
+};
+#[cfg(target_os = "linux")]
+use tikv_jemallocator::Jemalloc;
+use tokio::runtime::Builder;
+
 /// Use jemalloc as the global memory allocator on Linux.
 ///
 /// This replaces glibc's default malloc, which is known for aggressive arena
@@ -16,36 +44,13 @@
 /// mismatch (host frees with jemalloc what the cdylib allocated with
 /// system malloc), leading to immediate SEGFAULT on driver/plugin load.
 /// macOS's built-in allocator is already efficient, so no action is needed.
-#[cfg(all(target_os = "linux", not(feature = "phase01-observation")))]
+#[cfg(target_os = "linux")]
 #[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static GLOBAL: ObservedAllocator<Jemalloc> = ObservedAllocator::host(Jemalloc);
 
-#[cfg(all(target_os = "linux", feature = "phase01-observation"))]
+#[cfg(not(target_os = "linux"))]
 #[global_allocator]
-static GLOBAL: ng_gateway_core::performance_observer::ObservedAllocator<
-    tikv_jemallocator::Jemalloc,
-> = ng_gateway_core::performance_observer::ObservedAllocator::new(tikv_jemallocator::Jemalloc);
-
-#[cfg(all(not(target_os = "linux"), feature = "phase01-observation"))]
-#[global_allocator]
-static GLOBAL: ng_gateway_core::performance_observer::ObservedAllocator<std::alloc::System> =
-    ng_gateway_core::performance_observer::ObservedAllocator::new(std::alloc::System);
-
-use clap::Parser;
-use ng_gateway_app::application::Application;
-use ng_gateway_domain::{
-    error::{lifecycle::StartupInterrupted, NGError, NGResult},
-    lifecycle::host_build::HostBuildFingerprint,
-    settings::{Settings, DEFAULT_CONFIG_FILE_NAME},
-};
-use ng_gateway_runtime::{admission::ByteBudget, execution::RuntimeOwner};
-use ng_gateway_sdk::sdk::SDK_BUILD_ID;
-use std::{
-    env::current_dir,
-    fs,
-    path::{Path, PathBuf},
-};
-use tokio::runtime::Builder;
+static GLOBAL: ObservedAllocator<System> = ObservedAllocator::host(System);
 
 /// NG Gateway - High-performance IoT gateway platform
 ///
@@ -66,6 +71,9 @@ struct Cli {
     /// Validate the selected TOML and environment before constructing any runtime owners.
     #[arg(long)]
     check_config: bool,
+    /// Install the Gateway schema in an empty database, then exit.
+    #[arg(long, conflicts_with = "check_config")]
+    init_empty: bool,
 }
 
 /// Load the original process policy before constructing its asynchronous runtime.
@@ -95,17 +103,75 @@ fn main() -> NGResult<()> {
         return check_configuration(&config_path);
     }
     let settings = Settings::new(config_path.to_string_lossy().into_owned())?;
-    #[cfg(feature = "phase01-observation")]
-    ng_gateway_core::collector::preparation_observer::initialize()
-        .map_err(|cause| NGError::StdError(Box::new(cause)))?;
     let host_build = SDK_BUILD_ID
         .parse::<HostBuildFingerprint>()
         .map_err(|cause| NGError::StdError(Box::new(cause)))?;
-    let runtime_storage = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
-    let owner = RuntimeOwner::build(Builder::new_multi_thread().enable_all(), runtime_storage)?;
+    if cli.init_empty {
+        let (owner, memory) = build_runtime(&settings)?;
+        return owner.runtime().block_on(installation::initialize_empty(
+            &settings,
+            owner.context(),
+            host_build,
+            memory,
+        ));
+    }
+    let deadline = Arc::new(ProcessDeadline::new(&settings.general)?);
+    with_process_deadline(deadline, |deadline| serve(settings, host_build, deadline))
+}
+
+/// The OS thread remains independent of Tokio blocking jobs and runtime destruction.
+fn with_process_deadline<T>(
+    deadline: Arc<ProcessDeadline>,
+    work: impl FnOnce(Arc<ProcessDeadline>) -> NGResult<T>,
+) -> NGResult<T> {
+    let watched = Arc::clone(&deadline);
+    let watchdog = ThreadBuilder::new()
+        .name("gateway-exit-deadline".into())
+        .spawn(move || {
+            if let Some(expired) = watched.wait() {
+                process::exit(expired.exit_code());
+            }
+        })?;
+    let result = work(Arc::clone(&deadline));
+    deadline.retired();
+    watchdog
+        .join()
+        .map_err(|_| IoError::other("process deadline observer panicked"))?;
+    result
+}
+
+fn build_runtime(settings: &Settings) -> NGResult<(RuntimeOwner, ProcessMemory)> {
+    let memory = ProcessMemory::with_limits(
+        settings.general.runtime.managed_bytes,
+        settings.general.runtime.storage_bytes,
+    )?;
+    let owner = RuntimeOwner::build(
+        Builder::new_multi_thread()
+            .worker_threads(settings.general.runtime.worker_threads)
+            .max_blocking_threads(settings.general.runtime.max_blocking_threads)
+            .enable_all(),
+        memory.runtime().clone(),
+    )?;
+    Ok((owner, memory))
+}
+
+fn serve(
+    settings: Settings,
+    host_build: HostBuildFingerprint,
+    deadline: Arc<ProcessDeadline>,
+) -> NGResult<()> {
+    let (owner, memory) = build_runtime(&settings)?;
     let execution = owner.context().clone();
+    let observations = ObservationRun::start();
     let outcome = owner.runtime().block_on(async {
-        let application = Application::start(settings, execution, host_build).await;
+        let application = Application::start(
+            settings,
+            execution,
+            host_build,
+            Arc::clone(&deadline),
+            memory,
+        )
+        .await;
         match application {
             Ok(application) => application.wait_for_exit().await?.into_result(),
             Err(NGError::StartupInterrupted(StartupInterrupted::RetiredAfterReady)) => Ok(()),
@@ -113,10 +179,18 @@ fn main() -> NGResult<()> {
         }
     });
     drop(owner);
-    #[cfg(feature = "phase01-observation")]
-    if outcome.is_ok() {
-        ng_gateway_app::observations::write()
-            .map_err(|cause| NGError::StdError(Box::new(cause)))?;
+    let publication = deadline.publish_exit(outcome.is_ok());
+    let outcome = match (outcome, publication) {
+        (outcome, Ok(())) => outcome,
+        (Ok(()), Err(publication)) => Err(publication.into()),
+        (Err(primary), Err(publication)) => Err(IoError::other(format!(
+            "process failed ({primary}); its terminal receipt could not be published ({publication})"
+        )).into()),
+    };
+    if let Some(observations) = observations {
+        if let Some(until) = deadline.retired() {
+            observations.finish_before(outcome.is_ok(), until);
+        }
     }
     outcome
 }
@@ -137,26 +211,60 @@ fn check_configuration(path: &Path) -> NGResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Application, Arc, Builder, NGError, NGResult, ProcessDeadline, RuntimeOwner, Settings,
+    };
+    use ng_gateway_domain::error::lifecycle::ProcessStateError;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::ffi::allocation_observation::HostAllocationScope;
+    use std::{env, hint::black_box, io::Error as IoError};
+    use uuid::Uuid;
+
+    #[test]
+    fn host_counts_original_allocations() -> NGResult<()> {
+        let mut bytes = Vec::<u8>::new();
+        let outer = HostAllocationScope::begin();
+        bytes.try_reserve_exact(8).map_err(IoError::other)?;
+        let initial_capacity = bytes.capacity();
+        bytes.extend_from_slice(&[7, 3, 9, 2]);
+        let inner = HostAllocationScope::begin();
+        bytes.try_reserve_exact(64).map_err(IoError::other)?;
+        black_box(&bytes);
+        let inner = inner.finish();
+        let outer = outer.finish();
+
+        assert_eq!(bytes, [7, 3, 9, 2]);
+        assert_eq!(inner.counts.requests, 1);
+        assert_eq!(outer.counts.requests, 2);
+        assert_eq!(inner.counts.bytes, bytes.capacity() as u64);
+        assert_eq!(
+            outer.counts.bytes,
+            inner.counts.bytes + initial_capacity as u64
+        );
+        assert!(outer.started <= inner.started && inner.finished <= outer.finished);
+        Ok(())
+    }
 
     /// The wrong execution context is refused before process claim or filesystem effects.
     #[test]
     fn process_startup_rejects_ordinary_and_foreign_runtime_contexts() -> NGResult<()> {
-        let path =
-            std::env::temp_dir().join(format!("ng-process-domain-{}.toml", uuid::Uuid::new_v4()));
+        let path = env::temp_dir().join(format!("ng-process-domain-{}.toml", Uuid::new_v4()));
         let settings = Settings::new(path.to_string_lossy().into_owned())?;
         let original = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
         let owner = RuntimeOwner::build(&mut Builder::new_current_thread(), original.clone())?;
         let ordinary = Builder::new_current_thread().build()?;
+        let deadline = Arc::new(ProcessDeadline::new(&settings.general)?);
         let refused = ordinary.block_on(Application::start(
             settings.clone(),
             owner.context().clone(),
             [0x41; 32].into(),
+            Arc::clone(&deadline),
+            original.clone().into(),
         ));
         assert!(matches!(
             refused,
             Err(NGError::ProcessState(
-                ng_gateway_domain::error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
+                ProcessStateError::AdmissionOwnerMismatch
             ))
         ));
         let foreign = ByteBudget::try_new(original.limit())?;
@@ -165,11 +273,13 @@ mod tests {
             settings,
             other.context().clone(),
             [0x41; 32].into(),
+            Arc::clone(&deadline),
+            original.clone().into(),
         ));
         assert!(matches!(
             refused,
             Err(NGError::ProcessState(
-                ng_gateway_domain::error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
+                ProcessStateError::AdmissionOwnerMismatch
             ))
         ));
         drop((ordinary, other, owner));
@@ -177,3 +287,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/exit_deadline.rs"]
+mod exit_deadline;

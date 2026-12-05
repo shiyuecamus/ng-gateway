@@ -1,6 +1,9 @@
 use crate::{
     codec::{decode_downlink_envelope, DecodeError},
-    mapping::{control::MappingControl, CompiledMappedJson, MappingError, MappingLimits},
+    mapping::{
+        control::MappingControl, input as mapping_input, CompiledMappedJson, MappingError,
+        MappingLimits,
+    },
     payload::MappedJsonConfig,
 };
 use ng_gateway_plugin_wire::envelope::EnvelopeKind;
@@ -418,7 +421,7 @@ impl DownlinkTopic {
                     {
                         // Release the previous tree before admitting one under a different contract.
                         drop(input.take());
-                        let parsed = match super::mapping::input::decode(bytes, limits, control) {
+                        let parsed = match mapping_input::decode(bytes, limits, control) {
                             Ok(value) => Some(value),
                             Err(error) => {
                                 first_error.get_or_insert(match error {
@@ -531,10 +534,13 @@ fn mapped_event(kind: DownlinkKind, value: Value) -> Result<Option<NorthwardEven
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::tokio_util::sync::CancellationToken;
+    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_sdk::cancellation::Cancellation;
     use serde_json::json;
-    use std::io::ErrorKind;
+    use std::{error::Error as StdError, io::ErrorKind as StdErrorKind};
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult = Result<(), Box<dyn StdError>>;
 
     #[test]
     fn downlink_capacity_denial_recovers() -> TestResult {
@@ -552,7 +558,7 @@ mod tests {
         assert!(matches!(
             DownlinkRouteTable::compile(true, &routes, &original),
             Err(NorthwardError::MemoryAdmission {
-                kind: ErrorKind::OutOfMemory
+                kind: StdErrorKind::OutOfMemory
             })
         ));
         assert_eq!(original.used_bytes(), original.limit());
@@ -651,12 +657,11 @@ mod tests {
         let wire = serde_json::to_vec(&json!({
             "requestId": "call-1", "idempotencyKey": "intent-1",
             "pointId": 7, "value": "18446744073709551615",
-            "valueType": ng_gateway_models::value::data_type::DataType::UInt64,
+            "valueType": DataType::UInt64,
             "timestamp": "2026-01-02T03:04:05Z"
         }))?;
-        let token = tokio_util::sync::CancellationToken::new();
-        let control =
-            MappingControl::for_attempt(ng_gateway_sdk::cancellation::Cancellation::from(&token));
+        let token = CancellationToken::new();
+        let control = MappingControl::for_attempt(Cancellation::from(&token));
         for _ in 0..3 {
             assert!(
                 matches!(route.decode(&meta, &wire, &control), Ok(Some(NorthwardEvent::WritePoint(point))) if point.point_id == 7)

@@ -1,4 +1,5 @@
 //! User management API endpoints
+use web::{Data, ServiceConfig};
 pub(super) mod receiver;
 
 use super::role::RoleReads;
@@ -7,23 +8,23 @@ use crate::{
     extractors::{query::page_window, ValidatedJson, ValidatedPath, ValidatedQuery},
     ingress::{decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
     middleware::RequestContext,
-    rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    rbac::{self, has_any_role, has_resource_operation, has_scope},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{
     http::Method,
     web::{self},
 };
-use ng_gateway_contracts::management::user::{UserPageRequest, UserPageView};
+use ng_gateway_contracts::management::{
+    identity::AuthProfileView,
+    user::{UserPageRequest, UserPageView},
+};
 use ng_gateway_domain::{
     authentication::IdentityMutation,
     domain::{
         common::PathId,
-        user::{
-            ChangeUserStatus, NewUser, ResetUserPassword, UpdateUser, UserInfo, UserInfoWithRoles,
-            UserPageQuery,
-        },
+        user::{ChangeUserStatus, NewUser, ResetUserPassword, UpdateUser, UserInfo, UserPageQuery},
     },
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, storage::StorageError},
@@ -128,49 +129,34 @@ impl UserProfileReads {
 /// - DELETE `/delete/{id}`: Delete user
 /// - GET `/userinfo`: Retrieve user information
 /// - PUT `/change-status`: Change user status
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route(
-        "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
-    )
-    .route(
-        "/userinfo",
-        web::get().to(crate::response::handler::RetainedHandler(user_info)),
-    )
-    .route(
-        "/reset-password",
-        web::put().to(crate::response::handler::RetainedHandler(reset_password)),
-    )
-    .route(
-        "/change-status",
-        web::put().to(crate::response::handler::RetainedHandler(change_status)),
-    )
-    .service(
-        web::resource("/{id}/roles")
-            .app_data(limits.user_roles)
-            .route(web::put().to(crate::response::handler::RetainedHandler(set_roles)))
-            .route(web::get().to(crate::response::handler::RetainedHandler(user_roles))),
-    )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/detail/{id}",
+            web::get().to(handler::RetainedHandler(get_by_id)),
+        )
+        .route(
+            "/userinfo",
+            web::get().to(handler::RetainedHandler(user_info)),
+        )
+        .route(
+            "/reset-password",
+            web::put().to(handler::RetainedHandler(reset_password)),
+        )
+        .route(
+            "/change-status",
+            web::put().to(handler::RetainedHandler(change_status)),
+        )
+        .service(
+            web::resource("/{id}/roles")
+                .app_data(limits.user_roles)
+                .route(web::put().to(handler::RetainedHandler(set_roles)))
+                .route(web::get().to(handler::RetainedHandler(user_roles))),
+        )
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
 /// Initialize RBAC rules for user module
@@ -194,7 +180,7 @@ pub(crate) async fn init_rbac_rules(
         .register(
             Method::GET,
             format!("{router_prefix}{ROUTER_PREFIX}/userinfo"),
-            Box::new(crate::rbac::authenticated()),
+            Box::new(rbac::authenticated()),
         )
         .await?;
 
@@ -293,9 +279,9 @@ pub(crate) async fn init_rbac_rules(
 async fn user_info(
     ctx: RequestContext,
     arrival: RequestArrival,
-    roles: web::Data<RoleReads>,
-    state: web::Data<ManagementServices>,
-) -> WebResult<RequestInput<WebResult<WebResponse<UserInfoWithRoles>>>> {
+    roles: Data<RoleReads>,
+    state: Data<ManagementServices>,
+) -> WebResult<RequestInput<WebResult<WebResponse<AuthProfileView>>>> {
     let principal = ctx.principal.ok_or(WebError::Unauthorized)?;
     let input = arrival.fixed(())?;
     Ok(receiver::current_user(
@@ -322,7 +308,7 @@ async fn user_info(
 ///   or appropriate error response
 async fn list(
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<UserInfo>>>>> {
     let input = arrival.fixed(())?.map(|()| UserProfileRead::List);
     Ok(state
@@ -350,7 +336,7 @@ async fn list(
 /// A `UserPageView` payload with the total encoded as an unsigned decimal string.
 async fn page(
     params: ValidatedQuery<UserPageRequest>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<UserPageView>>> {
     let parts = params.into_inner().into_parts();
     let input = parts.retention.wrap(());
@@ -397,7 +383,7 @@ fn page_query(params: UserPageRequest, receiving: &DataLease) -> WebResult<UserP
 async fn get_by_id(
     params: ValidatedPath<PathId>,
     arrival: RequestArrival,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<UserInfo>>>> {
     let input = arrival
         .fixed(())?
@@ -424,7 +410,7 @@ async fn get_by_id(
 /// - Bad Request (400): When user data is invalid
 async fn create(
     user: ValidatedJson<NewUser>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = user.into_inner();
@@ -476,7 +462,7 @@ async fn create(
 /// - Not Found (404): When user is not found
 async fn update(
     user: ValidatedJson<UpdateUser>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = user.into_inner();
@@ -527,7 +513,7 @@ async fn update(
 /// - Not Found (404): When user is not found
 async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
@@ -560,7 +546,7 @@ async fn delete(
 /// - Not Found (404): When user is not found
 async fn reset_password(
     req: ValidatedJson<ResetUserPassword>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = req.into_inner();
@@ -609,7 +595,7 @@ async fn reset_password(
 /// - Not Found (404): When user is not found
 async fn change_status(
     req: ValidatedJson<ChangeUserStatus>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = req.into_inner();
@@ -632,7 +618,7 @@ async fn change_status(
 async fn set_roles(
     params: ValidatedPath<PathId>,
     ids: RequestJson<Vec<i32>>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     ctx: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = ids.into_inner();
@@ -661,8 +647,8 @@ async fn set_roles(
 async fn user_roles(
     params: ValidatedPath<PathId>,
     arrival: RequestArrival,
-    roles: web::Data<RoleReads>,
-    state: web::Data<ManagementServices>,
+    roles: Data<RoleReads>,
+    state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<i32>>>>> {
     let input = arrival.fixed(())?;
     Ok(

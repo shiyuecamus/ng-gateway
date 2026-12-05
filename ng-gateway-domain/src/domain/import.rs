@@ -1,5 +1,6 @@
 use ng_gateway_sdk::ui_schema::{FieldError, ValidatedRow};
 use serde::Serialize;
+use serde_json::Value;
 use validator::Validate;
 
 use crate::domain::{action::NewAction, device::NewDevice, point::NewPoint};
@@ -15,7 +16,7 @@ pub struct DeviceGroup {
     /// The reference `device_type` extracted from the first row of this device group.
     pub ref_device_type: Option<String>,
     /// The reference `device_driver_config` extracted from the first row of this device group.
-    pub ref_device_config: serde_json::Value,
+    pub ref_device_config: Value,
     /// All rows belonging to this device group.
     pub rows: Vec<ValidatedRow>,
 }
@@ -26,7 +27,7 @@ pub struct DeviceRef {
     /// The reference `device_type` extracted from the first seen row for a device.
     pub device_type: Option<String>,
     /// The reference `device_driver_config` extracted from the first seen row for a device.
-    pub device_driver_config: serde_json::Value,
+    pub device_driver_config: Value,
 }
 
 /// Prepared payload for channel `import-device-commit` (devices only).

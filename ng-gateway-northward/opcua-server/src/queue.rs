@@ -4,7 +4,7 @@ use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryPayload},
     northward::NorthwardData,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Instant};
 use tokio::sync::{Mutex, Notify};
 
 /// Batch of point value updates to apply to the OPC UA address space.
@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, Notify};
 pub struct UpdateBatch {
     pub payload: DeliveryPayload,
     pub completion: DeliveryCompletion,
-    pub deadline: std::time::Instant,
+    pub deadline: Instant,
 }
 
 impl UpdateBatch {

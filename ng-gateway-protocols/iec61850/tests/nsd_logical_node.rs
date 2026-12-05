@@ -3,6 +3,7 @@
 use ng_proto_iec61850::{
     engineering::{
         directory::{Page, Stream},
+        mapping::Rules as MappingRules,
         namespace::coverage::{Limits as NamespaceLimits, Position, Selection},
         observation::{Fcd, Input, Limits as ObservationLimits, Variables},
         work::Work,
@@ -13,14 +14,17 @@ use ng_proto_iec61850::{
         data::{AccessResult, Data},
     },
     nsd::{
+        instance::EnumerationRelationship,
+        logical_node::DeviceContext,
         namespace::Rules,
         presence::{Assessment, RuleSet, Usage},
-        set::{Limits as SetLimits, NamespaceSet},
+        profile::Context,
+        set::{Limits as SetLimits, MappingPrimitive, NamespaceSet, ServiceBinding},
         Document, Error, Kind, Limits, Role,
     },
     scl::{Document as SclDocument, Limits as SclLimits},
 };
-use std::{borrow::Cow, error::Error as StdError};
+use std::{borrow::Cow, env, error::Error as StdError, fs, path::PathBuf, ptr};
 
 const ORIGINAL: &str = r#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="IEC 61850-7-2" version="2007" revision="B"><Copyright><Notice>Synthetic whole LN</Notice><License uri="https://example.invalid/license" kind="Private"/></Copyright><BasicTypes><BasicType name="BOOLEAN"/><BasicType name="VisString255"/></BasicTypes><FunctionalConstraints><FunctionalConstraint abbreviation="ST"/><FunctionalConstraint abbreviation="EX"/></FunctionalConstraints><PresenceConditions><PresenceCondition name="M"/><PresenceCondition name="O"/></PresenceConditions><CDCs><CDC name="SPS"><DataAttribute name="stVal" type="BOOLEAN" fc="ST"/></CDC><CDC name="LPL"><DataAttribute name="ldNs" type="VisString255" fc="EX"/></CDC></CDCs><LNClasses><LNClass name="GGIO"><DataObject name="NamPlt" type="LPL"/><DataObject name="Ind" type="SPS"/></LNClass></LNClasses></NS>"#;
 
@@ -191,11 +195,11 @@ fn exact_indexed_control_context_never_borrows_another_array_element(
         let result = set.assess_logical_device(
             device,
             &namespaces,
-            ng_proto_iec61850::nsd::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: Rules::Iec71Edition2,
                 presence_rules: RuleSet::Tr9010Edition1,
-                profile: Some(ng_proto_iec61850::nsd::profile::Context {
-                    mapping: Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
+                profile: Some(Context {
+                    mapping: Some(MappingRules::Iec81Edition2),
                     declaration_server: server,
                     observation_server: &observed.servers()[0],
                     observation: observed.servers()[0].device("IEDLD").ok_or("domain")?,
@@ -213,7 +217,7 @@ fn exact_indexed_control_context_never_borrows_another_array_element(
         }
         assert!(matches!(
             scopes[1].position,
-            ng_proto_iec61850::engineering::namespace::coverage::Position::Template {
+            Position::Template {
                 remaining_instances: Some(0)
             }
         ));
@@ -222,11 +226,11 @@ fn exact_indexed_control_context_never_borrows_another_array_element(
             "an unused template must never select array element zero"
         );
         let observation = observed.servers()[0].device("IEDLD").ok_or("domain")?;
-        let context = || ng_proto_iec61850::nsd::logical_node::DeviceContext {
+        let context = || DeviceContext {
             namespace_rules: Rules::Iec71Edition2,
             presence_rules: RuleSet::Tr9010Edition1,
-            profile: Some(ng_proto_iec61850::nsd::profile::Context {
-                mapping: Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
+            profile: Some(Context {
+                mapping: Some(MappingRules::Iec81Edition2),
                 declaration_server: server,
                 observation_server: &observed.servers()[0],
                 observation,
@@ -389,11 +393,11 @@ fn nested_control_axes_preserve_partial_templates_and_exact_native_structure_ord
         let result = set.assess_logical_device(
             device,
             &namespaces,
-            ng_proto_iec61850::nsd::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: Rules::Iec71Edition2,
                 presence_rules: RuleSet::Tr9010Edition1,
-                profile: Some(ng_proto_iec61850::nsd::profile::Context {
-                    mapping: Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
+                profile: Some(Context {
+                    mapping: Some(MappingRules::Iec81Edition2),
                     declaration_server: server,
                     observation_server: &observed.servers()[0],
                     observation: observed.servers()[0].device("IEDLD").ok_or("domain")?,
@@ -407,7 +411,7 @@ fn nested_control_axes_preserve_partial_templates_and_exact_native_structure_ord
         assert_eq!(scopes.len(), 5);
         assert!(matches!(
             scopes[2].position,
-            ng_proto_iec61850::engineering::namespace::coverage::Position::Template {
+            Position::Template {
                 remaining_instances: Some(2)
             }
         ));
@@ -419,7 +423,7 @@ fn nested_control_axes_preserve_partial_templates_and_exact_native_structure_ord
             assert_eq!(scope.control_model.conflict(), conflict);
             assert!(!scope.control_model.unresolved());
             assert!(
-                matches!(scope.position,ng_proto_iec61850::engineering::namespace::coverage::Position::Instance {path,bounds_known:true} if path[1].indices==[1])
+                matches!(scope.position,Position::Instance {path,bounds_known:true} if path[1].indices==[1])
             );
         }
     }
@@ -554,13 +558,11 @@ fn complete_control_context_resolves_sbo_and_enhanced_without_caller_predicates(
                 let result = set.assess_logical_device(
                     device,
                     &namespaces,
-                    ng_proto_iec61850::nsd::logical_node::DeviceContext {
+                    DeviceContext {
                         namespace_rules: Rules::Iec71Edition2,
                         presence_rules: RuleSet::Tr9010Edition1,
-                        profile: Some(ng_proto_iec61850::nsd::profile::Context {
-                            mapping: mapped.then_some(
-                                ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2,
-                            ),
+                        profile: Some(Context {
+                            mapping: mapped.then_some(MappingRules::Iec81Edition2),
                             declaration_server: server,
                             observation_server: &observed.servers()[0],
                             observation: observed.servers()[0]
@@ -578,10 +580,7 @@ fn complete_control_context_resolves_sbo_and_enhanced_without_caller_predicates(
                 assert_eq!(scope.conflict, conflict);
                 assert_eq!(scope.unresolved, unknown);
                 assert!(
-                    matches!(
-                        scope.presence,
-                        Some(ng_proto_iec61850::nsd::presence::Assessment::Satisfied)
-                    ),
+                    matches!(scope.presence, Some(Assessment::Satisfied)),
                     "declared presence must remain independent of captured value"
                 );
             }
@@ -1168,7 +1167,7 @@ fn parameterized_cdc_uses_original_underlying_enum_instead_of_local_type_id(
         Some("ModeKind")
     );
     let cdc = nsd
-        .definition(ng_proto_iec61850::nsd::Kind::Cdc, "ENS", None)
+        .definition(Kind::Cdc, "ENS", None)
         .ok_or("ENS missing")?;
     let standalone = set.assess_cdc_tree(
         cdc,
@@ -1318,7 +1317,7 @@ fn parameterized_cdc_uses_original_underlying_enum_instead_of_local_type_id(
         .node("GGIO1")
         .ok_or("LN missing")?;
     let seq = nested_doc
-        .definition(ng_proto_iec61850::nsd::Kind::Cdc, "SEQ", None)
+        .definition(Kind::Cdc, "SEQ", None)
         .ok_or("SEQ missing")?;
     let nested = nested_set.assess_cdc_tree(
         seq,
@@ -1474,10 +1473,10 @@ fn parameterized_cdc_uses_original_underlying_enum_instead_of_local_type_id(
 #[ignore = "requires independently downloaded immutable IEC original models"]
 fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_profile(
 ) -> Result<(), Box<dyn StdError>> {
-    let root = std::path::PathBuf::from(std::env::var("NG_IEC61850_NSD_COMPONENT_DIR")?);
+    let root = PathBuf::from(env::var("NG_IEC61850_NSD_COMPONENT_DIR")?);
     let mut docs = Vec::new();
     for part in ["7-2", "7-3", "7-4"] {
-        let bytes = std::fs::read(root.join(format!(
+        let bytes = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B6.Light/IEC_61850-{part}_2007B6.nsd"
         )))?;
         docs.push(Document::parse(
@@ -1488,30 +1487,27 @@ fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_prof
         )?);
     }
     let service = Document::parse(
-        &std::fs::read(root.join("IEC_61850-8-1.NSD.2003A4.Light/IEC_61850-8-1_2003A4.snsd"))?,
+        &fs::read(root.join("IEC_61850-8-1.NSD.2003A4.Light/IEC_61850-8-1_2003A4.snsd"))?,
         Role::Service,
         Limits::default(),
         &mut || Ok(()),
     )?;
     let applicability = Document::parse(
-        &std::fs::read(root.join("IEC_61850-8-1.NSD.2003A4.Light/ApplicableServiceNS.AppNS"))?,
+        &fs::read(root.join("IEC_61850-8-1.NSD.2003A4.Light/ApplicableServiceNS.AppNS"))?,
         Role::Applicability,
         Limits::default(),
         &mut || Ok(()),
     )?;
     let set = NamespaceSet::resolve(
         &docs,
-        [ng_proto_iec61850::nsd::set::ServiceBinding {
+        [ServiceBinding {
             service: &service,
             applicability: &applicability,
             data: docs[1]
                 .identity()
                 .component()
                 .ok_or("missing namespace component")?,
-            primitives: &[
-                ng_proto_iec61850::nsd::set::MappingPrimitive::Octet6,
-                ng_proto_iec61850::nsd::set::MappingPrimitive::Octet16,
-            ],
+            primitives: &[MappingPrimitive::Octet6, MappingPrimitive::Octet16],
         }],
         SetLimits::default(),
         &mut || Ok(()),
@@ -1555,15 +1551,12 @@ fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_prof
         .original
         .component()
         .zip(docs[2].identity().component())
-        .is_some_and(|(actual, expected)| std::ptr::eq(actual, expected)));
+        .is_some_and(|(actual, expected)| ptr::eq(actual, expected)));
     assert_eq!(
         parameter.original.attribute("name"),
         Some("BehaviourModeKind")
     );
-    assert_eq!(
-        parameter.relationship,
-        ng_proto_iec61850::nsd::instance::EnumerationRelationship::Equivalent
-    );
+    assert_eq!(parameter.relationship, EnumerationRelationship::Equivalent);
     assert!(!ens.containers[0].type_conflict);
     assert!(!ens.containers[0].type_unresolved);
     assert!(
@@ -1612,7 +1605,7 @@ fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_prof
     assert!(realization
         .component()
         .zip(service.identity().component())
-        .is_some_and(|(actual, expected)| std::ptr::eq(actual, expected)));
+        .is_some_and(|(actual, expected)| ptr::eq(actual, expected)));
     assert_eq!(data.structures.len(), 1);
     assert!(
         data.structures[0]
@@ -1632,7 +1625,7 @@ fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_prof
         .ok_or("LN missing")?
         .objects[0];
     let control_cdc = docs[1]
-        .definition(ng_proto_iec61850::nsd::Kind::Cdc, "SPC", None)
+        .definition(Kind::Cdc, "SPC", None)
         .ok_or("SPC missing")?;
     let control = set.assess_cdc_tree(
         control_cdc,
@@ -1671,10 +1664,7 @@ fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_prof
 }
 
 /// Each input is a complete canonical SCL graph with independent original ownership.
-fn declaration(
-    base: &str,
-    primitive: &str,
-) -> Result<ng_proto_iec61850::engineering::Model, Box<dyn StdError>> {
+fn declaration(base: &str, primitive: &str) -> Result<Model, Box<dyn StdError>> {
     let xml = format!(
         r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="whole-ln-source"/><IED name="IED"><AccessPoint name="AP"><Server><Authentication/><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/><LN lnClass="GGIO" inst="1" lnType="Gio"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="NamPlt" type="Plate"/></LNodeType><LNodeType id="Gio" lnClass="GGIO"><DO name="NamPlt" type="Plate"/><DO name="Ind" type="Sps"/></LNodeType><DOType id="Plate" cdc="LPL"><DA name="ldNs" fc="EX" bType="VisString255"><Val>{base}</Val></DA></DOType><DOType id="Sps" cdc="SPS"><DA name="stVal" fc="ST" bType="{primitive}"/></DOType></DataTypeTemplates></SCL>"#
     );
@@ -1888,7 +1878,7 @@ fn whole_device_requires_all_lns_and_shares_work_until_the_final_checkpoint(
     let result = set.assess_logical_device(
         device,
         &inputs,
-        ng_proto_iec61850::nsd::logical_node::DeviceContext {
+        DeviceContext {
             namespace_rules: Rules::Iec71Edition2,
             presence_rules: RuleSet::Tr9010Edition1,
             profile: None,
@@ -1905,7 +1895,7 @@ fn whole_device_requires_all_lns_and_shares_work_until_the_final_checkpoint(
         set.assess_logical_device(
             device,
             &inputs[..1],
-            ng_proto_iec61850::nsd::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: Rules::Iec71Edition2,
                 presence_rules: RuleSet::Tr9010Edition1,
                 profile: None
@@ -1919,7 +1909,7 @@ fn whole_device_requires_all_lns_and_shares_work_until_the_final_checkpoint(
         set.assess_logical_device(
             device,
             &inputs,
-            ng_proto_iec61850::nsd::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: Rules::Iec71Edition2,
                 presence_rules: RuleSet::Tr9010Edition1,
                 profile: None
@@ -1935,7 +1925,7 @@ fn whole_device_requires_all_lns_and_shares_work_until_the_final_checkpoint(
     let exact = set.assess_logical_device(
         device,
         &inputs,
-        ng_proto_iec61850::nsd::logical_node::DeviceContext {
+        DeviceContext {
             namespace_rules: Rules::Iec71Edition2,
             presence_rules: RuleSet::Tr9010Edition1,
             profile: None,
@@ -1952,7 +1942,7 @@ fn whole_device_requires_all_lns_and_shares_work_until_the_final_checkpoint(
         set.assess_logical_device(
             device,
             &inputs,
-            ng_proto_iec61850::nsd::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: Rules::Iec71Edition2,
                 presence_rules: RuleSet::Tr9010Edition1,
                 profile: None
@@ -1974,7 +1964,7 @@ fn whole_device_requires_all_lns_and_shares_work_until_the_final_checkpoint(
         set.assess_logical_device(
             device,
             &inputs,
-            ng_proto_iec61850::nsd::logical_node::DeviceContext {
+            DeviceContext {
                 namespace_rules: Rules::Iec71Edition2,
                 presence_rules: RuleSet::Tr9010Edition1,
                 profile: None
@@ -2055,7 +2045,7 @@ fn nested_scope_owner_conflicts_and_full_template_coverage_reach_the_root_summar
         assert_eq!(scopes.len(), 2 + covered);
         assert!(scopes[1].conflict);
         assert!(matches!(scopes[1].position,
-            ng_proto_iec61850::engineering::namespace::coverage::Position::Template { remaining_instances: Some(remaining) }
+            Position::Template { remaining_instances: Some(remaining) }
                 if remaining == (2 - covered) as u64));
         assert!(scopes[2..].iter().all(|scope| !scope.conflict));
     }

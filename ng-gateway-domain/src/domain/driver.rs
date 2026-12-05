@@ -1,7 +1,9 @@
 use crate::enums::common::{OsArch, OsType, SourceType};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindow;
+use ng_gateway_sdk::sdk;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use validator::Validate;
 
 /// Validated driver artifact filters and a numbered window for persistence.
@@ -40,7 +42,7 @@ pub struct DriverInfo {
     pub size: i64,
     pub path: String,
     pub checksum: String,
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -60,7 +62,7 @@ pub struct NewDriver {
     pub size: i64,
     pub path: String,
     pub checksum: String,
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Validate, Deserialize)]
@@ -78,7 +80,7 @@ pub struct UpdateDriver {
     pub size: i64,
     pub path: String,
     pub checksum: String,
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
 }
 
 #[derive(Debug, Clone, Deserialize, Validate)]
@@ -159,7 +161,7 @@ impl DriverArtifactIdentity {
                 ));
             }
         }
-        if self.boot_contract != ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT
+        if self.boot_contract != sdk::SDK_BOOT_CONTRACT
             || self.size <= 0
             || self.os_type == OsType::Unknown
             || self.os_arch == OsArch::Unknown

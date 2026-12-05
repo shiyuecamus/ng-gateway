@@ -1,6 +1,7 @@
 //! Replay one verified, immutable native MMS archive.
 
 use super::{mms_capture::Archive, mms_replay};
+use crate::mms_replay::Error as MmsReplayError;
 use ng_gateway_sdk::{
     engineering::{
         model_input::{ModelBounds, ModelInput},
@@ -62,14 +63,14 @@ pub fn compile(input: &ModelInput, context: &CompileContext<'_>) -> DriverResult
     .map_err(replay_error)
 }
 
-fn replay_error(error: mms_replay::Error) -> DriverError {
+fn replay_error(error: MmsReplayError) -> DriverError {
     match error {
-        mms_replay::Error::Capacity(resource) => DriverError::ResourceExhausted {
+        MmsReplayError::Capacity(resource) => DriverError::ResourceExhausted {
             resource: resource.into(),
         },
-        mms_replay::Error::Integrity(message) => DriverError::ValidationError(message.into()),
-        mms_replay::Error::InvalidInput(message) => DriverError::ValidationError(message),
-        mms_replay::Error::Stopping => DriverError::ServiceUnavailable,
-        mms_replay::Error::Deadline => DriverError::Timeout(Duration::ZERO),
+        MmsReplayError::Integrity(message) => DriverError::ValidationError(message.into()),
+        MmsReplayError::InvalidInput(message) => DriverError::ValidationError(message),
+        MmsReplayError::Stopping => DriverError::ServiceUnavailable,
+        MmsReplayError::Deadline => DriverError::Timeout(Duration::ZERO),
     }
 }

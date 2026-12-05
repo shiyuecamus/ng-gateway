@@ -12,6 +12,7 @@ use super::{
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
+    installation::InstallationRoot,
     southward::{
         model::SouthwardInitContext,
         transport::{
@@ -24,11 +25,13 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase},
     },
 };
+use ng_proto_dlt645::read::Limits;
 use std::{net::SocketAddr, sync::Arc};
 
 /// DL/T 645 connector built from `SouthwardInitContext` (no I/O).
 #[derive(Clone)]
 pub struct Dl645Connector {
+    installation_root: InstallationRoot,
     channel: Arc<Dl645Channel>,
     transport_meter: Arc<dyn SouthwardTransportMeter>,
     handle: Arc<Dl645Handle>,
@@ -39,7 +42,7 @@ impl Dl645Connector {
         Config {
             version: self.channel.config.version.into(),
             wakeup_preamble: self.channel.config.wakeup_preamble.clone(),
-            response: ng_proto_dlt645::read::Limits {
+            response: Limits {
                 frames: self.channel.config.max_response_frames,
                 bytes: self.channel.config.max_response_bytes,
             },
@@ -66,6 +69,7 @@ impl Dl645Connector {
                         stop_bits: (*stop_bits).into(),
                         parity: (*parity).into(),
                     },
+                    &self.installation_root,
                     Arc::clone(&self.transport_meter),
                 )
                 .map_err(|e| DriverError::SessionError(e.to_string()))?;
@@ -118,6 +122,7 @@ impl Connector for Dl645Connector {
             })?;
         let handle = Arc::new(Dl645Handle::new(Arc::clone(&channel)));
         Ok(Self {
+            installation_root: ctx.installation_root,
             channel,
             transport_meter: ctx.transport_meter,
             handle,

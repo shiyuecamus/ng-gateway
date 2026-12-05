@@ -15,21 +15,22 @@ use ng_gateway_native::{
     southward_material::{MaterialRequest, MaterialReservationProvider, MaterialServices},
 };
 use ng_gateway_runtime::allocation::Shared;
-use ng_gateway_sdk::ffi::abi::NG_STATUS_OK;
+use ng_gateway_sdk::{ffi::abi::NG_STATUS_OK, southward::preparation::Prepared};
 use parking_lot::Mutex;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    str,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 /// One complete prepared result remains attached to its issuing driver's model.
 #[derive(Clone)]
 pub(crate) enum PreparedChannelMaterial {
     Native(Shared<NativeObject>),
-    #[cfg(test)]
-    Linked(ng_gateway_sdk::southward::preparation::Prepared),
+    Linked(Prepared),
 }
 
 impl NGSouthwardManager {
@@ -165,11 +166,11 @@ async fn receive(
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(NGError::ServiceUnavailable),
-        _ = tokio::time::sleep_until(deadline.into()) => return Err(NGError::Timeout(Duration::ZERO)),
+        _ = time::sleep_until(deadline.into()) => return Err(NGError::Timeout(Duration::ZERO)),
         reply = operation.outcome() => reply,
     };
     if reply.detail_admission_failed {
-        return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+        return Err(IoError::from(StdErrorKind::OutOfMemory).into());
     }
     if reply.status == NG_STATUS_OK {
         return Ok(reply);
@@ -177,7 +178,7 @@ async fn receive(
     if let Some(reason) = reply
         .detail
         .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|bytes| str::from_utf8(bytes).ok())
     {
         return Err(NGError::ConfigurationError(reason.into()));
     }

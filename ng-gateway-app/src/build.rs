@@ -6,36 +6,38 @@ use crate::{
         shutdown::{LoggingDrain, ShutdownProgress},
     },
     bundles,
+    run::InstalledRun,
 };
 use ng_gateway_common::{
     log::{host::Logger, InstalledLogging},
     permission::NGPermChecker,
 };
-use ng_gateway_core::gateway::NGGateway;
+use ng_gateway_core::gateway::{GatewayResources, NGGateway};
 use ng_gateway_domain::{
-    error::{lifecycle::StartupStage, NGError, NGResult},
-    lifecycle::host_build::HostBuildFingerprint,
+    error::{NGError, NGResult},
+    lifecycle::{host_build::HostBuildFingerprint, installation::DatabaseOpen, RetirementReport},
     ports::{logging::HostLogging, metrics::MetricsSource},
     settings::{
         Settings, BUILTIN_DIR, CERT_DIR, CUSTOM_DIR, DATA_DIR, DRIVER_DIR, LOG_DIR, PKI_DIR,
         PLUGIN_DIR,
     },
-    CacheProvider, WebServer,
+    WebServer,
 };
+use ng_gateway_models::lifecycle::StartupStage;
 use ng_gateway_repository::installation::SqliteRepository;
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_storage::NGCacheProvider;
+use ng_gateway_runtime::{cpu::CpuPool, execution::ProcessMemory};
 use ng_gateway_web::NGWebServer;
-use std::{env, fs, path::Path, sync::Arc};
+use std::{fs, sync::Arc};
 use tokio::{sync::Mutex, time::Instant};
 use tracing::{info, Level};
 
 pub(super) struct ServiceState {
+    memory: ProcessMemory,
     settings: Settings,
     logger: Arc<Logger>,
     logging: Option<InstalledLogging>,
     repository: Option<Arc<SqliteRepository>>,
-    cache_provider: Option<Arc<NGCacheProvider>>,
+    run: Option<Arc<InstalledRun>>,
     web_server: Option<Arc<NGWebServer>>,
     perm_checker: Option<Arc<NGPermChecker>>,
     gateway: Option<Arc<NGGateway>>,
@@ -43,23 +45,37 @@ pub(super) struct ServiceState {
 }
 
 impl ServiceState {
-    pub(super) fn new(settings: Settings, original: &ByteBudget) -> NGResult<Self> {
+    pub(super) fn new(settings: Settings, memory: ProcessMemory) -> NGResult<Self> {
+        let original = memory.runtime();
         let shutdown = ShutdownProgress::new(original)?;
-        Ok(Self {
-            settings,
-            logger: Arc::new(Logger::new(Some(if cfg!(debug_assertions) {
+        let paths = settings.paths().clone();
+        let file_limits = settings.logging.file_writer;
+        let logger = Arc::new(Logger::new(
+            Some(if cfg!(debug_assertions) {
                 Level::DEBUG
             } else {
                 Level::INFO
-            }))),
+            }),
+            paths,
+            file_limits,
+            original,
+        ));
+        Ok(Self {
+            memory,
+            settings,
+            logger,
             logging: None,
             repository: None,
-            cache_provider: None,
+            run: None,
             web_server: None,
             perm_checker: None,
             gateway: None,
             shutdown_progress: Mutex::new(shutdown),
         })
+    }
+
+    pub(super) fn memory(&self) -> &ProcessMemory {
+        &self.memory
     }
 
     pub(super) fn settings(&self) -> &Settings {
@@ -89,7 +105,9 @@ impl ServiceState {
             &self.settings,
             start.cancellation.clone(),
             process.execution(),
-        )?;
+            process.tasks(),
+        )
+        .await?;
         let control = logging.controller();
         self.logging = Some(logging);
         start.check()?;
@@ -97,27 +115,57 @@ impl ServiceState {
         let database = Arc::new(
             SqliteRepository::open(
                 &self.settings.db.sqlite,
-                process.execution().allocation_budget().clone(),
-                host_build,
+                self.memory.clone(),
+                DatabaseOpen::Run(host_build),
             )
             .await?,
         );
         self.repository = Some(Arc::clone(&database));
-        start.check()?;
-        process.set_stage(StartupStage::Cache);
-        self.cache_provider = Some(NGCacheProvider::init(&self.settings).await?);
+        database
+            .recover_native_publications(self.settings.paths().root())
+            .await?;
+        let run = Arc::new(
+            InstalledRun::begin(
+                &database,
+                &self.settings.db.sqlite,
+                start.deadline,
+                process.run_id(),
+            )
+            .await?,
+        );
+        process.install_run(Arc::clone(&run))?;
+        self.run = Some(run);
         start.check()?;
         process.set_stage(StartupStage::Permissions);
         let permissions = Arc::new(NGPermChecker::default());
         self.perm_checker = Some(Arc::clone(&permissions));
         start.check()?;
         process.set_stage(StartupStage::GatewayPrepare);
+        let cpu = Arc::new(
+            CpuPool::start(
+                process.execution().handle(),
+                process.execution().allocation_budget(),
+                self.settings.general.runtime.cpu_threads,
+            )
+            .await?,
+        );
+        self.shutdown_progress
+            .get_mut()
+            .install_cpu(Arc::clone(&cpu));
         let gateway = NGGateway::prepare(
             &self.settings,
             bundles::gateway_persistence(&database),
-            process.execution().clone(),
+            start,
+            GatewayResources {
+                execution: process.execution().clone(),
+                cpu,
+                supervised: process.tasks().clone(),
+                memory: process.memory(),
+                logging: Arc::clone(&control),
+            },
         )
         .await?;
+        process.install_gateway(&gateway)?;
         self.gateway = Some(Arc::clone(&gateway));
         start.check()?;
         process.set_stage(StartupStage::GatewayStart);
@@ -158,6 +206,22 @@ impl ServiceState {
         Ok(())
     }
 
+    /// Issue concurrent challenges to each critical owner's actual work loop.
+    pub(crate) async fn check_responsive(&self, until: Instant) -> NGResult<()> {
+        let web = self
+            .web_server
+            .as_ref()
+            .ok_or(NGError::ServiceUnavailable)?;
+        let gateway = self.gateway.as_ref().ok_or(NGError::ServiceUnavailable)?;
+        let run = self.run.as_ref().ok_or(NGError::ServiceUnavailable)?;
+        tokio::try_join!(
+            web.check_responsive(until),
+            gateway.check_forwarding(until),
+            run.check_responsive(until)
+        )?;
+        Ok(())
+    }
+
     /// Every component sees the same original stop deadline, including rollback.
     pub(super) async fn drain(&self, deadline: Instant) -> NGResult<()> {
         self.shutdown_progress
@@ -168,12 +232,21 @@ impl ServiceState {
                 async {
                     match &self.web_server {
                         Some(web) => web.stop(deadline.into_std()).await,
-                        None => ng_gateway_domain::lifecycle::RetirementReport::from(Ok(())),
+                        None => RetirementReport::from(Ok(())),
                     }
                 },
                 async {
                     if let Some(gateway) = &self.gateway {
-                        gateway.stop(deadline).await?;
+                        let stopped = gateway.stop(deadline).await;
+                        if let (Some(run), Some(drain)) = (&self.run, gateway.delivery_drain()) {
+                            run.record_deliveries(drain)?;
+                        }
+                        stopped?;
+                        if let (Some(run), Some(end)) =
+                            (&self.run, gateway.forwarding_watermark().await)
+                        {
+                            run.seal(end, deadline.into_std()).await?;
+                        }
                     }
                     Ok(())
                 },
@@ -184,6 +257,7 @@ impl ServiceState {
                     Ok(())
                 },
                 LoggingDrain {
+                    file: self.logger.retire(),
                     close_ingress: || {
                         if let Some(logging) = &self.logging {
                             logging.close_ingress();
@@ -215,58 +289,18 @@ impl ServiceState {
 
 /// Prepare the configured directory and create the owned runtime layout.
 pub(super) fn prepare_runtime(settings: &Settings) -> NGResult<()> {
-    apply_runtime_dir(&settings.general.runtime_dir)?;
-    ensure_runtime_directories()
-}
-
-/// Apply the configured runtime directory by switching the process working directory.
-///
-/// # Why this exists
-/// The gateway intentionally uses relative paths (`./data`, `./drivers`, `./plugins`, `./certs`...)
-/// to keep distributions simple and portable. By setting the process working directory at startup,
-/// we can relocate the whole runtime tree without rewriting many path fields.
-fn apply_runtime_dir(runtime_dir: &str) -> NGResult<()> {
-    let dir = runtime_dir.trim();
-    if dir.is_empty() || dir == "." {
-        return Ok(());
-    }
-
-    fs::create_dir_all(dir)
-        .map_err(|e| NGError::from(format!("Failed to create runtime_dir {}: {}", dir, e)))?;
-
-    env::set_current_dir(dir).map_err(|e| {
-        NGError::from(format!(
-            "Failed to set current_dir to runtime_dir {}: {}",
-            dir, e
-        ))
-    })?;
-
-    Ok(())
-}
-
-/// Ensure required runtime directories exist
-///
-/// This function creates essential directories used by the gateway at runtime,
-/// including data storage and driver/plugin locations for both builtin and custom artifacts.
-/// It is safe to call multiple times and will not fail if directories already exist.
-fn ensure_runtime_directories() -> NGResult<()> {
-    // Compose directory list
+    let root = settings.paths();
     let dirs = [
-        // Logs directory (used by tracing file appenders).
-        Path::new(LOG_DIR).to_path_buf(),
-        // SQLite data directory is always a relative path under the runtime root.
-        // `runtime_dir` is applied by `apply_runtime_dir()` before we reach here.
-        Path::new(DATA_DIR).to_path_buf(),
-        Path::new(CERT_DIR).to_path_buf(),
-        Path::new(PKI_DIR).to_path_buf(),
-        Path::new(PKI_DIR).join("own"),
-        Path::new(PKI_DIR).join("private"),
-        Path::new(DRIVER_DIR).to_path_buf(),
-        Path::new(PLUGIN_DIR).to_path_buf(),
-        Path::new(DRIVER_DIR).join(BUILTIN_DIR),
-        Path::new(DRIVER_DIR).join(CUSTOM_DIR),
-        Path::new(PLUGIN_DIR).join(BUILTIN_DIR),
-        Path::new(PLUGIN_DIR).join(CUSTOM_DIR),
+        root.resolve(LOG_DIR),
+        root.resolve(DATA_DIR),
+        root.resolve(CERT_DIR),
+        root.resolve(PKI_DIR),
+        root.resolve(PKI_DIR).join("own"),
+        root.resolve(PKI_DIR).join("private"),
+        root.resolve(DRIVER_DIR).join(BUILTIN_DIR),
+        root.resolve(DRIVER_DIR).join(CUSTOM_DIR),
+        root.resolve(PLUGIN_DIR).join(BUILTIN_DIR),
+        root.resolve(PLUGIN_DIR).join(CUSTOM_DIR),
     ];
 
     for dir in dirs {

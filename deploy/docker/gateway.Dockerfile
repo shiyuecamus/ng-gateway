@@ -82,6 +82,7 @@ RUN apt-get update && \
       protobuf-compiler \
       clang \
       libclang-dev \
+      libpcap0.8-dev \
       libsasl2-dev \
       # OpenSSL is built vendored via openssl-sys (ssl-vendored).
       # Keep perl available (commonly required by OpenSSL source build toolchain).
@@ -170,12 +171,15 @@ RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
 
 # Build the SDK reference independently so only its two modules enter its release cohort.
 FROM build-base AS sdk-reference-builder
+ARG TARGETARCH
 WORKDIR /app
 COPY . .
 COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
 ENV RUSTFLAGS="-C strip=symbols"
+# Keep Cargo intermediates out of the image layer and reuse them for this architecture.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,id=ng-gateway-sdk-reference-${TARGETARCH},target=/app/target,sharing=locked \
     cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist && \
     cargo xtask verify-ui --dir ng-gateway-web/ui-dist && \
     cargo xtask build --sdk-reference --profile release --without-ui --no-deploy \
@@ -189,7 +193,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM ${BASE_IMAGE} AS sdk-reference
 LABEL org.opencontainers.image.title="NG Gateway SDK reference host" \
-      org.opencontainers.image.version="0.2.0"
+      org.opencontainers.image.version="0.3.0"
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates util-linux && \
     rm -rf /var/lib/apt/lists/*
@@ -225,6 +229,7 @@ RUN apt-get update && \
       curl \
       telnet \
       util-linux \
+      libpcap0.8 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -257,7 +262,7 @@ EXPOSE 5679
 
 # Health check (optional - adjust endpoint as needed)
 # HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-#   CMD curl -f http://localhost:8878/health || exit 1
+#   CMD curl -f http://localhost:8878/health/ready || exit 1
 
 # Set the entrypoint for the container
 CMD ["./ng-gateway-bin"]

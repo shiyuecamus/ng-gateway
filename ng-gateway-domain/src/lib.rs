@@ -1,5 +1,5 @@
+use uuid::Uuid;
 pub mod authentication;
-pub mod cache;
 pub mod core;
 pub mod domain;
 pub mod enums;
@@ -13,83 +13,36 @@ pub mod settings;
 pub mod web;
 
 use crate::{
-    cache::NGBaseCache,
     domain::{
         action::{NewAction, UpdateAction},
         app::{ChangeAppStatus, NewApp, UpdateApp},
         app_sub::{AppSubUpdate, NewAppSub},
-        channel::{ChangeChannelStatus, NewChannel, UpdateChannel},
+        channel::{ChangeChannelStatus, ChannelCreation, UpdateChannel},
         device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
         import::ImportedDevicePoints,
+        native_artifact::{DriverProbeInfo, NorthwardProbeInfo},
         point::{NewPoint, UpdatePoint},
+        resource_alarm::{AppAlarmClock, QuotaAlarmHealth, QuotaAlarmResource},
         resource_quota::{
             northward_app_queue::AppQueueQuotaChangeRequest,
             web_template_transport::WebTemplateQuotaSource, web_tls::WebTlsQuotaSource,
             web_ui_preparation::WebUiQuotaSource, websocket_admission::WebSocketQuotaSource,
+            ExtensionStoreQuotaSnapshot,
         },
     },
-    error::{init::InitContextError, rbac::RBACError, storage::CacheError, NGResult},
+    error::{rbac::RBACError, NGResult},
+    lifecycle::RetirementReport,
     ports::runtime_quotas::QuotaPublicationGrant,
-    rbac::PermRule,
+    rbac::{AuthorizationContext, PermRule},
+    settings::ExtensionStoreSettings,
     web::input::RequestInput,
 };
 use async_trait::async_trait;
 use http::Method;
 use ng_gateway_sdk::supervision::state::ConnectionState;
-use settings::Settings;
-use std::{
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{io::Result as StdResult, path::Path, sync::Arc, time::Instant};
 
 pub const DEFAULT_ROOT_TREE_ID: i32 = 0;
-
-/// Cache provider interface for distributed caching functionality.
-///
-/// Manages caching operations across the platform, supporting different
-/// cache value types and implementations.
-#[async_trait]
-pub trait CacheProvider: Send + Sync + 'static {
-    /// Initializes the cache provider with the provided configuration.
-    ///
-    /// # Arguments
-    /// * `settings` - The platform configuration settings
-    ///
-    /// # Returns
-    /// An Arc-wrapped instance of the cache provider
-    async fn init(settings: &Settings) -> NGResult<Arc<Self>, InitContextError>
-    where
-        Self: Sized;
-
-    /// Create a cache instance for a specific value type.
-    ///
-    /// # Arguments
-    /// * `cache_name` - The name of the cache
-    /// * `max_capacity` - The maximum capacity of the cache
-    /// * `ttl` - The time to live of the cache
-    fn create_cache<V>(
-        &mut self,
-        cache_name: &str,
-        max_capacity: Option<u64>,
-        ttl: Option<Duration>,
-    ) -> NGResult<(), CacheError>
-    where
-        Self: Sized,
-        V: Clone + Send + Sync + 'static;
-
-    /// Retrieves a cache instance for a specific value type.
-    ///
-    /// # Returns
-    /// A type-specific cache implementation wrapped in Arc
-    fn get_cache<V>(
-        &self,
-        cache_name: &str,
-    ) -> NGResult<Arc<dyn NGBaseCache<Value = V> + Send + Sync>, CacheError>
-    where
-        Self: Sized,
-        V: Clone + Send + Sync + 'static;
-}
 
 /// Lifecycle owner for HTTP services, retained before asynchronous activation.
 #[async_trait]
@@ -118,7 +71,7 @@ pub trait WebServer: Send + Sync + 'static {
     }
 
     /// Drain real work under the application's absolute deadline and confirm database users.
-    async fn stop(&self, deadline: Instant) -> lifecycle::RetirementReport;
+    async fn stop(&self, deadline: Instant) -> RetirementReport;
 }
 
 /// Permission checker for validating access rights to API endpoints
@@ -158,7 +111,7 @@ pub trait PermChecker: Send + Sync + 'static {
         &self,
         method: &str,
         path: &str,
-        context: rbac::AuthorizationContext,
+        context: AuthorizationContext,
     ) -> NGResult<bool, RBACError>;
 }
 
@@ -178,8 +131,8 @@ pub trait SouthwardManager: Send + Sync + 'static {
     fn visit_channel_runtime_driver_type(
         &self,
         channel_id: i32,
-        visitor: &mut dyn FnMut(&str) -> std::io::Result<()>,
-    ) -> std::io::Result<bool>;
+        visitor: &mut dyn FnMut(&str) -> StdResult<()>,
+    ) -> StdResult<bool>;
 }
 
 /// Trait for accessing northward app connection states and capabilities.
@@ -199,34 +152,31 @@ pub trait NorthwardManager: Send + Sync + 'static {
     fn get_app_connection_state(&self, app_id: i32) -> Option<Arc<ConnectionState>>;
 
     /// Sample the one original extension-store owner shared by northward clients.
-    fn extension_store_quota(
-        &self,
-    ) -> NGResult<domain::resource_quota::ExtensionStoreQuotaSnapshot>;
+    fn extension_store_quota(&self) -> NGResult<ExtensionStoreQuotaSnapshot>;
 
     /// Read the selected alarm monitor state without a mailbox slot or SQLite query.
-    fn quota_alarm_health(
-        &self,
-        resource: domain::resource_alarm::QuotaAlarmResource,
-    ) -> domain::resource_alarm::QuotaAlarmHealth;
+    fn quota_alarm_health(&self, resource: QuotaAlarmResource) -> QuotaAlarmHealth;
 
     /// Compare persisted app observations with the exact running alarm sampler.
-    fn app_quota_alarm_clock(&self) -> Option<domain::resource_alarm::AppAlarmClock>;
+    fn app_quota_alarm_clock(&self) -> Option<AppAlarmClock>;
 
     /// Publish a durably committed policy against the exact prior owner and revision.
     /// Authorization and durable settings commit belong to the settings coordinator.
     fn publish_extension_store_quota(
         &self,
-        expected_owner: uuid::Uuid,
+        expected_owner: Uuid,
         expected_revision: u64,
-        policy: settings::ExtensionStoreSettings,
+        policy: ExtensionStoreSettings,
     ) -> NGResult<u64>;
 }
 
 #[async_trait::async_trait]
 pub trait ChannelRuntimeCmd: Send + Sync + 'static {
     /// Create a new channel in the gateway
-    async fn create_channel(&self, channel: RequestInput<NewChannel>)
-        -> RequestInput<NGResult<()>>;
+    async fn create_channel(
+        &self,
+        channel: RequestInput<ChannelCreation>,
+    ) -> RequestInput<NGResult<()>>;
 
     /// Update an existing channel in the gateway
     async fn update_channel(
@@ -316,10 +266,7 @@ pub trait ActionRuntimeCmd: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait DriverRuntimeCmd: Send + Sync + 'static {
     /// Inspect an uploaded image under the process native image budget.
-    async fn probe_driver(
-        &self,
-        file_path: &Path,
-    ) -> NGResult<domain::native_artifact::DriverProbeInfo>;
+    async fn probe_driver(&self, file_path: &Path) -> NGResult<DriverProbeInfo>;
 
     /// Load the immutable artifact recorded in the database, after durable file publication.
     async fn install_driver(&self, driver_id: RequestInput<i32>) -> RequestInput<NGResult<()>>;
@@ -331,10 +278,7 @@ pub trait DriverRuntimeCmd: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait PluginRuntimeCmd: Send + Sync + 'static {
     /// Inspect an uploaded northward image without an unbudgeted dlopen path.
-    async fn probe_plugin(
-        &self,
-        file_path: &Path,
-    ) -> NGResult<domain::native_artifact::NorthwardProbeInfo>;
+    async fn probe_plugin(&self, file_path: &Path) -> NGResult<NorthwardProbeInfo>;
     /// Install a new northward plugin from uploaded file path (already stored in controlled dir)
     async fn install_plugin(&self, plugin_id: i32, file_path: &Path) -> NGResult<()>;
 

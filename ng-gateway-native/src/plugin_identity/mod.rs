@@ -1,5 +1,6 @@
 //! SDK build-provenance validation for a trusted resident native image.
 
+mod log_retirement;
 pub mod resident;
 
 use ng_gateway_domain::enums::common::SourceType;
@@ -75,9 +76,18 @@ impl PluginBuildIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_domain::domain::native_artifact::{NativeImageError, NativeImageLimits};
+    use crate::plugin_identity::resident::NativeImageRegistry;
+    use ng_gateway_domain::{
+        domain::native_artifact::{NativeImageError, NativeImageLimits},
+        lifecycle::installation::RuntimePaths,
+    };
     use ng_gateway_test_support::native_budget;
-    use std::{fs, process::Command};
+    use std::{
+        env::{self, consts},
+        error::Error as StdError,
+        fs,
+        process::Command,
+    };
 
     fn host_identity() -> PluginBuildIdentity {
         PluginBuildIdentity {
@@ -128,19 +138,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn old_native_exports_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    async fn old_native_exports_rejected() -> Result<(), Box<dyn StdError>> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("old_driver.rs");
         fs::write(
             &source,
-            "#[no_mangle] pub extern \"C\" fn ng_driver_api_version() -> u32 { std::process::abort() }\n#[no_mangle] pub extern \"C\" fn ng_driver_sdk_version() -> *const std::ffi::c_char { std::process::abort() }\n",
+            "#[no_mangle] pub extern \"C\" fn ng_gateway_plugin_v1(_: u16, _: u32) -> *const std::ffi::c_void { std::process::abort() }\n#[no_mangle] pub extern \"C\" fn ng_driver_api_version() -> u32 { std::process::abort() }\n#[no_mangle] pub extern \"C\" fn ng_driver_sdk_version() -> *const std::ffi::c_char { std::process::abort() }\n",
         )?;
         let image = directory.path().join(format!(
             "{}old_driver{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
+            consts::DLL_PREFIX,
+            consts::DLL_SUFFIX
         ));
-        let compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let compiler = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
         let compiled = Command::new(compiler)
             .args(["--crate-type=cdylib", "--edition=2021"])
             .arg(&source)
@@ -152,7 +162,7 @@ mod tests {
             "isolated old driver failed to compile: {}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let images = resident::NativeImageRegistry::process(
+        let images = NativeImageRegistry::process(
             NativeImageLimits {
                 max_images: 1,
                 max_total_bytes: 32 * 1024 * 1024,
@@ -160,12 +170,13 @@ mod tests {
                 max_concurrent_loads: 1,
             },
             &native_budget::original(),
-            tokio::runtime::Handle::current().metrics().num_workers(),
+            Default::default(),
+            &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;
         assert!(matches!(
             images.with_image(&image, None, |_| Ok(())).await,
             Err(NativeImageError::Identity(message))
-                if message.contains("Missing native export ng_gateway_plugin_v1")
+                if message.contains("Missing native export ng_gateway_plugin_v2")
         ));
         Ok(())
     }

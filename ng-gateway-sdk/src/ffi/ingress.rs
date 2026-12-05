@@ -22,6 +22,7 @@ use crate::{
 use bytes::Bytes;
 use std::{
     ffi::c_void,
+    io::ErrorKind as StdErrorKind,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
@@ -193,7 +194,7 @@ impl NativeNorthwardIngress {
 
     fn encode(&self, event: &NorthwardEvent) -> NorthwardResult<(Bytes, u64)> {
         let bytes = wire::json(&self.original, event).map_err(|error| match error.kind() {
-            std::io::ErrorKind::OutOfMemory => transport_error(NG_STATUS_RESOURCE_LIMIT),
+            StdErrorKind::OutOfMemory => transport_error(NG_STATUS_RESOURCE_LIMIT),
             _ => NorthwardError::SerializationError {
                 reason: error.to_string(),
             },

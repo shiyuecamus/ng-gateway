@@ -2,6 +2,7 @@
 
 use super::{super::SettingsRead, audit_permission, configure_permission, LiveQuota};
 use crate::{
+    api::boot::system,
     ingress::{RequestArrival, RequestJson},
     middleware::RequestContext,
     response::{error::WebError, WebResponse, WebResult},
@@ -27,13 +28,14 @@ use ng_gateway_domain::{
     web::input::RequestInput,
 };
 use uuid::Uuid;
+use web::{Data, Path};
 
 /// Apply one stable request through the original bounded HTTP task owner.
 pub(in crate::api::boot::system) async fn change<P: LiveQuota>(
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
-    settings: web::Data<SettingsRead>,
+    state: Data<ManagementServices>,
+    settings: Data<SettingsRead>,
     input: RequestJson<QuotaChangeRequest<P>>,
 ) -> RequestInput<WebResult<WebResponse<QuotaChangeReceipt<P>>>> {
     let input = input.into_inner();
@@ -52,9 +54,9 @@ pub(in crate::api::boot::system) async fn change<P: LiveQuota>(
 
 /// Read a durable receipt without requesting a runtime effect.
 pub(in crate::api::boot::system) async fn status<P: QuotaIntentFamily>(
-    path: web::Path<Uuid>,
+    path: Path<Uuid>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<QuotaChangeReceipt<P>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let operation = state
@@ -80,9 +82,9 @@ pub(in crate::api::boot::system) async fn status<P: QuotaIntentFamily>(
 
 /// Recover the current caller's operation identity after a lost HTTP acknowledgement.
 pub(in crate::api::boot::system) async fn find_by_request<P: QuotaIntentFamily>(
-    path: web::Path<Uuid>,
+    path: Path<Uuid>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<WebResponse<Option<QuotaChangeReceipt<P>>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let operation = state
@@ -135,7 +137,7 @@ async fn apply<P: LiveQuota>(
     }
     // An unrelated settings patch shares this writer and cannot replace the file
     // between our initial read, journal, replacement and runtime readback.
-    let _settings_guard = super::super::SYSTEM_SETTINGS_PATCH_LOCK
+    let _settings_guard = system::SYSTEM_SETTINGS_PATCH_LOCK
         .try_lock()
         .map_err(|_| WebError::TooManyRequests)?;
     let authority = state.authentication.as_ref();

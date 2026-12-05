@@ -3,12 +3,19 @@ use super::{
     fixture::{Fixture, TestResult},
     *,
 };
+use crate::{
+    control_authority::{self, event_baseline},
+    control_operation,
+};
 use ng_gateway_runtime::admission::ByteBudget;
 use sea_orm::ConnectionTrait;
-use std::{io, mem::discriminant};
+use std::{
+    io::{Error as IoError, Result as StdResult},
+    mem::discriminant,
+};
 
 /// Construct one test data owner in its actual original domain.
-fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -31,13 +38,13 @@ async fn events_match_original_fields_json_and_native_error_order() -> TestResul
         let receipt = receiving(&original)?;
         let row = fixture
             .db
-            .query_one_raw(crate::control_operation::statement(
+            .query_one_raw(control_operation::statement(
                 "SELECT * FROM control_authority_event",
                 vec![],
             ))
             .await?
             .ok_or("event")?;
-        let expected = super::super::event_baseline::event(row);
+        let expected = event_baseline::event(row);
         let actual =
             ControlAuthorityRepository::read_events(&fixture.db, Fixture::id()?, &receipt).await;
         match (expected, actual) {
@@ -51,7 +58,7 @@ async fn events_match_original_fields_json_and_native_error_order() -> TestResul
             }
             _ => {
                 return Err(
-                    io::Error::other("event receiving differs from native initializer").into(),
+                    IoError::other("event receiving differs from native initializer").into(),
                 )
             }
         }
@@ -105,23 +112,23 @@ async fn creator_match_keeps_original_short_circuit_and_borrowed_text_errors() -
         let sql = format!("SELECT {expression} AS principal");
         let row = fixture
             .db
-            .query_one_raw(crate::control_operation::statement(&sql, vec![]))
+            .query_one_raw(control_operation::statement(&sql, vec![]))
             .await?
             .ok_or("creator")?;
-        assert!(!super::super::same_creation_intent(
+        assert!(!control_authority::same_creation_intent(
             "a", "b", &row, "engineer", &receipt
         )?);
         let expected = (|| -> Result<bool, ControlError> {
             Ok(row.try_get::<String>("", "principal")? == "engineer")
         })();
-        let actual = super::super::same_creation_intent("a", "a", &row, "engineer", &receipt);
+        let actual = control_authority::same_creation_intent("a", "a", &row, "engineer", &receipt);
         match (expected, actual) {
             (Ok(a), Ok(b)) => assert_eq!(a, b),
             (Err(a), Err(b)) => {
                 assert_eq!(discriminant(&a), discriminant(&b));
                 assert_eq!(a.to_string(), b.to_string());
             }
-            _ => return Err(io::Error::other("creator comparison differs").into()),
+            _ => return Err(IoError::other("creator comparison differs").into()),
         }
     }
     fixture.close().await?;

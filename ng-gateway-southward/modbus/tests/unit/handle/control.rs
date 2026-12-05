@@ -3,16 +3,21 @@ use super::ModbusHandle;
 use super::NorthwardReadResult;
 use crate::{
     connection::Connection,
+    control,
+    planner::{Function, Input},
     types::{ModbusChannel, ModbusDevice},
     write::{Data, Write},
 };
+use control_context::{Input as ControlContextInput, JournalProbe};
+use futures::task::AtomicWaker;
 use ng_gateway_models::control::{binding::ControlBinding, phase::ControlSendPhase};
 #[cfg(unix)]
 use ng_gateway_sdk::southward::transport::{
     noop::NoopSouthwardTransportMeter, stream::MeteredStream,
 };
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::ControlOutcome,
     error::DriverError,
     ingress::IngressGeneration,
@@ -21,23 +26,36 @@ use ng_gateway_sdk::{
         types::{CollectionType, ReportType, Status},
     },
 };
+#[cfg(unix)]
+use serde_json::Value;
+#[cfg(unix)]
+use std::{env, process::Stdio};
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, Result as StdResult},
+    iter,
     pin::Pin,
+    slice,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    task, time,
 };
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 use tokio_modbus::slave::Slave;
 #[cfg(unix)]
-use tokio_serial::{ClearBuffer, SerialPort, SerialPortBuilderExt, SerialStream};
+use tokio_serial::{ClearBuffer, SerialPort, SerialPortBuilderExt, SerialStream, StopBits};
+use tokio_util::sync::CancellationToken;
 
 use ng_gateway_test_support::control_context;
 
@@ -46,7 +64,7 @@ struct Probe {
     bytes: Mutex<Vec<u8>>,
     resume: AtomicBool,
     dropped: AtomicBool,
-    waker: futures::task::AtomicWaker,
+    waker: AtomicWaker,
 }
 
 #[derive(Debug)]
@@ -62,7 +80,7 @@ impl AsyncRead for StalledTransport {
         self: Pin<&mut Self>,
         _: &mut Context<'_>,
         _: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Poll::Pending
     }
 }
@@ -71,7 +89,7 @@ impl AsyncWrite for StalledTransport {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         let mut sent = self.0.bytes.lock().expect("test transport lock");
         if sent.is_empty() && !bytes.is_empty() {
             sent.push(bytes[0]);
@@ -84,10 +102,10 @@ impl AsyncWrite for StalledTransport {
         self.0.waker.register(cx.waker());
         Poll::Pending
     }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
         Poll::Ready(Ok(()))
     }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -110,7 +128,7 @@ fn fixture() -> Result<(ModbusHandle, ModbusDevice, Arc<Probe>), Box<dyn Error>>
     let probe = Arc::new(Probe::default());
     handle.attach(Arc::new(Connection::tcp(
         StalledTransport(Arc::clone(&probe)),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         32,
         32 * 1024 * 1024,
         None,
@@ -136,7 +154,7 @@ fn write_plan() -> Write {
 fn binding() -> Result<ControlBinding, Box<dyn Error>> {
     Ok(ControlBinding {
         authority_id: control_context::authority_id(),
-        footprints: crate::control::footprints(1, &[write_plan()])?,
+        footprints: control::footprints(1, &[write_plan()])?,
         requires_termination: false,
         requires_release: false,
     })
@@ -144,7 +162,7 @@ fn binding() -> Result<ControlBinding, Box<dyn Error>> {
 
 #[cfg(unix)]
 async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<dyn Error>> {
-    let budget = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024)?;
+    let budget = ByteBudget::try_new(64 * 1024)?;
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
@@ -153,9 +171,9 @@ async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<d
             },
             attempt,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::new(std::iter::empty(), budget)?,
-        std::time::Instant::now() + Duration::from_secs(2),
-        tokio_util::sync::CancellationToken::new(),
+        CollectionPlan::new(iter::empty(), budget)?,
+        Instant::now() + Duration::from_secs(2),
+        CancellationToken::new(),
     )?;
     let owner = handle.connection()?;
     let mut lease = owner
@@ -165,8 +183,8 @@ async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<d
         .read(
             &mut lease,
             &owner,
-            crate::planner::Input {
-                function: crate::planner::Function::HoldingRegisters,
+            Input {
+                function: Function::HoldingRegisters,
                 address: 0,
                 quantity: 1,
             },
@@ -190,23 +208,23 @@ async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<d
 #[ignore = "requires the digest-qualified libmodbus peer and an owned PTY pair"]
 async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result<(), Box<dyn Error>>
 {
-    let executable = std::env::var("NG_MODBUS_REFERENCE_PEER")?;
-    let mut peer = tokio::process::Command::new("python3")
+    let executable = env::var("NG_MODBUS_REFERENCE_PEER")?;
+    let mut peer = Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/rtu_bridge.py"
         ))
         .arg(executable)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
     let mut lines = BufReader::new(peer.stdout.take().ok_or("missing native peer output")?).lines();
-    let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+    let ready = time::timeout(Duration::from_secs(5), lines.next_line())
         .await??
         .ok_or("native RTU peer did not open the PTY")?;
-    let ready: serde_json::Value = serde_json::from_str(&ready)?;
+    let ready: Value = serde_json::from_str(&ready)?;
     assert_eq!(ready["mode"], "rtu");
     assert_eq!(ready["library"], "3.2.0");
     let path = ready["serial"]
@@ -215,7 +233,7 @@ async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result
     // Darwin PTYs have no baud-rate ioctl. The production connector still requires a real rate.
     let baud = if cfg!(target_os = "macos") { 0 } else { 9600 };
     let transport = tokio_serial::new(path, baud)
-        .stop_bits(tokio_serial::StopBits::Two)
+        .stop_bits(StopBits::Two)
         .open_native_async()?;
     transport.clear(ClearBuffer::All)?;
     if cfg!(target_os = "macos") {
@@ -230,7 +248,7 @@ async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result
     let gap = Duration::from_micros(4011);
     let owner = Arc::new(Connection::rtu(
         MeteredStream::new(transport, Arc::new(NoopSouthwardTransportMeter)),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         32,
         32 * 1024 * 1024,
         None,
@@ -239,7 +257,7 @@ async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result
     handle.attach(Arc::clone(&owner));
     assert_eq!(read_rtu_word(&handle, 1).await?, 0);
     let grant =
-        control_context::Input::new()?.context(&device, binding()?, Duration::from_secs(2), None);
+        ControlContextInput::new()?.context(&device, binding()?, Duration::from_secs(2), None);
     let (written, readback) = tokio::join!(
         biased;
         handle.dispatch_writes(Slave(1), vec![write_plan()], grant, ControlSendPhase::Action),
@@ -255,10 +273,10 @@ async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result
     owner.close().await;
     assert!(!owner.available().await);
 
-    let (requests, retired) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (requests, retired) = time::timeout(Duration::from_secs(5), async {
         let mut requests = Vec::new();
         while let Some(line) = lines.next_line().await? {
-            let value: serde_json::Value = serde_json::from_str(&line)?;
+            let value: Value = serde_json::from_str(&line)?;
             if value["active"] == 0 {
                 return Ok::<_, Box<dyn Error>>((requests, value));
             }
@@ -295,7 +313,7 @@ async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result
             .checked_sub(first)
             .is_some_and(|observed| Duration::from_nanos(observed) >= gap));
     }
-    assert!(tokio::time::timeout(Duration::from_secs(5), peer.wait())
+    assert!(time::timeout(Duration::from_secs(5), peer.wait())
         .await??
         .success());
     eprintln!(
@@ -314,25 +332,21 @@ async fn timed_out_rtu_write_is_indeterminate_after_exactly_one_wire_request(
     let (handle, device, _) = fixture()?;
     let owner = Arc::new(Connection::rtu(
         MeteredStream::new(transport, Arc::new(NoopSouthwardTransportMeter)),
-        tokio_util::sync::CancellationToken::new(),
+        CancellationToken::new(),
         32,
         32 * 1024 * 1024,
         None,
         Duration::from_micros(4011),
     ));
     handle.attach(Arc::clone(&owner));
-    let grant = control_context::Input::new()?.context(
-        &device,
-        binding()?,
-        Duration::from_millis(250),
-        None,
-    );
+    let grant =
+        ControlContextInput::new()?.context(&device, binding()?, Duration::from_millis(250), None);
     let read_request = async {
         let mut frame = [0u8; 8];
         peer.read_exact(&mut frame).await?;
-        Ok::<_, io::Error>(frame)
+        Ok::<_, IoError>(frame)
     };
-    let (outcome, frame) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (outcome, frame) = time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             handle.dispatch_writes(
                 Slave(1),
@@ -351,12 +365,8 @@ async fn timed_out_rtu_write_is_indeterminate_after_exactly_one_wire_request(
             if evidence["acceptedRequests"] == 0 && evidence["indeterminateRequests"] == 1
     ));
     assert!(owner.cancellation().is_cancelled() && !owner.available().await);
-    let later = control_context::Input::new()?.context(
-        &device,
-        binding()?,
-        Duration::from_millis(250),
-        None,
-    );
+    let later =
+        ControlContextInput::new()?.context(&device, binding()?, Duration::from_millis(250), None);
     assert!(matches!(
         handle
             .dispatch_writes(
@@ -369,7 +379,7 @@ async fn timed_out_rtu_write_is_indeterminate_after_exactly_one_wire_request(
         Err(DriverError::ServiceUnavailable)
     ));
     assert!(!matches!(
-        tokio::time::timeout(Duration::from_millis(100), peer.read(&mut [0; 1])).await,
+        time::timeout(Duration::from_millis(100), peer.read(&mut [0; 1])).await,
         Ok(Ok(count)) if count > 0
     ));
     Ok(())
@@ -378,8 +388,8 @@ async fn timed_out_rtu_write_is_indeterminate_after_exactly_one_wire_request(
 #[tokio::test]
 async fn write_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
     let (handle, device, probe) = fixture()?;
-    let journal = Arc::new(control_context::JournalProbe::default());
-    let context = control_context::Input::new()
+    let journal = Arc::new(JournalProbe::default());
+    let context = ControlContextInput::new()
         .expect("standalone original control input")
         .context(
             &device,
@@ -407,7 +417,7 @@ async fn write_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
     assert!(!handle.connection()?.available().await);
     probe.resume.store(true, Ordering::Release);
     probe.waker.wake();
-    let context = control_context::Input::new()
+    let context = ControlContextInput::new()
         .expect("standalone original control input")
         .context(&device, binding()?, Duration::from_secs(1), None);
     assert!(matches!(
@@ -432,8 +442,8 @@ async fn write_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn validates_batch_before_dispatch() -> Result<(), Box<dyn Error>> {
     let (handle, device, probe) = fixture()?;
-    let journal = Arc::new(control_context::JournalProbe::default());
-    let context = control_context::Input::new()
+    let journal = Arc::new(JournalProbe::default());
+    let context = ControlContextInput::new()
         .expect("standalone original control input")
         .context(
             &device,
@@ -466,15 +476,15 @@ async fn accepted_prefix_survives_rejection_or_transport_loss_without_sending_th
 ) -> Result<(), Box<dyn Error>> {
     for reject in [true, false] {
         let (handle, device, _) = fixture()?;
-        let (transport, mut peer) = tokio::io::duplex(1024);
+        let (transport, mut peer) = tokio_io::duplex(1024);
         handle.attach(Arc::new(Connection::tcp(
             transport,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
             32,
             32 * 1024 * 1024,
             None,
         )));
-        let context = control_context::Input::new()
+        let context = ControlContextInput::new()
             .expect("standalone original control input")
             .context(&device, binding()?, Duration::from_millis(150), None);
         let server = async {
@@ -486,7 +496,7 @@ async fn accepted_prefix_survives_rejection_or_transport_loss_without_sending_th
                 let response = [request[0], request[1], 0, 0, 0, 3, 1, 0x86, 2];
                 peer.write_all(&response).await?;
             }
-            Ok::<_, io::Error>(peer)
+            Ok::<_, IoError>(peer)
         };
         let (outcome, peer) = tokio::join!(
             handle.dispatch_writes(
@@ -512,7 +522,7 @@ async fn accepted_prefix_survives_rejection_or_transport_loss_without_sending_th
         if reject {
             assert!(handle.connection()?.available().await);
             assert!(
-                tokio::time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
+                time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
                     .await
                     .is_err()
             );
@@ -535,17 +545,16 @@ async fn read_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
             },
             attempt: 1,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::new(std::iter::empty(), {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::new(iter::empty(), {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         })?,
-        std::time::Instant::now() + Duration::from_millis(20),
-        tokio_util::sync::CancellationToken::new(),
+        Instant::now() + Duration::from_millis(20),
+        CancellationToken::new(),
     )?;
     let connection = handle.connection()?;
     let mut lease = connection
@@ -555,8 +564,8 @@ async fn read_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
         .read(
             &mut lease,
             &connection,
-            crate::planner::Input {
-                function: crate::planner::Function::HoldingRegisters,
+            Input {
+                function: Function::HoldingRegisters,
                 address: 0,
                 quantity: 1,
             },
@@ -572,7 +581,7 @@ async fn read_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
     assert_eq!(transmitted, 1);
     probe.resume.store(true, Ordering::Release);
     probe.waker.wake();
-    tokio::task::yield_now().await;
+    task::yield_now().await;
     assert_eq!(probe.bytes.lock().map_err(|_| "probe poisoned")?.len(), 1);
     Ok(())
 }
@@ -581,10 +590,10 @@ async fn read_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
 async fn mismatched_echo_is_indeterminate() -> Result<(), Box<dyn Error>> {
     for mode in 0..3 {
         let (handle, device, _) = fixture()?;
-        let (transport, mut peer) = tokio::io::duplex(1024);
+        let (transport, mut peer) = tokio_io::duplex(1024);
         handle.attach(Arc::new(Connection::tcp(
             transport,
-            tokio_util::sync::CancellationToken::new(),
+            CancellationToken::new(),
             32,
             32 * 1024 * 1024,
             None,
@@ -599,11 +608,11 @@ async fn mismatched_echo_is_indeterminate() -> Result<(), Box<dyn Error>> {
         };
         let binding = ControlBinding {
             authority_id: control_context::authority_id(),
-            footprints: crate::control::footprints(1, std::slice::from_ref(&plan))?,
+            footprints: control::footprints(1, slice::from_ref(&plan))?,
             requires_termination: false,
             requires_release: false,
         };
-        let context = control_context::Input::new()
+        let context = ControlContextInput::new()
             .expect("standalone original control input")
             .context(&device, binding, Duration::from_secs(1), None);
         let server = async {
@@ -625,7 +634,7 @@ async fn mismatched_echo_is_indeterminate() -> Result<(), Box<dyn Error>> {
             }
             response.extend_from_slice(&pdu[..5]);
             peer.write_all(&response).await?;
-            Ok::<_, io::Error>(peer)
+            Ok::<_, IoError>(peer)
         };
         let (result, peer) = tokio::join!(
             handle.dispatch_writes(Slave(1), vec![plan], context, ControlSendPhase::Action),

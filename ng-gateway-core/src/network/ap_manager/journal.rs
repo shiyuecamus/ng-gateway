@@ -1,13 +1,17 @@
 //! A durable fixed AP job intent precedes native control and survives unknown remote outcomes.
 
+use crate::network::platform::settings_data;
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use nix::libc;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
+    fs::{self, File, Metadata, OpenOptions},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    process,
 };
+use uuid::Uuid;
 
 /// One unit retains original and compensation job identity independently.
 #[derive(Clone, Copy, Default)]
@@ -52,9 +56,9 @@ struct FileId {
 
 impl FileId {
     /// Only regular intent files are owned; symbolic-link replacement never grants authority.
-    fn of(metadata: &fs::Metadata) -> io::Result<Self> {
+    fn of(metadata: &Metadata) -> StdResult<Self> {
         if !metadata.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         #[cfg(unix)]
         {
@@ -66,12 +70,12 @@ impl FileId {
         #[cfg(not(unix))]
         {
             let _ = metadata;
-            Err(io::ErrorKind::Unsupported.into())
+            Err(StdErrorKind::Unsupported.into())
         }
     }
 
     /// Equality compares the actual inode, not only a reusable pathname.
-    fn matches(self, metadata: &fs::Metadata) -> bool {
+    fn matches(self, metadata: &Metadata) -> bool {
         #[cfg(unix)]
         {
             metadata.is_file() && metadata.dev() == self.device && metadata.ino() == self.inode
@@ -93,7 +97,7 @@ pub(super) struct Journal {
     /// The admitted configured path cannot be regenerated from a later environment.
     path: PathBuf,
     /// This operation's copied unique identity.
-    nonce: uuid::Uuid,
+    nonce: Uuid,
     /// Set immediately after native create, before metadata/readback can fail.
     active: bool,
     /// Original native path storage remains held until every real file user retires.
@@ -102,39 +106,30 @@ pub(super) struct Journal {
 
 impl Journal {
     /// Reserve the actual path backing without creating, truncating or claiming an intent.
-    pub(super) fn reserve(original: &ByteBudget, path: &str) -> io::Result<Self> {
-        let credit = original
-            .reserve(path.len())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
-        let mut value = PathBuf::new();
-        value
-            .try_reserve_exact(path.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        if value.capacity() != path.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        value.push(path);
+    pub(super) fn reserve(original: &ByteBudget, path: &Path) -> StdResult<Self> {
+        let mut credit = ByteLease::new(original.clone());
+        let value = settings_data::path(&mut credit, path)?;
         Ok(Self {
             file: None,
             id: None,
             path: value,
-            nonce: uuid::Uuid::new_v4(),
+            nonce: Uuid::new_v4(),
             active: false,
             _credit: credit,
         })
     }
 
     /// A preexisting pending intent is not automatically retried, even after process restart.
-    pub(super) fn ensure_clear(&self) -> io::Result<()> {
+    pub(super) fn ensure_clear(&self) -> StdResult<()> {
         match fs::symlink_metadata(&self.path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == StdErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
-            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Ok(_) => Err(StdErrorKind::AlreadyExists.into()),
         }
     }
 
     /// A directory sync is part of durable publication/retirement, not a success log.
-    fn sync_parent(&self) -> io::Result<()> {
+    fn sync_parent(&self) -> StdResult<()> {
         let parent = self
             .path
             .parent()
@@ -144,7 +139,7 @@ impl Journal {
     }
 
     /// Create and sync the exclusive intent before a method future can enqueue physical work.
-    pub(super) fn begin(&mut self, state: &State) -> io::Result<()> {
+    pub(super) fn begin(&mut self, state: &State) -> StdResult<()> {
         self.ensure_clear()?;
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
@@ -155,7 +150,7 @@ impl Journal {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.path)?;
         #[cfg(not(unix))]
         let file = OpenOptions::new()
@@ -169,7 +164,7 @@ impl Journal {
             &self
                 .file
                 .as_ref()
-                .ok_or(io::ErrorKind::InvalidData)?
+                .ok_or(StdErrorKind::InvalidData)?
                 .metadata()?,
         )?);
         self.record(state)?;
@@ -177,16 +172,16 @@ impl Journal {
     }
 
     /// Journal mutations require the same native inode, even if its public path was replaced.
-    fn owned(&self) -> io::Result<()> {
-        let id = self.id.ok_or(io::ErrorKind::InvalidData)?;
+    fn owned(&self) -> StdResult<()> {
+        let id = self.id.ok_or(StdErrorKind::InvalidData)?;
         if !id.matches(&fs::symlink_metadata(&self.path)?) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(StdErrorKind::PermissionDenied.into());
         }
         Ok(())
     }
 
     /// Fixed records preserve every requested/accepted/pending job without late heap growth.
-    pub(super) fn record(&mut self, state: &State) -> io::Result<()> {
+    pub(super) fn record(&mut self, state: &State) -> StdResult<()> {
         self.owned()?;
         let mut bytes = [0u8; 256];
         bytes[..8].copy_from_slice(b"NGAPSJ01");
@@ -197,7 +192,7 @@ impl Journal {
         bytes[27] = state.pending;
         bytes[28] = state.changed;
         bytes[29] = state.decision;
-        bytes[32..36].copy_from_slice(&std::process::id().to_le_bytes());
+        bytes[32..36].copy_from_slice(&process::id().to_le_bytes());
         for (index, job) in state.jobs.iter().enumerate() {
             let offset = 40 + index * 16;
             bytes[offset..offset + 4].copy_from_slice(&job.original.to_le_bytes());
@@ -205,7 +200,7 @@ impl Journal {
             bytes[offset + 8] = job.action;
             bytes[offset + 9] = job.result;
         }
-        let file = self.file.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+        let file = self.file.as_mut().ok_or(StdErrorKind::InvalidData)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&bytes)?;
         file.set_len(bytes.len() as u64)?;
@@ -213,12 +208,12 @@ impl Journal {
     }
 
     /// Only a resolved known decision can retire this exact file and its durable directory entry.
-    pub(super) fn retire(&mut self, state: &State) -> io::Result<()> {
+    pub(super) fn retire(&mut self, state: &State) -> StdResult<()> {
         if !self.active {
             return Ok(());
         }
         if state.pending != 0 || state.decision == 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
+            return Err(StdErrorKind::WouldBlock.into());
         }
         self.record(state)?;
         self.owned()?;

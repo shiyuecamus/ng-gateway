@@ -121,7 +121,7 @@ D:\ng-gateway-factory\scripts\flash-preflight.ps1 `
 - [ ] 设备上电后 AP 热点广播 `NG-Gateway-XXXX`
 - [ ] 手机/PC 连接 AP 热点
 - [ ] 浏览器访问 `http://10.47.0.1` 可看到 Web UI
-- [ ] HTTP 健康检查: `http://10.47.0.1:8978/health` 返回 200
+- [ ] HTTP 健康检查: `http://10.47.0.1:8978/health/ready` 返回 200
 
 ### 4.2 Full QA (抽检或首批必做)
 

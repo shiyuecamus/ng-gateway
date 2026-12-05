@@ -1,10 +1,16 @@
 use super::*;
 use ng_gateway_sdk::southward::transport::noop::NoopSouthwardTransportMeter;
-use std::sync::{atomic::AtomicUsize, mpsc};
+use std::{
+    error::Error as StdError,
+    io::Error as IoError,
+    sync::{atomic::AtomicUsize, mpsc},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    runtime::Builder,
     sync::oneshot,
+    task,
     time::timeout,
 };
 
@@ -21,8 +27,8 @@ fn found() -> Lookup {
 }
 
 #[test]
-fn endpoint_domains_preserve_literals_and_bounded_dns_presentation(
-) -> Result<(), Box<dyn error::Error>> {
+fn endpoint_domains_preserve_literals_and_bounded_dns_presentation() -> Result<(), Box<dyn StdError>>
+{
     for host in [
         "127.0.0.1",
         "::1",
@@ -103,7 +109,7 @@ fn native_result_count_and_diagnostic_data_are_fixed_and_explicit() {
 
 #[tokio::test]
 async fn actual_localhost_connects_on_the_native_runtime_and_releases_its_domain(
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let baseline = original.used_bytes();
     let mut connector = connector(original.clone(), 2);
@@ -117,7 +123,7 @@ async fn actual_localhost_connects_on_the_native_runtime_and_releases_its_domain
         stream.read_exact(&mut byte).await?;
         assert_eq!(byte, [0x5a]);
         stream.write_all(&[0xa5]).await?;
-        Ok::<_, io::Error>(())
+        Ok::<_, IoError>(())
     });
     let mut stream = connector
         .connect(
@@ -140,7 +146,7 @@ async fn actual_localhost_connects_on_the_native_runtime_and_releases_its_domain
 
 #[tokio::test]
 async fn failed_first_candidate_preserves_later_success_under_the_original_deadline(
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let connector = connector(original.clone(), 1);
     let closed = TcpListener::bind("127.0.0.1:0").await?;
@@ -163,7 +169,7 @@ async fn failed_first_candidate_preserves_later_success_under_the_original_deadl
 
 #[tokio::test]
 async fn dns_deadline_and_dropped_shutdown_waiter_keep_native_work_and_data_owned(
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let baseline = original.used_bytes();
     let connector = Arc::new(connector(original.clone(), 1));
@@ -232,7 +238,7 @@ async fn dns_deadline_and_dropped_shutdown_waiter_keep_native_work_and_data_owne
 
 #[tokio::test]
 async fn cancellation_refusal_and_shutdown_are_terminal_without_faking_native_retirement(
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let connector = Arc::new(connector(original, 1));
     let (started, observed) = oneshot::channel();
@@ -277,7 +283,7 @@ async fn cancellation_refusal_and_shutdown_are_terminal_without_faking_native_re
 
 #[tokio::test]
 async fn refused_registry_or_result_admission_never_runs_the_native_factory(
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(ByteBudget::control_bytes()? + 1)?;
     let connector = connector(original, 1);
     let invoked = Arc::new(AtomicBool::new(false));
@@ -318,7 +324,7 @@ impl SouthwardTransportMeter for CountingMeter {
 
 #[tokio::test]
 async fn native_limit_is_shared_across_connectors_until_actual_completion(
-) -> Result<(), Box<dyn error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(128 * 1024)?;
     let baseline = original.used_bytes();
     let first = Arc::new(connector(original.clone(), 1));
@@ -378,9 +384,9 @@ async fn native_limit_is_shared_across_connectors_until_actual_completion(
 }
 
 #[test]
-fn queued_native_lookup_is_aborted_and_joined_without_invocation(
-) -> Result<(), Box<dyn error::Error>> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+fn queued_native_lookup_is_aborted_and_joined_without_invocation() -> Result<(), Box<dyn StdError>>
+{
+    let runtime = Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(1)
         .enable_all()
@@ -388,7 +394,7 @@ fn queued_native_lookup_is_aborted_and_joined_without_invocation(
     runtime.block_on(async {
         let (started, observed) = oneshot::channel();
         let (release, blocked) = mpsc::sync_channel(1);
-        let occupant = tokio::task::spawn_blocking(move || {
+        let occupant = task::spawn_blocking(move || {
             let _ = started.send(());
             blocked
                 .recv_timeout(Duration::from_secs(5))
@@ -438,6 +444,6 @@ fn queued_native_lookup_is_aborted_and_joined_without_invocation(
         assert!(!invoked.load(Ordering::Relaxed));
         assert_eq!(connector.limiter.available_permits(), 1);
         assert_eq!(original.used_bytes(), baseline);
-        Ok::<_, Box<dyn error::Error>>(())
+        Ok::<_, Box<dyn StdError>>(())
     })
 }

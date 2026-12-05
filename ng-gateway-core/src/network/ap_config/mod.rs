@@ -7,13 +7,18 @@
 //!
 //! All files are written to `/var/lib/ng-gateway/ap/` (or a configurable base directory).
 
+#[cfg(unix)]
+use crate::network::ap_config::transaction::Applied;
+#[cfg(all(test, unix))]
+use crate::network::platform;
+use uuid::Uuid;
 pub(super) mod current;
 mod target;
 #[cfg(unix)]
 pub(super) mod transaction;
 pub(super) mod update;
 
-use crate::network::capability::ApUsableChannel;
+use crate::network::{capability::ApUsableChannel, platform::settings_data};
 use ng_gateway_domain::{
     domain::network::{ApMode, WifiBand},
     error::{network::ApChangeFailure, NGError, NGResult},
@@ -27,7 +32,10 @@ use ng_gateway_runtime::admission::{
 use ng_gateway_runtime::allocation::Shared;
 #[cfg(all(test, unix))]
 use std::path::Path;
-use std::{io, path::PathBuf};
+use std::{
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+    path::PathBuf,
+};
 
 /// Default configuration directory for AP files.
 pub const AP_CONFIG_DIR: &str = "/var/lib/ng-gateway/ap";
@@ -168,20 +176,20 @@ struct FundedPath {
 }
 
 impl FundedPath {
-    fn new(original: &ByteBudget, directory: &str, name: Option<&str>) -> io::Result<Self> {
+    fn new(original: &ByteBudget, directory: &str, name: Option<&str>) -> StdResult<Self> {
         let capacity = directory
             .len()
             .checked_add(name.map_or(0, |name| name.len() + 1))
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let credit = original
             .reserve(capacity)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut value = PathBuf::new();
         value
             .try_reserve_exact(capacity)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if value.capacity() != capacity {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         value.push(directory);
         if let Some(name) = name {
@@ -213,19 +221,15 @@ pub struct PreparedApConfig {
     /// One unresolved mutation fences new file reads and publication attempts.
     intent: FundedPath,
     /// Transaction identity is a small copied value, never heap-shared.
-    nonce: uuid::Uuid,
+    nonce: Uuid,
     /// At most the three canonical AP daemon files can be selected.
     files: [ApFile; 3],
     /// Original authority fences every new business effect without renewing its clock.
     owner: Output,
     /// Complete original/cleanup/reload evidence is admitted before any file mutation.
     failure: ApChangeFailure,
-    /// Local native publication fault injection is absent from production targets.
-    #[cfg(test)]
-    fail_after_publish: Option<u8>,
-    /// Fault-injection control is absent from every production target.
-    #[cfg(test)]
-    cancel_after_publish: Option<(u8, crate::request_input_fixture::InputControl)>,
+    /// Optional observation after one target and its publication intent are durable.
+    after_publish: Option<Box<dyn Fn(u8) -> StdResult<()> + Send + Sync>>,
     /// Native path/syscall overlap stays admitted through every target/staging retirement.
     _native: ByteLease,
 }
@@ -243,7 +247,7 @@ impl PreparedApConfig {
             .is_same_domain(self.owner.allocation_budget())
         {
             return Err(NGError::network_admission(
-                io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         Ok(())
@@ -259,7 +263,7 @@ impl PreparedApConfig {
     }
 
     /// Render all three bodies before any destination or transaction file is created.
-    fn render(ctx: &ApRenderContext<'_>, owner: Output, config_dir: &str) -> io::Result<Self> {
+    fn render(ctx: &ApRenderContext<'_>, owner: Output, config_dir: &str) -> StdResult<Self> {
         let mut env = Buffer::new(owner.clone())?;
         let mut hostapd = Buffer::new(owner.clone())?;
         let mut dnsmasq = Buffer::new(owner.clone())?;
@@ -274,24 +278,24 @@ impl PreparedApConfig {
         owner: Output,
         config_dir: &str,
         content: [Option<Buffer>; 3],
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         owner.check_output()?;
         if content
             .iter()
             .flatten()
             .any(|value| !Output::ptr_eq(value.owner(), &owner))
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let original = owner.allocation_budget();
         let directory = FundedPath::new(original, config_dir, None)?;
         let intent = FundedPath::new(original, config_dir, Some(".ap-config.intent"))?;
-        let nonce = uuid::Uuid::new_v4();
+        let nonce = Uuid::new_v4();
         let mut encoded = [0u8; 32];
         let token = nonce.simple().encode_lower(&mut encoded);
-        let unique = |index, suffix| -> io::Result<FundedPath> {
+        let unique = |index, suffix| -> StdResult<FundedPath> {
             let mut credit = ByteLease::new(original.clone());
-            let name = crate::network::platform::settings_data::formatted(
+            let name = settings_data::formatted(
                 &mut credit,
                 format_args!(".ngg-ap-{token}-{index}.{suffix}"),
             )?;
@@ -334,8 +338,8 @@ impl PreparedApConfig {
             )
             .and_then(|value| value.checked_mul(2))
             .and_then(|value| value.checked_add(256))
-            .ok_or(io::ErrorKind::OutOfMemory)?;
-        let native = original.reserve(copies).ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        let native = original.reserve(copies).ok_or(StdErrorKind::OutOfMemory)?;
         let failure = ApChangeFailure::reserve(original)?;
         Ok(Self {
             directory,
@@ -344,10 +348,7 @@ impl PreparedApConfig {
             files,
             owner,
             failure,
-            #[cfg(test)]
-            fail_after_publish: None,
-            #[cfg(test)]
-            cancel_after_publish: None,
+            after_publish: None,
             _native: native,
         })
     }
@@ -357,8 +358,8 @@ impl PreparedApConfig {
     pub(in crate::network) fn apply<'a>(
         &'a self,
         context: &'a RequestInput<()>,
-    ) -> NGResult<transaction::Applied<'a>> {
-        transaction::Applied::begin(self, context)
+    ) -> NGResult<Applied<'a>> {
+        Applied::begin(self, context)
     }
 
     /// Existing host registration keeps the real file work alive through actual join.
@@ -367,7 +368,7 @@ impl PreparedApConfig {
         let original = context.origin().allocation_budget().clone();
         let input = Shared::try_new(&original, move || context.map(|()| self))
             .map_err(NGError::network_admission)?;
-        let completed = crate::network::platform::native_input(input, |input| {
+        let completed = platform::native_input(input, |input| {
             let context = input.context();
             let applied = input.apply(&context)?;
             if let Err(primary) = input.check_input(&context) {
@@ -382,7 +383,7 @@ impl PreparedApConfig {
 }
 
 /// Render `ap-env` — shell variables sourced by the setup service.
-fn render_ap_env(ctx: &ApRenderContext<'_>, output: &mut impl io::Write) -> io::Result<()> {
+fn render_ap_env(ctx: &ApRenderContext<'_>, output: &mut impl Write) -> StdResult<()> {
     write!(
         output,
         r#"# Auto-generated by ng-gateway — do not edit manually.
@@ -418,7 +419,7 @@ AP_DHCP_END="{dhcp_end}"
 ///
 /// Channel zero retains the explicit static first-boot fallback; runtime synchronization selects
 /// from the actual target phy before AP startup.
-fn render_hostapd_conf(ctx: &ApRenderContext<'_>, output: &mut impl io::Write) -> io::Result<()> {
+fn render_hostapd_conf(ctx: &ApRenderContext<'_>, output: &mut impl Write) -> StdResult<()> {
     let channel = if ctx.channel == 0 {
         default_channel_for_bands(&[])
     } else {
@@ -477,7 +478,7 @@ ctrl_interface_group=0
 /// the AP interface address. `bind-dynamic` (vs `bind-interfaces`) avoids
 /// conflicts with `systemd-resolved` (127.0.0.53:53) and allows the AP
 /// interface to appear after dnsmasq starts.
-fn render_dnsmasq_conf(ctx: &ApRenderContext<'_>, output: &mut impl io::Write) -> io::Result<()> {
+fn render_dnsmasq_conf(ctx: &ApRenderContext<'_>, output: &mut impl Write) -> StdResult<()> {
     write!(
         output,
         r#"# Auto-generated by ng-gateway — do not edit manually.
@@ -506,8 +507,9 @@ server=1.1.1.1
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Result as StdResult;
     fn rendered(
-        render: impl FnOnce(&ApRenderContext<'_>, &mut Vec<u8>) -> io::Result<()>,
+        render: impl FnOnce(&ApRenderContext<'_>, &mut Vec<u8>) -> StdResult<()>,
         ctx: &ApRenderContext<'_>,
     ) -> String {
         let mut bytes = Vec::new();

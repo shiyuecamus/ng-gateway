@@ -7,6 +7,7 @@ use crate::{
     ingress::IngressGeneration,
     southward::{RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint},
 };
+use tokio::time::{self, Instant as TimeInstant};
 
 use ng_gateway_models::{
     control::{binding::ControlBinding, phase::ControlSendPhase},
@@ -158,7 +159,7 @@ impl<Receiving> ControlContext<Receiving> {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(DriverError::InvalidStateError("control audit preflight cancelled".into())),
-            _ = tokio::time::sleep_until(self.deadline.into()) => Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(self.deadline.into()) => Err(DriverError::Timeout(Duration::ZERO)),
             result = self.progress.validate_completion_evidence(evidence) => result,
         }
     }
@@ -232,7 +233,7 @@ impl<Receiving> ControlContext<Receiving> {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Err(DriverError::InvalidStateError("control operation cancelled before send".into())),
-            result = tokio::time::timeout_at(tokio::time::Instant::from_std(self.deadline), self.progress.record_dispatch(phase)) => {
+            result = time::timeout_at(TimeInstant::from_std(self.deadline), self.progress.record_dispatch(phase)) => {
                 result.map_err(|_| DriverError::Timeout(Duration::ZERO))??;
             }
         }

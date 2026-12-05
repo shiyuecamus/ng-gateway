@@ -7,6 +7,7 @@ use ng_gateway_sdk::{
     },
     northward::NorthwardData,
 };
+use std::time::Instant;
 
 /// Push/subscription acceptance requires a real gateway and is rejected by this read-only harness.
 #[derive(Debug)]
@@ -37,7 +38,7 @@ impl SampleIngress for ReadBenchmarkIngress {
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
-        _: std::time::Instant,
+        _: Instant,
     ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::Unavailable)
     }
@@ -45,7 +46,7 @@ impl SampleIngress for ReadBenchmarkIngress {
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
-        _: Option<std::time::Instant>,
+        _: Option<Instant>,
         _: &mut IngressWork,
     ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::Unavailable)

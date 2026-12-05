@@ -1,3 +1,37 @@
+use crate::{
+    ingress::{
+        self,
+        decode::{self, Decode, Failure, Fixed, Scope},
+        owner::{Origin, Owner},
+        ApiJsonLimits, EngineeringRead, JsonPolicy, RequestArrival, RequestJson,
+    },
+    middleware::RequestContext,
+    response::{handler, WebResponse},
+};
+use ::actix_web::{
+    dev::{ServiceRequest, ServiceResponse},
+    middleware::{self, Next},
+    rt, Error as ActixWebError, HttpRequest, HttpServer,
+};
+use ::bytes::Bytes;
+use ::futures_util::stream as futures_util_stream;
+use ::reqwest::Client;
+use futures_util::Stream;
+use ng_gateway_compression::Compression;
+use ng_gateway_runtime::{
+    admission::ByteBudget,
+    allocation::Shared,
+    cancellation::Authority,
+    execution::{RuntimeContext, RuntimeOwner},
+};
+use serde_json::{Deserializer, Value};
+use test::TestRequest;
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::Semaphore,
+    time,
+};
+use web::{Json, JsonConfig};
 #[path = "../path.rs"]
 mod path_tests;
 
@@ -6,111 +40,126 @@ mod query_tests;
 
 use super::*;
 use actix_web::{
+    dev::Payload,
+    error::PayloadError,
     http::{header, StatusCode},
-    test, web, App, HttpResponse,
+    rt::{System, SystemRunner},
+    test, web, App, HttpMessage, HttpResponse,
 };
-use ng_gateway_domain::domain::resource_quota::web_http_ingress::HttpIngressQuotaSource;
-use serde::Deserialize;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use ng_gateway_domain::{
+    domain::resource_quota::web_http_ingress::HttpIngressQuotaSource, settings::Settings,
+};
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer as SerdeDeserializer};
+use std::{
+    error::Error as StdError,
+    fs,
+    future::Future,
+    io::{Error as IoError, Result as StdResult},
+    mem,
+    net::TcpListener,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    task::Poll,
+    thread,
+    time::{Duration, Instant},
 };
 
 // The supported test system hook installs one actual original runtime domain.
 tokio::task_local! {
-    static TEST_EXECUTION: ng_gateway_runtime::execution::RuntimeContext;
+    static TEST_EXECUTION: RuntimeContext;
 }
 struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
-    execution: ng_gateway_runtime::execution::RuntimeContext,
+    runtime: SystemRunner,
+    execution: RuntimeContext,
 }
 impl OwnedSystem {
     fn new() -> Self {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)
-            .expect("HTTP fixture original 64MiB admission");
-        let (runtime, execution): (
-            tokio::runtime::Runtime,
-            ng_gateway_runtime::execution::RuntimeContext,
-        ) = ng_gateway_runtime::execution::RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("HTTP fixture owned runtime construction")
-        .into();
-        let runtime = actix_web::rt::System::with_tokio_rt(move || runtime);
+        let original =
+            ByteBudget::try_new(64 * 1024 * 1024).expect("HTTP fixture original 64MiB admission");
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("HTTP fixture owned runtime construction")
+                .into();
+        let runtime = System::with_tokio_rt(move || runtime);
         Self { runtime, execution }
     }
-    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
-fn test_owner(
-) -> std::io::Result<ng_gateway_runtime::allocation::Shared<crate::ingress::owner::Owner>> {
+fn test_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            ng_gateway_runtime::cancellation::Authority::new(execution.allocation_budget().clone())
-                .map_err(std::io::Error::other)?;
-        crate::ingress::owner::Owner::new(execution.clone(), process.into(), 32, 1)
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
+        Owner::new(execution.clone(), process.into(), 32, 1)
     })
 }
 
 /// Timely HTTP body parsing must not shorten accepted business/native/output clocks.
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn real_http_body_deadline_does_not_expire_accepted_work_or_output(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let owner = test_owner()?;
     let serving = owner.clone();
     let original = owner.allocation_budget().clone();
-    let socket = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
     let address = socket.local_addr()?;
     let policy = policies("[web]\njson_body_timeout_ms=100\n")?.management;
     let native_calls = Arc::new(AtomicUsize::new(0));
     let calls = Arc::clone(&native_calls);
-    let server =
-        actix_web::HttpServer::new(move || {
-            let calls = Arc::clone(&calls);
-            App::new()
+    let server = HttpServer::new(move || {
+        let calls = Arc::clone(&calls);
+        App::new()
             .app_data(serving.clone())
             .app_data(policy)
-            .wrap(actix_web::middleware::from_fn(crate::ingress::bind_output))
-            .wrap(actix_web::middleware::from_fn(crate::ingress::capture_arrival))
-            .route("/{stage}", web::post().to(crate::response::handler::RetainedHandler(move |
-                request: actix_web::HttpRequest,
-                arrival: crate::ingress::RequestArrival,
-                body: crate::ingress::RequestJson<ManagementBody>,
-            | {
-                let native = request.path().ends_with("native");
-                let calls = Arc::clone(&calls);
-                async move {
-                    let host = arrival.clone();
-                    arrival.run_input(body.into_inner(), move |body, context| async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        let length = if native {
-                            host.blocking(context, body.padding.len(), move |length| {
-                                calls.fetch_add(1, Ordering::AcqRel);
-                                Ok(length)
-                            }).await?
-                        } else {
-                            body.padding.len()
-                        };
-                        Ok(crate::response::WebResponse::ok(length))
-                    }).await
-                }
-            })))
-        })
-        .on_connect(move |_, extensions| {
-            extensions.insert(original.clone());
-        })
-        .workers(1)
-        .disable_signals()
-        .listen(socket)?
-        .run();
+            .wrap(middleware::from_fn(ingress::bind_output))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
+            .route(
+                "/{stage}",
+                web::post().to(handler::RetainedHandler(
+                    move |request: HttpRequest,
+                          arrival: RequestArrival,
+                          body: RequestJson<ManagementBody>| {
+                        let native = request.path().ends_with("native");
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            let host = arrival.clone();
+                            arrival
+                                .run_input(body.into_inner(), move |body, context| async move {
+                                    time::sleep(Duration::from_millis(150)).await;
+                                    let length = if native {
+                                        host.blocking(context, body.padding.len(), move |length| {
+                                            calls.fetch_add(1, Ordering::AcqRel);
+                                            Ok(length)
+                                        })
+                                        .await?
+                                    } else {
+                                        body.padding.len()
+                                    };
+                                    Ok(WebResponse::ok(length))
+                                })
+                                .await
+                        }
+                    },
+                )),
+            )
+    })
+    .on_connect(move |_, extensions| {
+        extensions.insert(original.clone());
+    })
+    .workers(1)
+    .disable_signals()
+    .listen(socket)?
+    .run();
     let handle = server.handle();
-    let serving = actix_web::rt::spawn(server);
-    let client = reqwest::Client::builder()
+    let serving = rt::spawn(server);
+    let client = Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
         .build()?;
     let mut outcomes = Vec::new();
     for stage in ["output", "native"] {
@@ -146,7 +195,7 @@ async fn real_http_body_deadline_does_not_expire_accepted_work_or_output(
     );
     assert_eq!(native_calls.load(Ordering::Acquire), 1);
     for (_, body) in outcomes {
-        let body: serde_json::Value = serde_json::from_str(&body?)?;
+        let body: Value = serde_json::from_str(&body?)?;
         assert_eq!(body["data"], 1);
     }
     Ok(())
@@ -159,21 +208,19 @@ struct ManagementBody {
 
 decode_json_object!(ManagementBody, false, {
     Padding / padding: String => "padding", plain,
-    { return Err(serde::de::Error::missing_field("padding")); },
-    { return Err(serde::de::Error::missing_field("padding")); };
+    { return Err(DeserializeError::missing_field("padding")); },
+    { return Err(DeserializeError::missing_field("padding")); };
 });
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn management_json_default_does_not_expand_to_native_two_mib(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn management_json_default_does_not_expand_to_native_two_mib() -> Result<(), Box<dyn StdError>>
+{
     let invoked = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&invoked);
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/",
                 web::post().to(move |body: ValidatedJson<ManagementBody>| {
@@ -191,7 +238,7 @@ async fn management_json_default_does_not_expand_to_native_two_mib(
     assert_eq!(bytes.len(), 32769);
     let response = test::call_service(
         &app,
-        test::TestRequest::post()
+        TestRequest::post()
             .uri("/")
             .insert_header((header::CONTENT_TYPE, "application/json"))
             .set_payload(bytes)
@@ -203,15 +250,15 @@ async fn management_json_default_does_not_expand_to_native_two_mib(
     Ok(())
 }
 
-fn policies(extra: &str) -> Result<crate::ingress::ApiJsonLimits, Box<dyn std::error::Error>> {
+fn policies(extra: &str) -> Result<ApiJsonLimits, Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("gateway.toml");
-    std::fs::write(&path, extra)?;
-    let settings = ng_gateway_domain::settings::Settings::new(path.to_string_lossy().into_owned())?;
-    Ok(crate::ingress::ApiJsonLimits::try_from(&settings)?)
+    fs::write(&path, extra)?;
+    let settings = Settings::new(path.to_string_lossy().into_owned())?;
+    Ok(ApiJsonLimits::try_from(&settings)?)
 }
 
-fn encoded_body(bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn encoded_body(bytes: usize) -> Result<Vec<u8>, Box<dyn StdError>> {
     let overhead = serde_json::to_vec(&serde_json::json!({"padding":""}))?.len();
     Ok(serde_json::to_vec(
         &serde_json::json!({"padding":"x".repeat(bytes.checked_sub(overhead).ok_or("fixture too small")?)}),
@@ -220,7 +267,7 @@ fn encoded_body(bytes: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn exact_management_limit_is_accepted_and_plus_one_never_calls_handler(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let invoked = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&invoked);
     let owner = test_owner()?;
@@ -230,9 +277,7 @@ async fn exact_management_limit_is_accepted_and_plus_one_never_calls_handler(
         App::new()
             .app_data(owner.clone())
             .app_data(policy)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/",
                 web::post().to(move |body: ValidatedJson<ManagementBody>| {
@@ -251,7 +296,7 @@ async fn exact_management_limit_is_accepted_and_plus_one_never_calls_handler(
     ] {
         let response = test::call_service(
             &app,
-            test::TestRequest::post()
+            TestRequest::post()
                 .uri("/")
                 .insert_header((header::CONTENT_TYPE, "application/json"))
                 .set_payload(encoded_body(bytes)?)
@@ -274,30 +319,27 @@ async fn exact_management_limit_is_accepted_and_plus_one_never_calls_handler(
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn app_configuration_override_preserves_management_sibling_limit(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let limits = policies("")?;
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
             .app_data(limits.management)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .service(
                 web::resource("/configuration")
                     .app_data(limits.app_configuration)
-                    .route(web::post().to(
-                        |body: crate::ingress::RequestJson<ManagementBody>| async move {
+                    .route(
+                        web::post().to(|body: RequestJson<ManagementBody>| async move {
                             let _ = &body.into_inner().padding;
                             HttpResponse::Ok().finish()
-                        },
-                    )),
+                        }),
+                    ),
             )
             .route(
                 "/status",
-                web::post().to(|_: crate::ingress::RequestJson<ManagementBody>| async {
-                    HttpResponse::Ok().finish()
-                }),
+                web::post()
+                    .to(|_: RequestJson<ManagementBody>| async { HttpResponse::Ok().finish() }),
             ),
     )
     .await;
@@ -307,7 +349,7 @@ async fn app_configuration_override_preserves_management_sibling_limit(
     ] {
         let response = test::call_service(
             &app,
-            test::TestRequest::post()
+            TestRequest::post()
                 .uri(path)
                 .insert_header((header::CONTENT_TYPE, "application/json"))
                 .set_payload(encoded_body(40000)?)
@@ -321,32 +363,26 @@ async fn app_configuration_override_preserves_management_sibling_limit(
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn resource_control_and_identity_caps_are_selected_before_standard_decode(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let limits = policies("[general.control]\nmax_request_bytes=65536\n")?;
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
             .app_data(limits.management)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .service(
                 web::resource("/control")
                     .app_data(limits.control)
-                    .route(web::post().to(
-                        |_: crate::ingress::RequestJson<ManagementBody>| async {
-                            HttpResponse::Ok().finish()
-                        },
-                    )),
+                    .route(web::post().to(|_: RequestJson<ManagementBody>| async {
+                        HttpResponse::Ok().finish()
+                    })),
             )
             .service(
                 web::resource("/permissions")
                     .app_data(limits.permissions)
-                    .route(web::post().to(
-                        |_: crate::ingress::RequestJson<ManagementBody>| async {
-                            HttpResponse::Ok().finish()
-                        },
-                    )),
+                    .route(web::post().to(|_: RequestJson<ManagementBody>| async {
+                        HttpResponse::Ok().finish()
+                    })),
             ),
     )
     .await;
@@ -357,7 +393,7 @@ async fn resource_control_and_identity_caps_are_selected_before_standard_decode(
     ] {
         let response = test::call_service(
             &app,
-            test::TestRequest::post()
+            TestRequest::post()
                 .uri(path)
                 .insert_header((header::CONTENT_TYPE, "application/json"))
                 .set_payload(encoded_body(bytes)?)
@@ -370,13 +406,13 @@ async fn resource_control_and_identity_caps_are_selected_before_standard_decode(
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn missing_api_arrival_cannot_be_replaced_by_extraction_time(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn missing_api_arrival_cannot_be_replaced_by_extraction_time() -> Result<(), Box<dyn StdError>>
+{
     let invoked = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&invoked);
     let app = test::init_service(App::new().app_data(test_owner()?).route(
         "/",
-        web::post().to(move |_: crate::ingress::RequestJson<ManagementBody>| {
+        web::post().to(move |_: RequestJson<ManagementBody>| {
             counter.fetch_add(1, Ordering::AcqRel);
             async { HttpResponse::Ok().finish() }
         }),
@@ -384,7 +420,7 @@ async fn missing_api_arrival_cannot_be_replaced_by_extraction_time(
     .await;
     let response = test::call_service(
         &app,
-        test::TestRequest::post()
+        TestRequest::post()
             .uri("/")
             .insert_header((header::CONTENT_TYPE, "application/json"))
             .set_payload(encoded_body(64)?)
@@ -397,32 +433,28 @@ async fn missing_api_arrival_cannot_be_replaced_by_extraction_time(
 }
 
 async fn delayed_authentication<B>(
-    request: actix_web::dev::ServiceRequest,
-    next: actix_web::middleware::Next<B>,
-) -> Result<actix_web::dev::ServiceResponse<B>, actix_web::Error> {
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    request: ServiceRequest,
+    next: Next<B>,
+) -> Result<ServiceResponse<B>, ActixWebError> {
+    time::sleep(Duration::from_millis(40)).await;
     next.call(request).await
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn nested_capture_and_authentication_delay_do_not_renew_body_deadline(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let invoked = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&invoked);
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
             .app_data(policies("[web]\njson_body_timeout_ms=15\n")?.management)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
-            .wrap(actix_web::middleware::from_fn(delayed_authentication))
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
+            .wrap(middleware::from_fn(delayed_authentication))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/",
-                web::post().to(move |_: crate::ingress::RequestJson<ManagementBody>| {
+                web::post().to(move |_: RequestJson<ManagementBody>| {
                     counter.fetch_add(1, Ordering::AcqRel);
                     async { HttpResponse::Ok().finish() }
                 }),
@@ -431,7 +463,7 @@ async fn nested_capture_and_authentication_delay_do_not_renew_body_deadline(
     .await;
     let response = test::call_service(
         &app,
-        test::TestRequest::post()
+        TestRequest::post()
             .uri("/")
             .insert_header((header::CONTENT_TYPE, "application/json"))
             .set_payload(encoded_body(64)?)
@@ -445,18 +477,16 @@ async fn nested_capture_and_authentication_delay_do_not_renew_body_deadline(
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn request_context_keeps_original_arrival_through_authentication_delay(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
-            .wrap(actix_web::middleware::from_fn(delayed_authentication))
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(delayed_authentication))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/",
-                web::get().to(|context: crate::middleware::RequestContext| async move {
-                    if context.received_at.elapsed() >= std::time::Duration::from_millis(30) {
+                web::get().to(|context: RequestContext| async move {
+                    if context.received_at.elapsed() >= Duration::from_millis(30) {
                         HttpResponse::Ok().finish()
                     } else {
                         HttpResponse::InternalServerError().finish()
@@ -465,7 +495,7 @@ async fn request_context_keeps_original_arrival_through_authentication_delay(
             ),
     )
     .await;
-    let response = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+    let response = test::call_service(&app, TestRequest::get().uri("/").to_request()).await;
     assert_eq!(response.status(), StatusCode::OK);
     Ok(())
 }
@@ -478,31 +508,27 @@ enum KnownKind {
 struct ClassifiedBody {
     kind: KnownKind,
 }
-impl crate::ingress::decode::Fixed for KnownKind {}
+impl Fixed for KnownKind {}
 decode_json_object!(ClassifiedBody, false, {
     Kind / kind: KnownKind => "kind", plain,
-    { return Err(serde::de::Error::missing_field("kind")); },
-    { return Err(serde::de::Error::missing_field("kind")); };
+    { return Err(DeserializeError::missing_field("kind")); },
+    { return Err(DeserializeError::missing_field("kind")); };
 });
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn content_type_and_native_parse_errors_have_fixed_secret_free_codes(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
             .app_data(policies("")?.management)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/",
-                web::post().to(
-                    |body: crate::ingress::RequestJson<ClassifiedBody>| async move {
-                        let _ = &body.into_inner().kind;
-                        HttpResponse::Ok().finish()
-                    },
-                ),
+                web::post().to(|body: RequestJson<ClassifiedBody>| async move {
+                    let _ = &body.into_inner().kind;
+                    HttpResponse::Ok().finish()
+                }),
             ),
     )
     .await;
@@ -517,7 +543,7 @@ async fn content_type_and_native_parse_errors_have_fixed_secret_free_codes(
     ] {
         let response = test::call_service(
             &app,
-            test::TestRequest::post()
+            TestRequest::post()
                 .uri("/")
                 .insert_header((header::CONTENT_TYPE, content))
                 .set_payload(body)
@@ -531,17 +557,15 @@ async fn content_type_and_native_parse_errors_have_fixed_secret_free_codes(
     Ok(())
 }
 
-fn original_request(
-    policy: crate::ingress::JsonPolicy,
-) -> Result<actix_web::HttpRequest, Box<dyn std::error::Error>> {
-    let request = test::TestRequest::post()
+fn original_request(policy: JsonPolicy) -> Result<HttpRequest, Box<dyn StdError>> {
+    let request = TestRequest::post()
         .app_data(policy)
         .insert_header((header::CONTENT_TYPE, "application/json"))
         .to_http_request();
-    let received_at = std::time::Instant::now();
-    let origin = crate::ingress::owner::Owner::arrive(&test_owner()?, received_at)?;
-    let business = crate::ingress::owner::Origin::business(&origin)?;
-    actix_web::HttpMessage::extensions_mut(&request).insert(crate::ingress::RequestArrival {
+    let received_at = Instant::now();
+    let origin = Owner::arrive(&test_owner()?, received_at)?;
+    let business = Origin::business(&origin)?;
+    HttpMessage::extensions_mut(&request).insert(RequestArrival {
         received_at,
         origin,
         business,
@@ -552,20 +576,20 @@ fn original_request(
 /// The original J07 native Vec counterexample must refuse actual typed backing.
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn original_j07_typed_vec_refuses_zero_remaining_quota_and_recovers(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = TEST_EXECUTION.with(|execution| execution.allocation_budget().clone());
     let baseline = original.used_bytes();
     let wire = b"[1]";
     let native: Vec<i32> = serde_json::from_slice(wire)?;
-    let native_bytes = native.capacity() * std::mem::size_of::<i32>();
+    let native_bytes = native.capacity() * mem::size_of::<i32>();
     assert_eq!(native_bytes, 16, "preserve the original native Vec witness");
 
     let pressure = original
         .reserve(original.limit() - baseline)
         .ok_or("could not exhaust the original process domain")?;
-    let mut scope = crate::ingress::decode::Scope::new(&original);
-    let mut parser = serde_json::Deserializer::from_slice(wire);
-    let refused = <Vec<i32> as crate::ingress::decode::Decode>::decode(&mut scope, &mut parser);
+    let mut scope = Scope::new(&original);
+    let mut parser = Deserializer::from_slice(wire);
+    let refused = <Vec<i32> as Decode>::decode(&mut scope, &mut parser);
     assert!(
         refused.is_err(),
         "typed Vec allocated through exhausted quota"
@@ -580,12 +604,9 @@ async fn original_j07_typed_vec_refuses_zero_remaining_quota_and_recovers(
     drop(pressure);
     assert_eq!(original.used_bytes(), baseline);
 
-    let (value, credit) = crate::ingress::decode::from_slice::<Vec<i32>>(&original, wire)?;
+    let (value, credit) = decode::from_slice::<Vec<i32>>(&original, wire)?;
     assert_eq!(value, native);
-    assert_eq!(
-        credit.bytes(),
-        value.capacity() * std::mem::size_of::<i32>()
-    );
+    assert_eq!(credit.bytes(), value.capacity() * mem::size_of::<i32>());
     assert_eq!(original.used_bytes(), baseline + credit.bytes());
     drop(value);
     drop(credit);
@@ -594,21 +615,18 @@ async fn original_j07_typed_vec_refuses_zero_remaining_quota_and_recovers(
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn unknown_length_chunks_reject_growth_before_deserialize(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn unknown_length_chunks_reject_growth_before_deserialize() -> Result<(), Box<dyn StdError>> {
     let bytes = encoded_body(32769)?;
     let request = original_request(policies("")?.management)?;
     assert!(!request.headers().contains_key(header::CONTENT_LENGTH));
     let chunks = bytes
         .chunks(4096)
-        .map(|part| Ok::<_, actix_web::error::PayloadError>(bytes::Bytes::copy_from_slice(part)))
+        .map(|part| Ok::<_, PayloadError>(Bytes::copy_from_slice(part)))
         .collect::<Vec<_>>();
-    let stream: std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>>,
-    > = Box::pin(futures_util::stream::iter(chunks));
-    let mut payload = actix_web::dev::Payload::from(stream);
-    let result =
-        crate::ingress::RequestJson::<ManagementBody>::from_request(&request, &mut payload).await;
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+        Box::pin(futures_util_stream::iter(chunks));
+    let mut payload = Payload::from(stream);
+    let result = RequestJson::<ManagementBody>::from_request(&request, &mut payload).await;
     let error = result.err().ok_or("oversized chunked body decoded")?;
     assert_eq!(
         error.as_response_error().status_code(),
@@ -618,16 +636,15 @@ async fn unknown_length_chunks_reject_growth_before_deserialize(
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn pending_body_is_cancelled_by_its_original_read_deadline(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn pending_body_is_cancelled_by_its_original_read_deadline() -> Result<(), Box<dyn StdError>>
+{
     let request = original_request(policies("[web]\njson_body_timeout_ms=15\n")?.management)?;
-    let stream: std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>>,
-    > = Box::pin(futures_util::stream::pending());
-    let mut payload = actix_web::dev::Payload::from(stream);
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        crate::ingress::RequestJson::<ManagementBody>::from_request(&request, &mut payload),
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+        Box::pin(futures_util_stream::pending());
+    let mut payload = Payload::from(stream);
+    let result = time::timeout(
+        Duration::from_secs(1),
+        RequestJson::<ManagementBody>::from_request(&request, &mut payload),
     )
     .await?;
     let error = result.err().ok_or("incomplete body became accepted")?;
@@ -639,44 +656,37 @@ async fn pending_body_is_cancelled_by_its_original_read_deadline(
 }
 
 struct SlowNative;
-impl crate::ingress::decode::Decode for SlowNative {
-    fn decode<'de, D: serde::Deserializer<'de>>(
-        scope: &mut crate::ingress::decode::Scope,
+impl Decode for SlowNative {
+    fn decode<'de, D: SerdeDeserializer<'de>>(
+        scope: &mut Scope,
         deserializer: D,
     ) -> Result<Self, D::Error> {
-        let _text = <String as crate::ingress::decode::Decode>::decode(scope, deserializer)?;
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        let _text = <String as Decode>::decode(scope, deserializer)?;
+        thread::sleep(Duration::from_millis(40));
         Ok(Self)
     }
-    fn copy_value(
-        &self,
-        _: &mut crate::ingress::decode::Scope,
-    ) -> Result<Self, crate::ingress::decode::Failure> {
+    fn copy_value(&self, _: &mut Scope) -> Result<Self, Failure> {
         Ok(Self)
     }
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn completed_native_parse_cannot_publish_after_original_deadline(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let app = test::init_service(
         App::new()
             .app_data(test_owner()?)
             .app_data(policies("[web]\njson_body_timeout_ms=15\n")?.management)
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/",
-                web::post().to(|_: crate::ingress::RequestJson<SlowNative>| async {
-                    HttpResponse::Ok().finish()
-                }),
+                web::post().to(|_: RequestJson<SlowNative>| async { HttpResponse::Ok().finish() }),
             ),
     )
     .await;
     let response = test::call_service(
         &app,
-        test::TestRequest::post()
+        TestRequest::post()
             .uri("/")
             .insert_header((header::CONTENT_TYPE, "application/json"))
             .set_payload("\"slow\"")
@@ -689,30 +699,24 @@ async fn completed_native_parse_cannot_publish_after_original_deadline(
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn engineering_count_is_acquired_before_read_and_follows_decoded_owner(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let request = original_request(policies("")?.engineering_small)?;
-    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let pool = Arc::new(Semaphore::new(1));
     let data = encoded_body(64)?;
-    let stream: std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>>,
-    > = Box::pin(futures_util::stream::iter([Ok(bytes::Bytes::from(data))]));
-    let mut payload = actix_web::dev::Payload::from(stream);
-    let read =
-        crate::ingress::EngineeringRead::<ManagementBody>::new(&request, &mut payload, &pool)?;
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+        Box::pin(futures_util_stream::iter([Ok(Bytes::from(data))]));
+    let mut payload = Payload::from(stream);
+    let read = EngineeringRead::<ManagementBody>::new(&request, &mut payload, &pool)?;
     assert_eq!(pool.available_permits(), 0);
     let polled = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&polled);
-    let stream: std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, actix_web::error::PayloadError>>>,
-    > = Box::pin(futures_util::stream::poll_fn(move |_| {
-        observed.fetch_add(1, Ordering::AcqRel);
-        std::task::Poll::Ready(None)
-    }));
-    let mut refused = actix_web::dev::Payload::from(stream);
-    assert!(
-        crate::ingress::EngineeringRead::<ManagementBody>::new(&request, &mut refused, &pool)
-            .is_err()
-    );
+    let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+        Box::pin(futures_util_stream::poll_fn(move |_| {
+            observed.fetch_add(1, Ordering::AcqRel);
+            Poll::Ready(None)
+        }));
+    let mut refused = Payload::from(stream);
+    assert!(EngineeringRead::<ManagementBody>::new(&request, &mut refused, &pool).is_err());
     assert_eq!(polled.load(Ordering::Acquire), 0);
     let decoded = read.await?;
     assert_eq!(decoded.value.padding.len(), 50);
@@ -724,7 +728,7 @@ async fn engineering_count_is_acquired_before_read_and_follows_decoded_owner(
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn invalid_http_json_settings_reject_before_resource_activation(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for extra in [
         "[web]\nmanagement_json_bytes=0\n",
         "[web]\nmanagement_json_bytes=1048577\n",
@@ -738,28 +742,27 @@ async fn invalid_http_json_settings_reject_before_resource_activation(
 
 /// Stock extractors pass their configured bound into the native decoded-data owner.
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn standard_json_extractor_carries_its_exact_decoded_limit(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn standard_json_extractor_carries_its_exact_decoded_limit() -> Result<(), Box<dyn StdError>>
+{
     let plain = br#"{"sample":"measured correctly"}"#;
-    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
-    let encoded = ng_gateway_compression::Compression::Gzip
-        .encode(plain, &budget, |_| Ok::<_, std::io::Error>(()))?;
+    let budget = ByteBudget::try_new(64 * 1024 * 1024)?;
+    let encoded = Compression::Gzip.encode(plain, &budget, |_| Ok::<_, IoError>(()))?;
     for (limit, expected) in [
         (plain.len(), StatusCode::OK),
         (plain.len() - 1, StatusCode::PAYLOAD_TOO_LARGE),
     ] {
         let service = test::init_service(
             App::new()
-                .app_data(web::JsonConfig::default().limit(limit))
+                .app_data(JsonConfig::default().limit(limit))
                 .route(
                     "/",
-                    web::post().to(|body: web::Json<serde_json::Value>| async move {
+                    web::post().to(|body: Json<Value>| async move {
                         HttpResponse::Ok().json(body.into_inner())
                     }),
                 ),
         )
         .await;
-        let mut request = test::TestRequest::post()
+        let mut request = TestRequest::post()
             .insert_header((header::CONTENT_TYPE, "application/json"))
             .insert_header((header::CONTENT_ENCODING, "gzip"))
             .set_payload(encoded.as_ref().to_vec())
@@ -769,7 +772,7 @@ async fn standard_json_extractor_carries_its_exact_decoded_limit(
         let response = test::call_service(&service, request).await;
         assert_eq!(response.status(), expected);
         if expected == StatusCode::OK {
-            let echoed: serde_json::Value = test::read_body_json(response).await;
+            let echoed: Value = test::read_body_json(response).await;
             assert_eq!(echoed["sample"], "measured correctly");
         }
     }

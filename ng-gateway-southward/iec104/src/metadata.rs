@@ -1,8 +1,8 @@
-use crate::connection::state::ConnectionConfig;
+use crate::{connection::state::ConnectionConfig, types::Iec104ChannelConfig};
 use ng_gateway_sdk::{
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, Union,
-        UnionCase,
+        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, UiText,
+        Union, UnionCase,
     },
     ui_text,
 };
@@ -414,7 +414,7 @@ fn build_channel_nodes() -> Vec<Node> {
                     }),
                     rules: Some(Rules {
                         min: Some(RuleValue::Value(1.0)),
-                        max: Some(RuleValue::Value(f64::from(crate::types::Iec104ChannelConfig::MAX_INTERROGATION_PARALLELISM))),
+                        max: Some(RuleValue::Value(f64::from(Iec104ChannelConfig::MAX_INTERROGATION_PARALLELISM))),
                         ..Rules::default()
                     }),
                     when: None,
@@ -531,13 +531,7 @@ fn build_device_nodes() -> Vec<Node> {
 }
 
 /// Build point-level configuration nodes for the IEC104 driver.
-fn time_setting(
-    path: &str,
-    label: ng_gateway_sdk::ui_schema::UiText,
-    minimum: f64,
-    maximum: f64,
-    required: bool,
-) -> Node {
+fn time_setting(path: &str, label: UiText, minimum: f64, maximum: f64, required: bool) -> Node {
     Node::Field(Box::new(Field {
         path: path.into(),
         label,
@@ -908,11 +902,11 @@ fn build_action_nodes() -> Vec<Node> {
 #[cfg(test)]
 mod capacity_metadata_tests {
     use super::*;
+    use std::error::Error as StdError;
 
     /// UI rules must advertise the same representable capacity interval as runtime admission.
     #[test]
-    fn queue_and_byte_metadata_match_native_capacity_limits(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn queue_and_byte_metadata_match_native_capacity_limits() -> Result<(), Box<dyn StdError>> {
         fn find<'a>(nodes: &'a [Node], path: &str) -> Option<&'a Field> {
             nodes.iter().find_map(|node| match node {
                 Node::Field(field) if field.path == path => Some(field.as_ref()),

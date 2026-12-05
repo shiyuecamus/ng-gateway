@@ -2,19 +2,33 @@ use super::types::{AlarmSeverity, DropPolicy, TargetType};
 use crate::{
     admission::{ByteBudget, DataLease},
     allocation::Shared,
+    control_operation::ControlReceipt,
+    error::{NorthwardError, NorthwardResult},
+    northward::model::queue_policy_wire::QueuePolicy as QueuePolicyWireQueuePolicy,
     southward::types::{AccessMode, DataPointType},
     transform::Transform,
 };
+use serde_json::{Error as JsonError, Value};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ng_gateway_error::control::WritePointErrorKind;
 use ng_gateway_models::{
     sample::PointSample,
-    value::{data_type::DataType, NGValue},
+    value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
-use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use serde::{
+    de::Error as DeserializeError,
+    ser::{Error as SerializeError, SerializeStruct},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
+use std::{
+    collections::HashMap,
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    ops::Deref,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 /// Exact method for a sub-device point write carried by an RPC transport.
@@ -26,7 +40,7 @@ pub const POINT_WRITE_RPC_METHOD: &str = "ng.point.write";
 pub struct Command {
     /// Monotonic receipt at the protocol ingress; serialization cannot transfer a local clock.
     #[serde(skip, default = "std::time::Instant::now")]
-    pub received_at: std::time::Instant,
+    pub received_at: Instant,
     /// Transport/platform response correlation only; never a durable business identity.
     pub correlation_id: String,
     /// Caller-owned business identity. Sub-device control without it must be rejected by the host.
@@ -40,7 +54,7 @@ pub struct Command {
     /// Device name
     pub device_name: Option<String>,
     /// Command parameters
-    pub params: Option<serde_json::Value>,
+    pub params: Option<Value>,
     /// Command expiration time
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -60,10 +74,10 @@ impl Command {
         target_type: TargetType,
         device_id: i32,
         device_name: String,
-        params: serde_json::Value,
+        params: Value,
     ) -> Self {
         Self {
-            received_at: std::time::Instant::now(),
+            received_at: Instant::now(),
             correlation_id,
             idempotency_key,
             key,
@@ -85,9 +99,8 @@ impl Command {
 
     /// Check if command has expired
     pub fn is_expired(&self) -> bool {
-        self.timeout_ms.is_some_and(|timeout| {
-            self.received_at.elapsed() >= std::time::Duration::from_millis(timeout)
-        })
+        self.timeout_ms
+            .is_some_and(|timeout| self.received_at.elapsed() >= Duration::from_millis(timeout))
     }
 }
 
@@ -100,7 +113,7 @@ impl Command {
 #[derive(Debug, Clone)]
 pub struct WritePoint {
     /// Monotonic receipt retained through plugin and host queues, never accepted from JSON.
-    pub received_at: std::time::Instant,
+    pub received_at: Instant,
     /// Request identifier for correlating async response.
     pub request_id: String,
     /// Stable caller-owned business intent key, independent of the reply correlation identifier.
@@ -116,34 +129,26 @@ pub struct WritePoint {
 }
 
 impl Serialize for WritePoint {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if matches!(&self.value, NGValue::Float32(value) if !value.is_finite())
             || matches!(&self.value, NGValue::Float64(value) if !value.is_finite())
         {
-            return Err(serde::ser::Error::custom(
+            return Err(SerializeError::custom(
                 "non-finite control value is forbidden",
             ));
         }
         let mut wire = serializer
             .serialize_struct("WritePoint", if self.timeout_ms.is_some() { 7 } else { 6 })?;
-        serde::ser::SerializeStruct::serialize_field(&mut wire, "requestId", &self.request_id)?;
-        serde::ser::SerializeStruct::serialize_field(
-            &mut wire,
-            "idempotencyKey",
-            &self.idempotency_key,
-        )?;
-        serde::ser::SerializeStruct::serialize_field(&mut wire, "pointId", &self.point_id)?;
-        serde::ser::SerializeStruct::serialize_field(
-            &mut wire,
-            "valueType",
-            &self.value.data_type(),
-        )?;
-        serde::ser::SerializeStruct::serialize_field(&mut wire, "value", &self.value)?;
-        serde::ser::SerializeStruct::serialize_field(&mut wire, "timestamp", &self.timestamp)?;
+        SerializeStruct::serialize_field(&mut wire, "requestId", &self.request_id)?;
+        SerializeStruct::serialize_field(&mut wire, "idempotencyKey", &self.idempotency_key)?;
+        SerializeStruct::serialize_field(&mut wire, "pointId", &self.point_id)?;
+        SerializeStruct::serialize_field(&mut wire, "valueType", &self.value.data_type())?;
+        SerializeStruct::serialize_field(&mut wire, "value", &self.value)?;
+        SerializeStruct::serialize_field(&mut wire, "timestamp", &self.timestamp)?;
         if let Some(timeout) = self.timeout_ms {
-            serde::ser::SerializeStruct::serialize_field(&mut wire, "timeoutMs", &timeout)?;
+            SerializeStruct::serialize_field(&mut wire, "timeoutMs", &timeout)?;
         }
-        serde::ser::SerializeStruct::end(wire)
+        SerializeStruct::end(wire)
     }
 }
 
@@ -155,35 +160,35 @@ struct WritePointWire {
     idempotency_key: String,
     point_id: i32,
     value_type: DataType,
-    value: serde_json::Value,
+    value: Value,
     timestamp: DateTime<Utc>,
     timeout_ms: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for WritePoint {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let received_at = std::time::Instant::now();
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let received_at = Instant::now();
         let wire = WritePointWire::deserialize(deserializer)?;
         if wire.idempotency_key.trim().is_empty()
             || wire.idempotency_key.len() > 256
             || wire.idempotency_key.chars().any(char::is_control)
         {
-            return Err(serde::de::Error::custom(
+            return Err(DeserializeError::custom(
                 "idempotencyKey requires 1..=256 UTF-8 bytes without control characters",
             ));
         }
         let value = if wire.value_type == DataType::Binary {
             let encoded = wire.value.as_str().ok_or_else(|| {
-                serde::de::Error::custom(
+                DeserializeError::custom(
                     "binary write value must be its default hexadecimal JSON encoding",
                 )
             })?;
-            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
-                hex::decode(encoded).map_err(serde::de::Error::custom)?,
+            NGValue::Binary(BinaryValue::from(
+                hex::decode(encoded).map_err(DeserializeError::custom)?,
             ))
         } else {
             NGValue::try_from_json_scalar(wire.value_type, &wire.value).ok_or_else(|| {
-                serde::de::Error::custom("write value does not match its declared valueType")
+                DeserializeError::custom("write value does not match its declared valueType")
             })?
         };
         Ok(Self {
@@ -252,19 +257,15 @@ pub struct WritePointResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WritePointResult {
-    Operation {
-        receipt: crate::control_operation::ControlReceipt,
-    },
-    Rejected {
-        error: WritePointError,
-    },
+    Operation { receipt: ControlReceipt },
+    Rejected { error: WritePointError },
 }
 
 impl WritePointResponse {
     /// Move complete admitted durable evidence into the final native response owner.
     pub fn operation(
         target: WritePointResponseTarget,
-        receipt: crate::control_operation::ControlReceipt,
+        receipt: ControlReceipt,
         completed_at: DateTime<Utc>,
         receiving: Shared<DataLease>,
     ) -> Self {
@@ -372,7 +373,7 @@ pub struct TelemetryData {
     pub values: Vec<PointSample>,
     /// Additional metadata
     #[serde(default)]
-    pub metadata: HashMap<String, serde_json::Value>,
+    pub metadata: HashMap<String, Value>,
 }
 
 impl TelemetryData {
@@ -407,13 +408,13 @@ impl TelemetryData {
     }
 
     /// Add metadata to the telemetry data
-    pub fn with_metadata(mut self, metadata: HashMap<String, serde_json::Value>) -> Self {
+    pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
         self.metadata = metadata;
         self
     }
 
     /// Serialize to JSON bytes with zero-copy optimization
-    pub fn to_json_bytes(&self) -> Result<Bytes, serde_json::Error> {
+    pub fn to_json_bytes(&self) -> Result<Bytes, JsonError> {
         let json = serde_json::to_vec(self)?;
         Ok(Bytes::from(json))
     }
@@ -493,7 +494,7 @@ impl AttributeData {
     }
 
     /// Serialize to JSON bytes
-    pub fn to_json_bytes(&self) -> Result<Bytes, serde_json::Error> {
+    pub fn to_json_bytes(&self) -> Result<Bytes, JsonError> {
         let json = serde_json::to_vec(self)?;
         Ok(Bytes::from(json))
     }
@@ -513,7 +514,7 @@ pub struct RpcRequest {
     /// Request method
     pub method: String,
     /// Request parameters
-    pub params: Option<serde_json::Value>,
+    pub params: Option<Value>,
 }
 
 /// Server RPC response message
@@ -526,7 +527,7 @@ pub struct ServerRpcResponse {
     pub target_type: TargetType,
     /// Response result (success)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
+    pub result: Option<Value>,
     /// Error information (failure)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -550,7 +551,7 @@ pub struct ClientRpcResponse {
     pub target_type: TargetType,
     /// Response result (success)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
+    pub result: Option<Value>,
     /// Error information (failure)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -571,7 +572,7 @@ impl ClientRpcResponse {
         target_type: TargetType,
         device_id: i32,
         device_name: Option<String>,
-        result: serde_json::Value,
+        result: Value,
     ) -> Self {
         Self {
             request_id,
@@ -624,7 +625,7 @@ impl ClientRpcResponse {
     }
 
     /// Serialize to JSON bytes
-    pub fn to_json_bytes(&self) -> Result<Bytes, serde_json::Error> {
+    pub fn to_json_bytes(&self) -> Result<Bytes, JsonError> {
         let json = serde_json::to_vec(self)?;
         Ok(Bytes::from(json))
     }
@@ -644,7 +645,7 @@ pub struct AlarmData {
     /// Human-readable alarm message
     pub message: String,
     /// Additional alarm details
-    pub details: HashMap<String, serde_json::Value>,
+    pub details: HashMap<String, Value>,
     /// Timestamp when alarm was triggered
     pub timestamp: DateTime<Utc>,
     /// Whether the alarm has been cleared
@@ -679,7 +680,7 @@ impl AlarmData {
     }
 
     /// Add details to the alarm
-    pub fn with_details(mut self, details: HashMap<String, serde_json::Value>) -> Self {
+    pub fn with_details(mut self, details: HashMap<String, Value>) -> Self {
         self.details = details;
         self
     }
@@ -728,6 +729,7 @@ pub struct QueuePolicy {
 
 /// Wire-only native field decoder; its Rust type name preserves public serde diagnostics.
 mod queue_policy_wire {
+    use crate::northward::types::DropPolicy;
     use serde::Deserialize;
     /// Native policy field decoding, with explicit inheritance only for omitted reply settings.
     #[derive(Deserialize)]
@@ -736,7 +738,7 @@ mod queue_policy_wire {
         #[serde(default = "super::QueuePolicy::default_capacity")]
         pub(super) capacity: u32,
         #[serde(default = "super::QueuePolicy::default_drop_policy")]
-        pub(super) drop_policy: super::DropPolicy,
+        pub(super) drop_policy: DropPolicy,
         #[serde(default = "super::QueuePolicy::default_block_duration_ms")]
         pub(super) block_duration: u64,
         /// Enable buffer queue for unconnected state
@@ -773,21 +775,21 @@ mod queue_policy_wire {
 }
 
 /// Missing reply values inherit policy; an explicit null keeps native u32 rejection semantics.
-fn explicit_reply_count<'de, D: serde::Deserializer<'de>>(
+fn explicit_reply_count<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u32>, D::Error> {
     u32::deserialize(deserializer).map(Some)
 }
 
 /// Explicit byte limits must be native non-null u64 values.
-fn explicit_reply_bytes<'de, D: serde::Deserializer<'de>>(
+fn explicit_reply_bytes<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
     u64::deserialize(deserializer).map(Some)
 }
 
-impl From<queue_policy_wire::QueuePolicy> for QueuePolicy {
-    fn from(fields: queue_policy_wire::QueuePolicy) -> Self {
+impl From<QueuePolicyWireQueuePolicy> for QueuePolicy {
+    fn from(fields: QueuePolicyWireQueuePolicy) -> Self {
         let reply_max_in_flight = fields.reply_max_in_flight.unwrap_or_else(|| {
             Self::default_reply_concurrency().min(fields.delivery_max_in_flight)
         });
@@ -837,7 +839,7 @@ impl Default for QueuePolicy {
 
 impl QueuePolicy {
     /// Reject invalid resource budgets before starting any destination workers.
-    pub fn validate(&self) -> crate::error::NorthwardResult<()> {
+    pub fn validate(&self) -> NorthwardResult<()> {
         let in_flight_bytes = self
             .delivery_max_payload_bytes
             .checked_mul(u64::from(self.delivery_max_in_flight))
@@ -856,7 +858,7 @@ impl QueuePolicy {
             || self.delivery_retry_ms == 0
             || self.delivery_retry_ms > 300_000
         {
-            return Err(crate::error::NorthwardError::ConfigurationError {
+            return Err(NorthwardError::ConfigurationError {
                 message: "invalid latest-state delivery budget: positive limits, at least two delivery slots, and in-flight payloads within the byte budget are required".into(),
             });
         }
@@ -873,7 +875,7 @@ impl QueuePolicy {
             || self.reply_max_bytes > 1024 * 1024 * 1024
             || reply_flight_bytes.is_none_or(|bytes| bytes >= self.reply_max_bytes)
         {
-            return Err(crate::error::NorthwardError::ConfigurationError {message:"invalid independent reply budget: positive retained counts and bytes, reply flight within count, and in-flight reply payloads within reply bytes are required".into()});
+            return Err(NorthwardError::ConfigurationError {message:"invalid independent reply budget: positive retained counts and bytes, reply flight within count, and in-flight reply payloads within reply bytes are required".into()});
         }
         Ok(())
     }
@@ -948,7 +950,7 @@ pub enum MetadataText {
     Admitted(Shared<str>),
 }
 
-impl std::ops::Deref for MetadataText {
+impl Deref for MetadataText {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -974,14 +976,14 @@ impl PartialEq for MetadataText {
 impl Eq for MetadataText {}
 
 impl Debug for MetadataText {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         Debug::fmt(self.as_ref(), formatter)
     }
 }
 
-impl std::fmt::Display for MetadataText {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self.as_ref(), formatter)
+impl Display for MetadataText {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(self.as_ref(), formatter)
     }
 }
 
@@ -1013,13 +1015,13 @@ impl From<MetadataText> for Arc<str> {
 }
 
 impl Serialize for MetadataText {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self)
     }
 }
 
 impl<'de> Deserialize<'de> for MetadataText {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         String::deserialize(deserializer).map(|text| Self::Local(Arc::<str>::from(text)))
     }
 }
@@ -1033,7 +1035,7 @@ pub enum PointSnapshot {
     Native(Shared<PointMeta>),
 }
 
-impl std::ops::Deref for PointSnapshot {
+impl Deref for PointSnapshot {
     type Target = PointMeta;
 
     fn deref(&self) -> &Self::Target {
@@ -1130,25 +1132,25 @@ impl PointMeta {
 #[cfg(test)]
 mod control_json_tests {
     use super::*;
-    use serde_json::json;
+    use ng_gateway_models::value::binary::BinaryValue;
+    use serde_json::{json, Error as JsonError, Value};
+    use std::time::Instant;
 
     #[test]
     fn write_point_wire_requires_exact_type_and_keeps_local_receipt_time_local(
-    ) -> Result<(), serde_json::Error> {
+    ) -> Result<(), JsonError> {
         for value in [
             NGValue::Int64(i64::MIN),
             NGValue::UInt64(u64::MAX),
             NGValue::Int128(i128::MAX),
             NGValue::String(Arc::from("18446744073709551615")),
             NGValue::Int16(-7),
-            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(&[
-                0, 1, 255,
-            ])),
+            NGValue::Binary(BinaryValue::from(&[0, 1, 255])),
             NGValue::Float32(1.25),
             NGValue::Timestamp(1_700_000_000_000),
         ] {
             let request = WritePoint {
-                received_at: std::time::Instant::now(),
+                received_at: Instant::now(),
                 request_id: "correlation-1".into(),
                 idempotency_key: "business-request-1".into(),
                 point_id: 7,
@@ -1159,7 +1161,7 @@ mod control_json_tests {
             let json = serde_json::to_value(&request)?;
             assert_eq!(json["valueType"], serde_json::to_value(value.data_type())?);
             assert!(json.get("received_at").is_none());
-            let before_decode = std::time::Instant::now();
+            let before_decode = Instant::now();
             let decoded: WritePoint = serde_json::from_value(json.clone())?;
             assert_eq!(decoded.value, value);
             assert_eq!(decoded.request_id, request.request_id);
@@ -1178,13 +1180,13 @@ mod control_json_tests {
     }
 
     #[test]
-    fn write_point_requires_an_independent_business_identity() -> Result<(), serde_json::Error> {
+    fn write_point_requires_an_independent_business_identity() -> Result<(), JsonError> {
         let base = json!({"requestId":"1","idempotencyKey":"intent-A","pointId":7,"valueType":DataType::Boolean,"value":true,"timestamp":Utc::now()});
         let decoded: WritePoint = serde_json::from_value(base.clone())?;
         assert_eq!(decoded.request_id, "1");
         assert_eq!(decoded.idempotency_key, "intent-A");
         for invalid in [
-            serde_json::Value::Null,
+            Value::Null,
             json!(""),
             json!(" "),
             json!("a\nb"),

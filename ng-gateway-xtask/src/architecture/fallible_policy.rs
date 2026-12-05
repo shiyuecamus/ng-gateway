@@ -4,7 +4,7 @@ use super::{
     semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -63,7 +63,7 @@ impl Report {
         root: &Path,
         workspace: &Workspace,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(semantic) = Receipt::<Query>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -127,7 +127,7 @@ impl Report {
         Ok(Some(report))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for row in &self.reviews {
             writeln!(
                 output,

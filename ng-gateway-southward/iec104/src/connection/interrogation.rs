@@ -1,17 +1,22 @@
 //! Bounded read-only query ownership, including post-deadline response fences.
 
-use super::{
-    application, state::ConnectionConfig, Connection, Error, OutboundI, Priority, TransportWritten,
+use super::{state::ConnectionConfig, Connection, Error, OutboundI, Priority, TransportWritten};
+use crate::connection::application::{
+    Owners, Pending as ApplicationPending, Target as ApplicationTarget,
 };
 use ng_gateway_sdk::cancellation::Cancellation;
 use ng_proto_iec104::{
-    asdu::Asdu,
+    asdu::{Asdu, TypeId},
     command::{Message, Request},
     frame::{Apdu, Sequence, MIN_INFORMATION_BYTES},
     interrogation::{Conclusion, Kind, Progress, Target, Transaction},
 };
-use std::{sync::Arc, time::Instant};
-use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
+use oneshot::Sender;
+use std::{mem, sync::Arc, time::Instant};
+use tokio::{
+    sync::{oneshot, OwnedSemaphorePermit, Semaphore},
+    time,
+};
 
 /// Logical query retention is independent from control and APCI in-flight budgets.
 #[derive(Debug)]
@@ -36,8 +41,8 @@ impl Budget {
     }
 
     fn reserve(&self, asdu: &Asdu) -> Result<Reservation, Error> {
-        let retained = std::mem::size_of::<application::Pending>()
-            + std::mem::size_of::<Asdu>()
+        let retained = mem::size_of::<ApplicationPending>()
+            + mem::size_of::<Asdu>()
             + 3 * Apdu::information_wire_size(asdu);
         let retained = u32::try_from(retained).map_err(|_| Error::ErrInterrogationCapacity)?;
         let count = Arc::clone(&self.count)
@@ -81,7 +86,7 @@ pub(super) struct Pending {
     written: Option<TransportWritten>,
     ordinal: u64,
     acceptance: Option<(u8, u16, u16)>,
-    reply: oneshot::Sender<Completion>,
+    reply: Sender<Completion>,
     _reservation: Reservation,
 }
 
@@ -119,7 +124,7 @@ impl Connection {
         let _caller = cancel.clone().cancel_on_drop();
         let (reply, response) = oneshot::channel();
         let mut outbound = OutboundI::new(asdu, Priority::High)?;
-        outbound.application = Some(Box::new(application::Pending::Interrogation(Pending {
+        outbound.application = Some(Box::new(ApplicationPending::Interrogation(Pending {
             transaction,
             written: None,
             ordinal: 0,
@@ -132,32 +137,32 @@ impl Connection {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::ErrInterrogationCancelled),
-            _ = tokio::time::sleep_until(deadline.into()) => Err(Error::ErrInterrogationTimeout),
+            _ = time::sleep_until(deadline.into()) => Err(Error::ErrInterrogationTimeout),
             result = response => result.map_err(|_| Error::ErrUseClosedConnection),
         }
     }
 }
 
 pub(super) fn receive(
-    owners: &mut application::Owners,
+    owners: &mut Owners,
     asdu: &Asdu,
     send: Sequence,
     receive: Sequence,
     acknowledged_count: u64,
 ) -> bool {
-    let kind = if asdu.identifier.type_id == ng_proto_iec104::asdu::TypeId::C_IC_NA_1 {
+    let kind = if asdu.identifier.type_id == TypeId::C_IC_NA_1 {
         Kind::General
     } else {
         Kind::Counter
     };
-    let key = application::Target::Interrogation(Target {
+    let key = ApplicationTarget::Interrogation(Target {
         common_address: asdu.identifier.common_address,
         kind,
     });
     let Some(pending) = owners.get_mut(&key) else {
         return false;
     };
-    let application::Pending::Interrogation(pending) = pending.as_mut() else {
+    let ApplicationPending::Interrogation(pending) = pending.as_mut() else {
         return false;
     };
     let Some(written) = pending.written else {
@@ -191,7 +196,7 @@ pub(super) fn receive(
         result,
     };
     if let Some(owner) = owners.remove(&key) {
-        if let application::Pending::Interrogation(pending) = *owner {
+        if let ApplicationPending::Interrogation(pending) = *owner {
             if pending.reply.send(completion).is_err() {
                 tracing::info!(
                     ?completion,

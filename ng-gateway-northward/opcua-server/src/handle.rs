@@ -11,33 +11,38 @@ use super::{
     write_dispatch::WriteDispatcher,
 };
 use async_trait::async_trait;
+use mpsc::Sender;
 use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle, NorthwardData},
 };
-use std::{sync::Arc, time::Duration};
-use tokio::sync::mpsc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, time};
+use uuid::Uuid;
 
 /// OPC UA Server data-plane handle.
 pub struct OpcuaServerHandle {
-    pub(crate) incarnation: uuid::Uuid,
+    pub(crate) incarnation: Uuid,
     pub(crate) config: Arc<OpcuaServerPluginConfig>,
     pub(crate) runtime: Arc<dyn NorthwardRuntimeApi>,
     pub(crate) node_cache: Arc<NodeCache>,
-    pub(crate) node_build_tx: mpsc::Sender<i32>,
+    pub(crate) node_build_tx: Sender<i32>,
     pub(crate) update_tx: UpdateQueueTx,
     pub(crate) write_dispatch: Arc<WriteDispatcher>,
 }
 
 impl OpcuaServerHandle {
     pub fn new(
-        incarnation: uuid::Uuid,
+        incarnation: Uuid,
         config: Arc<OpcuaServerPluginConfig>,
         runtime: Arc<dyn NorthwardRuntimeApi>,
         node_cache: Arc<NodeCache>,
-        node_build_tx: mpsc::Sender<i32>,
+        node_build_tx: Sender<i32>,
         update_tx: UpdateQueueTx,
         write_dispatch: Arc<WriteDispatcher>,
     ) -> Self {
@@ -71,7 +76,7 @@ impl OpcuaServerHandle {
             DropPolicy::BlockWithTimeout => {
                 // Best-effort bounded wait; still keep this short to avoid blocking collection.
                 let tx = self.update_tx.clone();
-                tokio::time::timeout(Duration::from_millis(50), tx.enqueue_blocking(batch))
+                time::timeout(Duration::from_millis(50), tx.enqueue_blocking(batch))
                     .await
                     .map_err(|_| NorthwardError::QueueFull)?
                     .map_err(|_| NorthwardError::NotConnected)?;
@@ -88,7 +93,7 @@ impl OpcuaServerHandle {
 #[async_trait]
 impl NorthwardHandle for OpcuaServerHandle {
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
-        if std::time::Instant::now() >= request.deadline {
+        if Instant::now() >= request.deadline {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
                 operation: "OPC UA delivery admission".into(),

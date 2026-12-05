@@ -20,6 +20,7 @@ use sea_orm::{
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use sqlx::{error as sqlx_error, Error as SqlxError};
 use std::mem::size_of;
 
 const SELECT: &str = "SELECT id,parent_id,name,type,path,component,sort,title,icon,affix_tab,keep_alive,hide_in_menu,hide_children_in_menu FROM menu";
@@ -28,14 +29,14 @@ fn storage(error: DbErr) -> MenuReadError {
     MenuReadError::Storage(StorageError::database(error))
 }
 
-fn database(error: sqlx::Error) -> MenuReadError {
+fn database(error: SqlxError) -> MenuReadError {
     storage(DbErr::Query(RuntimeErr::SqlxError(error.into())))
 }
 
-fn acquire(error: sqlx::Error) -> MenuReadError {
+fn acquire(error: SqlxError) -> MenuReadError {
     storage(match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     })
 }
@@ -53,9 +54,9 @@ fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, MenuR
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked(column).map_err(database)
@@ -148,7 +149,7 @@ impl MenuSnapshot {
             .map_err(|_| MenuReadError::Capacity)?;
         arguments
             .add(status as i16)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
         const SUFFIX: &str = " WHERE status=? ORDER BY sort ASC";
         let size = SELECT
@@ -210,7 +211,7 @@ impl MenuSnapshot {
                 sql.text.push('?');
                 arguments
                     .add(id)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(database)?;
             }
             sql.text.push(')');
@@ -218,7 +219,7 @@ impl MenuSnapshot {
         sql.text.push_str(SUFFIX);
         arguments
             .add(status as i16)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
         Self::read_rows(&db, original, sql, arguments).await
     }
@@ -309,7 +310,7 @@ impl MenuSnapshot {
         }
         if completions != 1 {
             connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
+            return Err(database(SqlxError::Protocol(
                 "menu snapshot omitted completion".into(),
             )));
         }

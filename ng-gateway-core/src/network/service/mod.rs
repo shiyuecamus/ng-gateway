@@ -17,14 +17,18 @@ use ng_gateway_domain::{
         WifiScanResult, WifiScanStatus, WifiStaStatus, WiredStatus,
     },
     error::{NGError, NGResult},
+    lifecycle::StartupContext,
     ports::network::NetworkManagement,
+    settings::{
+        NetworkBusSettings, NetworkProbeSettings, NetworkServiceSettings, NetworkStatusSettings,
+    },
     web::input::RequestInput,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{BackingOwner, Shared},
 };
-use std::time::Instant;
+use std::{io::ErrorKind as StdErrorKind, time::Instant};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, instrument};
 
@@ -71,11 +75,11 @@ impl NetworkService {
     )]
     pub(crate) async fn new(
         original: ByteBudget,
-        startup: &ng_gateway_domain::lifecycle::StartupContext,
-        probe: &ng_gateway_domain::settings::NetworkProbeSettings,
-        status: ng_gateway_domain::settings::NetworkStatusSettings,
-        services: &ng_gateway_domain::settings::NetworkServiceSettings,
-        bus: ng_gateway_domain::settings::NetworkBusSettings,
+        startup: &StartupContext,
+        probe: &NetworkProbeSettings,
+        status: NetworkStatusSettings,
+        services: &NetworkServiceSettings,
+        bus: NetworkBusSettings,
     ) -> NGResult<Self> {
         startup.check()?;
         info!("Initializing network service...");
@@ -110,7 +114,7 @@ impl NetworkService {
             .is_same_domain(receiving.origin().allocation_budget())
         {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         Ok(())
@@ -189,7 +193,7 @@ impl NetworkManagement for NetworkService {
         self.check_receiving(&context)?;
         if !Shared::ptr_eq(detected.origin(), context.origin()) {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let data = NetworkFields::cache_capabilities(&detected, &self.original)

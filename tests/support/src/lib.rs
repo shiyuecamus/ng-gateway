@@ -3,6 +3,7 @@
 pub mod control_context;
 pub mod identity;
 pub mod native_budget;
+pub mod native_logging;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(feature = "sqlite")]

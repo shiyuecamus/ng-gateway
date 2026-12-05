@@ -6,11 +6,16 @@ use super::{
 };
 use crate::{
     domain::{configuration::ConfigurationChange, control::ControlCapacity},
-    error::NGResult,
+    error::{NGError, NGResult},
+    web::input::RequestOrigin,
 };
 use async_trait::async_trait;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::ErrorKind as StdErrorKind,
+};
+use tokio_util::sync::CancellationToken;
 
 /// Inputs the writer rechecks after acquiring the original SQLite fence.
 pub struct ConfigurationWrite<'a> {
@@ -36,6 +41,8 @@ pub struct CommittedConfiguration {
 
 /// Synchronous runtime work at the established points inside the SQLite writer.
 pub trait ConfigurationRuntime: Send {
+    /// Move the original request and process stop authority into the durable CAS.
+    fn commit_authority(&self) -> ConfigurationCommitAuthority;
     /// Claim the runtime gate for a newly inserted channel without waiting.
     fn claim_channel(&mut self, channel_id: i32) -> NGResult<()>;
 
@@ -47,6 +54,27 @@ pub trait ConfigurationRuntime: Send {
 
     /// Retire the uncommitted validation before rolling back a failed mutation.
     fn discard_validation(&mut self);
+}
+
+/// The writer rechecks the original request at admission and immediately before commit.
+pub struct ConfigurationCommitAuthority {
+    pub request: Shared<dyn RequestOrigin>,
+    pub stopping: CancellationToken,
+}
+
+impl ConfigurationCommitAuthority {
+    pub fn check(&self) -> NGResult<()> {
+        self.request.check().map_err(|error| match error.kind() {
+            StdErrorKind::TimedOut => NGError::IoError(error),
+            _ => NGError::InvalidStateError("configuration coordinator is shutting down".into()),
+        })?;
+        if self.stopping.is_cancelled() {
+            return Err(NGError::InvalidStateError(
+                "configuration coordinator is shutting down".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Resolve and commit ordinary configuration changes on the installed store.

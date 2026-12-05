@@ -3,10 +3,10 @@
 //! Routes, editable point keys, configuration generations and association epochs are
 //! authorization snapshots, never components of a physical exclusion identity.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
-    fmt,
-    io::{self, Write},
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::{Error as IoError, Result as StdResult, Write},
     str::FromStr,
 };
 use thiserror::Error;
@@ -41,8 +41,8 @@ impl FromStr for PhysicalAuthorityId {
     }
 }
 
-impl fmt::Display for PhysicalAuthorityId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for PhysicalAuthorityId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         self.0.fmt(formatter)
     }
 }
@@ -317,9 +317,9 @@ fn serialize_address<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok,
 
 fn deserialize_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let value = String::deserialize(deserializer)?;
-    let parsed = value.parse::<u64>().map_err(serde::de::Error::custom)?;
+    let parsed = value.parse::<u64>().map_err(DeserializeError::custom)?;
     if parsed.to_string() != value {
-        return Err(serde::de::Error::custom(
+        return Err(DeserializeError::custom(
             "address must be canonical unsigned decimal text",
         ));
     }
@@ -331,15 +331,15 @@ struct BindingSize {
     limit: usize,
 }
 impl Write for BindingSize {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.bytes = self
             .bytes
             .checked_add(bytes.len())
             .filter(|count| *count <= self.limit)
-            .ok_or_else(|| io::Error::other("control binding bytes exceeded"))?;
+            .ok_or_else(|| IoError::other("control binding bytes exceeded"))?;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -347,11 +347,12 @@ impl Write for BindingSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error;
 
     /// Cancellation support follows the complete physical scope and native completion profile.
     #[test]
     fn cancellation_admits_iec104_object_batches_without_widening_other_profiles(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let object = |space: &str, key: &str| ControlFootprint::Object {
             space: space.into(),
             key: key.into(),
@@ -389,7 +390,7 @@ mod tests {
 
     #[test]
     fn overlapping_ranges_are_normalized_without_changing_exclusion_semantics(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let binding = ControlBinding {
             authority_id: Uuid::new_v4().try_into()?,
             requires_termination: false,
@@ -405,8 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn footprints_are_strict_and_addresses_remain_exact() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn footprints_are_strict_and_addresses_remain_exact() -> Result<(), Box<dyn Error>> {
         assert!(PhysicalAuthorityId::try_from(Uuid::nil()).is_err());
         let footprint = range(9_007_199_254_740_993, 9_007_199_254_740_994);
         let encoded = serde_json::to_value(&footprint)?;
@@ -431,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_footprints_keep_precedence() -> Result<(), Box<dyn std::error::Error>> {
+    fn invalid_footprints_keep_precedence() -> Result<(), Box<dyn Error>> {
         let grant = ControlBinding {
             authority_id: Uuid::new_v4().try_into()?,
             footprints: vec![ControlFootprint::WholeAuthority],
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn execution_coverage_rejects_gaps_profile_changes_and_unreserved_targets(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let mut grant = ControlBinding {
             authority_id: Uuid::new_v4().try_into()?,
             requires_termination: false,

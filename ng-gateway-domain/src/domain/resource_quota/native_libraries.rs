@@ -10,6 +10,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Actual original native load and artifact-size fields.
@@ -71,7 +72,7 @@ impl GlobalQuotaKey for NativeLibraryQuotaKey {
         let max = match self {
             Self::MaxImages => QuotaAmount((usize::MAX as u64).min(i64::MAX as u64)),
             Self::MaxTotalBytes | Self::MaxImageBytes => QuotaAmount(i64::MAX as u64),
-            Self::MaxConcurrentLoads => tokio::sync::Semaphore::MAX_PERMITS.into(),
+            Self::MaxConcurrentLoads => Semaphore::MAX_PERMITS.into(),
         };
         (QuotaAmount(1), max)
     }
@@ -161,6 +162,14 @@ pub struct NativeLibraryQuotaSnapshot {
     pub accepting: bool,
     /// Distinct native artifacts retained or reserved, including mapped rejected artifacts.
     pub images: QuotaUsage,
+    /// Permanently bound runtime slots, including failed image initialization.
+    pub runtimes: QuotaUsage,
+    /// Scheduler workers granted to each runtime slot.
+    pub plugin_worker_threads: u16,
+    /// Additional blocking threads granted to each runtime slot.
+    pub plugin_max_blocking_threads: u16,
+    /// Number of fresh runtime identities denied by the runtime slot ceiling.
+    pub refused_runtimes: QuotaAmount,
     /// Charged file lengths, independent of native heap and dependent library pages.
     pub bytes: QuotaUsage,
     /// Active owned native load or probe jobs and their retained capacity.

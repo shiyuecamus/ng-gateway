@@ -1,0 +1,344 @@
+{
+  "schema_version": 1,
+  "phase": "P01",
+  "scope": "p01_current_rust_behavior",
+  "cases": [
+    {
+      "id": "extension-writer-original-deadline",
+      "invariant": "INV04",
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "writer::tests::queued_extension_write_expires_without_late_mutation",
+      "source": "ng-gateway-repository/tests/unit/writer.rs"
+    },
+    {
+      "id": "driver-removal-refuses-unresolved-alias",
+      "invariant": "INV05",
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "driver_artifact_tests::artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver",
+      "source": "ng-gateway-repository/tests/unit/driver_artifact.rs"
+    },
+    {
+      "id": "driver-removal-keeps-channel-references",
+      "invariant": "INV02",
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "driver_artifact_tests::driver_deletion_cannot_orphan_an_existing_or_later_channel",
+      "source": "ng-gateway-repository/tests/unit/driver_artifact.rs"
+    },
+    {
+      "id": "retired-architecture-commands",
+      "invariant": "INV11",
+      "package": "ng-gateway-xtask",
+      "target": "retired_commands",
+      "name": "retired_architecture_commands_are_rejected",
+      "source": "ng-gateway-xtask/tests/retired_commands.rs"
+    },
+    {
+      "id": "topology-clear-parent-scope-and-owner",
+      "invariant": "INV07",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::device::receiving_tests::clear_targets_keep_parent_scope_order_and_request_credit",
+      "source": "ng-gateway-web/tests/unit/api/boot/device/device.rs"
+    },
+    {
+      "id": "action-clear-device-and-owner",
+      "invariant": "INV07",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::action::receiving_tests::clear_preserves_device_scope",
+      "source": "ng-gateway-web/tests/unit/api/boot/action/action/mod.rs"
+    },
+    {
+      "id": "workbook-import-rollback-and-reopen",
+      "invariant": "INV01",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "configuration::tests::workbook_import_rolls_back_and_reopens",
+      "source": "ng-gateway-core/tests/unit/configuration/mod.rs"
+    },
+    {
+      "id": "control-stale-guard",
+      "invariant": "INV02",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "control::tests::live_registry_stale_drop_keeps_current_registration",
+      "source": "ng-gateway-core/tests/unit/control/mod.rs"
+    },
+    {
+      "id": "control-registry-preserves-occupancy",
+      "invariant": "INV05",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "control::tests::live_registry_failure_keeps_occupied_owner_and_fences_send",
+      "source": "ng-gateway-core/tests/unit/control/mod.rs"
+    },
+    {
+      "id": "control-registry-closes-admission",
+      "invariant": "INV15",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "control::tests::live_registry_fault_closes_admission_and_status",
+      "source": "ng-gateway-core/tests/unit/control/mod.rs"
+    },
+    {
+      "id": "control-generation-and-poison",
+      "invariant": "INV15",
+      "package": "ng-gateway-models",
+      "target": "lib",
+      "name": "control::runtime::tests::generation_exhaustion_and_poison_withdraw_admission",
+      "source": "ng-gateway-models/src/control/runtime.rs"
+    },
+    {
+      "id": "control-recovery-occupancy",
+      "invariant": "INV05",
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "name": "crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occupancy",
+      "source": "ng-gateway-repository/tests/control_operation.rs"
+    },
+    {
+      "id": "control-recovery-completion-budget",
+      "invariant": "INV07",
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "name": "completion_evidence::restart_keeps_one_finite_completion_reservation_without_manufacturing_evidence",
+      "source": "ng-gateway-repository/tests/control_operation/completion_evidence.rs"
+    },
+    {
+      "id": "control-reconciled-late-completion",
+      "invariant": "INV05",
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "name": "completion_evidence::manual_resolution_before_late_completion_retains_history_and_reserved_capacity",
+      "source": "ng-gateway-repository/tests/control_operation/completion_evidence.rs"
+    },
+    {
+      "id": "control-recovery-failure-fences-execution",
+      "invariant": "INV15",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "control::tests::failed_restart_recovery_keeps_control_execution_fenced",
+      "source": "ng-gateway-core/tests/unit/control/mod.rs"
+    },
+    {
+      "id": "mutable-replacement-denies-before-copy",
+      "invariant": "INV08",
+      "package": "ng-gateway-runtime",
+      "target": "bytes_backing",
+      "name": "growth_refuses_before_copy_and_recovers_after_the_old_alias_is_released",
+      "source": "ng-gateway-runtime/tests/bytes_backing.rs"
+    },
+    {
+      "id": "old-and-new-byte-backings-are-charged",
+      "invariant": "INV08",
+      "package": "ng-gateway-runtime",
+      "target": "bytes_backing",
+      "name": "admitted_replacement_holds_both_backings_until_their_last_consumers",
+      "source": "ng-gateway-runtime/tests/bytes_backing.rs"
+    },
+    {
+      "id": "collection-binary-aliases-share-one-backing",
+      "invariant": "INV08",
+      "package": "ng-gateway-sdk",
+      "target": "collection_output",
+      "name": "shared_binary_compacts_once_before_aliasing_and_scalar_views_release_unused_material",
+      "source": "ng-gateway-sdk/tests/collection_output.rs"
+    },
+    {
+      "id": "northward-owned-sender-replacement",
+      "invariant": "INV10",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::bus::tests::physical_resize_reopens_original_queue_on_expiry_then_joins_and_replaces_it",
+      "source": "ng-gateway-core/tests/unit/northward/bus.rs"
+    },
+    {
+      "id": "native-images-refused-before-metadata",
+      "invariant": "INV15",
+      "package": "ng-gateway-native",
+      "target": "plugin_identity_gate",
+      "name": "probes_reject_before_calling_any_metadata_or_initialization",
+      "source": "ng-gateway-native/tests/plugin_identity_gate.rs"
+    },
+    {
+      "id": "application-single-installation",
+      "invariant": "INV09",
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "name": "application::process::tests::single_installed_application",
+      "source": "ng-gateway-app/tests/unit/process.rs"
+    },
+    {
+      "id": "startup-partial-activation-rollback",
+      "invariant": "INV09",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_partial_gateway_activation_retires_before_failed_ui_start_returns",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "startup-original-deadline",
+      "invariant": "INV09",
+      "package": "ng-gateway-bin",
+      "target": "authentication_streams",
+      "name": "real_original_startup_deadline_never_publishes_ready",
+      "source": "ng-gateway-bin/tests/authentication_streams.rs"
+    },
+    {
+      "id": "shutdown-repeated-causes",
+      "invariant": "INV09",
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "name": "application::shutdown::tests::both_original_causes_and_shared_failure_survive_repeated_drain",
+      "source": "ng-gateway-app/tests/unit/shutdown.rs"
+    },
+    {
+      "id": "native-closed-worker-slot-replacement",
+      "invariant": "INV07",
+      "package": "ng-gateway-runtime",
+      "target": "lib",
+      "name": "admission::native::tests::replacement_waits_for_the_supervisor_after_native_join",
+      "source": "ng-gateway-runtime/tests/unit/admission/native.rs"
+    },
+    {
+      "id": "native-cancelled-supervisor-keeps-join",
+      "invariant": "INV04",
+      "package": "ng-gateway-runtime",
+      "target": "lib",
+      "name": "admission::native::tests::cancelled_supervisor_does_not_reopen_capacity_during_blocking_join",
+      "source": "ng-gateway-runtime/tests/unit/admission/native.rs"
+    },
+    {
+      "id": "web-tls-managed-der-owning-reload",
+      "invariant": "INV12",
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "tls::crypto::crypto_tests::managed_bootstrap_and_reload_keep_exact_committed_authority_and_leaf",
+      "source": "ng-gateway-web/tests/unit/tls/crypto.rs"
+    },
+    {
+      "id": "iec104-kernel-independent-apci-vectors",
+      "invariant": "INV13",
+      "package": "ng-proto-iec104",
+      "target": "frame",
+      "name": "independent_information_supervisory_and_all_unnumbered_vectors",
+      "source": "ng-gateway-protocols/iec104/tests/frame.rs"
+    },
+    {
+      "id": "iec104-kernel-malformed-apci-refused",
+      "invariant": "INV13",
+      "package": "ng-proto-iec104",
+      "target": "frame",
+      "name": "malformed_control_and_payload_are_precise_failures",
+      "source": "ng-gateway-protocols/iec104/tests/frame.rs"
+    },
+    {
+      "id": "app-delete-rollback-cause",
+      "invariant": "INV14",
+      "package": "ng-gateway-repository",
+      "target": "app_configuration",
+      "name": "app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout",
+      "source": "ng-gateway-repository/tests/app_configuration.rs"
+    },
+    {
+      "id": "native-driver-log-queue-refusal-and-recovery",
+      "invariant": "INV07",
+      "package": "ng-gateway-common",
+      "target": "lib",
+      "name": "log::driver::tests::refusal_keeps_queued_credit",
+      "source": "ng-gateway-common/src/log/driver.rs"
+    },
+    {
+      "id": "native-plugin-log-queue-refusal-and-recovery",
+      "invariant": "INV07",
+      "package": "ng-gateway-common",
+      "target": "lib",
+      "name": "log::plugin::tests::refusal_keeps_queued_credit",
+      "source": "ng-gateway-common/src/log/plugin.rs"
+    },
+    {
+      "id": "native-log-queue-replacement-peak",
+      "invariant": "INV08",
+      "package": "ng-gateway-common",
+      "target": "lib",
+      "name": "log::queue::tests::growth_preserves_fifo",
+      "source": "ng-gateway-common/src/log/queue.rs"
+    },
+    {
+      "id": "snapshot-fifo-full-reuse",
+      "invariant": "INV07",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::snapshot_gc::queue::tests::full_fifo_reuses_backing",
+      "source": "ng-gateway-core/src/southward/snapshot_gc/queue.rs"
+    },
+    {
+      "id": "snapshot-fifo-original-budget",
+      "invariant": "INV07",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::snapshot_gc::queue::tests::fifo_refuses_before_allocation",
+      "source": "ng-gateway-core/src/southward/snapshot_gc/queue.rs"
+    },
+    {
+      "id": "snapshot-fifo-cancelled-wait",
+      "invariant": "INV04",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::snapshot_gc::queue::tests::dropped_wait_preserves_wake",
+      "source": "ng-gateway-core/src/southward/snapshot_gc/queue.rs"
+    },
+    {
+      "id": "snapshot-fifo-start-rollback",
+      "invariant": "INV09",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::snapshot_gc::lifecycle_tests::partial_admission_retains_worker",
+      "source": "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs"
+    },
+    {
+      "id": "snapshot-fifo-active-prune",
+      "invariant": "INV09",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::snapshot_gc::lifecycle_tests::stop_waits_for_prune",
+      "source": "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs"
+    },
+    {
+      "id": "snapshot-fifo-original-deadline",
+      "invariant": "INV09",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::snapshot_gc::lifecycle_tests::expired_stop_retains_prune",
+      "source": "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs"
+    }
+  ],
+  "baseline_source_paths": {
+    "ng-gateway-repository/tests/channel_configuration.rs": "ng-gateway-repository/tests/unit/channel_configuration.rs",
+    "ng-gateway-core/tests/unit/southward/ingress.rs": "ng-gateway-core/tests/unit/southward/ingress/mod.rs",
+    "ng-gateway-core/tests/unit/northward/extension.rs": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
+    "ng-gateway-repository/tests/unit/resource_alarm/app_queue/mod.rs": "ng-gateway-repository/tests/unit/resource_alarm/app_queue.rs",
+    "ng-gateway-common/tests/unit/process.rs": "ng-gateway-app/tests/unit/process.rs",
+    "ng-gateway-common/tests/unit/shutdown.rs": "ng-gateway-app/tests/unit/shutdown.rs"
+  },
+  "baseline_case_coordinates": {
+    "late-configuration-completion": {
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "channel_configuration_tests::repeated_advance_and_late_finish_cannot_overwrite_a_new_desire"
+    },
+    "startup-constructor-retirement": {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "name": "application::process::tests::cancellation_retains_constructor_until_real_exit_and_preserves_late_error"
+    },
+    "shutdown-original-deadline": {
+      "package": "ng-gateway-app",
+      "target": "lib",
+      "name": "application::shutdown::tests::cancelled_shutdown_does_not_renew_its_deadline_or_close_the_journal_early"
+    }
+  }
+}

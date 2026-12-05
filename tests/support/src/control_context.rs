@@ -6,11 +6,15 @@ use ng_gateway_models::control::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-    control::{ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
+    control::{
+        ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget,
+        ProtocolCompletion,
+    },
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     southward::RuntimeDevice,
 };
+use serde_json::Value;
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -47,7 +51,7 @@ impl JournalProbe {
 
 #[async_trait::async_trait]
 impl ControlProgress for JournalProbe {
-    async fn validate_completion_evidence(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
         self.preflights.fetch_add(1, Ordering::AcqRel);
         let limit = self.completion_byte_limit.ok_or_else(|| {
             DriverError::ValidationError("unexpected audit-budget preflight".into())
@@ -67,21 +71,17 @@ impl ControlProgress for JournalProbe {
         self.dispatches.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
-    async fn record_selected(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selected(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError(
             "unexpected test selection".into(),
         ))
     }
-    async fn record_awaiting_termination(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_awaiting_termination(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError(
             "unexpected test enhanced control".into(),
         ))
     }
-    async fn record_termination(
-        &self,
-        _: ng_gateway_sdk::control::ProtocolCompletion,
-        _: serde_json::Value,
-    ) -> DriverResult<()> {
+    async fn record_termination(&self, _: ProtocolCompletion, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError(
             "unexpected test termination".into(),
         ))
@@ -91,13 +91,13 @@ impl ControlProgress for JournalProbe {
             "unexpected retained selection".into(),
         ))
     }
-    async fn record_selection_released(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_released(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ExecutionError(
             "unexpected selection release".into(),
         ))
     }
 
-    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::ExecutionError(
             "unexpected selection cancellation".into(),

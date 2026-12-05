@@ -19,13 +19,14 @@ use ng_proto_iec104::{
 };
 use std::{
     collections::{HashSet, VecDeque},
+    future, mem,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    task::{JoinHandle, JoinSet},
-    time::{Interval, Sleep},
+    task::{self, JoinHandle, JoinSet},
+    time::{self, Interval, MissedTickBehavior, Sleep},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -44,9 +45,9 @@ pub(crate) struct Schedule {
 impl Schedule {
     /// Conservative logical metadata allowance; this is not a resident-RSS claim.
     pub(crate) const fn retained_bytes_per_target() -> usize {
-        std::mem::size_of::<Target>()
-            + 2 * std::mem::size_of::<Scheduled>()
-            + 4 * std::mem::size_of::<NativeTarget>()
+        mem::size_of::<Target>()
+            + 2 * mem::size_of::<Scheduled>()
+            + 4 * mem::size_of::<NativeTarget>()
     }
 
     fn new(target_count: usize) -> DriverResult<Self> {
@@ -94,9 +95,9 @@ impl Deadline {
                 })
             })
             .transpose()?;
-        Ok(Self(when.map(|when| {
-            Box::pin(tokio::time::sleep_until(when.into()))
-        })))
+        Ok(Self(
+            when.map(|when| Box::pin(time::sleep_until(when.into()))),
+        ))
     }
 
     fn received(&mut self, at: Instant, duration: Duration) -> DriverResult<()> {
@@ -114,7 +115,7 @@ impl Deadline {
     async fn wait(&mut self) {
         match &mut self.0 {
             Some(timer) => timer.as_mut().await,
-            None => std::future::pending::<()>().await,
+            None => future::pending::<()>().await,
         }
     }
 }
@@ -126,8 +127,8 @@ impl OptionalInterval {
         Self(if seconds == 0 {
             None
         } else {
-            let mut timer = tokio::time::interval(Duration::from_secs(u64::from(seconds)));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut timer = time::interval(Duration::from_secs(u64::from(seconds)));
+            timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
             timer.reset();
             Some(timer)
         })
@@ -138,7 +139,7 @@ impl OptionalInterval {
             Some(timer) => {
                 timer.tick().await;
             }
-            None => std::future::pending::<()>().await,
+            None => future::pending::<()>().await,
         }
     }
 }
@@ -180,7 +181,7 @@ impl Session for Iec104Session {
         let ready = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => false,
-            result = tokio::time::timeout(Duration::from_millis(timeout_ms), self.proto_session.wait_for_state(ConnectionLifecycle::Active)) => result.unwrap_or(false),
+            result = time::timeout(Duration::from_millis(timeout_ms), self.proto_session.wait_for_state(ConnectionLifecycle::Active)) => result.unwrap_or(false),
         };
         if !ready {
             cancel.cancel();
@@ -302,7 +303,7 @@ impl Session for Iec104Session {
                 _ = counter.tick() => {
                     if let Err(error)=schedule.enqueue(&self.targets,Kind::Counter,timeout) { failure=Some(error);break; }
                 }
-                _ = tokio::task::yield_now(), if !schedule.pending.is_empty() && jobs.len()<usize::from(config.interrogation_parallelism) => {}
+                _ = task::yield_now(), if !schedule.pending.is_empty() && jobs.len()<usize::from(config.interrogation_parallelism) => {}
                 _ = silence.wait() => {
                     tracing::warn!(channel_id=self.channel.id,timeout_secs=config.data_silence_timeout_secs,"qualified process-data silence; requesting reconnect");
                     self.handle.request_reconnect("qualified process-data silence");

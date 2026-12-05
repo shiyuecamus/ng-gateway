@@ -1,5 +1,7 @@
 use super::control_tests::{command, config, frame, Connected};
 use crate::framing::Codec;
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use ng_gateway_models::control::{
     binding::{ControlBinding, ControlFootprint},
@@ -17,7 +19,7 @@ use ng_gateway_sdk::{
 };
 
 use ng_proto_iec104::{
-    asdu::{Asdu, Cause},
+    asdu::{Asdu, Cause, TypeId},
     frame::{Apdu, Kind},
 };
 use serde_json::{json, Value};
@@ -28,12 +30,17 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, sync::Notify, task::JoinHandle, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::Notify,
+    task::{self, JoinHandle},
+    time::{self, timeout},
+};
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
 /// Dropping the caller while k is full must close the exact native writer admission gate.
 #[tokio::test]
-async fn dropped_batch_waiter_prevents_queued_command_from_escaping_after_ack() -> anyhow::Result<()>
+async fn dropped_batch_waiter_prevents_queued_command_from_escaping_after_ack() -> AnyhowResult<()>
 {
     let mut connected = Connected::new(config()).await?;
     connected.write(6).await?;
@@ -58,7 +65,7 @@ async fn dropped_batch_waiter_prevents_queued_command_from_escaping_after_ack() 
             }
             waiting.await;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     })
     .await??;
     owner.abort();
@@ -73,7 +80,7 @@ async fn dropped_batch_waiter_prevents_queued_command_from_escaping_after_ack() 
 /// A small Bytes view cannot retain its large source allocation through a late wait.
 #[tokio::test]
 async fn retained_command_detaches_small_payload_before_dispatch_and_confirmation_wait(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     struct Backing {
         bytes: Vec<u8>,
         dropped: Arc<AtomicBool>,
@@ -94,7 +101,7 @@ async fn retained_command_detaches_small_payload_before_dispatch_and_confirmatio
     let mut backing = vec![0; 1024 * 1024];
     backing[..4].copy_from_slice(&[7, 0, 0, 1]);
     let mut request = command(7)?;
-    request.raw = bytes::Bytes::from_owner(Backing {
+    request.raw = Bytes::from_owner(Backing {
         bytes: backing,
         dropped: Arc::clone(&dropped),
     })
@@ -139,7 +146,7 @@ impl Audit {
         self.changed.notify_waiters();
         Ok(())
     }
-    async fn wait_callback(&self, field: &str) -> anyhow::Result<Value> {
+    async fn wait_callback(&self, field: &str) -> AnyhowResult<Value> {
         timeout(Duration::from_secs(2), async {
             loop {
                 let changed = self.changed.notified();
@@ -210,7 +217,7 @@ impl ControlProgress for Audit {
     }
 }
 
-fn context(audit: &Arc<Audit>, deadline: Instant) -> anyhow::Result<ControlContext> {
+fn context(audit: &Arc<Audit>, deadline: Instant) -> AnyhowResult<ControlContext> {
     let progress = Arc::clone(audit);
     // This standalone fixture owns its receiving domain; it is not a host identity witness.
     let fixture_original = ByteBudget::try_new(1024 * 1024)?;
@@ -257,7 +264,7 @@ fn launch(
     tokio::spawn(async move { session.execute_control(commands, context, phase).await })
 }
 
-async fn information(peer: &mut Framed<TcpStream, Codec>) -> anyhow::Result<Apdu> {
+async fn information(peer: &mut Framed<TcpStream, Codec>) -> AnyhowResult<Apdu> {
     loop {
         let apdu = frame(peer).await?;
         if matches!(apdu.header.kind(), Kind::Information { .. }) {
@@ -273,7 +280,7 @@ async fn response(
     negative: bool,
     send: &mut u16,
     receive: u16,
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut asdu = command.clone();
     asdu.identifier.transmission.cause = cause;
     asdu.identifier.transmission.negative = negative;
@@ -285,7 +292,7 @@ async fn response(
 /// S-ACK, telemetry queue overflow and unrelated replies cannot complete a command.
 #[tokio::test]
 async fn exact_application_confirmation_precedes_lossy_telemetry_and_requires_termination(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(16384);
     let request = command(7)?;
@@ -313,9 +320,9 @@ async fn exact_application_confirmation_precedes_lossy_telemetry_and_requires_te
         match field {
             0 => other.identifier.originator = 9,
             1 => other.identifier.common_address = 2,
-            2 => other.raw = bytes::Bytes::from_static(&[7, 0, 1, 1]),
+            2 => other.raw = Bytes::from_static(&[7, 0, 1, 1]),
             3 => other.identifier.transmission.test = true,
-            _ => other.raw = bytes::Bytes::from_static(&[7, 0, 0, 0]),
+            _ => other.raw = Bytes::from_static(&[7, 0, 0, 0]),
         }
         response(
             &mut connected.peer,
@@ -329,7 +336,7 @@ async fn exact_application_confirmation_precedes_lossy_telemetry_and_requires_te
     }
     for _ in 0..1050 {
         let mut monitor = request.clone();
-        monitor.identifier.type_id = ng_proto_iec104::asdu::TypeId::M_SP_NA_1;
+        monitor.identifier.type_id = TypeId::M_SP_NA_1;
         response(
             &mut connected.peer,
             &monitor,
@@ -351,7 +358,7 @@ async fn exact_application_confirmation_precedes_lossy_telemetry_and_requires_te
     .await?;
     assert!(timeout(Duration::from_millis(60), async {
         while !owner.is_finished() {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await
@@ -378,8 +385,8 @@ async fn exact_application_confirmation_precedes_lossy_telemetry_and_requires_te
 
 /// A batch stops after the negative response and reports exact earlier effects and unsent tail.
 #[tokio::test]
-async fn batch_rejection_preserves_positive_termination_and_proven_unsent_tail(
-) -> anyhow::Result<()> {
+async fn batch_rejection_preserves_positive_termination_and_proven_unsent_tail() -> AnyhowResult<()>
+{
     // Three commands require three retained slots; the transmission window remains one.
     let mut settings = config();
     settings.send_queue_capacity = 3;
@@ -450,7 +457,7 @@ async fn batch_rejection_preserves_positive_termination_and_proven_unsent_tail(
 /// Deadline expiry returns unknown, keeps the native target occupied and accepts only original late evidence.
 #[tokio::test]
 async fn late_termination_retains_its_owner_and_excludes_a_new_command_to_the_same_target(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(16384);
     let request = command(7)?;
@@ -537,7 +544,7 @@ async fn late_termination_retains_its_owner_and_excludes_a_new_command_to_the_sa
 
 /// Shutdown joins the pending owner; a written command cannot become a successful dispatch.
 #[tokio::test]
-async fn shutdown_drains_pending_confirmation_without_replay_or_false_success() -> anyhow::Result<()>
+async fn shutdown_drains_pending_confirmation_without_replay_or_false_success() -> AnyhowResult<()>
 {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(16384);
@@ -564,8 +571,8 @@ async fn shutdown_drains_pending_confirmation_without_replay_or_false_success() 
 
 /// Native resource and audit admission happen before the persistent send grant.
 #[tokio::test]
-async fn audit_or_native_capacity_failure_has_zero_grants_and_zero_wire_writes(
-) -> anyhow::Result<()> {
+async fn audit_or_native_capacity_failure_has_zero_grants_and_zero_wire_writes() -> AnyhowResult<()>
+{
     let mut connected = Connected::new(config()).await?;
     for (maximum, commands) in [
         (1, vec![command(7)?]),
@@ -602,7 +609,7 @@ async fn audit_or_native_capacity_failure_has_zero_grants_and_zero_wire_writes(
 /// A queued request whose writer was never claimed is a proven zero-send completion.
 #[tokio::test]
 async fn full_window_expiry_reports_not_sent_and_cannot_escape_after_acknowledgement(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     connected.write(6).await?;
     information(&mut connected.peer).await?;
@@ -624,7 +631,7 @@ async fn full_window_expiry_reports_not_sent_and_cannot_escape_after_acknowledge
 }
 
 /// Native selection uses literal independent SE bits; production phase encoding is not its oracle.
-fn select_command(address: u16) -> anyhow::Result<Asdu> {
+fn select_command(address: u16) -> AnyhowResult<Asdu> {
     let mut request = command(address)?;
     let mut raw = request.raw.to_vec();
     *raw.last_mut()
@@ -635,7 +642,7 @@ fn select_command(address: u16) -> anyhow::Result<Asdu> {
 
 /// A mixed batch selects first, journals Operate independently and waits for each ACT_TERM.
 #[tokio::test]
-async fn mixed_sbo_and_direct_batch_has_one_select_and_one_operate_grant() -> anyhow::Result<()> {
+async fn mixed_sbo_and_direct_batch_has_one_select_and_one_operate_grant() -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     let selected = select_command(7)?;
@@ -741,8 +748,8 @@ async fn mixed_sbo_and_direct_batch_has_one_select_and_one_operate_grant() -> an
 
 /// Host cancellation revokes Operate; only the separately granted DEACT_CON releases selection.
 #[tokio::test]
-async fn refused_operate_cancels_selection_or_keeps_unknown_on_negative_cancel(
-) -> anyhow::Result<()> {
+async fn refused_operate_cancels_selection_or_keeps_unknown_on_negative_cancel() -> AnyhowResult<()>
+{
     for negative in [false, true] {
         let mut connected = Connected::new(config()).await?;
         let audit = Audit::new(65536);
@@ -829,7 +836,7 @@ async fn refused_operate_cancels_selection_or_keeps_unknown_on_negative_cancel(
 /// A positive late Select is retained on the original operation and cannot authorize Execute.
 #[tokio::test]
 async fn late_select_records_original_facts_after_waiter_completion_and_keeps_native_target(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     let selected = select_command(7)?;
@@ -841,7 +848,7 @@ async fn late_select_records_original_facts_after_waiter_completion_and_keeps_na
     );
     information(&mut connected.peer).await?;
     connected.peer.send(Apdu::supervisory(1)?).await?;
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    time::sleep(Duration::from_millis(160)).await;
     assert!(matches!(
         timeout(Duration::from_secs(2), owner).await???,
         ControlOutcome::Indeterminate { .. }
@@ -883,7 +890,7 @@ async fn late_select_records_original_facts_after_waiter_completion_and_keeps_na
 /// Definite mixed-batch results permit partial completion only after all selections are consumed.
 #[tokio::test]
 async fn mixed_sbo_batch_partial_result_preserves_success_rejection_and_unsent_tail(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut settings = config();
     settings.send_queue_capacity = 4;
     let mut connected = Connected::new(settings).await?;
@@ -960,7 +967,7 @@ async fn mixed_sbo_batch_partial_result_preserves_success_rejection_and_unsent_t
 /// Rejection of an SBO Execute cannot pretend the preceding remote selection was released.
 #[tokio::test]
 async fn rejected_sbo_execute_retains_unknown_selection_and_known_prior_completion(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     let first = select_command(7)?;
@@ -1034,8 +1041,8 @@ async fn rejected_sbo_execute_retains_unknown_selection_and_known_prior_completi
 
 /// A partly selected action cancels only its confirmed subset and proves every Execute unsent.
 #[tokio::test]
-async fn partial_selection_rejection_releases_confirmed_subset_without_execute(
-) -> anyhow::Result<()> {
+async fn partial_selection_rejection_releases_confirmed_subset_without_execute() -> AnyhowResult<()>
+{
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     let first = select_command(7)?;
@@ -1102,7 +1109,7 @@ async fn partial_selection_rejection_releases_confirmed_subset_without_execute(
 
 /// Authority loss denies Cancel as well as Operate; the peer sees no additional side effect.
 #[tokio::test]
-async fn denied_cancel_keeps_selection_and_has_zero_cancel_wire_bytes() -> anyhow::Result<()> {
+async fn denied_cancel_keeps_selection_and_has_zero_cancel_wire_bytes() -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     audit.deny_operate.store(true, Ordering::Release);
@@ -1144,7 +1151,7 @@ async fn denied_cancel_keeps_selection_and_has_zero_cancel_wire_bytes() -> anyho
 
 /// Cancel uses the original deadline; its late positive reply releases only the original selection.
 #[tokio::test]
-async fn late_cancel_reply_is_joined_without_extending_any_send_deadline() -> anyhow::Result<()> {
+async fn late_cancel_reply_is_joined_without_extending_any_send_deadline() -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     audit.deny_operate.store(true, Ordering::Release);
@@ -1172,7 +1179,7 @@ async fn late_cancel_reply_is_joined_without_extending_any_send_deadline() -> an
         .ok_or_else(|| anyhow::anyhow!("no Cancel"))?;
     assert_eq!(cancel.identifier.transmission.cause, Cause::Deactivation);
     connected.peer.send(Apdu::supervisory(2)?).await?;
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    time::sleep(Duration::from_millis(220)).await;
     assert!(matches!(
         timeout(Duration::from_secs(2), owner).await???,
         ControlOutcome::Indeterminate { .. }
@@ -1198,7 +1205,7 @@ async fn late_cancel_reply_is_joined_without_extending_any_send_deadline() -> an
 
 /// Phase images consume retained bytes, while a single logical control needs one count slot.
 #[tokio::test]
-async fn one_sbo_control_completes_with_one_native_count_slot() -> anyhow::Result<()> {
+async fn one_sbo_control_completes_with_one_native_count_slot() -> AnyhowResult<()> {
     let mut settings = config();
     settings.send_queue_capacity = 1;
     let mut connected = Connected::new(settings).await?;
@@ -1253,7 +1260,7 @@ async fn one_sbo_control_completes_with_one_native_count_slot() -> anyhow::Resul
 /// A missing application reply cannot keep the caller in front of actual association shutdown.
 #[tokio::test]
 async fn link_ack_without_select_confirmation_finishes_waiter_but_retains_native_work(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     let selected = select_command(7)?;
@@ -1294,7 +1301,7 @@ async fn link_ack_without_select_confirmation_finishes_waiter_but_retains_native
 /// An original late negative Select is definite rejection, without a new Execute or Cancel.
 #[tokio::test]
 async fn late_negative_select_records_original_rejection_after_waiter_completion(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let mut connected = Connected::new(config()).await?;
     let audit = Audit::new(65536);
     let selected = select_command(7)?;

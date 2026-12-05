@@ -7,7 +7,10 @@ mod read;
 #[path = "../../tests/unit/resource_alarm/reads.rs"]
 mod read_tests;
 
-use crate::persistence::resource_quota::unresolved_in;
+use crate::{
+    persistence::resource_quota::unresolved_in,
+    writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
@@ -20,19 +23,20 @@ use ng_gateway_domain::{
         },
         resource_quota::{
             web_http_ingress::QuotaManagementSnapshot, ExtensionStoreQuotaPatch,
-            ExtensionStoreQuotaSnapshot, QuotaAmount, QuotaChangePhase,
+            ExtensionStoreQuotaSnapshot, ExtensionStoreRefusal, QuotaAmount, QuotaChangePhase,
         },
     },
     error::{storage::StorageError, NGError, NGResult},
     ports::{quota_alarm::QuotaAlarmWriter, runtime_quotas::QuotaPublicationGrant},
     settings::ExtensionStoreSettings,
 };
+use ng_gateway_runtime::admission::ByteLease;
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, QueryResult,
     Statement, TransactionTrait, Value,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem, sync::Arc};
 use uuid::Uuid;
 
 /// Bound one scope's historical records without aging out active recovery evidence.
@@ -53,11 +57,12 @@ const RECORD_COLUMNS: &str = "id, rule_id, active, revision, record";
 /// SQLite owns the history and exact rule revision on the process-installed alarm pool.
 pub struct SqliteQuotaAlarms {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl SqliteQuotaAlarms {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 }
 
@@ -123,76 +128,26 @@ impl QuotaAlarmWriter for SqliteQuotaAlarms {
         actor_id: i32,
         grant: &QuotaPublicationGrant,
     ) -> NGResult<QuotaAlarmRule> {
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
-        if let Some(app_id) = scope.app_id() {
-            if transaction
-                .query_one_raw(statement("SELECT id FROM app WHERE id=?", [app_id.into()]))
-                .await
-                .map_err(StorageError::database)?
-                .is_none()
-            {
-                return Err(StorageError::EntityNotFound("Installed application".into()).into());
-            }
-        }
-        let previous = read::rules_in(&transaction, scope)
-            .await?
-            .into_iter()
-            .find(|rule| rule.id == edit.rule_id)
-            .ok_or_else(|| StorageError::EntityNotFound("Quota alarm rule".into()))?;
-        let next = edit.edit(&previous)?;
-        if previous != next {
-            grant.check()?;
-            let affected = transaction
-                .execute_raw(statement(
-                    "UPDATE quota_alarm_rule
-                     SET revision=?,enabled=?,high_threshold=?,clear_threshold=?,fire_after_ms=?,recover_after_ms=?
-                     WHERE id=? AND revision=?",
-                    [
-                        signed(next.revision)?.into(),
-                        i32::from(next.enabled).into(),
-                        i64::from(next.high_threshold).into(),
-                        i64::from(next.clear_threshold).into(),
-                        signed(next.fire_after_ms)?.into(),
-                        signed(next.recover_after_ms)?.into(),
-                        next.id.into(),
-                        signed(previous.revision)?.into(),
-                    ],
-                ))
-                .await.map_err(StorageError::database)?;
-            if affected.rows_affected() != 1 {
-                return Err(NGError::ConfigurationConflict(
-                    "The quota alarm rule was updated concurrently".into(),
-                ));
-            }
-            let event = serde_json::to_string(&RuleAudit {
-                actor_id,
-                previous: &previous,
-                next: &next,
-            })
-            .map_err(|_| invalid_record())?;
-            let logged = transaction
-                .execute_raw(statement(
-                    "INSERT INTO quota_alarm_rule_event(rule_id,recorded_at_ms,event)
-                     SELECT ?,?,? WHERE
-                     (SELECT count(*) FROM quota_alarm_rule_event WHERE rule_id=?)<?
-                     AND (?=0 OR (SELECT rule_edits FROM quota_alarm_app_history_budget WHERE id=1)<?)",
-                    [
-                        next.id.into(),
-                        Utc::now().timestamp_millis().into(),
-                        event.into(),
-                        next.id.into(),
-                        MAX_RULE_EVENTS.into(),
-                        scope.app_id().unwrap_or(0).into(),
-                        APP_ARCHIVE_LIMIT.into(),
-                    ],
-                ))
-                .await.map_err(StorageError::database)?;
-            if logged.rows_affected() != 1 {
-                return Err(NGError::DataAdmission);
-            }
-        }
-        transaction.commit().await.map_err(StorageError::database)?;
-        Ok(next)
+        let bytes = 0;
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes,
+                    work: 4,
+                    deadline: None,
+                },
+                || {
+                    Ok(EditRule {
+                        scope,
+                        edit,
+                        actor_id,
+                        grant: grant.clone(),
+                        _credit: self.writer.retain_input(bytes)?,
+                    })
+                },
+            )
+            .await
     }
 
     /// Acknowledge or silence exactly one current alarm. Recovery remains an observer decision.
@@ -204,81 +159,27 @@ impl QuotaAlarmWriter for SqliteQuotaAlarms {
         actor_id: i32,
         grant: &QuotaPublicationGrant,
     ) -> NGResult<QuotaAlarm> {
-        let now = Utc::now();
-        action.validate(now)?;
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
-        let row = transaction
-            .query_one_raw(statement(
-                &format!(
-                    "SELECT {RECORD_COLUMNS} FROM quota_alarm WHERE id=?
-                     AND rule_id IN (SELECT id FROM quota_alarm_rule WHERE resource=? AND app_id=?)"
-                ),
-                [
-                    id.to_string().into(),
-                    scope.resource().as_str().into(),
-                    scope.app_id().unwrap_or(0).into(),
-                ],
-            ))
-            .await
-            .map_err(StorageError::database)?
-            .ok_or_else(|| StorageError::EntityNotFound("Quota alarm".into()))?;
-        let mut current = StoredAlarm::decode(row)?;
-        let previous = current.alarm.phase;
-        if !matches!(
-            previous,
-            QuotaAlarmPhase::Firing | QuotaAlarmPhase::Acknowledged
-        ) {
-            return Err(NGError::ConfigurationConflict(
-                "Only a firing or acknowledged alarm can be changed".into(),
-            ));
-        }
-        let mut acknowledged = false;
-        if action.acknowledge && previous == QuotaAlarmPhase::Firing {
-            current.alarm.acknowledged_by = Some(actor_id);
-            current.alarm.phase = QuotaAlarmPhase::Acknowledged;
-            acknowledged = true;
-        }
-        let silenced = action
-            .silence_until
-            .filter(|deadline| current.alarm.silenced_until != Some(*deadline));
-        if let Some(expiry) = silenced {
-            current.alarm.silenced_until = Some(expiry);
-        }
-        if acknowledged || silenced.is_some() {
-            let count = transaction
-                .query_one_raw(statement(
-                    "SELECT count(*) AS used FROM quota_alarm_event WHERE alarm_id=?",
-                    [id.to_string().into()],
-                ))
-                .await
-                .map_err(StorageError::database)?
-                .ok_or_else(invalid_record)?
-                .try_get::<i64>("", "used")
-                .map_err(StorageError::database)?;
-            if count >= OPERATOR_EVENT_BOUND {
-                return Err(NGError::DataAdmission);
-            }
-            grant.check()?;
-            current.alarm.updated_at = current.alarm.updated_at.max(now);
-            current.save(&transaction).await?;
-            append_event(
-                &transaction,
-                id,
-                now,
-                &OperatorAudit {
-                    kind: "operator",
-                    actor_id,
-                    previous,
-                    phase: current.alarm.phase,
-                    acknowledged,
-                    silenced_until: silenced,
-                    reason: action.reason.trim(),
+        let bytes = action.reason.capacity();
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes,
+                    work: 4,
+                    deadline: None,
+                },
+                || {
+                    Ok(Administer {
+                        scope,
+                        id,
+                        action,
+                        actor_id,
+                        grant: grant.clone(),
+                        _credit: self.writer.retain_input(bytes)?,
+                    })
                 },
             )
-            .await?;
-        }
-        transaction.commit().await.map_err(StorageError::database)?;
-        Ok(current.alarm)
+            .await
     }
 }
 
@@ -287,93 +188,34 @@ impl SqliteQuotaAlarms {
     /// A scheduling or storage gap cannot count toward continuous pressure or recovery.
     pub async fn observe(
         &self,
-        sample: &ExtensionStoreQuotaSnapshot,
+        sample: ExtensionStoreQuotaSnapshot,
         prior: Option<QuotaAlarmPriorSample>,
         source_policy: Option<ExtensionStoreSettings>,
-        management: Option<(&QuotaManagementSnapshot, Option<QuotaAlarmPriorSample>)>,
+        management: Option<(QuotaManagementSnapshot, Option<QuotaAlarmPriorSample>)>,
     ) -> NGResult<AlarmObservation> {
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
-        let rules = Self::all_rules(&transaction).await?;
-        let mut active = active_alarms(&transaction, 0, 0).await?;
-        let unresolved = unresolved_in::<ExtensionStoreQuotaPatch>(&transaction).await?;
-        let journal = ExtensionStoreAlarmJournalFacts {
-            external_source_drift: match (unresolved.is_none(), source_policy) {
-                (true, Some(policy)) => Some(!sample.has_policy(&policy)),
-                _ => None,
-            },
-            desired_mismatch: unresolved.as_ref().is_some_and(|change| {
-                change.phase == QuotaChangePhase::DesiredCommitted
-                    && !sample.has_policy(&change.intent.desired)
-            }),
-            persistence_unsettled: unresolved.as_ref().is_some_and(|change| {
-                matches!(
-                    change.phase,
-                    QuotaChangePhase::Prepared | QuotaChangePhase::RecoveryRequired
-                )
-            }),
-        };
-        let management = management
-            .map(|(sample, prior)| (sample, QuotaAlarmEvidence::quota_management(sample, prior)));
-        let management_current =
-            management.is_some_and(|(_, evidence)| evidence.pressure.is_some());
-        let extension_context = TransitionSource::ExtensionStore {
-            refusals_total: sample.refusals_total,
-            desired_mismatch: journal.desired_mismatch,
-            persistence_unsettled: journal.persistence_unsettled,
-            external_source_drift: journal.external_source_drift,
-        };
-        let mut extension_history_saturated = false;
-        let mut management_history_saturated = false;
-        let mut notifications = Vec::with_capacity(RULE_COUNT);
-        for rule in rules {
-            let (evidence, policy_revision, source, history_saturated, notify) = match rule.scope {
-                QuotaAlarmScope::ExtensionStore => (
-                    QuotaAlarmEvidence::extension_store(&rule, sample, prior, journal),
-                    sample.policy_revision,
-                    extension_context,
-                    &mut extension_history_saturated,
-                    true,
-                ),
-                QuotaAlarmScope::QuotaManagement => {
-                    let Some((sample, evidence)) = management else {
-                        continue;
-                    };
-                    (
-                        evidence,
-                        sample.ingress.policy_revision,
-                        TransitionSource::QuotaManagement {
-                            resource: rule.scope.resource(),
-                            refused_source_backing: sample.refused_source_backing,
-                        },
-                        &mut management_history_saturated,
-                        management_current,
-                    )
-                }
-                QuotaAlarmScope::NorthwardAppQueue { .. } => return Err(invalid_record()),
-            };
-            let (signal, refused) = observe_rule(
-                &transaction,
-                &rule,
-                active.remove(&rule.id),
-                RuleObservation {
-                    evidence,
-                    policy_revision,
-                    source,
+        let bytes = sample
+            .recent_refusals
+            .capacity()
+            .saturating_mul(mem::size_of::<ExtensionStoreRefusal>());
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Maintenance,
+                    bytes,
+                    work: RULE_COUNT * 6,
+                    deadline: None,
+                },
+                || {
+                    Ok(Observe {
+                        sample,
+                        prior,
+                        source_policy,
+                        management,
+                        _credit: self.writer.retain_input(bytes)?,
+                    })
                 },
             )
-            .await?;
-            *history_saturated |= refused;
-            if notify {
-                notifications.push(signal);
-            }
-        }
-        transaction.commit().await.map_err(StorageError::database)?;
-        Ok(AlarmObservation {
-            extension_history_saturated,
-            management_history_saturated,
-            management_current,
-            notifications,
-        })
+            .await
     }
 }
 
@@ -581,7 +423,7 @@ struct AlarmTransition {
     previous: Option<QuotaAlarmPhase>,
     phase: QuotaAlarmPhase,
     sampled_at: DateTime<Utc>,
-    owner_id: uuid::Uuid,
+    owner_id: Uuid,
     policy_revision: QuotaAmount,
     owner_uptime_ms: QuotaAmount,
     successful_handoffs: QuotaAmount,
@@ -777,4 +619,315 @@ fn statement(sql: &str, arguments: impl IntoIterator<Item = Value>) -> Statement
 
 fn invalid_record() -> NGError {
     NGError::InvalidStateError("Quota alarm storage returned inconsistent facts".into())
+}
+
+struct EditRule {
+    scope: QuotaAlarmScope,
+    edit: QuotaAlarmRuleEdit,
+    actor_id: i32,
+    grant: QuotaPublicationGrant,
+    _credit: ByteLease,
+}
+#[async_trait]
+impl WriteCommand for EditRule {
+    type Output = QuotaAlarmRule;
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
+        let Self {
+            scope,
+            edit,
+            actor_id,
+            grant,
+            _credit,
+        } = self;
+        let transaction = db.begin().await.map_err(StorageError::database)?;
+        let result:NGResult<_>=async{
+
+        if let Some(app_id) = scope.app_id() {
+            if transaction
+                .query_one_raw(statement("SELECT id FROM app WHERE id=?", [app_id.into()]))
+                .await
+                .map_err(StorageError::database)?
+                .is_none()
+            {
+                return Err(StorageError::EntityNotFound("Installed application".into()).into());
+            }
+        }
+        let previous = read::rules_in(&transaction, scope)
+            .await?
+            .into_iter()
+            .find(|rule| rule.id == edit.rule_id)
+            .ok_or_else(|| StorageError::EntityNotFound("Quota alarm rule".into()))?;
+        let next = edit.edit(&previous)?;
+        if previous != next {
+            grant.check()?;
+            let affected = transaction
+                .execute_raw(statement(
+                    "UPDATE quota_alarm_rule
+                     SET revision=?,enabled=?,high_threshold=?,clear_threshold=?,fire_after_ms=?,recover_after_ms=?
+                     WHERE id=? AND revision=?",
+                    [
+                        signed(next.revision)?.into(),
+                        i32::from(next.enabled).into(),
+                        i64::from(next.high_threshold).into(),
+                        i64::from(next.clear_threshold).into(),
+                        signed(next.fire_after_ms)?.into(),
+                        signed(next.recover_after_ms)?.into(),
+                        next.id.into(),
+                        signed(previous.revision)?.into(),
+                    ],
+                ))
+                .await.map_err(StorageError::database)?;
+            if affected.rows_affected() != 1 {
+                return Err(NGError::ConfigurationConflict(
+                    "The quota alarm rule was updated concurrently".into(),
+                ));
+            }
+            let event = serde_json::to_string(&RuleAudit {
+                actor_id,
+                previous: &previous,
+                next: &next,
+            })
+            .map_err(|_| invalid_record())?;
+            let logged = transaction
+                .execute_raw(statement(
+                    "INSERT INTO quota_alarm_rule_event(rule_id,recorded_at_ms,event)
+                     SELECT ?,?,? WHERE
+                     (SELECT count(*) FROM quota_alarm_rule_event WHERE rule_id=?)<?
+                     AND (?=0 OR (SELECT rule_edits FROM quota_alarm_app_history_budget WHERE id=1)<?)",
+                    [
+                        next.id.into(),
+                        Utc::now().timestamp_millis().into(),
+                        event.into(),
+                        next.id.into(),
+                        MAX_RULE_EVENTS.into(),
+                        scope.app_id().unwrap_or(0).into(),
+                        APP_ARCHIVE_LIMIT.into(),
+                    ],
+                ))
+                .await.map_err(StorageError::database)?;
+            if logged.rows_affected() != 1 {
+                return Err(NGError::DataAdmission);
+            }
+        }
+
+        Ok(next)
+        }.await;
+        commit.conclude(transaction, result).await
+    }
+}
+
+struct Administer {
+    scope: QuotaAlarmScope,
+    id: Uuid,
+    action: QuotaAlarmAction,
+    actor_id: i32,
+    grant: QuotaPublicationGrant,
+    _credit: ByteLease,
+}
+#[async_trait]
+impl WriteCommand for Administer {
+    type Output = QuotaAlarm;
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
+        let Self {
+            scope,
+            id,
+            action,
+            actor_id,
+            grant,
+            _credit,
+        } = self;
+        let now = Utc::now();
+        action.validate(now)?;
+        let transaction = db.begin().await.map_err(StorageError::database)?;
+        let result: NGResult<_> = async {
+            let row = transaction
+                .query_one_raw(statement(
+                    &format!(
+                    "SELECT {RECORD_COLUMNS} FROM quota_alarm WHERE id=?
+                     AND rule_id IN (SELECT id FROM quota_alarm_rule WHERE resource=? AND app_id=?)"
+                ),
+                    [
+                        id.to_string().into(),
+                        scope.resource().as_str().into(),
+                        scope.app_id().unwrap_or(0).into(),
+                    ],
+                ))
+                .await
+                .map_err(StorageError::database)?
+                .ok_or_else(|| StorageError::EntityNotFound("Quota alarm".into()))?;
+            let mut current = StoredAlarm::decode(row)?;
+            let previous = current.alarm.phase;
+            if !matches!(
+                previous,
+                QuotaAlarmPhase::Firing | QuotaAlarmPhase::Acknowledged
+            ) {
+                return Err(NGError::ConfigurationConflict(
+                    "Only a firing or acknowledged alarm can be changed".into(),
+                ));
+            }
+            let mut acknowledged = false;
+            if action.acknowledge && previous == QuotaAlarmPhase::Firing {
+                current.alarm.acknowledged_by = Some(actor_id);
+                current.alarm.phase = QuotaAlarmPhase::Acknowledged;
+                acknowledged = true;
+            }
+            let silenced = action
+                .silence_until
+                .filter(|deadline| current.alarm.silenced_until != Some(*deadline));
+            if let Some(expiry) = silenced {
+                current.alarm.silenced_until = Some(expiry);
+            }
+            if acknowledged || silenced.is_some() {
+                let count = transaction
+                    .query_one_raw(statement(
+                        "SELECT count(*) AS used FROM quota_alarm_event WHERE alarm_id=?",
+                        [id.to_string().into()],
+                    ))
+                    .await
+                    .map_err(StorageError::database)?
+                    .ok_or_else(invalid_record)?
+                    .try_get::<i64>("", "used")
+                    .map_err(StorageError::database)?;
+                if count >= OPERATOR_EVENT_BOUND {
+                    return Err(NGError::DataAdmission);
+                }
+                grant.check()?;
+                current.alarm.updated_at = current.alarm.updated_at.max(now);
+                current.save(&transaction).await?;
+                append_event(
+                    &transaction,
+                    id,
+                    now,
+                    &OperatorAudit {
+                        kind: "operator",
+                        actor_id,
+                        previous,
+                        phase: current.alarm.phase,
+                        acknowledged,
+                        silenced_until: silenced,
+                        reason: action.reason.trim(),
+                    },
+                )
+                .await?;
+            }
+
+            Ok(current.alarm)
+        }
+        .await;
+        commit.conclude(transaction, result).await
+    }
+}
+
+struct Observe {
+    sample: ExtensionStoreQuotaSnapshot,
+    prior: Option<QuotaAlarmPriorSample>,
+    source_policy: Option<ExtensionStoreSettings>,
+    management: Option<(QuotaManagementSnapshot, Option<QuotaAlarmPriorSample>)>,
+    _credit: ByteLease,
+}
+#[async_trait]
+impl WriteCommand for Observe {
+    type Output = AlarmObservation;
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
+        let Self {
+            sample,
+            prior,
+            source_policy,
+            management,
+            _credit,
+        } = self;
+        let sample = &sample;
+        let management = management.as_ref().map(|(sample, prior)| (sample, *prior));
+        let transaction = db.begin().await.map_err(StorageError::database)?;
+        let result: NGResult<_> = async {
+            let rules = SqliteQuotaAlarms::all_rules(&transaction).await?;
+            let mut active = active_alarms(&transaction, 0, 0).await?;
+            let unresolved = unresolved_in::<ExtensionStoreQuotaPatch>(&transaction).await?;
+            let journal = ExtensionStoreAlarmJournalFacts {
+                external_source_drift: match (unresolved.is_none(), source_policy) {
+                    (true, Some(policy)) => Some(!sample.has_policy(&policy)),
+                    _ => None,
+                },
+                desired_mismatch: unresolved.as_ref().is_some_and(|change| {
+                    change.phase == QuotaChangePhase::DesiredCommitted
+                        && !sample.has_policy(&change.intent.desired)
+                }),
+                persistence_unsettled: unresolved.as_ref().is_some_and(|change| {
+                    matches!(
+                        change.phase,
+                        QuotaChangePhase::Prepared | QuotaChangePhase::RecoveryRequired
+                    )
+                }),
+            };
+            let management = management.map(|(sample, prior)| {
+                (sample, QuotaAlarmEvidence::quota_management(sample, prior))
+            });
+            let management_current =
+                management.is_some_and(|(_, evidence)| evidence.pressure.is_some());
+            let extension_context = TransitionSource::ExtensionStore {
+                refusals_total: sample.refusals_total,
+                desired_mismatch: journal.desired_mismatch,
+                persistence_unsettled: journal.persistence_unsettled,
+                external_source_drift: journal.external_source_drift,
+            };
+            let mut extension_history_saturated = false;
+            let mut management_history_saturated = false;
+            let mut notifications = Vec::with_capacity(RULE_COUNT);
+            for rule in rules {
+                let (evidence, policy_revision, source, history_saturated, notify) =
+                    match rule.scope {
+                        QuotaAlarmScope::ExtensionStore => (
+                            QuotaAlarmEvidence::extension_store(&rule, sample, prior, journal),
+                            sample.policy_revision,
+                            extension_context,
+                            &mut extension_history_saturated,
+                            true,
+                        ),
+                        QuotaAlarmScope::QuotaManagement => {
+                            let Some((sample, evidence)) = management else {
+                                continue;
+                            };
+                            (
+                                evidence,
+                                sample.ingress.policy_revision,
+                                TransitionSource::QuotaManagement {
+                                    resource: rule.scope.resource(),
+                                    refused_source_backing: sample.refused_source_backing,
+                                },
+                                &mut management_history_saturated,
+                                management_current,
+                            )
+                        }
+                        QuotaAlarmScope::NorthwardAppQueue { .. } => return Err(invalid_record()),
+                    };
+                let (signal, refused) = observe_rule(
+                    &transaction,
+                    &rule,
+                    active.remove(&rule.id),
+                    RuleObservation {
+                        evidence,
+                        policy_revision,
+                        source,
+                    },
+                )
+                .await?;
+                *history_saturated |= refused;
+                if notify {
+                    notifications.push(signal);
+                }
+            }
+
+            Ok(AlarmObservation {
+                extension_history_saturated,
+                management_history_saturated,
+                management_current,
+                notifications,
+            })
+        }
+        .await;
+        commit.conclude(transaction, result).await
+    }
 }

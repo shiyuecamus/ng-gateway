@@ -3,7 +3,7 @@
 use crate::{
     control_operation::{positive, ControlError},
     native_text::{self, TextError},
-    persistence::control_verification,
+    persistence::control_verification::ControlVerificationState as ControlVerificationControlVerificationState,
 };
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -217,7 +217,7 @@ impl<'a> Receiving<'a> {
             .budget()
             .reserve(peak)
             .ok_or(ControlError::ReceivingCapacity)?;
-        match row.try_get::<control_verification::ControlVerificationState>("", "state") {
+        match row.try_get::<ControlVerificationControlVerificationState>("", "state") {
             Ok(value) => Ok(value.into()),
             Err(error) => {
                 let retained = match &error {

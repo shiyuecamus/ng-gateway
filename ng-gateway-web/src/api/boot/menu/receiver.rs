@@ -12,7 +12,7 @@ use ng_gateway_domain::{
     ports::menu::{MenuReadError, MenuRows},
     web::input::RequestInput,
 };
-use std::io;
+use std::io::ErrorKind as StdErrorKind;
 
 /// Keep original database errors separate from actual receiving refusal.
 pub(in crate::api::boot) fn failure(error: MenuReadError) -> WebError {
@@ -63,7 +63,7 @@ pub(in crate::api::boot) fn receive_records(
             Ok(values) => Ok((values, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });

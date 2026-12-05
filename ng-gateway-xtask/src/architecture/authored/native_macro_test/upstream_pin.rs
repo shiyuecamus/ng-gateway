@@ -1,7 +1,7 @@
 //! Accept only the reviewed Tokio test-wrapper pin specialization.
 
 use super::{bounded, checked_path, cut, Artifact, BoundFile, Build, ResultFact, Span, Unresolved};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -161,7 +161,11 @@ pub(super) struct Confirmation {
 
 impl Proof {
     /// Require a versioned explicit opt-in and both upstream publication archives.
-    pub(super) fn discover(root: &Path, build: &Build, units: &Units) -> Result<Option<Self>> {
+    pub(super) fn discover(
+        root: &Path,
+        build: &Build,
+        units: &Units,
+    ) -> AnyhowResult<Option<Self>> {
         let Some(relative) = env::var_os(OPT_IN) else {
             return Ok(None);
         };
@@ -227,7 +231,7 @@ impl Proof {
     }
 
     /// Check the exact approved inputs on both sides of normal verification.
-    pub(super) fn verify_current(&self, root: &Path) -> Result<()> {
+    pub(super) fn verify_current(&self, root: &Path) -> AnyhowResult<()> {
         for artifact in [
             &self.index,
             &self.archives.tokio,

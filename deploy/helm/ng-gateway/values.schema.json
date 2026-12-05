@@ -9,6 +9,28 @@
         "config": {
           "type": "object",
           "properties": {
+            "cache": false,
+            "general": {
+              "type": "object",
+              "properties": {
+                "runtime": {
+                  "type": "object",
+                  "properties": {
+                    "workerThreads": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "cpuThreads": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "maxBlockingThreads": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "pluginWorkerThreads": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "pluginMaxBlockingThreads": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "maxPluginRuntimes": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "managedBytes": { "type": "integer", "minimum": 1 },
+                    "storageBytes": { "type": "integer", "minimum": 1 },
+                    "supervisedTaskLimit": { "type": "integer", "minimum": 1, "maximum": 1024 },
+                    "maxExecutorThreads": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
             "web": {
               "type": "object",
               "properties": {

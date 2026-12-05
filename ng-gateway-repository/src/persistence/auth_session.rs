@@ -1,32 +1,105 @@
 //! SQLite is authoritative for session issuance, credential races and revocation.
 
-use crate::auth_identity::AuthIdentityRepository;
+use super::auth_write::{
+    BindSigningKey, ChangeCredential, ConfirmSigningKey, InstallBootstrap, IssueSession,
+    MutateIdentity, RevokeSession,
+};
+use crate::writer::{SqliteWriter, WriteAdmission, WriteClass};
 use async_trait::async_trait;
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, IdentityMutation},
+    authentication::{AuthenticatedPrincipal, IdentityMutation, SessionProof},
     domain::auth_session::{
-        AuthenticatedSession, AuthorizationPolicy, AuthorizationRole, AuthorizationSnapshot,
-        AuthorizationUser, CredentialSnapshot, SessionIssue, SessionLimits, SessionRegistration,
+        AuthenticatedSession, AuthenticationWriteLimits, AuthorizationPolicy, AuthorizationRole,
+        AuthorizationSnapshot, AuthorizationUser, CredentialSnapshot, SessionIssue,
+        SessionRegistration,
     },
-    error::auth::AuthError,
+    error::{auth::AuthError, storage::WriterError},
     ports::authentication::AuthenticationStore,
+};
+use ng_gateway_runtime::{
+    admission::DataLease,
+    allocation::{BackingOwner, Shared},
 };
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, QueryResult,
     Statement, TransactionTrait,
+};
+use std::{
+    mem::{self, size_of},
+    sync::Arc,
+    time::Instant,
 };
 use uuid::Uuid;
 
 /// The installed pool shared by credentials, durable sessions and identity writes.
 pub(crate) struct SqliteAuthentication {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
-const SESSION_QUERY: &str = "SELECT s.session_id,s.user_id,s.credential_generation,s.created_at,s.expires_at,u.username,a.bootstrap_required,p.revision AS policy_revision FROM auth_session s JOIN user u ON u.id=s.user_id JOIN auth_user_state a ON a.user_id=u.id JOIN auth_policy_state p ON p.id=1 WHERE s.revoked_at IS NULL AND u.status=0 AND s.credential_generation=a.generation";
+pub(super) const SESSION_QUERY: &str = "SELECT s.session_id,s.user_id,s.credential_generation,s.created_at,s.expires_at,u.username,a.bootstrap_required,p.revision AS policy_revision FROM auth_session s JOIN user u ON u.id=s.user_id JOIN auth_user_state a ON a.user_id=u.id JOIN auth_policy_state p ON p.id=1 WHERE s.revoked_at IS NULL AND u.status=0 AND s.credential_generation=a.generation";
 
 impl SqliteAuthentication {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
+    }
+
+    /// A lower policy after restart caps new issuance. Retained sessions still need to be
+    /// revoked or pruned. Count at most the writer's genuine work bound, then recheck in SQL.
+    async fn session_work(
+        &self,
+        user: Option<i32>,
+        desired: usize,
+        passes: usize,
+        fixed: usize,
+        limits: AuthenticationWriteLimits,
+    ) -> Result<usize, AuthError> {
+        if limits
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(WriterError::Expired.into());
+        }
+        let maximum = self.writer.application_work_limit();
+        if maximum == 0 {
+            return Err(WriterError::Unavailable.into());
+        }
+        let ceiling = maximum.checked_sub(fixed).ok_or(WriterError::TooLarge)? / passes;
+        let limit = i64::try_from(ceiling.saturating_add(1)).unwrap_or(i64::MAX);
+        let query = match user {
+            Some(id) => Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT count(*) FROM (SELECT 1 FROM auth_session WHERE user_id=? LIMIT ?)",
+                [id.into(), limit.into()],
+            ),
+            None => Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT count(*) FROM (SELECT 1 FROM auth_session LIMIT ?)",
+                [limit.into()],
+            ),
+        };
+        let count: i64 = self
+            .db
+            .query_one_raw(query)
+            .await
+            .map_err(AuthError::storage)?
+            .ok_or(AuthError::InvalidRequest)?
+            .try_get_by_index(0)
+            .map_err(AuthError::storage)?;
+        let retained = usize::try_from(count).map_err(|_| AuthError::InvalidRequest)?;
+        if retained > ceiling {
+            return Err(WriterError::TooLarge.into());
+        }
+        Ok(desired.min(ceiling).max(retained))
+    }
+}
+
+fn admission<C>(limits: AuthenticationWriteLimits, bytes: usize, work: usize) -> WriteAdmission {
+    WriteAdmission {
+        class: WriteClass::Application,
+        bytes: bytes.saturating_add(size_of::<C>()),
+        work,
+        deadline: limits.deadline,
     }
 }
 
@@ -55,52 +128,40 @@ impl AuthenticationStore for SqliteAuthentication {
     }
 
     /// Key replacement invalidates previous tokens and releases their session quota.
-    async fn bind_signing_identity(&self, digest: &str) -> Result<(), AuthError> {
+    async fn bind_signing_identity(
+        &self,
+        digest: String,
+        limits: AuthenticationWriteLimits,
+    ) -> Result<(), AuthError> {
         if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(AuthError::InvalidRequest);
         }
-        let transaction = self.db.begin().await.map_err(AuthError::storage)?;
-        let previous = transaction
-            .query_one_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT signing_key_digest FROM auth_identity WHERE id=1",
-            ))
-            .await
-            .map_err(AuthError::storage)?;
-        if let Some(previous) = previous {
-            if previous
-                .try_get::<String>("", "signing_key_digest")
-                .map_err(AuthError::storage)?
-                != digest
-            {
-                transaction
-                    .execute_raw(Statement::from_string(
-                        DatabaseBackend::Sqlite,
-                        "DELETE FROM auth_session",
-                    ))
-                    .await
-                    .map_err(AuthError::storage)?;
-                transaction
-                    .execute_raw(Statement::from_sql_and_values(
-                        DatabaseBackend::Sqlite,
-                        "UPDATE auth_identity SET signing_key_digest=? WHERE id=1",
-                        [digest.into()],
-                    ))
-                    .await
-                    .map_err(AuthError::storage)?;
-            }
-        } else {
-            transaction
-                .execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "INSERT INTO auth_identity(id,signing_key_digest) VALUES(1,?)",
-                    [digest.into()],
-                ))
-                .await
-                .map_err(AuthError::storage)?;
+        if self
+            .writer
+            .submit(
+                admission::<ConfirmSigningKey>(limits, digest.len(), 1),
+                || Ok(ConfirmSigningKey(digest.clone())),
+            )
+            .await?
+        {
+            return Ok(());
         }
-        transaction.commit().await.map_err(AuthError::storage)?;
-        Ok(())
+        let session_rows = self
+            .session_work(None, limits.max_sessions, 2, 4, limits)
+            .await?;
+        let admission = admission::<BindSigningKey>(
+            limits,
+            digest.capacity(),
+            session_rows.saturating_mul(2).saturating_add(4),
+        );
+        self.writer
+            .submit(admission, || {
+                Ok(BindSigningKey {
+                    digest,
+                    max_sessions: session_rows,
+                })
+            })
+            .await
     }
 
     /// Read the seeded administrator without treating its name as authorization.
@@ -126,59 +187,60 @@ impl AuthenticationStore for SqliteAuthentication {
     async fn install_bootstrap_hash(
         &self,
         user_id: i32,
-        old_hash: &str,
-        new_hash: &str,
+        old_hash: String,
+        new_hash: String,
+        limits: AuthenticationWriteLimits,
     ) -> Result<bool, AuthError> {
-        let transaction = self.db.begin().await.map_err(AuthError::storage)?;
-        let changed = transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "UPDATE user SET password=? WHERE id=? AND password=?",
-                [new_hash.into(), user_id.into(), old_hash.into()],
-            ))
+        let bytes = old_hash.capacity().saturating_add(new_hash.capacity());
+        let session_rows = self
+            .session_work(Some(user_id), limits.max_sessions_per_user, 2, 6, limits)
+            .await?;
+        let admission = admission::<InstallBootstrap>(
+            limits,
+            bytes,
+            session_rows.saturating_mul(2).saturating_add(6),
+        );
+        self.writer
+            .submit(admission, || {
+                Ok(InstallBootstrap {
+                    user_id,
+                    old_hash,
+                    new_hash,
+                    max_sessions: session_rows,
+                })
+            })
             .await
-            .map_err(AuthError::storage)?
-            .rows_affected()
-            == 1;
-        if changed {
-            transaction
-                .execute_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Sqlite,
-                    "UPDATE auth_user_state SET bootstrap_required=1 WHERE user_id=?",
-                    [user_id.into()],
-                ))
-                .await
-                .map_err(AuthError::storage)?;
-        }
-        transaction.commit().await.map_err(AuthError::storage)?;
-        Ok(changed)
     }
 
     /// Change the authenticated user's password and invalidate all previous sessions atomically.
     async fn change_password(
         &self,
         user_id: i32,
-        old_hash: &str,
-        new_hash: &str,
+        old_hash: String,
+        new_hash: String,
         generation: i64,
+        limits: AuthenticationWriteLimits,
     ) -> Result<(), AuthError> {
-        let transaction = self.db.begin().await.map_err(AuthError::storage)?;
-        let changed = transaction.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "UPDATE user SET password=? WHERE id=? AND password=? AND status=0 AND EXISTS(SELECT 1 FROM auth_user_state a WHERE a.user_id=user.id AND a.generation=?)",
-            [new_hash.into(), user_id.into(), old_hash.into(), generation.into()])).await.map_err(AuthError::storage)?.rows_affected();
-        if changed != 1 {
-            return Err(AuthError::InvalidCredentials);
-        }
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "UPDATE auth_user_state SET bootstrap_required=0 WHERE user_id=?",
-                [user_id.into()],
-            ))
+        let bytes = old_hash.capacity().saturating_add(new_hash.capacity());
+        let session_rows = self
+            .session_work(Some(user_id), limits.max_sessions_per_user, 2, 6, limits)
+            .await?;
+        let admission = admission::<ChangeCredential>(
+            limits,
+            bytes,
+            session_rows.saturating_mul(2).saturating_add(6),
+        );
+        self.writer
+            .submit(admission, || {
+                Ok(ChangeCredential {
+                    user_id,
+                    old_hash,
+                    new_hash,
+                    generation,
+                    max_sessions: session_rows,
+                })
+            })
             .await
-            .map_err(AuthError::storage)?;
-        transaction.commit().await.map_err(AuthError::storage)?;
-        Ok(())
     }
 
     /// Read the exact enabled credential version before performing password verification.
@@ -217,7 +279,7 @@ impl AuthenticationStore for SqliteAuthentication {
     async fn issue(
         &self,
         registration: SessionRegistration,
-        limits: &SessionLimits,
+        limits: AuthenticationWriteLimits,
     ) -> Result<SessionIssue, AuthError> {
         if registration.session_id.is_nil()
             || registration.request_id.is_nil()
@@ -231,79 +293,23 @@ impl AuthenticationStore for SqliteAuthentication {
         {
             return Err(AuthError::InvalidRequest);
         }
-        let transaction = self.db.begin().await.map_err(AuthError::storage)?;
-        // Cleanup obtains the SQLite writer before quota reads and idempotency checks.
-        transaction
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                "DELETE FROM auth_session WHERE revoked_at IS NOT NULL OR expires_at<=?",
-                [registration.now.into()],
-            ))
+        let session_rows = self
+            .session_work(None, limits.max_sessions, 4, 8, limits)
+            .await?;
+        let admission = admission::<IssueSession>(
+            limits,
+            registration.verified_password_hash.capacity(),
+            session_rows.saturating_mul(4).saturating_add(8),
+        );
+        self.writer
+            .submit(admission, || {
+                Ok(IssueSession {
+                    session_rows,
+                    registration,
+                    limits,
+                })
+            })
             .await
-            .map_err(AuthError::storage)?;
-        let principal = transaction.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "SELECT a.generation FROM user u JOIN auth_user_state a ON a.user_id=u.id WHERE u.id=? AND u.status=0 AND u.password=?",
-            [registration.user_id.into(), registration.verified_password_hash.into()])).await.map_err(AuthError::storage)?
-            .ok_or(AuthError::InvalidCredentials)?;
-        let generation: i64 = principal
-            .try_get("", "generation")
-            .map_err(AuthError::storage)?;
-        let repeated = transaction
-            .query_one_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                format!("{SESSION_QUERY} AND s.user_id=? AND s.request_id=? AND s.expires_at>?"),
-                [
-                    registration.user_id.into(),
-                    registration.request_id.to_string().into(),
-                    registration.now.into(),
-                ],
-            ))
-            .await
-            .map_err(AuthError::storage)?;
-        if let Some(row) = repeated {
-            let session = session(row)?;
-            transaction.commit().await.map_err(AuthError::storage)?;
-            return Ok(SessionIssue::Replayed(session));
-        }
-        let counts = transaction.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN user_id=? THEN 1 ELSE 0 END),0) AS owned FROM auth_session",
-            [registration.user_id.into()])).await.map_err(AuthError::storage)?.ok_or(AuthError::InvalidRequest)?;
-        let total = usize::try_from(
-            counts
-                .try_get::<i64>("", "total")
-                .map_err(AuthError::storage)?,
-        )
-        .map_err(|_| AuthError::InvalidRequest)?;
-        if total >= limits.max_sessions {
-            return Ok(SessionIssue::GlobalLimit);
-        }
-        let owned = usize::try_from(
-            counts
-                .try_get::<i64>("", "owned")
-                .map_err(AuthError::storage)?,
-        )
-        .map_err(|_| AuthError::InvalidRequest)?;
-        if owned >= limits.max_sessions_per_user {
-            return Ok(SessionIssue::UserLimit);
-        }
-        transaction.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "INSERT INTO auth_session(session_id,request_id,user_id,credential_generation,created_at,expires_at) VALUES(?,?,?,?,?,?)",
-            [registration.session_id.to_string().into(), registration.request_id.to_string().into(), registration.user_id.into(), generation.into(), registration.now.into(), registration.expires_at.into()])).await.map_err(AuthError::storage)?;
-        let row = transaction
-            .query_one_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Sqlite,
-                format!("{SESSION_QUERY} AND s.session_id=?"),
-                [registration.session_id.to_string().into()],
-            ))
-            .await
-            .map_err(AuthError::storage)?
-            .ok_or(AuthError::InvalidRequest)?;
-        let result = session(row)?;
-        transaction.commit().await.map_err(AuthError::storage)?;
-        Ok(SessionIssue::Created {
-            session: result,
-            active_sessions: total + 1,
-        })
     }
 
     /// Count the same live rows charged after the issuance cleanup.
@@ -339,10 +345,15 @@ impl AuthenticationStore for SqliteAuthentication {
 
     /// Ordinary logout revokes the session, not the user's credential generation.
     async fn revoke(&self, id: Uuid, user_id: i32, now: i64) -> Result<(), AuthError> {
-        self.db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-            "UPDATE auth_session SET revoked_at=COALESCE(revoked_at,?) WHERE session_id=? AND user_id=?",
-            [now.into(), id.to_string().into(), user_id.into()])).await.map_err(AuthError::storage)?;
-        Ok(())
+        let admission = WriteAdmission {
+            class: WriteClass::Application,
+            bytes: size_of::<RevokeSession>(),
+            work: 2,
+            deadline: None,
+        };
+        self.writer
+            .submit(admission, || Ok(RevokeSession { id, user_id, now }))
+            .await
     }
 
     /// Read the revision committed in the same transaction as permission changes.
@@ -363,22 +374,60 @@ impl AuthenticationStore for SqliteAuthentication {
         &self,
         principal: &AuthenticatedPrincipal,
         revision: i64,
-        mutation: IdentityMutation,
-        max_policy_entries: usize,
-        max_policy_bytes: usize,
+        mutation: BackingOwner<IdentityMutation, Shared<DataLease>>,
+        limits: AuthenticationWriteLimits,
     ) -> Result<(), AuthError> {
-        let transaction = self.db.begin().await.map_err(AuthError::storage)?;
-        AuthIdentityRepository::apply_in(
-            &transaction,
-            principal,
-            revision,
-            mutation,
-            max_policy_entries,
-            max_policy_bytes,
-        )
-        .await?;
-        transaction.commit().await.map_err(AuthError::storage)?;
-        Ok(())
+        // Policy evaluation allocates the retained graph and traverses its ordered sources.
+        let graph_bytes = limits
+            .max_policy_entries
+            .saturating_mul(size_of::<AuthorizationPolicy>())
+            .saturating_add(limits.max_policy_bytes);
+        let extra = match &*mutation {
+            IdentityMutation::CreateUser(user) => user.password.capacity(),
+            IdentityMutation::ResetPassword { password, .. } => password.capacity(),
+            _ => 0,
+        };
+        let grants = match &*mutation {
+            IdentityMutation::SetUserRoles { role_ids, .. } => role_ids.len(),
+            IdentityMutation::SetRolePermissions { permissions, .. } => permissions.len(),
+            _ => 0,
+        };
+        let bytes = mutation
+            .retained()
+            .bytes()
+            .saturating_add(extra)
+            .saturating_add(graph_bytes);
+        let fixed = limits
+            .max_policy_entries
+            .saturating_mul(8)
+            .saturating_add(grants)
+            .saturating_add(16);
+        let user = match &*mutation {
+            IdentityMutation::DeleteUser(id) => Some(*id),
+            IdentityMutation::ResetPassword { user_id, .. } => Some(*user_id),
+            IdentityMutation::SetUserStatus(change) => Some(change.id),
+            _ => None,
+        };
+        let session_rows = match user {
+            Some(id) => {
+                self.session_work(Some(id), limits.max_sessions_per_user, 2, fixed, limits)
+                    .await?
+            }
+            None => 0,
+        };
+        let work = fixed.saturating_add(session_rows.saturating_mul(2));
+        let admission = admission::<MutateIdentity>(limits, bytes, work);
+        self.writer
+            .submit(admission, || {
+                Ok(MutateIdentity {
+                    session_scope: user.map(|id| (id, session_rows)),
+                    proof: SessionProof::try_from(principal)?,
+                    revision,
+                    mutation,
+                    limits,
+                })
+            })
+            .await
     }
 }
 
@@ -428,7 +477,7 @@ pub(crate) async fn authorization_snapshot_in(
     charge(
         rows.len(),
         rows.len()
-            .saturating_mul(std::mem::size_of::<AuthorizationUser>()),
+            .saturating_mul(mem::size_of::<AuthorizationUser>()),
     )?;
     let mut users = Vec::with_capacity(rows.len());
     for row in rows {
@@ -454,7 +503,7 @@ pub(crate) async fn authorization_snapshot_in(
         let code: String = row.try_get("", "code").map_err(AuthError::storage)?;
         charge(
             1,
-            std::mem::size_of::<AuthorizationRole>().saturating_add(code.len()),
+            mem::size_of::<AuthorizationRole>().saturating_add(code.len()),
         )?;
         roles.push(AuthorizationRole {
             role_id: row.try_get("", "id").map_err(AuthError::storage)?,
@@ -465,7 +514,7 @@ pub(crate) async fn authorization_snapshot_in(
         "SELECT r.from_id,r.to_id FROM relation r JOIN user u ON u.id=r.from_id JOIN role v ON v.id=r.to_id WHERE r.from_type='USER' AND r.to_type='ROLE' AND r.type='contains' AND u.status=0 AND v.status=0 ORDER BY r.id LIMIT ?", [limit.into()])).await.map_err(AuthError::storage)?;
     charge(
         rows.len(),
-        rows.len().saturating_mul(std::mem::size_of::<(i32, i32)>()),
+        rows.len().saturating_mul(mem::size_of::<(i32, i32)>()),
     )?;
     let mut memberships = Vec::with_capacity(rows.len());
     for row in rows {
@@ -503,7 +552,7 @@ pub(crate) async fn authorization_snapshot_in(
         }
         charge(
             1,
-            std::mem::size_of::<AuthorizationPolicy>()
+            mem::size_of::<AuthorizationPolicy>()
                 .saturating_add(policy.role.len())
                 .saturating_add(policy.object.len())
                 .saturating_add(policy.action.len())
@@ -522,7 +571,7 @@ pub(crate) async fn authorization_snapshot_in(
     })
 }
 
-fn session(row: QueryResult) -> Result<AuthenticatedSession, AuthError> {
+pub(super) fn session(row: QueryResult) -> Result<AuthenticatedSession, AuthError> {
     let id: String = row.try_get("", "session_id").map_err(AuthError::storage)?;
     Ok(AuthenticatedSession {
         session_id: Uuid::parse_str(&id).map_err(|_| AuthError::InvalidRequest)?,

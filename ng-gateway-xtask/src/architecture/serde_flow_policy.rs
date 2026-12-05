@@ -1,11 +1,11 @@
 //! Enforce CT004 using compiled codec identity and the actual intermediate value.
 
 use super::{
-    dependency_graph,
     semantic_receipt::{Assembly, Receipt, Span},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result};
+use crate::architecture::dependency_graph::Report as DependencyGraphReport;
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -99,9 +99,9 @@ impl Report {
     pub(super) fn read(
         root: &Path,
         workspace: &Workspace,
-        graph: &dependency_graph::Report,
+        graph: &DependencyGraphReport,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let Some(receipt) = Receipt::<Query>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
@@ -171,7 +171,7 @@ impl Report {
         Ok(Some(report))
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for finding in &self.findings {
             writeln!(
                 output,
@@ -273,12 +273,16 @@ impl Record {
 #[cfg(test)]
 mod tests {
     use super::Flow;
-    use anyhow::{Context, Result};
+    use crate::architecture::semantic_receipt::Span;
+    use anyhow::{Context, Result as AnyhowResult};
     use serde_json::{json, Value};
-    use std::{collections::BTreeSet, path::PathBuf};
+    use std::{
+        collections::BTreeSet,
+        path::{Path, PathBuf},
+    };
 
     #[test]
-    fn disposition_matches_independently_qualified_serde_shapes() -> Result<()> {
+    fn disposition_matches_independently_qualified_serde_shapes() -> AnyhowResult<()> {
         let expected: Vec<Value> = serde_json::from_str(include_str!(
             "../../tests/fixtures/policy/CT004/serde_flow/expected.json"
         ))?;
@@ -321,15 +325,15 @@ mod tests {
                 "output_record": record(1, "Deserialize"),
             }))?;
             assert!(flow.valid(
-                super::Span { start: 0, end: 8 },
+                Span { start: 0, end: 8 },
                 "fn test()",
-                std::path::Path::new("/src/lib.rs"),
+                Path::new("/src/lib.rs"),
                 &codecs
             ));
             assert!(!flow.valid(
-                super::Span { start: 0, end: 8 },
+                Span { start: 0, end: 8 },
                 "fn test()",
-                std::path::Path::new("/src/lib.rs"),
+                Path::new("/src/lib.rs"),
                 &BTreeSet::new()
             ));
             let expected = row["severity"]

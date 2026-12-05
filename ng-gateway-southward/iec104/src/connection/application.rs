@@ -1,6 +1,9 @@
 //! One native writer/correlation boundary for physical commands and read services.
 
 use super::{confirmation, interrogation, TransportWritten};
+use crate::connection::{
+    confirmation::Pending as ConfirmationPending, interrogation::Pending as InterrogationPending,
+};
 use ng_proto_iec104::{
     asdu::{Asdu, TypeId},
     confirmation::Target as ControlTarget,
@@ -19,8 +22,8 @@ pub(super) enum Target {
 /// The box moves from the outbound queue into this association without reallocating.
 #[derive(Debug)]
 pub(super) enum Pending {
-    Control(confirmation::Pending),
-    Interrogation(interrogation::Pending),
+    Control(ConfirmationPending),
+    Interrogation(InterrogationPending),
 }
 
 impl Pending {

@@ -1,7 +1,16 @@
 //! Explicit ordinary Ethernet subscription policy, independent of MMS transport.
 
-use super::{capture, catalog, group, receiver};
-use crate::config::{config_error, PathStep};
+use crate::{
+    config::{config_error, PathStep},
+    goose::{
+        capture::Policy as CapturePolicy,
+        catalog::{Bounds, Reference, WireSelection},
+        group::Limits as GroupLimits,
+        receiver::{Field as ReceiverField, Limits as ReceiverLimits},
+    },
+};
+use ber::Limits as BerLimits;
+use data::Limits as DataLimits;
 use ng_gateway_sdk::{
     engineering::namespaces::NamespaceBasis,
     error::DriverResult,
@@ -13,8 +22,12 @@ use ng_proto_iec61850::{
     goose::{source, supervision, wire},
     mms::data,
 };
+use retention::Limits as RetentionLimits;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use source::Policy;
+use std::{collections::HashSet, iter};
+use supervision::{Policy as SupervisionPolicy, Supervisor};
+use wire::{Limits as WireLimits, Vlan};
 
 /// A static observer selects an exact traffic domain; it does not emulate LPHD.Sim takeover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +54,7 @@ pub struct Source {
     /// Stable source identity within this complete immutable channel.
     pub id: String,
     /// Exact SCL, captured MMS and network coordinates.
-    pub reference: catalog::Reference,
+    pub reference: Reference,
     /// Exact pinned namespace originals and explicit inspected rule basis.
     pub namespaces: NamespaceBasis,
     /// Independent actual unicast publisher MAC.
@@ -61,16 +74,16 @@ pub struct Source {
 }
 
 impl Source {
-    pub(super) fn selection(&self) -> catalog::WireSelection {
+    pub(super) fn selection(&self) -> WireSelection {
         let simulated = self.traffic_domain == TrafficDomain::Simulated;
-        catalog::WireSelection {
+        WireSelection {
             publisher: self.publisher,
             vlan: match self.tag {
-                Tag::Untagged => wire::Vlan::Untagged,
+                Tag::Untagged => Vlan::Untagged,
                 Tag::Tagged {
                     identifier,
                     priority,
-                } => wire::Vlan::Tagged {
+                } => Vlan::Tagged {
                     identifier,
                     priority,
                     drop_eligible: false,
@@ -82,15 +95,15 @@ impl Source {
         }
     }
 
-    pub(super) fn policy(&self, limits: &Limits) -> source::Policy {
-        source::Policy {
-            timing: supervision::Policy {
+    pub(super) fn policy(&self, limits: &Limits) -> Policy {
+        Policy {
+            timing: SupervisionPolicy {
                 tal_multiplier: self.tal_multiplier,
                 offset_ms: self.expiry_offset_ms,
                 max_tal_ms: self.max_tal_ms,
             },
             recovery_confirmations: self.recovery_confirmations,
-            retention: retention::Limits {
+            retention: RetentionLimits {
                 max_depth: limits.compilation.max_depth,
                 max_nodes: limits.max_type_nodes,
                 max_bytes: limits.max_source_frame_bytes,
@@ -104,7 +117,7 @@ impl Source {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
     /// Original, graph, complete type and cumulative source compilation allowance.
-    pub compilation: catalog::Bounds,
+    pub compilation: Bounds,
     /// Maximum simultaneously required source entries.
     pub max_sources: usize,
     /// Maximum complete registered point projection.
@@ -136,8 +149,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub(super) fn receiver(&self) -> receiver::Limits {
-        receiver::Limits {
+    pub(super) fn receiver(&self) -> ReceiverLimits {
+        ReceiverLimits {
             max_points: self.max_points,
             max_devices: self.max_devices,
             max_model_bytes: self.max_source_model_bytes,
@@ -147,15 +160,15 @@ impl Limits {
         }
     }
 
-    pub(super) fn group(&self, capture: &capture::Policy) -> group::Limits {
-        group::Limits {
+    pub(super) fn group(&self, capture: &CapturePolicy) -> GroupLimits {
+        GroupLimits {
             max_sources: self.max_sources,
             max_points: self.max_points,
             max_model_bytes: self.max_group_model_bytes,
             max_retained_frame_bytes: self.max_retained_frame_bytes,
             max_retained_sample_bytes: self.max_retained_sample_bytes,
             decode: DecodeLimits {
-                ber: ber::Limits {
+                ber: BerLimits {
                     max_depth: self.compilation.max_depth,
                     max_nodes: self.max_type_nodes,
                     max_input_bytes: capture.max_frame_bytes,
@@ -166,11 +179,11 @@ impl Limits {
                 max_allocation_bytes: self.max_decode_bytes,
                 max_work: self.max_decode_work,
             },
-            wire: wire::Limits {
+            wire: WireLimits {
                 max_frame_bytes: capture.max_frame_bytes,
                 max_reference_bytes: 129,
                 max_members: self.max_dataset_members,
-                data: data::Limits {
+                data: DataLimits {
                     max_depth: self.compilation.max_depth,
                     max_children: self.max_type_nodes,
                     max_string_bytes: capture.max_frame_bytes,
@@ -188,7 +201,7 @@ impl Limits {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GooseConfig {
     /// Named physical interface and native count/byte/timestamp policy.
-    pub capture: capture::Policy,
+    pub capture: CapturePolicy,
     /// Every required independent source; none may be omitted from readiness.
     pub sources: Vec<Source>,
     /// Separate engineering, projection, retention and decode envelopes.
@@ -289,7 +302,7 @@ impl GooseConfig {
             {
                 return Err(config_error("GOOSE source requires a unique bounded ID, unicast publisher and explicit ordinary tag/recovery policy"));
             }
-            supervision::Supervisor::new(source.policy(limits).timing)
+            Supervisor::new(source.policy(limits).timing)
                 .map_err(|cause| config_error(cause.to_string()))?;
         }
         Ok(())
@@ -306,8 +319,8 @@ pub struct Field {
     pub path: Vec<PathStep>,
 }
 impl Field {
-    pub(super) fn native(&self) -> receiver::Field {
-        receiver::Field {
+    pub(super) fn native(&self) -> ReceiverField {
+        ReceiverField {
             member_index: self.member_index,
             path: self.path.clone(),
         }
@@ -334,7 +347,7 @@ impl PointConfig {
                 "GOOSE read point requires an exact bounded source ID",
             ));
         }
-        for field in std::iter::once(&self.value)
+        for field in iter::once(&self.value)
             .chain(self.quality.as_ref())
             .chain(self.time.as_ref())
         {

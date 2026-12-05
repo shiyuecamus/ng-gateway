@@ -8,17 +8,11 @@ rust-version = { workspace = true }
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-phase01-observation = [
-  "ng-gateway-northward-codec/phase01-observation",
-  "ng-gateway-sdk/phase01-observation",
-]
-
 [dependencies]
 ng-gateway-northward-codec.workspace = true
 ng-gateway-plugin-runtime.workspace = true
 ng-gateway-runtime = { workspace = true }
-ng-gateway-sdk = "=0.2.0"
+ng-gateway-sdk = "=0.3.0"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
 serde = { workspace = true, features = ["derive"] }

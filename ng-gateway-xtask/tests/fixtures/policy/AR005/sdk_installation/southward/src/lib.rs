@@ -35,7 +35,7 @@ use ng_gateway_sdk::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{mem, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
     sync::Semaphore,
@@ -168,7 +168,7 @@ impl SouthwardModelConverter for Configuration {
         &self,
         mut model: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        let settings: Settings = serde_json::from_value(std::mem::take(&mut model.driver_config))
+        let settings: Settings = serde_json::from_value(mem::take(&mut model.driver_config))
             .map_err(|error| invalid(error.to_string()))?;
         model.connection_policy.validate()?;
         if settings.endpoint.port() == 0 {
@@ -196,7 +196,7 @@ impl SouthwardModelConverter for Configuration {
     }
 
     fn convert_runtime_point(&self, mut model: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
-        let register: Register = serde_json::from_value(std::mem::take(&mut model.driver_config))
+        let register: Register = serde_json::from_value(mem::take(&mut model.driver_config))
             .map_err(|error| invalid(error.to_string()))?;
         if model.data_type != DataType::UInt16 || model.transform != Transform::default() {
             return Err(invalid(

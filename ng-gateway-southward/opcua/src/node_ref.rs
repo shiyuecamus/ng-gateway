@@ -13,7 +13,11 @@ use opcua_types::{
     Identifier, NodeId, StatusCode,
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
+use url::Url;
 
 /// Namespace zero has this fixed identity in every conforming OPC UA server.
 pub const STANDARD_NAMESPACE_URI: &str = "http://opcfoundation.org/UA/";
@@ -106,8 +110,8 @@ impl From<OpcUaNodeRef> for String {
         value.to_string()
     }
 }
-impl fmt::Display for OpcUaNodeRef {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for OpcUaNodeRef {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         if self.namespace_uri != STANDARD_NAMESPACE_URI {
             formatter.write_str("nsu=")?;
             for byte in self.namespace_uri.bytes() {
@@ -147,7 +151,7 @@ fn validate_uri(uri: &str) -> DriverResult<()> {
         || uri
             .bytes()
             .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        || url::Url::parse(uri).is_err()
+        || Url::parse(uri).is_err()
     {
         return Err(invalid(
             "namespace identity must be a nonempty absolute URI",

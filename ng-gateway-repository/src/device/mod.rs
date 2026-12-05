@@ -6,7 +6,7 @@ use crate::persistence::device::{
 };
 use ng_gateway_domain::error::{storage::StorageError, StorageResult};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter,
 };
 
 /// Repository for device operations
@@ -55,24 +55,22 @@ impl DeviceRepository {
         let mut total = 0_u64;
         while !devices.as_slice().is_empty() {
             let expected = u64::try_from(devices.len().min(batch_rows))
-                .map_err(|_| sea_orm::DbErr::Custom("bulk insert count overflow".into()))
+                .map_err(|_| DbErr::Custom("bulk insert count overflow".into()))
                 .map_err(StorageError::database)?;
             let affected = Device::insert_many(devices.by_ref().take(batch_rows))
                 .exec_without_returning(transaction)
                 .await
                 .map_err(StorageError::database)?;
             if affected != expected {
-                return Err(
-                    ng_gateway_domain::error::storage::StorageError::UnexpectedMutationCount {
-                        entity: "device",
-                        expected,
-                        affected,
-                    },
-                );
+                return Err(StorageError::UnexpectedMutationCount {
+                    entity: "device",
+                    expected,
+                    affected,
+                });
             }
             total = total
                 .checked_add(affected)
-                .ok_or_else(|| sea_orm::DbErr::Custom("bulk affected count overflow".into()))
+                .ok_or_else(|| DbErr::Custom("bulk affected count overflow".into()))
                 .map_err(StorageError::database)?;
         }
         Ok(total)

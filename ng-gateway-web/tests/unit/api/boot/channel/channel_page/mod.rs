@@ -4,6 +4,8 @@
 //! boolean is a projection input, not proof of real route authorization;
 //! `activation_allowed` and production Gateway authorization remain separate.
 
+use sqlx::Error as SqlxError;
+use test::TestRequest;
 #[path = "../owned_system.rs"]
 mod fixture;
 #[path = "../publication.rs"]
@@ -22,12 +24,12 @@ use actix_web::{
 use bytes::Bytes;
 use fixture::{params, receiving, web_owner, Fixture, OwnedSystem, TestResult};
 use ng_gateway_contracts::management::{
-    channel::ChannelPageView,
+    channel::{ChannelListView, ChannelPageView},
     connection::{ConnectionPhase, DecimalU64},
 };
 use ng_gateway_domain::{
     domain::{
-        channel::{ChannelInfo, ChannelPageQuery},
+        channel::ChannelPageQuery,
         common::{SortOrder, SortParams},
     },
     error::storage::StorageError,
@@ -42,9 +44,9 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::supervision::state::{ConnectionState, Phase};
 use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows::ConfigurationRow};
 use sea_orm::{sqlx, DbErr, RuntimeErr};
-use serde_json::Value;
+use serde_json::{Error as JsonError, Value};
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -52,7 +54,7 @@ use std::{
 };
 
 type PageReply = RequestInput<WebResult<WebResponse<ChannelPageView>>>;
-type ListReply = RequestInput<WebResult<WebResponse<Vec<ChannelInfo>>>>;
+type ListReply = RequestInput<WebResult<WebResponse<ChannelListView>>>;
 
 /// A bounded installed-runtime snapshot supplied through the existing trait.
 /// It deliberately differs from desired DB metadata and has no Gateway/auth facade.
@@ -82,8 +84,8 @@ impl SouthwardManager for RuntimeState {
     fn visit_channel_runtime_driver_type(
         &self,
         channel_id: i32,
-        visitor: &mut dyn FnMut(&str) -> io::Result<()>,
-    ) -> io::Result<bool> {
+        visitor: &mut dyn FnMut(&str) -> StdResult<()>,
+    ) -> StdResult<bool> {
         if channel_id != self.channel_id {
             return Ok(false);
         }
@@ -122,9 +124,9 @@ fn page_data(reply: &PageReply) -> TestResult<&ChannelPageView> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("page response omitted its data").into()),
+            .ok_or_else(|| IoError::other("page response omitted its data").into()),
         Err(error) => {
-            Err(io::Error::other(format!("page helper returned an inner error: {error}")).into())
+            Err(IoError::other(format!("page helper returned an inner error: {error}")).into())
         }
     }
 }
@@ -133,11 +135,11 @@ fn into_bytes(response: HttpResponse) -> TestResult<Bytes> {
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("page responder did not return its owned Bytes body").into())
+        .map_err(|_| IoError::other("page responder did not return its owned Bytes body").into())
 }
 
 fn render(reply: PageReply) -> TestResult<Bytes> {
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/api/channel/page")
         .to_http_request();
     let response = reply.retain_response().respond_to(&request);
@@ -148,24 +150,24 @@ fn render(reply: PageReply) -> TestResult<Bytes> {
 fn unexpected_success<T>(result: WebResult<T>, label: &'static str) -> TestResult<WebError> {
     match result {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other(label).into()),
+        Ok(_) => Err(IoError::other(label).into()),
     }
 }
 
-fn persisted_json_error(error: &WebError) -> TestResult<&serde_json::Error> {
+fn persisted_json_error(error: &WebError) -> TestResult<&JsonError> {
     let wrong_category =
-        || io::Error::other(format!("persisted JSON error changed category: {error}"));
+        || IoError::other(format!("persisted JSON error changed category: {error}"));
     let WebError::StorageError(storage) = error else {
         return Err(wrong_category().into());
     };
     let Some(DbErr::Query(RuntimeErr::SqlxError(driver))) = database_cause(storage) else {
         return Err(wrong_category().into());
     };
-    let sqlx::Error::ColumnDecode { source, .. } = driver.as_ref() else {
+    let SqlxError::ColumnDecode { source, .. } = driver.as_ref() else {
         return Err(wrong_category().into());
     };
-    source.downcast_ref::<serde_json::Error>().ok_or_else(|| {
-        io::Error::other("persisted JSON error lost its original serde_json source").into()
+    source.downcast_ref::<JsonError>().ok_or_else(|| {
+        IoError::other("persisted JSON error lost its original serde_json source").into()
     })
 }
 
@@ -345,7 +347,7 @@ async fn persisted_json_keeps_duplicate_numeric_null_and_native_error_details() 
             .expect_err("fixture must be malformed native JSON");
         sqlx::query("UPDATE channel SET driver_config=? WHERE id=1")
             .bind(malformed)
-            .execute(fixture.db.get_sqlite_connection_pool())
+            .execute(fixture.seed_db.get_sqlite_connection_pool())
             .await?;
         let error = unexpected_success(
             load_page(
@@ -367,7 +369,7 @@ async fn persisted_json_keeps_duplicate_numeric_null_and_native_error_details() 
         assert_eq!(actual.to_string(), expected.to_string());
     }
     sqlx::query("UPDATE channel SET driver_config='{}',connection_policy='null' WHERE id=1")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let error = unexpected_success(
         load_page(
@@ -396,7 +398,7 @@ fn configuration_error_message(error: &WebError) -> TestResult<&str> {
     if let Some(DbErr::Custom(message)) = cause {
         return Ok(message);
     }
-    Err(io::Error::other(format!(
+    Err(IoError::other(format!(
         "configuration error changed its original outer category: {error}"
     ))
     .into())
@@ -413,11 +415,11 @@ async fn channel_then_cross_batch_configuration_errors_keep_the_original_priorit
     let owner = web_owner()?;
     let runtime = RuntimeState::new(-1, "not-installed");
     sqlx::query("DELETE FROM channel_configuration WHERE channel_id=1")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     sqlx::query("UPDATE channel SET connection_policy=? WHERE id=501")
         .bind(r#"{"connectTimeoutMs":0}"#)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
 
     // The full list spans two native batches after the numbered page caps one batch.
@@ -430,7 +432,7 @@ async fn channel_then_cross_batch_configuration_errors_keep_the_original_priorit
             if matches!(database_cause(&cause), Some(DbErr::Type(message))
                 if message.contains("Connection timeouts must be positive"))));
     sqlx::query("UPDATE channel SET connection_policy='{}' WHERE id=501")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let error = unexpected_success(
         load_list(&fixture, &owner, &runtime).await,
@@ -440,18 +442,18 @@ async fn channel_then_cross_batch_configuration_errors_keep_the_original_priorit
         matches!(error, WebError::StorageError(StorageError::EntityNotFound(ref message))
         if message == "configuration state for channel 1")
     );
-    ConfigurationRow::seed(&fixture.db, 1).await?;
+    ConfigurationRow::seed(&fixture.seed_db, 1).await?;
 
     // SQLite trim() removes spaces by default, whereas the existing Model's
     // trim() also treats a tab as empty. This is schema-admitted but domain-invalid.
     sqlx::query("UPDATE channel_configuration SET state='failed',last_error=? WHERE channel_id=1")
         .bind("\t")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     // Deterministic Julian-day text satisfies the boot CHECK, while the SQLx
     // TEXT datetime decoder accepts calendar formats rather than Julian numbers.
     sqlx::query("UPDATE channel_configuration SET updated_at='2451544.5' WHERE channel_id=501")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let ids: Vec<i32> = (1..=501).collect();
     let expected = ConfigurationRow::list(&fixture.db, &ids)
@@ -469,7 +471,7 @@ async fn channel_then_cross_batch_configuration_errors_keep_the_original_priorit
     sqlx::query(
         "UPDATE channel_configuration SET updated_at='2001-01-01 00:00:00' WHERE channel_id=501",
     )
-    .execute(fixture.db.get_sqlite_connection_pool())
+    .execute(fixture.seed_db.get_sqlite_connection_pool())
     .await?;
     let expected = ConfigurationRow::list(&fixture.db, &ids)
         .await
@@ -482,12 +484,12 @@ async fn channel_then_cross_batch_configuration_errors_keep_the_original_priorit
     sqlx::query(
         "UPDATE channel_configuration SET last_error='retained failure' WHERE channel_id=1",
     )
-    .execute(fixture.db.get_sqlite_connection_pool())
+    .execute(fixture.seed_db.get_sqlite_connection_pool())
     .await?;
     let recovered = load_list(&fixture, &owner, &runtime).await?;
     let rows = match &*recovered {
-        Ok(response) => response.data.as_ref().ok_or("channel list omitted data")?,
-        Err(error) => return Err(io::Error::other(error.to_string()).into()),
+        Ok(response) => &response.data.as_ref().ok_or("channel list omitted data")?.0,
+        Err(error) => return Err(IoError::other(error.to_string()).into()),
     };
     assert_eq!(rows.len(), 501);
     assert_eq!(
@@ -504,12 +506,12 @@ async fn channel_then_cross_batch_configuration_errors_keep_the_original_priorit
     fixture.close().await
 }
 
-fn occupy_except(original: &ByteBudget, remaining: usize) -> io::Result<Buffer<u8>> {
+fn occupy_except(original: &ByteBudget, remaining: usize) -> StdResult<Buffer<u8>> {
     let bytes = original
         .limit()
         .checked_sub(original.used_bytes())
         .and_then(|available| available.checked_sub(remaining))
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, bytes, |_| 0)
 }
 

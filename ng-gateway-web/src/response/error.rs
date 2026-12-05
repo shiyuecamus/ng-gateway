@@ -1,14 +1,23 @@
+use actix_multipart::MultipartError;
 use actix_web::{http::StatusCode, web::Bytes, HttpResponse, HttpResponseBuilder, ResponseError};
 use ng_gateway_domain::{
     error::{
-        auth::AuthError, engineering::EngineeringError, material::MaterialError,
-        network::NetworkAdmissionError, storage::StorageError, NGError,
+        auth::AuthError,
+        engineering::EngineeringError,
+        material::MaterialError,
+        network::NetworkAdmissionError,
+        rbac::RBACError,
+        storage::{StorageError, WriterError},
+        NGError,
     },
     ports::driver_read::DriverReadError,
 };
 use ng_gateway_runtime::admission::output::{Buffer as OutputBuffer, Output};
 use serde::{ser::SerializeMap, Serialize, Serializer};
-use std::io;
+use std::{
+    fmt::Display,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -19,7 +28,7 @@ pub enum WebError {
     TooManyRequests,
     /// Preserve the allocation refusal as the cause of the fixed public response.
     #[error("Too many requests")]
-    AllocationCapacity(#[source] io::Error),
+    AllocationCapacity(#[source] IoError),
     #[error("Request body exceeds its admitted limit")]
     PayloadTooLarge,
     #[error("Unauthorized")]
@@ -36,6 +45,9 @@ pub enum WebError {
     Conflict(String),
     #[error("ServiceUnavailable")]
     ServiceUnavailable,
+    /// The resident native runtime budget is unavailable until the installation is restarted.
+    #[error("{0}")]
+    NativeRuntimeCapacity(String),
     /// Keep the original native cause while exposing its stable transport classification.
     #[error("{}", Self::network_admission_message(.0))]
     NetworkAdmission(#[from] NetworkAdmissionError),
@@ -45,7 +57,7 @@ pub enum WebError {
     #[error("InternalError: `{0}`")]
     InternalStorage(#[source] StorageError),
     #[error("DBError: `{0}`")]
-    StorageError(#[from] StorageError),
+    StorageError(#[source] StorageError),
     #[error("MultipartError: `{0}`")]
     MultipartError(String),
 }
@@ -60,9 +72,33 @@ impl WebError {
     }
 }
 
-impl From<io::Error> for WebError {
-    fn from(e: io::Error) -> Self {
+impl From<IoError> for WebError {
+    fn from(e: IoError) -> Self {
         WebError::InternalError(e.to_string())
+    }
+}
+
+impl From<WriterError> for WebError {
+    fn from(error: WriterError) -> Self {
+        match error {
+            WriterError::Capacity => Self::TooManyRequests,
+            WriterError::TooLarge => Self::PayloadTooLarge,
+            WriterError::Expired => Self::RequestTimeout,
+            WriterError::Unavailable => Self::ServiceUnavailable,
+            WriterError::CommitUnknown { .. }
+            | WriterError::TransactionRollback { .. }
+            | WriterError::RollbackUnconfirmed { .. }
+            | WriterError::RolledBack { .. } => Self::InternalStorage(StorageError::Writer(error)),
+        }
+    }
+}
+
+impl From<StorageError> for WebError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::Writer(cause) => Self::from(cause),
+            cause => Self::StorageError(cause),
+        }
     }
 }
 
@@ -79,9 +115,13 @@ impl From<DriverReadError> for WebError {
 impl From<NGError> for WebError {
     fn from(e: NGError) -> Self {
         match e {
-            NGError::DataAdmission => Self::TooManyRequests,
-            NGError::IoError(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+            NGError::StorageError(StorageError::Writer(error)) => Self::from(error),
+            NGError::DataAdmission | NGError::AppConfigurationBusy => Self::TooManyRequests,
+            NGError::IoError(error) if error.kind() == StdErrorKind::OutOfMemory => {
                 Self::AllocationCapacity(error)
+            }
+            NGError::IoError(error) if error.kind() == StdErrorKind::TimedOut => {
+                Self::RequestTimeout
             }
             NGError::NetworkAdmission(error) => Self::NetworkAdmission(error),
             NGError::Material(error) => match error {
@@ -114,6 +154,7 @@ impl From<NGError> for WebError {
             }
             NGError::ServiceUnavailable => WebError::ServiceUnavailable,
             NGError::ResourceExhausted(_) => WebError::ServiceUnavailable,
+            NGError::NativeRuntimeCapacity(reason) => Self::NativeRuntimeCapacity(reason),
             NGError::StorageError(StorageError::EntityNotFound(msg)) => WebError::NotFound(msg),
             NGError::StorageError(error) => Self::InternalStorage(error),
             NGError::Timeout(dur) => {
@@ -136,7 +177,10 @@ impl From<AuthError> for WebError {
             AuthError::LastAdministrator => Self::Conflict(
                 "At least one enabled administrator with a changed password must remain".into(),
             ),
-            AuthError::Capacity => Self::TooManyRequests,
+            AuthError::Capacity | AuthError::Writer(WriterError::Capacity) => Self::TooManyRequests,
+            AuthError::Writer(WriterError::TooLarge) => Self::PayloadTooLarge,
+            AuthError::Writer(WriterError::Expired) => Self::RequestTimeout,
+            AuthError::Writer(_) => Self::ServiceUnavailable,
             AuthError::Configuration(_) | AuthError::Storage(_) | AuthError::Unavailable(_) => {
                 Self::ServiceUnavailable
             }
@@ -144,8 +188,17 @@ impl From<AuthError> for WebError {
     }
 }
 
-impl From<actix_multipart::MultipartError> for WebError {
-    fn from(e: actix_multipart::MultipartError) -> Self {
+impl From<RBACError> for WebError {
+    fn from(error: RBACError) -> Self {
+        match error {
+            RBACError::Authorization(error) => error.into(),
+            error => Self::InternalError(error.to_string()),
+        }
+    }
+}
+
+impl From<MultipartError> for WebError {
+    fn from(e: MultipartError) -> Self {
         WebError::MultipartError(e.to_string())
     }
 }
@@ -163,6 +216,7 @@ impl Serialize for WebError {
             ) => None,
             Self::Conflict(_) => Some("Conflict"),
             Self::ServiceUnavailable
+            | Self::NativeRuntimeCapacity(_)
             | Self::NetworkAdmission(NetworkAdmissionError::Unavailable(_)) => {
                 Some("Service Unavailable")
             }
@@ -188,7 +242,7 @@ impl Serialize for WebError {
 }
 
 /// serde_json streams Display fragments directly, without a temporary message String.
-struct Displayed<'a>(&'a dyn std::fmt::Display);
+struct Displayed<'a>(&'a dyn Display);
 impl Serialize for Displayed<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self.0)
@@ -200,11 +254,11 @@ pub fn json_response<T: Serialize>(
     owner: Output,
     builder: &mut HttpResponseBuilder,
     value: &T,
-) -> io::Result<HttpResponse> {
+) -> StdResult<HttpResponse> {
     owner.check_output()?;
     let mut buffer = OutputBuffer::new(owner.clone())?;
     serde_json::to_writer(&mut buffer, value).map_err(|error| {
-        io::Error::from(error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData))
+        IoError::from(error.io_error_kind().unwrap_or(StdErrorKind::InvalidData))
     })?;
     owner.check_output()?;
     let bytes = Bytes::from_owner(buffer);
@@ -214,16 +268,16 @@ pub fn json_response<T: Serialize>(
 }
 
 /// Resource refusal uses fixed bytes even when no additional allocation is possible.
-pub fn output_failure(error: io::Error) -> HttpResponse {
+pub fn output_failure(error: IoError) -> HttpResponse {
     match error.kind() {
-        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => HttpResponse::TooManyRequests()
+        StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => HttpResponse::TooManyRequests()
             .insert_header(("Retry-After", "1"))
             .content_type("application/json")
             .body(r#"{"message":"Too many requests"}"#),
-        io::ErrorKind::TimedOut => HttpResponse::RequestTimeout()
+        StdErrorKind::TimedOut => HttpResponse::RequestTimeout()
             .content_type("application/json")
             .body(r#"{"message":"Request deadline exceeded"}"#),
-        io::ErrorKind::InvalidData => HttpResponse::InternalServerError()
+        StdErrorKind::InvalidData => HttpResponse::InternalServerError()
             .content_type("application/json")
             .body(r#"{"error":"Internal Server Error","message":"Response encoding failed"}"#),
         _ => HttpResponse::ServiceUnavailable()
@@ -251,6 +305,7 @@ impl ResponseError for WebError {
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::ServiceUnavailable
+            | Self::NativeRuntimeCapacity(_)
             | Self::NetworkAdmission(NetworkAdmissionError::Unavailable(_)) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -288,7 +343,16 @@ mod tests {
     };
     use ng_gateway_test_support::sqlite::InstalledSqlite;
     use sea_orm::{ConnectionTrait, DbErr, RuntimeErr};
-    use std::{cell::Cell, error::Error as StdError, fs::File, path::Path, task::Context};
+    use serde_json::Value;
+    use std::{
+        cell::Cell,
+        error::Error as StdError,
+        fs::File,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+        iter,
+        path::Path,
+        task::Context,
+    };
 
     #[test]
     fn engineering_page_renders_response() -> Result<(), Box<dyn StdError>> {
@@ -326,7 +390,7 @@ mod tests {
         let bytes = response
             .into_body()
             .try_into_bytes()
-            .map_err(|_| io::Error::other("expected owned engineering bytes"))?;
+            .map_err(|_| IoError::other("expected owned engineering bytes"))?;
         assert_eq!(
             bytes.as_ref(),
             br#"{"code":0,"message":"success","data":"semantic page"}"#
@@ -337,10 +401,10 @@ mod tests {
     #[derive(Debug)]
     struct TestOutput(ByteBudget);
     impl OutputOwner for TestOutput {
-        fn check_output(&self) -> io::Result<()> {
+        fn check_output(&self) -> StdResult<()> {
             Ok(())
         }
-        fn poll_output(&self, _: &mut Context<'_>) -> io::Result<()> {
+        fn poll_output(&self, _: &mut Context<'_>) -> StdResult<()> {
             Ok(())
         }
         fn allocation_budget(&self) -> &ByteBudget {
@@ -349,12 +413,12 @@ mod tests {
         fn spawn_blocking(
             &self,
             _: BlockingWork,
-        ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
-            Err(io::ErrorKind::Unsupported.into())
+        ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+            Err(StdErrorKind::Unsupported.into())
         }
         fn cancel_output(&self) {}
     }
-    fn output() -> io::Result<(ByteBudget, Output)> {
+    fn output() -> StdResult<(ByteBudget, Output)> {
         let budget = ByteBudget::try_new(64 * 1024 * 1024)?;
         let owner = Output::new(TestOutput(budget.clone()))?;
         Ok((budget, owner))
@@ -362,7 +426,7 @@ mod tests {
 
     #[test]
     fn engineering_resource_failure_is_http_429_with_retry_and_invalid_input_is_422(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let (_, owner) = output()?;
         owner.sync_scope(|| {
             let capacity = WebError::from(NGError::Engineering(EngineeringError::Capacity(
@@ -388,16 +452,16 @@ mod tests {
 
     /// Configuration admission can retry after capacity is available.
     #[test]
-    fn configuration_io_capacity_is_retryable() -> io::Result<()> {
+    fn configuration_io_capacity_is_retryable() -> StdResult<()> {
         let (_, owner) = output()?;
         owner.sync_scope(|| {
-            let error = NGError::from(io::Error::from(io::ErrorKind::OutOfMemory));
+            let error = NGError::from(IoError::from(StdErrorKind::OutOfMemory));
             let web = WebError::from(error);
             assert_eq!(
                 web.source()
-                    .and_then(|source| source.downcast_ref::<io::Error>())
-                    .map(io::Error::kind),
-                Some(io::ErrorKind::OutOfMemory)
+                    .and_then(|source| source.downcast_ref::<IoError>())
+                    .map(IoError::kind),
+                Some(StdErrorKind::OutOfMemory)
             );
             let response = web.error_response();
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -418,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn native_network_admission_preserves_io_cause_and_admitted_http_response() -> io::Result<()> {
+    fn native_network_admission_preserves_io_cause_and_admitted_http_response() -> StdResult<()> {
         let unavailable =
             File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/fixture"))
                 .expect_err("the fixture's parent is a file");
@@ -427,9 +491,9 @@ mod tests {
         let deadline = r#"{"message":"Request deadline exceeded"}"#;
         let stopped = r#"{"error":"Service Unavailable","message":"ServiceUnavailable"}"#;
         for (cause, status, body) in [
-            (io::ErrorKind::OutOfMemory.into(), 429, capacity),
-            (io::ErrorKind::WouldBlock.into(), 429, capacity),
-            (io::ErrorKind::TimedOut.into(), 408, deadline),
+            (StdErrorKind::OutOfMemory.into(), 429, capacity),
+            (StdErrorKind::WouldBlock.into(), 429, capacity),
+            (StdErrorKind::TimedOut.into(), 408, deadline),
             (unavailable, 503, stopped),
         ] {
             let expected = Some((cause.kind(), cause.raw_os_error()));
@@ -457,7 +521,7 @@ mod tests {
             let bytes = response
                 .into_body()
                 .try_into_bytes()
-                .map_err(|_| io::ErrorKind::InvalidData)?;
+                .map_err(|_| StdErrorKind::InvalidData)?;
             assert_eq!(bytes.as_ref(), body.as_bytes());
             assert!(budget.used_bytes() > admitted);
             drop(bytes);
@@ -466,17 +530,17 @@ mod tests {
         Ok(())
     }
 
-    fn network_io_source(error: &dyn StdError) -> Option<(io::ErrorKind, Option<i32>)> {
+    fn network_io_source(error: &dyn StdError) -> Option<(StdErrorKind, Option<i32>)> {
         error
             .source()?
             .source()?
-            .downcast_ref::<io::Error>()
+            .downcast_ref::<IoError>()
             .map(|source| (source.kind(), source.raw_os_error()))
     }
 
     #[tokio::test]
     async fn admitted_error_wire_preserves_status_headers_escaping_and_body_alias_lifetime(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let cases = [
             (
                 WebError::RequestTimeout,
@@ -568,7 +632,7 @@ mod tests {
             let bytes = response
                 .into_body()
                 .try_into_bytes()
-                .map_err(|_| io::ErrorKind::Other)?;
+                .map_err(|_| StdErrorKind::Other)?;
             assert_eq!(bytes.as_ref(), expected.as_bytes());
             let retained = budget.used_bytes();
             assert!(retained > before);
@@ -585,7 +649,7 @@ mod tests {
 
     #[test]
     fn full_original_budget_refuses_before_serialize_and_recovers_without_replacement_domain(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         struct Observed<'a>(&'a Cell<usize>);
         impl Serialize for Observed<'_> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -597,9 +661,9 @@ mod tests {
         let calls = Cell::new(0);
         let occupied = budget
             .reserve(budget.limit() - budget.used_bytes())
-            .ok_or(io::ErrorKind::Other)?;
+            .ok_or(StdErrorKind::Other)?;
         let response = json_response(owner.clone(), &mut HttpResponse::Ok(), &Observed(&calls));
-        assert!(matches!(response, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        assert!(matches!(response, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
         assert_eq!(calls.get(), 0);
         assert_eq!(budget.used_bytes(), budget.limit());
         drop(occupied);
@@ -643,14 +707,16 @@ mod tests {
         )
         .await?;
         let Err(error) = repository.app_deletion().delete(101).await else {
-            return Err(io::Error::other("SQLite unexpectedly deleted the application").into());
+            return Err(IoError::other("SQLite unexpectedly deleted the application").into());
         };
         let error = WebError::from(error);
         assert!(matches!(
             &error,
-            WebError::InternalStorage(StorageError::TransactionRollback(_))
+            WebError::InternalStorage(StorageError::Writer(
+                WriterError::TransactionRollback { .. }
+            ))
         ));
-        let primary = std::iter::successors(error.source(), |&cause| cause.source())
+        let primary = iter::successors(error.source(), |&cause| cause.source())
             .find_map(|cause| cause.downcast_ref::<DbErr>());
         assert!(matches!(
             primary,
@@ -664,9 +730,9 @@ mod tests {
         let bytes = response
             .into_body()
             .try_into_bytes()
-            .map_err(|_| io::Error::other("expected retained storage error bytes"))?;
+            .map_err(|_| IoError::other("expected retained storage error bytes"))?;
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes)?,
+            serde_json::from_slice::<Value>(&bytes)?,
             serde_json::json!({"error": "Internal Server Error", "message": "InternalError: `database transaction failed`"})
         );
         drop(db);

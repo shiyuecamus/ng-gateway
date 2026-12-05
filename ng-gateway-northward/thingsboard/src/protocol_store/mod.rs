@@ -13,11 +13,11 @@ use ng_gateway_sdk::{
     northward::extension::ExtensionStore,
 };
 
-use rumqttc::{PersistedRequest, PersistedSession, SessionStoreKey};
+use rumqttc::{PersistedQoS, PersistedRequest, PersistedSession, SessionStoreKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     sync::Arc,
     time::Instant,
 };
@@ -87,7 +87,7 @@ impl ProtocolJournal {
         original: ByteBudget,
         backend: Arc<dyn ExtensionStore>,
         limit: usize,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         if limit == 0 || limit > original.limit() {
             return Err(invalid("invalid MQTT checkpoint byte ceiling"));
         }
@@ -106,7 +106,7 @@ impl ProtocolJournal {
         native: &PersistedSession,
         lanes: &[LaneRecord],
         authority: Option<&ReplayAuthority>,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         if native.client_id != key.client_id() || native.clean_session || native.format_version != 1
         {
             return Err(invalid(
@@ -130,9 +130,27 @@ impl ProtocolJournal {
                     .ok_or_else(admission)?,
             )
             .ok_or_else(admission)?;
-        let raw = native
-            .encode()
-            .map_err(|_| invalid("native MQTT checkpoint encode failed"))?;
+        let needs_replay_marker = native.replay.iter().any(|request| {
+            matches!(request, PersistedRequest::Publish(packet)
+                if !packet.dup && packet.qos != PersistedQoS::AtMostOnce)
+        });
+        let raw = if needs_replay_marker {
+            // Only the recovery image marks an accepted QoS 1/2 packet as possibly sent.
+            // The original event loop still sends a new PUBLISH with DUP cleared.
+            let _replay_copy = self.original.reserve(bound).ok_or_else(admission)?;
+            let mut recovery = native.clone();
+            for request in &mut recovery.replay {
+                if let PersistedRequest::Publish(packet) = request {
+                    if packet.qos != PersistedQoS::AtMostOnce {
+                        packet.dup = true;
+                    }
+                }
+            }
+            recovery.encode()
+        } else {
+            native.encode()
+        }
+        .map_err(|_| invalid("native MQTT checkpoint encode failed"))?;
         let encoded = STANDARD_NO_PAD.encode(&raw);
         let mut buffer = EncodingBuffer {
             bytes: Vec::new(),
@@ -149,15 +167,15 @@ impl ProtocolJournal {
             },
         )
         .map_err(|error| {
-            io::Error::new(
-                error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
+            IoError::new(
+                error.io_error_kind().unwrap_or(StdErrorKind::InvalidData),
                 "bounded MQTT checkpoint encode failed",
             )
         })?;
         drop(encoded);
         drop(raw);
         let bytes = BackingOwner::new(buffer.bytes, credit);
-        self.journal.publish(&bytes).await
+        self.journal.publish(&bytes, needs_replay_marker).await
     }
 
     /// Receives only a complete generation. No outgoing replay may gain a fresh authority.
@@ -165,7 +183,7 @@ impl ProtocolJournal {
         &self,
         key: &SessionStoreKey,
         authority: Option<&ReplayAuthority>,
-    ) -> io::Result<Option<BackingOwner<Checkpoint, Shared<DataLease>>>> {
+    ) -> StdResult<Option<BackingOwner<Checkpoint, Shared<DataLease>>>> {
         let Some(raw) = self.journal.read().await? else {
             return Ok(None);
         };
@@ -218,18 +236,18 @@ impl ProtocolJournal {
         )))
     }
 
-    pub(crate) async fn clear(&self, key: &SessionStoreKey) -> io::Result<()> {
+    pub(crate) async fn clear(&self, key: &SessionStoreKey) -> StdResult<()> {
         self.journal.clear(scope_digest(key)).await
     }
 
-    pub(crate) async fn empty_for(&self, key: &SessionStoreKey) -> io::Result<bool> {
+    pub(crate) async fn empty_for(&self, key: &SessionStoreKey) -> StdResult<bool> {
         self.journal.empty_for(scope_digest(key)).await
     }
 
     fn authorize<'a>(
         &self,
         authority: Option<&'a ReplayAuthority>,
-    ) -> io::Result<&'a ReplayAuthority> {
+    ) -> StdResult<&'a ReplayAuthority> {
         let authority = authority.ok_or_else(recovery_required)?;
         if !authority.original.is_same_domain(&self.original)
             || Instant::now() >= authority.deadline
@@ -240,8 +258,8 @@ impl ProtocolJournal {
     }
 }
 
-fn recovery_required() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied,"MQTT outgoing recovery requires its original live owner and deadline; explicit clean-session reset required")
+fn recovery_required() -> IoError {
+    IoError::new(StdErrorKind::PermissionDenied,"MQTT outgoing recovery requires its original live owner and deadline; explicit clean-session reset required")
 }
 
 fn scope_digest(key: &SessionStoreKey) -> [u8; 32] {
@@ -262,7 +280,7 @@ fn has_outgoing(native: &PersistedSession) -> bool {
     })
 }
 
-fn validate_lanes(native: &PersistedSession, lanes: &[LaneRecord]) -> io::Result<()> {
+fn validate_lanes(native: &PersistedSession, lanes: &[LaneRecord]) -> StdResult<()> {
     if lanes.len() > usize::from(u16::MAX) {
         return Err(invalid("too many MQTT lane records"));
     }
@@ -301,7 +319,7 @@ fn validate_lanes(native: &PersistedSession, lanes: &[LaneRecord]) -> io::Result
     Ok(())
 }
 
-fn encoding_bound(native: &PersistedSession, lanes: &[LaneRecord]) -> io::Result<usize> {
+fn encoding_bound(native: &PersistedSession, lanes: &[LaneRecord]) -> StdResult<usize> {
     let mut bytes = 512usize
         .checked_add(native.client_id.len())
         .ok_or_else(admission)?;
@@ -355,7 +373,7 @@ struct EncodingBuffer {
     limit: usize,
 }
 impl Write for EncodingBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         if self
             .bytes
             .len()
@@ -370,7 +388,7 @@ impl Write for EncodingBuffer {
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }

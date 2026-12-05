@@ -12,6 +12,7 @@ use ng_gateway_domain::{
         ied_contract::CapturedDeclarations,
     },
     error::NGError,
+    lifecycle::installation::DatabaseOpen,
     settings::{EngineeringPublicationQuotaLimits, EngineeringSettings, RuntimeSettings, Sqlite},
 };
 use ng_gateway_runtime::admission::ByteBudget;
@@ -25,23 +26,27 @@ use ng_gateway_sdk::{
     },
     sdk::{SDK_BOOT_CONTRACT, SDK_VERSION},
 };
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
-use std::error::Error;
+use std::{error::Error, path::Path};
 
-async fn database(
-    path: &std::path::Path,
-) -> Result<(SqliteRepository, DatabaseConnection), Box<dyn Error>> {
+async fn database(path: &Path) -> Result<(SqliteRepository, DatabaseConnection), Box<dyn Error>> {
     let config = Sqlite {
         path: path
             .to_str()
             .ok_or("the fixture path must be UTF-8")?
             .into(),
-        max_connections: 1,
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
-    let repository = SqliteRepository::open(&config, budget, [0x41; 32].into()).await?;
-    let db = repository.connection().clone();
+    let repository = SqliteRepository::open(
+        &config,
+        budget.into(),
+        DatabaseOpen::InitializeEmpty([0x41; 32].into()),
+    )
+    .await?;
+    let db = InstalledSqlite::fixture_connection(&config).await?;
     db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
         [SDK_BOOT_CONTRACT.into(), SDK_VERSION.into(), "a".repeat(64).into()],

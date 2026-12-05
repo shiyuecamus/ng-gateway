@@ -1,14 +1,21 @@
 //! Boot engineering assets and operator-facing ingestion evidence.
 
-use crate::error::engineering::EngineeringError;
+use crate::{
+    domain::configuration::ConfigurationRevision,
+    enums::common::{AccessMode, DataPointType},
+    error::engineering::EngineeringError,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use ng_gateway_sdk::engineering::{AssetDigest, NsdIdentity};
+use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance, NsdIdentity};
 use serde::{
     de::{Error as DeserializeError, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use std::fmt;
+use serde_json::Value;
+use std::fmt::{Formatter, Result as FmtResult};
+use uuid::Uuid;
 
 /// Original XML encoding; canonical parsing does not change asset identity.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,14 +53,14 @@ pub enum AssetSource {
     },
     Mms {
         channel_id: i32,
-        configuration_revision: crate::domain::configuration::ConfigurationRevision,
-        capture_id: uuid::Uuid,
+        configuration_revision: ConfigurationRevision,
+        capture_id: Uuid,
         configuration_epoch: String,
         association_epoch: String,
         started_at: DateTime<Utc>,
         completed_at: DateTime<Utc>,
         /// Required captured documentary facts; absence is explicit and never reads newer state.
-        declarations: ng_gateway_sdk::engineering::CapturedDeclarationProvenance,
+        declarations: CapturedDeclarationProvenance,
     },
 }
 impl AssetSource {
@@ -102,11 +109,12 @@ impl AssetSource {
 #[cfg(test)]
 mod source_tests {
     use super::AssetSource;
+    use std::error::Error as StdError;
 
     /// Document provenance never acquires an XML profile or an inferred device edition.
     #[test]
     fn supporting_document_source_is_explicit_and_rejects_forged_model_metadata(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let source: AssetSource = serde_json::from_value(serde_json::json!({"kind":"document"}))?;
         source.validate()?;
         assert_eq!(
@@ -230,7 +238,7 @@ fn bounded_indices<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u32
     struct Indices;
     impl<'de> Visitor<'de> for Indices {
         type Value = Vec<u32>;
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
             formatter.write_str("at most 64 ordered array indices")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
@@ -833,7 +841,7 @@ pub struct PointMapping {
     /// Reviewed gateway key, unique in the planned device.
     pub key: String,
     /// Reviewed northward category; a file declaration does not choose telemetry.
-    pub r#type: crate::enums::common::DataPointType,
+    pub r#type: DataPointType,
     /// Reviewed display unit, never used to change the declared scalar encoding.
     pub unit: Option<String>,
     /// Explicit purpose, preserving native declaration ownership.
@@ -916,15 +924,15 @@ pub struct MappedPoint {
     /// Reviewed unique point key.
     pub key: String,
     /// Explicit attribute/telemetry destination selected by the operator.
-    pub r#type: crate::enums::common::DataPointType,
+    pub r#type: DataPointType,
     /// Reviewed display unit; native values are not rescaled.
     pub unit: Option<String>,
     /// Gateway scalar representation selected without narrowing native values.
-    pub data_type: crate::enums::common::DataType,
+    pub data_type: DataType,
     /// Purpose determines read versus dedicated write access.
-    pub access_mode: crate::enums::common::AccessMode,
+    pub access_mode: AccessMode,
     /// Exact boot driver point JSON; no old payload form is retained.
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 /// Report configuration retains proposal ordinals until the transaction allocates real IDs.
@@ -932,19 +940,19 @@ pub struct MappedPoint {
 #[serde(rename_all = "camelCase")]
 pub struct MappedReport {
     /// Exact RCB base variable and declared buffered kind.
-    pub rcb: serde_json::Value,
+    pub rcb: Value,
     /// Driver kind, independently checked against the native declaration.
     pub kind: String,
     /// Reviewed effective RptID expectation.
     pub report_id: String,
     /// Exact declared data-set owner/reference.
-    pub data_set: serde_json::Value,
+    pub data_set: Value,
     /// Declared ConfRev checked again against the actual RCB.
     pub conf_rev: u32,
     /// Explicit reservation; never inferred from the edition.
     pub reservation: ReportReservation,
     /// Ordered variable plus selector identities, including repeated members.
-    pub members: Vec<serde_json::Value>,
+    pub members: Vec<Value>,
     /// Proposal point ordinals; conversion to database IDs belongs to the commit owner.
     pub points: Vec<ReportPointMapping>,
 }
@@ -971,6 +979,6 @@ pub struct MappingPreview {
 #[derive(Debug, Clone)]
 pub struct CaptureRequest {
     pub channel_id: i32,
-    pub configuration_revision: crate::domain::configuration::ConfigurationRevision,
+    pub configuration_revision: ConfigurationRevision,
     pub domains: Vec<String>,
 }

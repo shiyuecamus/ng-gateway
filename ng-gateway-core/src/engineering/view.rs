@@ -9,7 +9,11 @@ use ng_gateway_domain::{
     error::engineering::EngineeringError,
 };
 use ng_proto_iec61850::{
-    engineering::{BasicType, DataNode, MmsScalar, NodeKind, ReportEvidence, ValueType},
+    engineering::{
+        ArrayDimension as EngineeringArrayDimension, BasicType,
+        CountResolution as EngineeringCountResolution, DataNode, MmsScalar, NodeKind,
+        ReportEvidence, ValueType,
+    },
     mms::{
         alternate::{AlternateAccess, Selection},
         codec::{ObjectName, VariableDefinition},
@@ -218,7 +222,7 @@ impl PageBudget {
     /// Admit DTO capacity and encoded dimensional evidence before allocating its result.
     pub(super) fn dimensions(
         &mut self,
-        axes: &[ng_proto_iec61850::engineering::ArrayDimension],
+        axes: &[EngineeringArrayDimension],
     ) -> Result<Vec<ArrayDimension>, EngineeringError> {
         self.charge(
             axes.len()
@@ -230,21 +234,40 @@ impl PageBudget {
             .try_reserve_exact(axes.len())
             .map_err(|_| EngineeringError::Capacity("browse dimensions allocation"))?;
         for axis in axes {
-            let count_reference = axis.count_reference.as_ref().map(|reference| {
-                self.charge(256)?;
-                Ok::<_, EngineeringError>(CountReference {
-                    name: self.text(&reference.name)?,
-                    resolution: match reference.resolution {
-                        ng_proto_iec61850::engineering::CountResolution::TemplateDefault => CountResolution::TemplateDefault,
-                        ng_proto_iec61850::engineering::CountResolution::InstanceOverride => CountResolution::InstanceOverride,
-                        ng_proto_iec61850::engineering::CountResolution::TemplateAndInstance => CountResolution::TemplateAndInstance,
-                        ng_proto_iec61850::engineering::CountResolution::MissingValue => CountResolution::MissingValue,
-                        ng_proto_iec61850::engineering::CountResolution::SettingGroupDependent => CountResolution::SettingGroupDependent,
-                        ng_proto_iec61850::engineering::CountResolution::NonUniformInstances => CountResolution::NonUniformInstances,
-                    },
-                    value_kind: reference.value_kind.map(|kind| self.text(&kind.to_string())).transpose()?,
+            let count_reference = axis
+                .count_reference
+                .as_ref()
+                .map(|reference| {
+                    self.charge(256)?;
+                    Ok::<_, EngineeringError>(CountReference {
+                        name: self.text(&reference.name)?,
+                        resolution: match reference.resolution {
+                            EngineeringCountResolution::TemplateDefault => {
+                                CountResolution::TemplateDefault
+                            }
+                            EngineeringCountResolution::InstanceOverride => {
+                                CountResolution::InstanceOverride
+                            }
+                            EngineeringCountResolution::TemplateAndInstance => {
+                                CountResolution::TemplateAndInstance
+                            }
+                            EngineeringCountResolution::MissingValue => {
+                                CountResolution::MissingValue
+                            }
+                            EngineeringCountResolution::SettingGroupDependent => {
+                                CountResolution::SettingGroupDependent
+                            }
+                            EngineeringCountResolution::NonUniformInstances => {
+                                CountResolution::NonUniformInstances
+                            }
+                        },
+                        value_kind: reference
+                            .value_kind
+                            .map(|kind| self.text(&kind.to_string()))
+                            .transpose()?,
+                    })
                 })
-            }).transpose()?;
+                .transpose()?;
             dimensions.push(ArrayDimension {
                 count: axis.count,
                 packed: axis.packed,

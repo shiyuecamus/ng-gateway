@@ -4,7 +4,7 @@ use super::{
     ControlOperationState, ControlOutcome, ControlProgress, ControlSendPhase, DriverError,
     DriverResult, Fixture, HostControlContext, ProtocolCompletion,
 };
-use ng_gateway_native::control_progress::ControlProgressProvider;
+use ng_gateway_native::{budget::HostBudgetProvider, control_progress::ControlProgressProvider};
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::ffi::control_progress::NativeControlProgress;
 use serde_json::json;
@@ -35,8 +35,7 @@ fn install(
         ControlProgressProvider::new(Handle::current(), context, generation, max_evidence_bytes)
             .map_err(|_| DriverError::DataAdmission)?;
     // SAFETY: The exact installed provider remains alive while its borrowed table is retained.
-    let sdk = ng_gateway_native::budget::HostBudgetProvider::retained_sdk(&budget)
-        .map_err(|_| DriverError::DataAdmission)?;
+    let sdk = HostBudgetProvider::retained_sdk(&budget).map_err(|_| DriverError::DataAdmission)?;
     let native = unsafe { NativeControlProgress::from_abi(provider.callbacks(), &sdk) }
         .map_err(|_| DriverError::DataAdmission)?;
     Ok((provider, native))

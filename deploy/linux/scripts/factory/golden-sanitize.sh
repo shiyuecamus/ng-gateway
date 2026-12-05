@@ -104,6 +104,7 @@ done
 
 log "Clearing first-boot completion marker..."
 rm -f -- "${runtime_dir}/.first-boot-done"
+install -m 0600 /dev/null "${runtime_dir}/.installation-pending"
 install -m 0600 /dev/null "${runtime_dir}/.ap-bootstrap-pending"
 systemctl enable ng-gateway-first-boot.service ng-gateway-ap-bootstrap.service ng-gateway.service
 

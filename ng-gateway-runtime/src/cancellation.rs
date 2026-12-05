@@ -1,9 +1,13 @@
 //! Admitted operation scopes and original external cancellation authority.
 
+#[cfg(test)]
+use crate::cancellation::retirement_order_tests::Kind;
 use crate::{admission::ByteBudget, allocation::Shared};
 use maitake_sync::{spin::Spinlock, WaitQueue};
+#[cfg(test)]
+use std::ptr;
 use std::{
-    fmt,
+    fmt::{Debug, Formatter, Result as FmtResult},
     sync::atomic::{AtomicBool, Ordering},
 };
 use thiserror::Error;
@@ -114,8 +118,8 @@ impl Authority {
     }
 }
 
-impl fmt::Debug for Authority {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Authority {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("Authority")
             .field("cancelled", &self.is_cancelled())
@@ -270,8 +274,8 @@ pub struct Cancellation {
     source: Source,
 }
 
-impl fmt::Debug for Cancellation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Cancellation {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("Cancellation")
             .field("cancelled", &self.is_cancelled())
@@ -441,8 +445,8 @@ impl Drop for CancellationGuard {
 impl Drop for ScopeState {
     fn drop(&mut self) {
         retirement_order_tests::observe(
-            retirement_order_tests::Kind::Scope,
-            std::ptr::from_ref(self) as usize,
+            Kind::Scope,
+            ptr::from_ref(self) as usize,
             self.budget.used_bytes(),
         );
     }
@@ -451,8 +455,8 @@ impl Drop for ScopeState {
 impl Drop for RequestState {
     fn drop(&mut self) {
         retirement_order_tests::observe(
-            retirement_order_tests::Kind::Request,
-            std::ptr::from_ref(self) as usize,
+            Kind::Request,
+            ptr::from_ref(self) as usize,
             self.parent.budget().used_bytes(),
         );
     }
@@ -463,6 +467,7 @@ mod retirement_order_tests {
     use super::*;
     use std::{
         cell::RefCell,
+        ptr,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -514,7 +519,7 @@ mod retirement_order_tests {
         };
         let scope = Cancellation::scope(None, budget.clone())?;
         let published = match &scope.source {
-            Source::Scoped(state) => std::ptr::from_ref::<ScopeState>(state) as usize,
+            Source::Scoped(state) => ptr::from_ref::<ScopeState>(state) as usize,
             _ => panic!("fixture must create a local original scope"),
         };
         let observed = observer(Kind::Scope);
@@ -542,7 +547,7 @@ mod retirement_order_tests {
         let parent_credit = budget.used_bytes();
         let request = scope.request()?;
         let published = match &request.source {
-            Source::Request(state) => std::ptr::from_ref::<RequestState>(state) as usize,
+            Source::Request(state) => ptr::from_ref::<RequestState>(state) as usize,
             _ => panic!("fixture must create a local native leaf"),
         };
         let observed = observer(Kind::Request);

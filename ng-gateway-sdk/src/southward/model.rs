@@ -9,8 +9,16 @@ use super::{
     types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
     RuntimeChannel, RuntimeDevice, RuntimePoint,
 };
+use crate::{
+    admission::ByteBudget,
+    ingress::SampleIngress,
+    installation::InstallationRoot,
+    revocation::Authority,
+    southward::{preparation::Prepared, transport::ethernet::EthernetCaptureRegistry},
+};
 use ng_gateway_models::value::data_type::DataType;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,7 +39,7 @@ pub struct ChannelModel {
     /// Connection policy
     pub connection_policy: ConnectionPolicy,
     /// Driver configuration
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +54,7 @@ pub struct DeviceModel {
     /// Enabled
     pub status: Status,
     /// Driver configuration
-    pub driver_config: Option<serde_json::Value>,
+    pub driver_config: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,7 +88,7 @@ pub struct PointModel {
     #[serde(default)]
     pub transform: Transform,
     /// Driver configuration
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,7 +115,7 @@ pub struct Parameter {
     /// Required
     pub required: bool,
     /// Default value
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     /// Max value
     pub max_value: Option<f64>,
     /// Min value
@@ -118,7 +126,7 @@ pub struct Parameter {
     #[serde(default)]
     pub transform: Transform,
     /// Driver configuration
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 /// Runtime init context for a southbound driver
@@ -127,16 +135,18 @@ pub struct Parameter {
 /// @author saiki
 #[derive(Clone)]
 pub struct SouthwardInitContext {
+    /// Installed filesystem root supplied by the host creating this native instance.
+    pub installation_root: InstallationRoot,
     /// Exact original process domain for actual actor output and runtime storage.
-    pub allocation_budget: crate::admission::ByteBudget,
+    pub allocation_budget: ByteBudget,
     /// Host-global sample staging capacity shared by every channel and producer.
-    pub pending_ingress: crate::admission::ByteBudget,
+    pub pending_ingress: ByteBudget,
     /// Canonical compiled resources retain their host byte admission until native retirement.
-    pub prepared: Option<super::preparation::Prepared>,
+    pub prepared: Option<Prepared>,
     /// Host-owned durable revocation knowledge; offline contexts fail closed.
-    pub revocations: Arc<dyn crate::revocation::Authority>,
+    pub revocations: Arc<dyn Authority>,
     /// Host-shared physical Ethernet capture ownership, retained through native shutdown.
-    pub ethernet_captures: Arc<super::transport::ethernet::EthernetCaptureRegistry>,
+    pub ethernet_captures: Arc<EthernetCaptureRegistry>,
     /// All devices under this channel
     pub devices: Vec<Arc<dyn RuntimeDevice>>,
     /// Points grouped by device id
@@ -144,7 +154,7 @@ pub struct SouthwardInitContext {
     /// Runtime channel configuration and policies
     pub runtime_channel: Arc<dyn RuntimeChannel>,
     /// Host-owned authoritative latest-state admission boundary.
-    pub ingress: Arc<dyn crate::ingress::SampleIngress>,
+    pub ingress: Arc<dyn SampleIngress>,
     /// Channel id (fast access; avoid repeated downcasts).
     pub channel_id: i32,
     /// Host-injected transport meter (authoritative measured bytes).

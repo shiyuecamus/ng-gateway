@@ -6,71 +6,88 @@
 //! - Rolling file output
 
 use super::{
-    control,
+    control::LogControlRuntime,
+    files::FileWorker,
     span_ext::{AppIdExt, AppIdLayer, ChannelIdExt, ChannelIdLayer},
+    split_file::{LogRouteExtractorLayer, SplitFileLayer},
 };
-use crate::log::split_file::{LogRouteExtractorLayer, SplitFileLayer, SplitFileRegistry};
 use arc_swap::ArcSwapOption;
 use ng_gateway_domain::{
     domain::system_settings::LogLevel,
     error::{NGError, NGResult},
+    lifecycle::installation::RuntimePaths,
     ports::logging::HostLogging,
-    settings::LoggingOutput,
+    settings::{FileLogLimits, LoggingOutput},
 };
+use ng_gateway_runtime::admission::ByteBudget;
+use oneshot::Receiver;
+use parking_lot::Mutex;
 use std::{
-    io, mem,
-    path::PathBuf,
+    io::{self, Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, OnceLock,
     },
 };
+use tokio::sync::{oneshot, OnceCell};
 use tracing::{
     subscriber::{set_global_default, Interest},
-    Level, Metadata, Subscriber,
+    Event, Level, Metadata, Subscriber,
 };
 use tracing_subscriber::{
-    filter::Filtered,
-    fmt::{self},
+    fmt,
     layer::{Context as FilterContext, Filter, SubscriberExt},
     registry::LookupSpan,
-    reload, Layer, Registry,
+    Layer,
 };
 
-type ReloadableFileLayer = Filtered<Option<SplitFileLayer>, LogFilter, Registry>;
-type FileLayerHandle = reload::Handle<ReloadableFileLayer, Registry>;
-
-/// Dynamic log filter used by all layers (console/file/realtime).
-///
-/// # Notes
-/// We implement `Filter<S>` directly so the filter remains valid across subscriber stacks
-/// and can inspect the current span context (`channel_id`) for per-channel overrides.
-#[derive(Clone)]
-struct LogFilter {
-    level: Arc<AtomicU8>,
+struct ActiveRun {
+    control: Arc<LogControlRuntime>,
+    file: ArcSwapOption<SplitFileLayer>,
 }
 
-impl LogFilter {
-    fn new(level: Arc<AtomicU8>) -> Self {
-        Self { level }
+/// Retain the unpublished layer until the file worker validates its policy.
+struct PreparedFileOutput {
+    layer: Arc<SplitFileLayer>,
+    verified: Receiver<StdResult<()>>,
+}
+static ACTIVE: ArcSwapOption<ActiveRun> = ArcSwapOption::const_empty();
+static PROCESS_SUBSCRIBER: Mutex<bool> = Mutex::new(false);
+
+pub(super) fn current_control() -> Option<Arc<LogControlRuntime>> {
+    ACTIVE.load().as_ref().map(|run| Arc::clone(&run.control))
+}
+
+struct FileDispatch;
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for FileDispatch {
+    fn on_event(&self, event: &Event<'_>, ctx: FilterContext<'_, S>) {
+        if let Some(run) = ACTIVE.load().as_ref() {
+            if let Some(file) = run.file.load().as_ref() {
+                file.on_event(event, ctx);
+            }
+        }
     }
 }
-
+#[derive(Clone, Copy)]
+struct LogFilter;
 impl<S> Filter<S> for LogFilter
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn enabled(&self, metadata: &Metadata<'_>, ctx: &FilterContext<'_, S>) -> bool {
         // Baseline (used when log control runtime isn't available).
-        let base_u8 = self.level.load(Ordering::Relaxed);
-        let mut effective: Level = LogLevel::from(base_u8).into();
+        let run = ACTIVE.load();
+        let Some(run) = run.as_ref() else {
+            return false;
+        };
+        let mut effective: Level;
 
         // Semantics:
         // - Global effective level comes from the override manager (baseline + global overrides).
         // - If a per-channel override exists, it **overrides** the global level for that channel
         //   (it can both raise and lower verbosity).
-        if let Some(rt) = control::global() {
-            let overrides = rt.overrides();
+        {
+            let overrides = run.control.overrides();
             effective = overrides.effective_global_level().into();
 
             if let Some(span) = ctx.lookup_current() {
@@ -103,145 +120,207 @@ where
     }
 }
 
-/// Host logger handle.
-///
-/// # Responsibilities
-/// - Hold the current base level (used by the dynamic filter)
-/// - Hold split file layer registry (for listing log files)
+/// Own one installed logging generation. The process dispatcher holds only the currently admitted run.
 pub struct Logger {
-    // Stored as u8 to keep the hot-path lock-free.
-    //
-    // Mapping uses `ng_gateway_domain::domain::system_settings::LogLevel`:
-    // - 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
+    paths: RuntimePaths,
     level: Arc<AtomicU8>,
-    split_file_registry: ArcSwapOption<SplitFileRegistry>,
-    file_layer_handle: Option<FileLayerHandle>,
+    limits: FileLogLimits,
+    original: ByteBudget,
+    run: OnceLock<Arc<ActiveRun>>,
+    worker: Mutex<Option<Arc<FileWorker>>>,
+    sealed: AtomicBool,
+    retirement: OnceCell<Result<bool, Arc<IoError>>>,
 }
-
 impl Logger {
-    /// Create a new logger handle.
-    pub fn new(level: Option<Level>) -> Self {
-        let level = level.unwrap_or(Level::INFO);
-        let level_u8: u8 = LogLevel::from(level).into();
+    pub fn new(
+        level: Option<Level>,
+        paths: RuntimePaths,
+        limits: FileLogLimits,
+        original: &ByteBudget,
+    ) -> Self {
         Self {
-            level: Arc::new(AtomicU8::new(level_u8)),
-            split_file_registry: ArcSwapOption::empty(),
-            file_layer_handle: None,
+            paths,
+            level: Arc::new(AtomicU8::new(
+                LogLevel::from(level.unwrap_or(Level::INFO)).into(),
+            )),
+            limits,
+            original: original.clone(),
+            run: OnceLock::new(),
+            worker: Mutex::new(None),
+            sealed: AtomicBool::new(false),
+            retirement: OnceCell::new(),
         }
     }
 
-    /// Get the split file registry for listing log files.
-    pub fn split_file_registry(&self) -> Option<Arc<SplitFileRegistry>> {
-        self.split_file_registry.load_full()
+    /// True while this generation has an installed file-output policy.
+    pub fn file_enabled(&self) -> bool {
+        self.run.get().is_some_and(|r| r.file.load().is_some())
     }
 
-    fn file_layer(output: &LoggingOutput) -> Option<SplitFileLayer> {
-        output.file.enabled.then(|| {
-            let log_dir = PathBuf::from(output.file.dir.as_str());
-            let mut layer = SplitFileLayer::new(log_dir, output.file.rotation.clone());
-            layer.set_format(output.format.clone());
-            layer.set_include_span_fields(output.include_span_fields);
-            layer
-        })
-    }
-
-    /// Install the global tracing subscriber.
-    ///
-    /// # Important
-    /// - This must only be called once per process.
-    /// - `log::control::init(...)` must have been called before this, so overrides are available.
-    pub fn initialize(&mut self, output: &LoggingOutput) -> NGResult<()> {
-        if let Some(rt) = control::global() {
-            let base_u8 = self.level.load(Ordering::Relaxed);
-            rt.overrides().set_base_level(LogLevel::from(base_u8));
+    fn prepare_files(&self, output: &LoggingOutput) -> NGResult<Option<PreparedFileOutput>> {
+        if !output.file.enabled {
+            return Ok(None);
         }
+        if output.file.rotation.max_files == 0 || output.file.rotation.max_files > 1024 {
+            return Err(NGError::ConfigurationError(
+                "logging rotation max_files must be between 1 and 1024".into(),
+            ));
+        }
+        let mut slot = self.worker.lock();
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(IoError::from(StdErrorKind::BrokenPipe).into());
+        }
+        if slot.is_none() {
+            *slot = Some(FileWorker::new(self.limits, &self.original)?);
+        }
+        let writer = slot
+            .as_ref()
+            .ok_or_else(|| IoError::from(StdErrorKind::BrokenPipe))?;
+        let (policy, verified) = writer.verify(
+            self.paths.resolve(&output.file.dir),
+            output.file.rotation.clone(),
+        )?;
+        Ok(Some(PreparedFileOutput {
+            layer: Arc::new(SplitFileLayer::new(
+                Arc::clone(writer),
+                policy,
+                output.format.clone(),
+                output.include_span_fields,
+            )),
+            verified,
+        }))
+    }
 
-        let filter = LogFilter::new(Arc::clone(&self.level));
-
-        // Console layer: output all logs to console
-        let console_layer = {
-            #[cfg(debug_assertions)]
-            let mut layer = fmt::layer().pretty().with_writer(io::stdout);
-            #[cfg(not(debug_assertions))]
-            let mut layer = fmt::layer().with_writer(io::stdout);
-
-            #[cfg(debug_assertions)]
-            {
-                layer = layer.with_file(true).with_line_number(true);
+    /// Install the permanent tracing dispatch once and attach this run only after actual file verification.
+    pub async fn initialize(
+        &self,
+        output: &LoggingOutput,
+        control: Arc<LogControlRuntime>,
+    ) -> NGResult<()> {
+        let file = match self.prepare_files(output)? {
+            None => None,
+            Some(PreparedFileOutput { layer, verified }) => {
+                verified.await.map_err(IoError::other)??;
+                Some(layer)
             }
-            #[cfg(not(debug_assertions))]
-            {
-                layer = layer.with_file(false).with_line_number(false);
-            }
-
-            layer.with_filter(filter.clone())
         };
-
-        let initial_file_layer = Self::file_layer(output);
-        let registry = initial_file_layer.as_ref().map(SplitFileLayer::registry);
-        // Register this filter once, including when file output starts disabled.
-        let (file_layer, file_handle) = reload::Layer::new(initial_file_layer.with_filter(filter));
-
-        // Important: install the reload layer first so it binds to `Registry`.
-        // Subsequent `.with(...)` calls wrap it, and the reload layer does not need to implement
-        // `Layer<Layered<...>>`.
-        let subscriber = Registry::default()
-            // Split file layer: logs are routed to host.log / driver_*.log / plugin_*.log
-            .with(file_layer)
-            // Install a tiny span layer to cache `channel_id` for the filter.
-            .with(ChannelIdLayer)
-            // Install a tiny span layer to cache `app_id` for per-app filtering.
-            .with(AppIdLayer)
-            // Install routing extractor layer to cache `source` + type labels in spans.
-            .with(LogRouteExtractorLayer)
-            // Console layer: all logs go to console
-            .with(console_layer);
-
-        set_global_default(subscriber).map_err(|_| NGError::from("Failed to set logger"))?;
-        self.file_layer_handle = Some(file_handle);
-        self.split_file_registry.store(registry);
+        let mut installed = PROCESS_SUBSCRIBER.lock();
+        if ACTIVE.load().is_some() {
+            return Err(NGError::InvalidStateError(
+                "another logging run is active".into(),
+            ));
+        }
+        if !*installed {
+            #[cfg(debug_assertions)]
+            let console = fmt::layer()
+                .pretty()
+                .with_writer(io::stdout)
+                .with_file(true)
+                .with_line_number(true);
+            #[cfg(not(debug_assertions))]
+            let console = fmt::layer()
+                .with_writer(io::stdout)
+                .with_file(false)
+                .with_line_number(false);
+            let subscriber = tracing_subscriber::registry()
+                .with(ChannelIdLayer)
+                .with(AppIdLayer)
+                .with(LogRouteExtractorLayer)
+                .with(console.with_filter(LogFilter))
+                .with(FileDispatch.with_filter(LogFilter));
+            set_global_default(subscriber).map_err(|_| {
+                NGError::InvalidStateError(
+                    "the process tracing subscriber belongs to another owner".into(),
+                )
+            })?;
+            *installed = true;
+        }
+        control
+            .overrides()
+            .set_base_level(LogLevel::from(self.level.load(Ordering::Relaxed)));
+        let run = Arc::new(ActiveRun {
+            control,
+            file: ArcSwapOption::new(file),
+        });
+        self.run.set(Arc::clone(&run)).map_err(|_| {
+            NGError::InvalidStateError("logging generation already initialized".into())
+        })?;
+        ACTIVE.store(Some(run));
         Ok(())
     }
+    /// Close file admission and release this generation's registration. Return true if a file
+    /// worker had to be joined, including after a configuration change disabled its output.
+    pub async fn retire(&self) -> NGResult<bool> {
+        let result = self
+            .retirement
+            .get_or_init(|| async {
+                self.sealed.store(true, Ordering::Release);
+                if let Some(run) = self.run.get() {
+                    run.file.store(None);
+                }
+                let worker = self.worker.lock().clone();
+                let result = if let Some(worker) = worker {
+                    worker.close();
+                    let result = worker.join().await.map_err(Arc::new);
+                    let refused = worker.refused();
+                    if refused != 0 {
+                        tracing::warn!(refused, "Host file records refused by output admission");
+                    }
+                    self.worker.lock().take();
+                    result.map(|()| true)
+                } else {
+                    Ok(false)
+                };
+                let _guard = PROCESS_SUBSCRIBER.lock();
+                if self.run.get().is_some_and(|run| {
+                    ACTIVE
+                        .load()
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, run))
+                }) {
+                    ACTIVE.store(None);
+                }
+                result
+            })
+            .await;
+        result
+            .as_ref()
+            .copied()
+            .map_err(|error| IoError::new(error.kind(), Arc::clone(error)).into())
+    }
 }
-
 impl HostLogging for Logger {
     fn baseline(&self) -> LogLevel {
         LogLevel::from(self.level.load(Ordering::Relaxed))
     }
-
     fn set_level(&self, level: LogLevel) {
         self.level.store(level.into(), Ordering::Relaxed);
-
-        if let Some(rt) = control::global() {
-            rt.overrides().set_base_level(level);
+        if let Some(run) = self.run.get() {
+            run.control.overrides().set_base_level(level);
         }
     }
-
-    /// Reload the logging output pipeline (best-effort).
-    ///
-    /// # Semantics
-    /// - Can toggle file output on/off
-    /// - Can change file dir
-    /// - Can switch text/json and include_span_fields
-    ///
-    /// # Note
-    /// This does **not** rebuild the global subscriber; it reloads the file layer in-place.
     fn reload_output(&self, output: &LoggingOutput) -> NGResult<()> {
-        let Some(handle) = self.file_layer_handle.as_ref() else {
-            return Err(NGError::from("Logger runtime is not initialized"));
+        let run = self
+            .run
+            .get()
+            .ok_or_else(|| NGError::InvalidStateError("logging output is uninstalled".into()))?;
+        let next = match self.prepare_files(output)? {
+            None => None,
+            Some(PreparedFileOutput { layer, verified }) => {
+                verified.blocking_recv().map_err(IoError::other)??;
+                Some(layer)
+            }
         };
-        let next_layer = Self::file_layer(output);
-        let next_registry = next_layer.as_ref().map(SplitFileLayer::registry);
-        let mut retired = None;
-        handle
-            .modify(|registered| {
-                let layer = mem::replace(registered.inner_mut(), next_layer);
-                let registry = self.split_file_registry.swap(next_registry);
-                retired = Some((layer, registry));
-            })
-            .map_err(|e| NGError::from(format!("Failed to reload logging output: {e}")))?;
-        // The detached writer guards can drain without holding the subscriber lock.
-        drop(retired);
+        let guard = self.worker.lock();
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(IoError::from(StdErrorKind::BrokenPipe).into());
+        }
+        run.file.store(next);
+        let worker = guard.clone();
+        drop(guard);
+        if let Some(worker) = worker {
+            worker.flush()?;
+        }
         Ok(())
     }
 }

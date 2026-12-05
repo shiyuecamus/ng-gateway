@@ -27,10 +27,11 @@ use opcua_client::{
     MonitoredItem, Session, SubscriptionCallbacks,
 };
 use opcua_types::{
-    admission::DecodeScope, enums::MonitoringMode, DataValue, MonitoredItemCreateRequest,
-    MonitoringParameters, NodeId, ReadValueId, TimestampsToReturn,
+    admission::DecodeScope, enums::MonitoringMode, DataValue, EncodingResult,
+    Error as OpcuaTypesError, MonitoredItemCreateRequest, MonitoringParameters, NodeId,
+    ReadValueId, TimestampsToReturn,
 };
-use std::{alloc::Layout, sync::Arc, time::Instant};
+use std::{alloc::Layout, mem, sync::Arc, time::Instant};
 
 /// A complete set of unique physical nodes; limits never truncate engineering intent.
 pub(super) struct SubscriptionPlan<'a> {
@@ -92,7 +93,7 @@ impl CallbackBatch {
             count = count.checked_add(1).ok_or_else(exhausted)?;
             bytes = bytes
                 .checked_add(device.name.len())
-                .and_then(|bytes| bytes.checked_add(std::mem::size_of::<PointSample>()))
+                .and_then(|bytes| bytes.checked_add(mem::size_of::<PointSample>()))
                 .and_then(|bytes| bytes.checked_add(arc_bytes(meta.point.key.len()).ok()?))
                 .and_then(|bytes| bytes.checked_add(OpcUaCodec::sample_heap_bytes().ok()?))
                 .ok_or_else(exhausted)?;
@@ -316,7 +317,7 @@ impl<'a> SubscriptionPlan<'a> {
                     .allocation_budget()
                     .clone();
                 let scope = DecodeScope::new(&budget);
-                let admission_error = |error: opcua_types::Error| DriverError::ResourceExhausted {
+                let admission_error = |error: OpcuaTypesError| DriverError::ResourceExhausted {
                     resource: format!("OPC UA monitored-item request admission: {error}"),
                 };
                 let mut requests = scope
@@ -376,7 +377,7 @@ impl<'a> SubscriptionPlan<'a> {
 fn make_callbacks(
     scope: &DecodeScope,
     source: Arc<CallbackSource>,
-) -> opcua_types::EncodingResult<SubscriptionCallbacks> {
+) -> EncodingResult<SubscriptionCallbacks> {
     let status_source = Arc::clone(&source);
     SubscriptionCallbacks::new(
         scope,

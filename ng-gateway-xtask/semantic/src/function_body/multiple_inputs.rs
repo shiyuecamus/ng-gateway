@@ -2,7 +2,8 @@
 
 use super::{independent_value, parameter_binding};
 use crate::{Definition, Span};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use ast::{ArgList, BinExpr, BinaryOp, BlockExpr, CallExpr, Expr, Fn, MethodCallExpr, UnaryOp};
 use ra_ap_hir::{db::HirDatabase, Access, Function, Local, Param, PathResolution, Semantics};
 use ra_ap_syntax::{
     ast::{self, HasArgList},
@@ -33,11 +34,11 @@ type ArgumentSite<'db> = (usize, Local<'db>, Span);
 impl MultipleInputs {
     pub(super) fn inspect<DB: HirDatabase>(
         function: Function,
-        syntax: &ast::Fn,
-        body: &ast::BlockExpr,
+        syntax: &Fn,
+        body: &BlockExpr,
         semantic: &Semantics<'_, DB>,
         vfs: &Vfs,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let database = semantic.db;
         let signature = syntax
             .param_list()
@@ -94,7 +95,7 @@ impl MultipleInputs {
     }
 
     fn collect_mutations<'db, DB: HirDatabase>(
-        body: &ast::BlockExpr,
+        body: &BlockExpr,
         mutable: &mut HashMap<Local<'db>, Mutation>,
         semantic: &Semantics<'db, DB>,
     ) {
@@ -103,8 +104,8 @@ impl MultipleInputs {
         }
         for node in body.syntax().descendants() {
             let span = node.text_range().into();
-            if let Some(assignment) = ast::BinExpr::cast(node.clone()).filter(|expression| {
-                matches!(expression.op_kind(), Some(ast::BinaryOp::Assignment { .. }))
+            if let Some(assignment) = BinExpr::cast(node.clone()).filter(|expression| {
+                matches!(expression.op_kind(), Some(BinaryOp::Assignment { .. }))
             }) {
                 if let Some(mutation) = assignment
                     .lhs()
@@ -113,7 +114,7 @@ impl MultipleInputs {
                 {
                     mutation.assignments.push(span);
                 }
-            } else if let Some(call) = ast::MethodCallExpr::cast(node.clone()) {
+            } else if let Some(call) = MethodCallExpr::cast(node.clone()) {
                 let receiver = call
                     .receiver()
                     .and_then(|target| binding_root(target, semantic))
@@ -142,7 +143,7 @@ impl MultipleInputs {
                         mutable,
                     );
                 }
-            } else if let Some(call) = ast::CallExpr::cast(node) {
+            } else if let Some(call) = CallExpr::cast(node) {
                 let arguments = argument_sites(call.arg_list(), mutable, semantic);
                 if arguments.is_empty() {
                     continue;
@@ -159,18 +160,18 @@ impl MultipleInputs {
 
     fn construction<'db, DB: HirDatabase>(
         function: Function,
-        body: &ast::BlockExpr,
+        body: &BlockExpr,
         bindings: &[Option<Local<'db>>],
         semantic: &Semantics<'db, DB>,
         vfs: &Vfs,
-    ) -> Result<Option<Definition>> {
+    ) -> AnyhowResult<Option<Definition>> {
         let Some(expression) = body
             .tail_expr()
             .filter(|_| body.statements().next().is_none())
         else {
             return Ok(None);
         };
-        let ast::Expr::RecordExpr(record) = &expression else {
+        let Expr::RecordExpr(record) = &expression else {
             return Ok(None);
         };
         let Some(fields) = record
@@ -183,9 +184,7 @@ impl MultipleInputs {
         for field in fields.fields() {
             let binding = match field.expr() {
                 Some(value) if independent_value(&value, semantic) => continue,
-                Some(ast::Expr::PathExpr(path)) => {
-                    binding_root(ast::Expr::PathExpr(path), semantic)
-                }
+                Some(Expr::PathExpr(path)) => binding_root(Expr::PathExpr(path), semantic),
                 None => semantic
                     .resolve_record_field(&field)
                     .and_then(|(_, binding, _)| binding),
@@ -213,7 +212,7 @@ impl MultipleInputs {
 }
 
 fn argument_sites<'db, DB: HirDatabase>(
-    args: Option<ast::ArgList>,
+    args: Option<ArgList>,
     mutable: &HashMap<Local<'db>, Mutation>,
     semantic: &Semantics<'db, DB>,
 ) -> Vec<ArgumentSite<'db>> {
@@ -248,21 +247,21 @@ fn record_exclusive_arguments<'db>(
 }
 
 fn binding_root<'db, DB: HirDatabase>(
-    mut expression: ast::Expr,
+    mut expression: Expr,
     semantic: &Semantics<'db, DB>,
 ) -> Option<Local<'db>> {
     loop {
         expression = match expression {
-            ast::Expr::PathExpr(path) => {
+            Expr::PathExpr(path) => {
                 return match semantic.resolve_path(&path.path()?) {
                     Some(PathResolution::Local(binding)) => Some(binding),
                     _ => None,
                 };
             }
-            ast::Expr::FieldExpr(field) => field.expr()?,
-            ast::Expr::ParenExpr(parenthesized) => parenthesized.expr()?,
-            ast::Expr::RefExpr(reference) if reference.mut_token().is_some() => reference.expr()?,
-            ast::Expr::PrefixExpr(prefix) if prefix.op_kind() == Some(ast::UnaryOp::Deref) => {
+            Expr::FieldExpr(field) => field.expr()?,
+            Expr::ParenExpr(parenthesized) => parenthesized.expr()?,
+            Expr::RefExpr(reference) if reference.mut_token().is_some() => reference.expr()?,
+            Expr::PrefixExpr(prefix) if prefix.op_kind() == Some(UnaryOp::Deref) => {
                 let operand = prefix.expr()?;
                 if !semantic.type_of_expr(&operand)?.original.is_reference() {
                     return None;

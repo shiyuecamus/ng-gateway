@@ -6,10 +6,14 @@ use super::{
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{change::Patch, query::PageWindow};
+#[cfg(test)]
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_aux::prelude::deserialize_option_number_from_string;
 use serde_json::Value;
-use std::fmt;
+#[cfg(test)]
+use std::borrow::Cow;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use validator::Validate;
 
 /// Channel filters and sort keys accepted by the numbered route.
@@ -63,8 +67,8 @@ pub struct ChannelConfigurationView<Text = String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sha256Digest(pub [u8; 32]);
 
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Sha256Digest {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         for byte in self.0 {
             write!(output, "{byte:02x}")?;
         }
@@ -79,12 +83,12 @@ impl Serialize for Sha256Digest {
 }
 
 #[cfg(test)]
-impl schemars::JsonSchema for Sha256Digest {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for Sha256Digest {
+    fn schema_name() -> Cow<'static, str> {
         "Sha256Digest".into()
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
         schemars::json_schema!({"type": "string", "pattern": "^[0-9a-f]{64}$"})
     }
 }
@@ -127,7 +131,7 @@ pub struct ChannelConnectionPolicyView {
 /// Complete channel observation and activation permissions for one row.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct ChannelPageRecord {
+pub struct ChannelDetailView {
     /// Activation permission projected by the authenticated host.
     pub can_activate: bool,
     /// Desired and applied configuration state when available.
@@ -143,12 +147,15 @@ pub struct ChannelPageRecord {
     /// Configured driver type with its version suffix.
     pub driver_type: String,
     /// Original numeric collection mode.
+    #[cfg_attr(test, schemars(extend("enum" = [0, 1])))]
     pub collection_type: i16,
     /// Collection period in milliseconds when configured.
     pub period: Option<u32>,
     /// Original numeric reporting mode.
+    #[cfg_attr(test, schemars(extend("enum" = [0, 1])))]
     pub report_type: i16,
     /// Original numeric status.
+    #[cfg_attr(test, schemars(extend("enum" = [0, 1])))]
     pub status: i16,
     /// Decoded persisted connection policy.
     pub connection_policy: ChannelConnectionPolicyView,
@@ -166,7 +173,7 @@ pub struct ChannelPageRecord {
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct ChannelPageView {
     /// Complete records in the selected window.
-    pub records: Vec<ChannelPageRecord>,
+    pub records: Vec<ChannelDetailView>,
     /// Matching record count as unsigned decimal text.
     #[serde(serialize_with = "query::serialize_count")]
     #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
@@ -236,6 +243,74 @@ pub struct ChannelConnectionPolicyRequest {
     pub backoff: ChannelRetryPolicyRequest,
 }
 
+/// Path to a single channel.
+#[derive(Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ChannelDetailRequest {
+    /// Channel identifier.
+    pub id: i32,
+}
+
+/// Sorting for the full channel selection.
+#[derive(Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ChannelListRequest {
+    /// Field used to order channel rows.
+    pub sort_by: Option<String>,
+    /// Ordering direction.
+    pub sort_order: Option<SortDirection>,
+}
+
+/// Channels in selected order, including their configuration and runtime state.
+#[derive(Debug, Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ChannelListView")
+)]
+#[serde(transparent)]
+pub struct ChannelListView(pub Vec<ChannelDetailView>);
+
+/// Initial channel configuration. Enabling a channel also requires activation authority.
+#[derive(Debug, Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ChannelCreateRequest {
+    /// Channel name.
+    pub name: String,
+    /// Selected installed driver.
+    pub driver_id: i32,
+    /// Numeric active collection or passive reporting mode.
+    #[validate(range(min = 0, max = 1))]
+    pub collection_type: i16,
+    /// Polling period in milliseconds.
+    pub period: Option<u32>,
+    /// Numeric report-on-change or report-always mode.
+    #[validate(range(min = 0, max = 1))]
+    pub report_type: i16,
+    /// Connection timeouts and reconnect policy.
+    pub connection_policy: ChannelConnectionPolicyRequest,
+    /// Configuration interpreted by the selected driver.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub driver_config: Value,
+    /// Initial state. Zero enables collection and one disables it. Omission enables it.
+    #[serde(default)]
+    #[validate(range(min = 0, max = 1))]
+    pub status: i16,
+}
+
+/// Acknowledgment after the channel creation and requested initial state commit.
+#[derive(Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ChannelCreateView")
+)]
+#[serde(transparent)]
+pub struct ChannelCreateView(pub bool);
+
 /// Replace the configured channel and connection policy at the existing update route.
 #[derive(Debug, Deserialize, Validate)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -275,10 +350,141 @@ pub struct ChannelUpdateView(pub bool);
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::management::{connection::fixtures, schema};
-    use serde_json::json;
+    use super::{
+        ChannelConfigurationView, ChannelConnectionPolicyView, ChannelCreateRequest,
+        ChannelCreateView, ChannelDetailRequest, ChannelDetailView, ChannelListRequest,
+        ChannelListView, ChannelPageRequest, ChannelPageView, ChannelPublicationView,
+        ChannelUpdateRequest, ChannelUpdateView, Sha256Digest,
+    };
+    use crate::management::{
+        connection::{fixtures, ConfigurationStateView, DecimalU64},
+        query::SortDirection,
+        schema,
+    };
+    use ::validator::Validate;
+    use chrono::DateTime;
+    use ng_gateway_models::change::Patch;
+    use serde_json::{json, Value};
     use std::{env, error::Error, path::Path};
+
+    fn connection_policy_schema(input: &mut Value) -> Result<(), Box<dyn Error>> {
+        schema::allow_positional(
+            &mut input["$defs"]["ChannelConnectionPolicyRequest"],
+            &[
+                "connect_timeout_ms",
+                "read_timeout_ms",
+                "write_timeout_ms",
+                "backoff",
+            ],
+            0,
+        )?;
+        schema::allow_positional(
+            &mut input["$defs"]["ChannelRetryPolicyRequest"],
+            &[
+                "max_attempts",
+                "initial_interval_ms",
+                "max_interval_ms",
+                "randomization_factor",
+                "multiplier",
+                "max_elapsed_time_ms",
+            ],
+            0,
+        )?;
+        Ok(())
+    }
+    fn sample_channel() -> ChannelDetailView {
+        ChannelDetailView {
+            can_activate: true,
+            configuration: Some(ChannelConfigurationView {
+                channel_id: 1,
+                desired_revision: "9007199254740993".into(),
+                applied_revision: None,
+                state: ConfigurationStateView::Failed,
+                last_error: Some("link interrupted".into()),
+                updated_at: DateTime::UNIX_EPOCH,
+            }),
+            engineering_publication: Some(ChannelPublicationView {
+                channel_id: 1,
+                desired_revision: "9007199254740993".into(),
+                base_revision: Some("9007199254740992".into()),
+                source_digest: Sha256Digest([171; 32]),
+                preview_digest: Sha256Digest([1; 32]),
+                published_by: "operator".into(),
+                created_at: DateTime::UNIX_EPOCH,
+            }),
+            id: 1,
+            name: "Boiler".into(),
+            driver_id: 2,
+            driver_type: "modbus:0.0.1".into(),
+            collection_type: 1,
+            period: Some(5_000),
+            report_type: 0,
+            status: 1,
+            connection_policy: ChannelConnectionPolicyView {
+                connect_timeout_ms: DecimalU64(9_007_199_254_740_993),
+                read_timeout_ms: DecimalU64(10_000),
+                write_timeout_ms: DecimalU64(10_000),
+                backoff: fixtures::retry(),
+            },
+            driver_config: json!({"target":[null, {"host":"boiler.local"}]}),
+            connection_state: Some(fixtures::state()),
+            runtime_driver_type: Some("modbus".into()),
+        }
+    }
+    #[test]
+    fn channel_detail_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (input, output) = schema::roots::<ChannelDetailRequest, ChannelDetailView>()?;
+        let response = serde_json::to_value(sample_channel())?;
+        if let Some(directory) = env::var_os("NG_GATEWAY_CHANNEL_DETAIL_SCHEMA_OUTPUT") {
+            schema::write(Path::new(&directory), &input, &output, &response)?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn channel_list_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (input, output) = schema::roots::<ChannelListRequest, ChannelListView>()?;
+        let response = serde_json::to_value(ChannelListView(vec![sample_channel()]))?;
+        if let Some(directory) = env::var_os("NG_GATEWAY_CHANNEL_LIST_SCHEMA_OUTPUT") {
+            schema::write(Path::new(&directory), &input, &output, &response)?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn channel_create_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let body = serde_json::json!({"name":"Field","driver_id":1,"collection_type":1,"period":1000,"report_type":0,
+            "connection_policy":{"connect_timeout_ms":"2500"},"driver_config":{"byteOrder":0}});
+        let initial: ChannelCreateRequest = serde_json::from_value(body.clone())?;
+        assert_eq!(initial.status, 0);
+        for state in [0, 1] {
+            let mut body = body.clone();
+            body["status"] = serde_json::json!(state);
+            let request: ChannelCreateRequest = serde_json::from_value(body)?;
+            Validate::validate(&request)?;
+            assert_eq!(request.status, state);
+        }
+        let (mut input, output) = schema::roots::<ChannelCreateRequest, ChannelCreateView>()?;
+        let fields = [
+            "name",
+            "driver_id",
+            "collection_type",
+            "period",
+            "report_type",
+            "connection_policy",
+            "driver_config",
+            "status",
+        ];
+        schema::allow_positional(&mut input, &fields, 7)?;
+        connection_policy_schema(&mut input)?;
+        if let Some(directory) = env::var_os("NG_GATEWAY_CHANNEL_CREATE_SCHEMA_OUTPUT") {
+            schema::write(
+                Path::new(&directory),
+                &input,
+                &output,
+                &serde_json::to_value(ChannelCreateView(true))?,
+            )?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn channel_update_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
@@ -290,12 +496,12 @@ mod tests {
         assert!(typed.period.0.is_none());
         assert_eq!(
             typed.connection_policy.read_timeout_ms,
-            Patch::Set(super::DecimalU64(9_007_199_254_740_993))
+            Patch::Set(DecimalU64(9_007_199_254_740_993))
         );
         assert_eq!(typed.connection_policy.write_timeout_ms, Patch::Keep);
         assert_eq!(
             typed.connection_policy.backoff.max_elapsed_time_ms,
-            Some(super::DecimalU64(u64::MAX))
+            Some(DecimalU64(u64::MAX))
         );
         let default: ChannelUpdateRequest =
             serde_json::from_value(json!([7, "line", 3, 1, 20, 0, [], {}]))?;
@@ -325,28 +531,7 @@ mod tests {
             "driver_config",
         ];
         schema::allow_positional(&mut input, &fields, fields.len())?;
-        schema::allow_positional(
-            &mut input["$defs"]["ChannelConnectionPolicyRequest"],
-            &[
-                "connect_timeout_ms",
-                "read_timeout_ms",
-                "write_timeout_ms",
-                "backoff",
-            ],
-            0,
-        )?;
-        schema::allow_positional(
-            &mut input["$defs"]["ChannelRetryPolicyRequest"],
-            &[
-                "max_attempts",
-                "initial_interval_ms",
-                "max_interval_ms",
-                "randomization_factor",
-                "multiplier",
-                "max_elapsed_time_ms",
-            ],
-            0,
-        )?;
+        connection_policy_schema(&mut input)?;
         if let Some(directory) = env::var_os("NG_GATEWAY_CHANNEL_UPDATE_SCHEMA_OUTPUT") {
             let response = serde_json::to_value(ChannelUpdateView(true))?;
             assert_eq!(response, json!(true));
@@ -370,43 +555,7 @@ mod tests {
             assert!(serde_json::from_str::<ChannelPageRequest>(invalid).is_err());
         }
         let response = serde_json::to_value(ChannelPageView {
-            records: vec![ChannelPageRecord {
-                can_activate: true,
-                configuration: Some(ChannelConfigurationView {
-                    channel_id: 1,
-                    desired_revision: "9007199254740993".into(),
-                    applied_revision: None,
-                    state: ConfigurationStateView::Failed,
-                    last_error: Some("link interrupted".into()),
-                    updated_at: DateTime::UNIX_EPOCH,
-                }),
-                engineering_publication: Some(ChannelPublicationView {
-                    channel_id: 1,
-                    desired_revision: "9007199254740993".into(),
-                    base_revision: Some("9007199254740992".into()),
-                    source_digest: Sha256Digest([171; 32]),
-                    preview_digest: Sha256Digest([1; 32]),
-                    published_by: "operator".into(),
-                    created_at: DateTime::UNIX_EPOCH,
-                }),
-                id: 1,
-                name: "Boiler".into(),
-                driver_id: 2,
-                driver_type: "modbus:0.0.1".into(),
-                collection_type: 1,
-                period: Some(5_000),
-                report_type: 0,
-                status: 1,
-                connection_policy: ChannelConnectionPolicyView {
-                    connect_timeout_ms: DecimalU64(9_007_199_254_740_993),
-                    read_timeout_ms: DecimalU64(10_000),
-                    write_timeout_ms: DecimalU64(10_000),
-                    backoff: fixtures::retry(),
-                },
-                driver_config: json!({"target":[null, {"host":"boiler.local"}]}),
-                connection_state: Some(fixtures::state()),
-                runtime_driver_type: Some("modbus".into()),
-            }],
+            records: vec![sample_channel()],
             total: u64::MAX,
             pages: 1,
             page: 1,

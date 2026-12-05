@@ -1,10 +1,14 @@
 //! Check the declared boundary of audited protocol libraries using Cargo's resolved metadata.
 
 use crate::architecture::workspace::{Dependency, Member, Workspace};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Serialize;
 use std::{fs, io::Write, path::Path};
-use syn::{punctuated::Punctuated, visit::Visit, ItemMod, ItemUse, Meta, Token, Visibility};
+use syn::{
+    punctuated::Punctuated,
+    visit::{self, Visit},
+    ItemMod, ItemUse, Meta, Token, Visibility,
+};
 
 const REQUIRED_EXTRACTIONS: [(&str, &str); 6] = [
     ("ng-proto-cjt188", "ng-driver-cjt188"),
@@ -25,7 +29,7 @@ pub(crate) struct Overview {
 }
 
 impl Overview {
-    pub(crate) fn write_text(&self, mut output: impl Write) -> Result<()> {
+    pub(crate) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for (label, names) in [
             ("Protocol boundary verified", &self.kernels),
             (
@@ -50,7 +54,7 @@ impl Overview {
 }
 
 /// Keep the approved source-artifact producer distinct from runtime engineering adapters.
-fn verify_codegen_boundary(package: &Member, engineering_root: &Path) -> Result<()> {
+fn verify_codegen_boundary(package: &Member, engineering_root: &Path) -> AnyhowResult<()> {
     ensure!(
         package.name == "ng-gateway-opcua-codegen"
             && package.manifest_path == engineering_root.join("opcua-codegen/Cargo.toml"),
@@ -97,7 +101,7 @@ fn verify_codegen_boundary(package: &Member, engineering_root: &Path) -> Result<
     Ok(())
 }
 
-pub(crate) fn inspect(root: &Path, metadata: &Workspace) -> Result<Overview> {
+pub(crate) fn inspect(root: &Path, metadata: &Workspace) -> AnyhowResult<Overview> {
     let protocol_root = root.join("ng-gateway-protocols");
     let kernels: Vec<_> = metadata
         .members()
@@ -211,7 +215,7 @@ fn reviewed_mms_archive_dependency(
         }
 }
 
-fn inspect_kernel(package: &Member) -> Result<()> {
+fn inspect_kernel(package: &Member) -> AnyhowResult<()> {
     ensure!(
         package.name.starts_with("ng-proto-"),
         "Protocol package {} must identify its protocol boundary",
@@ -270,7 +274,7 @@ fn inspect_kernel(package: &Member) -> Result<()> {
     inspect_module_boundary(package, false)
 }
 
-fn verify_pure_library_safety(package: &Member) -> Result<()> {
+fn verify_pure_library_safety(package: &Member) -> AnyhowResult<()> {
     let entry = package
         .targets
         .iter()
@@ -303,7 +307,7 @@ fn require_extraction(
     workspace: &Workspace,
     kernel: &Member,
     driver: &str,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let driver_root = root.join("ng-gateway-southward");
     let package = workspace
         .members()
@@ -327,7 +331,7 @@ fn require_extraction(
 }
 
 /// Inspect authored Rust modules rather than matching comments, strings or imported SDK paths.
-fn inspect_module_boundary(package: &Member, driver: bool) -> Result<()> {
+fn inspect_module_boundary(package: &Member, driver: bool) -> AnyhowResult<()> {
     let source = package
         .manifest_path
         .parent()
@@ -402,7 +406,7 @@ impl<'ast> Visit<'ast> for ModulePolicy {
                 "extracted driver must name the actual adapter owner, not define mod protocol",
             );
         }
-        syn::visit::visit_item_mod(self, item);
+        visit::visit_item_mod(self, item);
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
@@ -411,22 +415,24 @@ impl<'ast> Visit<'ast> for ModulePolicy {
                 "protocol kernels and extracted drivers cannot retain compatibility re-exports",
             );
         }
-        syn::visit::visit_item_use(self, item);
+        visit::visit_item_use(self, item);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result as AnyhowResult;
+    use serde_json::Value;
     use std::{
         env,
-        process::Command,
+        process::{self, Command},
         sync::atomic::{AtomicU64, Ordering},
     };
 
     /// Cargo declarations admit only the observed MMS archive dependency boundary.
     #[test]
-    fn reviewed_mms_archive_scope() -> Result<()> {
+    fn reviewed_mms_archive_scope() -> AnyhowResult<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .context("Missing Gateway workspace root")?;
@@ -506,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn required_kernel_must_belong_to_its_driver() -> Result<()> {
+    fn required_kernel_must_belong_to_its_driver() -> AnyhowResult<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .context("Missing Gateway workspace root")?;
@@ -528,7 +534,7 @@ mod tests {
     static NEXT_BOUNDARY_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     #[test]
-    fn forbid_covers_macro_output() -> Result<()> {
+    fn forbid_covers_macro_output() -> AnyhowResult<()> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join("kernel_macro.rs");
         fs::write(
@@ -553,7 +559,7 @@ mod tests {
         let stderr = String::from_utf8(output.stderr)?;
         let events = stderr
             .lines()
-            .map(serde_json::from_str::<serde_json::Value>)
+            .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
         assert!(
             events.iter().any(|event| {
@@ -572,15 +578,16 @@ mod tests {
 
     /// Real Cargo metadata and authored AST enforce the exact owner/version/feature boundary.
     #[test]
-    fn reviewed_iec104_fields_pass_without_admitting_runtime_or_source_escapes() -> Result<()> {
+    fn reviewed_iec104_fields_pass_without_admitting_runtime_or_source_escapes() -> AnyhowResult<()>
+    {
         let root = env::temp_dir().join(format!(
             "ng-protocol-field-gate-{}-{}",
-            std::process::id(),
+            process::id(),
             NEXT_BOUNDARY_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root)?;
         let root = root.canonicalize()?;
-        let result: Result<()> = (|| {
+        let result: AnyhowResult<()> = (|| {
             fs::write(
                 root.join("Cargo.toml"),
                 "[workspace]\nmembers = [\"ng-gateway-protocols/iec104\"]\nresolver = \"2\"\n",
@@ -684,7 +691,7 @@ mod tests {
 
     /// The reviewed generator stays usable while identity, dependency and target escapes fail.
     #[test]
-    fn source_artifact_generator_keeps_a_separate_closed_boundary() -> Result<()> {
+    fn source_artifact_generator_keeps_a_separate_closed_boundary() -> AnyhowResult<()> {
         let root = Path::new("/workspace/ng-gateway-engineering");
         let fixture = serde_json::json!({
             "id": "path+file:///workspace/ng-gateway-engineering/opcua-codegen#test",
@@ -750,7 +757,7 @@ mod tests {
 
     /// SDK supervision imports and documented examples are not legacy module declarations.
     #[test]
-    fn native_adapter_owner_and_real_namespace_imports_pass() -> Result<()> {
+    fn native_adapter_owner_and_real_namespace_imports_pass() -> AnyhowResult<()> {
         let syntax = syn::parse_file(
             r#"
             mod connection { use ng_gateway_sdk::supervision::protocol::Session; }
@@ -768,7 +775,7 @@ mod tests {
 
     /// Inline nesting, cfg and restricted visibility cannot hide the obsolete namespace/export.
     #[test]
-    fn legacy_protocol_and_every_visibility_reexport_fail() -> Result<()> {
+    fn legacy_protocol_and_every_visibility_reexport_fail() -> AnyhowResult<()> {
         for input in [
             "mod protocol {}",
             "#[cfg(any())] mod nested { mod protocol {} }",

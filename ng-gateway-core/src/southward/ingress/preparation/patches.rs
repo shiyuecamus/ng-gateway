@@ -1,6 +1,7 @@
 //! Direct, admitted partial-report projection into the canonical snapshot owner.
 
 use super::*;
+use crate::southward::DeviceDataSnapshot;
 use ng_gateway_models::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::ingress::{PointPatch, SourceTimeUpdate};
 
@@ -236,7 +237,7 @@ impl PreparedBatches<'static> {
 
 /// A partial observation remains in its established attribute namespace.
 fn baseline(
-    snapshot: &crate::southward::DeviceDataSnapshot,
+    snapshot: &DeviceDataSnapshot,
     point_id: i32,
 ) -> Result<(SnapshotScope, &PointSnapshotEntry), IngressError> {
     let mut found = [

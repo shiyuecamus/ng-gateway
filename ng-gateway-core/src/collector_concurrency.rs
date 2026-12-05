@@ -86,26 +86,23 @@ impl Drop for CollectionPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::{error::Error as StdError, time::Duration};
+    use tokio::time;
 
     #[tokio::test]
     async fn lowering_the_limit_keeps_all_live_permits_in_the_same_owner(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = Arc::new(CollectionConcurrency::new(2));
         let first = budget.acquire().await?;
         let second = budget.acquire().await?;
         budget.set_limit(1)?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1), budget.acquire())
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(1), budget.acquire())
+            .await
+            .is_err());
         drop(first);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1), budget.acquire())
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(1), budget.acquire())
+            .await
+            .is_err());
         assert_eq!(budget.snapshot()?, (1, 1));
         drop(second);
         let third = budget.acquire().await?;

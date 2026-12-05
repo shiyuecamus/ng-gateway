@@ -5,11 +5,16 @@ use super::{
 };
 use crate::response::{error::WebError, WebResult};
 use ng_gateway_domain::settings::TemplateImport;
+use rust_xlsxwriter::XlsxError;
 use serde::{
-    de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as DeserializeError, MapAccess, SeqAccess, Visitor},
     Deserializer,
 };
-use std::fmt;
+use serde_json::{Deserializer as SerdeJsonDeserializer, Error as JsonError};
+use std::{
+    fmt::{Formatter, Result as FmtResult},
+    mem,
+};
 
 /// Report a bounded producer refusal without retaining inspector-controlled text.
 pub(super) fn limit(resource: &'static str) -> WebError {
@@ -17,7 +22,7 @@ pub(super) fn limit(resource: &'static str) -> WebError {
 }
 
 /// Preserve the original workbook error class at the rendering boundary.
-pub(super) fn xlsx_error(error: rust_xlsxwriter::XlsxError) -> WebError {
+pub(super) fn xlsx_error(error: XlsxError) -> WebError {
     WebError::InternalError(format!("Excel generation failed: {error}"))
 }
 
@@ -50,7 +55,7 @@ pub(super) fn decode(
         failure: None,
     };
     census.step(0)?;
-    let mut deserializer = serde_json::Deserializer::from_slice(input);
+    let mut deserializer = SerdeJsonDeserializer::from_slice(input);
     let result = Bound(&mut census)
         .deserialize(&mut deserializer)
         .and_then(|()| deserializer.end());
@@ -65,7 +70,7 @@ pub(super) fn decode(
 }
 
 /// Keep native Serde validation and diagnostics after resource admission.
-fn decode_error(error: serde_json::Error) -> WebError {
+fn decode_error(error: JsonError) -> WebError {
     WebError::InternalError(format!(
         "Failed to decode OPC UA Server inspector response: {error}"
     ))
@@ -106,7 +111,7 @@ impl Census<'_> {
     }
 
     /// Preserve cancellation/deadline/resource failures independently of Serde syntax errors.
-    fn adapt<E: serde::de::Error>(&mut self, result: WebResult<()>) -> Result<(), E> {
+    fn adapt<E: DeserializeError>(&mut self, result: WebResult<()>) -> Result<(), E> {
         result.map_err(|error| {
             self.failure = Some(error);
             E::custom("OPC UA export resource admission refused")
@@ -126,25 +131,25 @@ impl<'de> DeserializeSeed<'de> for Bound<'_, '_> {
 }
 impl<'de> Visitor<'de> for Bound<'_, '_> {
     type Value = ();
-    fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("a native inspector JSON value")
     }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+    fn visit_unit<E: DeserializeError>(self) -> Result<(), E> {
         Ok(())
     }
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+    fn visit_bool<E: DeserializeError>(self, _: bool) -> Result<(), E> {
         Ok(())
     }
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+    fn visit_i64<E: DeserializeError>(self, _: i64) -> Result<(), E> {
         Ok(())
     }
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+    fn visit_u64<E: DeserializeError>(self, _: u64) -> Result<(), E> {
         Ok(())
     }
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+    fn visit_f64<E: DeserializeError>(self, _: f64) -> Result<(), E> {
         Ok(())
     }
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
+    fn visit_str<E: DeserializeError>(self, value: &str) -> Result<(), E> {
         let result = (|| {
             self.0.step(value.len())?;
             if value.len() > self.0.policy.limits.max_cell_bytes {
@@ -176,7 +181,7 @@ impl<'de> Visitor<'de> for Bound<'_, '_> {
             let bytes = count
                 .max(4)
                 .checked_next_power_of_two()
-                .and_then(|n| n.checked_mul(std::mem::size_of::<MaterializedNode>()))
+                .and_then(|n| n.checked_mul(mem::size_of::<MaterializedNode>()))
                 .and_then(|n| n.checked_mul(2))
                 .ok_or_else(|| limit("inspector vector capacity"))?;
             self.0.vectors = self
@@ -222,7 +227,7 @@ pub(super) fn check_cells(
         return Err(limit("sheets, rows or columns"));
     }
     let mut data = cells
-        .checked_mul(std::mem::size_of::<f64>())
+        .checked_mul(mem::size_of::<f64>())
         .ok_or_else(|| limit("cell data"))?;
     let mut text = |bytes: usize, chars: usize| -> WebResult<()> {
         check()?;

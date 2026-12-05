@@ -1,3 +1,4 @@
+use crate::menu::read::MenuSnapshot;
 mod read;
 
 use async_trait::async_trait;
@@ -27,12 +28,11 @@ impl MenuReader for MenuRepository {
     ) -> Result<(), MenuReadError> {
         let snapshot = match selection {
             MenuSelection::WithStatus(status) => {
-                read::MenuSnapshot::with_status(self.db.clone(), status, receiving).await?
+                MenuSnapshot::with_status(self.db.clone(), status, receiving).await?
             }
             MenuSelection::Assigned { roles, status } => {
                 let snapshot =
-                    read::MenuSnapshot::assigned(self.db.clone(), &roles, status, receiving)
-                        .await?;
+                    MenuSnapshot::assigned(self.db.clone(), &roles, status, receiving).await?;
                 drop(roles);
                 snapshot
             }

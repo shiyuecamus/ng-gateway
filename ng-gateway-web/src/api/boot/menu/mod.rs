@@ -1,3 +1,4 @@
+use web::{Data, ServiceConfig};
 mod forest;
 pub(super) mod receiver;
 
@@ -6,7 +7,7 @@ use crate::{
     ingress::RequestArrival,
     middleware::RequestContext,
     rbac::{authenticated, has_any_role},
-    response::{error::WebError, WebResult},
+    response::{error::WebError, handler, WebResult},
 };
 use actix_web::{http::Method, web};
 use forest::MenuResponse;
@@ -78,15 +79,12 @@ impl MenuReads {
 /// # Routes
 /// - GET `/all`: Retrieve all enabled menu trees
 /// - GET `/accessable`: Retrieve authorized menu trees for the current user
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/all",
-        web::get().to(crate::response::handler::RetainedHandler(all_tree)),
-    )
-    .route(
-        "/accessable",
-        web::get().to(crate::response::handler::RetainedHandler(accessable_tree)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
+    cfg.route("/all", web::get().to(handler::RetainedHandler(all_tree)))
+        .route(
+            "/accessable",
+            web::get().to(handler::RetainedHandler(accessable_tree)),
+        );
 }
 
 /// Initialize RBAC rules for menu module
@@ -134,7 +132,7 @@ pub(crate) async fn init_rbac_rules(
 /// Decodes every enabled row, then excludes missing paths and paths containing `tenant-package`.
 async fn all_tree(
     arrival: RequestArrival,
-    reads: web::Data<MenuReads>,
+    reads: Data<MenuReads>,
 ) -> WebResult<RequestInput<WebResult<MenuResponse>>> {
     let input = arrival.fixed(())?;
     let rows = reads
@@ -150,8 +148,8 @@ async fn all_tree(
 async fn accessable_tree(
     ctx: RequestContext,
     arrival: RequestArrival,
-    reads: web::Data<MenuReads>,
-    role_reads: web::Data<RoleReads>,
+    reads: Data<MenuReads>,
+    role_reads: Data<RoleReads>,
 ) -> WebResult<RequestInput<WebResult<MenuResponse>>> {
     let principal = ctx.principal.ok_or(WebError::Unauthorized)?;
     let input = arrival.fixed(())?;

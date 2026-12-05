@@ -6,7 +6,9 @@
 
 use crate::{
     asdu::{Cause, Identifier, IDENTIFIER_BYTES},
-    command::{CounterQualifier, Freeze, Message, Request, Value, MAX_BYTES},
+    command::{
+        CounterQualifier, Error as CommandError, Freeze, Message, Request, Value, MAX_BYTES,
+    },
 };
 
 /// General and counter interrogation have independent application lifecycles.
@@ -51,7 +53,7 @@ pub enum Conclusion {
 pub enum Error {
     /// Preserve exact native command qualification failures.
     #[error(transparent)]
-    Command(#[from] crate::command::Error),
+    Command(#[from] CommandError),
     /// Selection, deactivation and other application services have different owners.
     #[error("IEC104 read interrogation requires a general/counter activation")]
     Request,

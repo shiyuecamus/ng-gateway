@@ -1,23 +1,28 @@
 //! Compile complete declaration intent into boot point/report payloads without driver IO.
 
+use crate::engineering::value_type;
 use ng_gateway_domain::{
     domain::engineering::{
         FieldTarget, MappedDevice, MappedPoint, MappedReport, MappingPreview, MappingPurpose,
         MappingRequest, ReportReservation,
     },
-    enums::common::{AccessMode, DataType},
+    enums::common::AccessMode,
     error::engineering::EngineeringError,
 };
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::engineering::AssetDigest;
 use ng_proto_iec61850::{
     engineering::{
-        selection::{FieldPath, ReadBinding, ResolvedField, Step},
+        selection::{Error as SelectionError, FieldPath, ReadBinding, ResolvedField, Step},
         BasicType, DataNode, FunctionalConstraint, Model, NodeKind, PathComponent, ValueType,
     },
     mms::report::rcb::Kind,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+};
 
 /// The owning worker admits this entire request before any mapped payload is returned.
 pub(super) struct Mapper<'a> {
@@ -220,7 +225,7 @@ impl<'a> Mapper<'a> {
             request
                 .points
                 .len()
-                .checked_mul(std::mem::size_of::<MappedPoint>() + 1024)
+                .checked_mul(mem::size_of::<MappedPoint>() + 1024)
                 .ok_or(EngineeringError::Capacity("mapped point descriptors"))?,
         )?;
         points
@@ -402,7 +407,7 @@ impl<'a> Mapper<'a> {
             let device_index = match device_indices.get(&target.domain) {
                 Some(index) => *index,
                 None => {
-                    budget.charge(std::mem::size_of::<MappedDevice>() + 256)?;
+                    budget.charge(mem::size_of::<MappedDevice>() + 256)?;
                     let index = devices.len();
                     devices.push(MappedDevice {
                         declared_instance: device
@@ -672,7 +677,7 @@ impl TryFrom<NativeScalar<'_>> for DataType {
                 }
             },
             NodeKind::Value(ValueType::Observed(kind)) => {
-                DataType::try_from(super::value_type::ObservedScalar(kind))?
+                DataType::try_from(value_type::ObservedScalar(kind))?
             }
             _ => {
                 return Err(invalid(
@@ -702,7 +707,7 @@ fn full_reference(
     }
     budget.text(&result)
 }
-fn selection_error(error: ng_proto_iec61850::engineering::selection::Error) -> EngineeringError {
+fn selection_error(error: SelectionError) -> EngineeringError {
     EngineeringError::InvalidInput(error.to_string())
 }
 fn invalid(reason: &str) -> EngineeringError {

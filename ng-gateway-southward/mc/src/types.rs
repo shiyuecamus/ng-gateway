@@ -14,6 +14,7 @@ use ng_proto_mc::{
     planner::Limits,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Declared PLC device schema; frame selection remains an independent operator choice.
@@ -446,7 +447,7 @@ pub struct McParameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -478,7 +479,7 @@ impl RuntimeParameter for McParameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
 

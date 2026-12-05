@@ -16,6 +16,7 @@ use ng_gateway_sdk::{
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 /// MC attempt session with a pool of protocol connections.
 pub struct McSession {
@@ -23,7 +24,7 @@ pub struct McSession {
     handle: Arc<McHandle>,
     proto_sessions: Vec<Arc<Connection>>,
     event_loops: Vec<Option<ConnectionTask>>,
-    io_tasks: Vec<Option<tokio::task::JoinHandle<()>>>,
+    io_tasks: Vec<Option<JoinHandle<()>>>,
 }
 
 impl McSession {

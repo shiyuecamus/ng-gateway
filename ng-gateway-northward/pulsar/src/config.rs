@@ -8,7 +8,10 @@ use ng_gateway_sdk::{
 };
 use pulsar::{ConsumerMessageLimits, RequestLimits};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{fmt, time::Duration};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    time::Duration,
+};
 use url::Url;
 
 /// Pulsar plugin configuration
@@ -213,8 +216,8 @@ pub enum PulsarAuthConfig {
     },
 }
 
-impl fmt::Debug for PulsarAuthConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for PulsarAuthConfig {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::None => formatter.write_str("None"),
             Self::Token { .. } => formatter.write_str("Token { token: [REDACTED] }"),
@@ -258,13 +261,13 @@ impl PulsarProducerConfig {
     }
 
     /// Reject zero resource bounds before a network connection is attempted.
-    pub fn validate(&self) -> Result<(), ng_gateway_sdk::error::NorthwardError> {
+    pub fn validate(&self) -> Result<(), NorthwardError> {
         if self.max_cached_topics == 0
             || self.max_physical_producers == 0
             || self.max_cached_topic_bytes == 0
             || self.close_timeout_ms == 0
         {
-            return Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {
+            return Err(NorthwardError::ConfigurationError {
                 message: "Pulsar producer cache and close budgets must be positive".into(),
             });
         }
@@ -553,11 +556,13 @@ fn default_rpc_response_received() -> EventDownlink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use std::error::Error as StdError;
 
     /// TLS material cannot be silently ignored and endpoint credentials cannot escape validation.
     #[test]
     fn connection_trust_endpoint_and_token_policy_validate_before_native_work(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar+ssl://localhost:6651", "caCertPath": "/owned/ca.pem", "auth": {"mode": "token", "token": "secret-fixture"}}
         }))?;
@@ -570,7 +575,7 @@ mod tests {
         );
         assert_eq!(restored.connection.max_ca_bytes, 65536);
         assert_eq!(restored.connection.max_ca_certificates, 64);
-        for value in [serde_json::Value::Null, serde_json::json!("")] {
+        for value in [Value::Null, serde_json::json!("")] {
             let cleared: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
                 "connection": {"serviceUrl": "pulsar+ssl://localhost:6651", "caCertPath": value}
             }))?;
@@ -615,7 +620,7 @@ mod tests {
     /// Existing configurations receive task bounds; explicit zero remains invalid.
     #[test]
     fn native_work_capacities_deserialize_and_validate_before_connect(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}
         }))?;
@@ -639,7 +644,7 @@ mod tests {
     /// Configured framing is independently validated before actual transport construction.
     #[test]
     fn native_frame_ceiling_defaults_roundtrips_and_validates_before_connect(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"},
             "downlink": {"enabled": false}
@@ -671,7 +676,7 @@ mod tests {
     /// The numeric consumer policy is validated before a connection and survives persistence.
     #[test]
     fn native_downlink_limits_default_roundtrip_and_refuse_invalid_policy(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}
         }))?;
@@ -708,8 +713,7 @@ mod tests {
 
     /// Request policy is positive, serialized and validated before network construction.
     #[test]
-    fn native_request_limits_default_roundtrip_and_validate(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn native_request_limits_default_roundtrip_and_validate() -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}
         }))?;
@@ -746,8 +750,7 @@ mod tests {
 
     /// Discovery and pipeline policy is roundtripped and rejected before network work.
     #[test]
-    fn subscription_policy_defaults_roundtrip_and_refuses_zero(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn subscription_policy_defaults_roundtrip_and_refuses_zero() -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(
             serde_json::json!({"connection": {"serviceUrl": "pulsar://127.0.0.1:6650"}}),
         )?;
@@ -784,7 +787,7 @@ mod tests {
     /// Persisted policy must preserve bounded registration waits and reject tight-loop NACK settings.
     #[test]
     fn durable_registration_and_redelivery_policy_roundtrips_and_rejects_invalid_bounds(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let mut config: PulsarPluginConfig = serde_json::from_value(serde_json::json!({
             "connection": {"serviceUrl": "pulsar://127.0.0.1:6650"},
             "downlink": {"controlRegistrationTimeoutMs": 5000, "negativeAckRedeliveryDelayMs": 250}

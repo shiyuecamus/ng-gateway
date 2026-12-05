@@ -1,5 +1,6 @@
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
+    error::DriverError,
     southward::{
         model::{ActionModel, ConnectionPolicy, Parameter, PointModel},
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
@@ -7,8 +8,22 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use rust_ethernet_ip::client::selection::{AddressKind, TagSelection};
+use rust_ethernet_ip::{
+    client::{
+        controller::SymbolicModel,
+        schema::SchemaLimits,
+        selection::{AddressKind, TagSelection},
+        ConnectionPolicy as ClientConnectionPolicy, MessagingMode,
+    },
+    tag_path::TagPath,
+    RoutePath,
+};
+use rust_ethernet_ip_protocol::{
+    cip::ControllerIdentity as CipControllerIdentity,
+    values::{TextEncoding, ValueCodec},
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Explicit native meaning of an indexed tag; no storage layout is guessed.
@@ -44,14 +59,14 @@ pub(crate) struct TagTarget {
     /// Original physical storage kinds admitted before any native value ownership.
     pub read_types: Vec<u16>,
 }
-impl TryFrom<(serde_json::Value, DataType)> for TagTarget {
-    type Error = ng_gateway_sdk::error::DriverError;
-    fn try_from((value, data_type): (serde_json::Value, DataType)) -> Result<Self, Self::Error> {
+impl TryFrom<(Value, DataType)> for TagTarget {
+    type Error = DriverError;
+    fn try_from((value, data_type): (Value, DataType)) -> Result<Self, Self::Error> {
         let raw: TagInput = serde_json::from_value(value).map_err(|error| {
             Self::Error::ConfigurationError(format!("Invalid CIP tag configuration: {error}"))
         })?;
         let tag_name = raw.tag_name.trim().to_owned();
-        let parsed = rust_ethernet_ip::tag_path::TagPath::parse(&tag_name)
+        let parsed = TagPath::parse(&tag_name)
             .map_err(|error| Self::Error::ConfigurationError(error.to_string()))?;
         let address_kind = raw.address_kind.unwrap_or_default();
         let address = TagSelection::try_from((&parsed, address_kind.into()))
@@ -135,10 +150,10 @@ pub struct EthernetIpChannel {
 
 impl EthernetIpChannel {
     /// Admit the actual collection capability before opening a native session.
-    pub(crate) fn validate(&self) -> Result<(), ng_gateway_sdk::error::DriverError> {
+    pub(crate) fn validate(&self) -> Result<(), DriverError> {
         self.config.validate()?;
         if self.collection_type != CollectionType::Collection {
-            return Err(ng_gateway_sdk::error::DriverError::ConfigurationError(
+            return Err(DriverError::ConfigurationError(
                 "EtherNet/IP requires polling collection mode".into(),
             ));
         }
@@ -218,12 +233,9 @@ pub enum ControllerProfile {
 }
 
 impl ControllerProfile {
-    fn validate_identity(
-        self,
-        identity: ControllerIdentity,
-    ) -> Result<(), ng_gateway_sdk::error::DriverError> {
+    fn validate_identity(self, identity: ControllerIdentity) -> Result<(), DriverError> {
         if self == Self::Logix5000 && (identity.vendor_id != 1 || identity.device_type != 14) {
-            return Err(ng_gateway_sdk::error::DriverError::ConfigurationError(
+            return Err(DriverError::ConfigurationError(
                 "Logix5000 requires an explicitly expected Rockwell PLC identity".into(),
             ));
         }
@@ -243,8 +255,8 @@ pub struct ControllerIdentity {
     pub serial_number: u32,
 }
 
-impl From<rust_ethernet_ip_protocol::cip::ControllerIdentity> for ControllerIdentity {
-    fn from(value: rust_ethernet_ip_protocol::cip::ControllerIdentity) -> Self {
+impl From<CipControllerIdentity> for ControllerIdentity {
+    fn from(value: CipControllerIdentity) -> Self {
         Self {
             vendor_id: value.vendor_id,
             device_type: value.device_type,
@@ -256,7 +268,7 @@ impl From<rust_ethernet_ip_protocol::cip::ControllerIdentity> for ControllerIden
     }
 }
 
-impl From<ControllerIdentity> for rust_ethernet_ip_protocol::cip::ControllerIdentity {
+impl From<ControllerIdentity> for CipControllerIdentity {
     fn from(value: ControllerIdentity) -> Self {
         Self {
             vendor_id: value.vendor_id,
@@ -268,7 +280,7 @@ impl From<ControllerIdentity> for rust_ethernet_ip_protocol::cip::ControllerIden
         }
     }
 }
-impl From<ControllerProfile> for rust_ethernet_ip::client::controller::SymbolicModel {
+impl From<ControllerProfile> for SymbolicModel {
     fn from(value: ControllerProfile) -> Self {
         match value {
             ControllerProfile::Logix5000 => Self::Logix,
@@ -287,7 +299,7 @@ pub enum StringEncoding {
     Ascii,
 }
 
-impl From<StringEncoding> for rust_ethernet_ip_protocol::values::TextEncoding {
+impl From<StringEncoding> for TextEncoding {
     fn from(value: StringEncoding) -> Self {
         match value {
             StringEncoding::Latin1 => Self::Latin1,
@@ -305,7 +317,7 @@ pub enum MessageMode {
     DirectCip,
 }
 
-impl From<MessageMode> for rust_ethernet_ip::client::MessagingMode {
+impl From<MessageMode> for MessagingMode {
     fn from(mode: MessageMode) -> Self {
         match mode {
             MessageMode::UnconnectedSend => Self::UnconnectedSend,
@@ -314,7 +326,7 @@ impl From<MessageMode> for rust_ethernet_ip::client::MessagingMode {
     }
 }
 
-impl From<&EthernetIpChannelConfig> for rust_ethernet_ip::client::schema::SchemaLimits {
+impl From<&EthernetIpChannelConfig> for SchemaLimits {
     fn from(config: &EthernetIpChannelConfig) -> Self {
         Self {
             max_bytes: config.max_metadata_bytes,
@@ -326,44 +338,33 @@ impl From<&EthernetIpChannelConfig> for rust_ethernet_ip::client::schema::Schema
 
 impl EthernetIpChannelConfig {
     /// Build the official native value policy from the original channel byte contract.
-    pub(crate) fn value_codec(
-        &self,
-    ) -> Result<rust_ethernet_ip_protocol::values::ValueCodec, ng_gateway_sdk::error::DriverError>
-    {
-        rust_ethernet_ip_protocol::values::ValueCodec::new(
-            self.string_encoding.into(),
-            self.max_string_bytes,
-        )
-        .map_err(|error| ng_gateway_sdk::error::DriverError::ConfigurationError(error.to_string()))
+    pub(crate) fn value_codec(&self) -> Result<ValueCodec, DriverError> {
+        ValueCodec::new(self.string_encoding.into(), self.max_string_bytes)
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))
     }
 
     /// Keep declared route, messaging, and text interpretation together before native I/O.
-    pub(crate) fn native_policy(
-        &self,
-    ) -> Result<rust_ethernet_ip::client::ConnectionPolicy, ng_gateway_sdk::error::DriverError>
-    {
+    pub(crate) fn native_policy(&self) -> Result<ClientConnectionPolicy, DriverError> {
         self.validate()?;
-        Ok(rust_ethernet_ip::client::ConnectionPolicy {
+        Ok(ClientConnectionPolicy {
             route: self
                 .backplane_slot
-                .map(|slot| rust_ethernet_ip::RoutePath::new().add_slot(slot)),
+                .map(|slot| RoutePath::new().add_slot(slot)),
             messaging_mode: self.message_mode.into(),
             value_codec: self.value_codec()?,
             schema_limits: self.into(),
         })
     }
 
-    pub(crate) fn validate(&self) -> Result<(), ng_gateway_sdk::error::DriverError> {
+    pub(crate) fn validate(&self) -> Result<(), DriverError> {
         self.value_codec()?;
         self.controller_profile
             .validate_identity(self.controller_identity)?;
-        rust_ethernet_ip::client::schema::SchemaLimits::from(self)
+        SchemaLimits::from(self)
             .validate()
-            .map_err(|error| {
-                ng_gateway_sdk::error::DriverError::ConfigurationError(error.to_string())
-            })?;
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         if self.backplane_slot.is_some() && self.message_mode == MessageMode::DirectCip {
-            return Err(ng_gateway_sdk::error::DriverError::ConfigurationError(
+            return Err(DriverError::ConfigurationError(
                 "Direct CIP cannot carry a backplane route".into(),
             ));
         }
@@ -378,7 +379,7 @@ impl EthernetIpChannelConfig {
             || self.max_variable_bytes > self.max_pending_bytes
             || self.max_pending_bytes < self.max_response_bytes
         {
-            return Err(ng_gateway_sdk::error::DriverError::ConfigurationError(
+            return Err(DriverError::ConfigurationError(
                 "Invalid CIP endpoint, deadline or count/byte capacity".into(),
             ));
         }
@@ -387,13 +388,13 @@ impl EthernetIpChannelConfig {
 }
 
 fn default_metadata_bytes() -> usize {
-    rust_ethernet_ip::client::schema::SchemaLimits::default().max_bytes
+    SchemaLimits::default().max_bytes
 }
 fn default_metadata_entries() -> usize {
-    rust_ethernet_ip::client::schema::SchemaLimits::default().max_entries
+    SchemaLimits::default().max_entries
 }
 fn default_metadata_exchanges() -> usize {
-    rust_ethernet_ip::client::schema::SchemaLimits::default().max_exchanges
+    SchemaLimits::default().max_exchanges
 }
 
 fn default_string_bytes() -> usize {
@@ -526,7 +527,7 @@ pub struct EthernetIpPoint {
 }
 
 impl TryFrom<PointModel> for EthernetIpPoint {
-    type Error = ng_gateway_sdk::error::DriverError;
+    type Error = DriverError;
     fn try_from(point: PointModel) -> Result<Self, Self::Error> {
         let target = TagTarget::try_from((point.driver_config, point.data_type))?;
         if matches!(point.access_mode, AccessMode::Read | AccessMode::ReadWrite) {
@@ -608,7 +609,7 @@ pub struct EthernetIpAction {
 }
 
 impl TryFrom<ActionModel> for EthernetIpAction {
-    type Error = ng_gateway_sdk::error::DriverError;
+    type Error = DriverError;
     fn try_from(action: ActionModel) -> Result<Self, Self::Error> {
         Ok(Self {
             id: action.id,
@@ -656,7 +657,7 @@ pub struct EthernetIpParameter {
     pub(crate) key: String,
     pub(crate) data_type: DataType,
     pub(crate) required: bool,
-    pub(crate) default_value: Option<serde_json::Value>,
+    pub(crate) default_value: Option<Value>,
     pub(crate) max_value: Option<f64>,
     pub(crate) min_value: Option<f64>,
     pub(crate) transform: Transform,
@@ -665,7 +666,7 @@ pub struct EthernetIpParameter {
 }
 
 impl TryFrom<Parameter> for EthernetIpParameter {
-    type Error = ng_gateway_sdk::error::DriverError;
+    type Error = DriverError;
     fn try_from(input: Parameter) -> Result<Self, Self::Error> {
         let target = TagTarget::try_from((input.driver_config, input.data_type))?;
         Ok(Self {
@@ -699,7 +700,7 @@ impl RuntimeParameter for EthernetIpParameter {
         self.required
     }
 
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
 

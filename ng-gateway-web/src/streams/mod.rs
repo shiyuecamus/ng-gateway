@@ -1,8 +1,11 @@
 //! One-time upgrades and owned, bounded WebSocket lifetimes across all HTTP workers.
 
+use chrono::Utc;
+use ng_gateway_utils::hash;
+use url::Url;
 pub(crate) mod traffic;
 
-use crate::response::error::WebError;
+use crate::{response::error::WebError, streams::traffic::StreamTraffic};
 use actix_web::{http::header, HttpRequest};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ng_gateway_contracts::management::identity::{AuthTicketEndpoint, AuthTicketView};
@@ -122,7 +125,7 @@ pub(crate) struct Streams {
     pub limits: Authentication,
     pub cancel: CancellationToken,
     pub(crate) close_timeout: Duration,
-    pub(crate) traffic: Arc<traffic::StreamTraffic>,
+    pub(crate) traffic: Arc<StreamTraffic>,
     owner_id: Uuid,
     measured: AdmissionMeasurements,
     tickets: StdMutex<HashMap<String, Ticket>>,
@@ -138,7 +141,7 @@ impl Streams {
         if limits.allowed_ws_origins.len() > 128
             || limits.allowed_ws_origins.iter().any(|origin| {
                 origin.len() > 512
-                    || url::Url::parse(origin).map_or(true, |url| {
+                    || Url::parse(origin).map_or(true, |url| {
                         !matches!(url.scheme(), "http" | "https")
                             || url.origin().ascii_serialization() != *origin
                     })
@@ -153,7 +156,7 @@ impl Streams {
             cancel: CancellationToken::new(),
             owner_id: Uuid::new_v4(),
             measured: AdmissionMeasurements::default(),
-            traffic: Arc::new(traffic::StreamTraffic::default()),
+            traffic: Arc::new(StreamTraffic::default()),
             tickets: StdMutex::new(HashMap::new()),
             sessions: StdMutex::new(HashMap::new()),
             jobs: Mutex::new(JoinSet::new()),
@@ -170,8 +173,7 @@ impl Streams {
         if origin.len() > 512 {
             return Err(WebError::BadRequest("Origin is too long".into()));
         }
-        let url =
-            url::Url::parse(origin).map_err(|_| WebError::Forbidden("Invalid Origin".into()))?;
+        let url = Url::parse(origin).map_err(|_| WebError::Forbidden("Invalid Origin".into()))?;
         if !matches!(url.scheme(), "http" | "https") || url.origin().ascii_serialization() != origin
         {
             return Err(WebError::Forbidden("Invalid Origin".into()));
@@ -188,7 +190,7 @@ impl Streams {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| WebError::Forbidden("Host is required".into()))?;
-        let same_origin = url::Url::parse(&format!("{scheme}://{host}"))
+        let same_origin = Url::parse(&format!("{scheme}://{host}"))
             .ok()
             .is_some_and(|server| server.origin() == url.origin());
         if !same_origin
@@ -234,7 +236,7 @@ impl Streams {
         let session_ms = principal
             .claims
             .exp
-            .saturating_sub(chrono::Utc::now().timestamp())
+            .saturating_sub(Utc::now().timestamp())
             .saturating_mul(1000);
         let ttl = self
             .limits
@@ -270,7 +272,7 @@ impl Streams {
             record_refusal(&self.measured.session_ticket_refusals);
             return Err(AuthError::Capacity);
         }
-        let digest = ng_gateway_utils::hash::sha256_hex(token.as_bytes());
+        let digest = hash::sha256_hex(token.as_bytes());
         if tickets.contains_key(&digest) {
             return Err(unavailable());
         }
@@ -323,7 +325,7 @@ impl Streams {
             .find_map(|part| part.strip_prefix(TICKET_PREFIX))
             .filter(|token| token.len() == 43)
             .ok_or(WebError::Unauthorized)?;
-        let digest = ng_gateway_utils::hash::sha256_hex(token.as_bytes());
+        let digest = hash::sha256_hex(token.as_bytes());
         // Consumption is atomic and irreversible, including failed endpoints/origins or quota.
         let ticket = self
             .tickets
@@ -453,7 +455,7 @@ impl WebSocketQuotaSource for Streams {
         WebSocketAdmissionQuotaSnapshot {
             owner_id: self.owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting: !self.cancel.is_cancelled() && !self.capacity.is_closed(),
             tickets: self
                 .tickets

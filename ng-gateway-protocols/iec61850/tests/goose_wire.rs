@@ -1,3 +1,4 @@
+use asn1::Limits;
 use ng_proto_iec61850::{
     asn1::{self, DecodeBudget},
     ber::{Class, EncodeLimits, LengthForm, Tag, Writer},
@@ -6,6 +7,7 @@ use ng_proto_iec61850::{
     mms::data::Data,
 };
 use std::{borrow::Cow, error::Error};
+use wire::{Envelope, Limits as WireLimits};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -85,13 +87,9 @@ fn complete_identity_and_ordered_values_preserve_untagged_and_vlan_zero() -> Tes
         ),
     ] {
         let bytes = ethernet(&pdu, tci)?;
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        let frame = wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+        let mut budget = DecodeBudget::new(Limits::default())?;
+        let frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+            .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
         assert_eq!(frame.ethernet.destination, [1, 12, 205, 1, 0, 1]);
         assert_eq!(frame.ethernet.source, [2, 3, 4, 5, 6, 7]);
         assert_eq!(frame.ethernet.vlan, expected);
@@ -121,37 +119,27 @@ fn complete_identity_and_ordered_values_preserve_untagged_and_vlan_zero() -> Tes
 fn default_flag_absence_and_ethernet_padding_do_not_invent_observed_fields() -> TestResult {
     let pdu = payload(0, false, false)?;
     let mut bytes = ethernet(&pdu, None)?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    let frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
     assert_eq!(frame.pdu.flag, None);
     assert_eq!(frame.pdu.needs_commissioning, None);
     assert_eq!(frame.pdu.goose_id, None);
     let unpadded = bytes.len();
     if unpadded < 60 {
         bytes.resize(60, 0xaa);
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+        let mut budget = DecodeBudget::new(Limits::default())?;
+        Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+            .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
         assert_eq!(budget.ber_usage().input_bytes, bytes.len());
     }
     bytes.push(0);
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    assert!(wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))
-    .is_err());
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    assert!(
+        Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+            .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -159,23 +147,23 @@ fn default_flag_absence_and_ethernet_padding_do_not_invent_observed_fields() -> 
 fn capture_truncation_and_frame_budget_fail_before_schema_allocation() -> TestResult {
     let bytes = ethernet(&payload(2, true, true)?, Some(0))?;
     for cut in 0..bytes.len() {
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        assert!(wire::Envelope::parse(
+        let mut budget = DecodeBudget::new(Limits::default())?;
+        assert!(Envelope::parse(
             &bytes[..cut],
             bytes.len(),
-            (wire::Limits::default()).max_frame_bytes
+            (WireLimits::default()).max_frame_bytes
         )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))
         .is_err());
         assert_eq!(budget.usage().allocation_bytes, 0);
     }
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let limits = wire::Limits {
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    let limits = WireLimits {
         max_frame_bytes: bytes.len() - 1,
-        ..wire::Limits::default()
+        ..WireLimits::default()
     };
     assert!(matches!(
-        wire::Envelope::parse(&bytes, bytes.len(), (limits).max_frame_bytes)
+        Envelope::parse(&bytes, bytes.len(), (limits).max_frame_bytes)
             .and_then(|envelope| envelope.decode(limits, &mut budget)),
         Err(ProtocolError::LimitExceeded {
             resource: "GOOSE captured frame bytes",
@@ -194,13 +182,13 @@ fn complete_member_count_and_shared_budget_are_never_silently_truncated() -> Tes
         .position(|bytes| bytes == [0x8a, 1, 2])
         .ok_or("member-count field absent")?;
     pdu[count + 2] = 1;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    assert!(wire::decode_pdu(&pdu, wire::Limits::default(), &mut budget).is_err());
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    assert!(wire::decode_pdu(&pdu, WireLimits::default(), &mut budget).is_err());
     let pdu = payload(2, true, true)?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let limits = wire::Limits {
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    let limits = WireLimits {
         max_members: 1,
-        ..wire::Limits::default()
+        ..WireLimits::default()
     };
     assert!(matches!(
         wire::decode_pdu(&pdu, limits, &mut budget),
@@ -209,12 +197,12 @@ fn complete_member_count_and_shared_budget_are_never_silently_truncated() -> Tes
             limit: 1
         })
     ));
-    let mut budget = DecodeBudget::new(asn1::Limits {
+    let mut budget = DecodeBudget::new(Limits {
         max_allocation_bytes: 1,
-        ..asn1::Limits::default()
+        ..Limits::default()
     })?;
     assert!(matches!(
-        wire::decode_pdu(&pdu, wire::Limits::default(), &mut budget),
+        wire::decode_pdu(&pdu, WireLimits::default(), &mut budget),
         Err(ProtocolError::LimitExceeded {
             resource: "ASN.1 schema allocation",
             ..
@@ -231,8 +219,8 @@ fn reordered_flags_and_unknown_extensions_are_rejected() -> TestResult {
         .position(|bytes| bytes == [0x87, 1, 0])
         .ok_or("flag field absent")?;
     pdu[flags] = 0x86;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    assert!(wire::decode_pdu(&pdu, wire::Limits::default(), &mut budget).is_err());
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    assert!(wire::decode_pdu(&pdu, WireLimits::default(), &mut budget).is_err());
     let mut writer = Writer::new(EncodeLimits::default())?;
     writer.constructed(
         Tag::new(Class::Application, true, 1),
@@ -240,9 +228,9 @@ fn reordered_flags_and_unknown_extensions_are_rejected() -> TestResult {
         |writer| writer.primitive(tag(12, false), &[0]),
     )?;
     let bytes = writer.finish()?;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
+    let mut budget = DecodeBudget::new(Limits::default())?;
     assert!(matches!(
-        wire::decode_pdu(&bytes, wire::Limits::default(), &mut budget),
+        wire::decode_pdu(&bytes, WireLimits::default(), &mut budget),
         Err(ProtocolError::UnsupportedAssociation { layer: "GOOSE", .. })
     ));
     Ok(())
@@ -256,14 +244,14 @@ fn constructed_references_use_octet_segments_under_the_same_owner_budget() -> Te
     let mut rewritten = Vec::new();
     rewritten.extend_from_slice(&[original[0], original[1] + 4, 0xa0, 5, 4, 1, b'g', 4, 0]);
     rewritten.extend_from_slice(&original[5..]);
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    let observed = wire::decode_pdu(&rewritten, wire::Limits::default(), &mut budget)?;
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    let observed = wire::decode_pdu(&rewritten, WireLimits::default(), &mut budget)?;
     assert_eq!(observed.control_block_reference.as_ref(), "g");
     assert!(matches!(observed.control_block_reference, Cow::Owned(_)));
     assert!(budget.usage().allocation_bytes > 0);
     rewritten[4] = 0x1a;
-    let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-    assert!(wire::decode_pdu(&rewritten, wire::Limits::default(), &mut budget).is_err());
+    let mut budget = DecodeBudget::new(Limits::default())?;
+    assert!(wire::decode_pdu(&rewritten, WireLimits::default(), &mut budget).is_err());
     Ok(())
 }
 
@@ -280,13 +268,9 @@ fn independent_publisher_frames_preserve_quality_time_and_nonzero_rollovers() ->
             .step_by(2)
             .map(|index| u8::from_str_radix(&hex[index..index + 2], 16))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut budget = DecodeBudget::new(asn1::Limits::default())?;
-        let frame = wire::Envelope::parse(
-            &bytes,
-            bytes.len(),
-            (wire::Limits::default()).max_frame_bytes,
-        )
-        .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))?;
+        let mut budget = DecodeBudget::new(Limits::default())?;
+        let frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+            .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))?;
         assert_eq!(frame.ethernet.source, [2, 17, 34, 51, 68, 85]);
         assert_eq!(frame.header.app_id, 0x1000);
         assert_eq!(

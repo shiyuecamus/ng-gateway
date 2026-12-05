@@ -1,7 +1,7 @@
 //! Authenticate one complete Cargo build after its process and event stream terminate.
 
 use crate::build_inputs::BuildInputs;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context, Error as AnyhowError, Result as AnyhowResult};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(unix)]
 use cap_std::fs::OpenOptionsExt;
@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs,
+    fs::File as FsFile,
     io::{BufRead, BufReader, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -32,7 +32,7 @@ pub(super) struct ArtifactReceipt {
 
 impl ArtifactReceipt {
     /// Capture a completed artifact and keep the opened image for publication.
-    pub(super) fn capture(dir: &Dir, name: &OsStr) -> Result<(Self, File)> {
+    pub(super) fn capture(dir: &Dir, name: &OsStr) -> AnyhowResult<(Self, File)> {
         let filename = name
             .to_str()
             .context("Invalid artifact filename")?
@@ -43,7 +43,7 @@ impl ArtifactReceipt {
     }
 
     /// Copy the same opened image, checking for a write after capture.
-    pub(super) fn copy(&self, mut file: File, destination: &mut fs::File) -> Result<()> {
+    pub(super) fn copy(&self, mut file: File, destination: &mut FsFile) -> AnyhowResult<()> {
         file.rewind()?;
         if checksum(&mut file, Some(destination))? != self.sha256 {
             bail!(
@@ -77,7 +77,7 @@ pub(super) fn open_regular(
     dir: &Dir,
     name: impl AsRef<Path>,
     options: &OpenOptions,
-) -> Result<File> {
+) -> AnyhowResult<File> {
     let name = name.as_ref();
     let file = dir
         .open_with(name, options)
@@ -89,7 +89,7 @@ pub(super) fn open_regular(
 }
 
 /// Stream an image through the digest and the optional private publication file.
-fn checksum(file: &mut File, mut destination: Option<&mut fs::File>) -> Result<String> {
+fn checksum(file: &mut File, mut destination: Option<&mut FsFile>) -> AnyhowResult<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -119,7 +119,7 @@ impl BuildManifest {
     pub(super) const FILENAME: &str = "ng-plugin-build-manifest.json";
 
     /// Return the selected gateway executable, including its platform suffix.
-    pub(super) fn host_filename(&self) -> Result<&str> {
+    pub(super) fn host_filename(&self) -> AnyhowResult<&str> {
         let mut hosts = self
             .artifacts
             .iter()
@@ -135,7 +135,7 @@ impl BuildManifest {
     }
 
     /// Validate identity and keys before any manifest-supplied file names are opened.
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> AnyhowResult<()> {
         if !is_sha256(&self.build_id) {
             bail!("Invalid SDK identity in shared build manifest");
         }
@@ -155,7 +155,7 @@ impl BuildManifest {
     }
 
     /// Verify payload bytes against the already checked manifest.
-    pub(super) fn verify_payloads(&self, directory: &Dir) -> Result<()> {
+    pub(super) fn verify_payloads(&self, directory: &Dir) -> AnyhowResult<()> {
         for artifact in &self.artifacts {
             let mut file = open_regular(directory, &artifact.filename, &read_options())?;
             if checksum(&mut file, None)? != artifact.sha256 {
@@ -183,7 +183,7 @@ impl BuildOutput {
         inputs: &BuildInputs,
         packages: &[String],
         cross: bool,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let mut expected = BTreeMap::new();
         for name in packages {
             let id = inputs.package_ids.get(name).with_context(|| {
@@ -213,7 +213,7 @@ impl BuildOutput {
             let line = match line {
                 Ok(line) => line,
                 Err(error) => {
-                    first_error.get_or_insert_with(|| anyhow::Error::from(error));
+                    first_error.get_or_insert_with(|| AnyhowError::from(error));
                     if let Err(error) = process.0.kill() {
                         eprintln!("Failed to stop unreadable Cargo process: {error}");
                     }
@@ -258,7 +258,7 @@ struct BuildEvents {
 
 impl BuildEvents {
     /// Bind host and cdylib events to the exact selected Cargo package identities.
-    fn observe(&mut self, message: &Value, expected: &BTreeMap<String, bool>) -> Result<()> {
+    fn observe(&mut self, message: &Value, expected: &BTreeMap<String, bool>) -> AnyhowResult<()> {
         match message["reason"].as_str() {
             Some("build-script-executed") => {
                 if let Some(environment) = message["env"].as_array() {
@@ -350,7 +350,7 @@ impl BuildEvents {
         inputs: &BuildInputs,
         expected: &BTreeMap<String, bool>,
         cross: bool,
-    ) -> Result<BuildOutput> {
+    ) -> AnyhowResult<BuildOutput> {
         if self.finished != Some(true) {
             bail!("Cargo omitted a successful build-finished event");
         }
@@ -432,12 +432,16 @@ impl Drop for BuildProcess {
 mod tests {
     use super::*;
     use crate::build_cohort::{BuildPublication, CohortKind, PublishedBuild};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use anyhow::Result as AnyhowResult;
     use std::{
-        env,
+        env, fs,
+        io::Result as StdResult,
+        os::unix::fs as unix_fs,
+        process,
         sync::atomic::{AtomicU64, Ordering},
     };
+    #[cfg(unix)]
+    use std::{os::unix::fs::PermissionsExt, result::Result as GenericResult};
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -449,10 +453,10 @@ mod tests {
 
     impl Fixture {
         /// Create one owned target without changing process-wide Cargo environment.
-        fn create() -> Result<Self> {
+        fn create() -> AnyhowResult<Self> {
             let root = env::temp_dir().join(format!(
                 "ng-xtask-build-events-{}-{}",
-                std::process::id(),
+                process::id(),
                 NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&root)?;
@@ -480,7 +484,7 @@ mod tests {
         }
 
         /// Write current payloads; stale unrelated files must never enter the receipt.
-        fn write_images(&self) -> Result<()> {
+        fn write_images(&self) -> AnyhowResult<()> {
             for name in [
                 "ng-gateway-bin",
                 "libng_driver_test.so",
@@ -511,19 +515,19 @@ mod tests {
         }
 
         /// Capture the successful event sequence in this fixture.
-        fn output(&self) -> Result<BuildOutput> {
+        fn output(&self) -> AnyhowResult<BuildOutput> {
             self.events(&self.messages(false))?
                 .complete(&self.inputs, &self.expected, false)
         }
 
         /// Run publication while holding the same lock as the build command.
-        fn publish(&self) -> Result<PublishedBuild> {
+        fn publish(&self) -> AnyhowResult<PublishedBuild> {
             BuildPublication::begin(&self.inputs.target_directory)?
                 .publish(self.output()?, CohortKind::Full)
         }
 
         /// Read the selected full cohort through the production resolver.
-        fn selected(&self) -> Result<PublishedBuild> {
+        fn selected(&self) -> AnyhowResult<PublishedBuild> {
             PublishedBuild::current(
                 &self.inputs.target_directory,
                 "release",
@@ -533,7 +537,7 @@ mod tests {
         }
 
         /// Parse events without opening their still-pending payload paths.
-        fn events(&self, messages: &[Value]) -> Result<BuildEvents> {
+        fn events(&self, messages: &[Value]) -> AnyhowResult<BuildEvents> {
             let mut events = BuildEvents::default();
             for message in messages {
                 events.observe(message, &self.expected)?;
@@ -552,7 +556,7 @@ mod tests {
 
     /// No-op capture preserves the object, selector and their directories.
     #[test]
-    fn unchanged_cohort_preserves_file_and_parent_metadata() -> Result<()> {
+    fn unchanged_cohort_preserves_file_and_parent_metadata() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let initial = fixture.publish()?;
@@ -572,7 +576,7 @@ mod tests {
         let before = observed
             .iter()
             .map(|path| fs::metadata(path)?.modified())
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .collect::<StdResult<Vec<_>>>()?;
         // The next Cargo invocation may replace its output with identical bytes.
         let gateway = fixture.directory().join("ng-gateway-bin");
         let replacement = gateway.with_extension("next");
@@ -599,7 +603,7 @@ mod tests {
 
     /// A payload change selects a new object while the first result stays usable.
     #[test]
-    fn changed_payload_preserves_the_previous_cohort() -> Result<()> {
+    fn changed_payload_preserves_the_previous_cohort() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let first = fixture.publish()?;
@@ -630,7 +634,7 @@ mod tests {
 
     /// A host-only build cannot replace the full cohort for the same Cargo profile.
     #[test]
-    fn host_only_selection_keeps_full_cohort() -> Result<()> {
+    fn host_only_selection_keeps_full_cohort() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let full = fixture.publish()?;
@@ -658,7 +662,7 @@ mod tests {
 
     /// An image modified after its capture cannot move the current selection.
     #[test]
-    fn changed_open_image_cannot_commit_a_cohort() -> Result<()> {
+    fn changed_open_image_cannot_commit_a_cohort() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let initial = fixture.publish()?;
@@ -687,7 +691,7 @@ mod tests {
 
     /// An invalid selected manifest and a competing producer both fail closed.
     #[test]
-    fn selected_cohort_and_writer_reject_invalid_state() -> Result<()> {
+    fn selected_cohort_and_writer_reject_invalid_state() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let initial = fixture.publish()?;
@@ -710,7 +714,8 @@ mod tests {
 
     /// Container and native filenames resolve to the same exact completed cohort.
     #[test]
-    fn native_and_cross_receipts_include_every_selected_package_and_no_stale_file() -> Result<()> {
+    fn native_and_cross_receipts_include_every_selected_package_and_no_stale_file(
+    ) -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         // Receiving events is valid before any payload has been created.
         let pending = fixture.events(&fixture.messages(true))?;
@@ -736,7 +741,7 @@ mod tests {
 
     /// A successful process alone cannot certify a partial, mixed or unfinished event stream.
     #[test]
-    fn incomplete_events_missing_images_and_mixed_sdk_never_produce_manifest() -> Result<()> {
+    fn incomplete_events_missing_images_and_mixed_sdk_never_produce_manifest() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let original = fixture.messages(true);
@@ -776,7 +781,7 @@ mod tests {
 
     /// Container mount prefixes and canonical containment cannot select external payloads.
     #[test]
-    fn artifact_paths_reject_escape_wrong_mount_and_native_container_paths() -> Result<()> {
+    fn artifact_paths_reject_escape_wrong_mount_and_native_container_paths() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         for (reported, cross) in [
@@ -801,7 +806,7 @@ mod tests {
             let outside = Fixture::create()?;
             outside.write_images()?;
             let escape = fixture.directory().join("escape.so");
-            std::os::unix::fs::symlink(outside.directory().join("libng_driver_test.so"), &escape)?;
+            unix_fs::symlink(outside.directory().join("libng_driver_test.so"), &escape)?;
             assert!(fixture.inputs.resolve_artifact(&escape, false).is_err());
         }
         Ok(())
@@ -810,7 +815,8 @@ mod tests {
     /// Failed compilation and malformed receipts still drain and reap the actual child.
     #[cfg(unix)]
     #[test]
-    fn process_failure_and_receipt_error_preserve_first_error_after_real_exit() -> Result<()> {
+    fn process_failure_and_receipt_error_preserve_first_error_after_real_exit() -> AnyhowResult<()>
+    {
         let fixture = Fixture::create()?;
         let packages = ["ng-gateway-bin".to_owned(), "ng-driver-test".to_owned()];
         for invalid_receipt in [false, true] {
@@ -821,7 +827,7 @@ mod tests {
             let encoded = messages
                 .iter()
                 .map(serde_json::to_string)
-                .collect::<std::result::Result<Vec<_>, _>>()?
+                .collect::<GenericResult<Vec<_>, _>>()?
                 .join("\n");
             let marker = fixture.inputs.target_directory.join(if invalid_receipt {
                 "receipt-exited"

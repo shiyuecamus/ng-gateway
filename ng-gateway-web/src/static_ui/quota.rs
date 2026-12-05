@@ -1,6 +1,7 @@
 //! Readback of the original UI budget and accepted resource metadata.
 
 use super::{preparation::UiControl, response_quota::ResponseQuota};
+use chrono::Utc;
 use ng_gateway_domain::domain::resource_quota::{
     web_ui_preparation::{WebUiPreparationQuotaSnapshot, WebUiQuotaSource},
     web_ui_response::WebUiResponseQuotaSnapshot,
@@ -88,7 +89,7 @@ impl WebUiQuotaSource for UiControl {
         Some(WebUiPreparationQuotaSnapshot {
             owner_id: self.quota.id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting: !self.cancellation.is_cancelled(),
             source_mode: self.settings.web.ui.mode,
             tree_id: prepared.tree.to_string(),

@@ -10,6 +10,8 @@ use std::collections::HashMap;
 pub enum ExtensionRequest<Key = String, Input = Value, Keys = Vec<String>> {
     /// Delete one key in this context's app.
     Delete { key: Key },
+    /// Delete these exact keys together within the context's app.
+    DeleteMany { keys: Keys },
     /// Check whether one key exists.
     Exists { key: Key },
     /// List the keys under the existing application limits.
@@ -33,6 +35,8 @@ pub enum ExtensionReply {
     Unit,
     /// The existence or deletion result.
     Bool(bool),
+    /// Number of values deleted from the selected keys.
+    Deleted(u64),
     /// Number of values deleted by clearing an application.
     Cleared(u64),
     /// Number of values in an application, encoded as a fixed-width integer.

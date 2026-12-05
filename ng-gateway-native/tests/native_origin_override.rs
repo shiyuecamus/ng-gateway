@@ -1,6 +1,9 @@
 #![cfg(target_os = "macos")]
 
-use ng_gateway_domain::domain::native_artifact::{NativeImageError, NativeImageLimits};
+use ng_gateway_domain::{
+    domain::native_artifact::{NativeImageError, NativeImageLimits},
+    lifecycle::installation::RuntimePaths,
+};
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use ng_gateway_sdk::{
     ffi::abi::NG_PLUGIN_SOUTHWARD,
@@ -9,7 +12,10 @@ use ng_gateway_sdk::{
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
 use sha2::{Digest, Sha256};
 use std::{
+    env,
+    error::Error as StdError,
     fs,
+    path::Path,
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,9 +25,10 @@ use std::{
 
 #[test]
 fn dyld_search_override_cannot_be_reported_as_the_verified_snapshot(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let requested = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -29,6 +36,7 @@ fn dyld_search_override_cannot_be_reported_as_the_verified_snapshot(
     )?;
     let substitute = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         "pre-boot",
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -40,7 +48,7 @@ fn dyld_search_override_cannot_be_reported_as_the_verified_snapshot(
         substitute.path(),
         override_directory.path().join(format!("{digest}.dylib")),
     )?;
-    let result = Command::new(std::env::current_exe()?)
+    let result = Command::new(env::current_exe()?)
         .args([
             "--ignored",
             "--exact",
@@ -61,8 +69,8 @@ fn dyld_search_override_cannot_be_reported_as_the_verified_snapshot(
 
 #[tokio::test]
 #[ignore = "only launched in an isolated process with controlled loader overrides"]
-async fn origin_override_child() -> Result<(), Box<dyn std::error::Error>> {
-    let source = std::env::var_os("NG_TEST_NATIVE_ORIGIN_SOURCE").ok_or("missing child source")?;
+async fn origin_override_child() -> Result<(), Box<dyn StdError>> {
+    let source = env::var_os("NG_TEST_NATIVE_ORIGIN_SOURCE").ok_or("missing child source")?;
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: 2,
@@ -71,12 +79,13 @@ async fn origin_override_child() -> Result<(), Box<dyn std::error::Error>> {
             max_concurrent_loads: 1,
         },
         &native_budget::original(),
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let called = Arc::new(AtomicBool::new(false));
     let witness = Arc::clone(&called);
     let result = images
-        .with_image(std::path::Path::new(&source), None, move |_| {
+        .with_image(Path::new(&source), None, move |_| {
             witness.store(true, Ordering::Release);
             Ok(())
         })
@@ -92,7 +101,7 @@ async fn origin_override_child() -> Result<(), Box<dyn std::error::Error>> {
         "an unexpected mapped image must remain charged and pinned"
     );
     assert!(images
-        .with_image(std::path::Path::new(&source), None, |_| Ok(()))
+        .with_image(Path::new(&source), None, |_| Ok(()))
         .await
         .is_err());
     assert_eq!(images.stats()?.images, 1);

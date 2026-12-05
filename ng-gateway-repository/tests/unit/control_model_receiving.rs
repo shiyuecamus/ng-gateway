@@ -1,12 +1,14 @@
 //! Inert complete metadata reads only: no resolution, dispatch, control or Session runs.
 use crate::{
-    action::read::{receive_by_id, SqliteActionReader},
+    action::read::{receive_by_id, ReadError, SqliteActionReader},
     channel_configuration::{
-        read::{ActivationEvidence, SqliteChannelActivationReader},
+        read::{ActivationEvidence, ReadError as ChannelReadError, SqliteChannelActivationReader},
         ChannelConfigurationRepository,
     },
     driver::DriverRepository,
-    persistence::{action, configuration_state::ConfigurationState, driver},
+    persistence::{
+        action::Entity, configuration_state::ConfigurationState, driver::Entity as DriverEntity,
+    },
 };
 use ng_gateway_domain::{error::storage::StorageError, ports::driver_read::DriverReadError};
 use ng_gateway_runtime::{
@@ -22,11 +24,15 @@ use sea_orm::{
     DatabaseConnection, EntityTrait, SqlxSqliteConnector,
 };
 use serde::Serialize;
-use std::{io, mem::discriminant};
+use std::{
+    error::Error as StdError,
+    io::{Error as IoError, Result as StdResult},
+    mem::discriminant,
+};
 use tokio::runtime::Handle;
 
 /// Test setup failures retain their actual native diagnostics.
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 /// Fixed complete column projections allow malformed field combinations without mutation workflows.
 const ACTION: [(&str, &str); 5] = [
     ("id", "1"),
@@ -126,7 +132,7 @@ impl Fixture {
     }
 }
 /// Make the actual receiving capability without reconstructing its original domain.
-fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -145,14 +151,14 @@ fn equivalent<T: Serialize>(
             assert_eq!(discriminant(&expected), discriminant(&actual));
             assert_eq!(actual.to_string(), expected.to_string());
         }
-        _ => return Err(io::Error::other("full model read differs from native ORM").into()),
+        _ => return Err(IoError::other("full model read differs from native ORM").into()),
     }
     Ok(())
 }
 /// Capacity is deliberately kept outside the native storage baseline.
-fn action_error(error: crate::action::read::ReadError) -> StorageError {
+fn action_error(error: ReadError) -> StorageError {
     match error {
-        crate::action::read::ReadError::Storage(error) => error,
+        ReadError::Storage(error) => error,
         other => panic!("unexpected receiving failure: {other}"),
     }
 }
@@ -177,7 +183,7 @@ async fn action_complete_native_values_and_trailing_json_first_errors() -> TestR
         let fixture = Fixture::new("action", &ACTION, &overrides).await?;
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
-        let expected = action::Entity::find_by_id(1)
+        let expected = Entity::find_by_id(1)
             .one(&fixture.db)
             .await
             .map_err(StorageError::database);
@@ -191,7 +197,7 @@ async fn action_complete_native_values_and_trailing_json_first_errors() -> TestR
             }
             _ => {
                 return Err(
-                    io::Error::other("control device read differs from full receiving").into(),
+                    IoError::other("control device read differs from full receiving").into(),
                 )
             }
         }
@@ -218,7 +224,7 @@ async fn driver_complete_native_values_metadata_dates_and_deferred_null() -> Tes
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
         equivalent(
-            driver::Entity::find_by_id(1)
+            DriverEntity::find_by_id(1)
                 .one(&fixture.db)
                 .await
                 .map_err(StorageError::database),
@@ -267,9 +273,7 @@ async fn configuration_full_decode_precedes_original_validation() -> TestResult 
             }
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
             _ => {
-                return Err(
-                    io::Error::other("configuration full read differs from original").into(),
-                )
+                return Err(IoError::other("configuration full read differs from original").into())
             }
         }
         assert!(reader.read(2, &receipt).await?.is_none());
@@ -291,11 +295,11 @@ async fn complete_action_owner_refuses_recovers_and_retires_after_last_alias() -
     })?;
     assert!(matches!(
         receive_by_id(&fixture.db, 1, &receipt).await,
-        Err(crate::action::read::ReadError::Capacity)
+        Err(ReadError::Capacity)
     ));
     assert!(matches!(
         reader.control_device_id(1, &receipt).await,
-        Err(crate::action::read::ReadError::Capacity)
+        Err(ReadError::Capacity)
     ));
     drop(occupied);
     let row_baseline = fixture.rows.used_bytes();
@@ -359,7 +363,7 @@ async fn configuration_diagnostic_capacity_recovers_and_preserves_native_state_e
     let receipt = receiving(&small)?;
     assert!(matches!(
         reader.read(1, &receipt).await,
-        Err(crate::channel_configuration::read::ReadError::Capacity)
+        Err(ChannelReadError::Capacity)
     ));
     assert_eq!(receipt.bytes(), 0);
     drop(receipt);

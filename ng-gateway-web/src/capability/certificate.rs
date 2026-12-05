@@ -1,7 +1,7 @@
 //! Original-domain typed certificate JSON, DER and publication ownership.
 
 use super::ObservationBody;
-use base64::Engine as _;
+use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
@@ -14,11 +14,17 @@ use ng_gateway_sdk::{
     southward::opcua_client::ClientIdentity,
 };
 use serde::{
-    de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as DeserializeError, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
+use serde_json::{value::RawValue, Deserializer as SerdeJsonDeserializer};
 use sha2::{Digest, Sha256};
-use std::{fmt, marker::PhantomData, mem::size_of, sync::Arc};
+use std::{
+    fmt::{self, Formatter, Result as FmtResult},
+    marker::PhantomData,
+    mem::size_of,
+    sync::Arc,
+};
 
 /// Owned DTO fields retire before their actual original credit and publication owner.
 pub(crate) struct Owned<T> {
@@ -130,7 +136,7 @@ fn decode_der(
         return Err(exhausted());
     }
     result.bytes.resize(capacity, 0);
-    let written = base64::engine::general_purpose::STANDARD
+    let written = general_purpose::STANDARD
         .decode_slice(encoded, &mut result.bytes)
         .map_err(|_| invalid())?;
     if written == 0 || written > 64 * 1024 {
@@ -153,7 +159,7 @@ struct Scope {
 }
 impl Scope {
     /// Retire an admitted temporary string before returning its exact credit.
-    fn release_text<E: serde::de::Error>(&mut self, value: String) -> Result<(), E> {
+    fn release_text<E: DeserializeError>(&mut self, value: String) -> Result<(), E> {
         let capacity = value.capacity();
         drop(value);
         let remaining = self
@@ -167,7 +173,7 @@ impl Scope {
         Ok(())
     }
 
-    fn reserve<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+    fn reserve<E: DeserializeError>(&mut self, bytes: usize) -> Result<(), E> {
         if !self.credit.grow(bytes) {
             self.exhausted = true;
             return Err(E::custom(
@@ -176,7 +182,7 @@ impl Scope {
         }
         Ok(())
     }
-    fn string<E: serde::de::Error>(&mut self, text: &str) -> Result<String, E> {
+    fn string<E: DeserializeError>(&mut self, text: &str) -> Result<String, E> {
         self.reserve::<E>(text.len())?;
         let mut result = String::new();
         result.try_reserve_exact(text.len()).map_err(|_| {
@@ -190,7 +196,7 @@ impl Scope {
         result.push_str(text);
         Ok(result)
     }
-    fn push<E: serde::de::Error>(
+    fn push<E: DeserializeError>(
         &mut self,
         values: &mut Vec<String>,
         value: String,
@@ -252,8 +258,8 @@ impl<'de, T: Decode> DeserializeSeed<'de> for Seed<'_, T> {
 fn raw_value<'de, D: Deserializer<'de>>(
     deserializer: D,
     first: u8,
-) -> Result<&'de serde_json::value::RawValue, D::Error> {
-    let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+) -> Result<&'de RawValue, D::Error> {
+    let raw = <&RawValue>::deserialize(deserializer)?;
     if raw.get().as_bytes().first() != Some(&first) {
         return Err(D::Error::custom("unexpected certificate field type"));
     }
@@ -268,15 +274,15 @@ impl Decode for String {
         struct Text<'a>(&'a mut Scope);
         impl<'de> Visitor<'de> for Text<'_> {
             type Value = String;
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("certificate text")
             }
-            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<String, E> {
+            fn visit_str<E: DeserializeError>(self, text: &str) -> Result<String, E> {
                 self.0.string(text)
             }
         }
         let raw = raw_value(deserializer, b'"')?;
-        let mut parser = serde_json::Deserializer::from_str(raw.get());
+        let mut parser = SerdeJsonDeserializer::from_str(raw.get());
         parser
             .deserialize_str(Text(scope))
             .map_err(|_| D::Error::custom("invalid certificate text"))
@@ -290,7 +296,7 @@ impl Decode for Vec<String> {
         struct Strings<'a>(&'a mut Scope);
         impl<'de> Visitor<'de> for Strings<'_> {
             type Value = Vec<String>;
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("certificate names")
             }
             fn visit_seq<A: SeqAccess<'de>>(
@@ -307,7 +313,7 @@ impl Decode for Vec<String> {
             }
         }
         let raw = raw_value(deserializer, b'[')?;
-        let mut parser = serde_json::Deserializer::from_str(raw.get());
+        let mut parser = SerdeJsonDeserializer::from_str(raw.get());
         parser
             .deserialize_seq(Strings(scope))
             .map_err(|_| D::Error::custom("invalid certificate name array"))
@@ -315,7 +321,7 @@ impl Decode for Vec<String> {
 }
 impl Decode for i64 {
     fn decode<'de, D: Deserializer<'de>>(_: &mut Scope, deserializer: D) -> Result<Self, D::Error> {
-        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+        let raw = <&RawValue>::deserialize(deserializer)?;
         let text = raw.get();
         // i64 parsing is delegated to std; floating-point fallback is never entered.
         if text.len() > 20
@@ -355,7 +361,7 @@ macro_rules! object {
                         impl<'de> Visitor<'de> for Fields {
                             type Value = Field;
                             fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result { output.write_str("certificate field") }
-                            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Field, E> {
+                            fn visit_str<E: DeserializeError>(self, text: &str) -> Result<Field, E> {
                                 match text { $( $wire => Ok(Field::$variant), )+
                                     _ => Err(E::custom("unknown certificate field")), }
                             }
@@ -417,10 +423,10 @@ impl Decode for ClientIdentity {
                 struct Fields;
                 impl<'de> Visitor<'de> for Fields {
                     type Value = Field;
-                    fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                         output.write_str("client identity field")
                     }
-                    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Field, E> {
+                    fn visit_str<E: DeserializeError>(self, text: &str) -> Result<Field, E> {
                         match text {
                             "mode" => Ok(Field::Mode),
                             "der_base64" => Ok(Field::DerBase64),
@@ -454,7 +460,7 @@ impl Decode for ClientIdentity {
         struct Identity<'a>(&'a mut Scope);
         impl<'de> Visitor<'de> for Identity<'_> {
             type Value = ClientIdentity;
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("client public identity")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -495,7 +501,7 @@ impl Decode for ClientIdentity {
             }
         }
         let raw = raw_value(deserializer, b'{')?;
-        let mut parser = serde_json::Deserializer::from_str(raw.get());
+        let mut parser = SerdeJsonDeserializer::from_str(raw.get());
         parser
             .deserialize_map(Identity(scope))
             .map_err(|_| D::Error::custom("invalid client identity object"))
@@ -522,7 +528,7 @@ async fn decode<T: Decode>(result: CapabilityResult) -> NGResult<Owned<T>> {
         credit: ByteLease::new(budget.clone()),
         exhausted: false,
     };
-    let mut parser = serde_json::Deserializer::from_slice(result.as_ref());
+    let mut parser = SerdeJsonDeserializer::from_slice(result.as_ref());
     let value = T::decode(&mut scope, &mut parser).and_then(|value| {
         parser.end()?;
         Ok(value)
@@ -547,18 +553,26 @@ async fn decode<T: Decode>(result: CapabilityResult) -> NGResult<Owned<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::base64::engine::general_purpose;
     use actix_web::body::MessageBody;
-    use ng_gateway_domain::ports::capability::CapabilityPublication;
+    use ng_gateway_domain::{
+        error::{NGError as ErrorNGError, NGResult as ErrorNGResult},
+        ports::capability::CapabilityPublication,
+    };
     use ng_gateway_error::capability::CapabilityError;
     use ng_gateway_native::budget::HostBudgetProvider;
-    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_runtime::admission::{
+        blocking::BlockingWork, future::AdmittedFuture, ByteBudget,
+    };
     use ng_gateway_sdk::{
         admission::{ByteBudget as SdkBudget, ByteLease as SdkLease},
         cancellation::Authority,
         capability::{Context, ResponseReservation},
     };
     use serde::Serialize;
+    use serde_json::{value::RawValue, Map, Value};
     use std::{
+        error::Error as StdError,
         future::poll_fn,
         pin::Pin,
         time::{Duration, Instant},
@@ -590,14 +604,9 @@ mod tests {
         /// This parsing-only fixture has no host executor and refuses native submission.
         fn spawn_blocking(
             self: Arc<Self>,
-            _work: ng_gateway_runtime::admission::blocking::BlockingWork,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<
-                'static,
-                ng_gateway_domain::error::NGResult<()>,
-            >,
-        > {
-            Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
+            _work: BlockingWork,
+        ) -> ErrorNGResult<AdmittedFuture<'static, ErrorNGResult<()>>> {
+            Err(ErrorNGError::ServiceUnavailable)
         }
 
         fn context(&self) -> &Context {
@@ -612,23 +621,12 @@ mod tests {
         async fn verify(&self) -> NGResult<()> {
             self.check()
         }
-        fn revoked(
-            self: Arc<Self>,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
-        > {
+        fn revoked(self: Arc<Self>) -> ErrorNGResult<AdmittedFuture<'static, ()>> {
             let budget = self.host_budget().clone();
-            ng_gateway_runtime::admission::future::AdmittedFuture::new(
-                &budget,
-                move || async move {
-                    self.context().cancellation().cancelled().await;
-                },
-            )
-            .ok_or_else(|| {
-                ng_gateway_domain::error::NGError::ResourceExhausted(
-                    "publication revocation future".into(),
-                )
+            AdmittedFuture::new(&budget, move || async move {
+                self.context().cancellation().cancelled().await;
             })
+            .ok_or_else(|| ErrorNGError::ResourceExhausted("publication revocation future".into()))
         }
     }
     impl CapabilityPublication for Publication {
@@ -696,7 +694,7 @@ mod tests {
     }
     fn client() -> ClientIdentity {
         ClientIdentity::Secure {
-            der_base64: base64::engine::general_purpose::STANDARD.encode([1, 2, 3]),
+            der_base64: general_purpose::STANDARD.encode([1, 2, 3]),
             sha256_hex: hex::encode(Sha256::digest([1, 2, 3])),
         }
     }
@@ -704,7 +702,7 @@ mod tests {
     /// Typed JSON, DER and yielded aliases retain actual credit until their final owner retires.
     #[tokio::test]
     async fn client_typed_fields_and_der_body_keep_original_credit_until_last_alias(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let Fixture {
             result,
             budget,
@@ -712,7 +710,7 @@ mod tests {
             context_bytes,
         } = Fixture::new(&client())?;
         let owned = Owned::<ClientIdentity>::decode(result).await?;
-        assert!(ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+        assert!(ByteBudget::is_same_domain(
             owned.publication().host_budget(),
             &budget
         ));
@@ -741,7 +739,7 @@ mod tests {
     /// The original domain rejects parser work before allocation and supports a fresh healthy call.
     #[tokio::test]
     async fn original_domain_refusal_drops_every_partial_owner_and_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let Fixture {
             result,
             budget,
@@ -780,9 +778,9 @@ mod tests {
     /// Borrowed parser scratch handles escaped UTF-8 and vector replacement without losing credit.
     #[tokio::test]
     async fn server_escaped_metadata_and_growing_name_arrays_use_the_original_scope(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let value = PublicCertificate {
-            der_base64: base64::engine::general_purpose::STANDARD.encode([1, 2, 3]),
+            der_base64: general_purpose::STANDARD.encode([1, 2, 3]),
             sha256_hex: hex::encode(Sha256::digest([1, 2, 3])),
             summary: OpcuaServerCertSummary {
                 thumbprint_hex: "display".into(),
@@ -826,13 +824,13 @@ mod tests {
     /// Duplicate or unknown fields and wrong identity digests never return a successful prefix.
     #[tokio::test]
     async fn malformed_identity_and_digest_refusals_leave_no_retained_owner(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for text in [
             r#"{"mode":"none","mode":"none"}"#,
             r#"{"mode":"none","extra":1}"#,
             r#"{"mode":"none","der_base64":"AQID"}"#,
         ] {
-            let raw: &serde_json::value::RawValue = serde_json::from_str(text)?;
+            let raw: &RawValue = serde_json::from_str(text)?;
             let Fixture {
                 result,
                 budget,
@@ -869,7 +867,7 @@ mod tests {
     /// The last successful allocation boundary recovers in the exact same original domain.
     #[tokio::test]
     async fn partial_typed_allocation_refusal_recovers_in_the_same_original_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = Fixture::new(&client())?;
         let budget = original.budget.clone();
         let count = Arc::clone(&original.count);
@@ -932,13 +930,13 @@ mod tests {
     /// Unexpected long keys/modes/types are refused with fixed diagnostics, without echoing input.
     #[tokio::test]
     async fn unexpected_long_certificate_fields_have_bounded_diagnostics_and_no_retained_credit(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let long = "private-unexpected-material-".repeat(2048);
-        let mut unknown = serde_json::Map::new();
+        let mut unknown = Map::new();
         unknown.insert(long.clone(), serde_json::json!(0));
         unknown.insert("mode".into(), serde_json::json!("none"));
         for value in [
-            serde_json::Value::Object(unknown),
+            Value::Object(unknown),
             serde_json::json!({"mode": long}),
             serde_json::json!({"mode": {"unexpected": "value"}}),
         ] {
@@ -963,7 +961,7 @@ mod tests {
     /// An integer field cannot enter serde floating-point fallback or retain its diagnostic input.
     #[tokio::test]
     async fn certificate_integer_and_time_reject_wrong_lexical_types_without_retaining_work(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for (field, value) in [
             ("days_to_expiry", serde_json::json!(1e300)),
             ("not_before", serde_json::json!(1e300)),

@@ -1,7 +1,9 @@
 //! One bounded source group, with exact native routing and one deadline slot per source.
 
-use super::receiver;
-use crate::config::config_error;
+use crate::{
+    config::config_error,
+    goose::receiver::{Context as ReceiverContext, Model, Outcome, Reception, Source},
+};
 use chrono::{DateTime, Utc};
 use ng_gateway_sdk::{
     admission::ByteBudget,
@@ -11,15 +13,19 @@ use ng_gateway_sdk::{
 };
 
 use ng_proto_iec61850::{
-    asn1::{retention::Pool, DecodeBudget, Limits as DecodeLimits},
+    asn1::{
+        retention::{Budget, Pool},
+        DecodeBudget, Limits as DecodeLimits,
+    },
     goose::{
         source::{Ignored, Status},
+        supervision::Supervisor,
         wire::{Envelope, EthernetHeader, Header, Limits as WireLimits},
     },
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fmt::{self, Write},
+    fmt::{Display, Result as FmtResult, Write},
     mem::size_of,
     sync::Arc,
     time::{Duration, Instant},
@@ -30,7 +36,7 @@ pub struct Input {
     /// Stable digest-bound binding ID, distinct across raw flag domains.
     pub id: Arc<str>,
     /// Complete ordered types and registered read point fields.
-    pub model: receiver::Model,
+    pub model: Model,
 }
 
 /// Host-owned capabilities captured once before a physical capture attempt starts.
@@ -113,7 +119,7 @@ pub struct Inspection<'a> {
 /// Keep diagnostic strings bounded even if an injected boundary formats a large error.
 struct Summary(String);
 impl Write for Summary {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
+    fn write_str(&mut self, text: &str) -> FmtResult {
         let mut length = text.len().min(512usize.saturating_sub(self.0.len()));
         while !text.is_char_boundary(length) {
             length -= 1;
@@ -125,7 +131,7 @@ impl Write for Summary {
 
 struct Record {
     id: Arc<str>,
-    source: receiver::Source,
+    source: Source,
     point_count: usize,
     deadline: Option<Instant>,
     counters: Counters,
@@ -287,10 +293,8 @@ impl Sources {
                     "GOOSE source recovery confirmations are invalid",
                 ));
             }
-            ng_proto_iec61850::goose::supervision::Supervisor::new(input.model.policy.timing)
-                .map_err(protocol_error)?;
-            ng_proto_iec61850::asn1::retention::Budget::new(input.model.policy.retention)
-                .map_err(protocol_error)?;
+            Supervisor::new(input.model.policy.timing).map_err(protocol_error)?;
+            Budget::new(input.model.policy.retention).map_err(protocol_error)?;
             input.model.compile(channel_id, ethernet)?;
         }
         Ok(())
@@ -347,9 +351,9 @@ impl Sources {
                 return Err(config_error("GOOSE native/control-block/raw-flag identity is assigned to multiple source owners"));
             }
             let point_count = input.model.points.len();
-            let source = receiver::Source::new(
+            let source = Source::new(
                 input.model,
-                receiver::Context {
+                ReceiverContext {
                     channel_id: context.channel_id,
                     source_index: u32::try_from(index)
                         .map_err(|_| config_error("GOOSE source ordinal overflow"))?,
@@ -499,7 +503,7 @@ impl Sources {
         &mut self,
         bytes: &[u8],
         wire_len: usize,
-        reception: receiver::Reception,
+        reception: Reception,
     ) -> DriverResult<()> {
         self.advance_due(reception.processed_at, reception.processed_utc)?;
         let envelope = match Envelope::parse(bytes, wire_len, self.limits.wire.max_frame_bytes) {
@@ -537,16 +541,16 @@ impl Sources {
             .get_mut(index)
             .ok_or_else(|| config_error("GOOSE routing references an absent source"))?;
         match record.source.receive(frame, reception) {
-            Ok(receiver::Outcome::Delivered(_)) => {
+            Ok(Outcome::Delivered(_)) => {
                 record.counters.delivered = record.counters.delivered.saturating_add(1);
                 record.failure.0.clear();
                 record.rejection = None;
             }
-            Ok(receiver::Outcome::Probing { .. }) => {
+            Ok(Outcome::Probing { .. }) => {
                 record.counters.probing = record.counters.probing.saturating_add(1);
                 record.rejection = None;
             }
-            Ok(receiver::Outcome::Ignored(reason)) => {
+            Ok(Outcome::Ignored(reason)) => {
                 record.counters.ignored = record.counters.ignored.saturating_add(1);
                 record.rejection = Some(reason);
             }
@@ -586,7 +590,7 @@ impl Sources {
 }
 
 /// Translate only at the actual driver/protocol/host boundary.
-fn protocol_error(error: impl fmt::Display) -> DriverError {
+fn protocol_error(error: impl Display) -> DriverError {
     DriverError::SessionError(error.to_string())
 }
 

@@ -2,14 +2,14 @@
 
 use crate::types::{Dl645Parameter, Dl645Point};
 use bytes::Bytes;
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::value::{binary::BinaryValue, data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{codec::ValueCodec, RuntimeParameter, RuntimePoint},
     transform::Transform,
 };
 use ng_proto_dlt645::bcd::Number;
-use std::{alloc::Layout, mem, sync::Arc};
+use std::{alloc::Layout, mem, str as std_str, sync::Arc};
 
 /// Typed native-value projection without duplicate DI parsing or implicit numeric quantization.
 pub struct Dl645ValueCodec;
@@ -49,13 +49,11 @@ impl Dl645ValueCodec {
                     .iter()
                     .rposition(|byte| *byte != 0)
                     .map_or(0, |index| index + 1);
-                let text = std::str::from_utf8(&payload[..length])
+                let text = std_str::from_utf8(&payload[..length])
                     .map_err(|_| invalid("String requires valid UTF-8"))?;
                 NGValue::String(Arc::from(text))
             }
-            DataType::Binary => {
-                NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(payload))
-            }
+            DataType::Binary => NGValue::Binary(BinaryValue::from(payload)),
             DataType::Timestamp => {
                 return Err(invalid("Timestamp has no admitted native calendar mapping"))
             }

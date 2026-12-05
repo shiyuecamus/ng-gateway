@@ -14,9 +14,10 @@ use crate::metrics::{
     queue::{DropReason, QueueObserverInner},
     NGMetricsHub,
 };
+use mpsc::{Receiver, Sender};
 use ng_gateway_domain::error::NGResult;
 use std::{
-    fmt,
+    fmt::{Debug, Formatter, Result as FmtResult},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
@@ -105,12 +106,12 @@ impl QueueObserver {
 /// Sender wrapper that instruments enqueue-side behavior.
 #[derive(Clone)]
 pub struct InstrumentedSender<T> {
-    inner: mpsc::Sender<T>,
+    inner: Sender<T>,
     observer: Arc<QueueObserverInner>,
 }
 
-impl<T> fmt::Debug for InstrumentedSender<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<T> Debug for InstrumentedSender<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("InstrumentedSender")
             .field("queue", &self.observer.queue_name)
             .field("capacity", &self.capacity())
@@ -226,12 +227,12 @@ impl<T> InstrumentedSender<T> {
 
 /// Receiver wrapper that instruments dequeue-side behavior.
 pub struct InstrumentedReceiver<T> {
-    inner: mpsc::Receiver<T>,
+    inner: Receiver<T>,
     observer: Arc<QueueObserverInner>,
 }
 
-impl<T> fmt::Debug for InstrumentedReceiver<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<T> Debug for InstrumentedReceiver<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("InstrumentedReceiver")
             .field("queue", &self.observer.queue_name)
             .field("capacity", &self.observer.metrics.capacity.get().max(0))
@@ -241,6 +242,11 @@ impl<T> fmt::Debug for InstrumentedReceiver<T> {
 }
 
 impl<T> InstrumentedReceiver<T> {
+    /// Refuse future sends while retaining previously accepted items for a complete drain.
+    pub fn close(&mut self) {
+        self.inner.close();
+    }
+
     /// Receive the next value from the channel.
     ///
     /// When an item is received, the queue depth is decremented.

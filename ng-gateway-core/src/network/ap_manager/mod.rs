@@ -3,6 +3,7 @@
 //! Method acknowledgement is not completion. The same bounded receiver, original deadline,
 //! accepted cleanup grace and persistent intent survive partial failure and caller cancellation.
 
+use zbus::Connection;
 mod bus;
 mod journal;
 #[cfg(all(test, target_os = "linux"))]
@@ -24,7 +25,7 @@ use ng_gateway_domain::{
     web::input::RequestInput,
 };
 use std::{
-    io,
+    io::ErrorKind as StdErrorKind,
     num::{NonZeroI32, NonZeroU32},
 };
 
@@ -77,7 +78,7 @@ impl<'a> ApServiceManager<'a> {
     /// Prepare all original-domain receiving/error/path capacity before a possible native send.
     pub fn receive(
         context: &'a RequestInput<()>,
-        connection: &'a zbus::Connection,
+        connection: &'a Connection,
         settings: &NetworkServiceSettings,
     ) -> NGResult<Self> {
         settings.validate()?;
@@ -162,7 +163,7 @@ impl<'a> ApServiceManager<'a> {
                 None,
                 action,
                 Phase::Intent,
-                if error.kind() == io::ErrorKind::AlreadyExists {
+                if error.kind() == StdErrorKind::AlreadyExists {
                     Reason::Pending
                 } else {
                     Reason::Native(error.kind())

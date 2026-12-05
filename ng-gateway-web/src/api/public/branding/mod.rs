@@ -12,11 +12,16 @@
 //! - GET `/favicon.ico` (compat alias)
 
 use crate::{
-    response::{error::WebError, WebResult},
+    ingress,
+    response::{
+        error::{self, WebError},
+        WebResult,
+    },
     BrandingReads,
 };
 use actix_web::{
     http::header::{self, HeaderValue},
+    middleware::{self, Compress},
     web, HttpRequest, HttpResponse,
 };
 use bytes::Bytes;
@@ -26,54 +31,47 @@ use ng_gateway_domain::{
     ports::branding::{BrandingAssetKind, BrandingAssetView, BrandingMetadataView},
 };
 use ng_gateway_runtime::admission::output::{Buffer, Output};
-use std::io::{self, Write};
+use std::io::{Result as StdResult, Write};
+use web::{Data, ServiceConfig};
 
 /// Default URLs returned by `/branding.json`.
 const BRANDING_LOGO_URL: &str = "/branding/logo";
 const BRANDING_FAVICON_URL: &str = "/branding/favicon.ico";
 
 /// Configure public branding routes.
-pub fn configure_public_branding_routes(cfg: &mut web::ServiceConfig) {
+pub fn configure_public_branding_routes(cfg: &mut ServiceConfig) {
     cfg.service(
         web::resource("/branding.json")
-            .wrap(actix_web::middleware::from_fn(crate::ingress::bind_output))
-            .wrap(actix_web::middleware::Compress::default())
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::bind_output))
+            .wrap(Compress::default())
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(web::get().to(get_branding_json)),
     )
     .service(
         web::resource(BRANDING_LOGO_URL)
-            .wrap(actix_web::middleware::from_fn(crate::ingress::bind_output))
-            .wrap(actix_web::middleware::Compress::default())
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::bind_output))
+            .wrap(Compress::default())
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(web::get().to(get_branding_logo)),
     )
     .service(
         web::resource(BRANDING_FAVICON_URL)
-            .wrap(actix_web::middleware::from_fn(crate::ingress::bind_output))
-            .wrap(actix_web::middleware::Compress::default())
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::bind_output))
+            .wrap(Compress::default())
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(web::get().to(get_branding_favicon)),
     )
     // The browser favicon endpoint is explicitly used by current index.html.
     .service(
         web::resource("/favicon.ico")
-            .wrap(actix_web::middleware::from_fn(crate::ingress::bind_output))
-            .wrap(actix_web::middleware::Compress::default())
-            .wrap(actix_web::middleware::from_fn(
-                crate::ingress::capture_arrival,
-            ))
+            .wrap(middleware::from_fn(ingress::bind_output))
+            .wrap(Compress::default())
+            .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(web::get().to(get_branding_favicon)),
     );
 }
 
-async fn get_branding_json(branding: web::Data<BrandingReads>) -> WebResult<HttpResponse> {
+async fn get_branding_json(branding: Data<BrandingReads>) -> WebResult<HttpResponse> {
     let mut result = None;
     branding
         .repository()?
@@ -90,7 +88,7 @@ fn metadata_response(view: BrandingMetadataView<'_>) -> WebResult<HttpResponse> 
         updated_at: view.updated_at,
     };
     let owner = Output::current()?;
-    crate::response::error::json_response(
+    error::json_response(
         owner,
         HttpResponse::Ok().insert_header((header::CACHE_CONTROL, "no-cache")),
         &body,
@@ -100,7 +98,7 @@ fn metadata_response(view: BrandingMetadataView<'_>) -> WebResult<HttpResponse> 
 
 async fn get_branding_logo(
     req: HttpRequest,
-    branding: web::Data<BrandingReads>,
+    branding: Data<BrandingReads>,
 ) -> WebResult<HttpResponse> {
     serve_asset(
         &req,
@@ -113,7 +111,7 @@ async fn get_branding_logo(
 
 async fn get_branding_favicon(
     req: HttpRequest,
-    branding: web::Data<BrandingReads>,
+    branding: Data<BrandingReads>,
 ) -> WebResult<HttpResponse> {
     serve_asset(&req, &branding, BrandingAssetKind::Favicon, "no-cache").await
 }
@@ -156,7 +154,7 @@ fn asset_response(
             .insert_header((header::ETAG, etag))
             .finish());
     }
-    let response = (|| -> io::Result<HttpResponse> {
+    let response = (|| -> StdResult<HttpResponse> {
         let owner = Output::current()?;
         owner.check_output()?;
         let bytes = if data.is_empty() {
@@ -175,7 +173,7 @@ fn asset_response(
         response.head_mut().output_owner = Some(owner);
         Ok(response)
     })();
-    Ok(response.unwrap_or_else(crate::response::error::output_failure))
+    Ok(response.unwrap_or_else(error::output_failure))
 }
 
 fn build_weak_etag(updated_at: Option<DateTime<Utc>>, len: usize) -> HeaderValue {

@@ -1,8 +1,19 @@
 //! Bounded, immutable IEC 61850 NSD evidence, independent of publication editions.
 //! Definitions preserve presence/array/service facts; parsing never grants runtime authority.
 
-use crate::xml;
-use std::{fmt, mem::size_of};
+use crate::{
+    nsd::schema::Format,
+    xml::{
+        Attribute, Dialect, Document as XmlDocument, Error as XmlError, Limits as XmlLimits,
+        Node as XmlNode,
+    },
+};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    iter,
+    mem::size_of,
+    ptr,
+};
 
 pub mod cdc;
 mod facets;
@@ -157,22 +168,22 @@ pub enum Error {
     NamespacePurpose { offset: usize },
 }
 
-impl From<xml::Error> for Error {
+impl From<XmlError> for Error {
     /// Adapt XML failures at the actual NSD boundary; SCL errors never enter this model.
-    fn from(value: xml::Error) -> Self {
+    fn from(value: XmlError) -> Self {
         match value {
-            xml::Error::LimitExceeded { resource, limit } => Self::Capacity { resource, limit },
-            xml::Error::AllocationFailed => Self::Capacity {
+            XmlError::LimitExceeded { resource, limit } => Self::Capacity { resource, limit },
+            XmlError::AllocationFailed => Self::Capacity {
                 resource: "allocation",
                 limit: 0,
             },
-            xml::Error::Unsupported { offset, feature } => Self::Unsupported { offset, feature },
-            xml::Error::Duplicate { offset, .. } => Self::Duplicate { offset },
-            xml::Error::Xml { offset, reason } | xml::Error::Invalid { offset, reason } => {
+            XmlError::Unsupported { offset, feature } => Self::Unsupported { offset, feature },
+            XmlError::Duplicate { offset, .. } => Self::Duplicate { offset },
+            XmlError::Xml { offset, reason } | XmlError::Invalid { offset, reason } => {
                 Self::Invalid { offset, reason }
             }
-            xml::Error::Cancelled => Self::Cancelled,
-            xml::Error::InvalidLimits(reason) => Self::Invalid { offset: 0, reason },
+            XmlError::Cancelled => Self::Cancelled,
+            XmlError::InvalidLimits(reason) => Self::Invalid { offset: 0, reason },
         }
     }
 }
@@ -225,9 +236,9 @@ pub enum NamespaceType {
     Private,
 }
 
-impl fmt::Display for NamespaceType {
+impl Display for NamespaceType {
     /// Emit the exact schema token without inferring a namespace's purpose.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(match self {
             Self::Basic => "basic",
             Self::Domain => "domain",
@@ -353,9 +364,9 @@ pub enum PublicationStage {
     Pas,
 }
 
-impl fmt::Display for PublicationStage {
+impl Display for PublicationStage {
     /// Emit the exact original schema token at its semantic owner.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(match self {
             Self::Wd => "WD",
             Self::DraftDc => "draftDC",
@@ -391,8 +402,8 @@ impl fmt::Display for PublicationStage {
 
 impl PublicationStage {
     /// Each grammar admits only its own original publication-stage enumeration.
-    pub const fn permitted_in(self, format: schema::Format) -> bool {
-        matches!(format, schema::Format::V2017B6)
+    pub const fn permitted_in(self, format: Format) -> bool {
+        matches!(format, Format::V2017B6)
             || matches!(
                 self,
                 Self::Wd
@@ -603,7 +614,7 @@ struct Node {
     /// Original byte offset for concrete conflict diagnostics.
     offset: usize,
     /// Complete schema-normalized unqualified facts; defaults are not inserted here.
-    attributes: Vec<xml::Attribute>,
+    attributes: Vec<Attribute>,
     /// Original complete notice/license content.
     text: String,
     /// Original first child index in this same immutable arena.
@@ -636,7 +647,7 @@ impl Node {
 /// Complete namespace evidence keeps original definitions, conditions and service scopes.
 pub struct Document {
     /// Exact schema grammar selected by complete original root coordinates.
-    format: schema::Format,
+    format: Format,
     /// One role-specific original identity; applicability never has a namespace.
     identity: Identity,
     /// Complete compact logical reservation, including arena/index/metadata ownership.
@@ -659,7 +670,7 @@ pub struct Definition<'a> {
 impl<'a> Definition<'a> {
     /// Exact immutable arena ownership is stronger than equal namespace coordinates.
     pub(crate) fn owned_by(&self, document: &Document) -> bool {
-        std::ptr::eq(self.document, document)
+        ptr::eq(self.document, document)
     }
 
     /// Borrow the exact identity owner without promoting an applicability file.
@@ -692,7 +703,7 @@ impl<'a> Definition<'a> {
     }
     /// Iterate actual direct children in their original order.
     pub fn children(&self) -> impl Iterator<Item = Definition<'a>> {
-        std::iter::successors(self.document.nodes[self.index].first_child, |index| {
+        iter::successors(self.document.nodes[self.index].first_child, |index| {
             self.document.nodes[*index].next_sibling
         })
         .map(|index| Definition {
@@ -704,7 +715,7 @@ impl<'a> Definition<'a> {
 
 impl Document {
     /// Borrow the grammar identity without conflating it with component coordinates.
-    pub fn format(&self) -> schema::Format {
+    pub fn format(&self) -> Format {
         self.format
     }
     /// Borrow immutable role-specific identity and dependency facts.
@@ -735,14 +746,14 @@ impl Document {
             });
         }
         let mut denied = None;
-        let xml = xml::Document::parse(
+        let xml = XmlDocument::parse(
             input,
-            xml::Dialect {
+            Dialect {
                 namespace: XML_NAMESPACE,
                 root: role.root(),
                 normalized_strings: &[],
             },
-            xml::Limits {
+            XmlLimits {
                 max_input_bytes: limits.max_input_bytes,
                 max_events: limits.max_work,
                 max_work: limits.max_work,
@@ -757,7 +768,7 @@ impl Document {
             &mut || {
                 checkpoint().map_err(|error| {
                     denied = Some(error);
-                    xml::Error::Cancelled
+                    XmlError::Cancelled
                 })
             },
         )
@@ -772,14 +783,12 @@ impl Document {
                 resource: "XML/model construction",
                 limit: limits.max_bytes,
             })?
-            .checked_add(
-                raw.capacity()
-                    .checked_mul(size_of::<xml::Node<'_>>())
-                    .ok_or(Error::Capacity {
-                        resource: "XML arena",
-                        limit: limits.max_bytes,
-                    })?,
-            )
+            .checked_add(raw.capacity().checked_mul(size_of::<XmlNode<'_>>()).ok_or(
+                Error::Capacity {
+                    resource: "XML arena",
+                    limit: limits.max_bytes,
+                },
+            )?)
             .ok_or(Error::Capacity {
                 resource: "model bytes",
                 limit: limits.max_bytes,
@@ -788,7 +797,7 @@ impl Document {
             checkpoint()?;
             charge(
                 &mut charged,
-                node.attributes.capacity() * size_of::<xml::Attribute>() + node.text.capacity(),
+                node.attributes.capacity() * size_of::<Attribute>() + node.text.capacity(),
                 limits.max_bytes,
             )?;
             for attribute in &node.attributes {
@@ -845,7 +854,7 @@ impl Document {
                 reference: None,
             });
         }
-        let format = schema::Format::try_from(&nodes[0])?;
+        let format = Format::try_from(&nodes[0])?;
         for node in &mut nodes {
             spend(
                 &mut initial_work,
@@ -880,12 +889,10 @@ impl Document {
                     let component = ComponentIdentity::try_from(&nodes[0])?;
                     if role == Role::Data {
                         let purpose = match format {
-                            schema::Format::V2016 => None,
-                            schema::Format::V2017B5 | schema::Format::V2017B6 => {
-                                Some(NamespaceType::try_from(
-                                    nodes[0].attribute("namespaceType").unwrap_or("basic"),
-                                )?)
-                            }
+                            Format::V2016 => None,
+                            Format::V2017B5 | Format::V2017B6 => Some(NamespaceType::try_from(
+                                nodes[0].attribute("namespaceType").unwrap_or("basic"),
+                            )?),
                         };
                         Identity::Data(DataNamespace {
                             component,
@@ -986,8 +993,7 @@ impl Document {
             )?;
             node.validate(self.format)?;
             children.clear();
-            for child in
-                std::iter::successors(node.first_child, |child| self.nodes[*child].next_sibling)
+            for child in iter::successors(node.first_child, |child| self.nodes[*child].next_sibling)
             {
                 spend(&mut work, 1, limits.max_work, checkpoint)?;
                 if !allows(node.kind, self.nodes[child].kind) {
@@ -1202,7 +1208,7 @@ fn spend(
 }
 
 /// Select only a complete supported schema identity, independently of model coordinates.
-impl TryFrom<&Node> for schema::Format {
+impl TryFrom<&Node> for Format {
     type Error = Error;
 
     /// Only complete, published schema tuples select a grammar; URI alone is insufficient.
@@ -1305,10 +1311,10 @@ impl TryFrom<&Node> for ComponentIdentity {
     }
 }
 
-impl TryFrom<(&Node, schema::Format)> for Reference {
+impl TryFrom<(&Node, Format)> for Reference {
     type Error = Error;
     /// Reference defaults belong to their declared grammar/role, never another root.
-    fn try_from((node, format): (&Node, schema::Format)) -> Result<Self, Error> {
+    fn try_from((node, format): (&Node, Format)) -> Result<Self, Error> {
         let namespace = NamespaceIdentity::try_from(node)?;
         let release = node
             .attribute("release")
@@ -1330,7 +1336,7 @@ impl TryFrom<(&Node, schema::Format)> for Reference {
         // The original 2016 ServiceNsUsage is a component reference. Later
         // grammars intentionally identify only its namespace; AppliesTo keeps
         // its explicit optional component constraints and cannot inherit them.
-        let component_default = node.kind == Kind::ServiceUsage && format == schema::Format::V2016;
+        let component_default = node.kind == Kind::ServiceUsage && format == Format::V2016;
         Ok(Self {
             namespace,
             release: release.or(component_default.then_some(1)),
@@ -1343,7 +1349,7 @@ impl TryFrom<(&Node, schema::Format)> for Reference {
 /// Stable definition identity includes CDC variants, never enum ordinals or FC heuristics.
 fn key(
     node: &Node,
-    format: schema::Format,
+    format: Format,
 ) -> (
     Kind,
     &str,
@@ -1372,7 +1378,7 @@ fn key(
             .or_else(|| node.attribute("id"))
             .or_else(|| node.attribute("cb"))
             .unwrap_or(""),
-        if node.kind == Kind::Literal && format != schema::Format::V2016 {
+        if node.kind == Kind::Literal && format != Format::V2016 {
             if node.truth("deprecated") {
                 "deprecated"
             } else {
@@ -1467,13 +1473,13 @@ fn allows(parent: Kind, child: Kind) -> bool {
 
 /// Validate original coordinate/type/presence facts without granting runtime permission.
 impl Node {
-    fn validate(&self, format: schema::Format) -> Result<(), Error> {
+    fn validate(&self, format: Format) -> Result<(), Error> {
         let node = self;
-        if node.kind == Kind::ServiceTypeRealization && format != schema::Format::V2016 {
+        if node.kind == Kind::ServiceTypeRealization && format != Format::V2016 {
             node.required("realize")?;
         }
         if node.kind == Kind::ServiceUsage
-            && format != schema::Format::V2016
+            && format != Format::V2016
             && (node.attribute("release").is_some() || node.attribute("publicationStage").is_some())
         {
             return Err(Error::Invalid {
@@ -1489,7 +1495,7 @@ impl Node {
                 });
             }
         }
-        if format == schema::Format::V2016
+        if format == Format::V2016
             && [
                 "namespaceType",
                 "dependencyType",
@@ -1612,8 +1618,7 @@ impl Node {
         for attribute in ["typeKind", "underlyingTypeKind"] {
             if let Some(value) = node.attribute(attribute) {
                 if !(matches!(value, "BASIC" | "ENUMERATED" | "CONSTRUCTED")
-                    || matches!(format, schema::Format::V2017B5 | schema::Format::V2017B6)
-                        && value == "SCSM"
+                    || matches!(format, Format::V2017B5 | Format::V2017B6) && value == "SCSM"
                     || attribute == "typeKind" && value == "undefined")
                 {
                     return Err(Error::Invalid {

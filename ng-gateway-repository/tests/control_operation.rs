@@ -1,5 +1,6 @@
 //! Real SQLite persistence, concurrency, crash recovery and immutable audit tests.
 
+use serde::de::value::Error as ValueError;
 #[path = "control_operation/physical_authority.rs"]
 mod physical_authority;
 
@@ -27,9 +28,12 @@ use self::registration_database::{
 };
 
 use chrono::{Duration, Utc};
-use ng_gateway_domain::domain::control::{
-    ControlCancellation, ControlOperation, ControlReconciliation, ControlRegistration,
-    ControlRouteProposal, ControlTransition,
+use ng_gateway_domain::{
+    authentication::{ControlRegistrationSession, DispatchAuthorization},
+    domain::control::{
+        ControlCancellation, ControlOperation, ControlReconciliation, ControlRegistration,
+        ControlRouteProposal, ControlTransition,
+    },
 };
 use ng_gateway_models::control::{
     binding::{ControlFootprint, PhysicalAuthorityId},
@@ -45,21 +49,14 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use ng_gateway_sdk::control::ControlOutcome;
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::sqlite::{self, InstalledSqlite};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
+    sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, RuntimeErr, Statement,
+    TransactionTrait,
 };
 use serde_json::{json, Value};
-use std::{error::Error, path::Path};
+use std::error::Error;
 use uuid::Uuid;
-
-/// A second installed SQLite pool on the exact same file keeps writer races real.
-async fn second_installation(path: &Path) -> Result<SqliteRepository, Box<dyn Error>> {
-    let (installation, db) = InstalledSqlite::open_at_with_pool(path).await?;
-    execute(&db, "PRAGMA foreign_keys=ON").await?;
-    execute(&db, "PRAGMA busy_timeout=5000").await?;
-    Ok(installation)
-}
 
 /// Independently observe the revision before testing the control writer's checks.
 async fn observed_policy_revision(db: &DatabaseConnection) -> Result<i64, DbErr> {
@@ -104,12 +101,12 @@ async fn observed_operation(
             state: row
                 .try_get::<String>("", "state")?
                 .parse()
-                .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+                .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
             phase: row
                 .try_get::<Option<String>>("", "phase")?
                 .map(|text| text.parse())
                 .transpose()
-                .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+                .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
             phase_mask: u8::try_from(row.try_get::<i32>("", "phase_mask")?)
                 .map_err(|_| ControlError::InvalidInput("invalid stored phase mask".into()))?,
             event_count: u64::try_from(row.try_get::<i64>("", "event_count")?).map_err(|_| {
@@ -153,16 +150,16 @@ async fn observed_events(
                 .try_get::<Option<String>>("", "previous_state")?
                 .map(|text| text.parse())
                 .transpose()
-                .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+                .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
             state: row
                 .try_get::<String>("", "state")?
                 .parse()
-                .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+                .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
             phase: row
                 .try_get::<Option<String>>("", "phase")?
                 .map(|text| text.parse())
                 .transpose()
-                .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+                .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
             actor: row.try_get("", "actor")?,
             evidence: row
                 .try_get::<Option<String>>("", "evidence")?
@@ -178,10 +175,9 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = database().await?;
     let receiving = fixture.receiving.clone();
-    let directory = fixture.directory();
     let db = fixture.connection();
     let store = fixture.installed.control_operations();
-    let other = second_installation(&directory.path().join("control.db")).await?;
+    let other = &fixture.installed;
     let other_store = other.control_operations();
     let first = request("same-key", "object:7");
     let mut retry = first.clone();
@@ -194,8 +190,16 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
     retry.target_snapshot = json!({"newRuntime":true});
     let capacity = limits();
     let (one, two) = tokio::join!(
-        store.register(&first, &capacity, &receiving),
-        other_store.register(&retry, &capacity, &receiving)
+        store.register(
+            sqlite::control_registration(&first, &receiving)?,
+            &capacity,
+            &receiving
+        ),
+        other_store.register(
+            sqlite::control_registration(&retry, &receiving)?,
+            &capacity,
+            &receiving
+        )
     );
     let (one, two) = (one?, two?);
     assert!(matches!(
@@ -225,13 +229,25 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
     let mut conflict = first;
     conflict.client_request = json!({"pointId":7,"value":false});
     assert!(matches!(
-        store.register(&conflict, &capacity, &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&conflict, &receiving)?,
+                &capacity,
+                &receiving
+            )
+            .await,
         Err(ControlError::IdempotencyConflict)
     ));
     let mut collision = request("different-key", "object:8");
     collision.operation_id = one.operation_id;
     assert!(matches!(
-        store.register(&collision, &capacity, &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&collision, &receiving)?,
+                &capacity,
+                &receiving
+            )
+            .await,
         Err(ControlError::OperationIdConflict(_))
     ));
     Ok(())
@@ -246,7 +262,11 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
     let store = fixture.installed.control_operations();
     let operation = operation(
         store
-            .register(&request("sbo", "object:7"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("sbo", "object:7"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let id = operation.operation_id;
@@ -404,19 +424,31 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
     let store = fixture.installed.control_operations();
     let registered = operation(
         store
-            .register(&request("registered", "object:1"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("registered", "object:1"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let mut expired_request = request("expired", "object:2");
     expired_request.deadline = Utc::now() + Duration::seconds(1);
     let expired = operation(
         store
-            .register(&expired_request, &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&expired_request, &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let selected = operation(
         store
-            .register(&request("selected", "object:3"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("selected", "object:3"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     store
@@ -440,7 +472,11 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         .await?;
     let dispatching = operation(
         store
-            .register(&request("dispatching", "object:4"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("dispatching", "object:4"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     store
@@ -455,7 +491,11 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         .await?;
     let awaiting = operation(
         store
-            .register(&request("awaiting", "object:5"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("awaiting", "object:5"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     store
@@ -478,6 +518,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
         )
         .await?;
     db.close().await?;
+    fixture.installed.close().await?;
     let (installed, db) =
         InstalledSqlite::open_at_with_pool(&directory.path().join("control.db")).await?;
     let store = installed.control_operations();
@@ -548,29 +589,41 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
     let store = fixture.installed.control_operations();
     let registered = operation(
         store
-            .register(&request("readonly", "object:7"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("readonly", "object:7"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
-    execute(&db, "PRAGMA query_only=ON").await?;
-    assert!(matches!(
-        store
-            .record_dispatch(
-                registered.operation_id,
-                State::Registered,
-                None,
-                Phase::Operate,
-                None,
-                &receiving
-            )
-            .await,
-        Err(ControlError::Database(_))
-    ));
-    assert!(matches!(
-        store
-            .register(&request("new-readonly", "object:8"), &limits(), &receiving)
-            .await,
-        Err(ControlError::Database(_))
-    ));
+    execute(&fixture.writer_for_faults, "PRAGMA query_only=ON").await?;
+    let readonly_dispatch = store
+        .record_dispatch(
+            registered.operation_id,
+            State::Registered,
+            None,
+            Phase::Operate,
+            None,
+            &receiving,
+        )
+        .await
+        .expect_err("the read-only writer must not issue a dispatch grant");
+    assert_eq!(
+        sqlite_control_result_code(&readonly_dispatch).map(|code| code & 255),
+        Some(8)
+    );
+    let readonly_registration = store
+        .register(
+            sqlite::control_registration(&request("new-readonly", "object:8"), &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await
+        .expect_err("the read-only writer must not create a control operation");
+    assert_eq!(
+        sqlite_control_result_code(&readonly_registration).map(|code| code & 255),
+        Some(8)
+    );
     assert_eq!(
         observed_operation(&db, registered.operation_id)
             .await?
@@ -578,7 +631,7 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             .state,
         State::Registered
     );
-    execute(&db, "PRAGMA query_only=OFF").await?;
+    execute(&fixture.writer_for_faults, "PRAGMA query_only=OFF").await?;
     store
         .record_dispatch(
             registered.operation_id,
@@ -589,8 +642,16 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             &receiving,
         )
         .await?;
+    let witness_sql = "SELECT receipt FROM gateway_writer_witness WHERE singleton=1";
+    let witness: Vec<u8> = sqlx::query_scalar(witness_sql)
+        .fetch_one(db.get_sqlite_connection_pool())
+        .await?;
     let pages = number(&db, "PRAGMA page_count", "page_count").await?;
-    execute(&db, &format!("PRAGMA max_page_count={pages}")).await?;
+    execute(
+        &fixture.writer_for_faults,
+        &format!("PRAGMA max_page_count={pages}"),
+    )
+    .await?;
     let result = store
         .record_transition(
             registered.operation_id,
@@ -604,10 +665,16 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             &receiving,
         )
         .await;
-    assert!(
-        matches!(result,Err(ControlError::Database(ref error)) if error.to_string().contains("full")),
-        "expected real SQLite SQLITE_FULL, got {result:?}"
+    let error = result.expect_err("the physical writer must report SQLITE_FULL");
+    assert_eq!(
+        sqlite_control_result_code(&error),
+        Some(13),
+        "expected SQLITE_FULL: {error:?}"
     );
+    let retained_witness: Vec<u8> = sqlx::query_scalar(witness_sql)
+        .fetch_one(db.get_sqlite_connection_pool())
+        .await?;
+    assert_eq!(retained_witness, witness);
     assert_eq!(
         observed_operation(&db, registered.operation_id)
             .await?
@@ -620,7 +687,41 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
         2
     );
     assert!(channel_occupied(&db, 1).await?);
+    let path = fixture.directory().path().join("control.db");
+    db.close().await?;
+    fixture.close().await?;
+    let (restarted, db) = InstalledSqlite::open_at_with_pool(&path).await?;
+    let durable_witness: Vec<u8> = sqlx::query_scalar(witness_sql)
+        .fetch_one(db.get_sqlite_connection_pool())
+        .await?;
+    assert_eq!(durable_witness, witness);
+    let recovery = restarted
+        .control_recovery()
+        .recover_after_restart(Utc::now(), &receiving)
+        .await?;
+    assert_eq!(recovery.indeterminate, 1);
+    let retained = observed_operation(&db, registered.operation_id)
+        .await?
+        .ok_or("recovered operation is missing")?;
+    assert_eq!(
+        (retained.state, retained.phase, retained.event_count),
+        (State::Indeterminate, Some(Phase::Operate), 3)
+    );
+    assert!(channel_occupied(&db, 1).await?);
+    db.close().await?;
+    restarted.close().await?;
     Ok(())
+}
+
+/// The transparent repository variant retains the concrete SQLite result.
+fn sqlite_control_result_code(error: &ControlError) -> Option<i32> {
+    let ControlError::Database(
+        DbErr::Exec(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error)),
+    ) = error
+    else {
+        return None;
+    };
+    error.as_database_error()?.code()?.parse().ok()
 }
 
 #[tokio::test]
@@ -636,7 +737,11 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
     normal_request.binding.requires_termination = false;
     let registered = operation(
         store
-            .register(&normal_request, &capacity, &receiving)
+            .register(
+                sqlite::control_registration(&normal_request, &receiving)?,
+                &capacity,
+                &receiving,
+            )
             .await?,
     );
     let used = number(
@@ -650,7 +755,11 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
     capacity.max_binding_bytes = 1024;
     assert!(matches!(
         store
-            .register(&request("over-capacity", "object:8"), &capacity, &receiving)
+            .register(
+                sqlite::control_registration(&request("over-capacity", "object:8"), &receiving)?,
+                &capacity,
+                &receiving
+            )
             .await,
         Err(ControlError::CapacityExhausted)
     ));
@@ -694,13 +803,21 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
     capacity.max_operations = 1;
     assert!(matches!(
         store
-            .register(&request("count-full", "object:8"), &capacity, &receiving)
+            .register(
+                sqlite::control_registration(&request("count-full", "object:8"), &receiving)?,
+                &capacity,
+                &receiving
+            )
             .await,
         Err(ControlError::CapacityExhausted)
     ));
     assert!(matches!(
         store
-            .register(&request("reserved", "object:7"), &capacity, &receiving)
+            .register(
+                sqlite::control_registration(&request("reserved", "object:7"), &receiving)?,
+                &capacity,
+                &receiving
+            )
             .await?,
         RegistrationOutcome::Existing(_)
     ));
@@ -716,7 +833,11 @@ async fn audit_and_identity_cannot_be_erased_or_mutated_outside_append_transitio
     let store = fixture.installed.control_operations();
     let registered = operation(
         store
-            .register(&request("immutable", "object:7"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("immutable", "object:7"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     for sql in [
@@ -733,6 +854,7 @@ async fn audit_and_identity_cannot_be_erased_or_mutated_outside_append_transitio
             "accepted audit mutation: {sql}"
         );
     }
+    fixture.installed.close().await?;
     InstalledSqlite::initialize_at(&fixture.directory().path().join("control.db")).await?;
     assert_eq!(
         observed_events(&db, registered.operation_id).await?.len(),
@@ -759,11 +881,28 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
     let store = fixture.installed.control_operations();
     let mut first = request("canonical", "object:7");
     first.client_request = serde_json::from_str(r#"{"b":2,"a":{"y":1,"x":0}}"#)?;
-    let registered = operation(store.register(&first, &limits(), &receiving).await?);
+    let registered = operation(
+        store
+            .register(
+                sqlite::control_registration(&first, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     first.operation_id = Uuid::new_v4();
     first.client_request = serde_json::from_str(r#"{"a":{"x":0,"y":1},"b":2}"#)?;
     assert_eq!(
-        operation(store.register(&first, &limits(), &receiving).await?).operation_id,
+        operation(
+            store
+                .register(
+                    sqlite::control_registration(&first, &receiving)?,
+                    &limits(),
+                    &receiving
+                )
+                .await?
+        )
+        .operation_id,
         registered.operation_id
     );
     let mut capacity = limits();
@@ -775,19 +914,37 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
     oversized.client_request = json!({"v":"x".repeat(600)});
     oversized.target_snapshot = json!({"v":"y".repeat(600)});
     assert!(matches!(
-        store.register(&oversized, &capacity, &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&oversized, &receiving)?,
+                &capacity,
+                &receiving
+            )
+            .await,
         Err(ControlError::InvalidInput(_))
     ));
     let mut deep = request("deep", "object:8");
     deep.client_request = json!({"a":{"b":{"c":true}}});
     assert!(matches!(
-        store.register(&deep, &capacity, &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&deep, &receiving)?,
+                &capacity,
+                &receiving
+            )
+            .await,
         Err(ControlError::InvalidInput(_))
     ));
     let mut wide = request("wide", "object:8");
     wide.client_request = json!({"a":vec![0;17]});
     assert!(matches!(
-        store.register(&wide, &capacity, &receiving).await,
+        store
+            .register(
+                sqlite::control_registration(&wide, &receiving)?,
+                &capacity,
+                &receiving
+            )
+            .await,
         Err(ControlError::InvalidInput(_))
     ));
     assert_eq!(
@@ -814,7 +971,11 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
     let store = fixture.installed.control_operations();
     let registered = operation(
         store
-            .register(&request("cancel", "object:7"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("cancel", "object:7"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let id = registered.operation_id;
@@ -903,7 +1064,10 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
     let operation = operation(
         store
             .register(
-                &request("late-cancel", "object:late-cancel"),
+                sqlite::control_registration(
+                    &request("late-cancel", "object:late-cancel"),
+                    &receiving,
+                )?,
                 &limits(),
                 &receiving,
             )
@@ -986,7 +1150,15 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
         let mut input = request(label, &format!("object:{label}"));
         input.binding.requires_termination = requires_termination;
         input.binding.requires_release = true;
-        let registered = operation(store.register(&input, &limits(), &receiving).await?);
+        let registered = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         let id = registered.operation_id;
         store
             .record_dispatch(id, State::Registered, None, select, None, &receiving)
@@ -1103,7 +1275,15 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
     let store = fixture.installed.control_operations();
     let mut input = request("late-release", "object:late-release");
     input.binding.requires_release = true;
-    let registered = operation(store.register(&input, &limits(), &receiving).await?);
+    let registered = operation(
+        store
+            .register(
+                sqlite::control_registration(&input, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     let id = registered.operation_id;
     store
         .record_dispatch(
@@ -1206,7 +1386,15 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
         let mut input = request(label, &format!("object:{label}"));
         input.binding.requires_termination = enhanced;
         input.binding.requires_release = true;
-        let registered = operation(store.register(&input, &limits(), &receiving).await?);
+        let registered = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         let id = registered.operation_id;
         store
             .record_dispatch(id, State::Registered, None, select, None, &receiving)
@@ -1346,11 +1534,19 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
     let store = fixture.installed.control_operations();
     let mut normal = request("normal", "object:normal");
     normal.binding.requires_termination = false;
-    let normal = operation(store.register(&normal, &limits(), &receiving).await?);
+    let normal = operation(
+        store
+            .register(
+                sqlite::control_registration(&normal, &receiving)?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
     let enhanced = operation(
         store
             .register(
-                &request("enhanced", "object:enhanced"),
+                sqlite::control_registration(&request("enhanced", "object:enhanced"), &receiving)?,
                 &limits(),
                 &receiving,
             )
@@ -1434,7 +1630,11 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
     let id = missing_channel.operation_id;
     assert!(matches!(
         store
-            .register(&missing_channel, &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&missing_channel, &receiving)?,
+                &limits(),
+                &receiving
+            )
             .await,
         Err(ControlError::RouteBindingUnverified(7))
     ));
@@ -1443,7 +1643,7 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
     insufficient_event.max_event_bytes = 16;
     assert!(store
         .register(
-            &request("insufficient-audit", "object:7"),
+            sqlite::control_registration(&request("insufficient-audit", "object:7"), &receiving)?,
             &insufficient_event,
             &receiving
         )
@@ -1497,7 +1697,15 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
             "object:7",
         );
         input.binding.requires_termination = false;
-        let operation = operation(store.register(&input, &limits(), &receiving).await?);
+        let operation = operation(
+            store
+                .register(
+                    sqlite::control_registration(&input, &receiving)?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
         store
             .record_dispatch(
                 operation.operation_id,
@@ -1545,7 +1753,11 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
     let store = fixture.installed.control_operations();
     let operation = operation(
         store
-            .register(&request("broken-driver", "object:7"), &limits(), &receiving)
+            .register(
+                sqlite::control_registration(&request("broken-driver", "object:7"), &receiving)?,
+                &limits(),
+                &receiving,
+            )
             .await?,
     );
     let id = operation.operation_id;
@@ -1597,6 +1809,7 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
             .await
             .is_err());
     }
+    fixture.installed.close().await?;
     let installed =
         InstalledSqlite::open_at(&fixture.directory().path().join("control.db")).await?;
     assert_eq!(
@@ -1607,8 +1820,8 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
             .indeterminate,
         0
     );
-    installed.close().await?;
-    store
+    installed
+        .control_operations()
         .reconcile_unresolved(
             id,
             ControlReconciliation::Operator {
@@ -1623,6 +1836,7 @@ async fn driver_contract_violation_before_a_grant_is_unknown_and_only_operator_r
     assert_eq!(events.len(), 3);
     assert_eq!(events[1].state, State::Indeterminate);
     assert!(events.iter().all(|event| event.phase.is_none()));
+    installed.close().await?;
     Ok(())
 }
 
@@ -1651,17 +1865,21 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
         ],
     ))
     .await?;
-    registration.session = Some(
-        ng_gateway_domain::authentication::ControlRegistrationSession {
-            session_id,
-            user_id: 42,
-            credential_generation: 1,
-        },
-    );
+    registration.session = Some(ControlRegistrationSession {
+        session_id,
+        user_id: 42,
+        credential_generation: 1,
+    });
     let id = registration.operation_id;
-    store.register(&registration, &limits(), &receiving).await?;
+    store
+        .register(
+            sqlite::control_registration(&registration, &receiving)?,
+            &limits(),
+            &receiving,
+        )
+        .await?;
     let revision = observed_policy_revision(&db).await?;
-    let witness = ng_gateway_domain::authentication::DispatchAuthorization {
+    let witness = DispatchAuthorization {
         user_id: 42,
         credential_generation: 1,
         policy_revision: revision,
@@ -1693,7 +1911,7 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
         State::Registered
     );
     let revision = observed_policy_revision(&db).await?;
-    let witness = ng_gateway_domain::authentication::DispatchAuthorization {
+    let witness = DispatchAuthorization {
         policy_revision: revision,
         ..witness
     };
@@ -1710,15 +1928,20 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
         .await?;
     let mut late = request("after-logout", "another-object");
     late.principal = "user:42".into();
-    late.session = Some(
-        ng_gateway_domain::authentication::ControlRegistrationSession {
-            session_id,
-            user_id: 42,
-            credential_generation: 1,
-        },
-    );
+    late.session = Some(ControlRegistrationSession {
+        session_id,
+        user_id: 42,
+        credential_generation: 1,
+    });
     assert!(
-        store.register(&late, &limits(), &receiving).await.is_err(),
+        store
+            .register(
+                sqlite::control_registration(&late, &receiving)?,
+                &limits(),
+                &receiving
+            )
+            .await
+            .is_err(),
         "logout must reject a new registration while preserving the existing one"
     );
     Ok(())

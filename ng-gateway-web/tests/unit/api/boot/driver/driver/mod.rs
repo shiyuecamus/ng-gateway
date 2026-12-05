@@ -3,6 +3,7 @@
 //! and the normal RequestInput responder. It does not construct global Gateway
 //! state or claim route/RBAC, artifact loading, or raw DriverModel coverage.
 
+use test::TestRequest;
 #[path = "../owned_system.rs"]
 mod fixture;
 
@@ -35,7 +36,11 @@ use sea_orm::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{io, mem::discriminant};
+use sqlx::sqlite::SqliteResultLimitError;
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::discriminant,
+};
 
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
@@ -134,49 +139,48 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("response omitted data").into()),
-        Err(error) => Err(io::Error::other(format!("unexpected receiving error: {error}")).into()),
+            .ok_or_else(|| IoError::other("response omitted data").into()),
+        Err(error) => Err(IoError::other(format!("unexpected receiving error: {error}")).into()),
     }
 }
 
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid persisted projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid persisted projection was accepted").into()),
     }
 }
 
 fn database_error<T>(reply: &Reply<T>) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        other => Err(io::Error::other(format!("database error category changed: {other}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        other => Err(IoError::other(format!("database error category changed: {other}")).into()),
     }
 }
 
 fn outer_error<T>(result: WebResult<T>) -> TestResult<WebError> {
     match result {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid request unexpectedly succeeded").into()),
+        Ok(_) => Err(IoError::other("invalid request unexpectedly succeeded").into()),
     }
 }
 
 fn render<T: Serialize>(reply: Reply<T>, path: &str) -> TestResult<Bytes> {
-    let request = test::TestRequest::get().uri(path).to_http_request();
+    let request = TestRequest::get().uri(path).to_http_request();
     let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("driver reply did not expose its owned Bytes body").into())
+        .map_err(|_| IoError::other("driver reply did not expose its owned Bytes body").into())
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -284,7 +288,7 @@ async fn projected_null_and_database_error_precedence_matches_the_original_deriv
     assert_eq!(database_error(&reply)?.to_string(), expected.to_string());
     assert!(reply.storage_credit().bytes() >= bad_time.len());
     let expected_message = inner_error(&reply)?.to_string();
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri("/api/driver/detail/1")
         .to_http_request();
     let response = reply.retain_response().respond_to(&request);
@@ -292,7 +296,7 @@ async fn projected_null_and_database_error_precedence_matches_the_original_deriv
     let bytes = response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("datetime error omitted its owned body"))?;
+        .map_err(|_| IoError::other("datetime error omitted its owned body"))?;
     let wire: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(wire["message"].as_str(), Some(expected_message.as_str()));
     drop(wire);
@@ -365,7 +369,7 @@ async fn page_and_list_preserve_id_order_all_filters_and_wildcards() -> TestResu
         sqlx::query("UPDATE driver SET size=? WHERE id=?")
             .bind(size)
             .bind(id)
-            .execute(fixture.db.get_sqlite_connection_pool())
+            .execute(fixture.seed_db.get_sqlite_connection_pool())
             .await?;
     }
     let edges = page(&fixture, params(1, 2, &[])?, &owner).await?;
@@ -526,7 +530,7 @@ async fn real_row_and_receiving_refusals_recover_and_all_shapes_keep_the_final_w
             .ok_or("native SQLite row data ignored its real quota")?;
         assert!(
             matches!(&refused, DriverReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))),
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))),
             "wrong native row refusal: {refused}"
         );
         drop(refused);

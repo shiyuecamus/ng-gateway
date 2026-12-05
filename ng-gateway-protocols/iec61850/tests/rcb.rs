@@ -1,3 +1,4 @@
+use codec::Limits;
 use ng_proto_iec61850::{
     asn1::{BitStringValue, DecodeBudget, Limits as BudgetLimits},
     ber::BitString,
@@ -13,7 +14,7 @@ use ng_proto_iec61850::{
         },
     },
 };
-use std::{borrow::Cow, error::Error, sync::Arc};
+use std::{borrow::Cow, error::Error, str as std_str, sync::Arc};
 
 const CAPTURE: &str = include_str!("fixtures/mms_peer_r1_vectors.txt");
 
@@ -28,7 +29,7 @@ fn vector(name: &str) -> Vec<u8> {
         .0
         .iter()
         .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair).expect("fixture ASCII"), 16)
+            u8::from_str_radix(std_str::from_utf8(pair).expect("fixture ASCII"), 16)
                 .expect("fixture hex")
         })
         .collect()
@@ -36,7 +37,7 @@ fn vector(name: &str) -> Vec<u8> {
 
 fn decode(bytes: &[u8]) -> Result<Pdu<'_>, ProtocolError> {
     let mut budget = DecodeBudget::new(BudgetLimits::default())?;
-    codec::decode(bytes, codec::Limits::default(), &mut budget)
+    codec::decode(bytes, Limits::default(), &mut budget)
 }
 
 fn read_value(bytes: &[u8]) -> Result<Data<'_>, ProtocolError> {

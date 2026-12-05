@@ -1,8 +1,10 @@
 //! Per-destination latest-state delivery ledger, separate from event ordering.
 
-#[cfg(feature = "phase01-observation")]
-use crate::dirty_observation::{self, Point, MAX_CHANGED_POINTS};
-use crate::southward::snapshot_cache::{SnapshotDispatch, SnapshotRevision, SnapshotScope};
+use crate::{
+    dirty_observation::{self, Point, MAX_CHANGED_POINTS},
+    native_operation::ComponentBackend,
+    southward::snapshot_cache::{SnapshotDispatch, SnapshotRevision, SnapshotScope},
+};
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
     domain::resource_quota::{
@@ -14,11 +16,14 @@ use ng_gateway_domain::{
     },
     error::{NGError, NGResult},
 };
-use ng_gateway_models::sample::{PointSample, SampleOrigin};
-#[cfg(feature = "phase01-observation")]
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::{
+    sample::{PointSample, SampleOrigin},
+    value::NGValue,
+};
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{
+    admission::DataLease as SdkDataLease,
+    allocation::Shared as SdkShared,
     delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
     northward::{
         model::{AttributeData, QueuePolicy, TelemetryData},
@@ -26,9 +31,12 @@ use ng_gateway_sdk::{
     },
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::{self, Write},
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    mem,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -76,7 +84,7 @@ struct LatestPoint {
     sample: PointSample,
     device_name: Arc<str>,
     timestamp: DateTime<Utc>,
-    metadata: Arc<HashMap<String, serde_json::Value>>,
+    metadata: Arc<HashMap<String, Value>>,
     bytes: usize,
 }
 
@@ -97,11 +105,6 @@ impl PointSlot {
     }
 }
 
-struct PendingAttempt {
-    revisions: Vec<(PointKey, RevisionToken)>,
-    repair_epoch: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Which real state must change before a rejected delivery can be attempted again.
 pub(crate) enum RejectionScope {
@@ -117,14 +120,11 @@ pub(crate) struct DeliveryFailure {
     pub error: DeliveryError,
     pub scope: RejectionScope,
     /// Actual terminal diagnostic data retires before its received responsibility.
-    _receiving: Option<Shared<DataLease>>,
-    #[cfg(test)]
-    _linked_receiving:
-        Option<ng_gateway_sdk::allocation::Shared<ng_gateway_sdk::admission::DataLease>>,
+    _receiving: Option<ComponentBackend<Shared<DataLease>, SdkShared<SdkDataLease>>>,
 }
 
-impl std::fmt::Debug for DeliveryFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for DeliveryFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("DeliveryFailure")
             .field("error", &self.error)
@@ -135,19 +135,18 @@ impl std::fmt::Debug for DeliveryFailure {
 
 impl DeliveryFailure {
     /// Keep an admitted terminal error until the worker has applied and logged it.
-    #[cfg(test)]
     pub(crate) fn received_linked(
         error: DeliveryError,
-        receiving: ng_gateway_sdk::allocation::Shared<ng_gateway_sdk::admission::DataLease>,
+        receiving: SdkShared<SdkDataLease>,
     ) -> Self {
         let mut failure = Self::from(error);
-        failure._linked_receiving = Some(receiving);
+        failure._receiving = Some(ComponentBackend::Fixture(receiving));
         failure
     }
 
     pub(crate) fn received(error: DeliveryError, receiving: Shared<DataLease>) -> Self {
         let mut failure = Self::from(error);
-        failure._receiving = Some(receiving);
+        failure._receiving = Some(ComponentBackend::Native(receiving));
         failure
     }
 }
@@ -162,8 +161,6 @@ impl From<DeliveryError> for DeliveryFailure {
             error,
             scope,
             _receiving: None,
-            #[cfg(test)]
-            _linked_receiving: None,
         }
     }
 }
@@ -217,7 +214,7 @@ pub(crate) struct LatestDelivery {
     policy: QueuePolicy,
     points: HashMap<PointKey, PointSlot>,
     ready: VecDeque<PointKey>,
-    attempts: HashMap<Uuid, PendingAttempt>,
+    attempts: HashMap<Uuid, Vec<(PointKey, RevisionToken)>>,
     /// Point slots with dirty or still-owned in-flight work.
     pending_latest: usize,
     /// Start of the current uninterrupted period with delivery work under reservation.
@@ -233,7 +230,6 @@ pub(crate) struct LatestDelivery {
     connected_devices: HashMap<i32, ConnectedDevice>,
     lifecycle_bytes: usize,
     replay_needed: HashSet<i32>,
-    repair_epoch: u64,
     observations: DeliveryObservations,
 }
 
@@ -255,7 +251,6 @@ impl LatestDelivery {
             connected_devices: HashMap::new(),
             lifecycle_bytes: 0,
             replay_needed: HashSet::new(),
-            repair_epoch: 0,
             observations: DeliveryObservations::default(),
         }
     }
@@ -403,7 +398,7 @@ impl LatestDelivery {
     }
 
     /// Validate the immutable data/revision pair and admit it atomically.
-    pub(crate) fn admit(&mut self, dispatch: SnapshotDispatch, now: Instant) -> NGResult<bool> {
+    pub(crate) fn admit(&mut self, dispatch: &SnapshotDispatch, now: Instant) -> NGResult<bool> {
         if dispatch.revisions.len() > self.policy.latest_capacity as usize {
             let refusals = &mut self.observations.refusals.latest_slots.0;
             *refusals = refusals.saturating_add(1);
@@ -464,20 +459,25 @@ impl LatestDelivery {
                     current.token.origin.config_epoch != candidate.token.origin.config_epoch;
                 self.latest_bytes = self.latest_bytes.saturating_sub(current.bytes);
                 if changed {
-                    #[cfg(feature = "phase01-observation")]
-                    if let (true, Some(NGValue::UInt16(previous)), Some(NGValue::UInt16(next))) = (
-                        slot.in_flight.is_some()
-                            || slot.queued && slot.dirty && slot.blocked.is_none(),
-                        current.sample.value.as_ref(),
-                        candidate.sample.value.as_ref(),
-                    ) {
-                        dirty_observation::superseded(
-                            slot.in_flight,
-                            key.point_id,
-                            *previous,
-                            *next,
-                            now,
-                        );
+                    if dirty_observation::enabled() {
+                        if let (
+                            true,
+                            Some(NGValue::UInt16(previous)),
+                            Some(NGValue::UInt16(next)),
+                        ) = (
+                            slot.in_flight.is_some()
+                                || slot.queued && slot.dirty && slot.blocked.is_none(),
+                            current.sample.value.as_ref(),
+                            candidate.sample.value.as_ref(),
+                        ) {
+                            dirty_observation::superseded(
+                                slot.in_flight,
+                                key.point_id,
+                                *previous,
+                                *next,
+                                now,
+                            );
+                        }
                     }
                     slot.dirty = true;
                     slot.retry_at = now;
@@ -679,13 +679,11 @@ impl LatestDelivery {
         let mut selected = Vec::new();
         let mut estimated_bytes = 0usize;
         let mut first: Option<LatestPoint> = None;
-        #[cfg(feature = "phase01-observation")]
-        let mut scans = (0, 0);
+        let mut scans = dirty_observation::enabled().then_some((0, 0));
         for _ in 0..self.ready.len() {
             let key = self.ready.pop_front()?;
-            #[cfg(feature = "phase01-observation")]
-            {
-                scans.0 += 1;
+            if let Some((visited, _)) = &mut scans {
+                *visited += 1;
             }
             let Some(slot) = self.points.get_mut(&key) else {
                 continue;
@@ -701,9 +699,8 @@ impl LatestDelivery {
                     && initial.device_name == point.device_name
                     && initial.metadata == point.metadata
             });
-            #[cfg(feature = "phase01-observation")]
-            {
-                scans.1 += usize::from(slot.retry_at > now);
+            if let Some((_, waiting)) = &mut scans {
+                *waiting += usize::from(slot.retry_at > now);
             }
             if slot.retry_at > now
                 || self.lifecycle_barriers.contains_key(&key.device_id)
@@ -722,8 +719,9 @@ impl LatestDelivery {
             }
             selected.push((key, point.token.clone(), point.sample.clone()));
         }
-        #[cfg(feature = "phase01-observation")]
-        dirty_observation::scanned(scans.0, scans.1, selected.len(), now);
+        if let Some((visited, waiting)) = scans {
+            dirty_observation::scanned(visited, waiting, selected.len(), now);
+        }
         let first = first?;
         let id = Uuid::new_v4();
         let mut revisions = Vec::with_capacity(selected.len());
@@ -735,7 +733,6 @@ impl LatestDelivery {
             revisions.push((key, token));
             samples.push(sample);
         }
-        #[cfg(feature = "phase01-observation")]
         dirty_observation::submitted(
             id,
             samples.len(),
@@ -758,13 +755,7 @@ impl LatestDelivery {
             now,
         );
         let data = point_envelope(&first, samples);
-        self.attempts.insert(
-            id,
-            PendingAttempt {
-                revisions,
-                repair_epoch: self.repair_epoch,
-            },
-        );
+        self.attempts.insert(id, revisions);
         Some(DeliveryRequest {
             delivery_id: id,
             data: Arc::new(data).into(),
@@ -779,7 +770,7 @@ impl LatestDelivery {
         result: &Result<DeliveryReceipt, DeliveryFailure>,
         now: Instant,
     ) -> CompletionOutcome {
-        let Some(attempt) = self.attempts.remove(&id) else {
+        let Some(revisions) = self.attempts.remove(&id) else {
             return CompletionOutcome::Obsolete;
         };
         let mismatch;
@@ -793,12 +784,13 @@ impl LatestDelivery {
             }
             other => other,
         };
-        #[cfg(feature = "phase01-observation")]
-        dirty_observation::completed(
-            id,
-            matches!(result, Ok(receipt) if receipt.confirmation == DeliveryConfirmation::BrokerAcknowledged),
-            now,
-        );
+        if dirty_observation::enabled() {
+            dirty_observation::completed(
+                id,
+                matches!(result, Ok(receipt) if receipt.confirmation == DeliveryConfirmation::BrokerAcknowledged),
+                now,
+            );
+        }
         let outcome = match result {
             Ok(receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable => {
                 CompletionOutcome::NotApplicable
@@ -814,7 +806,7 @@ impl LatestDelivery {
             Err(_) => CompletionOutcome::Retry,
         };
         let mut any_blocked = false;
-        for (key, token) in attempt.revisions {
+        for (key, token) in revisions {
             let Some(slot) = self.points.get_mut(&key) else {
                 continue;
             };
@@ -830,20 +822,19 @@ impl LatestDelivery {
             match result {
                 Ok(receipt) => {
                     slot.confirmed = Some((token.clone(), receipt.confirmation));
-                    slot.dirty = latest.token != token || attempt.repair_epoch != self.repair_epoch;
+                    slot.dirty = latest.token != token;
                 }
                 Err(DeliveryFailure {
                     error:
                         DeliveryError::PayloadRejected(_) | DeliveryError::ConfigurationRejected(_),
                     scope,
                     ..
-                }) if attempt.repair_epoch == self.repair_epoch
-                    && match scope {
-                        RejectionScope::Revision => latest.token.same_semantic_state(&token),
-                        RejectionScope::Configuration => {
-                            latest.token.origin.config_epoch == token.origin.config_epoch
-                        }
-                    } =>
+                }) if match scope {
+                    RejectionScope::Revision => latest.token.same_semantic_state(&token),
+                    RejectionScope::Configuration => {
+                        latest.token.origin.config_epoch == token.origin.config_epoch
+                    }
+                } =>
                 {
                     slot.dirty = true;
                     slot.blocked = Some(BlockedRevision {
@@ -855,7 +846,6 @@ impl LatestDelivery {
                 Err(_) => {
                     slot.dirty = true;
                     slot.retry_at = now + Duration::from_millis(self.policy.delivery_retry_ms);
-                    #[cfg(feature = "phase01-observation")]
                     dirty_observation::scheduled_retry(key.point_id, now);
                 }
             }
@@ -897,29 +887,9 @@ impl LatestDelivery {
         self.refresh_pending_period(|| now);
     }
 
-    #[cfg(test)]
-    pub(crate) fn repair_configuration(&mut self, now: Instant) -> NGResult<()> {
-        self.repair_epoch = self
-            .repair_epoch
-            .checked_add(1)
-            .ok_or_else(|| NGError::Error("delivery configuration revision exhausted".into()))?;
-        for (key, slot) in &mut self.points {
-            slot.blocked = None;
-            slot.dirty = true;
-            slot.retry_at = now;
-            if slot.latest.is_some() && slot.dirty && slot.in_flight.is_none() && !slot.queued {
-                slot.queued = true;
-                self.ready.push_back(*key);
-            }
-        }
-        self.pending_latest = self.points.len();
-        self.refresh_pending_period(|| now);
-        Ok(())
-    }
-
     pub(crate) fn clear(&mut self) {
         *self = Self {
-            observations: std::mem::take(&mut self.observations),
+            observations: mem::take(&mut self.observations),
             ..Self::new(self.policy)
         };
     }
@@ -968,10 +938,10 @@ pub(crate) fn is_lifecycle(data: &NorthwardData) -> bool {
     )
 }
 
-fn split_dispatch(dispatch: SnapshotDispatch, max_bytes: usize) -> NGResult<Vec<LatestPoint>> {
+fn split_dispatch(dispatch: &SnapshotDispatch, max_bytes: usize) -> NGResult<Vec<LatestPoint>> {
     let device_id = dispatch.data.device_id();
     let mut revisions: HashMap<(SnapshotScope, i32), SnapshotRevision> = HashMap::new();
-    for revision in dispatch.revisions {
+    for &revision in &dispatch.revisions {
         if revision.revision == 0
             || revisions
                 .insert((revision.scope, revision.point_id), revision)
@@ -983,13 +953,13 @@ fn split_dispatch(dispatch: SnapshotDispatch, max_bytes: usize) -> NGResult<Vec<
         }
     }
     let mut output = Vec::new();
-    let empty_metadata = Arc::new(HashMap::new());
     let mut append = |scope,
                       samples: &[PointSample],
-                      device_name: &str,
+                      device_name: &Arc<str>,
                       timestamp,
-                      metadata: &Arc<HashMap<String, serde_json::Value>>|
+                      metadata: &Arc<HashMap<String, Value>>|
      -> NGResult<()> {
+        let mut envelope_overhead = None;
         for sample in samples {
             let revision = revisions
                 .remove(&(scope, sample.point_id))
@@ -1006,12 +976,21 @@ fn split_dispatch(dispatch: SnapshotDispatch, max_bytes: usize) -> NGResult<Vec<
                     observation: revision.observation_revision,
                 },
                 sample: sample.clone(),
-                device_name: Arc::from(device_name),
+                device_name: Arc::clone(device_name),
                 timestamp,
                 metadata: Arc::clone(metadata),
                 bytes: 0,
             };
-            point.bytes = encoded_size(&point_envelope(&point, vec![sample.clone()]), max_bytes)?;
+            // JSON keeps the array delimiters in an empty envelope. A one-element array
+            // adds exactly the encoded sample, even for escaped names and nested metadata.
+            let overhead = match envelope_overhead {
+                Some(bytes) => bytes,
+                None => *envelope_overhead.insert(encoded_size(
+                    &point_envelope(&point, Vec::new()),
+                    max_bytes,
+                )?),
+            };
+            point.bytes = overhead + encoded_size(sample, max_bytes - overhead)?;
             output.push(point);
         }
         Ok(())
@@ -1020,29 +999,31 @@ fn split_dispatch(dispatch: SnapshotDispatch, max_bytes: usize) -> NGResult<Vec<
         NorthwardData::Telemetry(data) => append(
             SnapshotScope::Telemetry,
             &data.values,
-            &data.device_name,
+            &Arc::from(data.device_name.as_str()),
             data.timestamp,
             &Arc::new(data.metadata.clone()),
         )?,
         NorthwardData::Attributes(data) => {
+            let device_name = Arc::from(data.device_name.as_str());
+            let empty_metadata = Arc::default();
             append(
                 SnapshotScope::ClientAttribute,
                 &data.client_attributes,
-                &data.device_name,
+                &device_name,
                 data.timestamp,
                 &empty_metadata,
             )?;
             append(
                 SnapshotScope::SharedAttribute,
                 &data.shared_attributes,
-                &data.device_name,
+                &device_name,
                 data.timestamp,
                 &empty_metadata,
             )?;
             append(
                 SnapshotScope::ServerAttribute,
                 &data.server_attributes,
-                &data.device_name,
+                &device_name,
                 data.timestamp,
                 &empty_metadata,
             )?;
@@ -1105,21 +1086,21 @@ struct SizeCounter {
 }
 
 impl Write for SizeCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let new_size = self
             .bytes
             .checked_add(bytes.len())
             .filter(|size| *size <= self.limit)
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
+                IoError::new(
+                    StdErrorKind::InvalidData,
                     "delivery payload exceeds byte limit",
                 )
             })?;
         self.bytes = new_size;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -1195,7 +1176,7 @@ mod tests {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
         assert_eq!(ledger.quota_progress(now).last_completion_age_ms, None);
-        assert!(ledger.admit(dispatch(1, &[(1, 10)]), now)?);
+        assert!(ledger.admit(&dispatch(1, &[(1, 10)]), now)?);
         let old = ledger.next_attempt(now).expect("initial attempt");
         ledger.reset_session(now);
         let current = ledger.next_attempt(now).expect("new session attempt");
@@ -1208,7 +1189,7 @@ mod tests {
             CompletionOutcome::Blocked
         );
         assert_eq!(ledger.quota_progress(now).last_completion_age_ms, None);
-        ledger.repair_configuration(now)?;
+        ledger.reset_session(now);
         let attempt = ledger
             .next_attempt(now)
             .expect("repaired configuration attempt");
@@ -1229,7 +1210,7 @@ mod tests {
             (3, DeliveryConfirmation::BrokerAcknowledged),
             (4, DeliveryConfirmation::AppliedLocally),
         ] {
-            assert!(ledger.admit(dispatch(revision, &[(1, revision as i64)]), now)?);
+            assert!(ledger.admit(&dispatch(revision, &[(1, revision as i64)]), now)?);
             let attempt = ledger.next_attempt(now).expect("new value attempt");
             assert_eq!(
                 ledger.complete(
@@ -1269,9 +1250,9 @@ mod tests {
             ledger.quota_progress(at(50)).no_progress_pressure(),
             Some(QuotaAmount(0))
         );
-        assert!(ledger.admit(dispatch(1, &[(1, 10)]), at(100))?);
+        assert!(ledger.admit(&dispatch(1, &[(1, 10)]), at(100))?);
         let first = ledger.next_attempt(at(120)).expect("initial attempt");
-        assert!(ledger.admit(dispatch(2, &[(1, 20)]), at(300))?);
+        assert!(ledger.admit(&dispatch(2, &[(1, 20)]), at(300))?);
         assert!(ledger.quota_progress(at(90)).has_pending_work);
         assert_eq!(ledger.quota_progress(at(90)).no_progress_pressure(), None);
         assert_eq!(
@@ -1288,7 +1269,7 @@ mod tests {
             Some(QuotaAmount(320))
         );
         let current = ledger.next_attempt(at(430)).expect("replay attempt");
-        assert!(ledger.admit(dispatch(3, &[(1, 30)]), at(440))?);
+        assert!(ledger.admit(&dispatch(3, &[(1, 30)]), at(440))?);
         assert_eq!(
             ledger.complete(
                 current.delivery_id,
@@ -1309,7 +1290,7 @@ mod tests {
         assert_eq!(ledger.quota_retention().latest_slots.used, QuotaAmount(1));
         assert!(!ledger.quota_progress(at(1_800)).has_pending_work);
         assert_eq!(ledger.quota_progress(at(1_800)).no_progress_age_ms, None);
-        assert!(ledger.admit(dispatch(4, &[(1, 40)]), at(1_900))?);
+        assert!(ledger.admit(&dispatch(4, &[(1, 40)]), at(1_900))?);
         let retired = ledger.next_attempt(at(1_900)).expect("last revision");
         ledger.retain_devices(&HashSet::new());
         assert_eq!(
@@ -1368,9 +1349,9 @@ mod tests {
     fn old_ack_cannot_clear_new_latest_and_one_point_has_one_attempt() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        assert!(ledger.admit(dispatch(1, &[(1, 10)]), now)?);
+        assert!(ledger.admit(&dispatch(1, &[(1, 10)]), now)?);
         let first = ledger.next_attempt(now).expect("initial attempt");
-        assert!(ledger.admit(dispatch(2, &[(1, 20)]), now)?);
+        assert!(ledger.admit(&dispatch(2, &[(1, 20)]), now)?);
         assert!(ledger.next_attempt(now).is_none());
         assert_eq!(
             ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now),
@@ -1393,7 +1374,7 @@ mod tests {
         let policy = QueuePolicy::default();
         let mut ledger = LatestDelivery::new(policy);
         let now = Instant::now();
-        ledger.admit(dispatch(1, &[(1, 10)]), now)?;
+        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
         let first = ledger.next_attempt(now).expect("initial attempt");
         ledger.complete(first.delivery_id, &Err(DeliveryError::TimedOut.into()), now);
         assert!(ledger.next_attempt(now).is_none());
@@ -1412,7 +1393,7 @@ mod tests {
     fn reconnect_replays_full_latest_and_discards_old_receipts() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(dispatch(1, &[(1, 10), (2, 20)]), now)?;
+        ledger.admit(&dispatch(1, &[(1, 10), (2, 20)]), now)?;
         let first = ledger.next_attempt(now).expect("batched initial attempt");
         ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now);
         assert!(ledger.next_attempt(now).is_none());
@@ -1435,10 +1416,10 @@ mod tests {
     }
 
     #[test]
-    fn permanent_failure_blocks_new_values_until_repaired() -> NGResult<()> {
+    fn permanent_failure_blocks_new_values_until_session_replay() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(dispatch(1, &[(1, 10)]), now)?;
+        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
         let first = ledger.next_attempt(now).expect("initial attempt");
         assert_eq!(
             ledger.complete(
@@ -1448,9 +1429,9 @@ mod tests {
             ),
             CompletionOutcome::Blocked
         );
-        ledger.admit(dispatch(2, &[(1, 20)]), now)?;
+        ledger.admit(&dispatch(2, &[(1, 20)]), now)?;
         assert!(ledger.next_attempt(now + Duration::from_secs(60)).is_none());
-        ledger.repair_configuration(now)?;
+        ledger.reset_session(now);
         assert!(ledger.next_attempt(now).is_some());
         Ok(())
     }
@@ -1462,15 +1443,15 @@ mod tests {
             ..QueuePolicy::default()
         };
         let mut ledger = LatestDelivery::new(policy);
-        assert!(!ledger.admit(dispatch(1, &[(1, 10), (2, 20)]), Instant::now())?);
+        assert!(!ledger.admit(&dispatch(1, &[(1, 10), (2, 20)]), Instant::now())?);
         assert!(ledger.points.is_empty());
         let mut invalid = dispatch(1, &[(1, 10)]);
         invalid.revisions.clear();
-        assert!(ledger.admit(invalid, Instant::now()).is_err());
+        assert!(ledger.admit(&invalid, Instant::now()).is_err());
         assert!(ledger.points.is_empty());
         assert_eq!(ledger.quota_retention().refusals.latest_slots.0, 1);
-        assert!(ledger.admit(dispatch(1, &[(1, 10)]), Instant::now())?);
-        assert!(!ledger.admit(dispatch(2, &[(2, 20)]), Instant::now())?);
+        assert!(ledger.admit(&dispatch(1, &[(1, 10)]), Instant::now())?);
+        assert!(!ledger.admit(&dispatch(2, &[(2, 20)]), Instant::now())?);
         let live = ledger.quota_retention();
         assert_eq!(live.latest_slots.used.0, 1);
         assert_eq!(live.latest_slots.peak.0, 1);
@@ -1495,7 +1476,7 @@ mod tests {
             device_type: "test".into(),
         });
         assert!(ledger.reserve_event(&event)?);
-        ledger.admit(dispatch(1, &[(1, 10)]), now)?;
+        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
         assert!(ledger.next_attempt(now).is_none());
         ledger.release_event(&event, false)?;
         assert!(ledger.next_attempt(now).is_some());
@@ -1506,10 +1487,10 @@ mod tests {
     fn removing_then_readding_point_keeps_old_attempt_fenced() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(dispatch(1, &[(1, 10)]), now)?;
+        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
         let first = ledger.next_attempt(now).expect("initial attempt");
         ledger.retain_points(7, &HashSet::new());
-        ledger.admit(dispatch(2, &[(1, 20)]), now)?;
+        ledger.admit(&dispatch(2, &[(1, 20)]), now)?;
         assert!(ledger.next_attempt(now).is_none());
         ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now);
         assert!(ledger.next_attempt(now).is_some());
@@ -1520,7 +1501,7 @@ mod tests {
     fn not_applicable_is_preserved_as_its_own_confirmation_kind() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(dispatch(1, &[(1, 10)]), now)?;
+        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
         let first = ledger.next_attempt(now).expect("initial attempt");
         assert_eq!(
             ledger.complete(
@@ -1538,32 +1519,68 @@ mod tests {
     }
 
     #[test]
-    fn configuration_repair_fences_both_old_ack_and_old_permanent_failure() -> NGResult<()> {
-        let policy = QueuePolicy::default();
-        let mut ledger = LatestDelivery::new(policy);
+    fn retired_session_ack_and_permanent_failure_leave_the_replayed_revision_in_flight(
+    ) -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(dispatch(1, &[(1, 10)]), now)?;
-        let first = ledger.next_attempt(now).expect("initial attempt");
-        ledger.repair_configuration(now)?;
-        ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now);
+        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
+        let first = ledger
+            .next_attempt(now)
+            .ok_or_else(|| NGError::Error("first attempt missing".into()))?;
+        ledger.reset_session(now);
         let second = ledger
             .next_attempt(now)
-            .expect("old configuration ACK must leave repaired state dirty");
-        ledger.repair_configuration(now)?;
+            .ok_or_else(|| NGError::Error("second attempt missing".into()))?;
+        ledger.reset_session(now);
+        let current = ledger
+            .next_attempt(now)
+            .ok_or_else(|| NGError::Error("replay missing".into()))?;
+        assert_eq!(
+            ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now),
+            CompletionOutcome::Obsolete
+        );
         assert_eq!(
             ledger.complete(
                 second.delivery_id,
-                &Err(DeliveryError::ConfigurationRejected("old mapping".into()).into()),
+                &Err(DeliveryError::ConfigurationRejected("retired mapping".into()).into()),
                 now
             ),
-            CompletionOutcome::Retry
+            CompletionOutcome::Obsolete
         );
-        assert!(
-            ledger
-                .next_attempt(now + Duration::from_millis(policy.delivery_retry_ms))
-                .is_some(),
-            "old configuration failure reblocked the repaired state"
+        assert!(ledger.next_attempt(now).is_none());
+        assert_eq!(
+            ledger.complete(current.delivery_id, &acknowledged(current.delivery_id), now),
+            CompletionOutcome::Confirmed
         );
+        assert!(ledger.next_attempt(now).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn single_point_admission_counts_the_exact_encoded_envelope() -> NGResult<()> {
+        let mut batch = dispatch(1, &[(5, 9), (6, 11)]);
+        let NorthwardData::Telemetry(data) =
+            Arc::get_mut(&mut batch.data).ok_or(NGError::DataAdmission)?
+        else {
+            return Err(NGError::Error("expected telemetry".into()));
+        };
+        data.device_name = "sensor/温度\"".into();
+        data.metadata
+            .insert("escaped".into(), serde_json::json!({"x": ["\n", 1]}));
+        let points = split_dispatch(&batch, usize::MAX)?;
+        assert!(Arc::ptr_eq(&points[0].device_name, &points[1].device_name));
+        for point in &points {
+            let actual = serde_json::to_vec(&point_envelope(point, vec![point.sample.clone()]))
+                .map_err(|cause| NGError::StdError(Box::new(cause)))?;
+            assert_eq!(point.bytes, actual.len());
+        }
+        let exact = points
+            .iter()
+            .map(|point| point.bytes)
+            .max()
+            .ok_or(NGError::DataAdmission)?;
+        assert!(split_dispatch(&batch, exact).is_ok());
+        assert!(split_dispatch(&batch, exact - 1).is_err());
         Ok(())
     }
 
@@ -1587,8 +1604,8 @@ mod tests {
                 observation_revision: 0,
             }],
         };
-        ledger.admit(telemetry, now)?;
-        ledger.admit(attributes, now)?;
+        ledger.admit(&telemetry, now)?;
+        ledger.admit(&attributes, now)?;
         let first = ledger.next_attempt(now).expect("first scope");
         let second = ledger
             .next_attempt(now)
@@ -1599,7 +1616,7 @@ mod tests {
             delivery_max_payload_bytes: 10,
             ..QueuePolicy::default()
         });
-        assert!(limited.admit(dispatch(1, &[(1, 10)]), now).is_err());
+        assert!(limited.admit(&dispatch(1, &[(1, 10)]), now).is_err());
         assert!(limited.points.is_empty());
         Ok(())
     }
@@ -1632,11 +1649,11 @@ mod tests {
         let policy = QueuePolicy::default();
         let mut ledger = LatestDelivery::new(policy);
         let now = Instant::now();
-        ledger.admit(binary_dispatch(1, 0, 16_000), now)?;
+        ledger.admit(&binary_dispatch(1, 0, 16_000), now)?;
         let large = ledger
             .next_attempt(now)
             .expect("large value admitted to native encoder");
-        ledger.admit(binary_dispatch(2, 0, 8), now)?;
+        ledger.admit(&binary_dispatch(2, 0, 8), now)?;
         assert_eq!(
             ledger.complete(
                 large.delivery_id,
@@ -1660,19 +1677,19 @@ mod tests {
     fn observation_cadence_does_not_retry_permanently_failed_semantic_revision() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(binary_dispatch(1, 1, 16_000), now)?;
+        ledger.admit(&binary_dispatch(1, 1, 16_000), now)?;
         let first = ledger.next_attempt(now).expect("first observation");
         ledger.complete(
             first.delivery_id,
             &Err(DeliveryError::PayloadRejected("native encoding budget exceeded".into()).into()),
             now,
         );
-        ledger.admit(binary_dispatch(1, 2, 16_000), now)?;
+        ledger.admit(&binary_dispatch(1, 2, 16_000), now)?;
         assert!(
             ledger.next_attempt(now + Duration::from_secs(60)).is_none(),
             "Always cadence must not defeat semantic blocking"
         );
-        ledger.admit(binary_dispatch(2, 3, 8), now)?;
+        ledger.admit(&binary_dispatch(2, 3, 8), now)?;
         assert!(
             ledger.next_attempt(now).is_some(),
             "a changed semantic state must escape an obsolete encoding failure"

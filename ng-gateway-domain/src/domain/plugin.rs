@@ -2,6 +2,7 @@ use crate::enums::common::{OsArch, OsType, SourceType};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindow;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use validator::Validate;
 
 /// Validated plugin artifact filters and a numbered window for persistence.
@@ -41,7 +42,7 @@ pub struct PluginInfo {
     pub size: i64,
     pub path: String,
     pub checksum: String,
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -102,5 +103,5 @@ pub struct NewPlugin {
     /// Checksum for library verification (empty for built-in)
     pub checksum: String,
     /// Arbitrary plugin metadata in JSON
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
 }

@@ -1,15 +1,22 @@
 // RFC4514 formatting attribution and license: ../RUSTCRYPTO-NAME-NOTICE
 //! Borrowed certificate structure over the original admitted DER allocation.
 
-use asn1_rs::FromDer as _;
-use core::fmt::{self, Write as _};
+use asn1_rs::{Any, Class, FromDer as _, GeneralizedTime, UtcTime};
+use const_oid::db::{self, rfc5280};
+use core::{
+    error::Error as ErrorError,
+    fmt::{Display, Formatter, Result as FmtResult, Write as _},
+    iter::FusedIterator,
+    str as core_str,
+};
 use der::{
     asn1::{
-        AnyRef, BitStringRef, Ia5StringRef, ObjectIdentifier, PrintableStringRef, TeletexStringRef,
-        UintRef, Utf8StringRef,
+        AnyRef, BitStringRef, Ia5StringRef, ObjectIdentifier, OctetStringRef, PrintableStringRef,
+        TeletexStringRef, UintRef, Utf8StringRef,
     },
-    Decode, Reader, Sequence, SliceReader, Tag, TagNumber, Tagged,
+    Decode, Error as DerError, Length, Reader, Sequence, SliceReader, Tag, TagNumber, Tagged,
 };
+use time::{Date, Month, PrimitiveDateTime, Time as TimeTime};
 use x509_cert::{
     certificate::Version,
     spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef},
@@ -18,14 +25,14 @@ use x509_cert::{
 /// Fixed, secret-free structural error from the vetted borrowed DER decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error;
-impl fmt::Display for Error {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Error {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("invalid canonical certificate structure")
     }
 }
-impl core::error::Error for Error {}
-impl From<der::Error> for Error {
-    fn from(_: der::Error) -> Self {
+impl ErrorError for Error {}
+impl From<DerError> for Error {
+    fn from(_: DerError) -> Self {
         Self
     }
 }
@@ -97,24 +104,20 @@ impl TryFrom<AnyRef<'_>> for Time {
         // seconds and UTC suffix are checked first because their BER parser is broader.
         let fields = match value.tag() {
             Tag::UtcTime => {
-                let mut fields = asn1_rs::UtcTime::from_bytes(bytes).map_err(|_| Error)?.0;
+                let mut fields = UtcTime::from_bytes(bytes).map_err(|_| Error)?.0;
                 // X.680's fixed UTC century mapping; calendar validation stays in time.
                 fields.year += if fields.year >= 50 { 1900 } else { 2000 };
                 fields
             }
-            Tag::GeneralizedTime => {
-                asn1_rs::GeneralizedTime::from_bytes(bytes)
-                    .map_err(|_| Error)?
-                    .0
-            }
+            Tag::GeneralizedTime => GeneralizedTime::from_bytes(bytes).map_err(|_| Error)?.0,
             _ => return Err(Error),
         };
         let year = i32::try_from(fields.year).map_err(|_| Error)?;
-        let month = time::Month::try_from(fields.month).map_err(|_| Error)?;
-        let date = time::Date::from_calendar_date(year, month, fields.day).map_err(|_| Error)?;
+        let month = Month::try_from(fields.month).map_err(|_| Error)?;
+        let date = Date::from_calendar_date(year, month, fields.day).map_err(|_| Error)?;
         let clock =
-            time::Time::from_hms(fields.hour, fields.minute, fields.second).map_err(|_| Error)?;
-        let date = time::PrimitiveDateTime::new(date, clock).assume_utc();
+            TimeTime::from_hms(fields.hour, fields.minute, fields.second).map_err(|_| Error)?;
+        let date = PrimitiveDateTime::new(date, clock).assume_utc();
         Ok(Self {
             unix_seconds: date.unix_timestamp(),
         })
@@ -142,7 +145,7 @@ impl TryFrom<&RawValidity<'_>> for Validity {
 /// One borrowed attribute retains its original encoding and the established RFC4514 display.
 pub struct NameAttribute<'a> {
     oid: ObjectIdentifier,
-    value: asn1_rs::Any<'a>,
+    value: Any<'a>,
     encoded_value: &'a [u8],
 }
 
@@ -153,7 +156,7 @@ impl<'a> NameAttribute<'a> {
     }
 
     /// Borrow the original tag and content for the consumer's actual display convention.
-    pub fn value(&self) -> &asn1_rs::Any<'a> {
+    pub fn value(&self) -> &Any<'a> {
         &self.value
     }
 
@@ -165,7 +168,7 @@ impl<'a> NameAttribute<'a> {
         let mut fields = SliceReader::new(sequence.value())?;
         let oid = ObjectIdentifier::decode(&mut fields)?;
         let encoded_value = fields.read_slice(fields.remaining_len())?;
-        let (rest, value) = asn1_rs::Any::from_der(encoded_value).map_err(|_| Error)?;
+        let (rest, value) = Any::from_der(encoded_value).map_err(|_| Error)?;
         if !rest.is_empty() {
             return Err(Error);
         }
@@ -173,7 +176,7 @@ impl<'a> NameAttribute<'a> {
             // der0.7 omits these universal directory value tags. Its mature
             // Length decoder still enforces minimal definite length encoding;
             // ASN1's broader BER-compatible length acceptance must not replace it.
-            if value.class() != asn1_rs::Class::Universal
+            if value.class() != Class::Universal
                 || value.header.constructed()
                 || !matches!(value.tag().0, 7 | 25 | 27 | 28)
                 || value.header.raw_tag().is_none_or(|tag| tag.len() != 1)
@@ -181,7 +184,7 @@ impl<'a> NameAttribute<'a> {
                 return Err(Error);
             }
             let mut length_reader = SliceReader::new(&encoded_value[1..])?;
-            let length = der::Length::decode(&mut length_reader)?;
+            let length = Length::decode(&mut length_reader)?;
             let _content = length_reader.read_slice(length)?;
             length_reader.finish(())?;
         }
@@ -282,13 +285,13 @@ impl<'a> GeneralNames<'a> {
                 Tag::ContextSpecific {
                     number: TagNumber::N2,
                     ..
-                } => Ok(core::str::from_utf8(value.value())
+                } => Ok(core_str::from_utf8(value.value())
                     .map(GeneralName::DnsName)
                     .unwrap_or(GeneralName::Other)),
                 Tag::ContextSpecific {
                     number: TagNumber::N6,
                     ..
-                } => Ok(core::str::from_utf8(value.value())
+                } => Ok(core_str::from_utf8(value.value())
                     .map(GeneralName::Uri)
                     .unwrap_or(GeneralName::Other)),
                 Tag::ContextSpecific {
@@ -326,15 +329,15 @@ impl<'a> Iterator for Values<'a> {
         Some(value)
     }
 }
-impl core::iter::FusedIterator for Values<'_> {}
+impl FusedIterator for Values<'_> {}
 
-impl fmt::Display for NameAttribute<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for NameAttribute<'_> {
+    fn fmt(&self, out: &mut Formatter<'_>) -> FmtResult {
         let text = match self.value.tag().0 {
-            12 | 19 | 20 | 22 => core::str::from_utf8(self.value.data).ok(),
+            12 | 19 | 20 | 22 => core_str::from_utf8(self.value.data).ok(),
             _ => None,
         };
-        let key = const_oid::db::DB
+        let key = db::DB
             .find_names_for_oid(self.oid)
             .min_by_key(|name| name.len());
         if let (Some(key), Some(text)) = (key, text) {
@@ -487,7 +490,7 @@ impl<'a> CertificateView<'a> {
 
     /// Iterate the existing SAN sequence without constructing its owned extension tree.
     pub fn subject_alternative_names(&self) -> Result<GeneralNames<'a>, Error> {
-        let bytes = match self.extension(const_oid::db::rfc5280::ID_CE_SUBJECT_ALT_NAME)? {
+        let bytes = match self.extension(rfc5280::ID_CE_SUBJECT_ALT_NAME)? {
             Some(bytes) => {
                 let value = AnyRef::from_der(bytes)?;
                 if value.tag() != Tag::Sequence {
@@ -507,12 +510,13 @@ struct ExtensionView<'a> {
     oid: ObjectIdentifier,
     #[asn1(default = "Default::default")]
     critical: bool,
-    value: der::asn1::OctetStringRef<'a>,
+    value: OctetStringRef<'a>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::const_oid::db::rfc4519;
 
     /// Iterator fields borrow exact original attributes and retain SET boundaries.
     #[test]
@@ -531,7 +535,7 @@ mod tests {
         let first = attributes.next().ok_or(Error)??;
         let second = attributes.next().ok_or(Error)??;
         assert!(attributes.next().is_none());
-        assert_eq!(first.oid(), const_oid::db::rfc4519::COMMON_NAME);
+        assert_eq!(first.oid(), rfc4519::COMMON_NAME);
         assert_eq!(first.value().data.as_ptr(), encoded[13..].as_ptr());
         assert_eq!(second.value().data, b"B");
         Ok(())

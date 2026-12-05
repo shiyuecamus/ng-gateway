@@ -7,7 +7,7 @@ use ng_proto_cjt188::{
     identity::{Address, Di, MeterType, Profile},
     record::{Schema, Value},
     request::{Bus, Read},
-    value::{Decimal, State},
+    value::{self, Decimal, State},
 };
 use std::{
     error::Error as StdError,
@@ -101,7 +101,7 @@ fn every_complete_field_is_validated_before_projection_and_trailing_bytes_are_re
 ) -> Result<(), Box<dyn StdError>> {
     let schema = Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0x901f))?;
     let mut input = water();
-    let record = schema.decode(bytes::Bytes::copy_from_slice(&input))?;
+    let record = schema.decode(Bytes::copy_from_slice(&input))?;
     assert!(matches!(
         record.field("current_flow").ok_or("missing field")?.state,
         State::Present(Value::Decimal {
@@ -113,14 +113,10 @@ fn every_complete_field_is_validated_before_projection_and_trailing_bytes_are_re
         })
     ));
     input.push(0);
-    assert!(schema
-        .decode(bytes::Bytes::copy_from_slice(&input))
-        .is_err());
+    assert!(schema.decode(Bytes::copy_from_slice(&input)).is_err());
     input.pop();
     input[0] = 0xfa;
-    assert!(schema
-        .decode(bytes::Bytes::copy_from_slice(&input))
-        .is_err());
+    assert!(schema.decode(Bytes::copy_from_slice(&input)).is_err());
     Ok(())
 }
 
@@ -130,7 +126,7 @@ fn original_negative_and_whole_field_markers_remain_distinct_from_malformed_bcd(
     let schema = Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0x901f))?;
     let mut input = water();
     input[3] = 0xf0;
-    let record = schema.decode(bytes::Bytes::copy_from_slice(&input))?;
+    let record = schema.decode(Bytes::copy_from_slice(&input))?;
     assert!(matches!(
         record.field("current_flow").ok_or("missing field")?.state,
         State::Present(Value::Decimal {
@@ -143,7 +139,7 @@ fn original_negative_and_whole_field_markers_remain_distinct_from_malformed_bcd(
     ));
     input[..5].fill(0xff);
     input[5..10].fill(0xee);
-    let record = schema.decode(bytes::Bytes::copy_from_slice(&input))?;
+    let record = schema.decode(Bytes::copy_from_slice(&input))?;
     assert_eq!(
         record.field("current_flow").ok_or("missing field")?.state,
         State::Unsupported
@@ -156,9 +152,7 @@ fn original_negative_and_whole_field_markers_remain_distinct_from_malformed_bcd(
         State::Faulty
     );
     input[4] = 0x2c;
-    assert!(schema
-        .decode(bytes::Bytes::copy_from_slice(&input))
-        .is_err());
+    assert!(schema.decode(Bytes::copy_from_slice(&input)).is_err());
     Ok(())
 }
 
@@ -180,7 +174,7 @@ fn exact_original_2018_family_shapes_and_units_are_qualified_without_sdk_types(
     input[4] = 0x05;
     assert!(matches!(
         Schema::select(Profile::Standard2018, MeterType::COLD_WATER, Di(0x901f))?
-            .decode(bytes::Bytes::copy_from_slice(&input)),
+            .decode(Bytes::copy_from_slice(&input)),
         Err(Error::Field {
             field: "unit dimension",
             ..
@@ -382,7 +376,7 @@ fn original_financial_values_binary_purchase_serial_and_full_vendor_status_are_n
     );
     assert_eq!(
         record.field("status").ok_or("no ST")?.state,
-        State::Present(Value::Status(ng_proto_cjt188::value::Status(65535)))
+        State::Present(Value::Status(value::Status(65535)))
     );
     let State::Present(Value::Money(amount)) =
         record.field("this_purchase").ok_or("no money")?.state

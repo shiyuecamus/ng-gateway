@@ -3,7 +3,7 @@ pub(crate) mod authorization;
 pub(crate) mod cors;
 
 use crate::ingress::RequestArrival;
-use actix_web::{dev::Payload, Error, FromRequest, HttpMessage, HttpRequest};
+use actix_web::{dev::Payload, error, Error, FromRequest, HttpMessage, HttpRequest};
 use ng_gateway_domain::authentication::AuthenticatedPrincipal;
 use std::{
     future::{ready, Ready},
@@ -23,7 +23,7 @@ impl FromRequest for RequestContext {
     fn from_request(req: &HttpRequest, _: &mut Payload) -> Self::Future {
         let extensions = req.extensions();
         let Some(arrival) = extensions.get::<RequestArrival>() else {
-            return ready(Err(actix_web::error::ErrorServiceUnavailable(
+            return ready(Err(error::ErrorServiceUnavailable(
                 "Original API request witness is unavailable",
             )));
         };
@@ -35,3 +35,4 @@ impl FromRequest for RequestContext {
 }
 
 pub(crate) mod lifecycle;
+pub(crate) mod worker_readiness;

@@ -5,13 +5,15 @@ use crate::{
     persistence::configuration_state::ConfigurationState,
 };
 use ng_gateway_domain::domain::configuration::ConfigurationView;
+use ng_gateway_sdk::sdk;
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr,
     Statement, TransactionTrait,
 };
+use std::error::Error as StdError;
 
-async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn std::error::Error>> {
+async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn StdError>> {
     let installed = InstalledSqlite::new().await?;
     let mut options = ConnectOptions::new(installed.url());
     options.max_connections(1);
@@ -20,10 +22,10 @@ async fn database() -> Result<(InstalledSqlite, DatabaseConnection), Box<dyn std
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
-        [ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(), ng_gateway_sdk::sdk::SDK_VERSION.into(), "a".repeat(64).into()],
+        [sdk::SDK_BOOT_CONTRACT.into(), sdk::SDK_VERSION.into(), "a".repeat(64).into()],
     )).await?;
     execute(&db, "INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(1,1,'fixture','{}','{\"phase\":\"before\"}')").await?;
-    crate::channel_configuration::ChannelConfigurationRepository::insert_initial(&db, 1).await?;
+    Repository::insert_initial(&db, 1).await?;
     Ok((installed, db))
 }
 
@@ -38,7 +40,7 @@ async fn execute<C: ConnectionTrait>(db: &C, sql: &str) -> Result<(), DbErr> {
 
 #[tokio::test]
 async fn repeated_advance_and_late_finish_cannot_overwrite_a_new_desire(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (_installed, db) = database().await?;
     let initial = Repository::get(&db, 1)
         .await?
@@ -88,7 +90,7 @@ async fn repeated_advance_and_late_finish_cannot_overwrite_a_new_desire(
 }
 
 #[tokio::test]
-async fn concurrent_cas_advances_only_once() -> Result<(), Box<dyn std::error::Error>> {
+async fn concurrent_cas_advances_only_once() -> Result<(), Box<dyn StdError>> {
     let (_installed, db) = database().await?;
     let (first, second) = tokio::join!(
         Repository::advance(&db, 1, 1),
@@ -116,7 +118,7 @@ async fn concurrent_cas_advances_only_once() -> Result<(), Box<dyn std::error::E
 
 #[tokio::test]
 async fn desired_mutation_and_revision_roll_back_in_the_same_transaction(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (_installed, db) = database().await?;
     let transaction = db.begin().await?;
     execute(
@@ -152,7 +154,7 @@ async fn desired_mutation_and_revision_roll_back_in_the_same_transaction(
 
 #[tokio::test]
 async fn database_constraints_reject_impossible_states_and_preserve_valid_state(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (_installed, db) = database().await?;
     for assignment in [
         "desired_revision=0",
@@ -191,7 +193,7 @@ async fn database_constraints_reject_impossible_states_and_preserve_valid_state(
 
 #[tokio::test]
 async fn failure_keeps_applied_history_and_disabled_applies_its_exact_revision(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (_installed, db) = database().await?;
     Repository::mark_activating(&db, 1, 1).await?;
     Repository::mark_active(&db, 1, 1).await?;
@@ -213,7 +215,7 @@ async fn failure_keeps_applied_history_and_disabled_applies_its_exact_revision(
 
 #[tokio::test]
 async fn missing_rows_foreign_keys_and_revision_exhaustion_are_explicit(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (_installed, db) = database().await?;
     assert!(Repository::get(&db, 999).await?.is_none());
     assert!(matches!(

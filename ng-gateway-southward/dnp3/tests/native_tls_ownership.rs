@@ -9,20 +9,22 @@ use dnp3::{
         ClientState, ConnectOptions, EndpointList,
     },
 };
+use oneshot::Sender;
 use std::{
     env,
     error::Error,
-    io::{self, Read, Write},
+    io::{self, Read, Result as StdResult, Write},
     net::SocketAddr,
     path::PathBuf,
     time::Duration,
 };
 use tokio::{sync::oneshot, time::timeout};
+use tracing::Span;
 
 type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Report the native handshake outcome through a single bounded slot.
-struct AttemptOutcome(Option<oneshot::Sender<ClientState>>);
+struct AttemptOutcome(Option<Sender<ClientState>>);
 
 impl Listener<ClientState> for AttemptOutcome {
     fn update(&mut self, state: ClientState) -> MaybeAsync<()> {
@@ -36,7 +38,7 @@ impl Listener<ClientState> for AttemptOutcome {
 }
 
 /// Let the external observer sample the owned process at a stable lifetime boundary.
-fn checkpoint(phase: &str) -> io::Result<()> {
+fn checkpoint(phase: &str) -> StdResult<()> {
     {
         let mut output = io::stdout().lock();
         writeln!(output, "NG_DNP3_TLS {phase} 0")?;
@@ -86,7 +88,7 @@ async fn native_dnp3_tls_geometry_releases_signer_at_join() -> TestResult<()> {
         config,
     );
     checkpoint("before-peer")?;
-    let mut owner = OwnedMaster::spawn_task(channel, task, tracing::Span::none());
+    let mut owner = OwnedMaster::spawn_task(channel, task, Span::none());
     let outcome = async {
         let state = timeout(Duration::from_secs(12), receiver).await??;
         let connected = matches!(state, ClientState::Connected);

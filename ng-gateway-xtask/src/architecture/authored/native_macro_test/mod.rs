@@ -1,5 +1,11 @@
 //! Reconcile selected native macro inputs in a separately verified Cargo test context.
 
+use crate::architecture::{
+    authored::native_macro_test::upstream_pin::{Confirmation, Proof},
+    semantic_receipt,
+    workspace::Member,
+};
+use syn::ItemFn;
 mod cargo;
 mod upstream_pin;
 
@@ -14,18 +20,20 @@ use super::{
     native_review::{current_compiler, Artifact, TestWitness},
     SourceFinding, SourceNativeMacroCandidate, NATIVE_SAFETY,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    fs::{self, File},
     io::Read,
+    mem,
     path::{Path, PathBuf},
 };
 
 const EVIDENCE: &str = "NG_GATEWAY_NATIVE_TEST_MACRO_EVIDENCE";
-const CAPTURE: &str = "ng-gateway-xtask/policy/phase-01/capture_native_test_macros.py";
+const CAPTURE: &str = "ng-gateway-xtask/verification/architecture/capture_native_test_macros.py";
 const MAXIMUM: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -137,7 +145,7 @@ pub(super) struct Report {
     behavior_bound_items: usize,
     confirmed: Vec<TestFact>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    upstream_verified: Vec<upstream_pin::Confirmation>,
+    upstream_verified: Vec<Confirmation>,
     unresolved: Vec<Unresolved>,
 }
 
@@ -170,12 +178,12 @@ pub(super) struct Scope {
     behavior: BTreeMap<(PathBuf, String), String>,
     compiler: String,
     tokio_macros: BTreeSet<PathBuf>,
-    upstream_pin: Option<upstream_pin::Proof>,
+    upstream_pin: Option<Proof>,
     report: Report,
 }
 
 impl Scope {
-    pub(super) fn discover(root: &Path, workspace: &Workspace) -> Result<Option<Self>> {
+    pub(super) fn discover(root: &Path, workspace: &Workspace) -> AnyhowResult<Option<Self>> {
         let Some(relative) = env::var_os(EVIDENCE) else {
             return Ok(None);
         };
@@ -201,7 +209,7 @@ impl Scope {
             "Native test macro build uses another source, toolchain or profile"
         );
         let units = units(root, &input, &build)?;
-        let upstream_pin = upstream_pin::Proof::discover(root, &build, &units.upstream_pin)?;
+        let upstream_pin = Proof::discover(root, &build, &units.upstream_pin)?;
         let tool = input.semantic_tool.verified_path(root)?;
         let request_path = input.request.verified_path(root)?;
         let raw_path = input.raw.verified_path(root)?;
@@ -372,7 +380,7 @@ impl Scope {
         &mut self,
         root: &Path,
         row: &SourceNativeMacroCandidate<'_>,
-    ) -> Result<Option<(&'static str, bool)>> {
+    ) -> AnyhowResult<Option<(&'static str, bool)>> {
         let Some(file) = self.files.get_mut(&row.file) else {
             return Ok(None);
         };
@@ -486,13 +494,17 @@ impl Scope {
             cargo_source_sha256: self.report.cargo_source_sha256.clone(),
             capture_features: self.report.capture_features.clone(),
             behavior_bound_items: self.report.behavior_bound_items,
-            confirmed: std::mem::take(&mut self.report.confirmed),
+            confirmed: mem::take(&mut self.report.confirmed),
             upstream_verified,
-            unresolved: std::mem::take(&mut self.report.unresolved),
+            unresolved: mem::take(&mut self.report.unresolved),
         }
     }
 
-    pub(super) fn verify_current(&self, root: &Path, production: Option<&Identity>) -> Result<()> {
+    pub(super) fn verify_current(
+        &self,
+        root: &Path,
+        production: Option<&Identity>,
+    ) -> AnyhowResult<()> {
         ensure!(
             production
                 .is_none_or(|scope| scope.executable_sha256() == self.input.semantic_tool.sha256),
@@ -525,8 +537,8 @@ impl Scope {
     }
 }
 
-fn bounded(path: &Path) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+fn bounded(path: &Path) -> AnyhowResult<Vec<u8>> {
+    let file = File::open(path)?;
     let mut bytes = Vec::new();
     file.take(MAXIMUM + 1).read_to_end(&mut bytes)?;
     ensure!(
@@ -536,7 +548,7 @@ fn bounded(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode<T: DeserializeOwned>(root: &Path, artifact: &Artifact) -> Result<T> {
+fn decode<T: DeserializeOwned>(root: &Path, artifact: &Artifact) -> AnyhowResult<T> {
     Ok(serde_json::from_slice(&bounded(
         &artifact.verified_path(root)?,
     )?)?)
@@ -551,12 +563,12 @@ struct CargoContext<'a> {
 
 fn bind_file(
     root: &Path,
-    owner: &super::super::workspace::Member,
+    owner: &Member,
     file: &Path,
     queries: Vec<Query>,
     mut facts: impl Iterator<Item = ResultFact>,
     cargo: CargoContext<'_>,
-) -> Result<(BoundFile, Vec<Unresolved>)> {
+) -> AnyhowResult<(BoundFile, Vec<Unresolved>)> {
     let mut queries = queries.into_iter();
     let (Some(Query::ModuleContexts), Some(ResultFact::ModuleContexts { contexts })) =
         (queries.next(), facts.next())
@@ -604,7 +616,7 @@ fn bind_file(
         .strip_prefix(root)
         .context("Cargo test artifact escaped project")?;
     let path = checked_path(root, relative)?;
-    let executable_sha256 = super::super::semantic_receipt::digest(&path)?;
+    let executable_sha256 = semantic_receipt::digest(&path)?;
     let features = module
         .cfg_values
         .get("feature")
@@ -743,7 +755,7 @@ fn reconcile(
     file: &BoundFile,
     fact: ResultFact,
     tokio_macros: &BTreeSet<PathBuf>,
-) -> Result<Option<(Confirmed, String)>> {
+) -> AnyhowResult<Option<(Confirmed, String)>> {
     let ResultFact::ExpandedMacro {
         span,
         attribute_item,
@@ -760,7 +772,7 @@ fn reconcile(
     let Some(text) = cut(source, item) else {
         return Ok(None);
     };
-    let fn_item: syn::ItemFn = match syn::parse_str(text) {
+    let fn_item: ItemFn = match syn::parse_str(text) {
         Ok(item) => item,
         Err(_) => return Ok(None),
     };
@@ -879,7 +891,7 @@ fn reconcile(
 }
 
 /// Qualify the case with both the file-backed and the inline authored modules.
-fn test_selector(module: &Module, candidate: &Candidate, item: &syn::ItemFn) -> Option<String> {
+fn test_selector(module: &Module, candidate: &Candidate, item: &ItemFn) -> Option<String> {
     if !candidate.module_function {
         return None;
     }
@@ -896,7 +908,7 @@ fn test_selector(module: &Module, candidate: &Candidate, item: &syn::ItemFn) -> 
     )
 }
 
-fn complete_chain(sysroot: &Path, name: &str, expansions: &[Expansion]) -> Result<bool> {
+fn complete_chain(sysroot: &Path, name: &str, expansions: &[Expansion]) -> AnyhowResult<bool> {
     match (name, expansions) {
         ("assert_eq", [_]) => Ok(true),
         ("assert", [_, matches, panic]) => Ok(matches.parent_expansion == Some(0)
@@ -922,14 +934,15 @@ fn complete_chain(sysroot: &Path, name: &str, expansions: &[Expansion]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::{cut, test_selector, Module, Span};
-    use anyhow::{Context, Result};
+    use crate::architecture::authored;
+    use anyhow::{Context, Result as AnyhowResult};
     use std::{
         collections::{BTreeMap, BTreeSet},
         path::PathBuf,
     };
 
     #[test]
-    fn distinguishes_test_item_owners() -> Result<()> {
+    fn distinguishes_test_item_owners() -> AnyhowResult<()> {
         let source = r#"
 #[test]
 fn case() { assert_eq!(unsafe { *std::ptr::addr_of!(0) }, 0); }
@@ -956,7 +969,7 @@ fn helper() {
             cfg_flags: BTreeSet::new(),
             cfg_values: BTreeMap::new(),
         };
-        let inspected = super::super::inspect(source, None, false, None)?;
+        let inspected = authored::inspect(source, None, false, None)?;
         let selectors = inspected
             .native_macro_candidates
             .iter()
@@ -969,7 +982,7 @@ fn helper() {
                 let item = syn::parse_str(source)?;
                 Ok(test_selector(&module, candidate, &item))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<AnyhowResult<Vec<_>>>()?;
         assert_eq!(
             selectors,
             [

@@ -17,6 +17,7 @@ use ng_gateway_sdk::{
     supervision::converter::SouthwardModelConverter,
 };
 use ng_proto_cjt188::identity::{Di, MeterType};
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Default model converter for the CJ/T 188 driver.
@@ -125,7 +126,7 @@ impl SouthwardModelConverter for Cjt188Converter {
     }
 }
 
-fn validate_keys(config: &serde_json::Value, allowed: &[&str]) -> DriverResult<()> {
+fn validate_keys(config: &Value, allowed: &[&str]) -> DriverResult<()> {
     let object = config.as_object().ok_or_else(|| {
         DriverError::ConfigurationError("CJ/T188 configuration must be an object".into())
     })?;

@@ -12,25 +12,26 @@
 //! - The host sink callbacks MUST return quickly: copy + enqueue only.
 
 use crate::{
-    ffi::abi::{NgLogSink, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
-    log::{fields, InstalledLogSink},
+    admission::ByteBudget,
+    ffi::abi::{self, NgLogSink, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
+    log::{capture::Fields, fields, output::Output, InstalledLogSink},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use chrono::Utc;
+use serde::Serialize;
 use std::{
-    collections::VecDeque,
-    error, fmt,
+    fmt::Debug,
+    io::Result as StdResult,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc, Mutex, Once, OnceLock,
+        atomic::{AtomicU8, Ordering},
+        Arc, Once, OnceLock,
     },
-    time::Duration,
 };
-use tokio::{runtime::Handle, sync::Notify};
+use tokio::runtime::Handle;
 use tracing::{
     field::{Field, Visit},
     span::{Attributes, Id, Record},
-    Event, Level, Subscriber,
+    subscriber::set_global_default,
+    Event, Level, Metadata, Subscriber,
 };
 use tracing_log::LogTracer;
 use tracing_subscriber::{
@@ -39,58 +40,22 @@ use tracing_subscriber::{
     Layer,
 };
 
-/// Driver-side log bridge configuration.
-#[derive(Debug, Clone, Copy)]
-pub struct DriverLogBridgeConfig {
-    /// Max number of queued events before dropping oldest.
-    pub queue_capacity: usize,
-    /// Max bytes per log message (truncate beyond).
-    pub event_max_bytes: usize,
-    /// Max events per flush batch.
-    pub batch_max_events: usize,
-    /// Max bytes per flush batch.
-    pub batch_max_bytes: usize,
-}
-
-impl Default for DriverLogBridgeConfig {
-    fn default() -> Self {
-        Self {
-            queue_capacity: 10_000,
-            event_max_bytes: 8 * 1024,
-            batch_max_events: 256,
-            batch_max_bytes: 256 * 1024,
-        }
-    }
-}
-
-/// Internal driver-side shared state.
 struct DriverLogState {
-    sink: Mutex<Option<InstalledLogSink>>,
     max_level: AtomicU8,
-    cfg: DriverLogBridgeConfig,
-    queue: Mutex<VecDeque<DriverWireEvent>>,
-    notify: Notify,
-    flush_started: AtomicBool,
+    output: Arc<Output>,
 }
 
 static DRIVER_LOG_STATE: OnceLock<Arc<DriverLogState>> = OnceLock::new();
 static DRIVER_SUBSCRIBER_SETUP: Once = Once::new();
 
 /// Initialize driver-side log bridge state (idempotent).
-fn driver_state(cfg: DriverLogBridgeConfig) -> Arc<DriverLogState> {
-    DRIVER_LOG_STATE
-        .get_or_init(|| {
-            Arc::new(DriverLogState {
-                sink: Mutex::new(None),
-                // Default to INFO.
-                max_level: AtomicU8::new(level_to_u8(&tracing::Level::INFO)),
-                cfg,
-                queue: Mutex::new(VecDeque::new()),
-                notify: Notify::new(),
-                flush_started: AtomicBool::new(false),
-            })
+fn driver_state() -> Arc<DriverLogState> {
+    Arc::clone(DRIVER_LOG_STATE.get_or_init(|| {
+        Arc::new(DriverLogState {
+            max_level: AtomicU8::new(level_to_u8(&Level::INFO)),
+            output: Arc::new(Output::default()),
         })
-        .clone()
+    }))
 }
 
 /// Set the driver log sink (host registers this after loading the library).
@@ -102,10 +67,7 @@ pub unsafe fn set_log_sink(raw: NgLogSink) -> u32 {
     let Some(sink) = (unsafe { InstalledLogSink::new(raw) }) else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let st = driver_state(DriverLogBridgeConfig::default());
-    let mut guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(sink);
-    NG_STATUS_OK
+    driver_state().output.install(sink)
 }
 
 /// Set the max log level for this driver (dynamic).
@@ -113,7 +75,10 @@ pub unsafe fn set_log_sink(raw: NgLogSink) -> u32 {
 /// Level mapping:
 /// - 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
 pub fn set_max_level(level: u8) -> u32 {
-    let st = driver_state(DriverLogBridgeConfig::default());
+    let st = driver_state();
+    if !st.output.accepting() {
+        return abi::NG_STATUS_RESOURCE_RETIRED;
+    }
     st.max_level.store(level.min(4), Ordering::Relaxed);
     0
 }
@@ -122,14 +87,10 @@ pub fn set_max_level(level: u8) -> u32 {
 ///
 /// # Important
 /// This function must be called by the host loader. It should not block.
-pub fn init_driver_tracing(handle: Handle, debug: bool) {
-    let st = driver_state(DriverLogBridgeConfig::default());
+pub fn init_driver_tracing(handle: Handle, original: ByteBudget, debug: bool) -> StdResult<()> {
+    let st = driver_state();
     // Initialize max level according to debug flag (best-effort).
-    let init_level = if debug {
-        tracing::Level::DEBUG
-    } else {
-        tracing::Level::INFO
-    };
+    let init_level = if debug { Level::DEBUG } else { Level::INFO };
     st.max_level
         .store(level_to_u8(&init_level), Ordering::Relaxed);
 
@@ -141,13 +102,18 @@ pub fn init_driver_tracing(handle: Handle, debug: bool) {
             st: Arc::clone(&st),
         };
         let subscriber = tracing_subscriber::registry().with(layer);
-        let _ = tracing::subscriber::set_global_default(subscriber);
+        let _ = set_global_default(subscriber);
     });
 
-    // Start the flush task once.
-    if !st.flush_started.swap(true, Ordering::SeqCst) {
-        handle.spawn(driver_flush_loop(st));
-    }
+    st.output.start(&handle, original)
+}
+
+/// Fence new image events and poll the original flush task through callback return and join.
+pub fn poll_log_retirement() -> u32 {
+    let Some(state) = DRIVER_LOG_STATE.get() else {
+        return NG_STATUS_OK;
+    };
+    state.output.poll()
 }
 
 /// Driver bridge layer: capture events and enqueue into an internal bounded queue.
@@ -177,40 +143,37 @@ impl Visit for ChannelIdVisitor {
         }
     }
 
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_debug(&mut self, _field: &Field, _value: &dyn Debug) {}
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DriverWireSpan {
-    name: String,
+struct DriverWireSpan<'a> {
+    name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     channel_id: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fields: Option<Map<String, Value>>,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DriverWireEvent {
+struct DriverWireEvent<'a> {
     ts: i64,
-    /// Compact numeric level for zero-allocation encoding.
-    ///
-    /// Mapping: 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
     level_u8: u8,
-    target: String,
-    message: String,
+    target: &'a str,
+    message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fields: Option<Map<String, Value>>,
+    fields: Option<&'a Fields>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    span: Option<DriverWireSpan>,
+    span: Option<DriverWireSpan<'a>>,
 }
 
 impl<S> Layer<S> for DriverBridgeLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        if !self.st.output.accepting() {
+            return false;
+        }
         let max = self.st.max_level.load(Ordering::Relaxed);
         level_to_u8(metadata.level()) <= max
     }
@@ -255,152 +218,38 @@ where
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         // Fast-path filter (in case enabled() wasn't checked by registry for some callsites).
+        if !self.st.output.accepting() {
+            return;
+        }
         let meta = event.metadata();
         let max = self.st.max_level.load(Ordering::Relaxed);
         if level_to_u8(meta.level()) > max {
             return;
         }
 
-        let mut visitor = JsonVisitor::default();
-        event.record(&mut visitor);
-
-        // Best practice: `message` is the event body, it MUST NOT be duplicated inside `fields`.
-        // We extract it and remove it from the structured map to keep payload small and semantics clear.
-        let message = visitor
-            .fields
-            .remove(fields::MESSAGE)
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let message = truncate_utf8(&message, self.st.cfg.event_max_bytes);
-
+        let Some(mut capture) = self.st.output.capture(meta.fields().len()) else {
+            return;
+        };
+        event.record(&mut capture.fields);
+        capture.fields.order();
         let current_span: Option<SpanRef<'_, S>> = ctx.lookup_current();
         let span = current_span.as_ref().map(|s| {
             let channel_id = s.extensions().get::<ChannelIdExt>().and_then(|e| e.0);
             DriverWireSpan {
-                name: s.metadata().name().to_string(),
+                name: s.metadata().name(),
                 channel_id,
-                fields: None,
             }
         });
 
-        let fields = if visitor.fields.is_empty() {
-            None
-        } else {
-            Some(visitor.fields)
-        };
-
         let wire = DriverWireEvent {
-            ts: chrono::Utc::now().timestamp_millis(),
+            ts: Utc::now().timestamp_millis(),
             level_u8: level_to_u8(meta.level()),
-            target: meta.target().to_string(),
-            message,
-            fields,
+            target: meta.target(),
+            message: &capture.fields.message,
+            fields: (!capture.fields.is_empty()).then_some(&capture.fields),
             span,
         };
-
-        // Enqueue (drop-old-keep-new).
-        let mut q = self.st.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(wire);
-        while q.len() > self.st.cfg.queue_capacity {
-            q.pop_front();
-        }
-        drop(q);
-        self.st.notify.notify_one();
-    }
-}
-
-/// Background flush loop in driver runtime.
-async fn driver_flush_loop(st: Arc<DriverLogState>) {
-    loop {
-        // Wait for new logs (or periodic wakeup).
-        tokio::select! {
-            _ = st.notify.notified() => {}
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-
-        let sink = {
-            let guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
-            *guard
-        };
-        let Some(sink) = sink else { continue };
-
-        // Drain queue into a batch.
-        let mut batch: Vec<DriverWireEvent> = Vec::new();
-        let mut bytes_budget = st.cfg.batch_max_bytes;
-        {
-            let mut q = st.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while batch.len() < st.cfg.batch_max_events {
-                let Some(ev) = q.pop_front() else { break };
-                // Rough byte budget: message + target + overhead
-                let approx = ev
-                    .message
-                    .len()
-                    .saturating_add(ev.target.len())
-                    .saturating_add(256);
-                if approx > bytes_budget && !batch.is_empty() {
-                    // Put back and flush current batch.
-                    q.push_front(ev);
-                    break;
-                }
-                bytes_budget = bytes_budget.saturating_sub(approx);
-                batch.push(ev);
-            }
-        }
-
-        if batch.is_empty() {
-            continue;
-        }
-
-        if sink.batches() {
-            // JSON Lines batch.
-            let mut buf: Vec<u8> = Vec::with_capacity(st.cfg.batch_max_bytes.min(1024 * 1024));
-            for ev in batch.iter() {
-                let _ = serde_json::to_writer(&mut buf, ev);
-                buf.push(b'\n');
-            }
-            if !buf.is_empty() {
-                sink.emit_batch(&buf);
-            }
-        } else {
-            // Fallback: emit per event.
-            for ev in batch.iter() {
-                let mut buf: Vec<u8> = Vec::with_capacity(512);
-                let _ = serde_json::to_writer(&mut buf, ev);
-                sink.emit_event(&buf);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct JsonVisitor {
-    fields: Map<String, Value>,
-}
-
-impl Visit for JsonVisitor {
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value));
-    }
-    fn record_error(&mut self, field: &Field, value: &(dyn error::Error + 'static)) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(value.to_string()));
-    }
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.fields
-            .insert(field.name().to_string(), Value::from(format!("{value:?}")));
+        capture.publish(&wire);
     }
 }
 
@@ -416,17 +265,4 @@ fn level_to_u8(level: &Level) -> u8 {
     } else {
         4
     }
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = s[..cut].to_string();
-    out.push('…');
-    out
 }

@@ -6,7 +6,11 @@ use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use rustls::{pki_types::CertificateDer, RootCertStore};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::{fs::OpenOptions, io::Read};
+use std::{
+    fs::OpenOptions,
+    io::{ErrorKind as StdErrorKind, Read},
+    path::Path,
+};
 use tokio_util::sync::CancellationToken;
 
 /// The input charge survives transfer of the PEM bytes into the native client builder.
@@ -20,7 +24,7 @@ pub(crate) struct TlsCaMaterial {
 impl TlsCaMaterial {
     /// Read a single regular file without following a FIFO into an unbounded blocking wait.
     pub(crate) fn read(
-        path: &str,
+        path: impl AsRef<Path>,
         max_bytes: usize,
         max_certificates: usize,
         original: &ByteBudget,
@@ -60,12 +64,12 @@ impl TlsCaMaterial {
         let receiving = original
             .reserve(length)
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let mut pem = Vec::new();
         pem.try_reserve_exact(length)
             .map_err(|_| NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let mut block = [0u8; 4096];
         loop {
@@ -115,7 +119,7 @@ impl TlsCaMaterial {
             decoded
                 .try_reserve_exact(length.saturating_sub(decoded.len()))
                 .map_err(|_| NorthwardError::MemoryAdmission {
-                    kind: std::io::ErrorKind::OutOfMemory,
+                    kind: StdErrorKind::OutOfMemory,
                 })?;
             decoded.resize(length, 0);
             let der = certificate.decode_into(&mut decoded).map_err(invalid_pem)?;

@@ -5,9 +5,6 @@ publish = { workspace = true }
 version = { workspace = true }
 rust-version = { workspace = true }
 
-[features]
-phase01-observation = ["ng-gateway-native/phase01-observation"]
-
 # Local
 [dependencies.ng-gateway-error]
 workspace = true
@@ -20,7 +17,7 @@ workspace = true
 [dependencies.ng-gateway-repository]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.2.0"
+version = "=0.3.0"
 
 [dependencies.ng-engineering-iec61850]
 path = "../ng-gateway-engineering/iec61850"

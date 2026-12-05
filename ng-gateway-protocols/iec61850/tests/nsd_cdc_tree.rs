@@ -1,6 +1,7 @@
 //! Whole CDC trees retain SDO, enum and constructed evidence without replenishing budgets.
 
 use ng_proto_iec61850::{
+    engineering::Model,
     nsd::{
         presence::RuleSet,
         set::{Limits as SetLimits, NamespaceSet},
@@ -22,10 +23,7 @@ fn original() -> Result<Document, Error> {
 }
 
 /// Local SCL names differ from originals while complete type values are retained.
-fn declaration(
-    label: &str,
-    child_fields: &str,
-) -> Result<ng_proto_iec61850::engineering::Model, Box<dyn StdError>> {
+fn declaration(label: &str, child_fields: &str) -> Result<Model, Box<dyn StdError>> {
     let xml = format!(
         r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="whole-cdc-source"/><IED name="IED"><AccessPoint name="AP"><Server><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="Composite" type="PrivateComposite"/></LNodeType><DOType id="PrivateComposite" cdc="Composite"><SDO name="Child" type="PrivateSps"/><DA name="state" fc="ST" bType="Enum" type="PrivateState"/><DA name="data" fc="ST" bType="Struct" type="PrivateCompound"/></DOType><DOType id="PrivateSps" cdc="SPS">{child_fields}</DOType><DAType id="PrivateCompound"><BDA name="flag" bType="BOOLEAN"/></DAType><EnumType id="PrivateState"><EnumVal ord="1">{label}</EnumVal></EnumType></DataTypeTemplates></SCL>"#
     );

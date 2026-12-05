@@ -3,7 +3,7 @@
 pub mod stream;
 
 use crate::{CompressionFailure, Encoded, EncodingError};
-use std::ffi::c_void;
+use std::{ffi::c_void, mem};
 
 /// The exact vendored native ABI audited with zstd-sys2.1.2.
 const NATIVE_VERSION: u32 = 10507;
@@ -53,7 +53,7 @@ pub(super) fn encode<E>(
     workspace_bytes: usize,
     checkpoint: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), CompressionFailure<E>> {
-    if !workspace_bytes.is_multiple_of(std::mem::size_of::<AlignedWord>()) {
+    if !workspace_bytes.is_multiple_of(mem::size_of::<AlignedWord>()) {
         return Err(EncodingError::Invariant("zstd aligned workspace size").into());
     }
     checkpoint(workspace_bytes).map_err(CompressionFailure::Checkpoint)?;
@@ -106,10 +106,10 @@ pub(super) fn encode<E>(
 mod tests {
     use super::{encode, CompressionFailure, Encoded, EncodingError};
     use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-    use std::{convert::Infallible, io};
+    use std::{convert::Infallible, io::Result as StdResult};
 
     #[test]
-    fn rejects_partial_workspace_word() -> io::Result<()> {
+    fn rejects_partial_workspace_word() -> StdResult<()> {
         let budget = ByteBudget::try_new(4096)?;
         let baseline = budget.used_bytes();
         let mut output = Encoded {

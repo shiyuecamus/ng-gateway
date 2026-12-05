@@ -1,9 +1,8 @@
 //! Complete subscription projections retain native rows, query text, and argument receipts.
 
-use crate::persistence::app_sub::Ids;
-use futures_util::StreamExt;
+use crate::persistence::{app_sub::Ids, read_snapshot::ReadSnapshot};
 use ng_gateway_domain::{
-    domain::app_sub::{AppSubInfo, AppSubPageQuery},
+    domain::app_sub::{AppSubInfo, AppSubPageQuery, DeviceDirectoryQuery},
     error::storage::StorageError,
     ports::app_sub::{
         AppSubIdsDecoder, AppSubJsonError, AppSubPageBounds, AppSubReadError as ReadError,
@@ -18,28 +17,29 @@ use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
-        Arguments, Either, Executor, Row, Sqlite, Type, ValueRef,
+        Arguments, Row, Sqlite, Type, ValueRef,
     },
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
 use std::mem::size_of;
 
 /// The complete original AppSubInfo projection in declaration order.
 const SELECT: &str = "SELECT id,app_id,all_devices,device_ids,priority FROM app_sub";
-/// The count query remains independent from the subsequent row selection.
+/// The count uses the same filter and snapshot as the selected rows.
 const COUNT: &str = "SELECT COUNT(*) FROM app_sub";
 
 /// Keep SQLx query errors in the original storage category.
-fn database(error: sqlx::Error) -> ReadError {
+fn database(error: SqlxError) -> ReadError {
     StorageError::database(DbErr::Query(RuntimeErr::SqlxError(error.into()))).into()
 }
 
 /// Preserve acquisition failures without changing the pool error category.
-fn acquire(error: sqlx::Error) -> ReadError {
+fn acquire(error: SqlxError) -> ReadError {
     let error = match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     };
     StorageError::database(error).into()
@@ -79,12 +79,10 @@ fn ids_json(row: &QueryResult) -> Result<Option<&[u8]>, ReadError> {
     if raw.is_null() {
         return Ok(None);
     }
-    if !<Option<sqlx::types::Json<Ids>> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+    if !<Option<Json<Ids>> as Type<Sqlite>>::compatible(&raw.type_info()) {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{:?}", "device_ids"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<sqlx::types::Json<Ids>>>(
-                &raw.type_info(),
-            ),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<Json<Ids>>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked("device_ids")
@@ -167,7 +165,7 @@ pub(super) struct AppSubSnapshot {
 }
 
 impl AppSubSnapshot {
-    /// Count then read rows without a transaction, preserving all original filters.
+    /// Capture the count and filtered rows in one read transaction.
     pub(super) async fn page(
         db: &DatabaseConnection,
         params: AppSubPageQuery,
@@ -177,32 +175,41 @@ impl AppSubSnapshot {
         let page_size = window.page_size();
         Self::sqlite(db)?;
         let original = receiving.budget();
-        let total = {
-            let sql = AppSubSql::page(original, &params, true)?;
-            let arguments = Self::arguments(params.app_id, None, original)?;
-            let rows = Self::read_rows(db, original, sql, arguments).await?;
-            if rows.len() != 1 {
-                return Err(database(sqlx::Error::Protocol(
-                    "subscription count snapshot is not singular".into(),
-                )));
-            }
-            let row = rows.first().ok_or_else(|| {
-                database(sqlx::Error::Protocol(
-                    "subscription count snapshot lost its row".into(),
-                ))
-            })?;
-            let count: i64 = row.try_get_by_index(0).map_err(StorageError::database)?;
-            u64::try_from(count).map_err(|_| {
-                StorageError::database(DbErr::Type("negative subscription count".into()))
-            })?
-        };
-        let sql = AppSubSql::page(original, &params, false)?;
-        let arguments = Self::arguments(
-            params.app_id,
-            Some((i64::from(page_size), window.offset())),
-            original,
-        )?;
-        let rows = Self::read_rows(db, original, sql, arguments).await?;
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total = {
+                let sql = AppSubSql::page(original, &params, true)?;
+                let arguments = Self::arguments(params.app_id, None, original)?;
+                let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+                if rows.len() != 1 {
+                    return Err(database(SqlxError::Protocol(
+                        "subscription count snapshot is not singular".into(),
+                    )));
+                }
+                let row = rows.first().ok_or_else(|| {
+                    database(SqlxError::Protocol(
+                        "subscription count snapshot lost its row".into(),
+                    ))
+                })?;
+                let count: i64 = row.try_get_by_index(0).map_err(StorageError::database)?;
+                u64::try_from(count).map_err(|_| {
+                    StorageError::database(DbErr::Type("negative subscription count".into()))
+                })?
+            };
+            let sql = AppSubSql::page(original, &params, false)?;
+            let arguments = Self::arguments(
+                params.app_id,
+                Some((i64::from(page_size), window.offset())),
+                original,
+            )?;
+            let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+            Ok((total, rows))
+        })
+        .await?;
         Ok(Self {
             rows,
             pagination: Some(AppSubPageBounds {
@@ -260,7 +267,7 @@ impl AppSubSnapshot {
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(app_id)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         if let Some((page_size, offset)) = paging {
@@ -269,11 +276,11 @@ impl AppSubSnapshot {
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(page_size)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
             arguments
                 .add(offset)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(arguments)
@@ -302,59 +309,33 @@ impl AppSubSnapshot {
         sql: AppSubSql,
         arguments: SqliteArguments,
     ) -> Result<Buffer<QueryResult>, ReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut rows = Buffer::default();
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            // The stream borrows owned SQL, so it retires before that String and
-            // its local credit. Native argument copies carry their independent
-            // original-domain owner even if the accepted task is truly aborted.
-            // SQLite private statement-cache metadata remains its existing boundary.
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: AppSubSql,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, ReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql.text.as_str()),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if rows.len() == rows.capacity() {
-                            let capacity = rows.capacity().checked_mul(2).map(|value| value.max(4));
-                            match capacity {
-                                Some(capacity) => {
-                                    if rows.try_grow_capacity(original, capacity).is_err() {
-                                        first_error = Some(ReadError::Capacity);
-                                    }
-                                }
-                                None => first_error = Some(ReadError::Capacity),
-                            }
-                        }
-                        if first_error.is_none() && rows.try_push_with(|| row.into()).is_err() {
-                            first_error = Some(ReadError::Capacity);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        drop(sql);
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "subscription snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(rows)
+                || ReadError::Capacity,
+                database,
+                "subscription snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 
@@ -378,7 +359,7 @@ impl AppSubRows for AppSubSnapshot {
                 .map(|bytes| {
                     decode_ids(bytes).map_err(|error| match error {
                         AppSubJsonError::Capacity => ReadError::Capacity,
-                        AppSubJsonError::Decode(error) => database(sqlx::Error::ColumnDecode {
+                        AppSubJsonError::Decode(error) => database(SqlxError::ColumnDecode {
                             index: format!("{:?}", "device_ids"),
                             source: Box::new(error),
                         }),
@@ -395,4 +376,91 @@ impl AppSubRows for AppSubSnapshot {
             })
         })())
     }
+}
+
+/// Append fixed-width arguments in SELECT/WHERE/LIMIT order, retaining their real source budget.
+fn directory_arguments(
+    original: &ByteBudget,
+    query: DeviceDirectoryQuery,
+    last_id: Option<i32>,
+) -> Result<SqliteArguments, ReadError> {
+    let owner = AppSubSnapshot::argument_owner(original)?;
+    let mut args = SqliteArguments::default();
+    args.retain_data(&owner).map_err(|_| ReadError::Capacity)?;
+    let count = 2 + usize::from(query.channel_id.is_some()) + usize::from(last_id.is_some());
+    owner
+        .grow(count * size_of::<i64>())
+        .map_err(|_| ReadError::Capacity)?;
+    args.reserve(count, 0);
+    let mut bind = |value: i64| args.add(value).map_err(SqlxError::Encode).map_err(database);
+    if let Some(last_id) = last_id {
+        bind(i64::from(last_id))?;
+    }
+    if let Some(channel) = query.channel_id {
+        bind(i64::from(channel))?;
+    }
+    bind(query.after_id.map_or(i64::MIN, i64::from))?;
+    bind(i64::from(query.page_size()) + i64::from(last_id.is_some()))?;
+    Ok(args)
+}
+
+/// Reserve the selected native name bytes before SQLite materializes them. Both statements use
+/// the same read snapshot. An extra ID determines continuation without loading that row's name.
+pub(super) async fn device_directory(
+    db: &DatabaseConnection,
+    query: DeviceDirectoryQuery,
+    receiving: &DataLease,
+    visit: &mut dyn for<'row> FnMut(i32, &'row str) -> Result<(), ReadError>,
+) -> Result<Option<i32>, ReadError> {
+    AppSubSnapshot::sqlite(db)?;
+    let original = receiving.budget();
+    let (sizes, names) = if query.channel_id.is_some() {
+        ("SELECT MAX(id),COALESCE(SUM(bytes),0) FROM (SELECT id,octet_length(device_name) AS bytes FROM device INDEXED BY idx_device_channel_id WHERE channel_id=? AND id>? ORDER BY id LIMIT ?)",
+         "SELECT id,CASE WHEN id<=? THEN device_name END FROM device INDEXED BY idx_device_channel_id WHERE channel_id=? AND id>? ORDER BY id LIMIT ?")
+    } else {
+        ("SELECT MAX(id),COALESCE(SUM(bytes),0) FROM (SELECT id,octet_length(name) AS bytes FROM channel WHERE id>? ORDER BY id LIMIT ?)",
+         "SELECT id,CASE WHEN id<=? THEN name END FROM channel WHERE id>? ORDER BY id LIMIT ?")
+    };
+    let connection = db
+        .get_sqlite_connection_pool()
+        .acquire()
+        .await
+        .map_err(acquire)?;
+    let selected = ReadSnapshot::page(connection, database, async |snapshot| {
+        let metadata =
+            sqlx::query_with::<Sqlite, _>(sizes, directory_arguments(original, query, None)?)
+                .fetch_one(&mut *snapshot.connection)
+                .await
+                .map_err(database)?;
+        let Some(last_id) = metadata.try_get::<Option<i32>, _>(0).map_err(database)? else {
+            return Ok(None);
+        };
+        let name_bytes = usize::try_from(metadata.try_get::<i64, _>(1).map_err(database)?)
+            .map_err(|_| ReadError::Capacity)?;
+        let names_credit = original.reserve(name_bytes).ok_or(ReadError::Capacity)?;
+        let rows = snapshot
+            .rows(
+                original,
+                names,
+                directory_arguments(original, query, Some(last_id))?,
+                || ReadError::Capacity,
+                database,
+                "device directory selection did not complete once",
+            )
+            .await?;
+        Ok(Some((rows, names_credit, last_id)))
+    })
+    .await?;
+    let Some((rows, _names_credit, last_id)) = selected else {
+        return Ok(None);
+    };
+    let size = query.page_size() as usize;
+    for row in rows.iter().take(size) {
+        let row = native(row)?;
+        visit(
+            row.try_get(0).map_err(database)?,
+            row.try_get(1).map_err(database)?,
+        )?;
+    }
+    Ok((rows.len() > size).then_some(last_id))
 }

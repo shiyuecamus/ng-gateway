@@ -10,10 +10,16 @@ use crate::{
     mapping,
     report_projection::ReportProjection,
 };
+use binding::Issue;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use mms::{
+    InformationReport, Limits as MmsLimits, ObjectName, Pdu, Request, Response, VariableAccess,
+    WriteResult,
+};
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_iec61850::{
+    asn1::DecodeBudget,
     ber::BitString,
     mms::{
         codec as mms,
@@ -26,18 +32,21 @@ use ng_proto_iec61850::{
         },
     },
 };
+use rcb::Layout;
+use report::Limits as ReportLimits;
 use std::{
     borrow::Cow,
     collections::HashSet,
-    mem::size_of,
+    mem::{self, size_of},
     time::{Duration, Instant},
 };
+use tokio::time as tokio_time;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct ReportActivation {
     pub source_index: usize,
     pub source_epoch: u64,
-    pub layout: rcb::Layout,
+    pub layout: Layout,
     pub activation: Activation,
     pub projection: ReportProjection,
 }
@@ -48,14 +57,14 @@ impl ReportActivation {
         &mut self,
         action: Action,
         raw: &[u8],
-        codec_limits: mms::Limits,
+        codec_limits: MmsLimits,
     ) -> DriverResult<()> {
         let pdu = mms::decode(raw, codec_limits, &mut budget()?).map_err(error)?;
         match (action, pdu) {
             (
                 Action::ReadRcb,
-                mms::Pdu::Response {
-                    service: mms::Response::Read { results, .. },
+                Pdu::Response {
+                    service: Response::Read { results, .. },
                     ..
                 },
             ) => {
@@ -71,8 +80,8 @@ impl ReportActivation {
                 | Action::WriteEntryId(_)
                 | Action::WriteTrgOps(_)
                 | Action::WriteRptEna(_),
-                mms::Pdu::Response {
-                    service: mms::Response::Write { results },
+                Pdu::Response {
+                    service: Response::Write { results },
                     ..
                 },
             ) => {
@@ -80,7 +89,7 @@ impl ReportActivation {
                     return Err(error("RCB write result count differs from request"));
                 };
                 self.activation
-                    .write_result(matches!(result, mms::WriteResult::Success))
+                    .write_result(matches!(result, WriteResult::Success))
                     .map_err(error)
             }
             (
@@ -89,7 +98,7 @@ impl ReportActivation {
                 | Action::WriteEntryId(_)
                 | Action::WriteTrgOps(_)
                 | Action::WriteRptEna(_),
-                mms::Pdu::ConfirmedError { .. } | mms::Pdu::Reject(_),
+                Pdu::ConfirmedError { .. } | Pdu::Reject(_),
             ) => self.activation.write_result(false).map_err(error),
             (_, other) => Err(error(format!(
                 "unexpected RCB activation response: {other:?}"
@@ -124,7 +133,7 @@ impl EarlyReports {
         others
             .try_reserve(self.frames.len())
             .map_err(|cause| error(format!("early report transfer allocation failed: {cause}")))?;
-        for frame in std::mem::take(&mut self.frames) {
+        for frame in mem::take(&mut self.frames) {
             if frame.source_index == source_index {
                 selected.push(frame);
             } else {
@@ -150,9 +159,9 @@ pub(crate) fn write_attribute(
     deadline: Instant,
 ) -> DriverResult<PendingWrite> {
     link.prepare_request(
-        &mms::Request::Write {
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+        &Request::Write {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed(&source.rcb.domain),
                     item: Cow::Owned(format!("{}${attribute}", source.rcb.item)),
                 }]
@@ -207,10 +216,10 @@ fn prepare_action(
             write_attribute(link, source, "RptEna", Data::Boolean(value), deadline)
         }
         Action::ReadRcb => link.prepare_request(
-            &mms::Request::Read {
+            &Request::Read {
                 specification_with_result: false,
-                access: mms::VariableAccess::Explicit(
-                    vec![mms::ObjectName::Domain {
+                access: VariableAccess::Explicit(
+                    vec![ObjectName::Domain {
                         domain: Cow::Borrowed(&source.rcb.domain),
                         item: Cow::Borrowed(&source.rcb.item),
                     }]
@@ -250,7 +259,7 @@ pub(crate) fn route_report(
     let report = report::decode(
         frame.into_report(),
         binding.member_count(),
-        report::Limits {
+        ReportLimits {
             max_members: limits.max_dataset_members,
             max_binding_bytes: limits.max_schema_bytes,
         },
@@ -258,7 +267,7 @@ pub(crate) fn route_report(
     .map_err(error)?;
     match binding.validate(&report) {
         Ok(()) => {}
-        Err(binding::Issue::BufferOverflow) => {
+        Err(Issue::BufferOverflow) => {
             buffered.requires_resync.insert(index);
         }
         Err(cause) => return Err(error(format!("MMS report binding changed: {cause}"))),
@@ -292,7 +301,7 @@ pub(crate) fn route_report(
 }
 
 pub(crate) fn source_index(
-    information: &mms::InformationReport<'_>,
+    information: &InformationReport<'_>,
     catalog: &MmsCatalog,
 ) -> DriverResult<usize> {
     let Some(AccessResult::Success(Data::VisibleString(id))) = information.results.first() else {
@@ -306,7 +315,7 @@ pub(crate) fn source_index(
 }
 
 enum ExchangeEvent {
-    Received(DriverResult<(Bytes, ng_proto_iec61850::asn1::DecodeBudget)>),
+    Received(DriverResult<(Bytes, DecodeBudget)>),
     Written(DriverResult<WriteStep>),
 }
 
@@ -364,7 +373,7 @@ pub(crate) async fn activate(
                 let event = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                    _ = tokio::time::sleep_until(deadline.into()) => return Err(error("RCB activation deadline elapsed")),
+                    _ = tokio_time::sleep_until(deadline.into()) => return Err(error("RCB activation deadline elapsed")),
                     received = link.receive_mms() => ExchangeEvent::Received(received),
                     progress = writer.advance(&mut pending), if !written => ExchangeEvent::Written(progress),
                 };

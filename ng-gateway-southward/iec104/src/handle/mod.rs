@@ -5,6 +5,13 @@ use super::{
         TimeInterpretation,
     },
 };
+use crate::{
+    connection::ReceivedAsdu,
+    control,
+    query::Target,
+    session::Schedule,
+    time::{source_instant, EncodeTime},
+};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -21,7 +28,7 @@ use ng_gateway_models::{
     value::{data_type::DataType, NGValue, NGValueCastError},
 };
 use ng_gateway_sdk::{
-    collection::output::CollectionOutput,
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
@@ -41,14 +48,17 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 use ng_proto_iec104::{
-    asdu::{Address, Asdu, Cause, Transmission, TypeId},
+    asdu::{Address, Asdu, Cause, Identifier, Transmission, TypeId, VariableStructure},
     command::{
-        CounterQualifier, Double, InterrogationQualifier, Message as CommandMessage,
-        Object as CommandObject, OutputMode, Regulating, Request as CommandRequest,
-        SetpointQualifier, Single, StepDirection, SwitchState, Value as CommandValue,
+        CounterQualifier, Double, Error as CommandError, InterrogationQualifier,
+        Message as CommandMessage, Object as CommandObject, OutputMode, Regulating,
+        Request as CommandRequest, SetpointQualifier, Single, StepDirection, SwitchState,
+        Value as CommandValue,
     },
+    confirmation::Operation,
     information::{NormalizedValue, QualityDescriptor, QualityFlags},
     monitoring::{Error as MonitoringError, Message, Value},
+    time::Source,
 };
 use std::{
     collections::HashMap,
@@ -56,7 +66,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tracing::instrument;
 
@@ -86,7 +96,7 @@ pub struct Iec104Handle {
     /// Current active protocol session (present only when Connected/Ready).
     session: ArcSwapOption<LiveSession>,
     /// Best-effort reconnect request handle (set on each attempt).
-    reconnect: ArcSwapOption<ng_gateway_sdk::supervision::protocol::ReconnectHandle>,
+    reconnect: ArcSwapOption<ReconnectHandle>,
     /// CA -> CaSnapshot (supports multiple devices per CA)
     ca_to_snapshot: Arc<DashMap<u16, ArcSwap<CaSnapshot>>>,
     /// Metrics
@@ -157,7 +167,7 @@ fn push_unmatched_ioa(stats: &mut ExtractStats, ioa: Address) {
 #[derive(Clone, Copy)]
 struct SampleTime {
     received_time: DateTime<Utc>,
-    source: Option<ng_proto_iec104::time::Source>,
+    source: Option<Source>,
     interpretation: Option<TimeInterpretation>,
     transmission: Transmission,
 }
@@ -165,7 +175,7 @@ impl SampleTime {
     fn quality(self, absolute_time_present: bool) -> Option<TimeQuality> {
         let source = self.source?;
         let (fields_valid, summer_time, substituted, bytes, protocol, bit_len) = match source {
-            ng_proto_iec104::time::Source::Partial(value) => (
+            Source::Partial(value) => (
                 value.valid(),
                 None,
                 value.substituted(),
@@ -173,7 +183,7 @@ impl SampleTime {
                 "iec104.cp24time2a",
                 24,
             ),
-            ng_proto_iec104::time::Source::Full(value) => (
+            Source::Full(value) => (
                 value.fields_valid(),
                 Some(value.fields().summer_time),
                 value.fields().substituted,
@@ -185,11 +195,11 @@ impl SampleTime {
         Some(TimeQuality {
             validity: if !fields_valid {
                 QualityValidity::Invalid
-            } else if matches!(source, ng_proto_iec104::time::Source::Full(_)) {
+            } else if matches!(source, Source::Full(_)) {
                 if self.interpretation.is_none()
                     || matches!(self.interpretation, Some(TimeInterpretation::Unknown {}))
                     || matches!((source, self.interpretation),
-                    (ng_proto_iec104::time::Source::Full(value), Some(TimeInterpretation::Fixed {summer_offset_minutes:None,..})) if value.fields().summer_time)
+                    (Source::Full(value), Some(TimeInterpretation::Fixed {summer_offset_minutes:None,..})) if value.fields().summer_time)
                 {
                     QualityValidity::Unknown
                 } else if absolute_time_present {
@@ -233,7 +243,7 @@ fn push_point_value(
     ));
     let source_time = time
         .source
-        .and_then(|value| crate::time::source_instant(value, time.interpretation));
+        .and_then(|value| source_instant(value, time.interpretation));
     let mut pv = PointSample::observed(
         meta.point_id,
         Arc::clone(&meta.point_key),
@@ -244,17 +254,15 @@ fn push_point_value(
     if source_time.is_none() {
         pv.source_time_status = match time.source {
             None => SourceTimeStatus::NotProvided,
-            Some(ng_proto_iec104::time::Source::Partial(_)) => SourceTimeStatus::Partial,
-            Some(ng_proto_iec104::time::Source::Full(value)) if !value.fields_valid() => {
-                SourceTimeStatus::Invalid
-            }
-            Some(ng_proto_iec104::time::Source::Full(_))
+            Some(Source::Partial(_)) => SourceTimeStatus::Partial,
+            Some(Source::Full(value)) if !value.fields_valid() => SourceTimeStatus::Invalid,
+            Some(Source::Full(_))
                 if time.interpretation.is_none()
                     || matches!(time.interpretation, Some(TimeInterpretation::Unknown {})) =>
             {
                 SourceTimeStatus::Uninterpreted
             }
-            Some(ng_proto_iec104::time::Source::Full(value))
+            Some(Source::Full(value))
                 if matches!(
                     time.interpretation,
                     Some(TimeInterpretation::Fixed {
@@ -482,7 +490,7 @@ impl Iec104Handle {
     }
 
     /// Compile a deterministic, byte-bounded plan before opening a transport.
-    pub(crate) fn interrogation_targets(&self) -> DriverResult<Vec<crate::query::Target>> {
+    pub(crate) fn interrogation_targets(&self) -> DriverResult<Vec<Target>> {
         let config = &self.inner.config;
         let general =
             config.auto_startup_general_interrogation || config.periodic_gi_interval_secs > 0;
@@ -495,7 +503,7 @@ impl Iec104Handle {
             .ok_or_else(|| {
                 DriverError::ConfigurationError("Interrogation target count overflow".into())
             })?;
-        let per_target = crate::session::Schedule::retained_bytes_per_target();
+        let per_target = Schedule::retained_bytes_per_target();
         if count > config.send_queue_capacity
             || count
                 .checked_mul(per_target)
@@ -517,10 +525,10 @@ impl Iec104Handle {
             })?;
         for ca in self.list_known_cas() {
             if counter {
-                targets.push(crate::query::Target::Counter { ca, qcc });
+                targets.push(Target::Counter { ca, qcc });
             }
             if general {
-                targets.push(crate::query::Target::General { ca, qoi });
+                targets.push(Target::General { ca, qoi });
             }
         }
         for &target in &targets {
@@ -723,9 +731,9 @@ impl Iec104Handle {
     /// - Publishing is best-effort; backpressure errors are accounted in metrics.
     pub fn process_asdu(
         &self,
-        received: &crate::connection::ReceivedAsdu,
+        received: &ReceivedAsdu,
         generation: IngressGeneration,
-        maximum_age: Option<std::time::Duration>,
+        maximum_age: Option<Duration>,
     ) -> SourceActivity {
         let asdu = &received.asdu;
         let start_ts = Instant::now();
@@ -876,7 +884,7 @@ impl Iec104Handle {
         };
         let time = if type_id.needs_time() {
             Some(
-                crate::time::EncodeTime {
+                EncodeTime {
                     instant: Utc::now(),
                     interpretation: self.inner.config.source_time.ok_or_else(|| {
                         DriverError::ConfigurationError(
@@ -892,9 +900,7 @@ impl Iec104Handle {
             None
         };
         let cast = |error: NGValueCastError| DriverError::ValidationError(error.to_string());
-        let fail = |error: ng_proto_iec104::command::Error| {
-            DriverError::ValidationError(error.to_string())
-        };
+        let fail = |error: CommandError| DriverError::ValidationError(error.to_string());
         let state = |field: &'static str| -> DriverResult<u8> {
             let numeric = f64::try_from(value).map_err(cast)?;
             match numeric {
@@ -971,9 +977,9 @@ impl Iec104Handle {
             }
         };
         let message = CommandMessage::try_from((
-            ng_proto_iec104::asdu::Identifier {
+            Identifier {
                 type_id,
-                variable: ng_proto_iec104::asdu::VariableStructure::try_from((false, 1))
+                variable: VariableStructure::try_from((false, 1))
                     .map_err(|error| DriverError::ValidationError(error.to_string()))?,
                 transmission: cot,
                 originator: 0,
@@ -988,7 +994,7 @@ impl Iec104Handle {
         .map_err(fail)?;
         let request = CommandRequest::try_from(message).map_err(fail)?;
         let request = if mode == ControlMode::SelectBeforeOperate {
-            CommandRequest::try_from((request, ng_proto_iec104::confirmation::Operation::Select))
+            CommandRequest::try_from((request, Operation::Select))
                 .map_err(|error| DriverError::ValidationError(error.to_string()))?
         } else {
             request
@@ -1034,7 +1040,7 @@ impl Iec104Handle {
             ));
         }
         let actual =
-            crate::control::binding_for_commands(context.target().binding.authority_id, &commands)?;
+            control::binding_for_commands(context.target().binding.authority_id, &commands)?;
         if !context.target().binding.covers(&actual) {
             return Err(DriverError::ValidationError(
                 "IEC104 command footprint is outside the authorized physical binding".into(),
@@ -1113,15 +1119,15 @@ impl SouthwardHandle for Iec104Handle {
                 commands
             }
         };
-        crate::control::binding_for_commands(authority_id, &commands)
+        control::binding_for_commands(authority_id, &commands)
     }
 
     #[instrument(level = "debug", skip_all)]
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         CollectionOutput::new(
             &context,
             items
@@ -1192,14 +1198,16 @@ mod sample_quality_tests {
     use super::{descriptor_quality, pack_key, qds_quality, Iec104Handle, PointMeta, PointsMap};
     use crate::types::TimeInterpretation;
     use bytes::Bytes;
+    use chrono::{DateTime, Utc};
     use ng_gateway_models::{
         sample::QualityValidity,
         value::{data_type::DataType, NGValue},
     };
     use ng_gateway_sdk::{southward::types::DataPointType, transform::Transform};
     use ng_proto_iec104::{
-        asdu::{Address, Asdu, TypeId},
+        asdu::{Address, Asdu, Error as AsduError, TypeId, VariableStructure},
         information::{OutputCircuits, QualityDescriptor, QualityFlags, StartEvents},
+        monitoring::Error as MonitoringError,
     };
     use std::{error::Error, sync::Arc};
 
@@ -1251,14 +1259,13 @@ mod sample_quality_tests {
                     &points,
                     &asdu,
                     None,
-                    chrono::DateTime::from_timestamp(946684800, 123456789)
-                        .ok_or("captured time absent")?,
+                    DateTime::from_timestamp(946684800, 123456789).ok_or("captured time absent")?,
                 )?;
                 assert_eq!(stats.matched_infos, 1);
                 let sample = &values.get(&1).ok_or("step sample absent")?.1[0];
                 assert_eq!(
                     sample.received_time,
-                    chrono::DateTime::from_timestamp(946684800, 123456789)
+                    DateTime::from_timestamp(946684800, 123456789)
                 );
                 // The unadmitted observation starts at reception; Core owns the publication clock.
                 assert_eq!(
@@ -1319,12 +1326,8 @@ mod sample_quality_tests {
             let asdu = Asdu::try_from(Bytes::from(vec![
                 30, 1, 0x83, 0, 1, 0, 7, 0, 0, 1, 0xd2, 4, flags, 3, 5, 6, 26,
             ]))?;
-            let (values, stats) = Iec104Handle::extract_values_by_kind(
-                &points,
-                &asdu,
-                interpretation,
-                chrono::Utc::now(),
-            )?;
+            let (values, stats) =
+                Iec104Handle::extract_values_by_kind(&points, &asdu, interpretation, Utc::now())?;
             assert_eq!(stats.matched_infos, 1);
             let sample = &values.get(&1).ok_or("sample absent")?.1[0];
             assert_eq!(sample.source_quality.test, Some(true));
@@ -1380,7 +1383,7 @@ mod sample_quality_tests {
             }
             let asdu = Asdu::try_from(Bytes::from(bytes))?;
             let (values, stats) =
-                Iec104Handle::extract_values_by_kind(&points, &asdu, None, chrono::Utc::now())?;
+                Iec104Handle::extract_values_by_kind(&points, &asdu, None, Utc::now())?;
             assert_eq!(stats.total_infos, 2);
             assert_eq!(stats.matched_infos, 2);
             let (_, samples, attributes) = values.get(&1).ok_or("device samples absent")?;
@@ -1398,9 +1401,7 @@ mod sample_quality_tests {
         let overflow = Asdu::try_from(Bytes::from_static(&[
             1, 0x82, 3, 0, 1, 0, 0xff, 0xff, 0xff, 0, 1,
         ]));
-        assert!(
-            matches!(overflow, Err(error) if error == ng_proto_iec104::asdu::Error::Address(0x01000000))
-        );
+        assert!(matches!(overflow, Err(error) if error == AsduError::Address(0x01000000)));
         Ok(())
     }
 
@@ -1447,21 +1448,18 @@ mod sample_quality_tests {
         );
         let asdu = Asdu::try_from(Bytes::from_static(&[21, 1, 3, 0, 1, 0, 7, 0, 1, 0, 0x80]))?;
         let (values, stats) =
-            Iec104Handle::extract_values_by_kind(&points, &asdu, None, chrono::Utc::now())?;
+            Iec104Handle::extract_values_by_kind(&points, &asdu, None, Utc::now())?;
         assert_eq!(stats.matched_infos, 1);
         let sample = &values.get(&1).ok_or("normalized sample absent")?.1[0];
         assert_eq!(sample.value, Some(NGValue::Float64(-1.0)));
         assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);
         assert_eq!(sample.source_quality.raw, None);
         let mut invalid = asdu;
-        invalid.identifier.variable =
-            ng_proto_iec104::asdu::VariableStructure::try_from((false, 2))?;
+        invalid.identifier.variable = VariableStructure::try_from((false, 2))?;
         invalid.raw = Bytes::from_static(&[7, 0, 1, 0, 0x80, 8, 0, 1, 0]);
         assert!(matches!(
-            Iec104Handle::extract_values_by_kind(&points, &invalid, None, chrono::Utc::now()),
-            Err(ng_proto_iec104::monitoring::Error::Asdu(
-                ng_proto_iec104::asdu::Error::Payload
-            ))
+            Iec104Handle::extract_values_by_kind(&points, &invalid, None, Utc::now()),
+            Err(MonitoringError::Asdu(AsduError::Payload))
         ));
         Ok(())
     }
@@ -1482,8 +1480,8 @@ mod source_reception_tests {
     use ng_gateway_models::value::{data_type::DataType, NGValue};
     use ng_gateway_sdk::{
         ingress::{
-            IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
-            TimedIngressReceipt,
+            IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch,
+            SampleIngress, TimedIngressReceipt,
         },
         northward::{model::TelemetryData, NorthwardData},
         southward::{
@@ -1554,23 +1552,20 @@ mod source_reception_tests {
 
         fn accept_with_work(
             &self,
-            generation: ng_gateway_sdk::ingress::IngressGeneration,
-            data: &[ng_gateway_sdk::northward::NorthwardData],
-            deadline: Option<std::time::Instant>,
-            _work: &mut ng_gateway_sdk::ingress::IngressWork,
-        ) -> Result<
-            ng_gateway_sdk::ingress::TimedIngressReceipt,
-            ng_gateway_sdk::ingress::IngressError,
-        > {
+            generation: IngressGeneration,
+            data: &[NorthwardData],
+            deadline: Option<Instant>,
+            _work: &mut IngressWork,
+        ) -> Result<TimedIngressReceipt, IngressError> {
             // This observation double has no authoritative Core preparation workspace.
             match deadline {
                 Some(deadline) => self.accept_before(generation, data, deadline),
-                None => self.accept(generation, data).map(|receipt| {
-                    ng_gateway_sdk::ingress::TimedIngressReceipt {
+                None => self
+                    .accept(generation, data)
+                    .map(|receipt| TimedIngressReceipt {
                         receipt,
-                        admitted_no_later_than: std::time::Instant::now(),
-                    }
-                }),
+                        admitted_no_later_than: Instant::now(),
+                    }),
             }
         }
 

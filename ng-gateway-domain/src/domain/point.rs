@@ -1,12 +1,12 @@
 use super::common::SortParams;
-use crate::enums::common::{AccessMode, DataPointType, DataType};
-use ng_gateway_models::query::PageWindow;
+use crate::enums::common::{AccessMode, DataPointType};
+use ng_gateway_models::{query::PageWindow, value::data_type::DataType};
 use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value as Json;
+use serde_json::{Map, Value as Json};
 use validator::Validate;
 
 /// Validated point filters, sorting and numbered window for persistence.
@@ -27,42 +27,6 @@ pub struct PointPageQuery {
     pub window: PageWindow,
     /// Original repository sort selection.
     pub sort: SortParams,
-}
-
-/// Point information used for read-only responses
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PointInfo {
-    /// Point id
-    pub id: i32,
-    /// Device id
-    pub device_id: i32,
-    /// Name
-    pub name: String,
-    /// Key
-    pub key: String,
-    /// Type
-    pub r#type: DataPointType,
-    /// Data type
-    pub data_type: DataType,
-    /// Access mode
-    pub access_mode: AccessMode,
-    /// Unit
-    pub unit: Option<String>,
-    /// Min value
-    pub min_value: Option<f64>,
-    /// Max value
-    pub max_value: Option<f64>,
-    /// Logical data type for transform (optional).
-    pub transform_data_type: Option<DataType>,
-    /// Transform scale factor (optional).
-    pub transform_scale: Option<f64>,
-    /// Transform offset (optional).
-    pub transform_offset: Option<f64>,
-    /// Whether to negate after affine mapping.
-    pub transform_negate: bool,
-    /// Driver configuration payload
-    pub driver_config: Json,
 }
 
 /// Payload to create a new point
@@ -109,7 +73,7 @@ impl FromValidatedRow for NewPoint {
         context: &RowMappingContext,
     ) -> Result<Self, DriverError> {
         fn ensure_str(
-            map: &serde_json::Map<String, Json>,
+            map: &Map<String, Json>,
             key: &str,
             row_idx: usize,
         ) -> Result<String, DriverError> {
@@ -131,7 +95,7 @@ impl FromValidatedRow for NewPoint {
             }
         }
 
-        fn get_enum_i16(map: &serde_json::Map<String, Json>, key: &str) -> Option<i16> {
+        fn get_enum_i16(map: &Map<String, Json>, key: &str) -> Option<i16> {
             map.get(key)
                 .and_then(as_i64)
                 .and_then(|n| i16::try_from(n).ok())
@@ -155,8 +119,12 @@ impl FromValidatedRow for NewPoint {
         let r#type = DataPointType::try_from(typ_code)
             .map_err(|e| DriverError::ExecutionError(format!("row {}: {}", row.row_index, e)))?;
 
-        let data_type = DataType::try_from(data_type_code)
-            .map_err(|e| DriverError::ExecutionError(format!("row {}: {}", row.row_index, e)))?;
+        let data_type = DataType::try_from(data_type_code).map_err(|code| {
+            DriverError::ExecutionError(format!(
+                "row {}: Unsupported data type: {code}",
+                row.row_index
+            ))
+        })?;
 
         let access_mode = AccessMode::try_from(access_mode_code)
             .map_err(|e| DriverError::ExecutionError(format!("row {}: {}", row.row_index, e)))?;
@@ -186,7 +154,7 @@ impl FromValidatedRow for NewPoint {
             .values
             .get("driver_config")
             .cloned()
-            .unwrap_or(Json::Object(serde_json::Map::new()));
+            .unwrap_or(Json::Object(Map::new()));
 
         Ok(NewPoint {
             device_id,
@@ -250,7 +218,7 @@ pub struct WritePointPayload {
     pub expected_channel_id: Option<i32>,
     pub expected_device_id: Option<i32>,
     pub point_id: i32,
-    pub value: serde_json::Value,
+    pub value: Json,
     pub idempotency_key: String,
     pub timeout_ms: Option<u64>,
     pub expected_configuration_revision: Option<String>,

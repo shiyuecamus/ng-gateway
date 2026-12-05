@@ -6,14 +6,16 @@ use ng_gateway_models::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
         Freshness, PointSample, QualityValidity, RawQuality, SampleUpdateKind, SourceQuality,
     },
-    value::{data_type::DataType, NGValue},
+    value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::codec::ValueCodec,
     transform::Transform,
 };
-use opcua_types::{ByteString, DataValue, StatusCode, UAString, Variant};
+use opcua_types::{
+    ByteString, DataValue, DateTime as OpcuaTypesDateTime, StatusCode, UAString, Variant,
+};
 use std::{alloc::Layout, mem, sync::Arc};
 
 /// Exact physical material remains borrowed until a declared alias needs ownership.
@@ -108,9 +110,7 @@ impl From<NativeValue<'_>> for NGValue {
         match value {
             NativeValue::Inline(value) => value,
             NativeValue::Text(value) => Self::String(Arc::from(value)),
-            NativeValue::Binary(value) => {
-                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(value))
-            }
+            NativeValue::Binary(value) => Self::Binary(BinaryValue::from(value)),
         }
     }
 }
@@ -289,8 +289,8 @@ impl OpcUaCodec {
                 .ok()
                 .map(|b: Vec<u8>| Variant::ByteString(ByteString::from(b))),
             DataType::Timestamp => i64::try_from(v).ok().and_then(|ms| {
-                chrono::DateTime::<Utc>::from_timestamp_millis(ms)
-                    .map(|dt| Variant::DateTime(Box::new(opcua_types::DateTime::from(dt))))
+                DateTime::<Utc>::from_timestamp_millis(ms)
+                    .map(|dt| Variant::DateTime(Box::new(OpcuaTypesDateTime::from(dt))))
             }),
         }
     }

@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::{net, time};
 
 /// Connector owns validated adapter policy; constructing it performs no network I/O.
 #[derive(Clone)]
@@ -87,11 +88,11 @@ impl Connector for McConnector {
         })?;
         // DNS resolution and the entire pool share one attempt budget.
         let resolve =
-            tokio::net::lookup_host((self.channel.config.host.as_str(), self.channel.config.port));
+            net::lookup_host((self.channel.config.host.as_str(), self.channel.config.port));
         let mut addresses = tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            result = tokio::time::timeout_at(deadline.into(), resolve) => result
+            result = time::timeout_at(deadline.into(), resolve) => result
                 .map_err(|_| DriverError::Timeout(timeout))?
                 .map_err(|error| DriverError::ExecutionError(format!("MC destination resolution failed: {error}")))?,
         };
@@ -113,7 +114,7 @@ impl Connector for McConnector {
             let stream = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                result = tokio::time::timeout_at(deadline.into(), connect) => result
+                result = time::timeout_at(deadline.into(), connect) => result
                     .map_err(|_| DriverError::Timeout(timeout))?
                     .map_err(|error| DriverError::ExecutionError(format!("MC connection failed: {error}")))?,
             };

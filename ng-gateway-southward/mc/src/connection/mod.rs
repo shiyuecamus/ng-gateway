@@ -1,5 +1,8 @@
 //! Bounded transport ownership over the runtime-free native MC transaction owner.
 
+use mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
+use oneshot::Sender;
+use watch::{Receiver, Sender as WatchSender};
 mod io;
 mod write_guard;
 pub mod write_report;
@@ -15,17 +18,21 @@ use ng_gateway_sdk::{
 #[cfg(test)]
 use ng_proto_mc::planner::{ReadPlan, ReadResult, ReadSpec};
 use ng_proto_mc::{
+    command::Access,
+    error::Error as ErrorError,
     frame::{Route, Status},
-    planner::{Limits, ReadFrame, ReadReply, WritePlan, WriteSpec},
+    planner::{Limits, ReadFrame, ReadReply, WriteFrame, WritePlan, WriteSpec},
     transaction::Prepared,
 };
 use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, watch, AcquireError, OwnedSemaphorePermit, Semaphore},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -130,7 +137,7 @@ struct Request {
     prepared: Prepared,
     deadline: Instant,
     cancel: Cancellation,
-    response: oneshot::Sender<Result<Reply, RequestFailure>>,
+    response: Sender<Result<Reply, RequestFailure>>,
     _slots: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
     _window: OwnedSemaphorePermit,
@@ -147,9 +154,9 @@ pub struct PreparedWrites {
 /// Published association handle. Transport mutation remains exclusively in its event loop.
 pub struct Connection {
     config: Arc<ConnectionConfig>,
-    tx: mpsc::Sender<Request>,
+    tx: MpscSender<Request>,
     cancel: CancellationToken,
-    lifecycle: watch::Receiver<ConnectionLifecycle>,
+    lifecycle: Receiver<ConnectionLifecycle>,
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     window: Arc<Semaphore>,
@@ -158,8 +165,8 @@ pub struct Connection {
 /// Attempt-scoped task owns its mailbox, native transaction state and connected transport.
 pub struct ConnectionTask {
     session: Arc<Connection>,
-    receiver: mpsc::Receiver<Request>,
-    lifecycle: watch::Sender<ConnectionLifecycle>,
+    receiver: MpscReceiver<Request>,
+    lifecycle: WatchSender<ConnectionLifecycle>,
     stream: Box<dyn McStream>,
 }
 
@@ -194,7 +201,7 @@ impl Connection {
     }
 
     /// Subscribe to lifecycle facts for supervision and owner joining.
-    pub fn lifecycle(&self) -> watch::Receiver<ConnectionLifecycle> {
+    pub fn lifecycle(&self) -> Receiver<ConnectionLifecycle> {
         self.lifecycle.clone()
     }
 
@@ -231,7 +238,7 @@ impl Connection {
                     self.config.limits.format,
                     self.config.route,
                     self.config.monitoring_timer,
-                    if matches!(frame, ng_proto_mc::planner::WriteFrame::BitRandom(_)) {
+                    if matches!(frame, WriteFrame::BitRandom(_)) {
                         self.config.limits.random_bit_items
                     } else {
                         self.config.limits.random_write_weight
@@ -329,7 +336,7 @@ impl Connection {
                 ReadFrame::Batch(batch) => {
                     batch.addressing == self.config.limits.addressing
                         && batch.points
-                            <= if batch.access == ng_proto_mc::command::Access::Bits {
+                            <= if batch.access == Access::Bits {
                                 self.config.limits.batch_bits
                             } else {
                                 self.config.limits.batch_words
@@ -393,13 +400,13 @@ impl Connection {
                 .acquire_many_owned(wire_bytes)
                 .await?;
             let window = Arc::clone(&self.window).acquire_owned().await?;
-            Ok::<_, tokio::sync::AcquireError>((slots, bytes, window))
+            Ok::<_, AcquireError>((slots, bytes, window))
         };
         let (slots, bytes, window) = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Err(RequestFailure::unsent("association closed")),
             _ = cancel.cancelled() => return Err(RequestFailure::unsent("original request cancelled before send")),
-            result = tokio::time::timeout_at(deadline.into(), admission) => match result {
+            result = time::timeout_at(deadline.into(), admission) => match result {
                 Ok(Ok(permits)) if Instant::now() < deadline => permits,
                 _ => return Err(RequestFailure::unsent("original request expired or admission closed before send")),
             },
@@ -432,13 +439,13 @@ impl Connection {
 }
 
 /// Preserve exact native validation as an adapter configuration error before I/O.
-fn configuration(error: ng_proto_mc::error::Error) -> DriverError {
+fn configuration(error: ErrorError) -> DriverError {
     DriverError::ValidationError(format!("MC native: {error}"))
 }
 
 /// The transport owner retains native field context instead of reducing it to a generic failure.
-fn native_io(error: ng_proto_mc::error::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+fn native_io(error: ErrorError) -> IoError {
+    IoError::new(StdErrorKind::InvalidData, error)
 }
 
 #[cfg(test)]

@@ -13,8 +13,10 @@ use sea_orm::{
     },
     DatabaseConnection, SqlxSqliteConnector,
 };
+use std::error::Error as StdError;
+use tokio::runtime::Handle;
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 pub(super) const CHECKSUM: &str =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub(super) const DRIVER_TYPE: &str = "modbus";
@@ -31,7 +33,7 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         let native_budget = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let native = NativeJoinScope::new(&tokio::runtime::Handle::current(), &native_budget, 2)?;
+        let native = NativeJoinScope::new(&Handle::current(), &native_budget, 2)?;
         // Real boot branding seeds include the current UI logo and favicon BLOBs.
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
         let installed = InstalledSqlite::new().await?;

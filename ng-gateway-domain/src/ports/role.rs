@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
-use serde_json::Value;
+use serde_json::{Error as JsonError, Value};
 
 /// Select the complete role projection used by a management consumer.
 pub enum RoleSelection {
@@ -45,7 +45,7 @@ pub enum RoleJsonError {
     Capacity,
     /// Original serde decode failure to attach to the storage column.
     #[error(transparent)]
-    Decode(#[from] serde_json::Error),
+    Decode(#[from] JsonError),
 }
 
 /// Complete decoded role fields, with text borrowed from the retained row.
@@ -73,7 +73,7 @@ pub struct RoleFields<'a> {
 /// Metadata from the count and its validated window.
 #[derive(Clone, Copy)]
 pub struct RolePageBounds {
-    /// Count before the independent row query.
+    /// Total matching records in the same database snapshot as the page rows.
     pub total: u64,
     /// Number of pages at the requested size.
     pub pages: u32,

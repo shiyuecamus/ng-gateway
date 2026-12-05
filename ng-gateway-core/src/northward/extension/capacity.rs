@@ -12,7 +12,7 @@ use ng_gateway_domain::{
 };
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{btree_map::Entry, BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -265,9 +265,7 @@ impl Admission {
 impl Drop for Admission {
     fn drop(&mut self) {
         let mut state = self.owner.capacity.lock();
-        if let std::collections::btree_map::Entry::Occupied(mut owner) =
-            state.owners.entry(self.received_at)
-        {
+        if let Entry::Occupied(mut owner) = state.owners.entry(self.received_at) {
             if *owner.get() == 1 {
                 owner.remove();
             } else {

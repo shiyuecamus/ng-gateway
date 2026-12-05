@@ -4,10 +4,11 @@ use super::{
     workbook::TemplateReadLimits, DriverEntityTemplate, DriverSchemas, Field, FlattenEntity, Json,
     Node, RowValidation, TemplateMetadata, UiDataType, ValidationCode,
 };
-use crate::sdk::SDK_BOOT_CONTRACT;
+use crate::{error::DriverError, sdk::SDK_BOOT_CONTRACT};
 use calamine::{Data, Reader, Xlsx};
 use rust_xlsxwriter::Format;
 use std::{
+    collections::BTreeSet,
     error::Error,
     io::{Cursor, Read, Write},
 };
@@ -360,7 +361,7 @@ fn native_excel_errors_nonfinite_numbers_and_wrong_scalar_dates_report_the_physi
                 .err()
                 .ok_or("invalid native cell was accepted")?;
             assert!(
-                matches!(error,crate::error::DriverError::ValidationError(ref message) if message.contains("row 3") && message.contains("driver_config.value")),
+                matches!(error,DriverError::ValidationError(ref message) if message.contains("row 3") && message.contains("driver_config.value")),
                 "{error:?}"
             );
         }
@@ -378,7 +379,7 @@ fn native_excel_errors_nonfinite_numbers_and_wrong_scalar_dates_report_the_physi
             .err()
             .ok_or("date in numeric/Boolean column was accepted")?;
         assert!(
-            matches!(error,crate::error::DriverError::ValidationError(ref message) if message.contains("row 2") && message.contains("date/duration"))
+            matches!(error,DriverError::ValidationError(ref message) if message.contains("row 2") && message.contains("date/duration"))
         );
     }
     Ok(())
@@ -436,7 +437,7 @@ fn generated_colliding_headers_roundtrip_distinct_fields_and_old_ambiguous_heade
         let template = schemas.build_template(FlattenEntity::DevicePoints, locale);
         assert_eq!(template.ambiguous_headers.len(), 1);
         let ambiguous = template.ambiguous_headers[0].clone();
-        let mut labels = std::collections::BTreeSet::new();
+        let mut labels = BTreeSet::new();
         for column in &template.columns {
             assert!(labels.insert(&column.label));
         }
@@ -501,7 +502,7 @@ fn generated_colliding_headers_roundtrip_distinct_fields_and_old_ambiguous_heade
             .err()
             .ok_or("old ambiguous header was accepted")?;
         assert!(
-            matches!(error,crate::error::DriverError::ValidationError(message) if message.contains("ambiguous import header"))
+            matches!(error,DriverError::ValidationError(message) if message.contains("ambiguous import header"))
         );
     }
     Ok(())

@@ -104,6 +104,7 @@ pub(super) fn replay_error(error: ReplayError) -> EngineeringError {
 #[cfg(test)]
 mod tests {
     use super::compile;
+    use crate::engineering::capture;
     use chrono::Utc;
     use ng_gateway_domain::{
         domain::{
@@ -121,14 +122,14 @@ mod tests {
         engineering::FunctionalConstraint,
         mms::data::{AccessResult, Data},
     };
-    use serde_json::json;
-    use std::error::Error;
+    use serde_json::{json, Value};
+    use std::{error::Error, str};
     use uuid::Uuid;
 
     fn fixture() -> Result<(Vec<u8>, AssetSource), Box<dyn Error>> {
         let now = Utc::now();
         let source = AssetSource::Mms {
-            declarations: ng_gateway_sdk::engineering::CapturedDeclarationProvenance::Unrecorded {},
+            declarations: CapturedDeclarationProvenance::Unrecorded {},
             channel_id: 1,
             configuration_revision: "1".parse()?,
             capture_id: Uuid::new_v4(),
@@ -155,7 +156,7 @@ mod tests {
     fn captured_directory_replay_rejects_unterminated_pages_and_missing_fcd_types(
     ) -> Result<(), Box<dyn Error>> {
         let (bytes, source) = fixture()?;
-        let original: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let original: Value = serde_json::from_slice(&bytes)?;
         for defect in ["unfinished", "continuation", "missing-type"] {
             let mut changed = original.clone();
             let record = &mut changed["records"][0];
@@ -202,7 +203,7 @@ mod tests {
     fn captured_hierarchy_reads_preserve_grref_without_cross_fc_or_partial_archive_acceptance(
     ) -> Result<(), Box<dyn Error>> {
         let (bytes, source) = fixture()?;
-        let mut archive: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let mut archive: Value = serde_json::from_slice(&bytes)?;
         archive["records"][0]["response"]["result"]["names"] =
             json!(["GGIO1$ST$Ind", "LLN0$EX$GrRef", "LLN0$SP$GrRef"]);
         let records = archive["records"].as_array_mut().ok_or("archive records")?;
@@ -307,7 +308,7 @@ mod tests {
     fn captured_configuration_reads_require_complete_cf_and_retain_control_model_values(
     ) -> Result<(), Box<dyn Error>> {
         let (bytes, source) = fixture()?;
-        let mut archive: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let mut archive: Value = serde_json::from_slice(&bytes)?;
         archive["records"][0]["response"]["result"]["names"] =
             json!(["GGIO1$CF$Ind", "GGIO1$ST$Ind"]);
         let records = archive["records"].as_array_mut().ok_or("records")?;
@@ -398,7 +399,7 @@ mod tests {
     fn namespace_read_belongs_only_to_its_exact_ex_fcd_when_other_constraints_share_the_do(
     ) -> Result<(), Box<dyn Error>> {
         let (bytes, source) = fixture()?;
-        let mut archive: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let mut archive: Value = serde_json::from_slice(&bytes)?;
         archive["records"][0]["response"]["result"]["names"] =
             json!(["GGIO1$EX$Ind", "GGIO1$ST$Ind"]);
         let records = archive["records"].as_array_mut().ok_or("archive records")?;
@@ -415,10 +416,10 @@ mod tests {
         assert_eq!(object.observed_reads.len(), 1);
         assert_eq!(
             object.observed_reads[0].functional_constraint,
-            ng_proto_iec61850::engineering::FunctionalConstraint::Ex
+            FunctionalConstraint::Ex
         );
-        assert!(object.has_constraint(ng_proto_iec61850::engineering::FunctionalConstraint::St));
-        assert!(object.has_constraint(ng_proto_iec61850::engineering::FunctionalConstraint::Ex));
+        assert!(object.has_constraint(FunctionalConstraint::St));
+        assert!(object.has_constraint(FunctionalConstraint::Ex));
         assert!(object.default_values.is_empty());
         Ok(())
     }
@@ -484,11 +485,10 @@ mod tests {
         let AssetSource::Mms { declarations, .. } = &mut source else {
             return Err("source kind".into());
         };
-        *declarations = CapturedDeclarationProvenance::try_from(
-            super::super::capture::DeclarationFacts(&claims),
-        )?;
+        *declarations =
+            CapturedDeclarationProvenance::try_from(capture::DeclarationFacts(&claims))?;
         assert!(serde_json::to_vec(&source)?.len() < 4096);
-        let mut archive: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let mut archive: Value = serde_json::from_slice(&bytes)?;
         archive["source"] = serde_json::to_value(&source)?;
         archive["declarations"] = serde_json::to_value(&claims)?;
         let original = serde_json::to_vec(&archive)?;
@@ -501,7 +501,7 @@ mod tests {
                 "captured documentary snapshot digest differs from provenance"
             ))
         ));
-        let mut missing: serde_json::Value = serde_json::from_slice(&original)?;
+        let mut missing: Value = serde_json::from_slice(&original)?;
         missing
             .as_object_mut()
             .ok_or("archive object")?
@@ -516,7 +516,7 @@ mod tests {
     fn provenance_epoch_or_final_type_corruption_rejects_the_complete_source(
     ) -> Result<(), Box<dyn Error>> {
         let (bytes, source) = fixture()?;
-        let text = std::str::from_utf8(&bytes)?;
+        let text = str::from_utf8(&bytes)?;
         for changed in [
             text.replacen("\"session_epoch\":\"7\"", "\"session_epoch\":\"8\"", 1),
             text.replacen("\"utcTime\"", "\"unprovenType\"", 1),

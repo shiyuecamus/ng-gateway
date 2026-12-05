@@ -114,3 +114,26 @@ fn invalid_or_duplicate_identities_never_retain_metadata_credit() -> Result<(), 
     }
     Ok(())
 }
+
+#[test]
+fn dense_and_sparse_point_lookups_preserve_original_order() -> Result<(), Box<dyn Error>> {
+    let budget = ByteBudget::try_new(64 * 1024)?;
+    for ids in [&[7, 8, 9][..], &[7, 9, i32::MAX][..], &[][..]] {
+        let plan = CollectionPlan::new(
+            ids.iter().rev().map(|&id| CollectionPointSpec {
+                device_id: 1,
+                point_id: id,
+                point_key: "x",
+                kind: DataPointType::Telemetry,
+            }),
+            budget.clone(),
+        )?;
+        for id in [i32::MIN, -1, 0, 6, 7, 8, 9, 10, i32::MAX - 1, i32::MAX] {
+            assert_eq!(
+                plan.point_index(id),
+                ids.iter().position(|&value| value == id)
+            );
+        }
+    }
+    Ok(())
+}

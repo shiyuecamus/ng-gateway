@@ -21,10 +21,12 @@ use actix_web::{
     http::{header, Method},
     web, HttpResponse,
 };
+use bytes::Bytes;
+use header::HeaderName;
 use ng_gateway_domain::{
     domain::{capability::CapabilityTarget, common::PathId, configuration::ConfigurationRevision},
     enums::common::{EntityType, Operation},
-    error::rbac::RBACError,
+    error::{rbac::RBACError, NGError},
     ports::{
         capability::{Capabilities, Observation, ObservationResponse},
         channel_read::ChannelRead,
@@ -34,10 +36,11 @@ use ng_gateway_domain::{
     PermChecker,
 };
 use ng_gateway_sdk::southward::opcua_client::{ClientIdentity, CAPABILITY_PUBLIC_CERTIFICATE_BOOT};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::sync::Arc;
+use web::{Data, ServiceConfig};
 
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route(
         "/{id}/opcua-client/certificate",
         web::get().to(public_certificate_info),
@@ -65,7 +68,7 @@ struct CertificateInfo<'a> {
 /// Keep the decimal wire string without allocating an intermediate revision String.
 struct RevisionDisplay(u64);
 impl Serialize for RevisionDisplay {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(&self.0)
     }
 }
@@ -93,7 +96,7 @@ pub(crate) async fn init_rbac_rules(
 
 async fn public_certificate_info(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
 ) -> WebResult<HttpResponse> {
@@ -121,21 +124,18 @@ async fn public_certificate_info(
             configuration_revision: RevisionDisplay(certificate.configuration_revision),
             certificate: public,
         }))
-        .map_err(|error| WebError::from(ng_gateway_domain::error::NGError::from(error)))?;
+        .map_err(|error| WebError::from(NGError::from(error)))?;
     let result = ObservationResponse::new(reply, publication).map_err(WebError::from)?;
     ObservationBody::from(result).into_response(
         HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "no-store"))
-            .insert_header((
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            )),
+            .insert_header((HeaderName::from_static("x-content-type-options"), "nosniff")),
     )
 }
 
 async fn download_public_certificate(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
 ) -> WebResult<HttpResponse> {
@@ -163,10 +163,7 @@ async fn download_public_certificate(
         HttpResponse::Ok()
             .insert_header((header::CONTENT_TYPE, "application/pkix-cert"))
             .insert_header((header::CACHE_CONTROL, "no-store"))
-            .insert_header((
-                header::HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            ))
+            .insert_header((HeaderName::from_static("x-content-type-options"), "nosniff"))
             .insert_header((
                 header::CONTENT_DISPOSITION,
                 format!(
@@ -218,7 +215,7 @@ async fn load_public_certificate(
         .await
         .map_err(WebError::from)?;
     let capability = invocation
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await
         .map_err(WebError::from)?;
     let configuration_revision = capability.configuration_revision;

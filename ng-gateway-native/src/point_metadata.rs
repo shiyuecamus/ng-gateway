@@ -13,7 +13,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice, str,
     sync::Arc,
@@ -31,7 +31,7 @@ pub struct PointMetadataProvider {
 
 impl PointMetadataProvider {
     /// Preserve the host's original indexed, permission-checked metadata API.
-    pub fn new(original: &ByteBudget, scoped: Arc<dyn NorthwardRuntimeApi>) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget, scoped: Arc<dyn NorthwardRuntimeApi>) -> StdResult<Self> {
         let endpoint = Endpoint::new(original, || Installed {
             original: original.clone(),
             scoped,

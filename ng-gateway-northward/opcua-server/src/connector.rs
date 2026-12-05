@@ -48,13 +48,15 @@ use super::{
     session::OpcuaServerSession,
     write_dispatch::WriteDispatcher,
 };
+use bytes::Bytes;
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    capability::{Context, Definition, Reply},
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
     northward::{
-        opcua_server::{CAPABILITY_INSPECTOR_BOOT, CAPABILITY_PUBLIC_CERTIFICATE_BOOT},
+        opcua_server::{self, CAPABILITY_INSPECTOR_BOOT, CAPABILITY_PUBLIC_CERTIFICATE_BOOT},
         runtime_api::NorthwardRuntimeApi,
         NorthwardInitContext,
     },
@@ -65,11 +67,13 @@ use ng_gateway_sdk::{
 };
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use tokio::{
+    runtime::{Handle, RuntimeFlavor},
     sync::{mpsc, Mutex, Semaphore},
-    task::JoinHandle,
+    task::{self as tokio_task, JoinHandle},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, Instrument};
+use uuid::Uuid;
 
 /// One actual certificate material worker per plugin image. Bootstrap waits; public reads
 /// fail closed while occupied, and every admitted poll retains the permit until work completes.
@@ -183,7 +187,9 @@ impl OpcuaServerConnector {
         let advertised = validate_advertised_endpoints(&config.advertised_endpoints)?;
         let intent = CertIntent::new(&config.application_uri, &advertised);
 
-        let pki_dir = PathBuf::from(format!("./pki/plugin/{}", ctx.app_id));
+        let pki_dir = ctx
+            .installation_root
+            .resolve(format!("pki/plugin/{}", ctx.app_id));
         let app_name_for_cert = format!("NG-Gateway OPC UA Server (app {})", ctx.app_id);
         let app_id = ctx.app_id;
 
@@ -198,15 +204,10 @@ impl OpcuaServerConnector {
                 .map_err(|error| NorthwardError::RuntimeError {
                     reason: format!("PKI bootstrap semaphore unavailable: {error}"),
                 })?;
-        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
-            NorthwardError::RuntimeError {
-                reason: format!("OPC UA PKI bootstrap requires the plugin runtime: {error}"),
-            }
+        let runtime = Handle::try_current().map_err(|error| NorthwardError::RuntimeError {
+            reason: format!("OPC UA PKI bootstrap requires the plugin runtime: {error}"),
         })?;
-        if !matches!(
-            runtime.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        ) {
+        if !matches!(runtime.runtime_flavor(), RuntimeFlavor::MultiThread) {
             return Err(NorthwardError::RuntimeError {
                 reason: "OPC UA PKI bootstrap requires a multithreaded plugin runtime".into(),
             });
@@ -218,7 +219,7 @@ impl OpcuaServerConnector {
             let warn_days = config.cert_expiry_warn_days;
             let intent = intent.clone();
             let certificate_budget = allocation_budget.clone();
-            tokio::task::block_in_place(move || {
+            tokio_task::block_in_place(move || {
                 let summary = pki::prepare_for_runtime(
                     &pki_dir,
                     &app_name_for_cert,
@@ -331,7 +332,7 @@ impl Connector for OpcuaServerConnector {
             create_update_queue(self.config.update_queue_capacity, self.config.drop_policy);
         let (node_build_tx, node_build_rx) = mpsc::channel::<i32>(4096);
 
-        let incarnation = uuid::Uuid::new_v4();
+        let incarnation = Uuid::new_v4();
         let handle = Arc::new(OpcuaServerHandle::new(
             incarnation,
             Arc::clone(&self.config),
@@ -384,16 +385,16 @@ impl Connector for OpcuaServerConnector {
         self.monitor_lifecycle.shutdown().await
     }
 
-    fn plugin_capabilities() -> &'static [ng_gateway_sdk::capability::Definition] {
-        ng_gateway_sdk::northward::opcua_server::CAPABILITIES
+    fn plugin_capabilities() -> &'static [Definition] {
+        opcua_server::CAPABILITIES
     }
 
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: ng_gateway_sdk::capability::Context,
-    ) -> NorthwardResult<ng_gateway_sdk::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
         context.check()?;
         match capability_id {
             CAPABILITY_INSPECTOR_BOOT => self.inspector.handle(request, context).await,
@@ -405,9 +406,8 @@ impl Connector for OpcuaServerConnector {
                         resource: "OPC UA certificate material worker".into(),
                     }
                 })?;
-                let runtime = tokio::runtime::Handle::try_current()
-                    .map_err(|_| NorthwardError::NotConnected)?;
-                if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                let runtime = Handle::try_current().map_err(|_| NorthwardError::NotConnected)?;
+                if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
                     return Err(NorthwardError::RuntimeError {
                         reason: "certificate work requires the multithreaded plugin runtime".into(),
                     });
@@ -415,7 +415,7 @@ impl Connector for OpcuaServerConnector {
                 // The material permit and byte owners remain inside this poll until real work ends.
                 let allocation = native_budget(context.allocation_budget())
                     .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
-                let certificate = tokio::task::block_in_place(|| {
+                let certificate = tokio_task::block_in_place(|| {
                     pki::read_public_certificate(
                         &self.pki_dir,
                         &self.cert_summary,
@@ -450,20 +450,21 @@ impl Connector for OpcuaServerConnector {
 #[cfg(test)]
 mod tests {
     use super::{MonitorCompletion, MonitorLifecycle};
+    use std::{error::Error as StdError, sync::Arc};
     use tokio::{
-        sync::Mutex,
+        sync::{oneshot, Mutex, Semaphore},
         time::{timeout, Duration},
     };
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn monitor_shutdown_retains_join_after_caller_cancellation(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let token = CancellationToken::new();
         let child = token.child_token();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-        let task_release = std::sync::Arc::clone(&release);
+        let (started, ready) = oneshot::channel();
+        let release = Arc::new(Semaphore::new(0));
+        let task_release = Arc::clone(&release);
         let task = tokio::spawn(async move {
             let _ = started.send(());
             child.cancelled().await;
@@ -472,11 +473,11 @@ mod tests {
             }
         });
         ready.await?;
-        let lifecycle = std::sync::Arc::new(MonitorLifecycle {
+        let lifecycle = Arc::new(MonitorLifecycle {
             token,
             completion: Mutex::new(MonitorCompletion::Running(task)),
         });
-        let waiter_lifecycle = std::sync::Arc::clone(&lifecycle);
+        let waiter_lifecycle = Arc::clone(&lifecycle);
         let waiter = tokio::spawn(async move { waiter_lifecycle.shutdown().await });
         timeout(Duration::from_secs(1), lifecycle.token.cancelled()).await?;
         waiter.abort();

@@ -17,6 +17,18 @@ data:
   NG__GENERAL__SHUTDOWN_TIMEOUT_MS: {{ include "ng-gateway.shutdownTimeoutMs" . | quote }}
   {{- if $config.general }}
   {{- if or (hasKey $config.general "caCertPath") (hasKey $config.general "caKeyPath") }}{{ fail "general CA pair fields are obsolete; configure explicit TLS identity" }}{{- end }}
+  {{- with $config.general.runtime }}
+  NG__GENERAL__RUNTIME__WORKER_THREADS: {{ .workerThreads | quote }}
+  NG__GENERAL__RUNTIME__CPU_THREADS: {{ .cpuThreads | quote }}
+  NG__GENERAL__RUNTIME__MAX_BLOCKING_THREADS: {{ .maxBlockingThreads | quote }}
+  NG__GENERAL__RUNTIME__PLUGIN_WORKER_THREADS: {{ .pluginWorkerThreads | quote }}
+  NG__GENERAL__RUNTIME__PLUGIN_MAX_BLOCKING_THREADS: {{ .pluginMaxBlockingThreads | quote }}
+  NG__GENERAL__RUNTIME__MAX_PLUGIN_RUNTIMES: {{ .maxPluginRuntimes | quote }}
+  NG__GENERAL__RUNTIME__MAX_EXECUTOR_THREADS: {{ .maxExecutorThreads | quote }}
+  NG__GENERAL__RUNTIME__MANAGED_BYTES: {{ .managedBytes | int64 | quote }}
+  NG__GENERAL__RUNTIME__STORAGE_BYTES: {{ .storageBytes | int64 | quote }}
+  NG__GENERAL__RUNTIME__SUPERVISED_TASK_LIMIT: {{ .supervisedTaskLimit | quote }}
+  {{- end }}
   {{- if $config.general.runtimeDir }}
   NG__GENERAL__RUNTIME_DIR: {{ $config.general.runtimeDir | quote }}
   {{- end }}
@@ -177,6 +189,9 @@ data:
   {{- if $config.web.port }}
   NG__WEB__PORT: {{ $config.web.port | quote }}
   {{- end }}
+  {{- if hasKey $config.web "workerMaxBlockingThreads" }}
+  NG__WEB__WORKER_MAX_BLOCKING_THREADS: {{ $config.web.workerMaxBlockingThreads | quote }}
+  {{- end }}
   {{- if hasKey $config.web "workers" }}
   NG__WEB__WORKERS: {{ $config.web.workers | quote }}
   {{- end }}
@@ -330,17 +345,6 @@ data:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if $config.cache }}
-  {{- if $config.cache.type }}
-  NG__CACHE__TYPE: {{ $config.cache.type | quote }}
-  {{- end }}
-  {{- if $config.cache.prefix }}
-  NG__CACHE__PREFIX: {{ $config.cache.prefix | quote }}
-  {{- end }}
-  {{- if $config.cache.delimiter }}
-  NG__CACHE__DELIMITER: {{ $config.cache.delimiter | quote }}
-  {{- end }}
-  {{- end }}
   {{- if $config.db }}
   {{- if $config.db.sqlite }}
   {{- if $config.db.sqlite.path }}
@@ -355,11 +359,15 @@ data:
   {{- if $config.db.sqlite.maxLifetime }}
   NG__DB__SQLITE__MAX_LIFETIME: {{ $config.db.sqlite.maxLifetime | quote }}
   {{- end }}
-  {{- if $config.db.sqlite.maxConnections }}
-  NG__DB__SQLITE__MAX_CONNECTIONS: {{ $config.db.sqlite.maxConnections | quote }}
+  {{- with $writer := $config.db.sqlite.writer }}
+  {{- range $field, $key := dict "maxCommands" "MAX_COMMANDS" "maxBytes" "MAX_BYTES" "maxWork" "MAX_WORK" "completionCommands" "COMPLETION_COMMANDS" "completionBytes" "COMPLETION_BYTES" "completionWork" "COMPLETION_WORK" "recoveryBatch" "RECOVERY_BATCH" }}
+  {{- if hasKey $writer $field }}
+  NG__DB__SQLITE__WRITER__{{ $key }}: {{ index $writer $field | int64 | quote }}
   {{- end }}
-  {{- if hasKey $config.db.sqlite "autoCreate" }}
-  NG__DB__SQLITE__AUTO_CREATE: {{ $config.db.sqlite.autoCreate | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if $config.db.sqlite.maxReadConnections }}
+  NG__DB__SQLITE__MAX_READ_CONNECTIONS: {{ $config.db.sqlite.maxReadConnections | quote }}
   {{- end }}
   {{- end }}
   {{- end }}

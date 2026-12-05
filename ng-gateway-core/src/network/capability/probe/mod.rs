@@ -1,5 +1,7 @@
 //! One accepted temporary AP owns creation, identity, activation, cleanup and uncertainty.
 
+use tokio::process::Command;
+use uuid::Uuid;
 mod child;
 mod identity;
 mod journal;
@@ -9,7 +11,9 @@ mod link;
 #[path = "../../../../tests/unit/network/capability/probe.rs"]
 mod tests;
 
-use self::{identity::Identity, journal::Journal};
+#[cfg(target_os = "linux")]
+use self::link::Link;
+use self::{child::Failure as ChildFailure, identity::Identity, journal::Journal};
 use crate::network::platform::settings_data;
 use ng_gateway_domain::{
     error::{
@@ -20,11 +24,12 @@ use ng_gateway_domain::{
     web::input::RequestInput,
 };
 use ng_gateway_runtime::admission::{output::Output, ByteLease};
-use nix::{errno::Errno, net::if_::if_nametoindex};
+use nix::{errno::Errno, libc, net::if_::if_nametoindex};
 use std::{
     ffi::OsString,
     fmt::Write,
-    io,
+    io::ErrorKind as StdErrorKind,
+    mem,
     num::{NonZeroI32, NonZeroU32, NonZeroU64},
     path::Path,
     time::{Duration, Instant},
@@ -56,13 +61,11 @@ pub(super) struct Probe<'a> {
     wdev_text: String,
     /// Linux activation addresses the confirmed ifindex rather than a possibly replaced name.
     #[cfg(target_os = "linux")]
-    link: link::Link,
+    link: Link,
     /// Host fixtures substitute only the OS link operation, preserving the actual probe owner.
-    #[cfg(test)]
     link_command: Option<&'a Path>,
     /// Local failure injection exercises an unconfirmed native observation without global hooks.
-    #[cfg(test)]
-    create_failure: Option<child::Failure>,
+    create_failure: Option<ChildFailure>,
     /// Retire all receiving fields before releasing their original-domain admission.
     _credit: ByteLease,
 }
@@ -98,9 +101,9 @@ impl<'a> Probe<'a> {
         let mut credit = ByteLease::new(original.clone());
         // Read-only info has a complete 4096-byte receiver plus one overflow sentinel. Native
         // route-netlink has one 8192-byte ACK stage. Fixed intent/error stages do not grow.
-        let command_records = std::mem::size_of::<OsString>()
+        let command_records = mem::size_of::<OsString>()
             .checked_mul(10)
-            .and_then(|value| value.checked_add(std::mem::size_of::<tokio::process::Command>()))
+            .and_then(|value| value.checked_add(mem::size_of::<Command>()))
             .ok_or(NGError::DataAdmission)?;
         let text = sta
             .len()
@@ -109,6 +112,7 @@ impl<'a> Probe<'a> {
             .and_then(|value| {
                 settings
                     .intent_path
+                    .as_os_str()
                     .len()
                     .checked_mul(4)
                     .and_then(|path| value.checked_add(path))
@@ -120,27 +124,25 @@ impl<'a> Probe<'a> {
             .and_then(|value| value.checked_mul(6))
             .and_then(|value| {
                 value.checked_add(
-                    child::IDENTITY_BYTES + 1 + 8192 + 3 * 40 + std::mem::size_of::<Self>() + 18,
+                    child::IDENTITY_BYTES + 1 + 8192 + 3 * 40 + mem::size_of::<Self>() + 18,
                 )
             })
             .ok_or(NGError::DataAdmission)?;
         if !credit.grow(total) {
-            return Err(NGError::network_admission(
-                io::ErrorKind::OutOfMemory.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()));
         }
-        let identity = (uuid::Uuid::new_v4().as_u128() & 0xffff_ffff_ffff) as u64;
+        let identity = (Uuid::new_v4().as_u128() & 0xffff_ffff_ffff) as u64;
         let name = settings_data::formatted(&mut credit, format_args!("ngp{identity:012x}"))
             .map_err(NGError::network_admission)?;
         let mut wdev_text = String::new();
         wdev_text
             .try_reserve_exact(18)
-            .map_err(|_| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
+            .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         if wdev_text.capacity() != 18 {
             return Err(NGError::DataAdmission);
         }
         #[cfg(target_os = "linux")]
-        let link = link::Link::open().map_err(|error| {
+        let link = Link::open().map_err(|error| {
             failure(
                 identity,
                 None,
@@ -165,9 +167,7 @@ impl<'a> Probe<'a> {
             _credit: credit,
             #[cfg(target_os = "linux")]
             link,
-            #[cfg(test)]
             link_command: None,
-            #[cfg(test)]
             create_failure: None,
         })
     }
@@ -233,7 +233,6 @@ impl<'a> Probe<'a> {
             false,
         )
         .await;
-        #[cfg(test)]
         let created = self.create_failure.take().map_or(created, Err);
         if let Err(error) = created {
             // A never-spawned child cannot have created an interface. For an observed native
@@ -345,7 +344,7 @@ impl<'a> Probe<'a> {
                     if fault.reason == ProbeReason::Native
                         && matches!(
                             fault.code.map(NonZeroI32::get),
-                            Some(nix::libc::EBUSY | nix::libc::EOPNOTSUPP)
+                            Some(libc::EBUSY | libc::EOPNOTSUPP)
                         ) => {}
                 Err(fault) => primary = Some((ProbeStage::Activate, fault)),
             }
@@ -406,7 +405,6 @@ impl<'a> Probe<'a> {
         bytes: &mut [u8; child::IDENTITY_BYTES + 1],
     ) -> Result<(), ProbeFault> {
         self.business()?;
-        #[cfg(test)]
         if let Some(program) = self.link_command {
             return child::run(
                 program,
@@ -420,8 +418,6 @@ impl<'a> Probe<'a> {
             .map(|_| ())
             .map_err(|error| error.fault);
         }
-        #[cfg(not(test))]
-        let _ = bytes;
         #[cfg(target_os = "linux")]
         {
             self.link

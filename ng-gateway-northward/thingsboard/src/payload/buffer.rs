@@ -6,9 +6,10 @@ use ng_gateway_sdk::{
     allocation::mutable::Mutable,
     error::{NorthwardError, NorthwardResult},
 };
+use serde_json::Error as JsonError;
 
 use std::{
-    io::{self, Write as _},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     ops::Deref,
 };
 
@@ -42,8 +43,8 @@ impl Buffer {
     /// Admit the complete final frame before mutating any initialized bytes.
     pub(super) fn reserve_to(&mut self, length: usize) -> NorthwardResult<()> {
         if length > self.limit {
-            return Err(serialization_io(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(serialization_io(IoError::new(
+                StdErrorKind::InvalidData,
                 "ThingsBoard JSON exceeds configured payload ceiling",
             )));
         }
@@ -75,30 +76,30 @@ impl Deref for Buffer {
     }
 }
 
-impl io::Write for Buffer {
-    fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+impl Write for Buffer {
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         if self
             .storage
             .len()
             .checked_add(value.len())
             .is_none_or(|length| length > self.limit)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "ThingsBoard JSON exceeds configured payload ceiling",
             ));
         }
         self.storage.extend(value)?;
         Ok(value.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 
 /// Preserve typed allocation refusal separately from a protocol serialization failure.
-pub(super) fn serialization_io(error: io::Error) -> NorthwardError {
-    if error.kind() == io::ErrorKind::OutOfMemory {
+pub(super) fn serialization_io(error: IoError) -> NorthwardError {
+    if error.kind() == StdErrorKind::OutOfMemory {
         NorthwardError::MemoryAdmission { kind: error.kind() }
     } else {
         NorthwardError::SerializationError {
@@ -108,10 +109,10 @@ pub(super) fn serialization_io(error: io::Error) -> NorthwardError {
 }
 
 /// Retain the original serde error unless an admitted writer explicitly refused memory.
-pub(super) fn serialization(error: serde_json::Error) -> NorthwardError {
-    if error.io_error_kind() == Some(io::ErrorKind::OutOfMemory) {
+pub(super) fn serialization(error: JsonError) -> NorthwardError {
+    if error.io_error_kind() == Some(StdErrorKind::OutOfMemory) {
         NorthwardError::MemoryAdmission {
-            kind: io::ErrorKind::OutOfMemory,
+            kind: StdErrorKind::OutOfMemory,
         }
     } else {
         NorthwardError::SerializationError {

@@ -22,7 +22,7 @@ use ng_gateway_sdk::{
     },
 };
 
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use tracing::{debug, info, warn};
 
 /// Handle sub-device shared attributes changed (Gateway API).
@@ -53,7 +53,7 @@ pub async fn handle_sub_device_attributes(input: MessageInput) -> HandlerResult 
 /// - Current best practice for ng-gateway: keep it read-only (observability only) unless
 ///   a dedicated gateway-level control surface is defined.
 pub async fn handle_gateway_device_attributes(input: MessageInput) -> HandlerResult {
-    let attributes: serde_json::Map<String, serde_json::Value> =
+    let attributes: Map<String, Value> =
         serde_json::from_slice(&input.payload).map_err(|error| {
             NorthwardError::InvalidMessageFormat {
                 reason: format!("Failed to parse gateway shared attributes: {error}"),
@@ -165,7 +165,7 @@ pub async fn handle_gateway_rpc(
                 device_name: Some(rpc_request.device),
                 params: parameters,
                 timeout_ms: None,
-                timestamp: chrono::Utc::now(),
+                timestamp: Utc::now(),
                 receiving: Some(input.receiving.clone()),
             })
             .into(),
@@ -180,26 +180,32 @@ pub async fn handle_gateway_rpc(
 mod tests {
     use super::*;
     use crate::{
-        config::{CommunicationConfig, ConnectionConfig, ThingsBoardPluginConfig},
+        config::{CommunicationConfig, ConnectionConfig, PublishLimits, ThingsBoardPluginConfig},
         handle::ThingsBoardHandle,
     };
     use ng_gateway_sdk::{
+        admission::ByteBudget,
         delivery::DeliveryRequest,
         northward::{model::ClientRpcResponse, supervised::NorthwardHandle, NorthwardData},
     };
     use serde_json::{json, Value};
     use std::{
+        error::Error as StdError,
+        io::ErrorKind as StdErrorKind,
         sync::Arc,
         time::{Duration, Instant},
     };
-    use tokio::sync::mpsc;
+    use tokio::{
+        sync::mpsc::{self, error::TryRecvError},
+        time,
+    };
     use uuid::Uuid;
 
-    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type TestResult = Result<(), Box<dyn StdError>>;
 
     /// One explicit isolated fixture domain; production always receives the host's original domain.
-    fn input(topic: &str, bytes: &[u8]) -> Result<MessageInput, Box<dyn std::error::Error>> {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(16 * 1024 * 1024)?;
+    fn input(topic: &str, bytes: &[u8]) -> Result<MessageInput, Box<dyn StdError>> {
+        let original = ByteBudget::try_new(16 * 1024 * 1024)?;
         Ok(MessageInput::new(
             MessageInput::reserve(&original, topic, bytes, 1024 * 1024)?,
             topic,
@@ -211,7 +217,7 @@ mod tests {
         device: &str,
         id: i32,
         params: Value,
-    ) -> Result<Command, Box<dyn std::error::Error>> {
+    ) -> Result<Command, Box<dyn StdError>> {
         let (tx, mut rx) = mpsc::channel(1);
         let tx = NorthwardEventSender::from(tx);
         handle_gateway_rpc(
@@ -234,7 +240,7 @@ mod tests {
         device: &str,
         id: i32,
         params: Value,
-    ) -> Result<Command, Box<dyn std::error::Error>> {
+    ) -> Result<Command, Box<dyn StdError>> {
         let (tx, mut rx) = mpsc::channel(1);
         let tx = NorthwardEventSender::from(tx);
         handle_gateway_rpc(input("v1/gateway/rpc", &serde_json::to_vec(&json!({
@@ -419,14 +425,9 @@ mod tests {
             },
         });
         // Inspect bounded host admission without constructing any native client or socket.
-        let (outbound, mut queued) = mpsc::channel(
-            crate::config::PublishLimits::try_from(&config.communication)?.host_queue,
-        );
-        let handle = ThingsBoardHandle::new(
-            config,
-            ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024)?,
-            outbound,
-        )?;
+        let (outbound, mut queued) =
+            mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
+        let handle = ThingsBoardHandle::new(config, ByteBudget::try_new(1024 * 1024)?, outbound)?;
         let response = ClientRpcResponse::error(
             command.correlation_id,
             command.target_type,
@@ -463,7 +464,7 @@ mod tests {
     #[tokio::test]
     async fn received_command_and_reply_retain_original_capacity_across_queue_and_wire_round_trip(
     ) -> TestResult {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let payload=br#"{"device":"meter","data":{"id":17,"method":"setOutput","params":{"idempotencyKey":"operator-a","parameters":{"value":true}}}}"#;
         let context = MessageInput::reserve(&original, "v1/gateway/rpc", payload, 16384)?;
@@ -485,11 +486,7 @@ mod tests {
             .clone()
             .ok_or("missing original receiving receipt")?;
         assert!(receiving.is_admitted_by(&original));
-        assert!(
-            !receiving.is_admitted_by(&ng_gateway_sdk::admission::ByteBudget::try_new(
-                original.limit()
-            )?)
-        );
+        assert!(!receiving.is_admitted_by(&ByteBudget::try_new(original.limit())?));
         let wire = serde_json::to_vec(&command)?;
         let decoded: Command = serde_json::from_slice(&wire)?;
         assert!(
@@ -530,7 +527,7 @@ mod tests {
     /// Cancelling a blocked send retires only its own parsed input, not an earlier queued command.
     #[tokio::test]
     async fn cancelled_handler_send_releases_only_its_original_input_capacity() -> TestResult {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let payload = br#"{"method":"getStatus","params":{}}"#;
         let topic = "v1/devices/me/rpc/request/17";
@@ -549,11 +546,9 @@ mod tests {
             payload,
         )?;
         let mut pending = Box::pin(handle_device_rpc_request(second, &sender));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut pending)
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(20), &mut pending)
+            .await
+            .is_err());
         assert!(original.used_bytes() > first_held);
         drop(pending);
         assert_eq!(original.used_bytes(), first_held);
@@ -566,7 +561,7 @@ mod tests {
     #[tokio::test]
     async fn received_quota_refusal_precedes_parse_and_original_parse_error_is_preserved(
     ) -> TestResult {
-        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let malformed = br#"{"device":null,"data":{"id":17,"method":"setOutput","params":broken}"#;
         let pressure = original
@@ -575,7 +570,7 @@ mod tests {
         assert!(matches!(
             MessageInput::reserve(&original, "v1/gateway/rpc", malformed, 16384),
             Err(NorthwardError::MemoryAdmission {
-                kind: std::io::ErrorKind::OutOfMemory
+                kind: StdErrorKind::OutOfMemory
             })
         ));
         drop(pressure);
@@ -593,10 +588,7 @@ mod tests {
         assert!(
             matches!(handle_gateway_rpc(message,&sender).await,Err(NorthwardError::InvalidMessageFormat {reason}) if reason==format!("Failed to parse gateway RPC request: {expected}"))
         );
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(original.used_bytes(), baseline);
         Ok(())
     }

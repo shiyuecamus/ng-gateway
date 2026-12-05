@@ -119,13 +119,13 @@ pub fn sample_to_data_value(
 #[cfg(test)]
 mod tests {
     use super::sample_to_data_value;
-    use chrono::Utc;
+    use chrono::{Duration, Utc};
     use ng_gateway_models::{
         sample::{Freshness, PointSample, QualityValidity},
         value::NGValue,
     };
     use ng_gateway_runtime::admission::ByteBudget;
-    use opcua_types::StatusCode;
+    use opcua_types::{DateTime, StatusCode, Variant};
     use std::sync::Arc;
 
     /// An out-of-range timestamp value must fail encoding instead of becoming the current clock.
@@ -144,7 +144,7 @@ mod tests {
         );
         let output = sample_to_data_value(&sample, &budget).expect("admitted sample fixture");
         assert_eq!(output.status, Some(StatusCode::BadOutOfRange));
-        assert_eq!(output.value, Some(opcua_types::Variant::Empty));
+        assert_eq!(output.value, Some(Variant::Empty));
         assert_eq!(output.source_timestamp, None);
     }
 
@@ -159,13 +159,10 @@ mod tests {
         let now = Utc::now();
         let mut sample =
             PointSample::observed(1, Arc::from("position"), NGValue::Boolean(true), now);
-        let received = now + chrono::Duration::seconds(10);
+        let received = now + Duration::seconds(10);
         sample.received_time = Some(received);
         let output = sample_to_data_value(&sample, &budget).expect("admitted sample fixture");
-        assert_eq!(
-            output.server_timestamp,
-            Some(opcua_types::DateTime::from(received))
-        );
+        assert_eq!(output.server_timestamp, Some(DateTime::from(received)));
         assert_eq!(output.source_timestamp, None);
     }
 

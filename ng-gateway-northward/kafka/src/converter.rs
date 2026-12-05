@@ -10,6 +10,7 @@ use ng_gateway_sdk::{
     northward::PluginConfig,
     supervision::converter::NorthwardModelConverter,
 };
+use serde_json::Value;
 use std::sync::Arc;
 
 /// Kafka default model converter.
@@ -17,10 +18,7 @@ use std::sync::Arc;
 pub struct KafkaConverter;
 
 impl NorthwardModelConverter for KafkaConverter {
-    fn convert_plugin_config(
-        &self,
-        config: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+    fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
         let config: KafkaPluginConfig =
             serde_json::from_value(config).map_err(|e| NorthwardError::SerializationError {
                 reason: e.to_string(),

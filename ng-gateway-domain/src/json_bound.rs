@@ -3,11 +3,15 @@
 #![forbid(unsafe_code)]
 
 use serde::{
-    de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as DeserializeError, MapAccess, SeqAccess, Visitor},
     Deserializer,
 };
-use serde_json::Value;
-use std::{alloc::Layout, error::Error as StdError, fmt};
+use serde_json::{Deserializer as SerdeJsonDeserializer, Error as JsonError, Value};
+use std::{
+    alloc::Layout,
+    error::Error as StdError,
+    fmt::{self, Display, Formatter, Result as FmtResult, Write},
+};
 
 /// Checked footprint arithmetic exceeded the representable admitted capacity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,8 +19,8 @@ pub enum BoundError {
     /// Original quota/layout arithmetic cannot represent this native graph.
     Capacity,
 }
-impl fmt::Display for BoundError {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for BoundError {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("original JSON allocation admission refused")
     }
 }
@@ -94,10 +98,7 @@ pub fn map_bound(entries: usize) -> Result<ValueBound, BoundError> {
 }
 
 /// Measure the same native Value footprint without a DOM, retaining full-slice Serde diagnostics.
-pub fn value_bound_from_slice(
-    input: &[u8],
-    parent_depth: usize,
-) -> Result<ValueBound, serde_json::Error> {
+pub fn value_bound_from_slice(input: &[u8], parent_depth: usize) -> Result<ValueBound, JsonError> {
     struct Bound(usize);
     impl<'de> DeserializeSeed<'de> for Bound {
         type Value = ValueBound;
@@ -112,26 +113,26 @@ pub fn value_bound_from_slice(
     impl<'de> Visitor<'de> for Bound {
         type Value = ValueBound;
 
-        fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
             output.write_str("a JSON value")
         }
 
-        fn visit_unit<E: serde::de::Error>(self) -> Result<ValueBound, E> {
+        fn visit_unit<E: DeserializeError>(self) -> Result<ValueBound, E> {
             Ok(ValueBound::default())
         }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<ValueBound, E> {
+        fn visit_bool<E: DeserializeError>(self, _: bool) -> Result<ValueBound, E> {
             Ok(ValueBound::default())
         }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<ValueBound, E> {
+        fn visit_i64<E: DeserializeError>(self, _: i64) -> Result<ValueBound, E> {
             Ok(ValueBound::default())
         }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<ValueBound, E> {
+        fn visit_u64<E: DeserializeError>(self, _: u64) -> Result<ValueBound, E> {
             Ok(ValueBound::default())
         }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<ValueBound, E> {
+        fn visit_f64<E: DeserializeError>(self, _: f64) -> Result<ValueBound, E> {
             Ok(ValueBound::default())
         }
-        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<ValueBound, E> {
+        fn visit_str<E: DeserializeError>(self, text: &str) -> Result<ValueBound, E> {
             Ok(ValueBound {
                 retained: text.len(),
                 peak: text.len(),
@@ -209,17 +210,17 @@ pub fn value_bound_from_slice(
             struct Key;
             impl<'de> Visitor<'de> for Key {
                 type Value = usize;
-                fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                     output.write_str("a JSON map key")
                 }
-                fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<usize, E> {
+                fn visit_str<E: DeserializeError>(self, text: &str) -> Result<usize, E> {
                     Ok(text.len())
                 }
             }
             deserializer.deserialize_identifier(Key)
         }
     }
-    let mut parser = serde_json::Deserializer::from_slice(input);
+    let mut parser = SerdeJsonDeserializer::from_slice(input);
     let result = Bound(parent_depth).deserialize(&mut parser)?;
     parser.end()?;
     Ok(result)
@@ -268,4 +269,62 @@ pub fn prefix_graph_bound(input: &[u8]) -> Option<ValueBound> {
         .checked_add(array_bytes.checked_mul(2)?)?
         .checked_add(colons.checked_mul(map.peak)?)?;
     Some(ValueBound { retained, peak })
+}
+
+/// Count backing already held by a native Value, including spare string/vector capacity.
+/// Opaque arbitrary-precision number tokens use their encoded length; imported
+/// values retain their original owner or normalize that private allocation before transfer.
+pub fn owned_value_bound(value: &Value, maximum_work: usize) -> Result<(usize, usize), BoundError> {
+    fn visit(
+        value: &Value,
+        work: &mut usize,
+        depth: usize,
+        limit: usize,
+    ) -> Result<usize, BoundError> {
+        if depth > 128 || *work >= limit {
+            return Err(BoundError::Capacity);
+        }
+        *work += 1;
+        match value {
+            Value::String(s) => Ok(s.capacity()),
+            Value::Array(values) => values.iter().try_fold(
+                values
+                    .capacity()
+                    .checked_mul(size_of::<Value>())
+                    .ok_or(BoundError::Capacity)?,
+                |bytes, value| {
+                    bytes
+                        .checked_add(visit(value, work, depth + 1, limit)?)
+                        .ok_or(BoundError::Capacity)
+                },
+            ),
+            Value::Object(map) => {
+                map.iter()
+                    .try_fold(map_bound(map.len())?.retained, |bytes, (key, value)| {
+                        let value_bytes = visit(value, work, depth + 1, limit)?;
+                        bytes
+                            .checked_add(key.capacity())
+                            .and_then(|n| n.checked_add(value_bytes))
+                            .ok_or(BoundError::Capacity)
+                    })
+            }
+            Value::Number(number) => {
+                let mut token = NumberBytes(0);
+                write!(token, "{number}").map_err(|_| BoundError::Capacity)?;
+                Ok(token.0)
+            }
+            Value::Null | Value::Bool(_) => Ok(0),
+        }
+    }
+    let mut work = 0;
+    let bytes = visit(value, &mut work, 0, maximum_work)?;
+    Ok((bytes, work))
+}
+
+struct NumberBytes(usize);
+impl Write for NumberBytes {
+    fn write_str(&mut self, token: &str) -> FmtResult {
+        self.0 = self.0.checked_add(token.len()).ok_or(fmt::Error)?;
+        Ok(())
+    }
 }

@@ -1,4 +1,6 @@
 //! Coalesced metrics snapshots share the authenticated stream owner and ACK budget.
+use chrono::Utc;
+use web::{Data, Payload};
 mod projection;
 
 use self::projection::DeviceRows;
@@ -33,8 +35,8 @@ struct Subscription {
 
 pub async fn metrics_ws(
     req: HttpRequest,
-    body: web::Payload,
-    state: web::Data<ManagementServices>,
+    body: Payload,
+    state: Data<ManagementServices>,
 ) -> Result<HttpResponse, ActixError> {
     common::upgrade(
         req,
@@ -208,7 +210,7 @@ async fn append_snapshot(
     id: Option<i32>,
     request_id: &str,
 ) -> Result<(), WebError> {
-    let ts = DecimalI64(chrono::Utc::now().timestamp_millis());
+    let ts = DecimalI64(Utc::now().timestamp_millis());
     let metrics = connection.state.metrics.as_ref();
     let payload: MetricsPayload<DeviceRows<'_>> = match (scope, id) {
         (MetricsScope::Global, None) => MetricsPayload::Global {

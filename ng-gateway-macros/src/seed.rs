@@ -2,17 +2,17 @@ use darling::{FromAttributes, FromMeta};
 use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Data, DeriveInput, Error, Result};
+use syn::{Data, DeriveInput, Error, Ident, Path, Result};
 
 /// Common metadata fields for both Seedable and Unseedable
 #[derive(FromMeta, Clone, Debug)]
 struct CommonMeta {
     name: Option<String>,
     #[darling(default)]
-    order: Option<syn::Path>,
-    create_table: syn::Path,
+    order: Option<Path>,
+    create_table: Path,
     #[darling(default)]
-    create_indexes: Option<syn::Path>,
+    create_indexes: Option<Path>,
 }
 
 /// Attribute arguments for #[seedable(...)]
@@ -20,9 +20,9 @@ struct CommonMeta {
 struct SeedableMeta {
     #[darling(flatten)]
     common: CommonMeta,
-    model: syn::Path,
+    model: Path,
     #[darling(default)]
-    seed_data: Option<syn::Path>,
+    seed_data: Option<Path>,
 }
 
 /// Attribute arguments for #[unseedable(...)]
@@ -48,11 +48,11 @@ struct UnseedableOpts {
 
 /// Helper struct to generate common implementation parts
 struct CommonImpl {
-    ident: syn::Ident,
+    ident: Ident,
     name: String,
     order: TokenStream,
     has_update_col: bool,
-    create_table_fn: syn::Path,
+    create_table_fn: Path,
     create_indexes_impl: TokenStream,
 }
 

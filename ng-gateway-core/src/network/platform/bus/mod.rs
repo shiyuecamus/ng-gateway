@@ -14,20 +14,25 @@ use ng_gateway_domain::{
 };
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 #[cfg(target_os = "linux")]
-use std::os::{linux::net::SocketAddrExt, unix::ffi::OsStrExt};
+use std::os::{
+    linux::net::SocketAddrExt,
+    unix::{ffi::OsStrExt, net::SocketAddr},
+};
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     num::NonZeroUsize,
     ops::Deref,
+    os::fd::OwnedFd,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::net::UnixStream;
+use tokio::{net::UnixStream, time};
 use transport::{BusSocket, Control, Io, Life};
 use zbus::{
     address::{transport::UnixSocket, Transport},
     connection::Builder,
-    Address, Connection,
+    Address, Connection, Error as ZbusError,
 };
 
 /// The shared Linux owner retains the close authority independently of zbus Connection clones.
@@ -36,7 +41,7 @@ pub(in crate::network) struct NativeBus {
     control: Control,
     settings: NetworkBusSettings,
     stop_deadline: OnceLock<Instant>,
-    close_failure: OnceLock<io::ErrorKind>,
+    close_failure: OnceLock<StdErrorKind>,
 }
 
 impl NativeBus {
@@ -54,15 +59,15 @@ impl NativeBus {
             .min(Instant::now() + Duration::from_millis(settings.connect_timeout_ms));
         let stream = tokio::select! {
             biased;
-            _ = startup.cancellation.cancelled() => return Err(NGError::from(io::Error::from(io::ErrorKind::ConnectionAborted))),
-            result = tokio::time::timeout_at(deadline.into(), connect(&address)) => result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,
+            _ = startup.cancellation.cancelled() => return Err(NGError::from(IoError::from(StdErrorKind::ConnectionAborted))),
+            result = time::timeout_at(deadline.into(), connect(&address)) => result.map_err(|_| IoError::from(StdErrorKind::TimedOut))??,
         };
         // This is a reserved receiving-capacity envelope, not exact opaque-library usage or RSS.
         // Native task cells, filtered queues and concurrent NM method calls retain separate gates.
         let slots = settings
             .max_queued_messages
             .checked_add(2)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let capacity = settings
             .max_message_bytes
             .checked_mul(slots)
@@ -77,13 +82,13 @@ impl NativeBus {
                     .max_message_fds
                     .checked_mul(slots - 1)?
                     .checked_add(Io::descriptor_capacity(settings.max_message_fds))?
-                    .checked_mul(std::mem::size_of::<std::os::fd::OwnedFd>())?
+                    .checked_mul(mem::size_of::<OwnedFd>())?
                     .checked_add(n)
             })
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let reservation = original
             .reserve(capacity)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let io = Shared::try_new(original, move || Io {
             stream,
             _capacity: reservation,
@@ -94,15 +99,15 @@ impl NativeBus {
             life: life.clone(),
         };
         let maximum = NonZeroUsize::new(settings.max_queued_messages)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?;
         let result = {
             let builder = Builder::socket(BusSocket { io, life, settings }).max_queued(maximum);
             tokio::select! {
                 biased;
-                _ = startup.cancellation.cancelled() => Err(NGError::from(io::Error::from(io::ErrorKind::ConnectionAborted))),
-                result = tokio::time::timeout_at(deadline.into(), builder.build()) => match result {
+                _ = startup.cancellation.cancelled() => Err(NGError::from(IoError::from(StdErrorKind::ConnectionAborted))),
+                result = time::timeout_at(deadline.into(), builder.build()) => match result {
                     Ok(result) => result.map_err(bus_error),
-                    Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                    Err(_) => Err(IoError::from(StdErrorKind::TimedOut).into()),
                 },
             }
         };
@@ -162,15 +167,14 @@ impl NativeBus {
         if let Err(error) = self.control.close() {
             self.close_failure.get_or_init(|| error.kind());
         }
-        let closed =
-            tokio::time::timeout_at(deadline.into(), self.connection.clone().close()).await;
+        let closed = time::timeout_at(deadline.into(), self.connection.clone().close()).await;
         match closed {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
-                self.close_failure.get_or_init(|| io::ErrorKind::Other);
+                self.close_failure.get_or_init(|| StdErrorKind::Other);
             }
             Err(_) => {
-                self.close_failure.get_or_init(|| io::ErrorKind::TimedOut);
+                self.close_failure.get_or_init(|| StdErrorKind::TimedOut);
             }
         }
         let retired = self.control.life.wait(deadline).await;
@@ -178,7 +182,7 @@ impl NativeBus {
             self.close_failure.get_or_init(|| error.kind());
         }
         match self.close_failure.get() {
-            Some(kind) => Err(io::Error::from(*kind).into()),
+            Some(kind) => Err(IoError::from(*kind).into()),
             None => Ok(()),
         }
     }
@@ -200,28 +204,28 @@ impl Drop for NativeBus {
 }
 
 /// System-bus connections use local Unix endpoints; helper transports have no unsupervised fallback.
-async fn connect(address: &Address) -> io::Result<UnixStream> {
+async fn connect(address: &Address) -> StdResult<UnixStream> {
     match address.transport() {
         Transport::Unix(unix) => match unix.path() {
             UnixSocket::File(path) => UnixStream::connect(path).await,
             #[cfg(target_os = "linux")]
             UnixSocket::Abstract(name) => {
-                let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+                let address = SocketAddr::from_abstract_name(name.as_bytes())?;
                 UnixStream::connect_addr(&address.into()).await
             }
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            _ => Err(IoError::new(
+                StdErrorKind::Unsupported,
                 "native system bus requires a local Unix client endpoint",
             )),
         },
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        _ => Err(IoError::new(
+            StdErrorKind::Unsupported,
             "native system bus requires a local Unix client endpoint",
         )),
     }
 }
 
 /// Keep native library diagnostics bounded by the transport before business error projection.
-fn bus_error(error: zbus::Error) -> NGError {
+fn bus_error(error: ZbusError) -> NGError {
     NetworkError::DBusError(format!("Native bus connection failed: {error}")).into()
 }

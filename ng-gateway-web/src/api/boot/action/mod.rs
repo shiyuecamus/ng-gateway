@@ -1,23 +1,32 @@
+use serde::de::Error as DeserializeError;
+use serde_json::Value;
+use web::{Data, ServiceConfig};
 mod receiver;
 
 use super::control::projection::ControlOperationResponse;
 use crate::{
+    api::boot::control,
     extractors::{
         query::{page_sort, page_window},
         ValidatedJson, ValidatedPath, ValidatedQuery,
     },
-    ingress::{decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
+    ingress::{self, decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    response::{error::WebError, WebResponse, WebResult},
+    response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::{http::Method, web};
-use ng_gateway_contracts::management::action::{ActionPageRequest, ActionPageView};
+use ng_gateway_contracts::management::action::{
+    ActionCreateRequest, ActionCreateView, ActionDetailRequest, ActionDetailView,
+    ActionListRequest, ActionListView, ActionPageRequest, ActionPageView, ActionParameter,
+    ActionUpdateRequest, ActionUpdateView,
+};
 use ng_gateway_domain::{
     domain::{
-        action::{ActionInfo, ActionPageQuery, NewAction, UpdateAction},
-        common::{BatchDeletePayload, ClearByDevicePayload, PathId, SortParams},
+        action::{ActionPageQuery, NewAction, Parameter, Parameters, UpdateAction},
+        common::{BatchDeletePayload, ClearByDevicePayload, PathId},
+        control_request::{ControlRequest, ControlTargetExpectation},
     },
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, storage::StorageError},
@@ -27,7 +36,10 @@ use ng_gateway_domain::{
     web::input::RequestInput,
     PermChecker,
 };
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use ng_gateway_runtime::{
+    admission::DataLease,
+    allocation::{Buffer, Shared},
+};
 use std::sync::Arc;
 use tracing::{info, instrument};
 
@@ -121,48 +133,30 @@ impl ActionReads {
 /// - POST `/create`: Create a new action
 /// - PUT `/update`: Update action information
 /// - DELETE `/delete/{id}`: Delete action
-pub(crate) fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
-    cfg.route(
-        "",
-        web::post().to(crate::response::handler::RetainedHandler(create)),
-    )
-    .route(
-        "",
-        web::put().to(crate::response::handler::RetainedHandler(update)),
-    )
-    .route(
-        "/list",
-        web::get().to(crate::response::handler::RetainedHandler(list)),
-    )
-    .route(
-        "/page",
-        web::get().to(crate::response::handler::RetainedHandler(page)),
-    )
-    .route(
-        "/by-device/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(list_by_device)),
-    )
-    .route(
-        "/detail/{id}",
-        web::get().to(crate::response::handler::RetainedHandler(get_by_id)),
-    )
-    .route(
-        "/batch-delete",
-        web::post().to(crate::response::handler::RetainedHandler(batch_delete)),
-    )
-    .route(
-        "/clear",
-        web::post().to(crate::response::handler::RetainedHandler(clear)),
-    )
-    .service(
-        web::resource("/{id}/debug")
-            .app_data(limits.control)
-            .route(web::post().to(crate::response::handler::RetainedHandler(debug))),
-    )
-    .route(
-        "/{id}",
-        web::delete().to(crate::response::handler::RetainedHandler(delete)),
-    );
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
+    cfg.route("", web::post().to(handler::RetainedHandler(create)))
+        .route("", web::put().to(handler::RetainedHandler(update)))
+        .route("/list", web::get().to(handler::RetainedHandler(list)))
+        .route("/page", web::get().to(handler::RetainedHandler(page)))
+        .route(
+            "/by-device/{id}",
+            web::get().to(handler::RetainedHandler(list_by_device)),
+        )
+        .route(
+            "/detail/{id}",
+            web::get().to(handler::RetainedHandler(get_by_id)),
+        )
+        .route(
+            "/batch-delete",
+            web::post().to(handler::RetainedHandler(batch_delete)),
+        )
+        .route("/clear", web::post().to(handler::RetainedHandler(clear)))
+        .service(
+            web::resource("/{id}/debug")
+                .app_data(limits.control)
+                .route(web::post().to(handler::RetainedHandler(debug))),
+        )
+        .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
 /// Initialize RBAC rules for action module
@@ -275,10 +269,10 @@ pub(crate) async fn init_rbac_rules(
 
 /// Preserve ACTION404 while retaining complete Info decode errors through response output.
 async fn get_by_id(
-    req: ValidatedPath<PathId>,
+    req: ValidatedPath<ActionDetailRequest>,
     arrival: RequestArrival,
-    reads: web::Data<ActionReads>,
-) -> WebResult<RequestInput<WebResult<WebResponse<ActionInfo>>>> {
+    reads: Data<ActionReads>,
+) -> WebResult<RequestInput<WebResult<WebResponse<ActionDetailView>>>> {
     let input = arrival.fixed(())?.map(|()| ActionRead::Detail(req.id));
     Ok(reads.receive(input, receiver::receive_detail).await)
 }
@@ -286,8 +280,8 @@ async fn get_by_id(
 /// Receive every selected action in the original id ASC list order.
 async fn list(
     arrival: RequestArrival,
-    reads: web::Data<ActionReads>,
-) -> WebResult<RequestInput<WebResult<WebResponse<Vec<ActionInfo>>>>> {
+    reads: Data<ActionReads>,
+) -> WebResult<RequestInput<WebResult<WebResponse<ActionListView>>>> {
     let input = arrival.fixed(())?.map(|()| ActionRead::List);
     Ok(reads.receive(input, receiver::receive_list).await)
 }
@@ -295,7 +289,7 @@ async fn list(
 /// Preserve page query input ownership and original page-specific filtering/order.
 async fn page(
     params: ValidatedQuery<ActionPageRequest>,
-    reads: web::Data<ActionReads>,
+    reads: Data<ActionReads>,
 ) -> RequestInput<WebResult<WebResponse<ActionPageView>>> {
     let parts = params.into_inner().into_parts();
     match page_query(parts.value, parts.retention.storage_credit()) {
@@ -325,14 +319,45 @@ fn page_query(params: ActionPageRequest, receiving: &DataLease) -> WebResult<Act
 /// Receive the original by-device result, including an empty list for an absent device.
 async fn list_by_device(
     path: ValidatedPath<PathId>,
-    sort: ValidatedQuery<SortParams>,
-    reads: web::Data<ActionReads>,
-) -> RequestInput<WebResult<WebResponse<Vec<ActionInfo>>>> {
+    sort: ValidatedQuery<ActionListRequest>,
+    reads: Data<ActionReads>,
+) -> RequestInput<WebResult<WebResponse<ActionListView>>> {
     let input = sort.into_inner().map(|sort| ActionRead::ByDevice {
         device_id: path.id,
-        sort,
+        sort: page_sort(sort.sort_by, sort.sort_order),
     });
     reads.receive(input, receiver::receive_list).await
+}
+
+/// Move every driver-owned JSON value while separately admitting the receiving parameter buffer.
+fn command_parameters(
+    values: Vec<ActionParameter>,
+    receiving: &Shared<DataLease>,
+) -> WebResult<Parameters> {
+    let mut parameters = Buffer::try_with_capacity(receiving.budget(), values.len())
+        .map_err(ingress::input_error)?;
+    for value in values {
+        parameters
+            .try_push_with(|| Parameter {
+                name: value.name,
+                key: value.key,
+                data_type: value.data_type,
+                required: value.required,
+                default_value: value.default_value,
+                max_value: value.max_value,
+                min_value: value.min_value,
+                transform_data_type: value.transform_data_type,
+                transform_scale: value.transform_scale,
+                transform_offset: value.transform_offset,
+                transform_negate: value.transform_negate,
+                driver_config: value.driver_config,
+            })
+            .map_err(ingress::input_error)?;
+    }
+    parameters
+        .transfer(receiving)
+        .map(Parameters)
+        .map_err(ingress::input_error)
 }
 
 /// Create a new action
@@ -350,10 +375,10 @@ async fn list_by_device(
 /// # Errors
 /// - Bad Request (400): When action data is invalid
 pub async fn create(
-    action: ValidatedJson<NewAction>,
-    state: web::Data<ManagementServices>,
-    reads: web::Data<ActionReads>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+    action: ValidatedJson<ActionCreateRequest>,
+    state: Data<ManagementServices>,
+    reads: Data<ActionReads>,
+) -> RequestInput<WebResult<WebResponse<ActionCreateView>>> {
     let input = action.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -366,7 +391,20 @@ pub async fn create(
         return input.map(|_| Err(error));
     }
     let result = {
-        let input = match input.singleton().transpose() {
+        let original = input.storage_credit().clone();
+        let command = input.map(|request| -> WebResult<NewAction> {
+            Ok(NewAction {
+                device_id: request.device_id,
+                name: request.name,
+                command: request.command,
+                inputs: command_parameters(request.inputs, &original)?,
+            })
+        });
+        let command = match command.transpose() {
+            Ok(input) => input,
+            Err(error) => return error.map(Err),
+        };
+        let input = match command.singleton().transpose() {
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
@@ -374,7 +412,7 @@ pub async fn create(
     };
     result.map(|result| {
         result
-            .map(|()| WebResponse::ok(true))
+            .map(|()| WebResponse::ok(ActionCreateView(true)))
             .map_err(WebError::from)
     })
 }
@@ -396,10 +434,10 @@ pub async fn create(
 /// - Not Found (404): When action is not found
 /// - Internal Server Error (500): When action update fails
 pub async fn update(
-    action: ValidatedJson<UpdateAction>,
-    state: web::Data<ManagementServices>,
-    reads: web::Data<ActionReads>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+    action: ValidatedJson<ActionUpdateRequest>,
+    state: Data<ManagementServices>,
+    reads: Data<ActionReads>,
+) -> RequestInput<WebResult<WebResponse<ActionUpdateView>>> {
     let input = action.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -412,7 +450,21 @@ pub async fn update(
         return input.map(|_| Err(error));
     }
     let result = {
-        let input = match input.singleton().transpose() {
+        let original = input.storage_credit().clone();
+        let command = input.map(|request| -> WebResult<UpdateAction> {
+            Ok(UpdateAction {
+                id: request.id,
+                device_id: request.device_id,
+                name: request.name,
+                command: request.command,
+                inputs: command_parameters(request.inputs, &original)?,
+            })
+        });
+        let command = match command.transpose() {
+            Ok(input) => input,
+            Err(error) => return error.map(Err),
+        };
+        let input = match command.singleton().transpose() {
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
@@ -420,7 +472,7 @@ pub async fn update(
     };
     result.map(|result| {
         result
-            .map(|()| WebResponse::ok(true))
+            .map(|()| WebResponse::ok(ActionUpdateView(true)))
             .map_err(WebError::from)
     })
 }
@@ -442,7 +494,7 @@ pub async fn update(
 /// - Internal Server Error (500): When action delete fails
 pub async fn delete(
     params: ValidatedPath<PathId>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     arrival: RequestArrival,
 ) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
     let input = match arrival.fixed(params.id)?.singleton().transpose() {
@@ -463,7 +515,7 @@ pub async fn delete(
 pub(super) struct DebugPayload {
     expected_channel_id: Option<i32>,
     expected_device_id: Option<i32>,
-    params: serde_json::Value,
+    params: Value,
     idempotency_key: String,
     timeout_ms: Option<u64>,
     expected_configuration_revision: Option<String>,
@@ -473,23 +525,23 @@ pub(super) struct DebugPayload {
 async fn debug(
     path: ValidatedPath<PathId>,
     body: RequestJson<DebugPayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
     context: RequestContext,
 ) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
     let input = body.into_inner().map(|body| {
-        let caller = super::control::caller(
+        let caller = control::caller(
             context,
             "control",
             body.idempotency_key,
             body.timeout_ms,
             body.expected_configuration_revision,
-            ng_gateway_domain::domain::control_request::ControlTargetExpectation {
+            ControlTargetExpectation {
                 channel_id: body.expected_channel_id,
                 device_id: body.expected_device_id,
             },
         )?;
         Ok::<_, WebError>((
-            ng_gateway_domain::domain::control_request::ControlRequest::Action {
+            ControlRequest::Action {
                 action_id: path.id,
                 params: body.params,
             },
@@ -500,7 +552,7 @@ async fn debug(
         Ok(value) => value,
         Err(error) => return error.map(Err),
     };
-    super::control::submit_response(state.control_operations.submit_control(input).await)
+    control::submit_response(state.control_operations.submit_control(input).await)
 }
 
 /// Batch delete actions by IDs
@@ -515,7 +567,7 @@ async fn debug(
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
     payload: ValidatedJson<BatchDeletePayload>,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
         .action_commands
@@ -540,8 +592,8 @@ pub async fn batch_delete(
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
     payload: ValidatedJson<ClearByDevicePayload>,
-    state: web::Data<ManagementServices>,
-    reads: web::Data<ActionReads>,
+    state: Data<ManagementServices>,
+    reads: Data<ActionReads>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload.into_inner();
     let repository = match reads.repository() {
@@ -575,12 +627,12 @@ pub(super) fn execution_rule() -> Result<Box<dyn PermRule>, RBACError> {
 }
 
 decode_json_object!(DebugPayload, true, {
-    F0 / expected_channel_id: Option<i32> => "expectedChannelId", plain, Default::default(), { return Err(serde::de::Error::custom("missing JSON field")); };
-    F1 / expected_device_id: Option<i32> => "expectedDeviceId", plain, Default::default(), { return Err(serde::de::Error::custom("missing JSON field")); };
-    F2 / params: serde_json::Value => "params", plain, { return Err(serde::de::Error::custom("missing JSON field")); }, { return Err(serde::de::Error::custom("missing JSON field")); };
-    F3 / idempotency_key: String => "idempotencyKey", plain, { return Err(serde::de::Error::custom("missing JSON field")); }, { return Err(serde::de::Error::custom("missing JSON field")); };
-    F4 / timeout_ms: Option<u64> => "timeoutMs", plain, Default::default(), { return Err(serde::de::Error::custom("missing JSON field")); };
-    F5 / expected_configuration_revision: Option<String> => "expectedConfigurationRevision", plain, Default::default(), { return Err(serde::de::Error::custom("missing JSON field")); };
+    F0 / expected_channel_id: Option<i32> => "expectedChannelId", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F1 / expected_device_id: Option<i32> => "expectedDeviceId", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F2 / params: Value => "params", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F3 / idempotency_key: String => "idempotencyKey", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F4 / timeout_ms: Option<u64> => "timeoutMs", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F5 / expected_configuration_revision: Option<String> => "expectedConfigurationRevision", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
 #[cfg(test)]

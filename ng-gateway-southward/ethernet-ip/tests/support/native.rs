@@ -9,14 +9,14 @@ use rust_ethernet_ip::{
         write::{WriteCompletion, WriteFailure, WriteLimits, WritePlan},
         ConnectionPolicy, MessagingMode, ReadObservation, ReadTarget,
     },
-    EipClient, EtherNetIpStream, PlcValue, RoutePath,
+    EipClient, EtherNetIpStream, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
 };
 use rust_ethernet_ip_protocol::{
     cip::ControllerIdentity,
     values::{TextEncoding, ValueCodec},
 };
 use std::{
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,9 +26,9 @@ struct Authority {
     session: CancellationToken,
 }
 impl IoAuthority for Authority {
-    fn check(&self) -> io::Result<()> {
+    fn check(&self) -> StdResult<()> {
         if self.request.is_cancelled() || self.session.is_cancelled() {
-            Err(io::ErrorKind::Interrupted.into())
+            Err(StdErrorKind::Interrupted.into())
         } else {
             Ok(())
         }
@@ -44,7 +44,7 @@ pub fn operation(
     request: CancellationToken,
     session: CancellationToken,
     response_bytes: usize,
-) -> rust_ethernet_ip::Result<Operation> {
+) -> RustEthernetIpResult<Operation> {
     Operation::new(
         deadline,
         response_bytes,
@@ -70,7 +70,7 @@ pub async fn connected_stream<S: EtherNetIpStream + 'static>(
     mode: MessagingMode,
     model: SymbolicModel,
     operation: Operation,
-) -> rust_ethernet_ip::Result<EipClient> {
+) -> RustEthernetIpResult<EipClient> {
     let mut client = EipClient::connect_with_stream_policy(
         stream,
         ConnectionPolicy {
@@ -91,7 +91,7 @@ pub async fn execute_native_control(
     value: PlcValue,
     operation: Operation,
 ) -> Result<WriteCompletion, Box<WriteFailure>> {
-    let logical = rust_ethernet_ip::TagPath::parse(tag).map_err(|error| {
+    let logical = TagPath::parse(tag).map_err(|error| {
         Box::new(WriteFailure {
             error: error.into(),
             writer_entered: false,
@@ -128,7 +128,7 @@ pub async fn read_physical(
     names: &[&str],
     storage: &[u16],
     operation: Operation,
-) -> rust_ethernet_ip::Result<(EipClient, Vec<ReadObservation>)> {
+) -> RustEthernetIpResult<(EipClient, Vec<ReadObservation>)> {
     client.set_operation(operation)?;
     let targets: Vec<_> = names
         .iter()
@@ -146,7 +146,7 @@ pub async fn read_physical(
     Ok((client, values))
 }
 /// A new original operation for fixture connection setup only.
-pub fn setup_operation() -> rust_ethernet_ip::Result<Operation> {
+pub fn setup_operation() -> RustEthernetIpResult<Operation> {
     operation(
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),

@@ -1,4 +1,6 @@
 //! Real SQLite/typed ActionInfo receiving. No Action execution, control or import is qualified.
+use test::TestRequest;
+use tokio::time;
 #[path = "../baseline.rs"]
 mod baseline;
 #[path = "../owned_system.rs"]
@@ -8,6 +10,7 @@ mod native_json_tests;
 
 use super::receiver;
 use crate::{
+    api::boot::action::receiving_tests::baseline::Parameters,
     ingress::{input_error, owner::Owner},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
@@ -15,11 +18,11 @@ use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseEr
 use bytes::Bytes;
 use fixture::{receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult};
 use ng_gateway_contracts::management::action::{
-    ActionPageRecord, ActionPageRequest, ActionPageView,
+    ActionDetailView, ActionListView, ActionPageRequest, ActionPageView,
 };
 use ng_gateway_domain::{
     domain::{
-        action::{ActionInfo, Parameter},
+        action::Parameter,
         common::{SortOrder, SortParams},
     },
     ports::action::{ActionRead, ActionReadError, ActionRows},
@@ -33,11 +36,15 @@ use ng_gateway_test_support::sqlite::{database_cause, sqlite_row_limit};
 use sea_orm::{sqlx, ConnAcquireErr, DbErr};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sqlx::sqlite::SqliteResultLimitError;
 use std::{
-    io,
+    any,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    iter,
     mem::{discriminant, size_of},
     time::Duration,
 };
+
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
 #[actix_web::rt::test(system = "OwnedSystem")]
@@ -103,7 +110,7 @@ async fn page(
         )
         .await)
 }
-async fn list(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Reply<Vec<ActionInfo>>> {
+async fn list(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Reply<ActionListView>> {
     let input = receiving(owner).map_err(input_error)?;
     Ok(fixture
         .reads
@@ -115,7 +122,7 @@ async fn by_device(
     device_id: i32,
     sort: SortParams,
     owner: &Shared<Owner>,
-) -> WebResult<Reply<Vec<ActionInfo>>> {
+) -> WebResult<Reply<ActionListView>> {
     let input = receiving(owner).map_err(input_error)?;
     Ok(fixture
         .reads
@@ -125,7 +132,11 @@ async fn by_device(
         )
         .await)
 }
-async fn detail(fixture: &Fixture, id: i32, owner: &Shared<Owner>) -> WebResult<Reply<ActionInfo>> {
+async fn detail(
+    fixture: &Fixture,
+    id: i32,
+    owner: &Shared<Owner>,
+) -> WebResult<Reply<ActionDetailView>> {
     let input = receiving(owner).map_err(input_error)?;
     Ok(fixture
         .reads
@@ -157,51 +168,50 @@ async fn with_rows<T>(
             })());
         })
         .await?;
-    result.ok_or_else(|| io::Error::other("Action rows not delivered"))?
+    result.ok_or_else(|| IoError::other("Action rows not delivered"))?
 }
 fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
     match &**reply {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("action data missing").into()),
+            .ok_or_else(|| IoError::other("action data missing").into()),
         Err(error) => {
-            Err(io::Error::other(format!("unexpected action receiver error: {error}")).into())
+            Err(IoError::other(format!("unexpected action receiver error: {error}")).into())
         }
     }
 }
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid action accepted").into()),
+        Ok(_) => Err(IoError::other("invalid action accepted").into()),
     }
 }
 fn database_error<T>(reply: &Reply<T>) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        error => Err(io::Error::other(format!("wrong action DB category: {error}")).into()),
+        WebError::StorageError(error) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        error => Err(IoError::other(format!("wrong action DB category: {error}")).into()),
     }
 }
 fn wire<T: Serialize>(reply: Reply<T>, status: StatusCode) -> TestResult<Bytes> {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), status);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("action response is not owned Bytes").into())
+        .map_err(|_| IoError::other("action response is not owned Bytes").into())
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let bytes = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, bytes, |_| 0)
 }
-fn ids(rows: &[ActionInfo]) -> Vec<i32> {
+fn ids(rows: &[ActionDetailView]) -> Vec<i32> {
     rows.iter().map(|row| row.id).collect()
 }
 
@@ -235,10 +245,10 @@ async fn complete_outer_and_parameter_fields_preserve_internal_values_and_native
             .len(),
         12
     );
-    assert_eq!(body["data"]["inputs"][0]["defaultValue"]["dup"], 2);
-    assert_eq!(body["data"]["inputs"][0]["driverConfig"]["address"], 2);
+    assert_eq!(body["data"]["inputs"][0]["default_value"]["dup"], 2);
+    assert_eq!(body["data"]["inputs"][0]["driver_config"]["address"], 2);
     assert_eq!(
-        body["data"]["inputs"][0]["driverConfig"]["u64"].as_u64(),
+        body["data"]["inputs"][0]["driver_config"]["u64"].as_u64(),
         Some(u64::MAX)
     );
     let response = page(&fixture, params(1, 1, &[])?, &owner).await?;
@@ -258,7 +268,7 @@ async fn complete_outer_and_parameter_fields_preserve_internal_values_and_native
         .json(r#"[{"name":"p","key":"k","dataType":0,"required":false,"driverConfig":null}]"#)
         .await?;
     let reply = detail(&fixture, 1, &owner).await?;
-    let parameter = &data(&reply)?.inputs.0[0];
+    let parameter = &data(&reply)?.inputs[0];
     assert!(
         parameter.default_value.is_none()
             && parameter.min_value.is_none()
@@ -279,14 +289,12 @@ async fn complete_outer_and_parameter_fields_preserve_internal_values_and_native
     for count in [0_usize, 1, 4, 5, 8, 9] {
         let input = format!(
             "[{}]",
-            std::iter::repeat_n(COMPACT, count)
-                .collect::<Vec<_>>()
-                .join(",")
+            iter::repeat_n(COMPACT, count).collect::<Vec<_>>().join(",")
         );
         fixture.json(&input).await?;
         let expected = baseline::one(&fixture.db).await??;
         let reply = detail(&fixture, 1, &owner).await?;
-        let values = &data(&reply)?.inputs.0;
+        let values = &data(&reply)?.inputs;
         assert_eq!(values.len(), count);
         assert_eq!(values.capacity(), expected.inputs.0.capacity());
         assert_eq!(
@@ -354,7 +362,7 @@ async fn native_column_types_and_deferred_null_precedence_match_original_derive(
         assert_eq!(discriminant(actual), discriminant(&expected));
         // SQLx includes the decoder's private Rust path in native type errors.
         let expected = expected.to_string().replace(
-            std::any::type_name::<baseline::Parameters>(),
+            any::type_name::<Parameters>(),
             "ng_gateway_repository::persistence::action::Parameters",
         );
         assert_eq!(actual.to_string(), expected);
@@ -472,7 +480,7 @@ async fn page_list_and_by_device_preserve_distinct_default_sort_and_all_filters(
         let query = params(1, 20, &filters)?;
         let expected = baseline::page(&fixture.db, &query).await?;
         let reply = page(&fixture, query, &owner).await?;
-        assert_eq!(page_ids(&data(&reply)?.records), expected_ids);
+        assert_eq!(ids(&data(&reply)?.records), expected_ids);
         assert_eq!(serde_json::to_value(data(&reply)?)?, expected);
         drop(reply);
     }
@@ -495,7 +503,7 @@ async fn page_list_and_by_device_preserve_distinct_default_sort_and_all_filters(
     ] {
         let expected = baseline::by_device(&fixture.db, 1, &ordering).await?;
         let reply = by_device(&fixture, 1, ordering, &owner).await?;
-        assert_eq!(ids(data(&reply)?), expected_ids);
+        assert_eq!(ids(&data(&reply)?.0), expected_ids);
         assert_eq!(
             serde_json::to_value(data(&reply)?)?,
             serde_json::to_value(expected)?
@@ -503,7 +511,7 @@ async fn page_list_and_by_device_preserve_distinct_default_sort_and_all_filters(
         drop(reply);
     }
     let reply = list(&fixture, &owner).await?;
-    assert_eq!(ids(data(&reply)?), vec![10, 20, 30, 40, 50]);
+    assert_eq!(ids(&data(&reply)?.0), vec![10, 20, 30, 40, 50]);
     assert_eq!(
         serde_json::to_value(data(&reply)?)?,
         serde_json::to_value(baseline::list(&fixture.db).await?)?
@@ -524,7 +532,7 @@ async fn paging_bounds_and_unknown_device_are_distinct_from_missing_action() -> 
     for (number, expected_ids) in [(1, vec![3, 2]), (2, vec![1]), (3, vec![])] {
         let reply = page(&fixture, params(number, 2, &[])?, &owner).await?;
         let result = data(&reply)?;
-        assert_eq!(page_ids(&result.records), expected_ids);
+        assert_eq!(ids(&result.records), expected_ids);
         assert_eq!(
             (result.total, result.pages, result.page, result.page_size),
             (3, 2, number, 2)
@@ -548,7 +556,7 @@ async fn paging_bounds_and_unknown_device_are_distinct_from_missing_action() -> 
     assert_eq!(error.status_code(), StatusCode::NOT_FOUND);
     drop(missing);
     let reply = by_device(&fixture, 999, SortParams::default(), &owner).await?;
-    assert!(data(&reply)?.is_empty());
+    assert!(data(&reply)?.0.is_empty());
     drop(reply);
     for (number, size) in [(0, 1), (1, 0), (1, 501), (u32::MAX, u32::MAX)] {
         let input = receiving(&owner)?;
@@ -568,16 +576,12 @@ async fn paging_bounds_and_unknown_device_are_distinct_from_missing_action() -> 
         drop(reply);
     }
     let reply = page(&fixture, params(1, 500, &[])?, &owner).await?;
-    assert_eq!(page_ids(&data(&reply)?.records), vec![3, 2, 1]);
+    assert_eq!(ids(&data(&reply)?.records), vec![3, 2, 1]);
     assert_eq!((data(&reply)?.total, data(&reply)?.pages), (3, 1));
     drop(reply);
     fixture.close().await?;
     owner.stop().await?;
     Ok(())
-}
-
-fn page_ids(rows: &[ActionPageRecord]) -> Vec<i32> {
-    rows.iter().map(|row| row.id).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -604,8 +608,8 @@ fn selection(shape: Shape, input: &RequestInput<()>) -> TestResult<ActionRead> {
 
 enum Rendered {
     Page(Reply<ActionPageView>),
-    List(Reply<Vec<ActionInfo>>),
-    Detail(Reply<ActionInfo>),
+    List(Reply<ActionListView>),
+    Detail(Reply<ActionDetailView>),
 }
 
 impl Rendered {
@@ -685,7 +689,7 @@ async fn four_shapes_refuse_row_receiving_output_and_recover_with_the_last_body_
             .ok_or("native row quota bypassed")?;
         assert!(!delivered);
         assert!(matches!(&refused, ActionReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
         drop(refused);
         drop(pressure);
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -722,8 +726,8 @@ async fn four_shapes_refuse_row_receiving_output_and_recover_with_the_last_body_
         let body: Value = serde_json::from_slice(&bytes)?;
         let config = match shape {
             Shape::Page => &body["data"]["records"][0]["inputs"][0]["driver_config"],
-            Shape::Detail => &body["data"]["inputs"][0]["driverConfig"],
-            Shape::List | Shape::ByDevice => &body["data"][0]["inputs"][0]["driverConfig"],
+            Shape::Detail => &body["data"]["inputs"][0]["driver_config"],
+            Shape::List | Shape::ByDevice => &body["data"][0]["inputs"][0]["driver_config"],
         };
         assert_eq!(config["payload"].as_str(), Some(payload.as_str()));
         drop(body);
@@ -753,14 +757,12 @@ async fn installed_reader_pool_recovery() -> TestResult {
         let member = fixture.db.get_sqlite_connection_pool().acquire().await?;
         let pending = list(&fixture, &owner);
         tokio::pin!(pending);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut pending)
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(20), &mut pending)
+            .await
+            .is_err());
         drop(member);
-        let reply = tokio::time::timeout(Duration::from_secs(2), pending).await??;
-        assert_eq!(ids(data(&reply)?), [7]);
+        let reply = time::timeout(Duration::from_secs(2), pending).await??;
+        assert_eq!(ids(&data(&reply)?.0), [7]);
     }
 
     let input = receiving(&owner)?;
@@ -782,7 +784,7 @@ async fn installed_reader_pool_recovery() -> TestResult {
         })
         .await?;
     let reply = recovered.ok_or("reopened reader returned no selection")?;
-    assert_eq!(ids(data(&reply)?), [7]);
+    assert_eq!(ids(&data(&reply)?.0), [7]);
     assert!(Shared::ptr_eq(
         reply.storage_credit(),
         same_origin.storage_credit()

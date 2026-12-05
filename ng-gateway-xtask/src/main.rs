@@ -1,4 +1,8 @@
-use anyhow::{Context, Result};
+use crate::architecture::{
+    authored::{self, Inspection},
+    compiler_audit,
+};
+use anyhow::{Context, Result as AnyhowResult};
 use build_artifacts::{BuildManifest, BuildOutput};
 use build_cohort::{BuildPublication, CohortKind, PublishedBuild};
 use build_inputs::BuildInputs;
@@ -242,6 +246,8 @@ enum PerformanceCommand {
 enum VerificationPhase {
     #[value(name = "P01")]
     PhaseOne,
+    #[value(name = "P03")]
+    PhaseThree,
 }
 
 /// Arguments for the `xtask build` command.
@@ -275,8 +281,8 @@ struct BuildCommandArgs<'a> {
 }
 
 fn main() -> ExitCode {
-    if architecture::compiler_audit::requested() {
-        return command_exit(architecture::compiler_audit::run());
+    if compiler_audit::requested() {
+        return command_exit(compiler_audit::run());
     }
     let cli = Cli::parse();
 
@@ -284,9 +290,9 @@ fn main() -> ExitCode {
         Commands::Architecture {
             command: ArchitectureCommand::Check { format },
         } => workspace_root().and_then(|root| {
-            architecture::authored::check(
+            authored::check(
                 &root,
-                architecture::authored::Inspection::Architecture {
+                Inspection::Architecture {
                     json: matches!(format, ArchitectureFormat::Json),
                 },
             )
@@ -298,9 +304,9 @@ fn main() -> ExitCode {
                     require_reviewed,
                 },
         } => workspace_root().and_then(|root| {
-            architecture::authored::check(
+            authored::check(
                 &root,
-                architecture::authored::Inspection::FunctionAudit {
+                Inspection::FunctionAudit {
                     json: matches!(format, ArchitectureFormat::Json),
                     require_reviewed,
                 },
@@ -308,25 +314,27 @@ fn main() -> ExitCode {
         }),
         Commands::Config {
             command: ConfigCommand::Check,
-        } => run_phase_one_verifier("config_check.py"),
+        } => run_verifier("contracts/config_check.py", &[]),
         Commands::Contracts {
             command: ContractsCommand::Check,
-        } => run_phase_one_verifier("contracts_check.py"),
+        } => run_verifier("contracts/contracts_check.py", &[]),
         Commands::Schema {
             command: SchemaCommand::Verify,
-        } => run_phase_one_verifier("schema_verify.py"),
+        } => run_verifier("contracts/schema_verify.py", &[]),
         Commands::System {
-            command:
-                SystemCommand::Verify {
-                    phase: VerificationPhase::PhaseOne,
-                },
-        } => run_phase_one_verifier("system_verify.py"),
+            command: SystemCommand::Verify { phase },
+        } => match phase {
+            VerificationPhase::PhaseOne => run_verifier("system/verify_foundation.py", &[]),
+            VerificationPhase::PhaseThree => run_verifier("system/verify_lifecycle.py", &[]),
+        },
         Commands::Performance {
-            command:
-                PerformanceCommand::Run {
-                    phase: VerificationPhase::PhaseOne,
-                },
-        } => run_phase_one_verifier("performance_run.py"),
+            command: PerformanceCommand::Run { phase },
+        } => match phase {
+            VerificationPhase::PhaseOne => run_verifier("performance/verify.py", &[]),
+            VerificationPhase::PhaseThree => {
+                run_verifier("performance/verify.py", &["--phase", "P03"])
+            }
+        },
         Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
             let input = if dist_dir.is_absolute() {
                 dist_dir
@@ -411,7 +419,7 @@ fn main() -> ExitCode {
     command_exit(result)
 }
 
-fn command_exit(result: Result<()>) -> ExitCode {
+fn command_exit(result: AnyhowResult<()>) -> ExitCode {
     match result {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
@@ -421,18 +429,16 @@ fn command_exit(result: Result<()>) -> ExitCode {
     }
 }
 
-fn run_phase_one_verifier(script: &str) -> Result<()> {
+fn run_verifier(script: &str, arguments: &[&str]) -> AnyhowResult<()> {
     let root = workspace_root()?;
     let status = Command::new("python3.13")
         .arg("-B")
-        .arg(root.join("ng-gateway-xtask/policy/phase-01").join(script))
+        .arg(root.join("ng-gateway-xtask/verification").join(script))
+        .args(arguments)
         .current_dir(root)
         .status()
-        .with_context(|| format!("Launch Phase-01 verifier {script}"))?;
-    anyhow::ensure!(
-        status.success(),
-        "Phase-01 verifier {script} failed with {status}"
-    );
+        .with_context(|| format!("Launch verifier {script}"))?;
+    anyhow::ensure!(status.success(), "Verifier {script} failed with {status}");
     Ok(())
 }
 
@@ -480,7 +486,7 @@ fn ui_build_and_stage(
     dist_dir: Option<&PathBuf>,
     out_dir: &Path,
     install: bool,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let workspace_root = workspace_root()?;
 
     let ui_root = if ui_root.is_absolute() {
@@ -561,7 +567,7 @@ fn ui_build_and_stage(
 }
 
 /// Build drivers and plugins, then deploy them
-fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
+fn build_command(args: BuildCommandArgs<'_>) -> AnyhowResult<()> {
     if !matches!(args.profile, "debug" | "release") {
         anyhow::bail!("Supported build profiles are debug and release");
     }
@@ -747,7 +753,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
 }
 
 /// Deploy built drivers and plugins
-fn deploy_command(profile: &str, target: Option<&str>) -> Result<()> {
+fn deploy_command(profile: &str, target: Option<&str>) -> AnyhowResult<()> {
     let workspace_root = workspace_root()?;
     let cohort = selected_build(&workspace_root, profile, target, CohortKind::Full)?;
     deploy_from(&workspace_root, &cohort)
@@ -759,12 +765,12 @@ fn selected_build(
     profile: &str,
     target: Option<&str>,
     kind: CohortKind,
-) -> Result<PublishedBuild> {
+) -> AnyhowResult<PublishedBuild> {
     let inputs = BuildInputs::inspect(workspace_root, &[])?;
     PublishedBuild::current(&inputs.target_directory, profile, target, kind)
 }
 
-fn deploy_from(workspace_root: &Path, cohort: &PublishedBuild) -> Result<()> {
+fn deploy_from(workspace_root: &Path, cohort: &PublishedBuild) -> AnyhowResult<()> {
     let source_dir = cohort.directory.as_path();
     let manifest = &cohort.manifest;
     println!("📦 Deploying drivers and plugins...");
@@ -824,7 +830,7 @@ fn deploy_from(workspace_root: &Path, cohort: &PublishedBuild) -> Result<()> {
 }
 
 /// Clean build artifacts
-fn clean_command(clean_all: bool) -> Result<()> {
+fn clean_command(clean_all: bool) -> AnyhowResult<()> {
     let workspace_root = workspace_root()?;
 
     println!("🧹 Cleaning build artifacts...");
@@ -865,7 +871,7 @@ fn clean_command(clean_all: bool) -> Result<()> {
 }
 
 /// Discover packages (drivers or plugins) in a directory
-fn discover_packages(base_dir: &Path) -> Result<Vec<String>> {
+fn discover_packages(base_dir: &Path) -> AnyhowResult<Vec<String>> {
     let mut packages = Vec::new();
 
     if !base_dir.exists() {
@@ -917,7 +923,7 @@ fn deploy_libraries(
     pattern: &str,
     category: &str,
     manifest: &BuildManifest,
-) -> Result<usize> {
+) -> AnyhowResult<usize> {
     // Create destination directory
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("Failed to create directory: {}", dest_dir.display()))?;
@@ -951,7 +957,7 @@ fn deploy_libraries(
 }
 
 /// Get workspace root directory
-fn workspace_root() -> Result<PathBuf> {
+fn workspace_root() -> AnyhowResult<PathBuf> {
     let output = Command::new("cargo")
         .arg("locate-project")
         .arg("--workspace")
@@ -992,18 +998,26 @@ fn matches_pattern(filename: &str, pattern: &str) -> bool {
 mod tests {
     use super::*;
     use crate::build_artifacts::ArtifactReceipt;
+    use anyhow::Result as AnyhowResult;
     use cap_std::{ambient_authority, fs::Dir};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
+    use std::os::unix::fs as unix_fs;
+    use std::{
+        fs::{File, FileTimes},
+        process,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{self, Duration},
+    };
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
     struct TestDirectory(PathBuf);
 
     impl TestDirectory {
-        fn create() -> Result<Self> {
+        fn create() -> AnyhowResult<Self> {
             let path = env::temp_dir().join(format!(
                 "ng-xtask-receipt-{}-{}",
-                std::process::id(),
+                process::id(),
                 NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path)?;
@@ -1017,7 +1031,7 @@ mod tests {
         }
     }
 
-    fn recorded_build(directory: &Path) -> Result<BuildManifest> {
+    fn recorded_build(directory: &Path) -> AnyhowResult<BuildManifest> {
         let opened = Dir::open_ambient_dir(directory, ambient_authority())?;
         let mut records = Vec::new();
         for name in ["ng-gateway-bin", "libng_driver_test.so"] {
@@ -1032,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn deployment_refuses_replaced_or_missing_host_and_plugins() -> Result<()> {
+    fn deployment_refuses_replaced_or_missing_host_and_plugins() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let opened = Dir::open_ambient_dir(&directory.0, ambient_authority())?;
         let mut manifest = recorded_build(&directory.0)?;
@@ -1049,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn deployment_copies_only_receipted_libraries_and_removes_stale_builtins() -> Result<()> {
+    fn deployment_copies_only_receipted_libraries_and_removes_stale_builtins() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let manifest = recorded_build(&directory.0)?;
         fs::write(
@@ -1082,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn receipt_rejects_path_traversal_and_missing_host() -> Result<()> {
+    fn receipt_rejects_path_traversal_and_missing_host() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let mut manifest = recorded_build(&directory.0)?;
         manifest.artifacts[0].filename = "../outside".to_owned();
@@ -1093,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_ui_tree_preserves_pointer_and_watched_parent_timestamps() -> Result<()> {
+    fn identical_ui_tree_preserves_pointer_and_watched_parent_timestamps() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;
@@ -1101,16 +1115,14 @@ mod tests {
         let root = directory.0.join("ui-store");
         let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
         let initial = store.publish(&dist)?;
-        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        fs::File::open(root.join("CURRENT"))?
-            .set_times(fs::FileTimes::new().set_modified(stamp))?;
+        let stamp = time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::open(root.join("CURRENT"))?.set_times(FileTimes::new().set_modified(stamp))?;
         let pointer_before = fs::metadata(root.join("CURRENT"))?.modified()?;
         let parent_before = fs::metadata(&root)?.modified()?;
         // Identity must not depend on source mtime, including ZIP's former
         // two-second DOS timestamp resolution.
-        fs::File::open(dist.join("index.html"))?.set_times(
-            fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(100_000)),
-        )?;
+        File::open(dist.join("index.html"))?
+            .set_times(FileTimes::new().set_modified(stamp + Duration::from_secs(100_000)))?;
         assert_eq!(store.publish(&dist)?.id, initial.id);
         assert_eq!(
             fs::metadata(root.join("CURRENT"))?.modified()?,
@@ -1121,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_tree_tracks_add_edit_remove_without_stale_members() -> Result<()> {
+    fn ui_tree_tracks_add_edit_remove_without_stale_members() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;
@@ -1145,7 +1157,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failed_ui_stage_preserves_prior_selection_and_rejects_symlinks() -> Result<()> {
+    fn failed_ui_stage_preserves_prior_selection_and_rejects_symlinks() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;
@@ -1154,7 +1166,7 @@ mod tests {
         let store = UiArtifactStore::new(root.clone(), UiBuildLimits::default())?;
         let initial = store.publish(&dist)?;
         let before = fs::metadata(root.join("CURRENT"))?.modified()?;
-        std::os::unix::fs::symlink(dist.join("index.html"), dist.join("linked.html"))?;
+        unix_fs::symlink(dist.join("index.html"), dist.join("linked.html"))?;
         assert!(store.publish(&dist).is_err());
         assert_eq!(
             store
@@ -1168,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_identity_checks_bytes_beyond_the_first_buffer() -> Result<()> {
+    fn ui_identity_checks_bytes_beyond_the_first_buffer() -> AnyhowResult<()> {
         let directory = TestDirectory::create()?;
         let dist = directory.0.join("dist");
         fs::create_dir(&dist)?;

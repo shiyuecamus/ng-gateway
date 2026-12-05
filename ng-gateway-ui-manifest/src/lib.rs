@@ -5,8 +5,9 @@ use serde::{
     de::{self, Visitor},
     Deserialize, Deserializer, Serialize, Serializer,
 };
+use serde_json::{error::Category, Error as JsonError};
 use sha2::{Digest, Sha256};
-use std::{fmt, str::FromStr};
+use std::{cmp::Ordering, fmt, str::FromStr};
 use thiserror::Error;
 
 /// Exact ownership marker for the manifest-aware artifact store.
@@ -61,13 +62,13 @@ pub enum UiJsonCategory {
     Eof,
 }
 
-impl From<serde_json::Error> for UiManifestError {
-    fn from(error: serde_json::Error) -> Self {
+impl From<JsonError> for UiManifestError {
+    fn from(error: JsonError) -> Self {
         let category = match error.classify() {
-            serde_json::error::Category::Io => UiJsonCategory::Io,
-            serde_json::error::Category::Syntax => UiJsonCategory::Syntax,
-            serde_json::error::Category::Data => UiJsonCategory::Data,
-            serde_json::error::Category::Eof => UiJsonCategory::Eof,
+            Category::Io => UiJsonCategory::Io,
+            Category::Syntax => UiJsonCategory::Syntax,
+            Category::Data => UiJsonCategory::Data,
+            Category::Eof => UiJsonCategory::Eof,
         };
         Self::Json {
             category,
@@ -312,9 +313,7 @@ impl UiTreeAccumulator {
             ..UiManifestLimits::default()
         }
         .validate_path(entry.path)?;
-        if self.files > 0
-            && self.previous[..self.previous_len].cmp(path) != std::cmp::Ordering::Less
-        {
+        if self.files > 0 && self.previous[..self.previous_len].cmp(path) != Ordering::Less {
             return Err(UiManifestError::Order);
         }
         let files = self.files.checked_add(1).ok_or(UiManifestError::Overflow)?;

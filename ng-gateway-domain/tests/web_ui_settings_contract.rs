@@ -1,8 +1,6 @@
 use config::{Config, Environment, File, FileFormat};
-use ng_gateway_domain::{
-    settings::{WebUi, WebUiMode},
-    settings::{ENV_PREFIX, ENV_SEPARATOR},
-};
+use ng_gateway_domain::settings::{WebUi, WebUiLimits, WebUiMode, ENV_PREFIX, ENV_SEPARATOR};
+use ng_gateway_ui_manifest::UiManifestLimits;
 use std::{collections::HashMap, error::Error};
 
 #[test]
@@ -90,21 +88,11 @@ fn ui_limits_reject_zero_overflow_and_inconsistent_bounds_before_activation(
         serde_json::json!({"max_manifest_bytes":0}),
         serde_json::json!({"max_files":usize::MAX}),
     ] {
-        let limits: ng_gateway_domain::settings::WebUiLimits = serde_json::from_value(patch)?;
+        let limits: WebUiLimits = serde_json::from_value(patch)?;
         assert!(limits.validate().is_err());
     }
-    assert!(
-        serde_json::from_value::<ng_gateway_domain::settings::WebUiLimits>(
-            serde_json::json!({"max_ranges":-1})
-        )
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ng_gateway_domain::settings::WebUiLimits>(
-            serde_json::json!({"unknown_limit":1})
-        )
-        .is_err()
-    );
+    assert!(serde_json::from_value::<WebUiLimits>(serde_json::json!({"max_ranges":-1})).is_err());
+    assert!(serde_json::from_value::<WebUiLimits>(serde_json::json!({"unknown_limit":1})).is_err());
     Ok(())
 }
 
@@ -142,7 +130,7 @@ fn ui_resource_policy_env_and_canonical_manifest_policy_have_the_same_limits(
         .build()?
         .get::<WebUi>("web.ui")?;
     ui.validate()?;
-    let manifest: ng_gateway_ui_manifest::UiManifestLimits = ui.limits.into();
+    let manifest: UiManifestLimits = ui.limits.into();
     manifest.validate()?;
     assert_eq!(manifest.max_files, 37);
     assert_eq!(manifest.max_asset_bytes, 1000);

@@ -239,21 +239,26 @@ fn pss(value: &Any<'_>) -> DriverResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::revocation;
+    use ng_gateway_pki::pem::{Document, Limits, Role};
+    use ng_gateway_sdk::error::DriverError;
     use rustls::pki_types::CertificateDer;
     use std::{
         error::Error,
+        result::Result as GenericResult,
+        slice,
         time::{Duration, Instant},
     };
     use x509_parser::{parse_x509_certificate, revocation_list::CertificateRevocationList};
 
-    type Result<T> = std::result::Result<T, Box<dyn Error>>;
+    type Result<T> = GenericResult<T, Box<dyn Error>>;
 
     /// Only public fixtures are persisted; the reference OpenSSL CA key is never in the repo.
-    fn public_fixture(input: &[u8], role: ng_gateway_pki::pem::Role) -> Result<Vec<u8>> {
-        let document = ng_gateway_pki::pem::Document::parse(
+    fn public_fixture(input: &[u8], role: Role) -> Result<Vec<u8>> {
+        let document = Document::parse(
             input,
             role,
-            ng_gateway_pki::pem::Limits {
+            Limits {
                 encoded_bytes: input.len(),
                 decoded_block_bytes: input.len(),
                 decoded_total_bytes: input.len(),
@@ -272,12 +277,12 @@ mod tests {
     fn issuer() -> Result<CertificateDer<'static>> {
         Ok(CertificateDer::from(public_fixture(
             include_bytes!("../../tests/fixtures/tls/signature-issuer.pem"),
-            ng_gateway_pki::pem::Role::Certificates,
+            Role::Certificates,
         )?))
     }
 
     fn crl(input: &[u8]) -> Result<Vec<u8>> {
-        public_fixture(input, ng_gateway_pki::pem::Role::RevocationLists)
+        public_fixture(input, Role::RevocationLists)
     }
 
     #[test]
@@ -291,8 +296,8 @@ mod tests {
         // The convenience verifier really accepts this signed fixture; our policy must not.
         crl.verify_signature(certificate.public_key())?;
         assert!(
-            matches!(super::super::revocation::authenticate(&crl, &original, &[issuer], Instant::now()+Duration::from_secs(1)),
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(message)) if message.contains("weak material signature"))
+            matches!(revocation::authenticate(&crl, &original, &[issuer], Instant::now()+Duration::from_secs(1)),
+            Err(DriverError::ConfigurationError(message)) if message.contains("weak material signature"))
         );
         Ok(())
     }
@@ -308,10 +313,10 @@ mod tests {
         let (_, mut crl) = CertificateRevocationList::from_der(&original)?;
         crl.verify_signature(certificate.public_key())?;
         validate(&crl.tbs_cert_list.signature, &crl.signature_algorithm)?;
-        super::super::revocation::authenticate(
+        revocation::authenticate(
             &crl,
             &original,
-            std::slice::from_ref(&issuer),
+            slice::from_ref(&issuer),
             Instant::now() + Duration::from_secs(1),
         )?;
         let parameters = crl
@@ -334,7 +339,7 @@ mod tests {
         assert!(validate(&crl.tbs_cert_list.signature, &crl.signature_algorithm).is_err());
         assert!(
             matches!(validate(&crl.signature_algorithm, &crl.signature_algorithm),
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(message)) if message.contains("verification primitive"))
+            Err(DriverError::ConfigurationError(message)) if message.contains("verification primitive"))
         );
         Ok(())
     }
@@ -370,7 +375,7 @@ mod tests {
         parameters.data = &changed;
         assert!(
             matches!(validate(&crl.signature_algorithm, &crl.signature_algorithm),
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(message)) if message.contains("unknown fields"))
+            Err(DriverError::ConfigurationError(message)) if message.contains("unknown fields"))
         );
         Ok(())
     }

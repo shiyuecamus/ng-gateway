@@ -10,10 +10,18 @@ use crate::{
         },
     },
     enums::common::Status,
-    error::{NGResult, StorageResult},
+    error::{NGError, NGResult, StorageResult},
+    ports::runtime_quotas::QuotaPublicationGrant,
+    web::input::RequestOrigin,
 };
 use async_trait::async_trait;
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::northward::model::QueuePolicy;
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use uuid::Uuid;
 
 /// App and subscription read together from the original startup topology.
@@ -29,9 +37,9 @@ pub struct AppConfigurationPreimage {
     /// Owning installed plugin.
     pub plugin_id: i32,
     /// Exact configuration used by the current durable row.
-    pub config: serde_json::Value,
+    pub config: Value,
     /// Exact stored delivery policy, decoded after the revision check.
-    pub queue_policy: serde_json::Value,
+    pub queue_policy: Value,
     /// Revision validation reported at the original point after checking the plugin.
     pub revision: NGResult<u64>,
 }
@@ -161,6 +169,22 @@ pub trait AppQueueReader: Send + Sync {
     ) -> NGResult<Option<AppQueueStatus>>;
 }
 
+/// A fixed authenticated origin checked by the commit owner after staging the exact app edit.
+pub struct AppQueueAuthority {
+    pub request: Shared<dyn RequestOrigin>,
+    pub stopping: Arc<AtomicBool>,
+    pub grant: QuotaPublicationGrant,
+}
+
+impl AppQueueAuthority {
+    pub fn check(&self) -> NGResult<()> {
+        if self.stopping.load(Ordering::Acquire) || self.request.check().is_err() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        self.grant.check()
+    }
+}
+
 /// Persist and settle one app queue change through its installed repository.
 #[async_trait]
 pub trait AppQueueStore: Send + Sync {
@@ -169,7 +193,7 @@ pub trait AppQueueStore: Send + Sync {
         &self,
         scope: AppQueueScope,
         request: AppQueueQuotaChangeRequest,
-        check: &(dyn Fn() -> NGResult<()> + Sync),
+        check: AppQueueAuthority,
     ) -> NGResult<Option<AppQueueCommit>>;
 
     /// Settle this original operation once after runtime activation.

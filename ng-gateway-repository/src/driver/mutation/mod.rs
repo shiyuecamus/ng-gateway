@@ -14,7 +14,8 @@ use ng_gateway_runtime::{
 };
 use sea_orm::{
     sea_query::Query, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseBackend,
-    DatabaseTransaction, DbErr, EntityTrait, Iterable, QueryTrait, Statement, Value,
+    DatabaseTransaction, DbErr, EntityTrait, Iterable, QueryTrait, Statement, StatementBuilder,
+    Value, Values,
 };
 
 /// Fixed sixteen-column SQL contains only trusted identifiers and placeholders.
@@ -158,7 +159,7 @@ fn statement(
             }),
         ));
     }
-    let statement = sea_orm::StatementBuilder::build(&query, &DatabaseBackend::Sqlite);
+    let statement = StatementBuilder::build(&query, &DatabaseBackend::Sqlite);
     Ok(Some(BackingOwner::new(statement, credit)))
 }
 
@@ -229,7 +230,7 @@ pub(super) async fn update(
 /// Bind only the actual Driver column Value family; no alternate serializer or generic DB layer.
 fn bind(
     args: &mut AuditArguments,
-    values: Option<sea_orm::Values>,
+    values: Option<Values>,
     receiving: &Shared<DataLease>,
 ) -> Result<(), DriverMutationError> {
     for value in values.map_or_else(Vec::new, |values| values.0) {
@@ -273,17 +274,17 @@ fn insert_statement(
             }),
         ));
     }
-    let statement = sea_orm::StatementBuilder::build(&query, &DatabaseBackend::Sqlite);
+    let statement = StatementBuilder::build(&query, &DatabaseBackend::Sqlite);
     Ok(BackingOwner::new(statement, credit))
 }
 
-/// Preserve pooled autocommit: a decoded-result refusal never rolls back or replays the INSERT.
+/// Receive the complete inserted record on the original writer before permitting its commit.
 pub(super) async fn create(
     driver: ActiveModel,
-    db: &sea_orm::DatabaseConnection,
+    transaction: &DatabaseTransaction,
     receiving: &Shared<DataLease>,
 ) -> Result<BackingOwner<Model, ByteLease>, DriverMutationError> {
-    let returning = db.support_returning();
+    let returning = transaction.support_returning();
     let statement = insert_statement(driver, returning, receiving)?;
     statement
         .consume(|mut statement| async move {
@@ -293,37 +294,35 @@ pub(super) async fn create(
                 .budget()
                 .reserve(statement.sql.capacity())
                 .ok_or(ControlError::ReceivingCapacity)?;
-            let result = args
-                .insert_owned(db, BackingOwner::new(statement.sql, credit), returning)
-                .await
-                .map_err(native_error)?;
+            let sql = BackingOwner::new(statement.sql, credit);
             if returning {
-                let row = result
-                    .row
-                    .ok_or_else(|| DbErr::RecordNotFound("Failed to find inserted item".into()))?;
-                DriverRow::new(&row, receiving)
-                    .receive()
-                    .map_err(|error| match error {
-                        DriverReadError::Capacity => {
-                            DriverMutationError::CommittedResultReceiving(result.last_id)
-                        }
-                        error => read_error(error),
-                    })
-            } else {
-                if result.affected == 0 {
-                    return Err(DbErr::RecordNotInserted.into());
-                }
-                let id = u64::try_from(result.last_id)
-                    .ok()
-                    .and_then(|id| i32::try_from(id).ok())
-                    .ok_or(DbErr::UnpackInsertId)?;
-                DriverRepository::read_by_id(db, id, receiving)
+                let row = args
+                    .one_owned(transaction, sql)
                     .await
-                    .map_err(read_error)?
-                    .ok_or_else(|| {
-                        DbErr::RecordNotFound("Failed to find inserted item".into()).into()
-                    })
+                    .map_err(native_error)?
+                    .ok_or_else(|| DbErr::RecordNotFound("Failed to find inserted item".into()))?;
+                return DriverRow::new(&row, receiving)
+                    .receive()
+                    .map_err(read_error);
             }
+            if args
+                .execute_owned(transaction, sql)
+                .await
+                .map_err(native_error)?
+                == 0
+            {
+                return Err(DbErr::RecordNotInserted.into());
+            }
+            let row = AuditArguments::new(receiving)?
+                .one(transaction, "SELECT last_insert_rowid() AS id")
+                .await
+                .map_err(native_error)?
+                .ok_or(DbErr::UnpackInsertId)?;
+            let id =
+                i32::try_from(row.try_get::<i64>("", "id")?).map_err(|_| DbErr::UnpackInsertId)?;
+            DriverRepository::read_transaction(transaction, id, receiving)
+                .await?
+                .ok_or_else(|| DbErr::RecordNotFound("Failed to find inserted item".into()).into())
         })
         .await
 }

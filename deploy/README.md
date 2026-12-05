@@ -6,6 +6,27 @@
 
 ---
 
+## Phase-03 管理客户端迁移
+
+宿主和内嵌 UI 应按同一发布批次切换。客户端登录提交 `request_id`，改密提交 `old_password` 和 `new_password`，从登录及 `/user/userinfo` 读取 `must_change_password`。WebSocket 票据响应包含 `protocol`、`ticket_protocol` 与十进制毫秒字符串 `expires_in_ms`。登录响应的 `exp`、`nbf`、`iat` 和 `access_token_expire` 为十进制秒数字符串。签发 JWT 内的 NumericDate 使用 JSON 数字。已发布的 SDK 0.2.0 参考镜像按其冻结版本的管理字段验收。
+
+点位创建和更新使用相同的 `device_id`、`data_type`、`access_mode`、`min_value` 等字段。详情、列表与分页返回同一份点位投影。驱动私有配置封装在 `driver_config`，其内部键按驱动定义。更新时省略可空配置表示保留，显式 `null` 表示清除。
+
+设备、通道和动作的管理对象使用 snake_case。详情、列表和分页共享各自的记录格式。动作输入参数中的 `data_type`、`transform_data_type` 和 `driver_config` 也遵守这一规则。通道连接策略的毫秒时长和配置版本使用十进制字符串。创建通道时，省略 `status` 或显式传入 `0` 会启用通道，需要同时具有创建与启用授权。传入 `1` 会禁用通道，只需创建授权。后续启用操作仍需单独授权。
+
+进程保留启动器提供的工作目录。相对 `--config` 在启动目录查找，`general.runtime_dir` 也只在启动时相对该目录解析一次。数据库相对路径位于安装根的 `data/`；日志、Web 资源、TLS、设备/插件文件和已安装扩展使用同一安装根。显式绝对路径继续使用原文件。IEC 61850、DNP3 的带摘要 TLS 材料以及外部验证器、资源限制工具继续要求绝对路径。
+
+## 首次数据库安装
+
+普通启动要求已有格式 `ng-gateway.sqlite.2` 并核对完整 DDL。首装只对空目标执行一次 `--init-empty`，更换相同格式的程序或重启时直接启动。已有配置应移除 `db.sqlite.auto_create` 与 `NG__DB__SQLITE__AUTO_CREATE`。旧配置的 `db.sqlite.max_connections` 与 `NG__DB__SQLITE__MAX_CONNECTIONS` 应迁为 `max_read_connections` 与 `NG__DB__SQLITE__MAX_READ_CONNECTIONS`。候选软件配置含 4 个物理读连接，另有 1 个专用写连接。初始化完成即产生私有数据库及安装 UUID，首次正常运行在允许业务请求前生成一次性管理员凭据。管理员从数据库旁受保护身份目录的 `bootstrap-admin.json` 领取。恢复安装时配对保留数据库与身份目录。
+
+Compose 使用同一份服务配置和同一个命名数据卷。以下命令适用于空的 single 部署，其他 Compose 栈替换为实际使用的 Compose 文件。
+
+```bash
+docker compose -f deploy/compose/docker-compose.single.yaml run --rm --no-deps gateway ./ng-gateway-bin --init-empty --config /app/gateway.toml
+docker compose -f deploy/compose/docker-compose.single.yaml up -d
+```
+
 ## 构建代理（Proxy）
 
 如你的网络环境需要代理（公司内网 / CI / 海外依赖拉取慢），以下脚本均支持透传：
@@ -137,10 +158,10 @@ docker logs -f ng-gateway
 
 3. 健康检查（HTTP）：
 
-- `GET /health`
+- `GET /health/ready`
 
 ```bash
-curl -fsS "http://127.0.0.1:8978/health" && echo
+curl -fsS "http://127.0.0.1:8978/health/ready" && echo
 ```
 
 4. UI 验证（如果开启 UI）：
@@ -158,7 +179,7 @@ docker rm ng-gateway
 
 ```bash
 # 说明：这是一个“单容器”网关，直接 docker run 即可
-# 如需自定义环境变量，建议准备一个 .env（可参考 deploy/env/.env 或项目根目录 .env）
+# 自定义配置时，从 deploy/env/.env.template 复制 .env，填写要覆盖镜像 gateway.toml 的键。
 
 docker run -d \
   --name ng-gateway \
@@ -210,6 +231,8 @@ Docker 和 Compose 的网关停机等待上限为 301 秒，覆盖应用允许�
 ```bash
 VERSION=v1.2.3 PLATFORM=linux/amd64 ./deploy/docker/scripts/package-offline.sh
 ```
+
+离线包默认使用 `deploy/env/.env.template`，南、北向组件启动等待各为 2000ms，其余 Gateway 设置取镜像内 `/app/gateway.toml`。要打包现场覆盖，在仓库根目录提供符合 Docker `--env-file` 格式的 `.env`。打包器以本次构建镜像执行 `--check-config` 校验实际覆盖。升级时删除独立缓存 provider 的 `[cache]` 或 `NG__CACHE__*` 设置。
 
 ### 目标机部署
 

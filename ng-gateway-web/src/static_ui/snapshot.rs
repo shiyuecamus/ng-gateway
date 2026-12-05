@@ -19,6 +19,7 @@ use cap_std::{
     fs::{Dir, File, OpenOptions},
 };
 use hashbrown::HashMap;
+use memchr::memmem;
 use ng_gateway_compression::{Compression, CompressionFailure};
 use ng_gateway_domain::settings::WebUiMode;
 use ng_gateway_runtime::{
@@ -39,6 +40,7 @@ use std::{
     hash::RandomState,
     io::{BufRead, BufReader, Read},
     path::{Component, Path},
+    str as std_str,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -471,14 +473,20 @@ impl Job {
             .and_then(|n| n.checked_add(128 * 1024))
             .ok_or(UiError::Overflow("manifest workspace"))?;
         let _workspace = self.reserve(workspace, "manifest and path workspace")?;
-        let root = self.root(Path::new(&self.control.settings.web.ui.filesystem_root))?;
+        let root = self.root(
+            &self
+                .control
+                .settings
+                .paths()
+                .resolve(&self.control.settings.web.ui.filesystem_root),
+        )?;
         let (owner, count) = self.control::<{ STORE_OWNER.len() + 1 }>(&root, "OWNER")?;
         if &owner[..count] != STORE_OWNER {
             return Err(UiError::Invalid("V2 store ownership marker"));
         }
         let (pointer, count) = self.control::<66>(&root, "CURRENT")?;
         let raw =
-            std::str::from_utf8(&pointer[..count]).map_err(|_| UiError::Invalid("CURRENT UTF8"))?;
+            std_str::from_utf8(&pointer[..count]).map_err(|_| UiError::Invalid("CURRENT UTF8"))?;
         let tree: UiTreeId = raw.strip_suffix('\n').unwrap_or(raw).parse()?;
         let filename = format!("manifests/{tree}.jsonl");
         let file = self.file(&root, Path::new(&filename))?;
@@ -717,7 +725,7 @@ impl Representation {
         loop {
             job.work(body.len() as u64)?;
             let candidate = boundary(&tag, suffix);
-            if memchr::memmem::find(&body, &candidate).is_none() {
+            if memmem::find(&body, &candidate).is_none() {
                 break;
             }
             suffix = suffix

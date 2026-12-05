@@ -1,7 +1,10 @@
 //! Two-octet S7 endpoint identifiers. CPU defaults are adapter policy.
 
 use crate::error::Error;
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// The exact two-octet identifier, including its connection resource byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,8 +77,8 @@ impl FromStr for Tsap {
     }
 }
 
-impl fmt::Display for Tsap {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Tsap {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         let [high, low] = <[u8; 2]>::from(*self);
         write!(output, "{high:02X}:{low:02X}")
     }

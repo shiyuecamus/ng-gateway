@@ -1,9 +1,9 @@
 use bytes::{BufMut, Bytes};
-use std::fmt;
+use std::fmt::Debug;
 
 /// Unified wire encoding trait across layers
 pub trait WireEncode {
-    type Error: fmt::Debug + Send + Sync + 'static;
+    type Error: Debug + Send + Sync + 'static;
     type Context;
 
     fn encoded_len(&self, ctx: &Self::Context) -> usize;
@@ -12,7 +12,7 @@ pub trait WireEncode {
 
 /// Unified zero-copy wire decoding trait across layers
 pub trait WireDecode: Sized {
-    type Error: fmt::Debug + Send + Sync + 'static;
+    type Error: Debug + Send + Sync + 'static;
     type Context;
 
     /// Parse from `input`, returning the remaining slice and the parsed value.

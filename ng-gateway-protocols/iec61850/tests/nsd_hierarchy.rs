@@ -1,14 +1,18 @@
 //! Management hierarchy proof joins exact SCL instances with closed MMS types and captured SP reads.
 use ng_proto_iec61850::{
     engineering::{
+        comparison::Status,
         directory::{Page, Stream},
+        mapping::Rules as MappingRules,
         observation::{Fcd, Input, Limits as ObservationLimits, Variables},
+        type_qualification::Assessment as TypeQualificationAssessment,
         work::Work,
         FunctionalConstraint, Model,
     },
     mms::{
         codec::{TypeComponent, TypeSpecification},
         data::{AccessResult, Data},
+        model::Limits as ModelLimits,
     },
     nsd::{
         namespace::Rules,
@@ -31,31 +35,11 @@ fn object_reference_representation_requires_explicit_mapping_and_exact_variable_
     let declared = declaration([None, Some("@LD0"), Some("ChildDomain")], true)?;
     let device = declared.servers()[0].device(DOMAINS[1]).ok_or("device")?;
     for (mapping, bound, expected) in [
-        (
-            None,
-            -129,
-            ng_proto_iec61850::engineering::comparison::Status::Unknown,
-        ),
-        (
-            Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
-            -129,
-            ng_proto_iec61850::engineering::comparison::Status::Agreement,
-        ),
-        (
-            Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
-            129,
-            ng_proto_iec61850::engineering::comparison::Status::Conflict,
-        ),
-        (
-            Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
-            -65,
-            ng_proto_iec61850::engineering::comparison::Status::Conflict,
-        ),
-        (
-            Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
-            -255,
-            ng_proto_iec61850::engineering::comparison::Status::Conflict,
-        ),
+        (None, -129, Status::Unknown),
+        (Some(MappingRules::Iec81Edition2), -129, Status::Agreement),
+        (Some(MappingRules::Iec81Edition2), 129, Status::Conflict),
+        (Some(MappingRules::Iec81Edition2), -65, Status::Conflict),
+        (Some(MappingRules::Iec81Edition2), -255, Status::Conflict),
     ] {
         let observed = observation(
             [None, Some("RootDomain/LLN0"), Some("ChildDomain")],
@@ -63,11 +47,11 @@ fn object_reference_representation_requires_explicit_mapping_and_exact_variable_
             true,
             bound,
         )?;
-        let result = ng_proto_iec61850::engineering::type_qualification::Assessment::compile(
+        let result = TypeQualificationAssessment::compile(
             device,
             &observed.servers()[0],
             mapping,
-            ng_proto_iec61850::mms::model::Limits {
+            ModelLimits {
                 max_depth: 64,
                 max_bytes: 1024 * 1024,
                 max_array_elements: u32::MAX,

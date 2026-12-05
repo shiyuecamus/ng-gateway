@@ -60,18 +60,3 @@ pub struct ChangeRoleStatus {
     pub id: i32,
     pub status: Status,
 }
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SimpleRole {
-    pub id: i32,
-    pub code: String,
-}
-
-impl From<RoleInfo> for SimpleRole {
-    fn from(role: RoleInfo) -> Self {
-        Self {
-            id: role.id,
-            code: role.code,
-        }
-    }
-}

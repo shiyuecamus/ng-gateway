@@ -7,11 +7,14 @@ use super::{
     *,
 };
 use ng_gateway_runtime::admission::ByteBudget;
-use std::{io, mem::discriminant};
+use std::{
+    io::{Error as IoError, Result as StdResult},
+    mem::discriminant,
+};
 use uuid::Uuid;
 
 /// Construct only a receiving owner, never an authority or route workflow.
-fn receiving(original: &ByteBudget) -> io::Result<Shared<DataLease>> {
+fn receiving(original: &ByteBudget) -> StdResult<Shared<DataLease>> {
     Shared::try_new(original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })
@@ -51,7 +54,7 @@ async fn complete_configuration_routes_preserve_native_fields_and_first_errors()
             }
             _ => {
                 return Err(
-                    io::Error::other("configuration route differs from original decoder").into(),
+                    IoError::other("configuration route differs from original decoder").into(),
                 )
             }
         }

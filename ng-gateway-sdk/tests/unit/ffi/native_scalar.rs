@@ -12,11 +12,11 @@ use crate::{
 };
 
 use ng_gateway_models::value::{binary::BinaryValue, NGValue};
-use std::sync::Arc;
+use std::{error::Error as StdError, sync::Arc};
 
 #[test]
-fn native_scalar_receives_exact_bits_and_returns_original_credit(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn native_scalar_receives_exact_bits_and_returns_original_credit() -> Result<(), Box<dyn StdError>>
+{
     let original = ByteBudget::try_new(64 * 1024)?;
     let base = original.used_bytes();
     for (value, tag) in [
@@ -74,7 +74,7 @@ fn native_scalar_receives_exact_bits_and_returns_original_credit(
 
 #[test]
 fn native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(8192)?;
     let base = original.used_bytes();
     let mut raw = NgScalarValue::borrow(&NGValue::Boolean(false));

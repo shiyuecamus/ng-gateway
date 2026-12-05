@@ -1,9 +1,8 @@
 //! Authorized latest-state monitoring with one snapshot batch awaiting browser acceptance.
 use super::common::{self, Connection, Event};
-#[cfg(feature = "phase01-observation")]
-use crate::snapshot_observation::{self, Reading};
 use crate::{
     response::error::WebError,
+    snapshot_observation::{self, Reading},
     streams::{
         traffic::{TrafficPeak, TrafficRefusal},
         Endpoint,
@@ -11,6 +10,7 @@ use crate::{
     ManagementServices,
 };
 use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
+use chrono::{DateTime, Utc};
 use ng_gateway_contracts::management::monitor::{
     MonitorAttributes, MonitorDeviceView, MonitorRequest, MonitorResponse, MonitorSample,
 };
@@ -20,14 +20,22 @@ use ng_gateway_domain::{
     ports::monitor::{MonitorPoints, MonitorSnapshot, MonitorSnapshots},
 };
 use ng_gateway_models::sample::PointSample;
-#[cfg(feature = "phase01-observation")]
-use ng_gateway_models::value::NGValue;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{BackingOwner, Buffer},
 };
-use serde::{ser::SerializeMap, Serialize, Serializer};
-use std::{alloc::Layout, collections::BTreeMap, io, ops::ControlFlow, sync::Arc};
+use serde::{
+    ser::{Error as SerializeError, SerializeMap},
+    Serialize, Serializer,
+};
+use std::{
+    alloc::Layout,
+    collections::BTreeMap,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    ops::ControlFlow,
+    sync::Arc,
+};
+use web::{Data, Payload};
 
 struct CapturedPoint {
     key: Option<Arc<str>>,
@@ -43,8 +51,8 @@ impl Serialize for PointMap<'_> {
             let key = point
                 .key
                 .as_deref()
-                .ok_or_else(|| serde::ser::Error::custom("snapshot point identity is missing"))?;
-            let view = MonitorSample::try_from(&point.sample).map_err(serde::ser::Error::custom)?;
+                .ok_or_else(|| SerializeError::custom("snapshot point identity is missing"))?;
+            let view = MonitorSample::try_from(&point.sample).map_err(SerializeError::custom)?;
             map.serialize_entry(key, &view)?;
         }
         map.end()
@@ -58,31 +66,18 @@ struct CapturedSnapshot {
     client: Buffer<CapturedPoint>,
     shared: Buffer<CapturedPoint>,
     server: Buffer<CapturedPoint>,
-    last_update: Option<chrono::DateTime<chrono::Utc>>,
+    last_update: Option<DateTime<Utc>>,
 }
 
 impl CapturedSnapshot {
-    #[cfg(feature = "phase01-observation")]
     fn reading(&self, device: i32, aliases: &ByteLease) -> Option<Reading> {
-        let point = self
-            .telemetry
-            .iter()
-            .find(|point| point.key.as_deref() == Some("slow-sink-register"))?;
-        let Some(NGValue::UInt16(value)) = point.sample.value.as_ref() else {
-            return None;
-        };
-        let groups = [&self.telemetry, &self.client, &self.shared, &self.server];
-        let clones = groups.iter().map(|group| group.len()).sum::<usize>();
-        let capacity = groups.iter().map(|group| group.capacity()).sum::<usize>();
-        Some(Reading {
+        Reading::from_groups(
             device,
-            point: point.sample.point_id,
-            value: *value,
-            revision_ms: self.last_update?.timestamp_millis(),
-            clones,
-            cloned_bytes: clones * std::mem::size_of::<PointSample>(),
-            retained_bytes: aliases.bytes() + capacity * std::mem::size_of::<CapturedPoint>(),
-        })
+            self.last_update,
+            aliases.bytes(),
+            [&self.telemetry, &self.client, &self.shared, &self.server],
+            |point| (point.key.as_deref(), &point.sample),
+        )
     }
 
     fn read(
@@ -100,14 +95,14 @@ impl CapturedSnapshot {
     fn capture(
         view: Option<MonitorSnapshot<'_>>,
         original: &ByteBudget,
-    ) -> io::Result<BackingOwner<Self, ByteLease>> {
+    ) -> StdResult<BackingOwner<Self, ByteLease>> {
         let mut aliases = ByteLease::new(original.clone());
         let Some(view) = view else {
             return Ok(BackingOwner::new(Self::default(), aliases));
         };
-        let bytes = retained_text(view.device_name).ok_or(io::ErrorKind::OutOfMemory)?;
+        let bytes = retained_text(view.device_name).ok_or(StdErrorKind::OutOfMemory)?;
         if !aliases.grow(bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let snapshot = Self {
             device_name: Some(Arc::clone(view.device_name)),
@@ -154,21 +149,21 @@ fn retained_text(text: &str) -> Option<usize> {
 fn capture_points(
     points: &dyn MonitorPoints,
     aliases: &mut ByteLease,
-) -> io::Result<Buffer<CapturedPoint>> {
+) -> StdResult<Buffer<CapturedPoint>> {
     let mut captured = Buffer::try_with_capacity(aliases.budget(), points.entry_count())?;
     let mut result = Ok(());
     points.visit(&mut |key, sample| {
         result = (|| {
             let bytes = sample
                 .retained_heap_bytes()
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let extra = key
                 .filter(|key| !Arc::ptr_eq(key, &sample.point_key))
                 .map_or(Some(0), |key| retained_text(key))
-                .ok_or(io::ErrorKind::OutOfMemory)?;
-            let owned = bytes.checked_add(extra).ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
+            let owned = bytes.checked_add(extra).ok_or(StdErrorKind::OutOfMemory)?;
             if !aliases.grow(owned) {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             captured.try_push_with(|| CapturedPoint {
                 key: key.map(Arc::clone),
@@ -187,8 +182,8 @@ fn capture_points(
 
 pub async fn monitor_ws(
     req: HttpRequest,
-    body: web::Payload,
-    state: web::Data<ManagementServices>,
+    body: Payload,
+    state: Data<ManagementServices>,
 ) -> Result<HttpResponse, ActixError> {
     common::upgrade(
         req,
@@ -235,7 +230,6 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
     let snapshots = Arc::clone(&connection.state.monitor_snapshots);
     let mut devices = BTreeMap::new();
     let mut request_id = String::new();
-    #[cfg(feature = "phase01-observation")]
     let mut retained: Option<(i32, BackingOwner<CapturedSnapshot, ByteLease>)> = None;
     loop {
         match connection.event().await? {
@@ -285,7 +279,6 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             .streams
                             .traffic
                             .observe(TrafficPeak::Subscriptions, devices.len());
-                        #[cfg(feature = "phase01-observation")]
                         connection.record_subscription(&next_id);
                         request_id = next_id;
                     }
@@ -298,14 +291,11 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             ));
                         }
                         devices.clear();
-                        #[cfg(feature = "phase01-observation")]
-                        if let Some((device, snapshot)) = retained.take() {
-                            let original = snapshot.reading(device, snapshot.retained());
-                            drop(snapshot);
-                            if let Some(original) = original {
-                                original.record(&request_id, "release");
-                            }
-                        }
+                        snapshot_observation::release(
+                            &mut retained,
+                            &request_id,
+                            |device, snapshot| snapshot.reading(device, snapshot.retained()),
+                        );
                         request_id = next_id;
                     }
                 }
@@ -330,24 +320,13 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         &connection.snapshot_budget,
                     )?;
                     batch.push(&snapshot.response(&request_id, *id, *channel))?;
-                    #[cfg(feature = "phase01-observation")]
-                    if snapshot_observation::enabled() {
-                        if let Some(reading) = snapshot.reading(*id, snapshot.retained()) {
-                            reading.record(&request_id, "read");
-                            if request_id == "phase01-0" {
-                                if let Some((device, original)) = retained.as_ref() {
-                                    if let Some(held) =
-                                        original.reading(*device, original.retained())
-                                    {
-                                        held.record(&request_id, "held");
-                                    }
-                                } else {
-                                    reading.record(&request_id, "hold");
-                                    retained = Some((*id, snapshot));
-                                }
-                            }
-                        }
-                    }
+                    snapshot_observation::observe(
+                        &mut retained,
+                        &request_id,
+                        *id,
+                        snapshot,
+                        |device, captured| captured.reading(device, captured.retained()),
+                    );
                 }
                 connection.send_batch(batch).await?;
             }
@@ -361,7 +340,8 @@ mod tests {
     use chrono::Utc;
     use ng_gateway_domain::ports::monitor::{MonitorPointVisitor, MonitorSnapshotVisitor};
     use ng_gateway_models::value::NGValue;
-    use std::{error::Error, sync::RwLock};
+    use serde_json::Value;
+    use std::{error::Error, io::Error as IoError, sync::RwLock};
 
     #[derive(Default)]
     struct Points(Vec<(Arc<str>, PointSample)>);
@@ -421,18 +401,18 @@ mod tests {
             let mut next = source
                 .points
                 .try_write()
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                .map_err(|error| IoError::other(error.to_string()))?;
             next.0[0].1.value = Some(NGValue::UInt16(23));
         }
         let json = serde_json::to_value(captured.response("real-scope", 1, 1))?;
         assert_eq!(
             json.pointer("/telemetry/wire-key/value")
-                .and_then(serde_json::Value::as_u64),
+                .and_then(Value::as_u64),
             Some(17)
         );
         assert_eq!(
             json.pointer("/telemetry/wire-key/point_key")
-                .and_then(serde_json::Value::as_str),
+                .and_then(Value::as_str),
             Some("sample-key")
         );
         drop(captured);

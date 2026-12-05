@@ -71,10 +71,11 @@ dist/
 
 # Local docs (deployment guides, etc.)
 /docs/**
-# The Phase-01 ledger reads its technical plan from a clean checkout.
+# The phase gates and their implementation plans must accompany a clean checkout.
 !/docs/architecture-refactor/
 !/docs/architecture-refactor/phases/
 !/docs/architecture-refactor/phases/phase-01-engineering-foundation.md
+!/docs/architecture-refactor/phases/phase-03-application-and-lifecycle.md
 
 # By default, don't ignore .github directory!
 !.github/

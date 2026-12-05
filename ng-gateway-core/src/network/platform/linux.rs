@@ -19,12 +19,16 @@ use super::{
     settings_reply::{DecodeFailure, NativeReply, ReservedSettings, SettingsReply},
 };
 use crate::network::{
-    ap_config::{self, current::CurrentApFiles, AP_CONFIG_DIR},
+    ap_config::{
+        current::CurrentApFiles, update::ApSynchronization, PreparedApConfig, AP_CONFIG_DIR,
+    },
     ap_manager::ApServiceManager,
     capability::{
-        aggregate_sta_ap_capability, detect_phy_capabilities, determine_ap_mode, resolve_phy_name,
+        self, aggregate_sta_ap_capability, detect_phy_capabilities, determine_ap_mode,
+        resolve_phy_name,
     },
     platform::{
+        command_batch,
         nm_dbus::{
             active_conn_state, ap_sec, conn, dbus_method, device_state, device_type, iface,
             key_mgmt, method, object_path, prop, settings_path, wifi_mode,
@@ -34,6 +38,8 @@ use crate::network::{
     receiving::NetworkFields,
 };
 use async_trait::async_trait;
+use env::consts;
+use futures::future;
 use ng_gateway_domain::{
     domain::network::{
         ApAction, ApMode, ApStatus, ConfigureApRequest, ForgetWifiRequest, InterfaceKind, IpConfig,
@@ -43,23 +49,41 @@ use ng_gateway_domain::{
         WifiConnectRequest, WifiDisconnectRequest, WifiMode, WifiSecurity, WifiStaStatus,
     },
     error::{network::NetworkError, NGError, NGResult},
+    lifecycle::StartupContext,
+    settings::{
+        NetworkBusSettings, NetworkProbeSettings, NetworkServiceSettings, NetworkStatusSettings,
+    },
     web::input::RequestInput,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, PreparedShared, Shared},
 };
+use nix::libc;
 use std::{
+    alloc::Layout,
+    cmp,
     collections::{HashMap, HashSet},
     env,
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+    mem,
     net::{IpAddr, Ipv4Addr},
     path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, sync::RwLock, time::sleep};
+use tokio::{
+    fs::{self, OpenOptions},
+    io::AsyncReadExt,
+    runtime::Handle,
+    sync::{Mutex as SyncMutex, RwLock},
+    time::sleep,
+};
 use tracing::{debug, info, warn};
-use zbus::{proxy, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{
+    proxy, Address, Array, Dict, ObjectPath, OwnedObjectPath, OwnedVariant, Result as ZbusResult,
+    Variant,
+};
 
 // ─── D-Bus Proxy Definitions ───
 //
@@ -73,7 +97,7 @@ use zbus::{proxy, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
     default_path = "/org/freedesktop/NetworkManager"
 )]
 trait NetworkManager {
-    fn get_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
+    fn get_devices(&self) -> ZbusResult<Vec<OwnedObjectPath>>;
 
     #[zbus(name = "ActivateConnection")]
     fn activate_connection(
@@ -81,7 +105,7 @@ trait NetworkManager {
         connection: &ObjectPath<'_>,
         device: &ObjectPath<'_>,
         specific_object: &ObjectPath<'_>,
-    ) -> zbus::Result<OwnedObjectPath>;
+    ) -> ZbusResult<OwnedObjectPath>;
 
     #[zbus(name = "AddAndActivateConnection")]
     fn add_and_activate_connection(
@@ -89,16 +113,16 @@ trait NetworkManager {
         connection: HashMap<&str, HashMap<&str, Variant<'_>>>,
         device: &ObjectPath<'_>,
         specific_object: &ObjectPath<'_>,
-    ) -> zbus::Result<(OwnedObjectPath, OwnedObjectPath)>;
+    ) -> ZbusResult<(OwnedObjectPath, OwnedObjectPath)>;
 
     #[zbus(name = "DeactivateConnection")]
-    fn deactivate_connection(&self, active_connection: &ObjectPath<'_>) -> zbus::Result<()>;
+    fn deactivate_connection(&self, active_connection: &ObjectPath<'_>) -> ZbusResult<()>;
 
     #[zbus(name = "GetDeviceByIpIface")]
-    fn device_by_interface(&self, iface: &str) -> zbus::Result<OwnedObjectPath>;
+    fn device_by_interface(&self, iface: &str) -> ZbusResult<OwnedObjectPath>;
 
     #[zbus(property)]
-    fn version(&self) -> zbus::Result<String>;
+    fn version(&self) -> ZbusResult<String>;
 }
 
 /// Proxy for generic D-Bus properties access.
@@ -107,9 +131,9 @@ trait NetworkManager {
     default_service = "org.freedesktop.NetworkManager"
 )]
 trait NMProperties {
-    fn get(&self, interface_name: &str, property_name: &str) -> zbus::Result<OwnedVariant>;
+    fn get(&self, interface_name: &str, property_name: &str) -> ZbusResult<OwnedVariant>;
 
-    fn get_all(&self, interface_name: &str) -> zbus::Result<HashMap<String, OwnedVariant>>;
+    fn get_all(&self, interface_name: &str) -> ZbusResult<HashMap<String, OwnedVariant>>;
 }
 
 // ─── Linux-specific path and protocol constants ───
@@ -170,15 +194,15 @@ impl StashedStaConnection {
     /// Persist to `/run/ng-gateway/sta-restore.json`.
     async fn persist(&self, original: &ByteBudget) -> NGResult<()> {
         struct Count(usize);
-        impl std::io::Write for Count {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        impl Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
                 self.0 = self
                     .0
                     .checked_add(bytes.len())
-                    .ok_or(std::io::ErrorKind::OutOfMemory)?;
+                    .ok_or(StdErrorKind::OutOfMemory)?;
                 Ok(bytes.len())
             }
-            fn flush(&mut self) -> std::io::Result<()> {
+            fn flush(&mut self) -> StdResult<()> {
                 Ok(())
             }
         }
@@ -189,25 +213,23 @@ impl StashedStaConnection {
         }
         let _wire = original
             .reserve(count.0)
-            .ok_or_else(|| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(count.0)
-            .map_err(|_| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         if bytes.capacity() != count.0 {
-            return Err(NGError::network_admission(
-                std::io::ErrorKind::OutOfMemory.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()));
         }
         if let Err(error) = serde_json::to_writer(&mut bytes, self) {
             warn!(error = %error, "Failed to serialize STA restore info");
             return Ok(());
         }
-        if let Err(error) = tokio::fs::create_dir_all(RUNTIME_STATE_DIR).await {
+        if let Err(error) = fs::create_dir_all(RUNTIME_STATE_DIR).await {
             warn!(error = %error, "Failed to create runtime state dir");
             return Ok(());
         }
-        if let Err(error) = tokio::fs::write(STA_RESTORE_PATH, &bytes).await {
+        if let Err(error) = fs::write(STA_RESTORE_PATH, &bytes).await {
             warn!(error = %error, "Failed to persist STA restore info");
         }
         Ok(())
@@ -218,9 +240,9 @@ impl StashedStaConnection {
         original: &ByteBudget,
         path: &Path,
     ) -> NGResult<Option<Shared<BackingOwner<Self, DataLease>>>> {
-        let mut options = tokio::fs::OpenOptions::new();
+        let mut options = OpenOptions::new();
         options.read(true);
-        options.custom_flags(nix::libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK);
         let mut file = match options.open(path).await {
             Ok(file) => file,
             Err(_) => return Ok(None),
@@ -230,29 +252,27 @@ impl StashedStaConnection {
             _ => return Ok(None),
         };
         let len = usize::try_from(metadata.len())
-            .map_err(|_| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let maximum = len
             .checked_add(1)
-            .ok_or_else(|| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let _working = original
             .reserve(maximum)
-            .ok_or_else(|| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let retained = len
             .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>()))
-            .ok_or_else(|| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .and_then(|bytes| bytes.checked_add(mem::size_of::<Self>()))
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let receiving = original
             .reserve(retained)
-            .ok_or_else(|| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let prepared = PreparedShared::try_new(original).map_err(NGError::network_admission)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(maximum)
-            .map_err(|_| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .map_err(|_| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         if bytes.capacity() != maximum {
-            return Err(NGError::network_admission(
-                std::io::ErrorKind::OutOfMemory.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()));
         }
         bytes.resize(maximum, 0);
         let mut read = 0;
@@ -264,9 +284,7 @@ impl StashedStaConnection {
             }
         }
         if read > len {
-            return Err(NGError::network_admission(
-                std::io::ErrorKind::OutOfMemory.into(),
-            ));
+            return Err(NGError::network_admission(StdErrorKind::OutOfMemory.into()));
         }
         let model = match serde_json::from_slice::<Self>(&bytes[..read]) {
             Ok(model) => model,
@@ -280,7 +298,7 @@ impl StashedStaConnection {
 
     /// Remove the persisted file.
     async fn remove() {
-        let _ = tokio::fs::remove_file(STA_RESTORE_PATH).await;
+        let _ = fs::remove_file(STA_RESTORE_PATH).await;
     }
 }
 
@@ -294,15 +312,15 @@ struct LinuxNetworkState {
     dbus_conn: NativeBus,
     /// Only existing bounded native jobs lock these synchronous operation/recovery guards.
     operation: Mutex<()>,
-    autoconnect: tokio::sync::Mutex<AutoconnectJournal>,
+    autoconnect: SyncMutex<AutoconnectJournal>,
     /// Original Web process data domain, shared with actual request receiving.
     original: ByteBudget,
     /// Validated deadlines and intent path are owned by the original process domain.
-    probe: BackingOwner<ng_gateway_domain::settings::NetworkProbeSettings, ByteLease>,
+    probe: BackingOwner<NetworkProbeSettings, ByteLease>,
     /// Scalar status limits travel by value; native work uses the original input domain.
-    status: ng_gateway_domain::settings::NetworkStatusSettings,
+    status: NetworkStatusSettings,
     /// Service path data remains admitted in the original process; limits are startup-only.
-    services: BackingOwner<ng_gateway_domain::settings::NetworkServiceSettings, ByteLease>,
+    services: BackingOwner<NetworkServiceSettings, ByteLease>,
     /// In exclusive mode, STA is disconnected before AP start; this holds the connection
     /// info for restore when the user stops AP.
     stashed_sta_for_restore: RwLock<Option<Shared<BackingOwner<StashedStaConnection, DataLease>>>>,
@@ -323,34 +341,34 @@ impl LinuxNetworkManager {
     /// session (covers gateway restart while AP was running in exclusive mode).
     pub async fn new(
         original: ByteBudget,
-        startup: &ng_gateway_domain::lifecycle::StartupContext,
-        probe: &ng_gateway_domain::settings::NetworkProbeSettings,
-        status: ng_gateway_domain::settings::NetworkStatusSettings,
-        services: &ng_gateway_domain::settings::NetworkServiceSettings,
-        bus: ng_gateway_domain::settings::NetworkBusSettings,
+        startup: &StartupContext,
+        probe: &NetworkProbeSettings,
+        status: NetworkStatusSettings,
+        services: &NetworkServiceSettings,
+        bus: NetworkBusSettings,
     ) -> NGResult<Self> {
         probe.validate()?;
         status.validate()?;
         services.validate()?;
         let mut service_credit = ByteLease::new(original.clone());
-        let services = ng_gateway_domain::settings::NetworkServiceSettings {
+        let services = NetworkServiceSettings {
             timeout_ms: services.timeout_ms,
             cleanup_timeout_ms: services.cleanup_timeout_ms,
             max_response_bytes: services.max_response_bytes,
             max_pending_events: services.max_pending_events,
-            intent_path: settings_data::text(&mut service_credit, &services.intent_path)
+            intent_path: settings_data::path(&mut service_credit, &services.intent_path)
                 .map_err(NGError::network_admission)?,
         };
         let services = BackingOwner::new(services, service_credit);
         let mut probe_credit = ByteLease::new(original.clone());
-        let probe = ng_gateway_domain::settings::NetworkProbeSettings {
+        let probe = NetworkProbeSettings {
             timeout_ms: probe.timeout_ms,
             cleanup_timeout_ms: probe.cleanup_timeout_ms,
-            intent_path: settings_data::text(&mut probe_credit, &probe.intent_path)
+            intent_path: settings_data::path(&mut probe_credit, &probe.intent_path)
                 .map_err(NGError::network_admission)?,
         };
         let probe = BackingOwner::new(probe, probe_credit);
-        let address = zbus::Address::system()
+        let address = Address::system()
             .map_err(|_| NetworkError::DBusError("Invalid native system bus address".into()))?;
         let dbus_conn = NativeBus::connect(&original, startup, bus, address).await?;
 
@@ -360,9 +378,9 @@ impl LinuxNetworkManager {
         }
 
         info!("Connected to system D-Bus for NetworkManager");
-        let recovery_pending = match tokio::fs::metadata(AUTOCONNECT_RESTORE_PATH).await {
+        let recovery_pending = match fs::metadata(AUTOCONNECT_RESTORE_PATH).await {
             Ok(metadata) => metadata.len() != 2,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) if error.kind() == StdErrorKind::NotFound => false,
             Err(error) => {
                 warn!(error = %error, "Cannot inspect pending autoconnect recovery");
                 true
@@ -372,7 +390,7 @@ impl LinuxNetworkManager {
         let state = Shared::try_new(&storage, move || LinuxNetworkState {
             dbus_conn,
             operation: Mutex::new(()),
-            autoconnect: tokio::sync::Mutex::new(AutoconnectJournal::new(&original)),
+            autoconnect: SyncMutex::new(AutoconnectJournal::new(&original)),
             original,
             probe,
             status,
@@ -397,7 +415,7 @@ impl LinuxNetworkManager {
             .is_same_domain(&self.state.original)
         {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let original = receiving.origin().allocation_budget();
@@ -455,11 +473,8 @@ impl LinuxNetworkManager {
             };
             if let Some(devices) = devices {
                 // Count/receive paths before allocation; admit the complete possible output rows.
-                let mut rows = ng_gateway_runtime::allocation::Buffer::try_with_capacity(
-                    original,
-                    devices.len(),
-                )
-                .map_err(NGError::network_admission)?;
+                let mut rows = Buffer::try_with_capacity(original, devices.len())
+                    .map_err(NGError::network_admission)?;
                 for path in devices.iter() {
                     receiving.check().map_err(NGError::network_admission)?;
                     let properties = self
@@ -517,7 +532,7 @@ impl LinuxNetworkManager {
         let can_manage_ap = !matches!(ap_mode, ApMode::Unavailable);
 
         receiving
-            .reserve("linux".len() + env::consts::ARCH.len())
+            .reserve("linux".len() + consts::ARCH.len())
             .map_err(NGError::network_admission)?;
         let value = NetworkCapabilities {
             platform: if nm_available {
@@ -526,7 +541,7 @@ impl LinuxNetworkManager {
                 PlatformSupport::Unavailable
             },
             os: "linux".to_string(),
-            arch: env::consts::ARCH.to_string(),
+            arch: consts::ARCH.to_string(),
             network_manager_available: nm_available,
             network_manager_version: nm_version,
             can_configure_interfaces: nm_available,
@@ -1655,14 +1670,13 @@ impl LinuxNetworkManager {
                 .operation
                 .lock()
                 .map_err(|_| NGError::ServiceUnavailable)?;
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             let caps = runtime.block_on(input.read_capabilities(&context))?;
-            let snapshot =
-                ap_config::update::ApSynchronization::read(&context, AP_CONFIG_DIR, &caps)?;
-            let channels = runtime.block_on(
-                crate::network::capability::detect_ap_usable_channels(&context, snapshot.phy()?),
-            )?;
+            let snapshot = ApSynchronization::read(&context, AP_CONFIG_DIR, &caps)?;
+            let channels = runtime.block_on(capability::detect_ap_usable_channels(
+                &context,
+                snapshot.phy()?,
+            ))?;
             let prepared = snapshot.prepare_for_service(&channels)?;
             let mut mgr =
                 ApServiceManager::receive(&context, &input.state.dbus_conn, &input.state.services)?;
@@ -1745,7 +1759,7 @@ impl LinuxNetworkManager {
         }
 
         let teardown = if !sta_iface.is_empty() {
-            super::command_batch::read_child(
+            command_batch::read_child(
                 context,
                 &owner,
                 "/opt/ng-gateway/scripts/ap-teardown.sh",
@@ -1768,7 +1782,7 @@ impl LinuxNetworkManager {
         let activate_result = if let Err(error) = teardown {
             Err(error)
         } else if !sta_iface.is_empty() {
-            match super::command_batch::read_child(
+            match command_batch::read_child(
                 context,
                 &owner,
                 "nmcli",
@@ -2168,7 +2182,7 @@ impl LinuxNetworkManager {
         let environment = input
             .environment(context.origin().allocation_budget())
             .map_err(NGError::network_admission)?;
-        super::command_batch::read_child(
+        command_batch::read_child(
             context,
             &owner,
             "/opt/ng-gateway/scripts/ap-teardown.sh",
@@ -2260,10 +2274,10 @@ impl LinuxNetworkManager {
             .reserve(
                 conn::CONNECTION.len()
                     + conn::AUTOCONNECT.len()
-                    + std::mem::size_of::<(String, HashMap<String, OwnedVariant>)>()
-                    + std::mem::size_of::<(String, OwnedVariant)>(),
+                    + mem::size_of::<(String, HashMap<String, OwnedVariant>)>()
+                    + mem::size_of::<(String, OwnedVariant)>(),
             )
-            .ok_or_else(|| NGError::network_admission(std::io::ErrorKind::OutOfMemory.into()))?;
+            .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
         let current = current
             .modify(|values| {
                 let section = values.entry(conn::CONNECTION.to_string()).or_default();
@@ -2319,8 +2333,7 @@ impl LinuxNetworkManager {
                 .operation
                 .lock()
                 .map_err(|_| NGError::ServiceUnavailable)?;
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             runtime.block_on(async {
                 let mut mgr = ApServiceManager::receive(
                     &context,
@@ -2360,8 +2373,7 @@ impl LinuxNetworkManager {
                 .operation
                 .lock()
                 .map_err(|_| NGError::ServiceUnavailable)?;
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             runtime.block_on(async {
                 let cached = *input.state.cached_ap_mode.read().await;
                 if cached == Some(ApMode::Unavailable) || input.has_any_active_sta().await? {
@@ -2527,9 +2539,8 @@ impl LinuxNetworkManager {
         context: &RequestInput<()>,
         caps: &NetworkCapabilities,
     ) -> NGResult<()> {
-        let snapshot = ap_config::update::ApSynchronization::read(context, AP_CONFIG_DIR, caps)?;
-        let channels =
-            crate::network::capability::detect_ap_usable_channels(context, snapshot.phy()?).await?;
+        let snapshot = ApSynchronization::read(context, AP_CONFIG_DIR, caps)?;
+        let channels = capability::detect_ap_usable_channels(context, snapshot.phy()?).await?;
         if let Some(prepared) = snapshot.prepare(&channels)? {
             let applied = prepared.apply(context)?;
             if let Err(primary) = prepared.check_input(context) {
@@ -2566,7 +2577,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 .map(|dev_path| self.build_interface_summary(dev_path))
                 .collect();
 
-            let results = futures::future::join_all(futures).await;
+            let results = future::join_all(futures).await;
 
             let mut interfaces = Vec::with_capacity(results.len());
             for result in results {
@@ -2672,15 +2683,14 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let original = receiving.origin().allocation_budget().clone();
         if !original.is_same_domain(&self.state.original) {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let manager = self.clone();
         let request = Shared::try_new(&original, move || receiving.map(|()| manager))
             .map_err(NGError::network_admission)?;
         super::native_input(request, |request| {
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             let context = request.context();
             let _operation = request
                 .state
@@ -2936,9 +2946,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             body.signature(),
         )
         .map_err(|error| match error {
-            DecodeFailure::Capacity => {
-                NGError::network_admission(std::io::ErrorKind::OutOfMemory.into())
-            }
+            DecodeFailure::Capacity => NGError::network_admission(StdErrorKind::OutOfMemory.into()),
             DecodeFailure::Native(error) => {
                 NetworkError::WifiScanFailed(format!("Failed to deserialize AP list: {error}"))
                     .into()
@@ -2976,7 +2984,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
             let ssid = match ap_props
                 .get(prop::SSID)
-                .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                .and_then(|value| value.downcast_ref::<&Array>().ok())
             {
                 Some(array) => {
                     let mut bytes = Buffer::try_with_capacity(
@@ -3052,7 +3060,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 .then(b.signal_quality.cmp(&a.signal_quality))
         });
         results.dedup_by(|a, b| a.ssid == b.ssid);
-        results.sort_unstable_by_key(|ap| std::cmp::Reverse(ap.signal_quality));
+        results.sort_unstable_by_key(|ap| cmp::Reverse(ap.signal_quality));
 
         Ok(receiving.map(|()| results))
     }
@@ -3141,13 +3149,13 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                     .origin()
                     .allocation_budget()
                     .reserve(count)
-                    .ok_or(std::io::ErrorKind::OutOfMemory)?;
+                    .ok_or(StdErrorKind::OutOfMemory)?;
                 let mut bytes = Vec::new();
                 bytes
                     .try_reserve_exact(count)
-                    .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+                    .map_err(|_| StdErrorKind::OutOfMemory)?;
                 if bytes.capacity() != count {
-                    return Err(std::io::ErrorKind::OutOfMemory.into());
+                    return Err(StdErrorKind::OutOfMemory.into());
                 }
                 bytes.extend_from_slice(request.ssid.as_bytes());
                 Ok((bytes, credit))
@@ -3364,7 +3372,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 .is_same_domain(receiving.origin().allocation_budget())
             {
                 return Err(NGError::network_admission(
-                    std::io::ErrorKind::InvalidInput.into(),
+                    StdErrorKind::InvalidInput.into(),
                 ));
             }
             let conn_paths: Vec<OwnedObjectPath> = self
@@ -3407,7 +3415,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 let Some(ssid_array) = settings
                     .get(conn::WIFI)
                     .and_then(|section| section.get(conn::WIFI_SSID))
-                    .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                    .and_then(|value| value.downcast_ref::<&Array>().ok())
                 else {
                     continue;
                 };
@@ -3448,14 +3456,14 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                             .and_then(|value| value.parse::<IpAddr>().ok());
                         let dns = ipv4
                             .and_then(|section| section.get(conn::DNS))
-                            .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                            .and_then(|value| value.downcast_ref::<&Array>().ok())
                             .map(|values| saved.native_dns(values))
                             .transpose()
                             .map_err(NGError::network_admission)?
                             .filter(|values| !values.is_empty());
                         let search_domains = ipv4
                             .and_then(|section| section.get(conn::DNS_SEARCH))
-                            .and_then(|value| value.downcast_ref::<&zbus::Array>().ok())
+                            .and_then(|value| value.downcast_ref::<&Array>().ok())
                             .map(|values| saved.native_domains(values))
                             .transpose()
                             .map_err(NGError::network_admission)?
@@ -3554,7 +3562,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                         let copy = settings_data::text(&mut credit, ssid)?;
                         // Preserve capacity for the same field while native error Display builds its receiving String.
                         if !credit.grow(ssid.len()) {
-                            return Err(std::io::ErrorKind::OutOfMemory.into());
+                            return Err(StdErrorKind::OutOfMemory.into());
                         }
                         Ok((copy, credit))
                     })
@@ -3723,7 +3731,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let original = context.origin().allocation_budget().clone();
         if !original.is_same_domain(&self.state.original) {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let manager = self.clone();
@@ -3731,8 +3739,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let request = Shared::try_new(&original, move || context.map(|()| manager))
             .map_err(NGError::network_admission)?;
         let result = super::native_input(request, |request| {
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             let context = request.context();
             let _operation = request
                 .state
@@ -3749,7 +3756,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let original = context.origin().allocation_budget().clone();
         if !original.is_same_domain(&self.state.original) {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let manager = self.clone();
@@ -3757,8 +3764,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             .map_err(NGError::network_admission)?;
         let completed = super::native_input(request, |request| {
             request.check().map_err(NGError::network_admission)?;
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             let context = request.context();
             let _operation = request
                 .state
@@ -3776,7 +3782,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
         let original = context.origin().allocation_budget().clone();
         if !original.is_same_domain(&self.state.original) {
             return Err(NGError::network_admission(
-                std::io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         let manager = self.clone();
@@ -3784,8 +3790,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
             .map_err(NGError::network_admission)?;
         let completed = super::native_input(request, |request| {
             request.check().map_err(NGError::network_admission)?;
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             let context = request.context();
             let _operation = request
                 .state
@@ -3818,15 +3823,14 @@ impl PlatformNetworkManager for LinuxNetworkManager {
                 .lock()
                 .map_err(|_| NGError::ServiceUnavailable)?;
             context.check().map_err(NGError::network_admission)?;
-            let runtime =
-                tokio::runtime::Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
+            let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
             // The original operation lock covers source reading, borrowing, render, publication,
             // service decision and final status. No separate read/write job can lose another patch.
             let files = CurrentApFiles::read(&context, AP_CONFIG_DIR)?;
             let render = files
                 .rendering(&context, config)
                 .map_err(NGError::network_admission)?;
-            let prepared = ap_config::PreparedApConfig::receive(&render, AP_CONFIG_DIR)?;
+            let prepared = PreparedApConfig::receive(&render, AP_CONFIG_DIR)?;
             drop(render);
             drop(files);
             let mut mgr = ApServiceManager::receive(
@@ -3871,7 +3875,7 @@ impl PlatformNetworkManager for LinuxNetworkManager {
 
 /// Convert the closed non-fd argument surface without panicking on a native error.
 fn to_owned_value(value: Variant<'_>) -> NGResult<OwnedVariant> {
-    OwnedVariant::try_from(value).map_err(|_| ng_gateway_domain::error::NGError::ServiceUnavailable)
+    OwnedVariant::try_from(value).map_err(|_| NGError::ServiceUnavailable)
 }
 
 /// Admit exposed native array records and copied text; private HashMap nodes are excluded.
@@ -3895,18 +3899,18 @@ fn admit_ipv4_values(config: &IpConfig, input: &Ipv4Input, owned: bool) -> NGRes
         .filter(|value| value.is_ipv4())
         .count()
         .checked_add(domains.len())
-        .ok_or(ng_gateway_domain::error::NGError::DataAdmission)?;
+        .ok_or(NGError::DataAdmission)?;
     let count = count
         .checked_add(usize::from(matches!(config, IpConfig::Static { .. })))
         .and_then(|count| count.checked_mul(if owned { 2 } else { 1 }))
-        .ok_or(ng_gateway_domain::error::NGError::DataAdmission)?;
-    let mut bytes = std::alloc::Layout::array::<Variant<'_>>(count)
-        .map_err(|_| ng_gateway_domain::error::NGError::DataAdmission)?
+        .ok_or(NGError::DataAdmission)?;
+    let mut bytes = Layout::array::<Variant<'_>>(count)
+        .map_err(|_| NGError::DataAdmission)?
         .size();
     if matches!(config, IpConfig::Static { .. }) {
         bytes = bytes
-            .checked_add(std::mem::size_of::<HashMap<&str, Variant<'_>>>())
-            .ok_or(ng_gateway_domain::error::NGError::DataAdmission)?;
+            .checked_add(mem::size_of::<HashMap<&str, Variant<'_>>>())
+            .ok_or(NGError::DataAdmission)?;
     }
     if owned {
         let method = match config {
@@ -3916,7 +3920,7 @@ fn admit_ipv4_values(config: &IpConfig, input: &Ipv4Input, owned: bool) -> NGRes
         };
         bytes = bytes
             .checked_add(method.len())
-            .ok_or(ng_gateway_domain::error::NGError::DataAdmission)?;
+            .ok_or(NGError::DataAdmission)?;
         for value in domains
             .iter()
             .map(String::as_str)
@@ -3925,12 +3929,12 @@ fn admit_ipv4_values(config: &IpConfig, input: &Ipv4Input, owned: bool) -> NGRes
         {
             bytes = bytes
                 .checked_add(value.len())
-                .ok_or(ng_gateway_domain::error::NGError::DataAdmission)?;
+                .ok_or(NGError::DataAdmission)?;
         }
         if matches!(config, IpConfig::Static { .. }) {
             bytes = bytes
                 .checked_add(prop::ADDR_KEY_ADDRESS.len() + prop::ADDR_KEY_PREFIX.len())
-                .ok_or(ng_gateway_domain::error::NGError::DataAdmission)?;
+                .ok_or(NGError::DataAdmission)?;
         }
     }
     input
@@ -3999,9 +4003,9 @@ fn build_ipv4_settings_owned(
                 let mut addresses = Vec::new();
                 addresses
                     .try_reserve_exact(1)
-                    .map_err(|_| ng_gateway_domain::error::NGError::DataAdmission)?;
+                    .map_err(|_| NGError::DataAdmission)?;
                 if addresses.capacity() != 1 {
-                    return Err(ng_gateway_domain::error::NGError::DataAdmission);
+                    return Err(NGError::DataAdmission);
                 }
                 addresses.push(addr_dict);
                 let value = to_owned_value(Variant::from(addresses))?;
@@ -4099,9 +4103,9 @@ fn build_nm_ipv4_settings<'a>(
                 let mut addresses = Vec::new();
                 addresses
                     .try_reserve_exact(1)
-                    .map_err(|_| ng_gateway_domain::error::NGError::DataAdmission)?;
+                    .map_err(|_| NGError::DataAdmission)?;
                 if addresses.capacity() != 1 {
-                    return Err(ng_gateway_domain::error::NGError::DataAdmission);
+                    return Err(NGError::DataAdmission);
                 }
                 addresses.push(addr_dict);
                 ipv4.insert(conn::ADDRESS_DATA, Variant::from(addresses));
@@ -4167,9 +4171,9 @@ fn parse_settings_address_data(
     ipv4_section: &HashMap<String, OwnedVariant>,
 ) -> Option<(IpAddr, u8)> {
     let addr_data = ipv4_section.get(conn::ADDRESS_DATA)?;
-    let arr = addr_data.downcast_ref::<&zbus::Array>().ok()?;
+    let arr = addr_data.downcast_ref::<&Array>().ok()?;
     let first = arr.iter().next()?;
-    let dict = first.downcast_ref::<&zbus::Dict>().ok()?;
+    let dict = first.downcast_ref::<&Dict>().ok()?;
     let address =
         dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS).and_then(|s| s.parse::<IpAddr>().ok())?;
     let prefix = dict_lookup_u32(dict, prop::ADDR_KEY_PREFIX).unwrap_or(24) as u8;
@@ -4306,7 +4310,7 @@ fn prop<T: NmPropExtract>(props: &HashMap<String, OwnedVariant>, key: &str) -> O
 
 fn prop_byte_array(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<Vec<u8>> {
     props.get(key).and_then(|v| {
-        let arr = v.downcast_ref::<&zbus::Array>().ok()?;
+        let arr = v.downcast_ref::<&Array>().ok()?;
         let bytes: Vec<u8> = arr
             .iter()
             .filter_map(|item| item.downcast_ref::<u8>().ok())
@@ -4330,13 +4334,13 @@ fn prop_object_path(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<
 /// Look up a key in a zvariant Dict by iterating entries.
 ///
 /// `Dict::get` has complex lifetime constraints; iteration is O(n) but NM dicts are tiny.
-fn dict_lookup_str(dict: &zbus::Dict<'_, '_>, key: &str) -> Option<String> {
+fn dict_lookup_str(dict: &Dict<'_, '_>, key: &str) -> Option<String> {
     dict.iter()
         .find(|(k, _)| k.downcast_ref::<&str>().ok() == Some(key))
         .and_then(|(_, v)| v.downcast_ref::<&str>().ok().map(|s| s.to_string()))
 }
 
-fn dict_lookup_u32(dict: &zbus::Dict<'_, '_>, key: &str) -> Option<u32> {
+fn dict_lookup_u32(dict: &Dict<'_, '_>, key: &str) -> Option<u32> {
     dict.iter()
         .find(|(k, _)| k.downcast_ref::<&str>().ok() == Some(key))
         .and_then(|(_, v)| v.downcast_ref::<u32>().ok())
@@ -4349,9 +4353,9 @@ fn parse_nm_ip4_addresses(props: &HashMap<String, OwnedVariant>) -> Vec<Ipv4Addr
     let mut result = Vec::new();
 
     if let Some(addr_data) = props.get(prop::ADDRESS_DATA) {
-        if let Ok(arr) = addr_data.downcast_ref::<&zbus::Array>() {
+        if let Ok(arr) = addr_data.downcast_ref::<&Array>() {
             for item in arr.iter() {
-                if let Ok(dict) = item.downcast_ref::<&zbus::Dict>() {
+                if let Ok(dict) = item.downcast_ref::<&Dict>() {
                     let address = dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS)
                         .and_then(|s| s.parse::<IpAddr>().ok());
                     let prefix = dict_lookup_u32(dict, prop::ADDR_KEY_PREFIX).unwrap_or(24) as u8;
@@ -4375,9 +4379,9 @@ fn parse_nm_nameservers(props: &HashMap<String, OwnedVariant>) -> Vec<IpAddr> {
     let mut result = Vec::new();
 
     if let Some(ns_data) = props.get(prop::NAMESERVER_DATA) {
-        if let Ok(arr) = ns_data.downcast_ref::<&zbus::Array>() {
+        if let Ok(arr) = ns_data.downcast_ref::<&Array>() {
             for item in arr.iter() {
-                if let Ok(dict) = item.downcast_ref::<&zbus::Dict>() {
+                if let Ok(dict) = item.downcast_ref::<&Dict>() {
                     if let Some(addr) = dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS)
                         .and_then(|s| s.parse::<IpAddr>().ok())
                     {
@@ -4398,7 +4402,7 @@ fn parse_nm_search_domains(props: &HashMap<String, OwnedVariant>) -> Vec<String>
     let Some(val) = props.get(prop::SEARCHES) else {
         return Vec::new();
     };
-    let Ok(arr) = val.downcast_ref::<&zbus::Array>() else {
+    let Ok(arr) = val.downcast_ref::<&Array>() else {
         return Vec::new();
     };
     arr.iter()
@@ -4411,9 +4415,9 @@ fn parse_nm_ip6_addresses(props: &HashMap<String, OwnedVariant>) -> Vec<Ipv6Addr
     let mut result = Vec::new();
 
     if let Some(addr_data) = props.get(prop::ADDRESS_DATA) {
-        if let Ok(arr) = addr_data.downcast_ref::<&zbus::Array>() {
+        if let Ok(arr) = addr_data.downcast_ref::<&Array>() {
             for item in arr.iter() {
-                if let Ok(dict) = item.downcast_ref::<&zbus::Dict>() {
+                if let Ok(dict) = item.downcast_ref::<&Dict>() {
                     let address = dict_lookup_str(dict, prop::ADDR_KEY_ADDRESS)
                         .and_then(|s| s.parse::<IpAddr>().ok());
                     let prefix = dict_lookup_u32(dict, prop::ADDR_KEY_PREFIX).unwrap_or(64) as u8;
@@ -4434,7 +4438,7 @@ fn parse_nm_ip6_addresses(props: &HashMap<String, OwnedVariant>) -> Vec<Ipv6Addr
 
 /// Read a single sysfs statistic for an interface (async, non-blocking).
 async fn read_sysfs_stat(iface: &str, stat: &str) -> Option<u64> {
-    tokio::fs::read_to_string(sysfs::stat_path(iface, stat))
+    fs::read_to_string(sysfs::stat_path(iface, stat))
         .await
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -4463,7 +4467,9 @@ async fn read_sysfs_counters(iface: &str) -> (Option<u64>, Option<u64>, Option<u
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
-    use std::error::Error;
+    use ng_gateway_domain::error::network::NetworkAdmissionError;
+    use serde_json::Value;
+    use std::{error::Error, fs, os::unix::fs as unix_fs};
 
     const STATE: &[u8] = br#"{"connection_path":"/connection/17","device_path":"/device/2","connection_uuid":"uuid-17","ipv4_fingerprint":{"method":"manual","address":"192.0.2.17","prefix":24,"gateway":"192.0.2.1"}}"#;
 
@@ -4472,7 +4478,7 @@ mod native_input_tests {
     ) -> Result<(), Box<dyn Error>> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("state.json");
-        std::fs::write(&path, STATE)?;
+        fs::write(&path, STATE)?;
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let stored = StashedStaConnection::load(&original, &path)
@@ -4480,7 +4486,7 @@ mod native_input_tests {
             .ok_or("state absent")?;
         assert_eq!(
             serde_json::to_value(&**stored)?,
-            serde_json::from_slice::<serde_json::Value>(STATE)?
+            serde_json::from_slice::<Value>(STATE)?
         );
         assert_eq!(
             stored
@@ -4504,7 +4510,7 @@ mod native_input_tests {
     {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("state.json");
-        std::fs::write(&path, STATE)?;
+        fs::write(&path, STATE)?;
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let pressure = original
@@ -4513,9 +4519,9 @@ mod native_input_tests {
         let used = original.used_bytes();
         assert!(matches!(
             StashedStaConnection::load(&original, &path).await,
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         assert_eq!(original.used_bytes(), used);
         drop(pressure);
@@ -4537,13 +4543,13 @@ mod native_input_tests {
         assert!(StashedStaConnection::load(&original, &path)
             .await?
             .is_none());
-        std::fs::write(&path, b"not-json")?;
+        fs::write(&path, b"not-json")?;
         assert!(StashedStaConnection::load(&original, &path)
             .await?
             .is_none());
-        std::fs::write(&path, STATE)?;
+        fs::write(&path, STATE)?;
         let link = temp.path().join("linked.json");
-        std::os::unix::fs::symlink(&path, &link)?;
+        unix_fs::symlink(&path, &link)?;
         let received = StashedStaConnection::load(&original, &link)
             .await?
             .ok_or("regular symlink state absent")?;

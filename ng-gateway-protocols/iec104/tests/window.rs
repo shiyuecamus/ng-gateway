@@ -2,7 +2,7 @@ use ng_proto_iec104::{
     frame::Sequence,
     window::{Error, Limits, Window},
 };
-use std::time::Duration;
+use std::{error::Error as StdError, time::Duration};
 
 fn limits() -> Limits {
     Limits {
@@ -17,7 +17,7 @@ fn limits() -> Limits {
 /// Application causality uses cumulative receipts even after complete wire wraps.
 #[test]
 fn cumulative_write_and_acknowledgement_receipts_do_not_wrap_or_advance_on_denial(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let start = Sequence::try_from(32766)?;
     let mut window = Window::new(limits(), start, start, Duration::ZERO)?;
     for ordinal in 1..=65539 {
@@ -39,8 +39,7 @@ fn cumulative_write_and_acknowledgement_receipts_do_not_wrap_or_advance_on_denia
 }
 
 #[test]
-fn invalid_configuration_and_byte_only_pressure_fail_closed(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn invalid_configuration_and_byte_only_pressure_fail_closed() -> Result<(), Box<dyn StdError>> {
     let zero = Sequence::try_from(0)?;
     for mutation in 0..6 {
         let mut configured = limits();
@@ -73,7 +72,7 @@ fn invalid_configuration_and_byte_only_pressure_fail_closed(
 
 #[test]
 fn invalid_information_sequence_or_ack_never_releases_pending_bytes(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let zero = Sequence::try_from(0)?;
     let one = Sequence::try_from(1)?;
     let mut window = Window::new(limits(), zero, zero, Duration::ZERO)?;
@@ -103,8 +102,7 @@ fn invalid_information_sequence_or_ack_never_releases_pending_bytes(
 }
 
 #[test]
-fn completed_write_ack_wrap_and_expiry_preserve_exact_ownership(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn completed_write_ack_wrap_and_expiry_preserve_exact_ownership() -> Result<(), Box<dyn StdError>> {
     let send = Sequence::try_from(32766)?;
     let receive = Sequence::try_from(0)?;
     let mut window = Window::new(limits(), send, receive, Duration::ZERO)?;
@@ -130,8 +128,8 @@ fn completed_write_ack_wrap_and_expiry_preserve_exact_ownership(
 }
 
 #[test]
-fn receive_delay_threshold_and_piggyback_use_first_reception_time(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn receive_delay_threshold_and_piggyback_use_first_reception_time() -> Result<(), Box<dyn StdError>>
+{
     let zero = Sequence::try_from(0)?;
     let mut window = Window::new(limits(), zero, zero, Duration::ZERO)?;
     window.received(zero, zero, Duration::from_millis(5))?;
@@ -150,8 +148,7 @@ fn receive_delay_threshold_and_piggyback_use_first_reception_time(
 }
 
 #[test]
-fn count_bytes_wrong_sequence_and_time_denials_are_atomic() -> Result<(), Box<dyn std::error::Error>>
-{
+fn count_bytes_wrong_sequence_and_time_denials_are_atomic() -> Result<(), Box<dyn StdError>> {
     let zero = Sequence::try_from(0)?;
     let mut constrained = limits();
     constrained.maximum_pending = 1;

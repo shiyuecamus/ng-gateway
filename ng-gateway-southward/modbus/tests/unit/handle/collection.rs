@@ -24,13 +24,14 @@ use ng_gateway_sdk::{
 
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, Result as StdResult},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
+    io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +55,7 @@ fn fixture(
         }))?,
     };
     let handle = ModbusHandle::new(Arc::new(channel));
-    let (stream, peer) = tokio::io::duplex(4096);
+    let (stream, peer) = tokio_io::duplex(4096);
     handle.attach(Arc::new(Connection::tcp(
         stream,
         CancellationToken::new(),
@@ -124,7 +125,7 @@ fn context(items: &[CollectItem]) -> Result<CollectionContext, Box<dyn Error>> {
     )?)
 }
 
-async fn request<T: AsyncRead + Unpin>(peer: &mut T) -> io::Result<[u8; 12]> {
+async fn request<T: AsyncRead + Unpin>(peer: &mut T) -> StdResult<[u8; 12]> {
     let mut bytes = [0; 12];
     peer.read_exact(&mut bytes).await?;
     Ok(bytes)
@@ -134,11 +135,11 @@ async fn respond<T: AsyncWrite + Unpin>(
     peer: &mut T,
     request: &[u8; 12],
     pdu: &[u8],
-) -> io::Result<()> {
+) -> StdResult<()> {
     let mut response = Vec::from(&request[..4]);
     response.extend_from_slice(
         &u16::try_from(pdu.len() + 1)
-            .map_err(io::Error::other)?
+            .map_err(IoError::other)?
             .to_be_bytes(),
     );
     response.push(request[6]);
@@ -149,7 +150,7 @@ async fn respond<T: AsyncWrite + Unpin>(
 async fn attach_loopback(
     handle: &ModbusHandle,
     listener: &TcpListener,
-) -> io::Result<(Arc<Connection>, TcpStream)> {
+) -> StdResult<(Arc<Connection>, TcpStream)> {
     let stream = TcpStream::connect(listener.local_addr()?).await?;
     let (peer, _) = listener.accept().await?;
     let owner = Arc::new(Connection::tcp(
@@ -192,10 +193,10 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
                     peer.shutdown().await?;
                 }
             }
-            Ok::<_, io::Error>(peer)
+            Ok::<_, IoError>(peer)
         };
         let context = context(&items)?;
-        let (result, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+        let (result, peer) = time::timeout(Duration::from_secs(3), async {
             tokio::join!(handle.collect_data(&items, context), server)
         })
         .await?;
@@ -206,7 +207,7 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
         );
         assert!(owner.cancellation().is_cancelled() && !owner.available().await);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1])).await??,
+            time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1])).await??,
             0
         );
     }
@@ -219,7 +220,7 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
         assert_ne!(&first[..2], &second[..2]);
         assert_eq!(&first[2..], &second[2..]);
         respond(&mut peer, &second, &[3, 2, 0x12, 0x34]).await?;
-        Ok::<_, io::Error>(peer)
+        Ok::<_, IoError>(peer)
     };
     let caller = async {
         let rejected = handle.collect_data(&items, context(&items)?).await;
@@ -238,7 +239,7 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
         assert_eq!(sample.value, Some(NGValue::UInt16(0x1234)));
         Ok::<_, Box<dyn Error>>(())
     };
-    let (result, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, peer) = time::timeout(Duration::from_secs(3), async {
         tokio::join!(caller, server)
     })
     .await?;
@@ -246,7 +247,7 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
     let mut peer = peer?;
     owner.close().await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1])).await??,
+        time::timeout(Duration::from_secs(2), peer.read(&mut [0; 1])).await??,
         0
     );
     Ok(())
@@ -281,7 +282,7 @@ async fn complete_large_fields_aliases_last_address_and_all_orders_use_each_pdu_
                     }
                     respond(&mut peer, &request, &pdu).await?;
                 }
-                Ok::<_, io::Error>((peer, observed))
+                Ok::<_, IoError>((peer, observed))
             };
             let (result, peer) = tokio::join!(handle.collect_data(&items, context), server);
             let (mut peer, observed) = peer?;
@@ -323,7 +324,7 @@ async fn complete_large_fields_aliases_last_address_and_all_orders_use_each_pdu_
             }
             assert!(handle.connection()?.available().await);
             assert!(
-                tokio::time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
+                time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
                     .await
                     .is_err()
             );
@@ -358,7 +359,7 @@ async fn a_failed_later_pdu_never_publishes_zero_filled_or_partial_original_fiel
                         .await?;
                 }
             }
-            Ok::<_, io::Error>(peer)
+            Ok::<_, IoError>(peer)
         };
         let (result, peer) = tokio::join!(handle.collect_data(&items, context(&items)?), server);
         let mut peer = peer?;
@@ -396,7 +397,7 @@ async fn invalid_field_shape_or_address_is_denied_before_any_wire_byte(
         let items = items(device, vec![invalid]);
         assert!(handle.collect_data(&items, context(&items)?).await.is_err());
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
+            time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
                 .await
                 .is_err()
         );

@@ -9,19 +9,14 @@
 //! they must go through the same console/file pipeline as host logs.
 
 use super::{control, ingress::Ingress};
-use dashmap::DashMap;
+use crate::log::control::LogControlRuntime;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use ng_gateway_sdk::{ffi::abi::NgLogSink, log::fields as log_fields};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::{
-    ffi::c_void,
-    num::NonZeroUsize,
-    slice,
-    sync::{Arc, OnceLock},
-};
+use std::{ffi::c_void, slice, sync::Arc};
 use tokio::runtime::Handle;
-use tracing::Span;
+use tracing::{Level, Span};
 
 /// Host-side sink handle that keeps the callback context alive.
 pub struct HostLogSinkHandle {
@@ -42,7 +37,6 @@ impl HostLogSinkHandle {
                 source: HostLogSource {
                     driver_id,
                     driver_type: Arc::from(driver_type),
-                    span_cache: Arc::new(DashMap::new()),
                 },
             }),
         }
@@ -70,8 +64,6 @@ struct HostLogSource {
     driver_id: i32,
     /// Immutable type verified before this context is exposed to the native image.
     driver_type: Arc<str>,
-    /// Cached spans keyed by channel id (and a sentinel for no-channel events).
-    span_cache: Arc<DashMap<i32, Span>>,
 }
 
 pub(super) struct HostIngestItem {
@@ -81,48 +73,28 @@ pub(super) struct HostIngestItem {
 
 pub(super) type HostBridge = Ingress<HostIngestItem>;
 
-static HOST_BRIDGE: OnceLock<Arc<HostBridge>> = OnceLock::new();
-
-/// Resolve current driver ingest queue capacity from runtime settings.
-///
-/// # Semantics
-/// - If log-control runtime is not initialized, falls back to a safe default.
-/// - Always returns a value >= 1.
-fn current_queue_capacity() -> NonZeroUsize {
-    let capacity = control::global().map_or(10_000, |rt| rt.settings().ingest_queue_capacity);
-    NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN)
-}
-
-pub(super) fn host_bridge() -> Arc<HostBridge> {
-    Arc::clone(HOST_BRIDGE.get_or_init(|| Arc::new(HostBridge::default())))
-}
-
-/// Read cumulative host payload admission failures without starting the ingest bridge.
+/// Read the active run's refusals without retaining a retired callback domain.
 pub(crate) fn payload_refused_total() -> u64 {
-    HOST_BRIDGE
-        .get()
-        .map_or(0, |bridge| bridge.payload_refused_total())
+    control::global().map_or(0, |run| run.driver.payload_refused_total())
 }
-
-/// Read cumulative FIFO backing admission failures without starting the ingest bridge.
 pub(crate) fn queue_refused_total() -> u64 {
-    HOST_BRIDGE
-        .get()
-        .map_or(0, |bridge| bridge.queue_refused_total())
+    control::global().map_or(0, |run| run.driver.queue_refused_total())
 }
 
 /// Start the role worker and prepare its context after the image has been verified.
 /// A retired role exposes a valid sink whose callback admission stays closed.
 pub fn create_sink(
+    control: &LogControlRuntime,
     driver_id: i32,
     driver_type: String,
     original: &ByteBudget,
     executor: &Handle,
 ) -> HostLogSinkHandle {
-    let bridge = host_bridge();
+    let bridge = Arc::clone(&control.driver);
+    let mut last = None;
     bridge.ensure_started(
         executor,
-        HostIngestItem::ingest,
+        move |item| item.ingest(&mut last),
         "Driver log ingress worker started",
     );
     HostLogSinkHandle::new(driver_id, driver_type, original, bridge)
@@ -154,7 +126,7 @@ unsafe extern "C" fn host_emit(user_data: *mut c_void, ptr: *const u8, length: u
 
     let _ = admission.enqueue(
         &ctx.original,
-        current_queue_capacity(),
+        ctx.bridge.capacity(),
         HostIngestItem {
             ctx: ctx.source.clone(),
             bytes: payload,
@@ -187,8 +159,15 @@ struct HostWireEvent {
     span: Option<HostWireSpan>,
 }
 
+/// The single ingest worker keeps only its most recent attributed span. This state retires with the worker.
+struct LastSpan {
+    source: i32,
+    kind: Arc<str>,
+    scope: Option<i32>,
+    span: Span,
+}
 impl HostIngestItem {
-    fn ingest(self) {
+    fn ingest(self, last: &mut Option<LastSpan>) {
         for mut line in self.bytes.split(|&b| b == b'\n') {
             if line.is_empty() {
                 continue;
@@ -202,12 +181,12 @@ impl HostIngestItem {
             let Ok(ev) = serde_json::from_slice::<HostWireEvent>(line) else {
                 continue;
             };
-            reemit_as_tracing(&self.ctx, ev);
+            reemit_as_tracing(&self.ctx, ev, last);
         }
     }
 }
 
-fn reemit_as_tracing(ctx: &HostLogSource, ev: HostWireEvent) {
+fn reemit_as_tracing(ctx: &HostLogSource, ev: HostWireEvent, last: &mut Option<LastSpan>) {
     let Some(level) = parse_level_u8(ev.level_u8) else {
         return;
     };
@@ -224,48 +203,48 @@ fn reemit_as_tracing(ctx: &HostLogSource, ev: HostWireEvent) {
         })
         .or(log_fields::map_i32(&ev.fields, log_fields::CHANNEL_ID));
 
-    // Use a sentinel key to avoid span allocation for no-channel events.
-    // Channel ids are expected to be positive; this sentinel is reserved for "no channel".
-    const NO_CHANNEL_KEY: i32 = i32::MIN;
-    let key = channel_id.unwrap_or(NO_CHANNEL_KEY);
-
-    // Avoid allocating a new span per log event (hot path).
-    let span = ctx
-        .span_cache
-        .get(&key)
-        .map(|s| s.clone())
-        .unwrap_or_else(|| {
-            let dt_str: &str = &ctx.driver_type;
-
-            let span = if key == NO_CHANNEL_KEY {
-                tracing::info_span!(
-                    log_fields::SPAN_DRIVER_LOG,
-                    source = log_fields::SOURCE_DRIVER,
-                    driver_id = ctx.driver_id,
-                    driver_type = dt_str
-                )
-            } else {
-                tracing::info_span!(
-                    log_fields::SPAN_DRIVER_LOG,
-                    source = log_fields::SOURCE_DRIVER,
-                    driver_id = ctx.driver_id,
-                    driver_type = dt_str,
-                    // Use i64 so downstream span visitors can capture reliably.
-                    channel_id = i64::from(key)
-                )
-            };
-            ctx.span_cache.insert(key, span.clone());
-            span
+    let span = if let Some(previous) = last.as_ref().filter(|previous| {
+        previous.source == ctx.driver_id
+            && previous.kind == ctx.driver_type
+            && previous.scope == channel_id
+    }) {
+        previous.span.clone()
+    } else {
+        let dt_str: &str = &ctx.driver_type;
+        let span = if let Some(key) = channel_id {
+            tracing::info_span!(
+                log_fields::SPAN_DRIVER_LOG,
+                source = log_fields::SOURCE_DRIVER,
+                driver_id = ctx.driver_id,
+                driver_type = dt_str,
+                // Use i64 so downstream span visitors can capture reliably.
+                channel_id = i64::from(key)
+            )
+        } else {
+            tracing::info_span!(
+                log_fields::SPAN_DRIVER_LOG,
+                source = log_fields::SOURCE_DRIVER,
+                driver_id = ctx.driver_id,
+                driver_type = dt_str
+            )
+        };
+        *last = Some(LastSpan {
+            source: ctx.driver_id,
+            kind: Arc::clone(&ctx.driver_type),
+            scope: channel_id,
+            span: span.clone(),
         });
+        span
+    };
     let _enter = span.enter();
     emit_driver_event(level, &ev, ctx);
 }
 
-fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSource) {
+fn emit_driver_event(level: Level, ev: &HostWireEvent, ctx: &HostLogSource) {
     // Keep a stable callsite target and attach original driver target as a field.
     // Avoid pre-serializing JSON fields on the hot path; formatting only happens if enabled.
     match level {
-        tracing::Level::ERROR => tracing::error!(
+        Level::ERROR => tracing::error!(
             target: log_fields::TARGET_DRIVER,
             source = log_fields::SOURCE_DRIVER,
             driver_id = ctx.driver_id,
@@ -274,7 +253,7 @@ fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSou
             "{}",
             ev.message
         ),
-        tracing::Level::WARN => tracing::warn!(
+        Level::WARN => tracing::warn!(
             target: log_fields::TARGET_DRIVER,
             source = log_fields::SOURCE_DRIVER,
             driver_id = ctx.driver_id,
@@ -283,7 +262,7 @@ fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSou
             "{}",
             ev.message
         ),
-        tracing::Level::INFO => tracing::info!(
+        Level::INFO => tracing::info!(
             target: log_fields::TARGET_DRIVER,
             source = log_fields::SOURCE_DRIVER,
             driver_id = ctx.driver_id,
@@ -292,7 +271,7 @@ fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSou
             "{}",
             ev.message
         ),
-        tracing::Level::DEBUG => tracing::debug!(
+        Level::DEBUG => tracing::debug!(
             target: log_fields::TARGET_DRIVER,
             source = log_fields::SOURCE_DRIVER,
             driver_id = ctx.driver_id,
@@ -301,7 +280,7 @@ fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSou
             "{}",
             ev.message
         ),
-        tracing::Level::TRACE => tracing::trace!(
+        Level::TRACE => tracing::trace!(
             target: log_fields::TARGET_DRIVER,
             source = log_fields::SOURCE_DRIVER,
             driver_id = ctx.driver_id,
@@ -313,13 +292,13 @@ fn emit_driver_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSou
     }
 }
 
-fn parse_level_u8(v: u8) -> Option<tracing::Level> {
+fn parse_level_u8(v: u8) -> Option<Level> {
     match v {
-        0 => Some(tracing::Level::ERROR),
-        1 => Some(tracing::Level::WARN),
-        2 => Some(tracing::Level::INFO),
-        3 => Some(tracing::Level::DEBUG),
-        4 => Some(tracing::Level::TRACE),
+        0 => Some(Level::ERROR),
+        1 => Some(Level::WARN),
+        2 => Some(Level::INFO),
+        3 => Some(Level::DEBUG),
+        4 => Some(Level::TRACE),
         _ => None,
     }
 }
@@ -327,11 +306,19 @@ fn parse_level_u8(v: u8) -> Option<tracing::Level> {
 #[cfg(test)]
 mod tests {
     use super::{HostBridge, HostIngestItem, HostLogSinkHandle, HostWireEvent};
+    use crate::log::driver::Buffer;
     use ng_gateway_runtime::admission::ByteBudget;
-    use std::{io, sync::Arc};
+    use std::{
+        ffi::c_void,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+        num::NonZeroUsize,
+        sync::Arc,
+        time::Duration,
+    };
+    use tokio::{runtime::Handle, task, time};
 
     #[test]
-    fn refusal_keeps_queued_credit() -> io::Result<()> {
+    fn refusal_keeps_queued_credit() -> StdResult<()> {
         let original = ByteBudget::try_new(4096)?;
         let baseline = original.used_bytes();
         let bridge = Arc::new(HostBridge::default());
@@ -339,17 +326,15 @@ mod tests {
         let sink = owner.sink();
         let retained = Box::new(owner);
         assert_eq!(
-            Arc::as_ptr(&retained.ctx)
-                .cast_mut()
-                .cast::<std::ffi::c_void>(),
+            Arc::as_ptr(&retained.ctx).cast_mut().cast::<c_void>(),
             sink.user_data
         );
         let event = sink
             .emit_json
-            .ok_or_else(|| io::Error::other("missing event callback"))?;
+            .ok_or_else(|| IoError::other("missing event callback"))?;
         let batch = sink
             .emit_batch_json
-            .ok_or_else(|| io::Error::other("missing batch callback"))?;
+            .ok_or_else(|| IoError::other("missing batch callback"))?;
         let first = br#"{"ts":1,"levelU8":2,"target":"fixture","message":"first"}"#;
         let second = b"{\"ts\":2,\"levelU8\":2,\"target\":\"fixture\",\"message\":\"second\"}\n";
 
@@ -362,7 +347,7 @@ mod tests {
         // Leave room for the payload only. Its backing must retire when the FIFO refuses.
         let payload_only = original
             .reserve(original.limit() - original.used_bytes() - first.len())
-            .ok_or_else(|| io::Error::other("could not reserve backing fixture credit"))?;
+            .ok_or_else(|| IoError::other("could not reserve backing fixture credit"))?;
         let held = original.used_bytes();
         emit(false, first);
         assert_eq!(original.used_bytes(), held);
@@ -377,7 +362,7 @@ mod tests {
         assert_eq!(bridge.payload_refused_total(), 0);
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::other("could not occupy remaining original credit"))?;
+            .ok_or_else(|| IoError::other("could not occupy remaining original credit"))?;
         emit(true, second);
         assert_eq!(bridge.payload_refused_total(), 1);
         let pending = bridge
@@ -385,7 +370,7 @@ mod tests {
                 assert_eq!(queue.len(), 1);
                 queue.pop_front()
             })
-            .ok_or_else(|| io::Error::other("lost oldest log"))?;
+            .ok_or_else(|| IoError::other("lost oldest log"))?;
         assert_eq!(&*pending.bytes, first);
         assert_eq!(original.used_bytes(), original.limit());
         drop(occupied);
@@ -398,7 +383,7 @@ mod tests {
                 assert_eq!(queue.len(), 1);
                 queue.pop_front()
             })
-            .ok_or_else(|| io::Error::other("missing admitted retry"))?;
+            .ok_or_else(|| IoError::other("missing admitted retry"))?;
         assert_eq!(&*recovered.bytes, second);
         assert_eq!(
             original.used_bytes(),
@@ -411,7 +396,7 @@ mod tests {
 
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::other("could not occupy original credit"))?;
+            .ok_or_else(|| IoError::other("could not occupy original credit"))?;
         bridge.set_test_payload_refusals(u64::MAX - 1);
         emit(true, second);
         emit(true, second);
@@ -421,7 +406,7 @@ mod tests {
         emit(false, first);
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or_else(|| io::Error::other("could not occupy credit before close"))?;
+            .ok_or_else(|| IoError::other("could not occupy credit before close"))?;
         bridge.close();
         emit(false, second);
         emit(true, second);
@@ -433,7 +418,7 @@ mod tests {
                 assert_eq!(queue.len(), 1);
                 queue.pop_front()
             })
-            .ok_or_else(|| io::Error::other("lost admitted payload during close"))?;
+            .ok_or_else(|| IoError::other("lost admitted payload during close"))?;
         assert_eq!(&*preclose.bytes, first);
         drop((preclose, occupied));
         assert_eq!(original.used_bytes(), baseline + backing);
@@ -444,24 +429,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_batches_release_credit() -> io::Result<()> {
+    async fn queued_batches_release_credit() -> StdResult<()> {
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let bridge = Arc::new(HostBridge::default());
         let source = HostLogSinkHandle::new(19, "fixture".into(), &original, Arc::clone(&bridge));
         let payload = br#"{"ts":1,"levelU8":2,"target":"fixture","message":"queued"}"#;
         let batch = 2050;
-        let cap = std::num::NonZeroUsize::new(batch).ok_or(io::ErrorKind::InvalidInput)?;
+        let cap = NonZeroUsize::new(batch).ok_or(StdErrorKind::InvalidInput)?;
         for _ in 0..batch {
             bridge
                 .try_enter()
-                .ok_or(io::ErrorKind::BrokenPipe)?
+                .ok_or(StdErrorKind::BrokenPipe)?
                 .enqueue(
                     &original,
                     cap,
                     HostIngestItem {
                         ctx: source.ctx.source.clone(),
-                        bytes: super::Buffer::try_new(&original, payload.len(), |i| payload[i])?,
+                        bytes: Buffer::try_new(&original, payload.len(), |i| payload[i])?,
                     },
                 )?;
         }
@@ -470,21 +455,22 @@ mod tests {
             original.used_bytes(),
             baseline + backing + batch * payload.len()
         );
+        let mut last = None;
         assert!(bridge.ensure_started(
-            &tokio::runtime::Handle::current(),
-            HostIngestItem::ingest,
+            &Handle::current(),
+            move |item| item.ingest(&mut last),
             "Driver log ingress worker started"
         ));
-        let retired = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let retired = time::timeout(Duration::from_secs(2), async {
             while original.used_bytes() != baseline + backing {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await;
         let remaining = bridge.with_test_queue(|queue| queue.len());
         if retired.is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
+            return Err(IoError::new(
+                StdErrorKind::TimedOut,
                 format!(
                     "{remaining} queued payloads still retain {} bytes after a single wake",
                     original.used_bytes().saturating_sub(baseline + backing)
@@ -493,10 +479,10 @@ mod tests {
         }
         assert_eq!(remaining, 0);
         bridge.close();
-        let joined = tokio::time::timeout(std::time::Duration::from_secs(2), bridge.join())
+        let joined = time::timeout(Duration::from_secs(2), bridge.join())
             .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?
+            .map_err(IoError::other)?;
         assert!(joined);
         assert_eq!(original.used_bytes(), baseline);
         Ok(())

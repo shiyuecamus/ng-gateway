@@ -1,9 +1,12 @@
 //! Parameter objects retain original qualifiers and numeric bits without granting parameter-loading permission.
 use crate::{
-    asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES},
+    asdu::{
+        Address, Elements, Error as AsduError, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES,
+    },
     information::NormalizedValue,
 };
 use bitfield_struct::bitfield;
+use std::iter::FusedIterator;
 
 /// Parameter layout failures never substitute another ASDU or silently truncate its values.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -11,7 +14,7 @@ pub enum Error {
     #[error("IEC104 type {0:?} is not a parameter object")]
     Type(TypeId),
     #[error(transparent)]
-    Asdu(#[from] crate::asdu::Error),
+    Asdu(#[from] AsduError),
     #[error("IEC104 parameter value does not match {0:?}")]
     Object(TypeId),
     #[error("IEC104 output requires {required} bytes but only {available} are available")]
@@ -190,7 +193,7 @@ impl Iterator for Objects<'_> {
     }
 }
 impl ExactSizeIterator for Objects<'_> {}
-impl std::iter::FusedIterator for Objects<'_> {}
+impl FusedIterator for Objects<'_> {}
 
 /// Fact serialization performs complete count/address/value/capacity admission before output mutation.
 pub struct Encoding<'a> {

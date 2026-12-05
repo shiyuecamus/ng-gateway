@@ -1,7 +1,7 @@
 //! Pure ClientIntent serialization/receiving; no database, authentication or control execution.
 use super::*;
 use ng_gateway_domain::domain::control_request::ControlTargetExpectation;
-use std::error::Error;
+use std::{error::Error, io::Result as StdResult};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -11,7 +11,7 @@ struct Receiving {
     credit: Shared<DataLease>,
 }
 impl Receiving {
-    fn new() -> io::Result<Self> {
+    fn new() -> StdResult<Self> {
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let credit = Shared::try_new(&original, || {
             DataLease::from(ByteLease::new(original.clone()))

@@ -1,10 +1,10 @@
 # P01 — 工程基础、可执行门禁与全仓规范收敛
 
-P01 正在主仓执行，依赖 [P00](phase-00-baseline.md)。[确认版 V2](../../../.hermes/plans/2026-11-23_222205-phase-01-engineering-foundation-v2.md)规定实际交付。[执行账本](../../../ng-gateway-xtask/policy/phase-01/README.md)逐项记录进度与退出证据。P01 是 P02—P11 的强制前置。 [现行平台与发行范围修订](../../../ng-gateway-xtask/policy/phase-01/platform-and-release-scope.md)只将四平台最终完整构建运行及专用 CI 移交[手册](../../../deploy/sdk-release-and-platform-validation.md)。普通开发 CI 和双 Linux SDK 参考镜像发行继续由 P01 验收。
+P01 正在主仓执行，依赖 [P00](phase-00-baseline.md)。[确认版 V2](../../../.hermes/plans/2026-11-23_222205-phase-01-engineering-foundation-v2.md)规定实际交付。[执行账本](../../../ng-gateway-xtask/verification/README.md)逐项记录进度与退出证据。P01 是 P02—P11 的强制前置。 [现行平台与发行范围修订](../../../ng-gateway-xtask/verification/release/platform-and-release-scope.md)只将四平台最终完整构建运行及专用 CI 移交[手册](../../../deploy/sdk-release-and-platform-validation.md)。普通开发 CI 和双 Linux SDK 参考镜像发行继续由 P01 验收。
 
 负责范围：T03—T11、T14、T16、T19、T32、T50、T54、T57—T60、T65。后续阶段不得承担这里遗漏的范式/契约/边界整改。
 
-[本阶段完成条件](../../../ng-gateway-xtask/policy/phase-01/exit-criteria.md)规定当前交付验收的有限范围和七个正式入口。主仓及其 UI 子模块使用同一套正常构建与验证流程。
+[本阶段完成条件](../../../ng-gateway-xtask/verification/exit-criteria.md)规定当前交付验收的有限范围和七个正式入口。主仓及其 UI 子模块使用同一套正常构建与验证流程。
 
 ## 1. 为什么必须首先做
 
@@ -44,7 +44,7 @@ V2 固定公共发行集合为 error、models、plugin-wire、SDK。宿主领域
 10. 同步读取保持 ArcSwap guard；跨 await/任务/返回/存储才持有 owned Arc。整个链路是否 lock-free 必须逐层证明。
 11. 所有自有公开路径使用定义模块。禁止 pub use（包括受限可见性的转发）、glob re-export、prelude alias、旧接口 alias、wrapper、旧 parser；第三方自身的合法 export 不为迁就本项目规则而修改。
 12. 模型的固有实现随定义移动；From/TryFrom 仅用于无上下文唯一转换；权限投影、工程解析、协议解释用具名 owner 方法。
-13. import 合并为同 root 树形并置模块头。首方目录父模块使用 `mod.rs`。禁止生产 glob、函数内 import 和机械 alias。无参工厂归返回类型，删除无验证、授权、事务或生命周期语义的薄转发。
+13. 同 root 的 import 在模块头合树，类型使用短名，普通调用最多保留一个限定者。命名冲突和错误类型的约定别名见[使用点规则](#rust-use-sites)。首方目录父模块使用 `mod.rs`。禁止生产 glob、函数内 import 和机械 alias。无参工厂归返回类型，删除无验证、授权、事务或生命周期语义的薄转发。
 14. 函数名超过四词属于 review 候选，不机械缩写；hard 与 review 分开。不添加 clippy/unused 抑制，不新增 fallible unwrap/expect 或无证据 inline。
 15. 业务层禁止 unsafe；原有必要 native/platform 边界逐项审计，纯协议内核继续 forbid unsafe。未知行为、认证、凭证和资金/物理控制入口 fail closed。
 
@@ -116,8 +116,8 @@ P01 不得把尚未实现的告警业务或实机能力标成已验证。相应 
 
 1. 所有自有 Rust 代码使用唯一规范定义路径；禁止 `pub use` 转发（含 restricted visibility）、glob re-export、兼容 alias 和旧 parser，不建立 export/prelude 兜底路径。
 2. SDK 宏直接引用实际定义模块；删除依赖 re-export 的宏出口，必要第三方依赖在消费者 manifest 显式声明。宏导出只使用语言要求的定义出口，不增加第二个转发路径。
-3. 同 root、同 visibility 和同 attributes/cfg 的 import 合并为树，置于所属模块头。属性不同不能强行合并；测试 import 在 test 模块头。
-4. 禁止生产 glob import、函数/method/closure/任意 block 内 import 和机械路径式 alias；真实命名冲突可以使用表达角色/领域的 semantic alias，不为缩短内部路径制造别名。
+3. 同 root、同 visibility 和同 attributes/cfg 的 import 在所属模块头合树。测试 import 在测试模块头。结构体字段、签名和函数体遵守[使用点规则](#rust-use-sites)。
+4. 禁止生产 glob import、可执行 block 内 import 和机械路径式 alias。使用约定的错误类型别名，遇到真实命名冲突时在私有 `use` 声明中按来源或职责消歧。
 5. 无参名义工厂归返回类型，完全等价时使用 `Default`；unary 行为归语义 owner；无 owner 的数值/slice kernel 可以是 free function。
 6. 多参数行为归维护不变量的 owner、返回类型构造器或具有真实稳定语义的 input value；不机械归第一个参数，不造一次性 extension trait 或空 wrapper 骗过检查。
 7. 删除无语义薄转发；只有真实验证、typed error、授权、事务、生命周期、观测或 adapter 边界才有保留理由；多写一条无用日志不构成边界。
@@ -137,6 +137,39 @@ P01 不得把尚未实现的告警业务或实机能力标成已验证。相应 
 3. 根据真实 Cargo target 和模块声明确认旧父文件与移入目录的位置。重新核对相对 `#[path]`、`cfg_attr`、`include!`、夹具、文档和制品输入。迁移保留逻辑模块身份、可见性与业务 owner，旧父文件随迁移移除。第三方与生成输出继续按语义及来源审计。
 
 南向 `connection/mod.rs`、`bus/mod.rs` 与其子模块保留真实连接、总线与试次的原有职责。具体调用及独立对端证据见 [南向统一范式](../05-southward-module-conventions.md)。
+
+<a id="rust-use-sites"></a>
+
+### 5.2 模块头导入与使用点路径
+
+2026-12-03 起，本规则适用于全部首方手写 Rust，包括产品、SDK、驱动、工具、测试、示例和基准。沿用 RS001、RS002 和 RS004。P03 最终候选须以新规则验收，历史 P01 收据按原版本复验。
+
+- **类型使用短名。** 首方类型和 trait 从定义模块导入，标准库与第三方库使用其公开路径，导入放在所属模块头。已经在作用域内的本地类型、泛型参数和 prelude 名称直接使用。字段、枚举载荷、函数参数和返回值、泛型实参、约束、`impl`、局部类型标注及类型转换都使用短名。例如导入 `ProcessMemory`、`TaskExit` 后，分别写 `memory: ProcessMemory` 和 `Option<TaskExit>`。
+- **调用最多保留一个限定者。** 自由函数可直接调用或用 `模块::函数`，关联函数、常量和枚举成员可用 `类型::成员`。同样适用于将函数项当作值传递。导入 `tokio::{runtime::Builder, time}` 后写 `Builder::new_current_thread().enable_all()` 和 `time::sleep(delay).await`。按路径段判断，`Vec::<T>::new()` 的泛型实参和 `.` 方法链不增加限定层数。
+- **同名按真实身份消歧。** 在模块头用私有 `use … as …`。项目固定将 `std::io::Result`、`std::io::ErrorKind`、`anyhow::Result` 分别导入为 `StdResult`、`StdErrorKind`、`AnyhowResult`。标准二参数 `Result<T, E>` 和已有领域结果类型保留原语义。两个不同的 `Builder` 同时使用时，可将 Tokio 的命名为 `TokioRuntimeBuilder`。别名只改变本模块的拼写，保持可见性、错误类型和 trait 选择。沿用现有的禁止转发规则，不用 `pub use`、额外的 `type` 声明、包装函数或通配导入缩短路径。
+- **保持 Rust 的解析语义。** 保留 `Self::Item`、`T::Item` 和消除歧义所需的 `<T as Trait>::method`，其中可导入的类型及 trait 仍使用短名。宏调用方手写的 Rust 表达式也适用，包括 `select!` 的分支。导出宏的 `$crate` 及生成给仓外调用方的代码，只在宏卫生或调用方名称解析实际需要的位置使用定义路径。导入声明、模块声明和可见性路径按各自的语法检查。第三方源码和历史固定输入按来源审计。[Rust 限定路径](https://doc.rust-lang.org/reference/paths.html#qualified-paths) · [宏卫生](https://doc.rust-lang.org/reference/macros-by-example.html#hygiene)
+
+同时用到下列名字时，模块头的写法如下。实际文件只导入自己的使用项。
+
+```rust
+use anyhow::Result as AnyhowResult;
+use ng_gateway_models::lifecycle::TaskExit;
+use ng_gateway_runtime::execution::ProcessMemory;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
+use tokio::{runtime::Builder, time};
+```
+
+架构门禁应在实际 Cargo 模块上下文定位类型和调用，报告文件、使用点和解析目标。正例覆盖模块函数、关联函数、同名类型、上述三种错误别名、泛型关联项及仓外宏调用。反例覆盖字段、返回值、函数体和宏参数中的可导入长路径，以及将 `anyhow::Result` 写在签名中。用同名模块与泛型关联类型的编译反例检验消歧，避免按大写、小写或 `::` 文本计数误判。入口为 `cargo xtask architecture check --format json`。
+
+<a id="rust-function-test-cfg"></a>
+
+### 5.3 函数体内禁止测试条件分支
+
+所有首方手写 Rust 的函数、方法、闭包及其嵌套块内禁止 `#[cfg(test)]`。语句、`match` 分支、构造器字段和调用参数都在检查范围内。通过 `not(test)`、`all`、`any`、`cfg_attr`、`cfg!(test)` 或宏展开按测试模式选择另一条执行路径，同样违规。此规则从 P03 起持续适用。
+
+测试驱动、故障注入、计数探针和测试断言在测试模块或夹具中装配，让具名用例继续经过实际的业务入口。模块级 `#[cfg(test)] mod tests;` 和独立测试项可以保留。迁移时同时核对原分支覆盖的成功、失败及资源退役行为。
+
+`cargo xtask architecture check --format json` 应对照首方源码语法树和实际默认、测试编译上下文，报告文件及函数内位点。反例包含门控语句、门控的 `match` 分支和宏中的测试分叉，正例包含模块级单测挂载。P03 最终冻结前清零，后续发现新增位点时阻断验收。
 
 ## 6. xtask 可执行设计与阻断规则
 
@@ -175,10 +208,10 @@ syntax/metadata 读失败、未知 package/type role、未解析宏、缺 requir
 | AR007   | SDK factory宏引用定义路径，macro外部依赖在消费者声明，禁export兜底                                         | architecture check：token/known expansion + package manifest + compile fixture，Hard        |
 | AR008   | 所有工作入口存在owner、count/bytes/work或结构上界、取消/drain/retire契约                                   | config/architecture check：描述缺失或非法Hard；真实所有权由INV行为case证明                  |
 | AR009 | 纯南向协议内核及连接、SDK 会话、framing/value 适配所有权。已抽取内核的驱动清除旧 protocol namespace | architecture check 检查 Cargo 依赖、模块结构、实际宏与原入口删除。Hard/Review 依据对应判据 |
-| RS001   | 每模块preamble、同root/visibility/attributes合并import tree                                                | architecture check：AST作用域/UseTree/属性，Hard                                            |
+| RS001   | 模块头按 root、visibility 和属性合树，类型在使用点用短名，调用最多保留一个限定者 | architecture check 核对模块作用域、UseTree 及使用点解析，确定违规为 Hard |
 | RS002   | 禁函数/method/closure/任意block内import                                                                    | architecture check：block-aware Visitor，Hard                                               |
 | RS003   | 生产glob import禁止，test来源准确区分                                                                      | architecture check：AST/cfg/target来源，Hard                                                |
-| RS004   | 禁机械path alias；semantic collision alias须与真实冲突/角色一致                                            | architecture check：import解析，确定机械alias Hard，其余Review                              |
+| RS004   | 标准错误类型使用约定的私有导入名，其他别名与真实冲突或领域角色一致 | architecture check 核对绑定的定义和使用点，确定违规为 Hard，存在语义歧义时进入 Review |
 | RS005   | 生产fallible unwrap/expect、错误吞并路径                                                                   | architecture check + strict Clippy + typed行为fixture，确定违规Hard，未能证明的路径Review   |
 | RS006   | 禁mask违规的lint allow/expect/cfg_attr，包括宏自有来源                                                     | architecture check：attribute/meta/token，Hard                                              |
 | RS007   | unsafe只在已审计native/platform边界，纯层forbid unsafe                                                     | architecture check + compile：无有效source-bound审计证据Hard；具体安全性仍须Review/行为测试 |

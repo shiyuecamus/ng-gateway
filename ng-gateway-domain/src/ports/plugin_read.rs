@@ -9,6 +9,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindowError;
+use serde_json::{Error as JsonError, Value};
 use std::ops::ControlFlow;
 
 /// Select the persisted plugin projection and its original ordering.
@@ -95,7 +96,7 @@ pub struct PluginFields<'a> {
     /// Original resolved checksum field.
     pub checksum: &'a str,
     /// Native Value already materialized under the receiving Scope.
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
     /// Original nullable creation timestamp.
     pub created_at: Option<DateTime<Utc>>,
     /// Original nullable update timestamp.
@@ -122,12 +123,12 @@ pub trait PluginRowView {
     /// Borrow metadata after its SQL type check and defer a required NULL.
     fn metadata_json(&self) -> Result<Option<&[u8]>, PluginReadError>;
     /// Preserve the original metadata-column diagnostic.
-    fn metadata_error(&self, error: serde_json::Error) -> StorageError;
+    fn metadata_error(&self, error: JsonError) -> StorageError;
     /// Read both dates and resolve required NULL in declaration order.
     fn finish<'row>(
         &'row self,
         prefix: PluginPrefix<'row>,
-        metadata: Option<serde_json::Value>,
+        metadata: Option<Value>,
     ) -> Result<PluginFields<'row>, PluginReadError>;
 }
 
@@ -158,7 +159,7 @@ pub trait PluginArtifactReader: Send + Sync {
     async fn artifact(&self, id: i32) -> StorageResult<Option<PluginArtifact>>;
 
     /// Read validated metadata using the complete persisted row decoder.
-    async fn metadata(&self, id: i32) -> StorageResult<Option<serde_json::Value>>;
+    async fn metadata(&self, id: i32) -> StorageResult<Option<Value>>;
 
     /// Read this platform's registrations in ascending persisted id order.
     async fn platform_artifacts(

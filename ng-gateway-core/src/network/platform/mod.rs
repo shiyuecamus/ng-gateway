@@ -4,6 +4,7 @@
 //! The correct implementation is selected at compile time via `cfg` attributes,
 //! with runtime capability detection for feature availability.
 
+use std::time::Instant;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod autoconnect;
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -28,6 +29,8 @@ pub(super) mod settings_data;
 #[cfg(any(test, target_os = "linux"))]
 mod settings_reply;
 
+#[cfg(target_os = "linux")]
+use self::linux::LinuxNetworkManager;
 use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::network::{
@@ -36,6 +39,10 @@ use ng_gateway_domain::{
         WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiStaStatus,
     },
     error::{NGError, NGResult},
+    lifecycle::StartupContext,
+    settings::{
+        NetworkBusSettings, NetworkProbeSettings, NetworkServiceSettings, NetworkStatusSettings,
+    },
     web::input::RequestInput,
 };
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -98,7 +105,7 @@ where
 #[async_trait]
 pub trait PlatformNetworkManager: Send + Sync {
     /// Retire native transport resources after accepted request/native work has joined.
-    async fn retire(&self, _deadline: std::time::Instant) -> NGResult<()> {
+    async fn retire(&self, _deadline: Instant) -> NGResult<()> {
         Ok(())
     }
 
@@ -224,19 +231,18 @@ pub trait PlatformNetworkManager: Send + Sync {
 /// This is the single entry point for obtaining a network manager, selected at compile time.
 pub async fn create_platform_manager(
     original: ByteBudget,
-    startup: &ng_gateway_domain::lifecycle::StartupContext,
-    probe: &ng_gateway_domain::settings::NetworkProbeSettings,
-    status: ng_gateway_domain::settings::NetworkStatusSettings,
-    services: &ng_gateway_domain::settings::NetworkServiceSettings,
-    bus: ng_gateway_domain::settings::NetworkBusSettings,
+    startup: &StartupContext,
+    probe: &NetworkProbeSettings,
+    status: NetworkStatusSettings,
+    services: &NetworkServiceSettings,
+    bus: NetworkBusSettings,
 ) -> NGResult<Box<dyn PlatformNetworkManager>> {
     #[cfg(not(target_os = "linux"))]
     drop((original, startup, probe, status, services, bus));
     #[cfg(target_os = "linux")]
     {
         let manager =
-            linux::LinuxNetworkManager::new(original, startup, probe, status, services, bus)
-                .await?;
+            LinuxNetworkManager::new(original, startup, probe, status, services, bus).await?;
         Ok(Box::new(manager))
     }
     #[cfg(target_os = "macos")]
@@ -246,7 +252,7 @@ pub async fn create_platform_manager(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(ng_gateway_domain::error::NGError::Error(
+        Err(NGError::Error(
             "Network management is not supported on this platform".to_string(),
         ))
     }
@@ -327,16 +333,30 @@ mod rssi_tests {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
-    use crate::network::receiving::NetworkFields;
+    use crate::{
+        network::{platform::settings_data, receiving::NetworkFields},
+        request_input_fixture,
+    };
+    #[cfg(target_os = "macos")]
+    use ::objc2::rc::Retained;
+    #[cfg(target_os = "macos")]
+    use ::objc2_foundation::NSString;
     use futures::FutureExt;
     use ng_gateway_domain::error::network::NetworkAdmissionError;
-    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+    #[cfg(target_os = "macos")]
+    use ng_gateway_runtime::allocation::Buffer;
     #[cfg(target_os = "macos")]
     use objc2_foundation::{ns_string, NSSet};
+    #[cfg(target_os = "macos")]
+    use std::ptr;
     use std::{
-        io,
+        error::Error as StdError,
+        fmt::{Display, Formatter, Result as FmtResult},
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+        mem,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
     };
@@ -344,10 +364,10 @@ mod native_input_tests {
     /// Selecting the best wired row preserves every nested field and admits the real copy first.
     #[test]
     fn selected_interface_copy_refuses_pressure_and_preserves_nested_network_fields(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
-        let receiving = crate::request_input_fixture::input(&original, || ())?;
+        let receiving = request_input_fixture::input(&original, || ())?;
         let source: NetworkInterfaceSummary = serde_json::from_value(serde_json::json!({
             "name":"en-fixture", "displayName":"本地 Ethernet", "kind":"ethernet", "linkState":"up",
             "macAddress":"02:00:00:00:00:20", "connectedSsid":"原样", "apSsid":"AP",
@@ -366,7 +386,7 @@ mod native_input_tests {
                 .err()
                 .ok_or("unbounded copy")?
                 .kind(),
-            io::ErrorKind::OutOfMemory
+            StdErrorKind::OutOfMemory
         );
         drop(pressure);
         assert_eq!(original.used_bytes(), before);
@@ -386,8 +406,8 @@ mod native_input_tests {
         Ok(())
     }
 
-    fn request(original: &ByteBudget) -> io::Result<RequestInput<WifiConnectRequest>> {
-        crate::request_input_fixture::input(original, || WifiConnectRequest {
+    fn request(original: &ByteBudget) -> StdResult<RequestInput<WifiConnectRequest>> {
+        request_input_fixture::input(original, || WifiConnectRequest {
             ssid: "ssid".into(),
             password: None,
             bssid: None,
@@ -399,14 +419,14 @@ mod native_input_tests {
 
     #[test]
     fn preflight_preserves_native_wire_fields_and_retains_its_actual_receiver(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let request = request(&original)?;
         let before = original.used_bytes();
         let received = NetworkFields::preflight(&request, true, true, false, &["first", "第二"])?;
         let bytes = received.ssid.capacity()
-            + received.warnings.capacity() * std::mem::size_of::<String>()
+            + received.warnings.capacity() * mem::size_of::<String>()
             + received
                 .warnings
                 .iter()
@@ -431,7 +451,7 @@ mod native_input_tests {
 
     #[test]
     fn preflight_refuses_zero_quota_and_recovers_without_replacing_the_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let request = request(&original)?;
@@ -442,7 +462,7 @@ mod native_input_tests {
         let error = NetworkFields::preflight(&request, false, false, false, &[])
             .err()
             .ok_or("preflight copied its SSID through exhausted quota")?;
-        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(error.kind(), StdErrorKind::OutOfMemory);
         assert_eq!(original.used_bytes(), original.limit());
         drop(pressure);
         assert_eq!(original.used_bytes(), before);
@@ -460,14 +480,14 @@ mod native_input_tests {
 
     #[test]
     fn preflight_partial_warning_refusal_returns_all_unpublished_backing(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let request = request(&original)?;
         let before = original.used_bytes();
         for spare in [
             request.ssid.len(),
-            request.ssid.len() + std::mem::size_of::<String>(),
+            request.ssid.len() + mem::size_of::<String>(),
         ] {
             let pressure = original
                 .reserve(original.limit() - before - spare)
@@ -476,7 +496,7 @@ mod native_input_tests {
             let error = NetworkFields::preflight(&request, true, true, false, &["warning"])
                 .err()
                 .ok_or("partial warning backing bypassed original quota")?;
-            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(error.kind(), StdErrorKind::OutOfMemory);
             assert_eq!(original.used_bytes(), pressured);
             drop(pressure);
             assert_eq!(original.used_bytes(), before);
@@ -492,10 +512,10 @@ mod native_input_tests {
     /// The concrete CoreWLAN scan must refuse an unowned job before scheduling any radio call.
     #[cfg(target_os = "macos")]
     #[test]
-    fn scan_requires_original_output() -> Result<(), Box<dyn std::error::Error>> {
+    fn scan_requires_original_output() -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
-        let request = crate::request_input_fixture::input(&original, || ())?;
+        let request = request_input_fixture::input(&original, || ())?;
         let outcome = macos::MacosNetworkManager
             .scan_wifi(Some("fixture"), request)
             .now_or_never()
@@ -511,11 +531,11 @@ mod native_input_tests {
     }
 
     #[test]
-    fn missing_original_output_refuses_before_any_native_callback(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn missing_original_output_refuses_before_any_native_callback() -> Result<(), Box<dyn StdError>>
+    {
         let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
-        let request = crate::request_input_fixture::input(&original, || WifiConnectRequest {
+        let request = request_input_fixture::input(&original, || WifiConnectRequest {
             ssid: String::new(),
             password: None,
             bssid: None,
@@ -545,10 +565,10 @@ mod native_input_tests {
 
     #[test]
     fn disconnect_input_without_original_output_cannot_start_a_native_callback(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
-        let request = crate::request_input_fixture::input(&original, || WifiDisconnectRequest {
+        let request = request_input_fixture::input(&original, || WifiDisconnectRequest {
             interface_name: Some("en0".into()),
             disable_autoconnect: true,
         })?;
@@ -574,13 +594,13 @@ mod native_input_tests {
 
     #[test]
     fn native_returned_name_refuses_before_owned_copy_and_retains_actual_receiver(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         struct NativeName<'a> {
             value: &'a str,
-            calls: &'a std::sync::atomic::AtomicUsize,
+            calls: &'a AtomicUsize,
         }
-        impl std::fmt::Display for NativeName<'_> {
-            fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        impl Display for NativeName<'_> {
+            fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
                 self.calls.fetch_add(1, Ordering::AcqRel);
                 output.write_str(self.value)
             }
@@ -588,7 +608,7 @@ mod native_input_tests {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let input = request(&original)?;
-        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
         let native = NativeName {
             value: "interface 字<&>",
             calls: &calls,
@@ -598,10 +618,8 @@ mod native_input_tests {
             .ok_or("name pressure fixture")?;
         let used = original.used_bytes();
         let refused = input.derive(|| {
-            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                input.origin().allocation_budget().clone(),
-            );
-            let value = super::settings_data::formatted(&mut credit, format_args!("{native}"))?;
+            let mut credit = ByteLease::new(input.origin().allocation_budget().clone());
+            let value = settings_data::formatted(&mut credit, format_args!("{native}"))?;
             Ok((value, credit))
         });
         assert!(refused.is_err());
@@ -613,10 +631,8 @@ mod native_input_tests {
         assert_eq!(original.used_bytes(), used);
         drop(pressure);
         let received = input.derive(|| {
-            let mut credit = ng_gateway_runtime::admission::ByteLease::new(
-                input.origin().allocation_budget().clone(),
-            );
-            let value = super::settings_data::formatted(&mut credit, format_args!("{native}"))?;
+            let mut credit = ByteLease::new(input.origin().allocation_budget().clone());
+            let value = settings_data::formatted(&mut credit, format_args!("{native}"))?;
             Ok((value, credit))
         })?;
         assert_eq!(&*received, native.value);
@@ -631,7 +647,7 @@ mod native_input_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn native_set_record_receiving_preserves_official_iteration_and_same_domain_recovery(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let source =
@@ -640,20 +656,16 @@ mod native_input_tests {
         let pressure = original
             .reserve(original.limit() - before)
             .ok_or("set pressure fixture")?;
-        assert!(ng_gateway_runtime::allocation::Buffer::<
-            objc2::rc::Retained<objc2_foundation::NSString>,
-        >::try_with_capacity(&original, source.len())
-        .is_err());
+        assert!(Buffer::<Retained<NSString>>::try_with_capacity(&original, source.len()).is_err());
         assert_eq!(source.len(), expected.len());
         drop(pressure);
-        let mut received =
-            ng_gateway_runtime::allocation::Buffer::try_with_capacity(&original, source.len())?;
+        let mut received = Buffer::try_with_capacity(&original, source.len())?;
         for value in source.iter() {
             received.try_push_with(|| value)?;
         }
         assert_eq!(received.len(), expected.len());
         for (left, right) in received.iter().zip(&expected) {
-            assert!(std::ptr::eq(&**left, &**right));
+            assert!(ptr::eq(&**left, &**right));
         }
         drop(received);
         assert_eq!(original.used_bytes(), before);

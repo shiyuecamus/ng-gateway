@@ -4,12 +4,13 @@ use super::ZstdWriter;
 use ng_gateway_runtime::admission::ByteBudget;
 use std::{
     error::Error,
-    io::{self, Write},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
 };
+use zstd::stream::{self as zstd_stream, write::Encoder};
 
 fn noise(bytes: usize) -> Vec<u8> {
     let mut state = 0x123456789abcdef0u64;
@@ -36,7 +37,7 @@ fn streamed_blocks_flush_and_long_history_match_the_ordinary_selected_encoder(
         )
         .expect("test budget admission");
         let mut admitted = ZstdWriter::new_admitted(Vec::new(), &budget)?;
-        let mut ordinary = zstd::stream::write::Encoder::new(Vec::new(), 3)?;
+        let mut ordinary = Encoder::new(Vec::new(), 3)?;
         let reserved = budget.used_bytes();
         assert_eq!(
             reserved,
@@ -58,7 +59,7 @@ fn streamed_blocks_flush_and_long_history_match_the_ordinary_selected_encoder(
             ordinary.finish()?,
             "stream profile changed at {bytes}"
         );
-        assert_eq!(zstd::stream::decode_all(output.as_slice())?, input);
+        assert_eq!(zstd_stream::decode_all(output.as_slice())?, input);
         assert_eq!(
             budget.used_bytes(),
             ByteBudget::control_bytes().expect("root layout")
@@ -78,7 +79,7 @@ fn streamed_blocks_flush_and_long_history_match_the_ordinary_selected_encoder(
         stream.write_all(&history)?;
     }
     let output = stream.finish()?;
-    let decoded = zstd::stream::decode_all(output.as_slice())?;
+    let decoded = zstd_stream::decode_all(output.as_slice())?;
     assert_eq!(decoded.len(), 32 * history.len());
     assert!(decoded.chunks(history.len()).all(|chunk| chunk == history));
     assert_eq!(
@@ -94,21 +95,21 @@ struct Calls {
     fail: bool,
 }
 impl Write for Calls {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let call = self.calls.fetch_add(1, Ordering::AcqRel);
         if self.fail && call > 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(StdErrorKind::PermissionDenied.into());
         }
         Ok(bytes.len().min(7))
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }
 
 #[test]
-fn first_writer_error_is_preserved_and_finish_drop_cannot_retry() -> io::Result<()> {
+fn first_writer_error_is_preserved_and_finish_drop_cannot_retry() -> StdResult<()> {
     let root10 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
         root10
@@ -125,11 +126,11 @@ fn first_writer_error_is_preserved_and_finish_drop_cannot_retry() -> io::Result<
         &budget,
     )?;
     stream.write_all(b"the original output callback fails after a partial write")?;
-    assert!(matches!(stream.flush(), Err(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    assert!(matches!(stream.flush(), Err(e) if e.kind() == StdErrorKind::PermissionDenied));
     let failed_calls = calls.load(Ordering::Acquire);
     assert!(failed_calls >= 2);
-    assert!(matches!(stream.write(b"no reentry"), Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
-    assert!(matches!(stream.finish(), Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+    assert!(matches!(stream.write(b"no reentry"), Err(e) if e.kind() == StdErrorKind::BrokenPipe));
+    assert!(matches!(stream.finish(), Err(e) if e.kind() == StdErrorKind::BrokenPipe));
     assert_eq!(calls.load(Ordering::Acquire), failed_calls);
     assert_eq!(budget.used_bytes(), root10);
     let recovered = ZstdWriter::new_admitted(Vec::new(), &budget)?;
@@ -139,7 +140,7 @@ fn first_writer_error_is_preserved_and_finish_drop_cannot_retry() -> io::Result<
 }
 
 #[test]
-fn drop_skips_zstd_output() -> io::Result<()> {
+fn drop_skips_zstd_output() -> StdResult<()> {
     let root11 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
         root11
@@ -165,7 +166,7 @@ fn drop_skips_zstd_output() -> io::Result<()> {
 }
 
 #[test]
-fn complete_workspace_quota_refusal_recovers_in_the_same_original_domain() -> io::Result<()> {
+fn complete_workspace_quota_refusal_recovers_in_the_same_original_domain() -> StdResult<()> {
     let required = ZstdWriter::<Vec<u8>>::allocation_bytes()?;
     let root12 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
@@ -177,9 +178,9 @@ fn complete_workspace_quota_refusal_recovers_in_the_same_original_domain() -> io
     for available in [0, required - 1] {
         let pressure = budget
             .reserve(budget.limit() - budget.used_bytes() - available)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         assert!(
-            matches!(ZstdWriter::new_admitted(Vec::new(), &budget), Err(e) if e.kind() == io::ErrorKind::OutOfMemory)
+            matches!(ZstdWriter::new_admitted(Vec::new(), &budget), Err(e) if e.kind() == StdErrorKind::OutOfMemory)
         );
         assert_eq!(
             budget.used_bytes(),
@@ -190,7 +191,7 @@ fn complete_workspace_quota_refusal_recovers_in_the_same_original_domain() -> io
         stream.write_all(b"same original domain after quota refusal")?;
         let output = stream.finish()?;
         assert_eq!(
-            zstd::stream::decode_all(output.as_slice())?,
+            zstd_stream::decode_all(output.as_slice())?,
             b"same original domain after quota refusal"
         );
         assert_eq!(

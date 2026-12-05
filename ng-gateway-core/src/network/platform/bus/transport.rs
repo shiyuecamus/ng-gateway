@@ -5,13 +5,16 @@ use super::frame::Frame;
 use async_trait::async_trait;
 use ng_gateway_domain::settings::NetworkBusSettings;
 use ng_gateway_runtime::{admission::ByteLease, allocation::Shared};
-use rustix::net::{
-    recvmsg, sendmsg, shutdown, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown,
+use rustix::{
+    io::Errno,
+    net::{
+        recvmsg, sendmsg, shutdown, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
+        ReturnFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown,
+    },
 };
 use std::{
-    io::{self, IoSlice, IoSliceMut},
-    mem::MaybeUninit,
+    io::{Error as IoError, ErrorKind as StdErrorKind, IoSlice, IoSliceMut, Result as StdResult},
+    mem::{self, MaybeUninit},
     os::fd::{BorrowedFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -19,10 +22,10 @@ use std::{
     },
     time::Instant,
 };
-use tokio::{io::Interest, net::UnixStream, sync::Notify};
+use tokio::{io::Interest, net::UnixStream, sync::Notify, time};
 use zbus::{
     connection::socket::{ReadHalf, Socket, Split, WriteHalf},
-    Message,
+    Message, Result as ZbusResult,
 };
 
 /// Actual socket storage retains its capacity reservation through every native reader/writer.
@@ -35,7 +38,7 @@ pub(super) struct Io {
 impl Io {
     /// Conservative kernel-delivery FD capacity includes native ancillary header/alignment room.
     pub(super) fn descriptor_capacity(accepted: usize) -> usize {
-        rustix::cmsg_space!(ScmRights(accepted)) / std::mem::size_of::<BorrowedFd<'_>>()
+        rustix::cmsg_space!(ScmRights(accepted)) / mem::size_of::<BorrowedFd<'_>>()
     }
 }
 
@@ -64,7 +67,7 @@ impl Life {
     }
 
     /// One absolute deadline survives cancellation and repeated retirement waits.
-    pub(super) async fn wait(&self, deadline: Instant) -> io::Result<()> {
+    pub(super) async fn wait(&self, deadline: Instant) -> StdResult<()> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -72,9 +75,9 @@ impl Life {
             if !self.born.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire) == 3 {
                 return Ok(());
             }
-            tokio::time::timeout_at(deadline.into(), changed)
+            time::timeout_at(deadline.into(), changed)
                 .await
-                .map_err(|_| io::ErrorKind::TimedOut)?;
+                .map_err(|_| StdErrorKind::TimedOut)?;
         }
     }
 }
@@ -88,12 +91,12 @@ pub(super) struct Control {
 
 impl Control {
     /// Shutdown both directions and release the control's own descriptor reference.
-    pub(super) fn close(&self) -> io::Result<()> {
-        let io = self.io.lock().map_err(|_| io::ErrorKind::Other)?.take();
+    pub(super) fn close(&self) -> StdResult<()> {
+        let io = self.io.lock().map_err(|_| StdErrorKind::Other)?.take();
         match io {
             Some(io) => match shutdown(&io.stream, Shutdown::Both) {
                 Ok(()) => Ok(()),
-                Err(rustix::io::Errno::NOTCONN) => Ok(()),
+                Err(Errno::NOTCONN) => Ok(()),
                 Err(error) => Err(error.into()),
             },
             None => Ok(()),
@@ -146,10 +149,10 @@ pub(super) struct Reader {
 
 #[async_trait]
 impl ReadHalf for Reader {
-    async fn recvmsg(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    async fn recvmsg(&mut self, buffer: &mut [u8]) -> StdResult<(usize, Vec<OwnedFd>)> {
         if self.auth_remaining == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "native bus authentication exceeds admitted limit",
             ));
         }
@@ -159,7 +162,7 @@ impl ReadHalf for Reader {
         let result = self.frame.inner.recvmsg(&mut buffer[..limit]).await?;
         self.auth_remaining -= result.0;
         if !result.1.is_empty() {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         Ok(result)
     }
@@ -169,7 +172,7 @@ impl ReadHalf for Reader {
         seq: u64,
         bytes: &mut Vec<u8>,
         fds: &mut Vec<OwnedFd>,
-    ) -> zbus::Result<Message> {
+    ) -> ZbusResult<Message> {
         self.frame.begin(bytes, fds.len())?;
         self.frame.receive_message(seq, bytes, fds).await
     }
@@ -189,11 +192,11 @@ struct RawReader {
 
 #[async_trait]
 impl ReadHalf for RawReader {
-    async fn recvmsg(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-        let io = self.io.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+    async fn recvmsg(&mut self, buffer: &mut [u8]) -> StdResult<(usize, Vec<OwnedFd>)> {
+        let io = self.io.as_ref().ok_or(StdErrorKind::BrokenPipe)?;
         let mut fds = Vec::new();
         fds.try_reserve_exact(self.maximum_fds)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         loop {
             io.stream.readable().await?;
             let result = io.stream.try_io(Interest::READABLE, || {
@@ -226,8 +229,8 @@ impl ReadHalf for RawReader {
                     }
                 }
                 if overflow {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                    return Err(IoError::new(
+                        StdErrorKind::InvalidData,
                         if truncated {
                             "native bus ancillary data was truncated"
                         } else {
@@ -238,7 +241,7 @@ impl ReadHalf for RawReader {
                 Ok(result.bytes)
             });
             match result {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == StdErrorKind::WouldBlock => continue,
                 result => return result.map(|read| (read, fds)),
             }
         }
@@ -266,18 +269,18 @@ pub(super) struct Writer {
 
 #[async_trait]
 impl WriteHalf for Writer {
-    async fn sendmsg(&mut self, buffer: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    async fn sendmsg(&mut self, buffer: &[u8], fds: &[BorrowedFd<'_>]) -> StdResult<usize> {
         if fds.len() > self.maximum_fds {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
-        let io = self.io.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        let io = self.io.as_ref().ok_or(StdErrorKind::BrokenPipe)?;
         loop {
             io.stream.writable().await?;
             let result = io.stream.try_io(Interest::WRITABLE, || {
                 let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(64))];
                 let mut ancillary = SendAncillaryBuffer::new(&mut storage);
                 if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                    return Err(StdErrorKind::InvalidInput.into());
                 }
                 let written = sendmsg(
                     &io.stream,
@@ -286,22 +289,22 @@ impl WriteHalf for Writer {
                     send_flags(),
                 )?;
                 if written == 0 && !buffer.is_empty() {
-                    return Err(io::ErrorKind::WriteZero.into());
+                    return Err(StdErrorKind::WriteZero.into());
                 }
                 Ok(written)
             });
             match result {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == StdErrorKind::WouldBlock => continue,
                 result => return result,
             }
         }
     }
 
-    async fn flush(&mut self) -> io::Result<()> {
+    async fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 
-    async fn close(&mut self) -> io::Result<()> {
+    async fn close(&mut self) -> StdResult<()> {
         let result = self
             .io
             .as_ref()
@@ -309,7 +312,7 @@ impl WriteHalf for Writer {
         drop(self.io.take());
         self.life.retire(2);
         match result {
-            None | Some(Ok(())) | Some(Err(rustix::io::Errno::NOTCONN)) => Ok(()),
+            None | Some(Ok(())) | Some(Err(Errno::NOTCONN)) => Ok(()),
             Some(Err(error)) => Err(error.into()),
         }
     }

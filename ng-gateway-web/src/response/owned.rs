@@ -12,7 +12,11 @@ use ng_gateway_runtime::admission::{
     output::{Output, OutputOwner},
     ByteBudget,
 };
-use std::{fmt, io, task::Context};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    task::Context,
+};
 
 /// Native transport retains both the original HTTP fence and any producing publication.
 struct RetainedOutput {
@@ -21,8 +25,8 @@ struct RetainedOutput {
     retained: InputRetention,
 }
 
-impl fmt::Debug for RetainedOutput {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for RetainedOutput {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output
             .debug_struct("RetainedHttpOutput")
             .finish_non_exhaustive()
@@ -30,7 +34,7 @@ impl fmt::Debug for RetainedOutput {
 }
 
 impl OutputOwner for RetainedOutput {
-    fn check_output(&self) -> io::Result<()> {
+    fn check_output(&self) -> StdResult<()> {
         self.retained.origin().check()?;
         self.http.check_output()?;
         if let Some(producing) = &self.producing {
@@ -38,7 +42,7 @@ impl OutputOwner for RetainedOutput {
         }
         Ok(())
     }
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
         self.check_output()?;
         self.http.poll_output(context)?;
         if let Some(producing) = &self.producing {
@@ -52,7 +56,7 @@ impl OutputOwner for RetainedOutput {
     fn spawn_blocking(
         &self,
         work: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
         self.check_output()?;
         self.producing
             .as_ref()
@@ -75,7 +79,7 @@ fn finish<B: MessageBody + 'static>(response: HttpResponse<B>, owner: Output) ->
             response.head_mut().output_owner = Some(owner);
             response.set_body(body)
         }
-        Err(_) => output_failure(io::ErrorKind::OutOfMemory.into()),
+        Err(_) => output_failure(StdErrorKind::OutOfMemory.into()),
     }
 }
 
@@ -117,7 +121,7 @@ where
                     .is_same_domain(render.allocation_budget())
                 {
                     drop(response);
-                    return output_failure(io::ErrorKind::InvalidInput.into());
+                    return output_failure(StdErrorKind::InvalidInput.into());
                 }
                 match Output::new(RetainedOutput {
                     http: render,

@@ -8,7 +8,10 @@ use super::{
     operation::Retained,
 };
 use crate::southward::transport::SouthwardTransportMeter;
-use std::{ffi::c_void, fmt};
+use std::{
+    ffi::c_void,
+    fmt::{Debug, Formatter, Result as FmtResult},
+};
 
 type Add = unsafe extern "C" fn(*mut c_void, u32, u64) -> u32;
 
@@ -39,8 +42,8 @@ impl NativeTransportMeter {
     }
 }
 
-impl fmt::Debug for NativeTransportMeter {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for NativeTransportMeter {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("NativeTransportMeter")
             .finish_non_exhaustive()

@@ -15,7 +15,7 @@ ng-gateway-plugin-runtime.workspace = true
 bytes = { workspace = true }
 ng-gateway-pki = { workspace = true }
 ng-gateway-runtime = { workspace = true }
-ng-gateway-sdk = "=0.2.0"
+ng-gateway-sdk = "=0.3.0"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
 serde = { workspace = true, features = ["derive"] }

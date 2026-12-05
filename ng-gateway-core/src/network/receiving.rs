@@ -11,7 +11,10 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::BackingOwner,
 };
-use std::{alloc::Layout, io};
+use std::{
+    alloc::Layout,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+};
 
 /// Receiving text and vector capacity follows the actual request's shared data receipt.
 pub(super) struct NetworkFields(ByteLease);
@@ -21,7 +24,7 @@ impl NetworkFields {
     pub(super) fn receive_capabilities<T>(
         input: &RequestInput<T>,
         value: &NetworkCapabilities,
-    ) -> io::Result<RequestInput<NetworkCapabilities>> {
+    ) -> StdResult<RequestInput<NetworkCapabilities>> {
         input.derive(|| {
             let mut fields =
                 NetworkFields(ByteLease::new(input.origin().allocation_budget().clone()));
@@ -35,7 +38,7 @@ impl NetworkFields {
     pub(super) fn cache_capabilities(
         value: &NetworkCapabilities,
         original: &ByteBudget,
-    ) -> io::Result<BackingOwner<NetworkCapabilities, ByteLease>> {
+    ) -> StdResult<BackingOwner<NetworkCapabilities, ByteLease>> {
         let mut fields = NetworkFields(ByteLease::new(original.clone()));
         let value = fields.capabilities(value)?;
         Ok(BackingOwner::new(value, fields.0))
@@ -45,7 +48,7 @@ impl NetworkFields {
     pub(super) fn receive_interface<T>(
         input: &RequestInput<T>,
         value: &NetworkInterfaceSummary,
-    ) -> io::Result<RequestInput<NetworkInterfaceSummary>> {
+    ) -> StdResult<RequestInput<NetworkInterfaceSummary>> {
         input.derive(|| {
             let mut fields =
                 NetworkFields(ByteLease::new(input.origin().allocation_budget().clone()));
@@ -94,43 +97,43 @@ impl NetworkFields {
         connection_will_be_lost: bool,
         ap_can_restore: bool,
         warnings: &[&str],
-    ) -> io::Result<RequestInput<WifiConnectPreflight>> {
+    ) -> StdResult<RequestInput<WifiConnectPreflight>> {
         request.derive(|| {
             let mut credit = ByteLease::new(request.origin().allocation_budget().clone());
             if !credit.grow(request.ssid.len()) {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             let mut ssid = String::new();
             ssid.try_reserve_exact(request.ssid.len())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if ssid.capacity() != request.ssid.len() {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             ssid.push_str(&request.ssid);
 
             let bytes = Layout::array::<String>(warnings.len())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?
+                .map_err(|_| StdErrorKind::OutOfMemory)?
                 .size();
             if !credit.grow(bytes) {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             let mut received = Vec::new();
             received
                 .try_reserve_exact(warnings.len())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if received.capacity() != warnings.len() {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             for text in warnings {
                 if !credit.grow(text.len()) {
-                    return Err(io::ErrorKind::OutOfMemory.into());
+                    return Err(StdErrorKind::OutOfMemory.into());
                 }
                 let mut warning = String::new();
                 warning
                     .try_reserve_exact(text.len())
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                    .map_err(|_| StdErrorKind::OutOfMemory)?;
                 if warning.capacity() != text.len() {
-                    return Err(io::ErrorKind::OutOfMemory.into());
+                    return Err(StdErrorKind::OutOfMemory.into());
                 }
                 warning.push_str(text);
                 received.push(warning);
@@ -149,7 +152,7 @@ impl NetworkFields {
     }
 
     /// Copy the complete capability payload while admitting each receiving allocation first.
-    fn capabilities(&mut self, value: &NetworkCapabilities) -> io::Result<NetworkCapabilities> {
+    fn capabilities(&mut self, value: &NetworkCapabilities) -> StdResult<NetworkCapabilities> {
         let os = self.text(&value.os)?;
         let arch = self.text(&value.arch)?;
         let network_manager_version =
@@ -190,45 +193,45 @@ impl NetworkFields {
     }
 
     /// Reserve copied text before its String can allocate.
-    fn text(&mut self, value: &str) -> io::Result<String> {
+    fn text(&mut self, value: &str) -> StdResult<String> {
         if !self.0.grow(value.len()) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut text = String::new();
         text.try_reserve_exact(value.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if text.capacity() != value.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         text.push_str(value);
         Ok(text)
     }
 
     /// Preserve absent fields without allocating a replacement.
-    fn optional_text(&mut self, value: Option<&str>) -> io::Result<Option<String>> {
+    fn optional_text(&mut self, value: Option<&str>) -> StdResult<Option<String>> {
         value.map(|value| self.text(value)).transpose()
     }
 
     /// Admit the full receiving vector capacity before any element can move into it.
-    fn vector<T>(&mut self, count: usize) -> io::Result<Vec<T>> {
+    fn vector<T>(&mut self, count: usize) -> StdResult<Vec<T>> {
         let bytes = Layout::array::<T>(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .map_err(|_| StdErrorKind::OutOfMemory)?
             .size();
         if !self.0.grow(bytes) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut values = Vec::new();
         values
             .try_reserve_exact(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if values.capacity() != count {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         Ok(values)
     }
 
     /// Preserve IPv4 address, DNS, search-domain and method fields in one receiver.
-    fn ipv4(&mut self, value: &Ipv4Config) -> io::Result<Ipv4Config> {
+    fn ipv4(&mut self, value: &Ipv4Config) -> StdResult<Ipv4Config> {
         let mut addresses = self.vector(value.addresses.len())?;
         addresses.extend(value.addresses.iter().cloned());
         let mut dns = self.vector(value.dns.len())?;
@@ -247,7 +250,7 @@ impl NetworkFields {
     }
 
     /// Preserve IPv6 address, DNS and method fields without an unadmitted Vec clone.
-    fn ipv6(&mut self, value: &Ipv6Config) -> io::Result<Ipv6Config> {
+    fn ipv6(&mut self, value: &Ipv6Config) -> StdResult<Ipv6Config> {
         let mut addresses = self.vector(value.addresses.len())?;
         addresses.extend(value.addresses.iter().cloned());
         let mut dns = self.vector(value.dns.len())?;

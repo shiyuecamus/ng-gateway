@@ -14,7 +14,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
 };
@@ -26,7 +26,7 @@ pub struct CapabilityResponseProvider {
 
 impl CapabilityResponseProvider {
     /// Hold the existing context, count slot and response admission through actual body retirement.
-    pub fn new(context: Context) -> io::Result<Self> {
+    pub fn new(context: Context) -> StdResult<Self> {
         let original = context.allocation_budget().clone();
         let endpoint = Endpoint::new(&original, || context)?;
         Ok(Self { endpoint })

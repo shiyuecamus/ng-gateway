@@ -2,11 +2,13 @@
 
 use crate::{
     connection::Connection,
+    control,
     types::{McChannel, McDevice, McParameter, McPoint},
     value_codec::McCodec,
 };
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
+use futures::future;
 use ng_gateway_models::{
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
@@ -121,7 +123,7 @@ impl SouthwardHandle for McHandle {
         authority_id: PhysicalAuthorityId,
         request: ControlBindingRequest<'_>,
     ) -> DriverResult<ControlBinding> {
-        crate::control::resolve(&self.inner.config, authority_id, request)
+        control::resolve(&self.inner.config, authority_id, request)
     }
 
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
@@ -224,7 +226,7 @@ impl SouthwardHandle for McHandle {
             });
             let mut replies = vec![ReadReply::Unavailable; plan.frames().len()];
             let mut reception_times = vec![None; plan.frames().len()];
-            for completed in futures::future::join_all(workers).await {
+            for completed in future::join_all(workers).await {
                 for (index, reply, received_at) in completed {
                     replies[index] = reply;
                     reception_times[index] = received_at;
@@ -307,7 +309,7 @@ impl SouthwardHandle for McHandle {
         let specs = parameters
             .iter()
             .map(|(parameter, value)| {
-                crate::control::prepare(
+                control::prepare(
                     &self.inner.config,
                     parameter.address.logical.as_ref(),
                     parameter.wire_data_type(),
@@ -319,7 +321,7 @@ impl SouthwardHandle for McHandle {
         let session = self.load_pool()?.pick();
         let prepared = session.prepare_writes(&specs)?;
         context.before_send(ControlSendPhase::Action).await?;
-        crate::control::outcome(
+        control::outcome(
             session
                 .send_prepared_writes(prepared, context.deadline(), context.cancellation().clone())
                 .await,
@@ -345,7 +347,7 @@ impl SouthwardHandle for McHandle {
         let point = point
             .downcast_ref::<McPoint>()
             .ok_or_else(|| DriverError::ConfigurationError("control point is not MC".into()))?;
-        let spec = crate::control::prepare(
+        let spec = control::prepare(
             &self.inner.config,
             point.address.logical.as_ref(),
             point.wire_data_type(),
@@ -357,7 +359,7 @@ impl SouthwardHandle for McHandle {
         context
             .before_send(ControlSendPhase::ParameterWrite)
             .await?;
-        crate::control::outcome(
+        control::outcome(
             session
                 .send_prepared_writes(prepared, context.deadline(), context.cancellation().clone())
                 .await,

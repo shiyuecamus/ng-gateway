@@ -4,34 +4,41 @@ use crate::{
     config::{config_error, Transport},
     handle::{MmsCatalog, MmsHandle},
     model::MmsChannel,
+    query,
     session::MmsSession,
     stream::Stream,
-    tls::Material,
+    tls::{Identity, Material, Prepared},
 };
+use bytes::Bytes;
 use ng_gateway_sdk::{
     capability::{Context as CapabilityContext, Definition, Reply},
     error::{DriverError, DriverResult},
     southward::{
         model::SouthwardInitContext,
+        preparation::{Context, Resources},
         transport::{stream::MeteredStream, SouthwardTransportMeter},
+        RuntimeChannel,
     },
     supervision::{
         protocol::{Connector, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+use rustls::Error as RustlsError;
 use std::{
+    io::Error as IoError,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time};
+use tokio_rustls::TlsConnector;
 
 /// Certificate/protocol rejection is fatal; transient socket loss retains normal backoff.
-fn handshake_error(cause: std::io::Error) -> DriverError {
+fn handshake_error(cause: IoError) -> DriverError {
     if cause
         .get_ref()
-        .is_some_and(|detail| detail.is::<rustls::Error>())
+        .is_some_and(|detail| detail.is::<RustlsError>())
     {
         config_error(format!("MMS TLS handshake rejected: {cause}"))
     } else {
@@ -58,9 +65,7 @@ pub struct MmsConnector {
 #[async_trait::async_trait]
 impl Connector for MmsConnector {
     type InitContext = SouthwardInitContext;
-    fn preparation_bytes(
-        channel: &dyn ng_gateway_sdk::southward::RuntimeChannel,
-    ) -> DriverResult<usize> {
+    fn preparation_bytes(channel: &dyn RuntimeChannel) -> DriverResult<usize> {
         let channel = channel
             .downcast_ref::<MmsChannel>()
             .ok_or_else(|| config_error("invalid MMS preparation channel"))?;
@@ -72,9 +77,7 @@ impl Connector for MmsConnector {
             }
         }
     }
-    async fn prepare_configuration(
-        context: ng_gateway_sdk::southward::preparation::Context,
-    ) -> DriverResult<Option<Arc<dyn ng_gateway_sdk::southward::preparation::Resources>>> {
+    async fn prepare_configuration(context: Context) -> DriverResult<Option<Arc<dyn Resources>>> {
         context.check()?;
         let channel = context
             .channel
@@ -83,12 +86,9 @@ impl Connector for MmsConnector {
         match &channel.config.transport {
             Transport::Tcp { .. } => Ok(None),
             Transport::Tls { security, .. } => {
-                let prepared = crate::tls::Prepared::load(
-                    security,
-                    Arc::clone(&context.revocations),
-                    context.deadline,
-                )
-                .await?;
+                let prepared =
+                    Prepared::load(security, Arc::clone(&context.revocations), context.deadline)
+                        .await?;
                 context.check()?;
                 Ok(Some(prepared))
             }
@@ -98,15 +98,15 @@ impl Connector for MmsConnector {
     type Handle = MmsHandle;
     type Session = MmsSession;
     fn driver_capabilities() -> &'static [Definition] {
-        crate::query::DEFINITIONS
+        query::DEFINITIONS
     }
     async fn invoke_driver_capability(
         &self,
         capability_id: &str,
-        payload: bytes::Bytes,
+        payload: Bytes,
         context: CapabilityContext,
     ) -> DriverResult<Reply> {
-        if capability_id == crate::query::TLS_IDENTITY {
+        if capability_id == query::TLS_IDENTITY {
             if payload.as_ref() != b"null" {
                 return Err(config_error("TLS identity capability requires null"));
             }
@@ -117,9 +117,7 @@ impl Connector for MmsConnector {
                         .await?;
                     context.respond(&tls.identity()).map_err(Into::into)
                 }
-                None => context
-                    .respond(&crate::tls::Identity::Tcp)
-                    .map_err(Into::into),
+                None => context.respond(&Identity::Tcp).map_err(Into::into),
             };
         }
         self.handle.query(capability_id, payload, context).await
@@ -173,18 +171,18 @@ impl Connector for MmsConnector {
                 .map_err(|_| config_error("TCP host must be an IP literal; DNS is unsupported"))?,
             *port,
         );
-        let stream = tokio::select! {biased;_=ctx.cancel.cancelled()=>return Err(DriverError::ServiceUnavailable),_=tokio::time::sleep_until(deadline.into())=>return Err(DriverError::Timeout(duration)),result=TcpStream::connect(address)=>result.map_err(error)?};
+        let stream = tokio::select! {biased;_=ctx.cancel.cancelled()=>return Err(DriverError::ServiceUnavailable),_=time::sleep_until(deadline.into())=>return Err(DriverError::Timeout(duration)),result=TcpStream::connect(address)=>result.map_err(error)?};
         stream.set_nodelay(true).map_err(error)?;
         let metered = MeteredStream::new(stream, Arc::clone(&self.meter));
         let stream = match &tls {
             None => Stream::Tcp(metered),
             Some((material, tls)) => {
                 let (configuration, authentication) = tls.attempt();
-                let connector = tokio_rustls::TlsConnector::from(configuration);
+                let connector = TlsConnector::from(configuration);
                 let io = tokio::select! {
                     biased;
                     _ = ctx.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                    _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(duration)),
+                    _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(duration)),
                     result = connector.connect_with(tls.server_name.clone(), metered,
                         |connection| connection.set_buffer_limit(Some(128 * 1024))) =>
                         result.map_err(handshake_error)?,

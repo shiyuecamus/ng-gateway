@@ -8,7 +8,7 @@ use super::{
 use crate::{
     api::boot::{
         device::fixture::{arrival, web_owner, OwnedSystem},
-        import::transport::Service,
+        import::transport::{self, Service},
     },
     capability::{tests::workbook_fixture, ObservationBody},
     response::{error::WebError, WebResult},
@@ -17,9 +17,12 @@ use actix_web::body::MessageBody;
 use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use chrono::{TimeZone, Utc};
 use futures_util::{future::poll_fn, poll};
+use mpsc::SyncSender;
 use ng_gateway_domain::{settings::TemplateImport, web::input::RequestInput};
 use ng_gateway_sdk::northward::opcua_server::OpcuaServerCertSummary;
+use rust_xlsxwriter::Workbook;
 use std::{
+    error::Error as StdError,
     io::{Cursor, Read},
     pin::Pin,
     sync::{
@@ -28,8 +31,10 @@ use std::{
     },
     time::Duration,
 };
+use tokio::{sync::oneshot, time};
+use zip::ZipArchive;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn StdError>>;
 
 fn metadata() -> ExportMetadata {
     ExportMetadata {
@@ -95,11 +100,12 @@ fn actual_workbook_values_dates_types_formats_and_last_alias_owners() -> TestRes
         let publication = Arc::clone(raw.publication());
         let entry = arrival(&owner)?;
         let input = entry.fixed(())?.map(|()| (metadata(), raw));
+        let original_receipt = input.storage_credit().bytes();
         let bytes = accepted(
             service
                 .export_workbook(&entry, input, |(metadata, raw), policy, check| {
                     let mut check = || {
-                        check().map_err(crate::api::boot::import::transport::parse_error)?;
+                        check().map_err(transport::parse_error)?;
                         raw.publication().check().map_err(WebError::from)
                     };
                     let snapshot = export::decode(raw.as_ref(), policy, &mut check)?;
@@ -107,7 +113,12 @@ fn actual_workbook_values_dates_types_formats_and_last_alias_owners() -> TestRes
                 })
                 .await,
         )?;
-        assert!(bytes.storage_credit().bytes() >= policy().capacity_bytes);
+        let workbook_capacity = bytes.capacity();
+        assert_eq!(
+            bytes.storage_credit().bytes(),
+            original_receipt + workbook_capacity
+        );
+        assert!(workbook_capacity < policy().capacity_bytes);
         let copied = bytes.to_vec();
         let mut workbook: Xlsx<_> = open_workbook_from_rs(Cursor::new(copied.clone()))?;
         assert_eq!(workbook.sheet_names(), &["Overview", "Points"]);
@@ -159,7 +170,7 @@ fn actual_workbook_values_dates_types_formats_and_last_alias_owners() -> TestRes
         for column in [5, 14] {
             assert_eq!(points.get_value((2, column)), Some(&Data::Empty));
         }
-        let mut archive = zip::ZipArchive::new(Cursor::new(copied))?;
+        let mut archive = ZipArchive::new(Cursor::new(copied))?;
         let mut xml = String::new();
         archive
             .by_name("xl/worksheets/sheet2.xml")?
@@ -186,13 +197,14 @@ fn actual_workbook_values_dates_types_formats_and_last_alias_owners() -> TestRes
             .is_some_and(|result| result.is_err()));
         drop(body);
         drop(entry);
-        assert!(original.used_bytes() >= policy().capacity_bytes);
+        let retained_before_release = original.used_bytes();
+        assert!(retained_before_release >= workbook_capacity);
         assert_eq!(count.available_permits(), 0);
         assert!(native.used_bytes() > 0);
         drop(alias);
         assert_eq!(count.available_permits(), 1);
-        assert!(original.used_bytes() < policy().capacity_bytes);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        assert!(retained_before_release - original.used_bytes() >= workbook_capacity);
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }
@@ -298,7 +310,7 @@ fn real_workbook_writer_refuses_output_before_growth_and_next_job_recovers() -> 
         let entry = arrival(&owner)?;
         let output = service
             .export_workbook(&entry, entry.fixed(())?, |(), policy, check| {
-                check().map_err(crate::api::boot::import::transport::parse_error)?;
+                check().map_err(transport::parse_error)?;
                 render_received_export(
                     &metadata(),
                     &make_context(Vec::new()).snapshot,
@@ -327,13 +339,13 @@ fn real_workbook_writer_refuses_output_before_growth_and_next_job_recovers() -> 
         assert!(output.starts_with(b"PK"));
         drop(output);
         drop(entry);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }
 
 /// Release an owned test worker even when a preceding assertion aborts its waiter.
-struct Release(Option<mpsc::SyncSender<()>>);
+struct Release(Option<SyncSender<()>>);
 impl Drop for Release {
     fn drop(&mut self) {
         if let Some(sender) = self.0.take() {
@@ -352,7 +364,7 @@ fn cancelled_export_waiter_keeps_actual_job_slot_publication_and_capacity_until_
         let (raw, _, count, _) = workbook_fixture(&make_context(Vec::new()).snapshot)?;
         let entry = arrival(&owner)?;
         let input = entry.fixed(())?.map(|()| raw);
-        let (entered, entering) = tokio::sync::oneshot::channel();
+        let (entered, entering) = oneshot::channel();
         let (release, releasing) = mpsc::sync_channel(1);
         let release = Release(Some(release));
         let worker = Arc::clone(&service);
@@ -365,12 +377,12 @@ fn cancelled_export_waiter_keeps_actual_job_slot_publication_and_capacity_until_
                     releasing.recv().map_err(|_| WebError::ServiceUnavailable)?;
                     raw.publication().check().map_err(WebError::from)?;
                     finished.store(true, Ordering::Release);
-                    check().map_err(crate::api::boot::import::transport::parse_error)?;
-                    Ok(rust_xlsxwriter::Workbook::new())
+                    check().map_err(transport::parse_error)?;
+                    Ok(Workbook::new())
                 })
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(2), entering).await??;
+        time::timeout(Duration::from_secs(2), entering).await??;
         waiter.abort();
         assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
         assert!(!completed.load(Ordering::Acquire));
@@ -391,7 +403,7 @@ fn cancelled_export_waiter_keeps_actual_job_slot_publication_and_capacity_until_
         assert!(!owner.is_retired());
         drop(stopped);
         drop(release);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         assert!(completed.load(Ordering::Acquire));
         assert!(owner.is_retired());
         assert_eq!(count.available_permits(), 1);
@@ -409,19 +421,19 @@ fn export_does_not_renew_original_arrival_deadline() -> TestResult {
         let service = Service::new(settings, owner.allocation_budget())?;
         let entry = arrival(&owner)?;
         let input = entry.fixed(())?;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
         let invoked = Arc::new(AtomicBool::new(false));
         let called = Arc::clone(&invoked);
         let result = service
             .export_workbook(&entry, input, move |(), _, _| {
                 called.store(true, Ordering::Release);
-                Ok(rust_xlsxwriter::Workbook::new())
+                Ok(Workbook::new())
             })
             .await;
         assert!(matches!(accepted(result), Err(WebError::RequestTimeout)));
         assert!(!invoked.load(Ordering::Acquire));
         drop(entry);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }

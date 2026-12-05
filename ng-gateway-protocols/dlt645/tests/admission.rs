@@ -13,6 +13,7 @@ use ng_proto_dlt645::{
 };
 use std::{
     error::Error as StdError,
+    str as std_str,
     time::{Duration, Instant},
 };
 
@@ -104,7 +105,7 @@ fn twenty_four_unmodified_c_builder_requests_match_native_versions_and_address_b
                 .0
                 .iter()
                 .map(|pair| {
-                    Ok::<_, Box<dyn StdError>>(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?)
+                    Ok::<_, Box<dyn StdError>>(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?)
                 })
                 .collect::<Result<Vec<_>, _>>()
         };

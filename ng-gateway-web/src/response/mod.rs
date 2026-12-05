@@ -5,7 +5,7 @@ pub(crate) mod error;
 pub(crate) mod handler;
 mod owned;
 
-use actix_web::{body::BoxBody, HttpResponse, Responder};
+use actix_web::{body::BoxBody, HttpRequest, HttpResponse, Responder};
 use error::{json_response, output_failure, WebError};
 use ng_gateway_runtime::admission::output::Output;
 use serde::{Deserialize, Serialize};
@@ -68,7 +68,7 @@ where
 {
     type Body = BoxBody;
 
-    fn respond_to(self, _req: &actix_web::HttpRequest) -> HttpResponse<BoxBody> {
+    fn respond_to(self, _req: &HttpRequest) -> HttpResponse<BoxBody> {
         match Output::current()
             .and_then(|owner| json_response(owner, &mut HttpResponse::Ok(), &self))
         {

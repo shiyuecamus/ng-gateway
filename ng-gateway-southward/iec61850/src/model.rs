@@ -2,6 +2,8 @@
 use crate::config::{
     ControlPointConfig, MmsConfig, ParameterWritePointConfig, ReadPointConfig, RootReference,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::goose::configuration::{GooseConfig, PointConfig};
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     southward::{
@@ -251,7 +253,7 @@ pub(crate) struct GooseChannel {
     pub period: Option<u32>,
     pub status: Status,
     pub connection_policy: ConnectionPolicy,
-    pub config: crate::goose::configuration::GooseConfig,
+    pub config: GooseConfig,
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RuntimeChannel for GooseChannel {
@@ -296,7 +298,7 @@ pub(crate) struct GoosePoint {
     pub min_value: Option<f64>,
     pub max_value: Option<f64>,
     pub transform: Transform,
-    pub config: crate::goose::configuration::PointConfig,
+    pub config: PointConfig,
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RuntimePoint for GoosePoint {

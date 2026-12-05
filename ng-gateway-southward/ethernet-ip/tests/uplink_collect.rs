@@ -1,14 +1,17 @@
 //! Explicit manual-device collection; every requested observation and shutdown must succeed.
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
-use ng_driver_ethernet_ip::connector::EthernetIpConnector;
+use ng_driver_ethernet_ip::{connector::EthernetIpConnector, types::EthernetIpChannel};
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    error::DriverError,
     ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{supervised::SupervisedDriver, types::AccessMode, Driver},
@@ -27,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 #[ignore = "requires explicitly configured manual PLC; never included in the loopback gate"]
-async fn uplink_collect_data_once() -> anyhow::Result<()> {
+async fn uplink_collect_data_once() -> AnyhowResult<()> {
     init_tracing();
     let tags = vec![
         ("MyTag1".into(), DataType::Int32),
@@ -41,7 +44,7 @@ async fn uplink_collect_data_once() -> anyhow::Result<()> {
     let (supervisor, _) = SupervisorLoop::new_noop_with_span(
         connector,
         SupervisorParams::default(),
-        tracing::Span::current(),
+        Span::current(),
         Some(ingress),
     );
     let driver = SupervisedDriver::new(supervisor);
@@ -85,7 +88,7 @@ async fn uplink_collect_data_once() -> anyhow::Result<()> {
             .map(|(tag, _)| tag.as_str())
             .collect::<HashSet<_>>();
         assert_eq!(returned, expected);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     }
     .await;
     let stopped = driver.stop().await;
@@ -96,7 +99,7 @@ async fn uplink_collect_data_once() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn initialization_requires_the_exact_host_catalog_capacity_without_connecting(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for missing in [true, false] {
         let config = serde_json::from_value(serde_json::json!({
             "host":"127.0.0.1","port":1,"controllerProfile":"logix5000",
@@ -109,7 +112,7 @@ async fn initialization_requires_the_exact_host_catalog_capacity_without_connect
         } else {
             let mut replacement = context
                 .runtime_channel
-                .downcast_ref::<ng_driver_ethernet_ip::types::EthernetIpChannel>()
+                .downcast_ref::<EthernetIpChannel>()
                 .ok_or_else(|| anyhow::anyhow!("fixture channel type changed"))?
                 .clone();
             replacement.config.max_metadata_bytes += 1;
@@ -117,7 +120,7 @@ async fn initialization_requires_the_exact_host_catalog_capacity_without_connect
         }
         assert!(matches!(
             EthernetIpConnector::new(context).await,
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(_))
+            Err(DriverError::ConfigurationError(_))
         ));
     }
     Ok(())

@@ -9,7 +9,10 @@ use super::{
     session::Iec104Session,
     types::Iec104Channel,
 };
+use crate::query::{self, Target};
+use bytes::Bytes;
 use ng_gateway_sdk::{
+    capability::{Context, Definition, Reply},
     error::{DriverError, DriverResult},
     southward::model::SouthwardInitContext,
     supervision::{
@@ -30,7 +33,7 @@ pub struct Iec104Connector {
     channel: Arc<Iec104Channel>,
     tcp: Arc<TcpConnector>,
     endpoint: Endpoint,
-    targets: Arc<[crate::query::Target]>,
+    targets: Arc<[Target]>,
 }
 
 impl Iec104Connector {
@@ -47,13 +50,8 @@ impl Iec104Connector {
             ca_to_snapshot,
         ));
 
-        let read_timeout =
-            std::time::Duration::from_millis(channel.connection_policy.read_timeout_ms);
-        if read_timeout.is_zero()
-            || std::time::Instant::now()
-                .checked_add(read_timeout)
-                .is_none()
-        {
+        let read_timeout = Duration::from_millis(channel.connection_policy.read_timeout_ms);
+        if read_timeout.is_zero() || Instant::now().checked_add(read_timeout).is_none() {
             return Err(DriverError::ConfigurationError(
                 "IEC104 read timeout must be positive and fit the monotonic clock range".into(),
             ));
@@ -81,16 +79,16 @@ impl Connector for Iec104Connector {
     type Handle = Iec104Handle;
     type Session = Iec104Session;
 
-    fn driver_capabilities() -> &'static [ng_gateway_sdk::capability::Definition] {
-        crate::query::DEFINITIONS
+    fn driver_capabilities() -> &'static [Definition] {
+        query::DEFINITIONS
     }
 
     async fn invoke_driver_capability(
         &self,
         id: &str,
-        payload: bytes::Bytes,
-        context: ng_gateway_sdk::capability::Context,
-    ) -> DriverResult<ng_gateway_sdk::capability::Reply> {
+        payload: Bytes,
+        context: Context,
+    ) -> DriverResult<Reply> {
         self.handle.query(id, payload, context).await
     }
 

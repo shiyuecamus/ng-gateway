@@ -3,14 +3,15 @@
 use super::{topology_input, ChannelSampleIngress, Fixture};
 use crate::{
     collector::NGCollector,
+    native_operation::ComponentBackend,
     revocation::Revocations,
     southward::{
-        bus::SouthwardDataBus, loader::SouthwardLoader, native_driver::RuntimeDriver,
-        observer::ChannelBoundTransportMeter, NGSouthwardManager,
+        bus::SouthwardDataBus, loader::SouthwardLoader, observer::ChannelBoundTransportMeter,
+        NGSouthwardManager,
     },
 };
 use dashmap::DashMap;
-use ng_gateway_common::metrics::NGMetricsHub;
+use ng_gateway_common::{log::control::LogControlRuntime, metrics::NGMetricsHub};
 use ng_gateway_domain::{
     domain::{
         driver::DriverArtifactIdentity,
@@ -18,7 +19,8 @@ use ng_gateway_domain::{
         revocation::RevocationLimits,
     },
     enums::common::SourceType,
-    settings::{Collector, Southward},
+    lifecycle::installation::RuntimePaths,
+    settings::{Collector, LoggingControl, Southward},
 };
 use ng_gateway_models::{
     control::binding::{ControlFootprint, PhysicalAuthorityId},
@@ -30,7 +32,9 @@ use ng_gateway_native::{
     ethernet_capture::EthernetCaptureProvider,
     factory::{DriverConfiguration, FactoryError, NativeFactory},
     observer::ObserverProvider,
-    operation::{LifecycleAction, NativeCollectionPlan, NativeObject, NativeOperation},
+    operation::{
+        CollectionPrepareCall, LifecycleAction, NativeCollectionPlan, NativeObject, NativeOperation,
+    },
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
     revocation::RevocationProvider,
     sample_batch::SampleBatchProvider,
@@ -46,11 +50,13 @@ use ng_gateway_runtime::{
 };
 use ng_gateway_sdk::{
     collection::plan::{CollectionPlan, CollectionPointSpec},
+    engineering,
     ffi::abi::{
         NgOperationKey, NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
         NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_RETIRED,
     },
     ingress::IngressError,
+    revocation,
     southward::{
         model::{ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, Parameter, PointModel},
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
@@ -58,20 +64,25 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::{native_logging, sqlite::InstalledSqlite};
 use sea_orm::DatabaseConnection;
 use serde_json::json;
 use std::{
-    num::NonZeroU32,
+    env,
+    error::Error as StdError,
+    fs,
+    io::{Error as IoError, Result as StdResult},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Handle,
-    time::timeout,
+    task,
+    time::{self, timeout, Instant as TimeInstant},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -91,10 +102,10 @@ struct InstalledSouthward {
     authority: Arc<Revocations>,
     database: SqliteRepository,
     db: DatabaseConnection,
-    _directory: tempfile::TempDir,
+    _directory: TempDir,
 }
 
-async fn installed(fixture: &Fixture) -> Result<InstalledSouthward, Box<dyn std::error::Error>> {
+async fn installed(fixture: &Fixture) -> Result<InstalledSouthward, Box<dyn StdError>> {
     let original = &fixture.manager.allocation_budget;
     let directory = tempfile::tempdir()?;
     let sqlite = directory.path().join("native-southward-revocations.sqlite");
@@ -148,11 +159,10 @@ async fn installed(fixture: &Fixture) -> Result<InstalledSouthward, Box<dyn std:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the exact candidate's independently built Modbus image"]
-async fn actual_modbus_lifecycle_joins_independent_tcp_peer(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     let path = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
+        env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
     );
     let size = path.metadata()?.len();
     let original = &fixture.manager.allocation_budget;
@@ -164,24 +174,42 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer(
             max_concurrent_loads: 1,
         },
         original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let image = images.with_image(&path, None, Ok).await?;
     let expected = ExpectedImage::try_from((image.checksum(), i64::try_from(size)?))?;
     let original_for_factory = original.clone();
+    let owner = Arc::clone(&images);
     let (factory, provider) = images
         .with_image(&path, Some(expected), move |image| {
             let provider = HostBudgetProvider::new(&original_for_factory)
                 .map_err(|error| NativeImageError::Resource(error.kind()))?;
-            let factory = NativeFactory::create(
-                image,
+            let mut factory = None;
+            owner.initialize(
+                &image,
                 PluginKind::Southward,
                 SourceType::BuiltIn,
-                &provider,
-                NonZeroU32::MIN,
-                false,
-            )
-            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                1,
+                |grant, _| {
+                    let callbacks = grant.log_callbacks()?;
+                    // SAFETY: This fixture retains the original verified image and a static sink.
+                    unsafe { native_logging::install_counting_sink(callbacks.set_log_sink) }
+                        .map_err(|status| {
+                            NativeImageError::Initialization(format!(
+                                "test log sink rejected by original image: {status}"
+                            ))
+                        })?;
+                    factory = Some(
+                        NativeFactory::create(grant, &provider, false)
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?,
+                    );
+                    Ok(())
+                },
+            )?;
+            let factory = factory.ok_or_else(|| {
+                NativeImageError::Owner("fixture reused an already issued factory".into())
+            })?;
             Ok((factory, provider))
         })
         .await?;
@@ -236,7 +264,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer(
         converted.push(outcome.object.ok_or("missing actual converted model")?);
     }
     let [channel, device, point] = converted.try_into().map_err(|_| "missing model trio")?;
-    let topology = |device| -> std::io::Result<SouthwardTopology> {
+    let topology = |device| -> StdResult<SouthwardTopology> {
         let points = Buffer::try_new(original, 1, |_| point.clone())?;
         let mut devices = Buffer::try_with_capacity(original, 1)?;
         devices.try_push_with(|| SouthwardDeviceObjects { device, points })?;
@@ -360,7 +388,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer(
     }?;
     let started = timeout(Duration::from_secs(8), start.outcome()).await?;
     drop(start);
-    let observed: Result<TcpStream, Box<dyn std::error::Error>> = async {
+    let observed: Result<TcpStream, Box<dyn StdError>> = async {
         if started.status != NG_STATUS_OK {
             return Err(format!("actual Modbus start failed: {started:?}").into());
         }
@@ -371,7 +399,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer(
                 .get_channel(1)
                 .is_some_and(|channel| channel.state.phase.is_connected())
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
@@ -421,9 +449,11 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer(
     drop(writable);
     drop(action);
     drop(instance);
-    timeout(Duration::from_secs(3), async {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    images.retire_log_producers(deadline.into()).await?;
+    time::timeout_at(deadline.into(), async {
         while !provider.drained() || !services.pending_ingress.drained() {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -442,7 +472,7 @@ async fn verify_control_binding(
     device: &NativeObject,
     [read_only, writable, action]: [&NativeObject; 3],
     peer: &mut TcpStream,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     // Observe the caller's receiving credits without the live transport's concurrent charges.
     let budget = ByteBudget::try_new(64 * 1024)?;
     let receiving = DataLease::from(ByteLease::new(budget.clone()));
@@ -543,7 +573,7 @@ async fn verify_collection(
     instance: &Shared<NativeObject>,
     devices: &[SouthwardDeviceObjects],
     peer: &mut TcpStream,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let pending = fixture.manager.runtime.pending_ingress.sdk();
     let point = fixture
         .manager
@@ -568,32 +598,20 @@ async fn verify_collection(
         pending.clone(),
     )?;
     drop(point);
-    #[cfg(feature = "phase01-observation")]
-    let mut rejected_callback = ng_gateway_native::operation::CollectionPrepareCall::default();
+    let mut rejected_callback = CollectionPrepareCall::default();
     assert!(matches!(
-        NativeCollectionPlan::prepare(
-            instance.clone(),
-            1,
-            devices,
-            wrong,
-            #[cfg(feature = "phase01-observation")]
-            &mut rejected_callback,
-        ),
+        NativeCollectionPlan::prepare(instance.clone(), 1, devices, wrong, &mut rejected_callback,),
         Err(FactoryError::Status(NG_STATUS_CONFIGURATION))
     ));
-    #[cfg(feature = "phase01-observation")]
     assert!(rejected_callback.entered);
-    #[cfg(feature = "phase01-observation")]
-    let mut accepted_callback = ng_gateway_native::operation::CollectionPrepareCall::default();
+    let mut accepted_callback = CollectionPrepareCall::default();
     let plan = NativeCollectionPlan::prepare(
         instance.clone(),
         1,
         devices,
         Arc::clone(&expected),
-        #[cfg(feature = "phase01-observation")]
         &mut accepted_callback,
     )?;
-    #[cfg(feature = "phase01-observation")]
     assert!(accepted_callback.entered);
     let expiry = Duration::from_secs(6);
     let expired = fixture.ingress.begin_collection(
@@ -695,7 +713,7 @@ async fn verify_collection(
     Ok(())
 }
 
-async fn read_register_request(peer: &mut TcpStream) -> Result<u16, Box<dyn std::error::Error>> {
+async fn read_register_request(peer: &mut TcpStream) -> Result<u16, Box<dyn StdError>> {
     let mut packet = [0_u8; 12];
     timeout(Duration::from_secs(4), peer.read_exact(&mut packet)).await??;
     assert_eq!(&packet[2..], &[0, 0, 0, 6, 1, 3, 0, 125, 0, 1]);
@@ -706,7 +724,7 @@ async fn reply_register(
     peer: &mut TcpStream,
     transaction: u16,
     register: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let [high, low] = transaction.to_be_bytes();
     let [register_high, register_low] = register.to_be_bytes();
     peer.write_all(&[high, low, 0, 0, 0, 5, 1, 3, 2, register_high, register_low])
@@ -714,10 +732,7 @@ async fn reply_register(
     Ok(())
 }
 
-fn assert_register(
-    fixture: &Fixture,
-    freshness: Freshness,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn assert_register(fixture: &Fixture, freshness: Freshness) -> Result<(), Box<dyn StdError>> {
     let snapshot = fixture
         .manager
         .get_device_snapshot(10)
@@ -735,9 +750,9 @@ fn assert_register(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the separately built Modbus image"]
 async fn actual_core_southward_collector_owns_native_channel_and_transported_value(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let path = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
+        env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
     );
     let size = path.metadata()?.len();
     let original = ByteBudget::try_new(256 * 1024 * 1024)?;
@@ -750,7 +765,8 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
             max_concurrent_loads: 1,
         },
         &original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let probe = images.probe_driver(&path, SourceType::BuiltIn).await?;
     let identity = DriverArtifactIdentity {
@@ -764,7 +780,12 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
         size: probe.size,
     };
     let drivers = Arc::new(DashMap::new());
-    let loader = SouthwardLoader::new(Arc::clone(&drivers), images, host.clone());
+    let loader = SouthwardLoader::new(
+        Arc::clone(&drivers),
+        images,
+        host.clone(),
+        LogControlRuntime::new(LoggingControl::default().into()),
+    );
     assert_eq!(
         loader
             .load_driver_library(&path, 1, SourceType::BuiltIn, &identity)
@@ -777,9 +798,9 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
         drivers,
         Arc::clone(&metrics),
         Arc::new(Southward::default()),
-        Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        Arc::new(ng_gateway_sdk::engineering::Unavailable),
-        original,
+        Arc::new(revocation::Unavailable),
+        Arc::new(engineering::Unavailable),
+        original.into(),
         host.clone(),
     )?);
 
@@ -806,7 +827,7 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
     assert_eq!(manager.install_channel_activations(validated), [1]);
     assert!(manager
         .get_channel(1)
-        .is_some_and(|channel| matches!(&channel.driver, RuntimeDriver::Native(_))));
+        .is_some_and(|channel| matches!(channel.driver.backend(), ComponentBackend::Native(_))));
     assert!(timeout(Duration::from_millis(40), listener.accept())
         .await
         .is_err());
@@ -819,7 +840,7 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
         CancellationToken::new(),
         host,
     );
-    let received: Result<u16, Box<dyn std::error::Error>> = async {
+    let received: Result<u16, Box<dyn StdError>> = async {
         collector.start().await?;
         let transaction =
             timeout(Duration::from_secs(5), read_register_request(&mut peer)).await??;
@@ -831,29 +852,32 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
                         return point.sample.clone();
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
         assert_eq!(sample.value, Some(NGValue::UInt16(0x5AC3)));
         assert_eq!(sample.freshness, Freshness::Current);
+        let channel = manager
+            .get_channel_snapshot(1)
+            .ok_or("missing native channel")?;
+        assert_eq!(channel.driver_name, probe.name);
         Ok(transaction)
     }
     .await;
     collector.stop().await?;
     manager
-        .shutdown(tokio::time::Instant::now() + Duration::from_secs(6))
+        .shutdown(TimeInstant::now() + Duration::from_secs(6))
         .await?;
     timeout(Duration::from_secs(3), async {
         while peer.read(&mut [0_u8; 32]).await? != 0 {}
-        Ok::<_, std::io::Error>(())
+        Ok::<_, IoError>(())
     })
     .await??;
     assert!(manager.get_channel(1).is_none());
     let transaction = received?;
-    #[cfg(feature = "phase01-observation")]
-    if let Some(path) = std::env::var_os("NG_GATEWAY_P01_COLLECTION_IMAGE_TSV") {
-        let trace = std::fs::read_to_string(path)?;
+    if let Some(path) = env::var_os("NG_GATEWAY_P01_COLLECTION_IMAGE_TSV") {
+        let trace = fs::read_to_string(path)?;
         let mut rows = trace.lines();
         assert_eq!(rows.next(), Some("ng-gateway.p01.collection-image.v1"));
         assert_eq!(rows.next(), Some("ordinal\tallocations\tallocated_bytes"));

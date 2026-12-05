@@ -1,7 +1,10 @@
 use crate::{config::OpcuaServerPluginConfig, node_cache::NodeCache};
 use chrono::{DateTime as ChronoDateTime, Utc};
 use ng_gateway_error::control::WritePointErrorKind;
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::{
+    control::state::ControlOperationState,
+    value::{binary::BinaryValue, data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     admission::DataLease,
     allocation::{BackingOwner, Shared},
@@ -14,11 +17,15 @@ use ng_gateway_sdk::{
         NorthwardData, NorthwardEvent,
     },
 };
+use oneshot::Sender;
 use opcua_types::{NodeId, StatusCode, Variant};
+use serde_json::Value;
 use std::{
     collections::HashMap,
-    fmt, io,
-    sync::{Arc, Mutex},
+    error::Error as StdError,
+    fmt::{Arguments, Debug, Display, Formatter, Result as FmtResult},
+    io::ErrorKind as StdErrorKind,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -46,7 +53,7 @@ impl From<NorthwardError> for WriteDispatchFailure {
             NorthwardError::NotConnected => StatusCode::BadNotConnected,
             NorthwardError::Timeout { .. } => StatusCode::BadTimeout,
             NorthwardError::ResourceExhausted { .. } => StatusCode::BadResourceUnavailable,
-            NorthwardError::MemoryAdmission { kind } if *kind == io::ErrorKind::OutOfMemory => {
+            NorthwardError::MemoryAdmission { kind } if *kind == StdErrorKind::OutOfMemory => {
                 StatusCode::BadResourceUnavailable
             }
             NorthwardError::ValidationFailed { .. } => StatusCode::BadInvalidArgument,
@@ -64,18 +71,18 @@ impl AsRef<NorthwardError> for WriteDispatchFailure {
         &self.cause
     }
 }
-impl fmt::Debug for WriteDispatchFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.cause, formatter)
+impl Debug for WriteDispatchFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        Debug::fmt(&self.cause, formatter)
     }
 }
-impl fmt::Display for WriteDispatchFailure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.cause, formatter)
+impl Display for WriteDispatchFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(&self.cause, formatter)
     }
 }
-impl std::error::Error for WriteDispatchFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl StdError for WriteDispatchFailure {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
         Some(&self.cause)
     }
 }
@@ -84,7 +91,7 @@ impl WriteDispatchFailure {
     fn formatted(
         receiving: &Shared<DataLease>,
         status: StatusCode,
-        arguments: fmt::Arguments<'_>,
+        arguments: Arguments<'_>,
         make: impl FnOnce(String) -> NorthwardError,
     ) -> Self {
         let (cause, status) = match receiving.format(arguments) {
@@ -183,7 +190,7 @@ struct PendingWrite {
     point_id: i32,
     device_id: i32,
     value_bytes: usize,
-    reply: oneshot::Sender<DeliveryPayload>,
+    reply: Sender<DeliveryPayload>,
 }
 
 #[derive(Default)]
@@ -378,32 +385,26 @@ impl WriteDispatcher {
         };
         let NorthwardData::WritePointResponse(response) = response.as_ref() else {
             return Err(NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::InvalidInput,
+                kind: StdErrorKind::InvalidInput,
             }
             .into());
         };
         let receiving = response
             .receiving()
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::InvalidInput,
+                kind: StdErrorKind::InvalidInput,
             })?;
         match &response.result {
             WritePointResult::Operation { receipt } => match receipt.state {
-                ng_gateway_models::control::state::ControlOperationState::ServiceAccepted => {
+                ControlOperationState::ServiceAccepted => {
                     Ok(StatusCode::GoodCompletesAsynchronously)
                 }
-                ng_gateway_models::control::state::ControlOperationState::ProtocolSucceeded => {
-                    Ok(StatusCode::Good)
-                }
+                ControlOperationState::ProtocolSucceeded => Ok(StatusCode::Good),
                 state => Err(WriteDispatchFailure::formatted(
                     receiving,
                     match state {
-                        ng_gateway_models::control::state::ControlOperationState::Expired => {
-                            StatusCode::BadTimeout
-                        }
-                        ng_gateway_models::control::state::ControlOperationState::Indeterminate => {
-                            StatusCode::BadCommunicationError
-                        }
+                        ControlOperationState::Expired => StatusCode::BadTimeout,
+                        ControlOperationState::Indeterminate => StatusCode::BadCommunicationError,
                         _ => StatusCode::BadInternalError,
                     },
                     format_args!(
@@ -448,13 +449,13 @@ impl WriteDispatcher {
     pub fn on_write_point_response(&self, data: DeliveryPayload) -> NorthwardResult<()> {
         let NorthwardData::WritePointResponse(response) = data.as_ref() else {
             return Err(NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::InvalidInput,
+                kind: StdErrorKind::InvalidInput,
             });
         };
         let receiving = response
             .receiving()
             .ok_or(NorthwardError::MemoryAdmission {
-                kind: io::ErrorKind::InvalidInput,
+                kind: StdErrorKind::InvalidInput,
             })?;
         let received_error = |message: &str| match receiving.format(format_args!("{message}")) {
             Ok(message) => {
@@ -489,7 +490,7 @@ impl WriteDispatcher {
     }
 }
 
-fn owner_error<T>(_: std::sync::PoisonError<T>) -> NorthwardError {
+fn owner_error<T>(_: PoisonError<T>) -> NorthwardError {
     NorthwardError::GatewayError {
         reason: "OPC UA pending write owner is poisoned".into(),
     }
@@ -545,11 +546,10 @@ fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, WriteDispa
             _ => return Err(type_mismatch()),
         },
         DataType::Int128 => match v {
-            Variant::String(x) => NGValue::try_from_json_scalar(
-                DataType::Int128,
-                &serde_json::Value::String(x.to_string()),
-            )
-            .ok_or_else(type_mismatch)?,
+            Variant::String(x) => {
+                NGValue::try_from_json_scalar(DataType::Int128, &Value::String(x.to_string()))
+                    .ok_or_else(type_mismatch)?
+            }
             _ => return Err(type_mismatch()),
         },
         DataType::UInt64 => match v {
@@ -571,9 +571,7 @@ fn variant_to_value(meta: &PointMeta, v: &Variant) -> Result<NGValue, WriteDispa
             _ => return Err(type_mismatch()),
         },
         DataType::Binary => match v {
-            Variant::ByteString(bs) => NGValue::Binary(
-                ng_gateway_models::value::binary::BinaryValue::from(bs.as_ref()),
-            ),
+            Variant::ByteString(bs) => NGValue::Binary(BinaryValue::from(bs.as_ref())),
             _ => return Err(type_mismatch()),
         },
         DataType::Timestamp => match v {

@@ -1,10 +1,12 @@
 //! Pure snapshot/ownership cases only; no resolution, Session, registration or control workflow.
 use super::*;
+use json_copy::Source;
 use ng_gateway_domain::{
     domain::driver::DriverArtifactIdentity,
     enums::common::{OsArch, OsType},
 };
 use ng_gateway_models::value::{binary::BinaryValue, data_type::DataType};
+use ng_gateway_sdk::sdk;
 use std::error::Error;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -14,8 +16,8 @@ fn artifact() -> DriverArtifactIdentity {
         checksum: "ab".repeat(32),
         driver_type: "metadata".into(),
         version: "fixture".into(),
-        boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
-        sdk_version: ng_gateway_sdk::sdk::SDK_VERSION.into(),
+        boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
+        sdk_version: sdk::SDK_VERSION.into(),
         os_type: OsType::Mac,
         os_arch: OsArch::Arm64,
         size: 1,
@@ -141,7 +143,7 @@ fn metadata_edits_keep_original_large_backing_and_exact_fields_then_transfer_onc
     expected["channelName"] = Value::String("channel".into());
     expected["channelId"] = Value::from(7);
     let snapshot = snapshot.enrich(
-        json_copy::Source::ResolutionMetadata {
+        Source::ResolutionMetadata {
             artifact: &artifact,
             config_epoch: u64::MAX,
             session_epoch: 0,

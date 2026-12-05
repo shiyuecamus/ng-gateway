@@ -5,10 +5,12 @@ use super::integer_enum::{
     AccessMode as StoredAccessMode, DataPointType as StoredDataPointType,
     DataType as StoredDataType,
 };
+use crate::persistence::device::Entity as DeviceEntity;
 use ng_gateway_domain::{
     domain::point::NewPoint,
-    enums::common::{AccessMode, DataPointType, DataType},
+    enums::common::{AccessMode, DataPointType},
 };
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{southward::model::PointModel, transform::Transform};
 use sea_orm::{
     entity::prelude::{
@@ -18,6 +20,7 @@ use sea_orm::{
     IntoActiveValue,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "point")]
@@ -51,7 +54,7 @@ pub struct Model {
     /// Whether to negate after affine mapping.
     pub transform_negate: bool,
     /// Driver configuration
-    pub driver_config: serde_json::Value,
+    pub driver_config: Value,
 }
 
 impl From<Model> for PointModel {
@@ -62,15 +65,13 @@ impl From<Model> for PointModel {
             name: value.name,
             key: value.key,
             r#type: DataPointType::from(value.r#type).into(),
-            data_type: DataType::from(value.data_type).into(),
+            data_type: DataType::from(value.data_type),
             access_mode: AccessMode::from(value.access_mode).into(),
             unit: value.unit,
             min_value: value.min_value,
             max_value: value.max_value,
             transform: Transform {
-                transform_data_type: value
-                    .transform_data_type
-                    .map(|kind| DataType::from(kind).into()),
+                transform_data_type: value.transform_data_type.map(DataType::from),
                 transform_scale: value.transform_scale,
                 transform_offset: value.transform_offset,
                 transform_negate: value.transform_negate,
@@ -90,7 +91,7 @@ pub enum Relation {
     Device,
 }
 
-impl Related<super::device::Entity> for Entity {
+impl Related<DeviceEntity> for Entity {
     fn to() -> RelationDef {
         Relation::Device.def()
     }

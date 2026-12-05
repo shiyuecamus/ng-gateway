@@ -9,7 +9,7 @@ use nix::{
 };
 use std::{
     future::{poll_fn, Future},
-    io,
+    io::ErrorKind as StdErrorKind,
     num::NonZeroI32,
     os::unix::process::ExitStatusExt,
     path::Path,
@@ -17,7 +17,7 @@ use std::{
     task::Poll,
     time::Instant,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{io::AsyncReadExt, process::Command, time};
 
 /// Identity text is either completely received or rejected; no truncated identity is accepted.
 pub(super) const IDENTITY_BYTES: usize = 4096;
@@ -42,7 +42,7 @@ pub(super) async fn limited<T>(
             Some(Err(error)) => Poll::Ready(ProbeFault::new(ProbeReason::Interrupted(error.kind()), error.raw_os_error())),
             _ => Poll::Pending,
         }) => Err(fault),
-        () = tokio::time::sleep_until(deadline.into()) => Err(ProbeFault::new(ProbeReason::Deadline, None)),
+        () = time::sleep_until(deadline.into()) => Err(ProbeFault::new(ProbeReason::Deadline, None)),
         value = work => value,
     }
 }
@@ -127,7 +127,7 @@ pub(super) async fn run(
                 }
             }
             if let Err(error) = child.start_kill() {
-                if error.kind() != io::ErrorKind::InvalidInput {
+                if error.kind() != StdErrorKind::InvalidInput {
                     fault.kill_error = fault
                         .kill_error
                         .or_else(|| NonZeroI32::new(error.raw_os_error().unwrap_or(-1)));

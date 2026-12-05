@@ -1,11 +1,24 @@
+use acse::{
+    Apdu, AssociateRequest, AssociateResponse, AssociateResult, Diagnostic, EntityName, Limits,
+    Release,
+};
+use association::{
+    Association, ConnectResult, Input, Limits as AssociationLimits, Outgoing,
+    Role as AssociationRole, State as AssociationState,
+};
+use context::{Limits as ContextLimits, Presentation, Role, State};
 use ng_proto_iec61850::{
     acse::{codec as acse, machine as association},
     asn1::{DecodeBudget, EmbeddedValue, Limits as BudgetLimits, ObjectIdentifier},
-    ber::{Class, EncodeLimits, LengthForm, Tag, Writer},
+    ber::{Class, EncodeLimits, LengthForm, Limits as BerLimits, Tag, Writer},
     error::ProtocolError,
     presentation::{codec as presentation, machine as context},
 };
-use std::borrow::Cow;
+use presentation::{
+    ConnectAccept, ConnectRequest, Context, ContextResult, Limits as PresentationLimits, Pdv, Ppdu,
+    Service, UserData,
+};
+use std::{borrow::Cow, str as std_str};
 
 fn vector(name: &str) -> Vec<u8> {
     let encoded = include_str!("fixtures/association_vectors.txt")
@@ -18,7 +31,7 @@ fn vector(name: &str) -> Vec<u8> {
         .0
         .iter()
         .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair).expect("hex is ASCII"), 16)
+            u8::from_str_radix(std_str::from_utf8(pair).expect("hex is ASCII"), 16)
                 .expect("fixture is hexadecimal")
         })
         .collect()
@@ -29,28 +42,28 @@ fn budget() -> Result<DecodeBudget, ProtocolError> {
 fn app() -> Result<ObjectIdentifier<'static>, ProtocolError> {
     ObjectIdentifier::new(&[0x2a, 0x03])
 }
-fn request() -> Result<acse::AssociateRequest<'static>, ProtocolError> {
-    Ok(acse::AssociateRequest {
+fn request() -> Result<AssociateRequest<'static>, ProtocolError> {
+    Ok(AssociateRequest {
         version_one: true,
         application_context: app()?,
-        called: acse::EntityName::default(),
-        calling: acse::EntityName::default(),
+        called: EntityName::default(),
+        calling: EntityName::default(),
         implementation_information: None,
         information: Vec::new(),
     })
 }
-fn response() -> Result<acse::AssociateResponse<'static>, ProtocolError> {
-    Ok(acse::AssociateResponse {
+fn response() -> Result<AssociateResponse<'static>, ProtocolError> {
+    Ok(AssociateResponse {
         application_context: app()?,
-        result: acse::AssociateResult::Accepted,
-        diagnostic: acse::Diagnostic::User(0),
-        responding: acse::EntityName::default(),
+        result: AssociateResult::Accepted,
+        diagnostic: Diagnostic::User(0),
+        responding: EntityName::default(),
         implementation_information: None,
         information: Vec::new(),
     })
 }
-fn release() -> acse::Release<'static> {
-    acse::Release {
+fn release() -> Release<'static> {
+    Release {
         reason: Some(1),
         information: Vec::new(),
     }
@@ -69,11 +82,11 @@ fn independent_acse_vectors_and_constructed_indefinite_values_round_trip(
         "abrt",
     ] {
         let bytes = vector(name);
-        let decoded = acse::decode(&bytes, acse::Limits::default(), &mut budget()?)?;
+        let decoded = acse::decode(&bytes, Limits::default(), &mut budget()?)?;
         assert_eq!(
             acse::encode(
                 &decoded,
-                acse::Limits::default(),
+                Limits::default(),
                 EncodeLimits::default(),
                 &mut budget()?
             )?
@@ -82,11 +95,11 @@ fn independent_acse_vectors_and_constructed_indefinite_values_round_trip(
         );
     }
     let indefinite = vector("aarq_outer_indefinite");
-    let decoded = acse::decode(&indefinite, acse::Limits::default(), &mut budget()?)?;
+    let decoded = acse::decode(&indefinite, Limits::default(), &mut budget()?)?;
     assert_eq!(
         acse::encode(
             &decoded,
-            acse::Limits::default(),
+            Limits::default(),
             EncodeLimits::default(),
             &mut budget()?
         )?
@@ -96,7 +109,7 @@ fn independent_acse_vectors_and_constructed_indefinite_values_round_trip(
     assert!(matches!(
         acse::decode(
             &vector("pyasn1_061_invalid_aarq_indefinite"),
-            acse::Limits::default(),
+            Limits::default(),
             &mut budget()?
         ),
         Err(ProtocolError::TrailingData { .. })
@@ -110,14 +123,14 @@ fn acse_extensions_are_ignored_only_in_aarq_and_required_security_is_not_ignored
     aarq.extend([0x8e, 1, 0]);
     aarq[1] += 3;
     assert!(matches!(
-        acse::decode(&aarq, acse::Limits::default(), &mut budget()?)?,
-        acse::Apdu::AssociateRequest(_)
+        acse::decode(&aarq, Limits::default(), &mut budget()?)?,
+        Apdu::AssociateRequest(_)
     ));
     let mut aare = vector("aare");
     aare.extend([0x8e, 1, 0]);
     aare[1] += 3;
     assert!(matches!(
-        acse::decode(&aare, acse::Limits::default(), &mut budget()?),
+        acse::decode(&aare, Limits::default(), &mut budget()?),
         Err(ProtocolError::InvalidSchema {
             layer: "ACSE",
             reason: "unknown AARE field"
@@ -127,7 +140,7 @@ fn acse_extensions_are_ignored_only_in_aarq_and_required_security_is_not_ignored
     authenticated.extend([0x8a, 2, 7, 0x80]);
     authenticated[1] += 4;
     assert!(matches!(
-        acse::decode(&authenticated, acse::Limits::default(), &mut budget()?),
+        acse::decode(&authenticated, Limits::default(), &mut budget()?),
         Err(ProtocolError::UnsupportedAssociation {
             feature: "authentication functional unit",
             ..
@@ -135,14 +148,14 @@ fn acse_extensions_are_ignored_only_in_aarq_and_required_security_is_not_ignored
     ));
     let duplicate = [0x60, 12, 0xa1, 4, 6, 2, 0x2a, 3, 0xa1, 4, 6, 2, 0x2a, 3];
     assert!(matches!(
-        acse::decode(&duplicate, acse::Limits::default(), &mut budget()?),
+        acse::decode(&duplicate, Limits::default(), &mut budget()?),
         Err(ProtocolError::InvalidValue(
             "duplicate or out-of-order SEQUENCE field"
         ))
     ));
     let primitive_explicit = [0x60, 6, 0x81, 4, 6, 2, 0x2a, 3];
     assert!(matches!(
-        acse::decode(&primitive_explicit, acse::Limits::default(), &mut budget()?),
+        acse::decode(&primitive_explicit, Limits::default(), &mut budget()?),
         Err(ProtocolError::InvalidValue(
             "explicit field must contain exactly one value"
         ))
@@ -186,8 +199,7 @@ fn external_constructed_strings_normalize_with_cumulative_allocation_limits(
         },
     )?;
     let bytes = writer.finish()?;
-    let acse::Apdu::AssociateRequest(decoded) =
-        acse::decode(&bytes, acse::Limits::default(), &mut budget()?)?
+    let Apdu::AssociateRequest(decoded) = acse::decode(&bytes, Limits::default(), &mut budget()?)?
     else {
         panic!("expected AARQ");
     };
@@ -199,7 +211,7 @@ fn external_constructed_strings_normalize_with_cumulative_allocation_limits(
         ..BudgetLimits::default()
     })?;
     assert!(matches!(
-        acse::decode(&bytes, acse::Limits::default(), &mut restricted),
+        acse::decode(&bytes, Limits::default(), &mut restricted),
         Err(ProtocolError::LimitExceeded {
             resource: "ASN.1 schema allocation",
             limit: 0
@@ -211,26 +223,23 @@ fn external_constructed_strings_normalize_with_cumulative_allocation_limits(
 fn presentation_vectors_preserve_set_sequence_mapping_and_embedded_acse(
 ) -> Result<(), ProtocolError> {
     for (name, service) in [
-        ("cp", presentation::Service::ConnectRequest),
-        ("cpa", presentation::Service::ConnectAccepted),
-        ("cpr_provider", presentation::Service::ConnectRejected),
-        (
-            "fully_encoded",
-            presentation::Service::Data { simple: false },
-        ),
+        ("cp", Service::ConnectRequest),
+        ("cpa", Service::ConnectAccepted),
+        ("cpr_provider", Service::ConnectRejected),
+        ("fully_encoded", Service::Data { simple: false }),
     ] {
         let bytes = vector(name);
         let decoded = presentation::decode(
             &bytes,
             service,
-            presentation::Limits::default(),
+            PresentationLimits::default(),
             &mut budget()?,
         )?;
         assert_eq!(
             presentation::encode(
                 &decoded,
                 service,
-                presentation::Limits::default(),
+                PresentationLimits::default(),
                 EncodeLimits::default(),
                 &mut budget()?
             )?
@@ -240,16 +249,16 @@ fn presentation_vectors_preserve_set_sequence_mapping_and_embedded_acse(
     }
     let bytes = vector("cp_indefinite");
     let mut shared = budget()?;
-    let presentation::Ppdu::ConnectRequest(mut cp) = presentation::decode(
+    let Ppdu::ConnectRequest(mut cp) = presentation::decode(
         &bytes,
-        presentation::Service::ConnectRequest,
-        presentation::Limits::default(),
+        Service::ConnectRequest,
+        PresentationLimits::default(),
         &mut shared,
     )?
     else {
         panic!("CP");
     };
-    let Some(presentation::UserData::Fully(mut values)) = cp.user_data.take() else {
+    let Some(UserData::Fully(mut values)) = cp.user_data.take() else {
         panic!("full CP data");
     };
     let EmbeddedValue::SingleAsn1(apdu) = values.remove(0).value else {
@@ -257,8 +266,8 @@ fn presentation_vectors_preserve_set_sequence_mapping_and_embedded_acse(
     };
     let before = shared.ber_usage();
     assert!(matches!(
-        acse::decode_element(apdu, acse::Limits::default(), &mut shared)?,
-        acse::Apdu::AssociateRequest(_)
+        acse::decode_element(apdu, Limits::default(), &mut shared)?,
+        Apdu::AssociateRequest(_)
     ));
     assert_eq!(
         shared.ber_usage(),
@@ -269,8 +278,8 @@ fn presentation_vectors_preserve_set_sequence_mapping_and_embedded_acse(
     assert!(matches!(
         presentation::decode(
             &invalid,
-            presentation::Service::ConnectAccepted,
-            presentation::Limits::default(),
+            Service::ConnectAccepted,
+            PresentationLimits::default(),
             &mut budget()?
         ),
         Err(ProtocolError::InvalidValue("unexpected ASN.1 tag"))
@@ -282,31 +291,29 @@ fn presentation_result_count_transfer_and_context_references_are_not_guessed(
 ) -> Result<(), ProtocolError> {
     let bytes = vector("cp");
     let cpa_bytes = vector("cpa");
-    let presentation::Ppdu::ConnectRequest(cp) = presentation::decode(
+    let Ppdu::ConnectRequest(cp) = presentation::decode(
         &bytes,
-        presentation::Service::ConnectRequest,
-        presentation::Limits::default(),
+        Service::ConnectRequest,
+        PresentationLimits::default(),
         &mut budget()?,
     )?
     else {
         panic!("CP");
     };
     for wrong_syntax in [false, true] {
-        let mut machine =
-            context::Presentation::new(context::Role::Initiator, context::Limits::default(), 0)?;
+        let mut machine = Presentation::new(Role::Initiator, ContextLimits::default(), 0)?;
         machine.propose(&cp, false, 0)?;
-        let presentation::Ppdu::ConnectAccept(mut cpa) = presentation::decode(
+        let Ppdu::ConnectAccept(mut cpa) = presentation::decode(
             &cpa_bytes,
-            presentation::Service::ConnectAccepted,
-            presentation::Limits::default(),
+            Service::ConnectAccepted,
+            PresentationLimits::default(),
             &mut budget()?,
         )?
         else {
             panic!("CPA");
         };
         if wrong_syntax {
-            cpa.results[0] =
-                presentation::ContextResult::Accepted(ObjectIdentifier::new(&[0x2a, 4])?);
+            cpa.results[0] = ContextResult::Accepted(ObjectIdentifier::new(&[0x2a, 4])?);
         } else {
             cpa.results.pop();
         }
@@ -317,15 +324,14 @@ fn presentation_result_count_transfer_and_context_references_are_not_guessed(
                 ..
             })
         ));
-        assert_eq!(machine.state(), context::State::Closed);
+        assert_eq!(machine.state(), State::Closed);
     }
-    let mut machine =
-        context::Presentation::new(context::Role::Initiator, context::Limits::default(), 0)?;
+    let mut machine = Presentation::new(Role::Initiator, ContextLimits::default(), 0)?;
     machine.propose(&cp, false, 0)?;
-    let presentation::Ppdu::ConnectAccept(cpa) = presentation::decode(
+    let Ppdu::ConnectAccept(cpa) = presentation::decode(
         &cpa_bytes,
-        presentation::Service::ConnectAccepted,
-        presentation::Limits::default(),
+        Service::ConnectAccepted,
+        PresentationLimits::default(),
         &mut budget()?,
     )?
     else {
@@ -340,7 +346,7 @@ fn presentation_result_count_transfer_and_context_references_are_not_guessed(
             .collect::<Vec<_>>(),
         [1, 3]
     );
-    let unknown = presentation::UserData::Fully(vec![presentation::Pdv {
+    let unknown = UserData::Fully(vec![Pdv {
         context_id: 7,
         transfer_syntax: None,
         value: EmbeddedValue::Octets(Cow::Borrowed(b"unknown")),
@@ -353,7 +359,7 @@ fn presentation_result_count_transfer_and_context_references_are_not_guessed(
         })
     ));
     assert!(matches!(
-        machine.validate_user_data(&presentation::UserData::Simple(Cow::Borrowed(b"raw")), 2),
+        machine.validate_user_data(&UserData::Simple(Cow::Borrowed(b"raw")), 2),
         Err(ProtocolError::InvalidSchema {
             reason: "simple encoding without exactly one kernel context",
             ..
@@ -361,24 +367,24 @@ fn presentation_result_count_transfer_and_context_references_are_not_guessed(
     ));
     Ok(())
 }
-fn establish(role: association::Role) -> Result<association::Association, ProtocolError> {
-    let mut machine = association::Association::new(role, association::Limits::default(), 0)?;
+fn establish(role: AssociationRole) -> Result<Association, ProtocolError> {
+    let mut machine = Association::new(role, AssociationLimits::default(), 0)?;
     let request = request()?;
     let response = response()?;
-    if role == association::Role::Initiator {
-        machine.step(association::Input::Associate(&request), 0)?;
+    if role == AssociationRole::Initiator {
+        machine.step(Input::Associate(&request), 0)?;
         machine.step(
-            association::Input::ConnectConfirmation {
-                result: association::ConnectResult::Accepted,
+            Input::ConnectConfirmation {
+                result: ConnectResult::Accepted,
                 response: Some(&response),
             },
             1,
         )?;
     } else {
-        machine.step(association::Input::ConnectIndication(&request), 0)?;
-        machine.step(association::Input::AssociateResponse(&response), 1)?;
+        machine.step(Input::ConnectIndication(&request), 0)?;
+        machine.step(Input::AssociateResponse(&response), 1)?;
     }
-    assert_eq!(machine.state(), association::State::Associated);
+    assert_eq!(machine.state(), AssociationState::Associated);
     Ok(machine)
 }
 #[test]
@@ -387,57 +393,51 @@ fn acse_acceptance_requires_matching_presentation_result_and_application_context
     let request = request()?;
     let mut response = response()?;
     for mismatched_context in [false, true] {
-        let mut machine = association::Association::new(
-            association::Role::Initiator,
-            association::Limits::default(),
-            0,
-        )?;
-        machine.step(association::Input::Associate(&request), 0)?;
+        let mut machine =
+            Association::new(AssociationRole::Initiator, AssociationLimits::default(), 0)?;
+        machine.step(Input::Associate(&request), 0)?;
         let result = if mismatched_context {
             response.application_context = ObjectIdentifier::new(&[0x2a, 4])?;
-            association::ConnectResult::Accepted
+            ConnectResult::Accepted
         } else {
-            association::ConnectResult::UserRejected
+            ConnectResult::UserRejected
         };
         let outcome = machine.step(
-            association::Input::ConnectConfirmation {
+            Input::ConnectConfirmation {
                 result,
                 response: Some(&response),
             },
             1,
         )?;
-        assert!(matches!(
-            outcome.outgoing,
-            Some(association::Outgoing::ProviderAbort)
-        ));
+        assert!(matches!(outcome.outgoing, Some(Outgoing::ProviderAbort)));
         assert!(matches!(
             outcome.protocol_error,
             Some(ProtocolError::InvalidSchema { layer: "ACSE", .. })
         ));
-        assert_eq!(machine.state(), association::State::Closed);
+        assert_eq!(machine.state(), AssociationState::Closed);
     }
     Ok(())
 }
 #[test]
 fn release_collision_initiator_responds_first_and_reason_is_not_a_result(
 ) -> Result<(), ProtocolError> {
-    let mut initiator = establish(association::Role::Initiator)?;
-    let mut responder = establish(association::Role::Responder)?;
+    let mut initiator = establish(AssociationRole::Initiator)?;
+    let mut responder = establish(AssociationRole::Responder)?;
     let release = release();
     for machine in [&mut initiator, &mut responder] {
-        machine.step(association::Input::Release(&release), 2)?;
-        machine.step(association::Input::ReleaseIndication(&release), 3)?;
+        machine.step(Input::Release(&release), 2)?;
+        machine.step(Input::ReleaseIndication(&release), 3)?;
     }
     assert!(matches!(
-        responder.step(association::Input::AcceptRelease(&release), 4),
+        responder.step(Input::AcceptRelease(&release), 4),
         Err(ProtocolError::InvalidSchema {
             reason: "local primitive not legal in this state",
             ..
         })
     ));
-    initiator.step(association::Input::AcceptRelease(&release), 4)?;
+    initiator.step(Input::AcceptRelease(&release), 4)?;
     responder.step(
-        association::Input::ReleaseConfirmation {
+        Input::ReleaseConfirmation {
             affirmative: true,
             response: &release,
         },
@@ -445,44 +445,38 @@ fn release_collision_initiator_responds_first_and_reason_is_not_a_result(
     )?;
     assert_eq!(
         responder.state(),
-        association::State::CollisionResponderAwaitResponse
+        AssociationState::CollisionResponderAwaitResponse
     );
-    responder.step(association::Input::AcceptRelease(&release), 6)?;
+    responder.step(Input::AcceptRelease(&release), 6)?;
     initiator.step(
-        association::Input::ReleaseConfirmation {
+        Input::ReleaseConfirmation {
             affirmative: true,
             response: &release,
         },
         7,
     )?;
-    assert_eq!(initiator.state(), association::State::Closed);
-    assert_eq!(responder.state(), association::State::Closed);
+    assert_eq!(initiator.state(), AssociationState::Closed);
+    assert_eq!(responder.state(), AssociationState::Closed);
     Ok(())
 }
 #[test]
 fn time_and_cumulative_schema_budgets_are_explicit() -> Result<(), ProtocolError> {
     let request = request()?;
-    let mut machine = association::Association::new(
-        association::Role::Initiator,
-        association::Limits::default(),
-        10,
-    )?;
+    let mut machine =
+        Association::new(AssociationRole::Initiator, AssociationLimits::default(), 10)?;
     assert!(matches!(
-        machine.step(association::Input::Associate(&request), 9),
+        machine.step(Input::Associate(&request), 9),
         Err(ProtocolError::NonMonotonicTime)
     ));
     assert!(matches!(
-        machine.step(association::Input::Associate(&request), u64::MAX),
+        machine.step(Input::Associate(&request), u64::MAX),
         Err(ProtocolError::DeadlineOverflow)
     ));
-    let mut machine = association::Association::new(
-        association::Role::Initiator,
-        association::Limits::default(),
-        0,
-    )?;
-    machine.step(association::Input::Associate(&request), 0)?;
-    let outcome = machine.step(association::Input::Tick, 10000)?;
-    assert_eq!(machine.state(), association::State::Closed);
+    let mut machine =
+        Association::new(AssociationRole::Initiator, AssociationLimits::default(), 0)?;
+    machine.step(Input::Associate(&request), 0)?;
+    let outcome = machine.step(Input::Tick, 10000)?;
+    assert_eq!(machine.state(), AssociationState::Closed);
     assert!(outcome.protocol_error.is_some());
     let bytes = vector("cp");
     let mut restricted = DecodeBudget::new(BudgetLimits {
@@ -492,8 +486,8 @@ fn time_and_cumulative_schema_budgets_are_explicit() -> Result<(), ProtocolError
     assert!(matches!(
         presentation::decode(
             &bytes,
-            presentation::Service::ConnectRequest,
-            presentation::Limits::default(),
+            Service::ConnectRequest,
+            PresentationLimits::default(),
             &mut restricted
         ),
         Err(ProtocolError::LimitExceeded {
@@ -508,8 +502,8 @@ fn time_and_cumulative_schema_budgets_are_explicit() -> Result<(), ProtocolError
     assert!(matches!(
         presentation::decode(
             &bytes,
-            presentation::Service::ConnectRequest,
-            presentation::Limits::default(),
+            Service::ConnectRequest,
+            PresentationLimits::default(),
             &mut restricted
         ),
         Err(ProtocolError::LimitExceeded {
@@ -528,8 +522,7 @@ fn constructed_bit_strings_and_graphic_strings_use_the_standard_segment_tags(
     let aarq = [
         0x60, 14, 0xa0, 0x80, 3, 2, 7, 0x80, 0, 0, 0xa1, 4, 6, 2, 0x2a, 3,
     ];
-    let acse::Apdu::AssociateRequest(request) =
-        acse::decode(&aarq, acse::Limits::default(), &mut budget()?)?
+    let Apdu::AssociateRequest(request) = acse::decode(&aarq, Limits::default(), &mut budget()?)?
     else {
         panic!("AARQ");
     };
@@ -538,7 +531,7 @@ fn constructed_bit_strings_and_graphic_strings_use_the_standard_segment_tags(
         0x60, 17, 0xa0, 0x80, 3, 2, 7, 0x80, 3, 1, 0, 0, 0, 0xa1, 4, 6, 2, 0x2a, 3,
     ];
     assert!(matches!(
-        acse::decode(&invalid_nonfinal, acse::Limits::default(), &mut budget()?),
+        acse::decode(&invalid_nonfinal, Limits::default(), &mut budget()?),
         Err(ProtocolError::InvalidValue(
             "nonfinal BIT STRING segment has unused bits"
         ))
@@ -548,8 +541,8 @@ fn constructed_bit_strings_and_graphic_strings_use_the_standard_segment_tags(
     let graphic = [
         0x60, 16, 0xa1, 4, 6, 2, 0x2a, 3, 0xbd, 0x80, 4, 2, b'o', b'k', 4, 0, 0, 0,
     ];
-    let acse::Apdu::AssociateRequest(request) =
-        acse::decode(&graphic, acse::Limits::default(), &mut budget()?)?
+    let Apdu::AssociateRequest(request) =
+        acse::decode(&graphic, Limits::default(), &mut budget()?)?
     else {
         panic!("AARQ");
     };
@@ -568,11 +561,11 @@ fn presentation_set_order_is_free_but_sequence_order_is_not() -> Result<(), Prot
     assert!(matches!(
         presentation::decode(
             &swapped,
-            presentation::Service::ConnectRequest,
-            presentation::Limits::default(),
+            Service::ConnectRequest,
+            PresentationLimits::default(),
             &mut budget()?
         )?,
-        presentation::Ppdu::ConnectRequest(_)
+        Ppdu::ConnectRequest(_)
     ));
     let mut with_extension = original.clone();
     with_extension.extend([0x9f, 0x20, 1, 0]);
@@ -580,11 +573,11 @@ fn presentation_set_order_is_free_but_sequence_order_is_not() -> Result<(), Prot
     assert!(matches!(
         presentation::decode(
             &with_extension,
-            presentation::Service::ConnectRequest,
-            presentation::Limits::default(),
+            Service::ConnectRequest,
+            PresentationLimits::default(),
             &mut budget()?
         )?,
-        presentation::Ppdu::ConnectRequest(_)
+        Ppdu::ConnectRequest(_)
     ));
     let mut duplicated = original;
     duplicated.extend_from_slice(&[0xa0, 3, 0x80, 1, 1]);
@@ -592,8 +585,8 @@ fn presentation_set_order_is_free_but_sequence_order_is_not() -> Result<(), Prot
     assert!(matches!(
         presentation::decode(
             &duplicated,
-            presentation::Service::ConnectRequest,
-            presentation::Limits::default(),
+            Service::ConnectRequest,
+            PresentationLimits::default(),
             &mut budget()?
         ),
         Err(ProtocolError::InvalidSchema {
@@ -610,7 +603,7 @@ fn truncated_association_vectors_never_produce_a_partial_apdu() -> Result<(), Pr
         for end in 0..bytes.len() {
             assert!(
                 matches!(
-                    acse::decode(&bytes[..end], acse::Limits::default(), &mut budget()?),
+                    acse::decode(&bytes[..end], Limits::default(), &mut budget()?),
                     Err(ProtocolError::Truncated { .. })
                 ),
                 "{name} prefix {end}"
@@ -623,8 +616,8 @@ fn truncated_association_vectors_never_produce_a_partial_apdu() -> Result<(), Pr
             matches!(
                 presentation::decode(
                     &bytes[..end],
-                    presentation::Service::ConnectRequest,
-                    presentation::Limits::default(),
+                    Service::ConnectRequest,
+                    PresentationLimits::default(),
                     &mut budget()?
                 ),
                 Err(ProtocolError::Truncated { .. })
@@ -633,7 +626,7 @@ fn truncated_association_vectors_never_produce_a_partial_apdu() -> Result<(), Pr
         );
     }
     let mut restricted = DecodeBudget::new(BudgetLimits {
-        ber: ng_proto_iec61850::ber::Limits {
+        ber: BerLimits {
             max_input_bytes: bytes.len(),
             ..Default::default()
         },
@@ -641,15 +634,15 @@ fn truncated_association_vectors_never_produce_a_partial_apdu() -> Result<(), Pr
     })?;
     presentation::decode(
         &bytes,
-        presentation::Service::ConnectRequest,
-        presentation::Limits::default(),
+        Service::ConnectRequest,
+        PresentationLimits::default(),
         &mut restricted,
     )?;
     assert!(matches!(
         presentation::decode(
             &bytes,
-            presentation::Service::ConnectRequest,
-            presentation::Limits::default(),
+            Service::ConnectRequest,
+            PresentationLimits::default(),
             &mut restricted
         ),
         Err(ProtocolError::LimitExceeded {
@@ -662,11 +655,11 @@ fn truncated_association_vectors_never_produce_a_partial_apdu() -> Result<(), Pr
 #[test]
 fn single_context_requires_raw_simple_data_and_state_memory_is_bounded() -> Result<(), ProtocolError>
 {
-    let mut cp = presentation::ConnectRequest {
+    let mut cp = ConnectRequest {
         version_one: true,
         calling_selector: None,
         called_selector: None,
-        contexts: vec![presentation::Context {
+        contexts: vec![Context {
             id: 1,
             abstract_syntax: app()?,
             transfer_syntaxes: vec![ObjectIdentifier::new(&[0x51, 1])?],
@@ -674,9 +667,9 @@ fn single_context_requires_raw_simple_data_and_state_memory_is_bounded() -> Resu
         user_session_requirements: None,
         user_data: None,
     };
-    let mut limited = context::Presentation::new(
-        context::Role::Initiator,
-        context::Limits {
+    let mut limited = Presentation::new(
+        Role::Initiator,
+        ContextLimits {
             max_retained_bytes: 1,
             ..Default::default()
         },
@@ -689,26 +682,23 @@ fn single_context_requires_raw_simple_data_and_state_memory_is_bounded() -> Resu
             limit: 1
         })
     ));
-    assert_eq!(limited.state(), context::State::Idle);
-    let mut machine =
-        context::Presentation::new(context::Role::Initiator, context::Limits::default(), 0)?;
+    assert_eq!(limited.state(), State::Idle);
+    let mut machine = Presentation::new(Role::Initiator, ContextLimits::default(), 0)?;
     machine.propose(&cp, false, 0)?;
-    let response = presentation::ConnectAccept {
+    let response = ConnectAccept {
         responding_selector: None,
-        results: vec![presentation::ContextResult::Accepted(
-            ObjectIdentifier::new(&[0x51, 1])?,
-        )],
+        results: vec![ContextResult::Accepted(ObjectIdentifier::new(&[0x51, 1])?)],
         user_session_requirements: None,
-        user_data: Some(presentation::UserData::Simple(Cow::Borrowed(b"raw"))),
+        user_data: Some(UserData::Simple(Cow::Borrowed(b"raw"))),
     };
     machine.accept(&response, true, 1)?;
     assert!(machine.uses_simple_encoding());
-    let raw = presentation::Ppdu::Data(presentation::UserData::Simple(Cow::Borrowed(b"raw")));
+    let raw = Ppdu::Data(UserData::Simple(Cow::Borrowed(b"raw")));
     assert_eq!(
         presentation::encode(
             &raw,
-            presentation::Service::Data { simple: true },
-            presentation::Limits::default(),
+            Service::Data { simple: true },
+            PresentationLimits::default(),
             EncodeLimits::default(),
             &mut budget()?
         )?
@@ -718,13 +708,12 @@ fn single_context_requires_raw_simple_data_and_state_memory_is_bounded() -> Resu
     cp.contexts[0]
         .transfer_syntaxes
         .push(ObjectIdentifier::new(&[0x51, 2])?);
-    cp.user_data = Some(presentation::UserData::Fully(vec![presentation::Pdv {
+    cp.user_data = Some(UserData::Fully(vec![Pdv {
         context_id: 1,
         transfer_syntax: None,
         value: EmbeddedValue::Octets(Cow::Borrowed(b"raw")),
     }]));
-    let mut machine =
-        context::Presentation::new(context::Role::Initiator, context::Limits::default(), 0)?;
+    let mut machine = Presentation::new(Role::Initiator, ContextLimits::default(), 0)?;
     assert!(matches!(
         machine.propose(&cp, false, 0),
         Err(ProtocolError::InvalidSchema {
@@ -740,16 +729,13 @@ fn no_common_acse_version_is_a_provider_rejection_without_user_association_indic
 ) -> Result<(), ProtocolError> {
     let mut request = request()?;
     request.version_one = false;
-    let mut machine = association::Association::new(
-        association::Role::Responder,
-        association::Limits::default(),
-        0,
-    )?;
-    let outcome = machine.step(association::Input::ConnectIndication(&request), 0)?;
+    let mut machine =
+        Association::new(AssociationRole::Responder, AssociationLimits::default(), 0)?;
+    let outcome = machine.step(Input::ConnectIndication(&request), 0)?;
     assert!(
-        matches!(outcome.outgoing, Some(association::Outgoing::RejectNoCommonVersion(context)) if context == &app()?)
+        matches!(outcome.outgoing, Some(Outgoing::RejectNoCommonVersion(context)) if context == &app()?)
     );
     assert!(outcome.indication.is_none());
-    assert_eq!(machine.state(), association::State::Closed);
+    assert_eq!(machine.state(), AssociationState::Closed);
     Ok(())
 }

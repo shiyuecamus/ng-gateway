@@ -1,7 +1,7 @@
 //! Shared flow control: one unacknowledged latest-state batch and no detached writers.
-#[cfg(feature = "phase01-observation")]
-use crate::observation::Monitor;
 use crate::{
+    ingress,
+    observation::Monitor,
     response::error::WebError,
     streams::{
         traffic::{AcknowledgementSlot, StreamTraffic, TrafficPeak, TrafficRefusal},
@@ -13,19 +13,24 @@ use actix_web::{http::header, web, Error as ActixError, HttpRequest, HttpRespons
 use actix_ws::{
     AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, ProtocolError, Session,
 };
+use chrono::Utc;
+use header::HeaderValue;
 use ng_gateway_domain::authentication::{AuthenticationAuthority, Permission};
 use ng_gateway_runtime::{admission::ByteBudget, cancellation::Cancellation};
+use oneshot::Receiver as OneshotReceiver;
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     sync::{oneshot, watch},
-    time::{Interval, MissedTickBehavior},
+    time::{self, Interval, MissedTickBehavior},
 };
+use watch::Receiver;
+use web::{Data, Payload};
 
 pub(super) enum Event {
     Text(String),
@@ -42,18 +47,17 @@ struct AcknowledgementWait {
 
 /// This owner is the only sender for its connection and retains its capacity until exit.
 pub(super) struct Connection {
-    pub state: web::Data<ManagementServices>,
+    pub state: Data<ManagementServices>,
     pub(super) snapshot_budget: ByteBudget,
     endpoint: Endpoint,
     inflight: Option<AcknowledgementWait>,
-    #[cfg(feature = "phase01-observation")]
     observed_monitor: Option<Monitor>,
     admission: StreamAdmission,
     authority: Arc<dyn AuthenticationAuthority>,
-    policy: watch::Receiver<i64>,
+    policy: Receiver<i64>,
     session: Session,
     process: Cancellation,
-    transport_retired: oneshot::Receiver<()>,
+    transport_retired: OneshotReceiver<()>,
     messages: AggregatedMessageStream,
     ticker: Interval,
     expires: Instant,
@@ -70,12 +74,10 @@ enum ControlMessage {
 }
 
 impl Connection {
-    #[cfg(feature = "phase01-observation")]
     pub(super) fn record_subscription(&mut self, label: &str) {
-        self.observed_monitor = Monitor::subscribed(
-            label,
-            self.admission.session.principal.credential_generation,
-        );
+        self.observed_monitor = Monitor::subscribed(label, || {
+            self.admission.session.principal.credential_generation
+        });
     }
 
     pub async fn require(&self, permission: &Permission) -> Result<(), WebError> {
@@ -132,11 +134,9 @@ impl Connection {
             ));
         }
         let sequence = batch.sequence;
-        #[cfg(feature = "phase01-observation")]
-        let count = batch.count;
+        let measured = self.observed_monitor.map(|monitor| (monitor, batch.count));
         let text = batch.finish()?;
-        #[cfg(feature = "phase01-observation")]
-        if let Some(monitor) = self.observed_monitor {
+        if let Some((monitor, count)) = measured {
             monitor.encoded(sequence, count, text.len(), text.capacity());
         }
         self.send_text(text).await?;
@@ -151,7 +151,7 @@ impl Connection {
     pub async fn send(&mut self, message: &impl Serialize) -> Result<(), WebError> {
         let mut buffer = LimitedBuffer::new(self.state.streams.limits.max_ws_frame_bytes);
         serde_json::to_writer(&mut buffer, message).map_err(|error| {
-            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            if error.io_error_kind() == Some(StdErrorKind::FileTooLarge) {
                 self.state
                     .streams
                     .traffic
@@ -182,7 +182,7 @@ impl Connection {
             _ = self.process.cancelled() => Err(WebError::ServiceUnavailable),
             _ = self.state.streams.cancel.cancelled() => Err(WebError::ServiceUnavailable),
             _ = self.admission.session.cancellation.cancelled() => Err(WebError::Unauthorized),
-            result = tokio::time::timeout_at(deadline.into(), self.session.text(text)) => {
+            result = time::timeout_at(deadline.into(), self.session.text(text)) => {
                 result.map_err(|_| {
                     if deadline < self.expires {
                         self.state.streams.traffic.refuse(TrafficRefusal::OutputDeadlines);
@@ -194,7 +194,7 @@ impl Connection {
     }
     pub async fn event(&mut self) -> Result<Event, WebError> {
         loop {
-            if chrono::Utc::now().timestamp() >= self.admission.session.principal.claims.exp {
+            if Utc::now().timestamp() >= self.admission.session.principal.claims.exp {
                 return Err(WebError::Unauthorized);
             }
             let deadline = self
@@ -206,7 +206,7 @@ impl Connection {
                 _ = self.process.cancelled() => return Err(WebError::ServiceUnavailable),
                 _ = self.state.streams.cancel.cancelled() => return Err(WebError::ServiceUnavailable),
                 _ = self.admission.session.cancellation.cancelled() => return Err(WebError::Unauthorized),
-                _ = tokio::time::sleep_until(deadline.into()) => {
+                _ = time::sleep_until(deadline.into()) => {
                     if deadline < self.expires {
                         self.state.streams.traffic.refuse(TrafficRefusal::AckDeadlines);
                     }
@@ -258,7 +258,6 @@ impl Connection {
                                     return Err(frame_error());
                                 }
                                 self.inflight = None;
-                                #[cfg(feature = "phase01-observation")]
                                 if let Some(monitor) = self.observed_monitor {
                                     monitor.acknowledged(parsed);
                                 }
@@ -278,7 +277,7 @@ impl Connection {
                         _ = self.process.cancelled() => return Err(WebError::ServiceUnavailable),
                         _ = self.state.streams.cancel.cancelled() => return Err(WebError::ServiceUnavailable),
                         _ = self.admission.session.cancellation.cancelled() => return Err(WebError::Unauthorized),
-                        result = tokio::time::timeout_at(deadline.into(), self.session.pong(&bytes)) => { result.map_err(|_| WebError::RequestTimeout)?.map_err(|_| WebError::ServiceUnavailable)?; },
+                        result = time::timeout_at(deadline.into(), self.session.pong(&bytes)) => { result.map_err(|_| WebError::RequestTimeout)?.map_err(|_| WebError::ServiceUnavailable)?; },
                     }
                 }
                 AggregatedMessage::Pong(_) => {}
@@ -300,31 +299,28 @@ impl Connection {
         let Some(deadline) = Instant::now().checked_add(self.state.streams.close_timeout) else {
             return;
         };
-        let retired = if tokio::time::timeout_at(deadline.into(), self.session.close(Some(reason)))
+        let retired = if time::timeout_at(deadline.into(), self.session.close(Some(reason)))
             .await
             .is_ok_and(|result| result.is_ok())
         {
             // The transport owner drops its sender after native output retires.
-            tokio::time::timeout_at(deadline.into(), self.transport_retired)
+            time::timeout_at(deadline.into(), self.transport_retired)
                 .await
                 .is_ok()
         } else {
             false
         };
-        #[cfg(feature = "phase01-observation")]
         if let Some(monitor) = self.observed_monitor {
             monitor.closed(failed, retired, self.sequence);
         }
-        #[cfg(not(feature = "phase01-observation"))]
-        let _ = retired;
     }
 }
 
 /// Enforce endpoint authentication before producing the 101 response.
 pub(super) async fn upgrade<F, Fut>(
     request: HttpRequest,
-    body: web::Payload,
-    state: web::Data<ManagementServices>,
+    body: Payload,
+    state: Data<ManagementServices>,
     endpoint: Endpoint,
     run: F,
 ) -> Result<HttpResponse, ActixError>
@@ -342,21 +338,21 @@ where
         .principal
         .claims
         .exp
-        .saturating_sub(chrono::Utc::now().timestamp());
+        .saturating_sub(Utc::now().timestamp());
     let remaining = u64::try_from(remaining)
         .ok()
         .filter(|value| *value > 0)
         .ok_or(WebError::Unauthorized)?;
-    let transport = crate::ingress::upgrade_output(&request, state.streams.close_timeout)
-        .map_err(crate::ingress::input_error)?;
+    let transport = ingress::upgrade_output(&request, state.streams.close_timeout)
+        .map_err(ingress::input_error)?;
     let (mut response, session, messages) = actix_ws::handle(&request, body)?;
     let snapshot_budget = transport.output.allocation_budget().clone();
     response.head_mut().output_owner = Some(transport.output);
     response.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
-        header::HeaderValue::from_static(SUBPROTOCOL),
+        HeaderValue::from_static(SUBPROTOCOL),
     );
-    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+    let mut ticker = time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let connection = Connection {
         state: state.clone(),
@@ -376,7 +372,6 @@ where
         expires: Instant::now() + Duration::from_secs(remaining),
         sequence: 0,
         inflight: None,
-        #[cfg(feature = "phase01-observation")]
         observed_monitor: None,
         rate_window: Instant::now(),
         messages_received: 0,
@@ -418,10 +413,10 @@ impl LimitedBuffer {
     }
 }
 impl Write for LimitedBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
+            return Err(IoError::new(
+                StdErrorKind::FileTooLarge,
                 "stream byte quota exhausted",
             ));
         }
@@ -435,12 +430,12 @@ impl Write for LimitedBuffer {
                 .min(self.limit);
             self.bytes
                 .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(io::Error::other)?;
+                .map_err(IoError::other)?;
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -490,8 +485,8 @@ impl Batch {
         String::from_utf8(self.buffer.bytes).map_err(|_| frame_error())
     }
 
-    fn encoding_error(&self, kind: Option<io::ErrorKind>) -> WebError {
-        if kind == Some(io::ErrorKind::FileTooLarge) {
+    fn encoding_error(&self, kind: Option<StdErrorKind>) -> WebError {
+        if kind == Some(StdErrorKind::FileTooLarge) {
             self.traffic.refuse(TrafficRefusal::EncodedBatches);
         }
         frame_error()
@@ -503,10 +498,13 @@ fn frame_error() -> WebError {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use serde_json::Error as JsonError;
+    use std::io::ErrorKind as StdErrorKind;
 
     #[test]
-    fn encoded_frame_limit_reports_its_exact_writer_error() -> Result<(), serde_json::Error> {
+    fn encoded_frame_limit_reports_its_exact_writer_error() -> Result<(), JsonError> {
         let mut exact = LimitedBuffer::new(1024);
         serde_json::to_writer(&mut exact, &"x".repeat(1022))?;
         assert_eq!(exact.bytes.len(), 1024);
@@ -514,7 +512,7 @@ mod tests {
         let mut above = LimitedBuffer::new(1024);
         let error = serde_json::to_writer(&mut above, &"x".repeat(1023));
         assert!(
-            matches!(error, Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge))
+            matches!(error, Err(error) if error.io_error_kind() == Some(StdErrorKind::FileTooLarge))
         );
         assert!(above.bytes.len() <= 1024);
         Ok(())

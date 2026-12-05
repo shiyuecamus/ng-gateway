@@ -1,6 +1,6 @@
 //! Bind the current Contracts command's exact rule cases to the architecture audit.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, path::Path, process::Command};
 
@@ -17,14 +17,14 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn read(root: &Path) -> Result<Option<Self>> {
+    pub(super) fn read(root: &Path) -> AnyhowResult<Option<Self>> {
         if env::var_os(EVIDENCE_ENV).is_none() {
             return Ok(None);
         }
         let output = Command::new("python3.13")
             .args([
                 "-B",
-                "ng-gateway-xtask/policy/phase-01/non_module_sources.py",
+                "ng-gateway-xtask/verification/architecture/non_module_sources.py",
                 "--contract-rules",
             ])
             .current_dir(root)

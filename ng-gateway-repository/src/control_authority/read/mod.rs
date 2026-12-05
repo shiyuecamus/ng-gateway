@@ -4,6 +4,7 @@
 //! Native arguments own independent original-domain credit until reset/completion;
 //! complete decoded results transfer their temporary receipt only once.
 
+use sqlx::Error as SqlxError;
 pub(super) mod decode;
 
 use super::ControlAuthorityRepository;
@@ -213,7 +214,7 @@ impl ReadArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.values
             .add(text)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(query)
     }
 
@@ -224,7 +225,7 @@ impl ReadArguments {
             .map_err(|_| ControlError::ReceivingCapacity)?;
         self.values
             .add(id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(query)
     }
 
@@ -376,15 +377,15 @@ impl ReadArguments {
 }
 
 /// Preserve original native query errors without manufacturing an unadmitted copy.
-fn query(error: sqlx::Error) -> ControlError {
+fn query(error: SqlxError) -> ControlError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
 
 /// Preserve the original acquire categories before any row-field decoding.
-fn acquire(error: sqlx::Error) -> ControlError {
+fn acquire(error: SqlxError) -> ControlError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()

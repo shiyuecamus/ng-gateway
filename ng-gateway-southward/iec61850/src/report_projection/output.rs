@@ -20,7 +20,7 @@ use ng_gateway_sdk::{
     },
     southward::types::DataPointType,
 };
-use std::{alloc::Layout, sync::Arc};
+use std::{alloc::Layout, mem, sync::Arc};
 
 /// Complete GI output retains the same field admission through host disposition.
 pub(crate) struct Baseline {
@@ -55,12 +55,12 @@ impl Patches<'_> {
 impl Drop for Patches<'_> {
     fn drop(&mut self) {
         // Free the vector allocation as well as every moved payload before credit.
-        drop(std::mem::take(&mut self.data));
+        drop(mem::take(&mut self.data));
         for slot in self.staged.touched.drain(..) {
-            drop(std::mem::take(&mut self.staged.points[slot]));
+            drop(mem::take(&mut self.staged.points[slot]));
         }
         for group in self.staged.material_touched.drain(..) {
-            drop(std::mem::take(&mut self.staged.materials[group]));
+            drop(mem::take(&mut self.staged.materials[group]));
         }
         self.staged.retained_bytes = self.staged.descriptor_bytes;
         self.staged.lease.shrink_to(self.staged.descriptor_bytes);
@@ -117,7 +117,7 @@ impl ReportProjection {
             let slot = output.staged.touched[index];
             let target = &self.points[slot];
             let point = &catalog.points[target.point_index];
-            let fields = std::mem::take(&mut output.staged.points[slot]);
+            let fields = mem::take(&mut output.staged.points[slot]);
             let received_time = fields
                 .received_time
                 .ok_or_else(|| error("touched report point lacks receipt time"))?;
@@ -237,7 +237,7 @@ impl ReportProjection {
             for &(_, _, slot) in &routes[start..start + length] {
                 let target = &self.points[slot];
                 let point = &catalog.points[target.point_index];
-                let fields = std::mem::take(&mut output.staged.points[slot]);
+                let fields = mem::take(&mut output.staged.points[slot]);
                 let value = fields
                     .value
                     .ok_or_else(|| error("GI admitted value disappeared"))?;

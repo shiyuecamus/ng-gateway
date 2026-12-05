@@ -1,9 +1,16 @@
 mod abi;
 
 use abi::{
-    NgByteSlice, NgIdentityReceiver, NgMetadataReceiver, NgPluginApiV1, NgPluginDescriptor,
-    NgPluginIdentityV1, NgPluginMetadataV1, NG_ABI_MAJOR, NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD,
-    NG_STATUS_INVALID_BUFFER,
+    NgByteSlice, NgIdentityReceiver, NgLogSink, NgMetadataReceiver, NgPluginApiV2,
+    NgPluginDescriptor, NgPluginIdentityV2, NgPluginMetadataV2, NG_ABI_MAJOR, NG_CAPABILITY_LOG,
+    NG_CAPABILITY_METADATA, NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD, NG_STATUS_INVALID_BUFFER,
+    NG_STATUS_OK,
+};
+use std::{
+    hint,
+    mem::size_of,
+    process, ptr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const FINGERPRINT: [u8; 32] = *include_bytes!("fingerprint.bin");
@@ -17,7 +24,7 @@ unsafe extern "C" fn identity(receiver: NgIdentityReceiver) -> u32 {
     let Some(visit) = receiver.receive else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let identity = NgPluginIdentityV1 {
+    let identity = NgPluginIdentityV2 {
         boot_contract: NgByteSlice::from_static(env!("NG_FIXTURE_CONTRACT").as_bytes()),
         sdk_version: NgByteSlice::from_static(env!("NG_FIXTURE_SDK").as_bytes()),
         build_id: option_env!("NG_FIXTURE_BUILD_ID")
@@ -30,12 +37,12 @@ unsafe extern "C" fn identity(receiver: NgIdentityReceiver) -> u32 {
 
 unsafe extern "C" fn metadata(receiver: NgMetadataReceiver) -> u32 {
     let Some(schema) = option_env!("NG_FIXTURE_SCHEMAS") else {
-        std::process::abort();
+        process::abort();
     };
     let Some(visit) = receiver.receive else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let metadata = NgPluginMetadataV1 {
+    let metadata = NgPluginMetadataV2 {
         version: NgByteSlice::from_static(b"1.0.0"),
         component_type: NgByteSlice::from_static(b"identity-fixture"),
         name: NgByteSlice::from_static(b"metadata fixture"),
@@ -46,16 +53,52 @@ unsafe extern "C" fn metadata(receiver: NgMetadataReceiver) -> u32 {
     unsafe { visit(receiver.context, &metadata) }
 }
 
+unsafe extern "C" fn log_sink(_: NgLogSink) -> u32 {
+    NG_STATUS_OK
+}
+
+unsafe extern "C" fn log_level(level: u8) -> u32 {
+    if level <= 5 {
+        NG_STATUS_OK
+    } else {
+        NG_STATUS_INVALID_BUFFER
+    }
+}
+
+unsafe extern "C" fn poll_logs() -> u32 {
+    static POLLED: AtomicBool = AtomicBool::new(false);
+    if POLLED.swap(true, Ordering::AcqRel) {
+        NG_STATUS_OK
+    } else {
+        abi::NG_STATUS_SHUTDOWN_INCOMPLETE
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn ng_gateway_plugin_v1(major: u16, minimum_size: u32) -> *const NgPluginApiV1 {
-    static API: NgPluginApiV1 = NgPluginApiV1 {
-        descriptor: NgPluginDescriptor::new(KIND, FINGERPRINT),
-        table_size: core::mem::size_of::<NgPluginApiV1>() as u32,
+pub extern "C" fn ng_gateway_plugin_v2(major: u16, minimum_size: u32) -> *const NgPluginApiV2 {
+    static API: NgPluginApiV2 = NgPluginApiV2 {
+        descriptor: NgPluginDescriptor {
+            capabilities: if cfg!(fixture_logging) {
+                NG_CAPABILITY_METADATA | NG_CAPABILITY_LOG
+            } else {
+                NG_CAPABILITY_METADATA
+            },
+            ..NgPluginDescriptor::new(KIND, FINGERPRINT)
+        },
+        table_size: size_of::<NgPluginApiV2>() as u32,
         reserved: 0,
         identity: Some(identity),
         metadata: Some(metadata),
-        set_log_sink: None,
-        set_max_log_level: None,
+        set_log_sink: if cfg!(fixture_logging) {
+            Some(log_sink)
+        } else {
+            None
+        },
+        set_max_log_level: if cfg!(fixture_logging) {
+            Some(log_level)
+        } else {
+            None
+        },
         create_factory: None,
         release_factory: None,
         start_factory_operation: None,
@@ -80,10 +123,15 @@ pub extern "C" fn ng_gateway_plugin_v1(major: u16, minimum_size: u32) -> *const 
         retained_material_bytes: None,
         project_driver_properties: None,
         convert_driver_model: None,
+        poll_log_retirement: if cfg!(fixture_logging) {
+            Some(poll_logs)
+        } else {
+            None
+        },
     };
-    std::hint::black_box(env!("NG_FIXTURE_ID"));
+    hint::black_box(env!("NG_FIXTURE_ID"));
     if major != NG_ABI_MAJOR || minimum_size > API.table_size {
-        return core::ptr::null();
+        return ptr::null();
     }
     &API
 }

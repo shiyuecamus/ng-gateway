@@ -1,5 +1,7 @@
 use super::EmbeddedUiInput;
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
+#[cfg(unix)]
+use std::os::unix::fs as unix_fs;
 use std::{error::Error, fs};
 
 #[test]
@@ -95,7 +97,7 @@ fn invalid_input_never_becomes_unavailable_or_replaces_prior_object() -> Result<
     let initial = store.publish(&dist)?;
     let pointer = package.join("ui-dist/CURRENT");
     fs::remove_file(&pointer)?;
-    std::os::unix::fs::symlink(initial.directory.join("index.html"), &pointer)?;
+    unix_fs::symlink(initial.directory.join("index.html"), &pointer)?;
     assert!(EmbeddedUiInput::resolve(
         &package,
         &output,

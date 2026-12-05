@@ -10,9 +10,13 @@ use super::{
     trust,
     types::{OpcUaChannel, OpcUaChannelConfig, SecurityMode},
 };
+use base64::{display::Base64Display, engine::general_purpose};
+use bytes::Bytes;
+use chrono::Utc;
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    capability::{Context, Definition, Reply},
     error::{DriverError, DriverResult},
     southward::{
         model::SouthwardInitContext,
@@ -41,7 +45,9 @@ use opcua_core::{
     },
     constants::DEFAULT_OPC_UA_SERVER_PORT,
 };
-use opcua_crypto::{rsa_key::RsaSignatureAlgorithm, SecurityPolicy as UaSecurityPolicy};
+use opcua_crypto::{
+    rsa_key::RsaSignatureAlgorithm, CertificateStore, SecurityPolicy as UaSecurityPolicy,
+};
 use opcua_types::{
     admission::{shared::SharedDecoded, DecodeScope, Decoded},
     DecodingOptions, EndpointDescription, Error as UaError, MessageSecurityMode, StatusCode,
@@ -51,16 +57,19 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    fs,
+    fs::{self, Permissions},
     path::{Path, PathBuf},
+    str as std_str,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{ReadHalf, WriteHalf},
-    net::TcpStream,
+    io::{self, ReadHalf, WriteHalf},
+    net::{self, TcpStream},
+    runtime::{Handle, RuntimeFlavor},
     sync::Semaphore,
-    time::{timeout, Duration as TokioDuration},
+    task,
+    time::{self, timeout, Duration as TokioDuration},
 };
 use url::Url;
 
@@ -171,7 +180,7 @@ fn read_public_identity(
     let Some(expected) = expected_sha256 else {
         return Ok(output_scope.finish(ClientIdentity::None));
     };
-    let certificate = opcua_crypto::CertificateStore::read_cert(
+    let certificate = CertificateStore::read_cert(
         &pki_dir.join("own/cert.der"),
         output_scope.child().map_err(certificate_read_error)?,
     )
@@ -185,13 +194,13 @@ fn read_public_identity(
     let der_base64 = output_scope
         .format(format_args!(
             "{}",
-            base64::display::Base64Display::new(der, &base64::engine::general_purpose::STANDARD,)
+            Base64Display::new(der, &general_purpose::STANDARD,)
         ))
         .map_err(certificate_read_error)?;
     let mut digest_text = [0u8; 64];
     hex::encode_to_slice(expected, &mut digest_text)
         .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
-    let digest_text = std::str::from_utf8(&digest_text)
+    let digest_text = std_str::from_utf8(&digest_text)
         .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
     let sha256_hex = output_scope
         .format(format_args!("{digest_text}"))
@@ -230,7 +239,7 @@ async fn make_metered_stream_connection(
             hostname_port_from_url(endpoint_url.as_ref(), DEFAULT_OPC_UA_SERVER_PORT)
                 .map_err(|e| UaError::new(e, "Failed to resolve URL to hostname and port"))?;
 
-        let mut addrs = tokio::net::lookup_host(format!("{host}:{port}"))
+        let mut addrs = net::lookup_host(format!("{host}:{port}"))
             .await
             .map_err(|err| {
                 UaError::new(
@@ -274,7 +283,7 @@ async fn make_metered_stream_connection(
     };
 
     let metered = MeteredStream::new(socket, meter);
-    let (reader, writer) = tokio::io::split(metered);
+    let (reader, writer) = io::split(metered);
 
     Ok(StreamConnection::new(
         FrameReader::new(reader, TcpCodec::new(decoding_options, frame_limit, budget)),
@@ -437,7 +446,7 @@ impl OpcUaConnector {
                     "OPC UA client certificate ApplicationUri differs from channel: {error}"
                 ))
             })?;
-        let now = chrono::Utc::now();
+        let now = Utc::now();
         let not_before = cert.not_before().map_err(|error| {
             DriverError::ConfigurationError(format!(
                 "OPC UA client certificate validity cannot be read: {error}"
@@ -466,7 +475,7 @@ impl OpcUaConnector {
         #[cfg(unix)]
         {
             for directory in [pki_dir.join("own"), pki_dir.join("private")] {
-                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(
+                fs::set_permissions(&directory, Permissions::from_mode(0o700)).map_err(
                     |error| {
                         DriverError::ConfigurationError(format!(
                             "OPC UA client PKI directory cannot be restricted: {error}"
@@ -476,7 +485,7 @@ impl OpcUaConnector {
             }
             fs::set_permissions(
                 pki_dir.join("private/private.pem"),
-                fs::Permissions::from_mode(0o600),
+                Permissions::from_mode(0o600),
             )
             .map_err(|error| {
                 DriverError::ConfigurationError(format!(
@@ -533,15 +542,13 @@ impl OpcUaConnector {
                 "OPC UA client certificate and private key do not match".into(),
             ));
         }
-        let on_disk = opcua_crypto::CertificateStore::read_cert(
-            &pki_dir.join("own/cert.der"),
-            DecodeScope::new(budget),
-        )
-        .map_err(|error| {
-            DriverError::ConfigurationError(format!(
-                "OPC UA client certificate file cannot be read: {error}"
-            ))
-        })?;
+        let on_disk =
+            CertificateStore::read_cert(&pki_dir.join("own/cert.der"), DecodeScope::new(budget))
+                .map_err(|error| {
+                    DriverError::ConfigurationError(format!(
+                        "OPC UA client certificate file cannot be read: {error}"
+                    ))
+                })?;
         if on_disk.as_der() != cert.as_der() {
             return Err(DriverError::ConfigurationError(
                 "OPC UA client certificate file differs from its parsed identity".into(),
@@ -565,9 +572,7 @@ impl OpcUaConnector {
 
         let identity: IdentityToken = cfg
             .auth
-            .identity_token(opcua_types::admission::DecodeScope::new(
-                &self.allocation_budget,
-            ))
+            .identity_token(DecodeScope::new(&self.allocation_budget))
             .map_err(|e| DriverError::ConfigurationError(format!("OPC UA identity error: {e}")))?;
 
         let url = cfg.url.trim();
@@ -625,23 +630,21 @@ impl NgConnector for OpcUaConnector {
         let trust_permit = TRUST_PREPARATION.acquire().await.map_err(|error| {
             DriverError::ExecutionError(format!("OPC UA trust preparation unavailable: {error}"))
         })?;
-        let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
+        let runtime = Handle::try_current().map_err(|error| {
             DriverError::ExecutionError(format!(
                 "OPC UA trust preparation requires the driver runtime: {error}"
             ))
         })?;
-        if !matches!(
-            runtime.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        ) {
+        if !matches!(runtime.runtime_flavor(), RuntimeFlavor::MultiThread) {
             return Err(DriverError::ExecutionError(
                 "OPC UA trust preparation requires a multithreaded driver runtime".into(),
             ));
         }
         let allocation_budget =
             native_budget(&ctx.pending_ingress).map_err(|_| DriverError::DataAdmission)?;
-        let (pki_dir, client_certificate_sha256) = tokio::task::block_in_place(|| {
+        let (pki_dir, client_certificate_sha256) = task::block_in_place(|| {
             let pki_dir = trust::prepare(
+                &ctx.installation_root,
                 channel.id,
                 &channel.config,
                 DecodeScope::new(&allocation_budget),
@@ -671,16 +674,16 @@ impl NgConnector for OpcUaConnector {
         })
     }
 
-    fn driver_capabilities() -> &'static [ng_gateway_sdk::capability::Definition] {
+    fn driver_capabilities() -> &'static [Definition] {
         PUBLIC_CERTIFICATE_CAPABILITIES
     }
 
     async fn invoke_driver_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: ng_gateway_sdk::capability::Context,
-    ) -> DriverResult<ng_gateway_sdk::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> DriverResult<Reply> {
         context.check()?;
         if capability_id != CAPABILITY_PUBLIC_CERTIFICATE_BOOT {
             return Err(DriverError::CapabilityNotSupported {
@@ -697,9 +700,8 @@ impl NgConnector for OpcUaConnector {
             .map_err(|_| DriverError::ResourceExhausted {
                 resource: "OPC UA client certificate reads".into(),
             })?;
-        let runtime =
-            tokio::runtime::Handle::try_current().map_err(|_| DriverError::ServiceUnavailable)?;
-        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        let runtime = Handle::try_current().map_err(|_| DriverError::ServiceUnavailable)?;
+        if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
             return Err(DriverError::ExecutionError(
                 "certificate work requires the multithreaded plugin runtime".into(),
             ));
@@ -712,7 +714,7 @@ impl NgConnector for OpcUaConnector {
         let identity = context
             .observe(async {
                 // No detached File::open/read worker can outlive this poll and its read permit.
-                tokio::task::block_in_place(|| {
+                task::block_in_place(|| {
                     read_public_identity(&self.pki_dir, self.client_certificate_sha256, &allocation)
                 })
             })
@@ -741,7 +743,7 @@ impl NgConnector for OpcUaConnector {
             _ = ctx.cancel.cancelled() => {
                 return Err(DriverError::ServiceUnavailable);
             }
-            _ = tokio::time::sleep_until(deadline.into()) => {
+            _ = time::sleep_until(deadline.into()) => {
                 return Err(DriverError::SessionError("OPC UA discovery deadline expired".into()));
             }
             res = fut => res?,
@@ -766,14 +768,19 @@ impl NgConnector for OpcUaConnector {
 #[cfg(test)]
 mod endpoint_tests {
     use super::{configured_endpoint_url, read_public_identity, OpcUaConnector};
-    use crate::types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy};
-    use base64::Engine as _;
+    use crate::{
+        connector::ClientIdentity,
+        types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy},
+    };
+    use base64::{engine::general_purpose, Engine as _};
     use ng_gateway_runtime::admission::ByteBudget;
-    use std::sync::Arc;
+    use opcua_client::{services::subscriptions::PublishLimits, transport::admission::RequestSend};
+    use opcua_types::{admission::DecodeScope, ContextOwned, EndpointDescription};
+    use std::{error::Error as StdError, fs, sync::Arc};
 
     #[test]
-    fn channel_request_lanes_reach_the_native_client_configuration(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn channel_request_lanes_reach_the_native_client_configuration() -> Result<(), Box<dyn StdError>>
+    {
         let config: OpcUaChannelConfig = serde_json::from_value(serde_json::json!({
             "applicationName":"Publish admission", "applicationUri":"urn:ng:publish-admission",
             "url":"opc.tcp://127.0.0.1:4840/", "auth":{"kind":"anonymous"},
@@ -784,7 +791,7 @@ mod endpoint_tests {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -800,14 +807,13 @@ mod endpoint_tests {
         );
         let client = builder.client().map_err(|errors| errors.join("; "))?;
         for _ in 0..3 {
-            let endpoint = opcua_types::admission::DecodeScope::new(&budget).finish(
-                opcua_types::EndpointDescription::from("opc.tcp://127.0.0.1:4840/"),
-            );
+            let endpoint = DecodeScope::new(&budget)
+                .finish(EndpointDescription::from("opc.tcp://127.0.0.1:4840/"));
             let channel = client
                 .session_builder()
                 .connect_to_endpoint_directly(endpoint)?
                 .build_channel(Arc::clone(client.certificate_store()))?;
-            assert!(ng_gateway_runtime::admission::ByteBudget::is_same_domain(
+            assert!(ByteBudget::is_same_domain(
                 channel.encoding_context().read().allocation_budget(),
                 &budget
             ));
@@ -848,7 +854,7 @@ mod endpoint_tests {
 
     #[test]
     fn secure_client_identity_exists_before_connect_and_never_rotates_silently(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let dir = tempfile::tempdir()?;
         let mut config = OpcUaChannelConfig {
             application_name: "Gateway channel 7".into(),
@@ -863,16 +869,14 @@ mod endpoint_tests {
             max_failed_keep_alive_count: 3,
             subscribe_batch_size: 10,
             max_concurrent_reads: 4,
-            max_pending_service_requests:
-                opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT,
-            max_pending_publish_requests:
-                opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
+            max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
+            max_pending_publish_requests: PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
             max_timeouts: 3,
         };
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
-                root.checked_add(opcua_types::ContextOwned::DEFAULT_ALLOCATION_BYTES)
+                root.checked_add(ContextOwned::DEFAULT_ALLOCATION_BYTES)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
@@ -881,7 +885,7 @@ mod endpoint_tests {
             .ok_or("secure channel did not materialize its certificate")?;
         assert!(dir.path().join("own/cert.der").is_file());
         let exported = read_public_identity(dir.path(), Some(first), &budget)?;
-        let super::ClientIdentity::Secure {
+        let ClientIdentity::Secure {
             der_base64,
             sha256_hex,
         } = exported.as_ref()
@@ -890,8 +894,8 @@ mod endpoint_tests {
         };
         assert_eq!(sha256_hex, &hex::encode(first));
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.decode(der_base64)?,
-            std::fs::read(dir.path().join("own/cert.der"))?
+            general_purpose::STANDARD.decode(der_base64)?,
+            fs::read(dir.path().join("own/cert.der"))?
         );
         assert_eq!(
             OpcUaConnector::materialize_client_certificate(&config, dir.path(), &budget)?,
@@ -906,7 +910,7 @@ mod endpoint_tests {
 
         let another = tempfile::tempdir()?;
         OpcUaConnector::materialize_client_certificate(&config, another.path(), &budget)?;
-        std::fs::copy(
+        fs::copy(
             another.path().join("private/private.pem"),
             dir.path().join("private/private.pem"),
         )?;
@@ -924,9 +928,9 @@ mod endpoint_tests {
         assert!(!no_cert.path().join("own/cert.der").exists());
         assert!(matches!(
             read_public_identity(no_cert.path(), None, &budget)?.as_ref(),
-            super::ClientIdentity::None
+            ClientIdentity::None
         ));
-        std::fs::write(
+        fs::write(
             dir.path().join("own/cert.der"),
             b"replaced outside the owner",
         )?;

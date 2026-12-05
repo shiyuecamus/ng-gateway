@@ -10,19 +10,28 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, FromJsonQueryResult,
     FromQueryResult, Statement,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 #[derive(Debug, Deserialize, Serialize, FromJsonQueryResult)]
 pub(super) struct Parameters(pub(super) Vec<Parameter>);
 
 #[derive(Debug, Serialize, FromQueryResult)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct OriginalActionInfo {
     pub(super) id: i32,
     pub(super) device_id: i32,
     pub(super) name: String,
     pub(super) command: String,
+    #[serde(serialize_with = "parameters_wire")]
     pub(super) inputs: Parameters,
+}
+/// SQLite consumes the installed parameter grammar; responses expose management field names.
+fn parameters_wire<S: Serializer>(inputs: &Parameters, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(inputs.0.iter().map(|p| json!({
+        "name":p.name,"key":p.key,"data_type":p.data_type,"required":p.required,
+        "default_value":p.default_value,"max_value":p.max_value,"min_value":p.min_value,
+        "transform_data_type":p.transform_data_type,"transform_scale":p.transform_scale,
+        "transform_offset":p.transform_offset,"transform_negate":p.transform_negate,"driver_config":p.driver_config,
+    })))
 }
 pub(super) async fn one(db: &DatabaseConnection) -> TestResult<Result<OriginalActionInfo, DbErr>> {
     let row = db

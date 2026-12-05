@@ -4,7 +4,7 @@ use crate::{
     address::Address, control::Version, di::Di, error::Error, frame::Frame, request::Request,
 };
 use bytes::{Bytes, BytesMut};
-use std::time::Instant;
+use std::{mem, time::Instant};
 
 /// Complete logical-response budgets, independent of transport fragmentation.
 #[derive(Debug, Clone, Copy)]
@@ -137,7 +137,7 @@ impl Read {
             Ok(None)
         } else {
             self.finished = true;
-            Ok(Some(std::mem::take(&mut self.data).freeze()))
+            Ok(Some(mem::take(&mut self.data).freeze()))
         }
     }
     fn check(&mut self, now: Instant) -> Result<(), Error> {

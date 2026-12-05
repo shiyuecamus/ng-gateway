@@ -1,12 +1,21 @@
 //! Bounded input conversion through Serde/serde_json, preserving public JSON variants.
 use super::{MappingError, MappingLimits};
-use crate::payload::PayloadBuffer;
+use crate::{
+    mapping::control::MappingControl,
+    payload::{ControlledWriter, PayloadBuffer},
+};
+use jmespath::Context;
 use serde::{
     de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use serde_json::{value::RawValue, Map, Value};
-use std::{fmt, io};
+use serde_json::{
+    value::RawValue, Deserializer as SerdeJsonDeserializer, Error as JsonError, Map, Number, Value,
+};
+use std::{
+    fmt::{Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+};
 
 /// Logical shape; output-path depth admission happens before wrapping this value.
 pub(super) struct Stats {
@@ -19,13 +28,13 @@ pub(super) struct Stats {
 pub(super) fn check_value(
     value: &Value,
     limits: &MappingLimits,
-    context: &mut jmespath::Context<'_>,
+    context: &mut Context<'_>,
 ) -> Result<Stats, MappingError> {
     fn walk(
         value: &Value,
         depth: usize,
         limits: &MappingLimits,
-        ctx: &mut jmespath::Context<'_>,
+        ctx: &mut Context<'_>,
     ) -> Result<Stats, MappingError> {
         if depth > limits.max_depth {
             return Err(MappingError::Resource("input/output value depth".into()));
@@ -91,21 +100,21 @@ pub(super) fn check_value(
 pub(super) fn from_serializable(
     value: &impl Serialize,
     limits: &MappingLimits,
-    control: &super::control::MappingControl,
+    control: &MappingControl,
 ) -> Result<Value, MappingError> {
     control.check()?;
     limits.validate()?;
     let mut output = PayloadBuffer::new(limits.max_value_bytes);
-    let mut output = super::super::payload::ControlledWriter {
+    let mut output = ControlledWriter {
         output: &mut output,
         control,
     };
     serde_json::to_writer(&mut output, value).map_err(|error| {
-        if error.io_error_kind() == Some(io::ErrorKind::ConnectionAborted) {
+        if error.io_error_kind() == Some(StdErrorKind::ConnectionAborted) {
             MappingError::Cancelled
-        } else if error.io_error_kind() == Some(io::ErrorKind::TimedOut) {
+        } else if error.io_error_kind() == Some(StdErrorKind::TimedOut) {
             MappingError::DeadlineElapsed
-        } else if error.io_error_kind() == Some(io::ErrorKind::OutOfMemory) {
+        } else if error.io_error_kind() == Some(StdErrorKind::OutOfMemory) {
             MappingError::Allocation
         } else {
             MappingError::Resource("mapping serialized input bytes".into())
@@ -119,7 +128,7 @@ pub(super) fn from_serializable(
 pub(crate) fn decode(
     bytes: &[u8],
     limits: &MappingLimits,
-    control: &super::control::MappingControl,
+    control: &MappingControl,
 ) -> Result<Value, MappingError> {
     control.check()?;
     limits.validate()?;
@@ -134,7 +143,7 @@ pub(crate) fn decode(
         control,
     };
     let result = (|| {
-        let mut parser = serde_json::Deserializer::from_slice(bytes);
+        let mut parser = SerdeJsonDeserializer::from_slice(bytes);
         let value = Seed {
             state: &mut state,
             depth: 1,
@@ -160,19 +169,17 @@ struct State<'a> {
     nodes: usize,
     work: usize,
     failure: Option<MappingError>,
-    control: &'a super::control::MappingControl,
+    control: &'a MappingControl,
 }
 impl State<'_> {
-    fn refuse(&mut self, resource: &'static str) -> serde_json::Error {
+    fn refuse(&mut self, resource: &'static str) -> JsonError {
         self.failure = Some(MappingError::Resource(resource.into()));
-        serde_json::Error::io(io::ErrorKind::InvalidData.into())
+        JsonError::io(StdErrorKind::InvalidData.into())
     }
-    fn value(&mut self, raw: &str, depth: usize) -> Result<Value, serde_json::Error> {
+    fn value(&mut self, raw: &str, depth: usize) -> Result<Value, JsonError> {
         if let Err(error) = self.control.check() {
             self.failure = Some(error);
-            return Err(serde_json::Error::io(
-                io::ErrorKind::ConnectionAborted.into(),
-            ));
+            return Err(JsonError::io(StdErrorKind::ConnectionAborted.into()));
         }
         if depth > self.limits.max_depth {
             return Err(self.refuse("mapping input depth"));
@@ -187,18 +194,18 @@ impl State<'_> {
             .ok_or_else(|| self.refuse("mapping input work"))?;
         match raw.as_bytes().first().copied() {
             Some(b'{') => {
-                let mut parser = serde_json::Deserializer::from_str(raw);
+                let mut parser = SerdeJsonDeserializer::from_str(raw);
                 parser.deserialize_map(Container { state: self, depth })
             }
             Some(b'[') => {
-                let mut parser = serde_json::Deserializer::from_str(raw);
+                let mut parser = SerdeJsonDeserializer::from_str(raw);
                 parser.deserialize_seq(Container { state: self, depth })
             }
             Some(b'"') => serde_json::from_str::<String>(raw).map(Value::String),
             Some(b'n') => Ok(Value::Null),
             Some(b't') => Ok(Value::Bool(true)),
             Some(b'f') => Ok(Value::Bool(false)),
-            _ => serde_json::from_str::<serde_json::Number>(raw).map(Value::Number),
+            _ => serde_json::from_str::<Number>(raw).map(Value::Number),
         }
     }
 }
@@ -227,7 +234,7 @@ struct Container<'a, 'limits> {
 }
 impl<'de> Visitor<'de> for Container<'_, '_> {
     type Value = Value;
-    fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("bounded mapping JSON container")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Value, A::Error> {
@@ -260,16 +267,16 @@ struct Length {
     used: usize,
     limit: usize,
 }
-impl io::Write for Length {
-    fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+impl Write for Length {
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         self.used = self
             .used
             .checked_add(value.len())
             .filter(|size| *size <= self.limit)
-            .ok_or(io::ErrorKind::InvalidData)?;
+            .ok_or(StdErrorKind::InvalidData)?;
         Ok(value.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }

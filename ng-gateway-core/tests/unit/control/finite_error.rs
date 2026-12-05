@@ -4,15 +4,16 @@ use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
 };
-use std::{error::Error, io};
+use std::{error::Error, future, io::Error as IoError};
+use tokio::task::JoinError;
 
 /// Produce the real Tokio cancellation error without a native or business operation.
-async fn cancelled() -> Result<tokio::task::JoinError, Box<dyn Error>> {
-    let task = tokio::spawn(std::future::pending::<()>());
+async fn cancelled() -> Result<JoinError, Box<dyn Error>> {
+    let task = tokio::spawn(future::pending::<()>());
     task.abort();
     task.await
         .err()
-        .ok_or_else(|| io::Error::other("cancelled task completed").into())
+        .ok_or_else(|| IoError::other("cancelled task completed").into())
 }
 
 /// All eight fixed callers retain the original text and last diagnostic backing owner.

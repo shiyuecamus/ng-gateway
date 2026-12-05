@@ -13,12 +13,13 @@ use pulsar::{
     compression::Compression,
     producer::{Producer, ProducerOptions, SendFuture},
     routing_policy::RoutingPolicy,
-    Executor, Pulsar,
+    Error as PulsarError, Executor, Pulsar,
 };
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+use tokio::time;
 
 /// Every native topic producer belongs to exactly one gateway connection attempt.
 pub struct ProducerCache<Exe: Executor> {
@@ -37,7 +38,7 @@ pub struct ProducerCache<Exe: Executor> {
 #[derive(Debug)]
 pub(crate) enum ProducerCloseFailure {
     /// Includes typed original ProducerAssociation when supplied by the native owner.
-    Native(pulsar::Error),
+    Native(PulsarError),
     /// The total monotonic close deadline elapsed without closure proof.
     Deadline,
     /// No representable monotonic deadline could be constructed.
@@ -190,7 +191,7 @@ impl<Exe: Executor> ProducerCache<Exe> {
             return Err(error);
         };
         for producer in self.producers.values_mut() {
-            let failure = match tokio::time::timeout_at(deadline.into(), producer.close()).await {
+            let failure = match time::timeout_at(deadline.into(), producer.close()).await {
                 Ok(Ok(())) => continue,
                 Ok(Err(error)) => ProducerCloseFailure::Native(error),
                 Err(_) => ProducerCloseFailure::Deadline,
@@ -233,12 +234,17 @@ mod tests {
     use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{delivery::DeliveryError, error::NorthwardError};
     use pulsar::{routing_policy::RoutingPolicy, Pulsar, TokioExecutor};
+    use reqwest::{Client, StatusCode};
+    use serde_json::Value;
     use std::{
         collections::HashMap,
+        env,
         error::Error,
         process::Command,
+        str as std_str,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
+    use tokio::time;
 
     #[test]
     fn removed_native_batching_configuration_is_rejected() {
@@ -276,7 +282,7 @@ mod tests {
             event_time: None,
         };
         let receipt = cache.send(topic.clone(), message()).await?;
-        tokio::time::timeout(Duration::from_secs(10), receipt).await??;
+        time::timeout(Duration::from_secs(10), receipt).await??;
         assert!(matches!(
             cache.send(format!("{topic}-second"), message()).await,
             Err(DeliveryError::ConfigurationRejected(_))
@@ -288,7 +294,7 @@ mod tests {
             Err(DeliveryError::Disconnected)
         ));
         let mut replacement = ProducerCache::new(client, config)?;
-        tokio::time::timeout(
+        time::timeout(
             Duration::from_secs(10),
             replacement.send(topic, message()).await?,
         )
@@ -333,9 +339,9 @@ mod tests {
     impl PausedBroker {
         fn pause() -> Result<Self, Box<dyn Error>> {
             let mut broker = Self {
-                context: std::env::var("NG_TEST_PULSAR_DOCKER_CONTEXT")?,
-                container: std::env::var("NG_TEST_PULSAR_CONTAINER_ID")?,
-                owner: std::env::var("NG_TEST_PULSAR_OWNER")?,
+                context: env::var("NG_TEST_PULSAR_DOCKER_CONTEXT")?,
+                container: env::var("NG_TEST_PULSAR_CONTAINER_ID")?,
+                owner: env::var("NG_TEST_PULSAR_OWNER")?,
                 paused_by_guard: false,
             };
             if broker.context.is_empty()
@@ -372,7 +378,7 @@ mod tests {
             if !result.status.success() {
                 return Err("cannot inspect the explicitly owned Pulsar test broker".into());
             }
-            let text = std::str::from_utf8(&result.stdout)?;
+            let text = std_str::from_utf8(&result.stdout)?;
             let fields: Vec<_> = text.split_whitespace().collect();
             if fields.len() != 4
                 || fields[0] != self.container
@@ -430,7 +436,7 @@ mod tests {
             "persistent://public/default/ng-p4-close-failure-{}",
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        tokio::time::timeout(
+        time::timeout(
             Duration::from_secs(10),
             cache.send(topic.clone(), message()).await?,
         )
@@ -456,7 +462,7 @@ mod tests {
         let suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("ng-p4-partitions-{suffix}");
         let topic = format!("persistent://public/default/{name}");
-        let admin = reqwest::Client::new();
+        let admin = Client::new();
         let admin_topic =
             format!("http://127.0.0.1:18080/admin/v2/persistent/public/default/{name}");
         admin
@@ -494,7 +500,7 @@ mod tests {
             event_time: None,
         };
         for _ in 0..3 {
-            tokio::time::timeout(
+            time::timeout(
                 Duration::from_secs(10),
                 cache.send(topic.clone(), message(&key)).await?,
             )
@@ -509,7 +515,7 @@ mod tests {
         let physical = format!("{topic}-partition-{selected}");
         assert!(cache.producers.contains_key(&physical));
         assert_eq!(cache.topic_bytes, topic.len() + 2 * physical.len());
-        let stats: serde_json::Value = admin
+        let stats: Value = admin
             .get(format!("{admin_topic}-partition-{selected}/stats"))
             .send()
             .await?
@@ -527,8 +533,8 @@ mod tests {
             .get(format!("{admin_topic}-partition-{second}/stats"))
             .send()
             .await?;
-        if response.status() != reqwest::StatusCode::NOT_FOUND {
-            let stats: serde_json::Value = response.error_for_status()?.json().await?;
+        if response.status() != StatusCode::NOT_FOUND {
+            let stats: Value = response.error_for_status()?.json().await?;
             assert_eq!(stats["publishers"].as_array().map(Vec::len), Some(0));
         }
         admin
@@ -537,7 +543,7 @@ mod tests {
             .send()
             .await?
             .error_for_status()?;
-        tokio::time::timeout(
+        time::timeout(
             Duration::from_secs(10),
             cache.send(topic.clone(), message(&key)).await?,
         )
@@ -546,7 +552,7 @@ mod tests {
         assert!(cache.producers.contains_key(&physical));
         cache.close().await?;
         let mut replacement = ProducerCache::new(client.clone(), config)?;
-        tokio::time::timeout(
+        time::timeout(
             Duration::from_secs(10),
             replacement.send(topic.clone(), message(&key)).await?,
         )

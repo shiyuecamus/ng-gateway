@@ -1,14 +1,15 @@
 //! Bind a prepared default-production semantic report to its live inputs.
 
 use super::workspace::git_paths;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
-    io::{BufReader, ErrorKind, Read},
+    env,
+    fs::{self, File},
+    io::{BufReader, ErrorKind as StdErrorKind, Read},
     path::{Component, Path, PathBuf},
     process::Command,
 };
@@ -108,6 +109,7 @@ struct QualificationTerminal {
     stdout_sha256: String,
     stderr_sha256: String,
     qualifications_sha256: Option<String>,
+    sdk_use_sites_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,7 +153,7 @@ impl<Query: DeserializeOwned> Receipt<Query> {
         root: &Path,
         scope: &'static str,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         Self::read_scope(root, scope, assembly, true)
     }
 
@@ -160,7 +162,7 @@ impl<Query: DeserializeOwned> Receipt<Query> {
         root: &Path,
         scope: &'static str,
         assembly: &mut Assembly,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         Self::read_scope(root, scope, assembly, false)
     }
 
@@ -169,7 +171,7 @@ impl<Query: DeserializeOwned> Receipt<Query> {
         scope: &'static str,
         assembly: &mut Assembly,
         required: bool,
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let scope_path = assembly
             .directory
             .as_ref()
@@ -227,7 +229,7 @@ impl<Query: DeserializeOwned> Receipt<Query> {
         Ok(Some(receipt))
     }
 
-    pub(super) fn require_source(&self, relative: &Path) -> Result<()> {
+    pub(super) fn require_source(&self, relative: &Path) -> AnyhowResult<()> {
         ensure!(
             self.sources.contains(relative),
             "Unbound semantic source: {}",
@@ -238,7 +240,7 @@ impl<Query: DeserializeOwned> Receipt<Query> {
 }
 
 impl<Query> SemanticReport<Query> {
-    fn require_context(&self, mode: &CompilationMode) -> Result<()> {
+    fn require_context(&self, mode: &CompilationMode) -> AnyhowResult<()> {
         let matches = match mode {
             CompilationMode::Default => {
                 self.features.is_empty() && !self.all_targets && !self.test_cfg
@@ -256,7 +258,7 @@ impl<Query> SemanticReport<Query> {
 }
 
 impl SourceManifest {
-    pub(super) fn verify(&self, root: &Path) -> Result<()> {
+    pub(super) fn verify(&self, root: &Path) -> AnyhowResult<()> {
         ensure!(
             self.phase == "P01" && self.source_scope == "workspace_rust_and_cargo",
             "Unexpected semantic source manifest"
@@ -300,7 +302,7 @@ impl SourceManifest {
                 );
             } else {
                 match root.join(relative).symlink_metadata() {
-                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == StdErrorKind::NotFound => {}
                     Err(error) => {
                         return Err(error).with_context(|| {
                             format!("Read retired semantic input {}", relative.display())
@@ -318,7 +320,7 @@ impl SourceManifest {
 }
 
 impl Assembly {
-    pub(super) fn discover(root: &Path) -> Result<Self> {
+    pub(super) fn discover(root: &Path) -> AnyhowResult<Self> {
         let directory = env::var_os(REPORT_DIRECTORY_ENV)
             .map(|path| {
                 let path = root.join(path).canonicalize()?;
@@ -326,7 +328,7 @@ impl Assembly {
                     path.starts_with(root) && path.is_dir(),
                     "Semantic evidence directory escaped the project"
                 );
-                Ok::<_, anyhow::Error>(path)
+                Ok::<_, AnyhowError>(path)
             })
             .transpose()?;
         Ok(Self {
@@ -342,7 +344,7 @@ impl Assembly {
         root: &Path,
         directory: &Path,
         features: Vec<String>,
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         ensure!(
             directory.starts_with(root)
                 && directory.canonicalize()? == directory
@@ -358,7 +360,7 @@ impl Assembly {
         })
     }
 
-    fn bind(&mut self, root: &Path, envelope: &Envelope) -> Result<()> {
+    fn bind(&mut self, root: &Path, envelope: &Envelope) -> AnyhowResult<()> {
         let path = checked_path(root, &envelope.compiler_run_path)?;
         let executable = checked_path(root, &envelope.semantic_executable_path)?;
         let manifest_path = checked_path(root, &envelope.source_manifest_path)?;
@@ -459,14 +461,14 @@ impl Assembly {
     }
 
     /// Verify independent compiler fixtures from this exact analyzer and source run.
-    pub(super) fn qualified_fixture_rules(&self, root: &Path) -> Result<BTreeSet<String>> {
+    pub(super) fn qualified_fixture_rules(&self, root: &Path) -> AnyhowResult<BTreeSet<String>> {
         let (Some(directory), Some(run)) = (&self.directory, &self.run) else {
             return Ok(BTreeSet::new());
         };
         let relative = directory.strip_prefix(root)?;
         let name = relative.join("rule-qualification-terminal.json");
         match root.join(&name).symlink_metadata() {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(BTreeSet::new()),
             metadata => {
                 metadata?;
             }
@@ -479,6 +481,7 @@ impl Assembly {
         let terminal: QualificationTerminal = serde_json::from_slice(&fs::read(path)?)?;
         let script = Path::new(QUALIFIER);
         let output = directory.join("rule-qualifications.json");
+        let sdk = directory.join("sdk-use-sites");
         let expected = [
             PathBuf::from("-B"),
             checked_path(root, script)?,
@@ -487,6 +490,8 @@ impl Assembly {
             PathBuf::from("complete"),
             PathBuf::from("--rule-results"),
             output.clone(),
+            PathBuf::from("--sdk-use-sites"),
+            sdk.clone(),
         ];
         ensure!(
             terminal.identity == run.identity
@@ -497,7 +502,10 @@ impl Assembly {
                     .and_then(|path| path.file_name())
                     .is_some_and(|name| name == "python3.13")
                 && terminal.argv.get(1..) == Some(expected.as_slice())
-                && self.contains_source(script),
+                && self.contains_source(script)
+                && self.contains_source(Path::new(
+                    "ng-gateway-xtask/verification/release/sdk_staging.py"
+                )),
             "Compiler fixtures used another source, analyzer or suite"
         );
         for (name, expected) in [
@@ -512,6 +520,12 @@ impl Assembly {
         if terminal.exit_code != Some(0) {
             return Ok(BTreeSet::new());
         }
+        let sdk_result = checked_path(root, &sdk.strip_prefix(root)?.join("terminal.json"))?;
+        ensure!(
+            sdk_result.metadata()?.len() <= MAXIMUM_REPORT_BYTES
+                && terminal.sdk_use_sites_sha256.as_deref() == Some(digest(&sdk_result)?.as_str()),
+            "Staged SDK consumer use-site results are missing or changed"
+        );
         let output = checked_path(root, output.strip_prefix(root)?)?;
         ensure!(
             output.metadata()?.len() <= MAXIMUM_REPORT_BYTES
@@ -538,7 +552,7 @@ impl Assembly {
     }
 
     /// Check the inputs again after the authored and compiled analysis has completed.
-    pub(super) fn verify_current(&self, root: &Path) -> Result<()> {
+    pub(super) fn verify_current(&self, root: &Path) -> AnyhowResult<()> {
         ensure!(
             self.directory.is_none() || self.run.is_some(),
             "Semantic evidence directory contains zero eligible reports"
@@ -557,7 +571,7 @@ impl Assembly {
 }
 
 /// Locate the selected workspace toolchain's standard library definitions.
-pub(super) fn standard_library_source(root: &Path) -> Result<PathBuf> {
+pub(super) fn standard_library_source(root: &Path) -> AnyhowResult<PathBuf> {
     let output = Command::new("rustc")
         .args(["--print", "sysroot"])
         .current_dir(root)
@@ -579,7 +593,7 @@ pub(super) fn standard_library_source(root: &Path) -> Result<PathBuf> {
         .context("Resolve the standard library source in the selected Rust sysroot")
 }
 
-pub(super) fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+pub(super) fn checked_path(root: &Path, relative: &Path) -> AnyhowResult<PathBuf> {
     ensure!(
         !relative.is_absolute(),
         "Semantic input must be workspace-relative"
@@ -593,8 +607,8 @@ pub(super) fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(file)
 }
 
-pub(super) fn digest(path: &Path) -> Result<String> {
-    let mut reader = BufReader::new(fs::File::open(path)?);
+pub(super) fn digest(path: &Path) -> AnyhowResult<String> {
+    let mut reader = BufReader::new(File::open(path)?);
     let mut sha = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {

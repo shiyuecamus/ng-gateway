@@ -1,7 +1,9 @@
 use ng_gateway_domain::{
+    authentication::{AuthenticatedPrincipal, AuthenticatedSessionLease},
     domain::{
         app::{NewApp, UpdateApp},
-        app_sub::{AppSubSelection, NewAppSub},
+        app_sub::{NewAppSub, SubscriptionChange},
+        auth::Claims,
         configuration::ConfigurationState,
         resource_quota::{
             northward_app_queue::{
@@ -12,34 +14,50 @@ use ng_gateway_domain::{
         },
     },
     enums::common::Status,
-    error::{auth::AuthError, storage::StorageError, NGError},
-    ports::app::{AppActivationUpdate, AppQueueKey, AppQueueScope},
+    error::{
+        auth::AuthError,
+        storage::{StorageError, WriterError},
+        NGError,
+    },
+    ports::{
+        app::{AppActivationUpdate, AppQueueAuthority, AppQueueKey, AppQueueScope},
+        runtime_quotas::QuotaPublicationGrant,
+    },
+    web::input::RequestOrigin,
+};
+use ng_gateway_runtime::{
+    admission::{output::Output, ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget as AdmissionByteBudget,
+    cancellation::Authority,
     northward::model::QueuePolicy,
     retry::RetryPolicy,
     sdk::{SDK_BOOT_CONTRACT, SDK_VERSION},
 };
-use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     sqlx::{self, Connection},
     ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr,
-    RuntimeErr, SqliteTransactionMode, Statement, TransactionOptions, TransactionTrait,
+    RuntimeErr, Statement,
 };
 use serde_json::json;
 use std::{
     error::Error,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc::sync_channel,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::watch;
 use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subscription_writer_lock() -> Result<(), Box<dyn Error>> {
+async fn subscription_preparation_releases_the_reader_and_fences_changed_app_revisions(
+) -> Result<(), Box<dyn Error>> {
     let installed = InstalledSqlite::new().await?;
     let repository = installed.open_repository().await?;
     let app = repository
@@ -57,59 +75,42 @@ async fn subscription_writer_lock() -> Result<(), Box<dyn Error>> {
     let mut options = ConnectOptions::new(installed.url());
     options.max_connections(1);
     let competitor = Database::connect(options).await?;
-    competitor
-        .execute_unprepared("PRAGMA busy_timeout = 0")
-        .await?;
-    let (prepared, reached) = tokio::sync::oneshot::channel();
-    let (continue_write, resume) = sync_channel(1);
     let subscriptions = repository.app_subscriptions();
-    let task = tokio::spawn(async move {
-        let mut prepared = Some(prepared);
+    let actual = subscriptions.owner(app_id).await?;
+    let budget = ByteBudget::try_new(64 * 1024)?;
+    let receiving = Shared::try_new(&budget, || DataLease::from(ByteLease::new(budget.clone())))?;
+    let make = |expected| SubscriptionChange::Create {
+        input: NewAppSub {
+            app_id,
+            all_devices: true,
+            device_ids: None,
+            priority: 3,
+        },
+        expected,
+    };
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    competitor
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE app SET desired_revision=desired_revision+1 WHERE id=?",
+            [app_id.into()],
+        ))
+        .await?;
+    assert!(matches!(
         subscriptions
-            .create(
-                NewAppSub {
-                    app_id,
-                    all_devices: true,
-                    device_ids: None,
-                    priority: 3,
-                },
-                &mut move |selection: AppSubSelection<'_>| {
-                    prepared
-                        .take()
-                        .ok_or_else(|| NGError::Error("subscription prepared twice".into()))?
-                        .send(selection.app_id)
-                        .map_err(|_| NGError::Error("subscription test receiver closed".into()))?;
-                    resume
-                        .recv_timeout(Duration::from_secs(5))
-                        .map_err(|error| NGError::Error(error.to_string()))
-                },
-            )
-            .await
-    });
+            .commit(make(actual), receiving.clone(), deadline)
+            .await,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    assert!(subscriptions.find_by_app_id(app_id).await?.is_none());
+    let latest = subscriptions.owner(app_id).await?;
+    assert_eq!(latest.desired_revision, actual.desired_revision + 1);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), reached).await??,
+        subscriptions
+            .commit(make(latest), receiving, deadline)
+            .await?,
         app_id
     );
-    let competing = match competitor
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..TransactionOptions::default()
-        })
-        .await
-    {
-        Ok(transaction) => {
-            transaction.rollback().await?;
-            None
-        }
-        Err(error) => Some(error),
-    };
-    continue_write.send(())?;
-    task.await??;
-    assert!(matches!(
-        competing,
-        Some(DbErr::Query(RuntimeErr::SqlxError(ref error)))
-            if error.as_database_error().and_then(|error| error.code()).as_deref() == Some("5")
-    ), "a second SQLite connection acquired the writer during subscription preparation: {competing:?}");
     competitor.close().await?;
     repository.close().await?;
     let reopened = installed.open_repository().await?;
@@ -209,12 +210,9 @@ async fn app_queue_fence_rolls_back() -> Result<(), Box<dyn Error>> {
         },
     };
     let key = AppQueueKey::Request(request.request_id);
-    let fence_calls = AtomicUsize::new(0);
-    let refuse = || {
-        fence_calls.fetch_add(1, Ordering::Relaxed);
-        Err(AuthError::Forbidden.into())
-    };
-    let error = writer.commit(scope, request, &refuse).await;
+    let fence_calls = Arc::new(AtomicUsize::new(0));
+    let refuse = || quota_authority(&fence_calls, 2);
+    let error = writer.commit(scope, request, refuse()?).await;
     assert!(matches!(
         error,
         Err(NGError::Authentication(AuthError::Forbidden))
@@ -228,12 +226,9 @@ async fn app_queue_fence_rolls_back() -> Result<(), Box<dyn Error>> {
     assert_eq!(restored.policy, policy);
     assert!(reader.status(scope, key).await?.is_none());
 
-    let accept = || {
-        fence_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    };
+    let accept = || quota_authority(&fence_calls, 1);
     let committed = writer
-        .commit(scope, request, &accept)
+        .commit(scope, request, accept()?)
         .await?
         .ok_or("missing recovered commit")?;
     assert_eq!(fence_calls.load(Ordering::Relaxed), 2);
@@ -267,11 +262,11 @@ async fn app_queue_fence_rolls_back() -> Result<(), Box<dyn Error>> {
         .await?
         .is_none());
 
-    assert!(writer.commit(scope, request, &refuse).await?.is_none());
+    assert!(writer.commit(scope, request, refuse()?).await?.is_none());
     let mut conflict = request;
     conflict.edit.patch.latest_capacity = Some(QuotaAmount(u64::from(policy.latest_capacity) + 2));
     assert!(matches!(
-        writer.commit(scope, conflict, &refuse).await,
+        writer.commit(scope, conflict, refuse()?).await,
         Err(NGError::ConfigurationConflict(reason))
             if reason == "App queue request ID was already used for another edit"
     ));
@@ -285,8 +280,8 @@ async fn app_queue_fence_rolls_back() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn app_revision_cas_retains_last_applied_when_activation_fails(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn app_revision_cas_retains_last_applied_when_activation_fails() -> Result<(), Box<dyn Error>>
+{
     let installed = InstalledSqlite::new().await?;
     let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
     let apps = repository.app_configuration_store();
@@ -370,7 +365,7 @@ async fn app_revision_cas_retains_last_applied_when_activation_fails(
 
 #[tokio::test]
 async fn deleting_an_app_owns_its_extensions_and_rolls_back_child_cleanup_on_failure(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn Error>> {
     let installed = InstalledSqlite::new().await?;
     let (owner, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
     let deletion = owner.app_deletion();
@@ -391,7 +386,12 @@ async fn deleting_an_app_owns_its_extensions_and_rolls_back_child_cleanup_on_fai
         .await?;
         owner
             .app_extensions()
-            .upsert(app_id, "shared".into(), json!(app_id))
+            .upsert(
+                app_id,
+                "shared".into(),
+                json!(app_id),
+                Instant::now() + Duration::from_secs(5),
+            )
             .await?;
     }
 
@@ -436,7 +436,12 @@ async fn app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout(
         .await?;
     owner
         .app_extensions()
-        .upsert(101, "shared".into(), json!(101))
+        .upsert(
+            101,
+            "shared".into(),
+            json!(101),
+            Instant::now() + Duration::from_secs(5),
+        )
         .await?;
     db.execute_unprepared(
         "INSERT INTO quota_alarm_app_sample
@@ -444,32 +449,41 @@ async fn app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout(
          VALUES(101,'00000000-0000-4000-8000-000000000001',0,1,0)",
     )
     .await?;
-    db.execute_unprepared("CREATE TEMP TABLE app_deletion_checkout_marker (id INTEGER)")
-        .await?;
     db.execute_unprepared(
         "CREATE TRIGGER refuse_app_deletion BEFORE DELETE ON app
          BEGIN SELECT RAISE(ROLLBACK, 'fixture automatically rolled back app deletion'); END",
     )
     .await?;
+    let witness_sql = "SELECT receipt FROM gateway_writer_witness WHERE singleton=1";
+    let prior: Vec<u8> = sqlx::query_scalar(witness_sql)
+        .fetch_one(db.get_sqlite_connection_pool())
+        .await?;
 
     let error = match deletion.delete(101).await {
         Err(error) => error,
-        Ok(()) => return Err(io::Error::other("SQLite unexpectedly deleted the app").into()),
+        Ok(()) => return Err(IoError::other("SQLite unexpectedly deleted the app").into()),
     };
-    let NGError::StorageError(StorageError::TransactionRollback(failure)) = &error else {
+    let NGError::StorageError(StorageError::Writer(WriterError::TransactionRollback {
+        operation_id,
+        failure,
+    })) = &error
+    else {
         return Err(error.into());
     };
     assert!(matches!(
-        database_cause(&failure.rollback),
+        failure.rollback.downcast_ref::<DbErr>(),
         Some(DbErr::Query(RuntimeErr::SqlxError(error)))
             if error.as_database_error().is_some_and(|cause| cause.code().as_deref() == Some("1")
                 && cause.message().contains("cannot rollback - no transaction is active")
             )
     ));
-    let primary = std::iter::successors(error.source(), |&cause| cause.source())
-        .find_map(|cause| cause.downcast_ref::<DbErr>());
+    let Some(NGError::StorageError(StorageError::DBError(primary))) =
+        failure.primary.downcast_ref::<NGError>()
+    else {
+        return Err(error.into());
+    };
     assert!(matches!(
-        primary,
+        primary.downcast_ref::<DbErr>(),
         Some(DbErr::Exec(RuntimeErr::SqlxError(error)))
             if error.as_database_error().is_some_and(|cause| cause.code().as_deref() == Some("1811")
                 && cause.message() == "fixture automatically rolled back app deletion"
@@ -477,17 +491,16 @@ async fn app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout(
     ));
     let mut replacement = db.get_sqlite_connection_pool().acquire().await?;
     assert!(!replacement.is_in_transaction());
-    let old_markers: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='app_deletion_checkout_marker'",
-    )
-    .fetch_one(&mut *replacement)
-    .await?;
-    assert_eq!(old_markers, 0);
     let count_samples = "SELECT COUNT(*) FROM quota_alarm_app_sample WHERE app_id=101";
     let retained_samples: i64 = sqlx::query_scalar(count_samples)
         .fetch_one(&mut *replacement)
         .await?;
     assert_eq!(retained_samples, 1);
+    let retained_receipt: Vec<u8> = sqlx::query_scalar(witness_sql)
+        .fetch_one(&mut *replacement)
+        .await?;
+    assert_eq!(retained_receipt, prior);
+    assert_ne!(retained_receipt.as_slice(), operation_id.as_bytes());
     drop(replacement);
     assert_eq!(app_row_counts(&db, 101).await?, (1, 1, 1));
 
@@ -500,6 +513,11 @@ async fn app_delete_retains_both_sqlite_causes_and_retires_the_failed_checkout(
         .await?;
     assert_eq!(removed_samples, 0);
     owner.close().await?;
+    db.close().await?;
+    let (restarted, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+    assert_eq!(app_row_counts(&db, 101).await?, (0, 0, 0));
+    db.close().await?;
+    restarted.close().await?;
     Ok(())
 }
 
@@ -519,4 +537,68 @@ async fn app_row_counts(db: &DatabaseConnection, app_id: i32) -> Result<(i64, i6
         counts.try_get("", "subscriptions")?,
         counts.try_get("", "extensions")?,
     ))
+}
+
+/// Observe the check at its original transaction boundary while exercising the actual grant revision.
+#[derive(Debug)]
+struct QuotaOrigin {
+    budget: ByteBudget,
+    calls: Arc<AtomicUsize>,
+    at: Instant,
+}
+impl RequestOrigin for QuotaOrigin {
+    fn allocation_budget(&self) -> &ByteBudget {
+        &self.budget
+    }
+    fn received_at(&self) -> Instant {
+        self.at
+    }
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn check(&self) -> StdResult<()> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn output_owner(&self) -> StdResult<Output> {
+        Err(StdErrorKind::Unsupported.into())
+    }
+}
+
+fn quota_authority(
+    calls: &Arc<AtomicUsize>,
+    expected: i64,
+) -> Result<AppQueueAuthority, Box<dyn Error>> {
+    let original = ByteBudget::try_new(64 * 1024)?;
+    let origin = Shared::try_new(&original, || QuotaOrigin {
+        budget: original.clone(),
+        calls: Arc::clone(calls),
+        at: Instant::now(),
+    })?;
+    let session = Arc::new(AuthenticatedSessionLease {
+        principal: AuthenticatedPrincipal {
+            user_id: 1,
+            credential_generation: 1,
+            bootstrap_required: false,
+            claims: Claims {
+                jti: Uuid::nil().to_string(),
+                sub: "queue".into(),
+                iss: "queue".into(),
+                aud: None,
+                exp: 0,
+                nbf: 0,
+                iat: 0,
+                user_id: "1".into(),
+                username: "queue".into(),
+                access_token_expire: 0,
+            },
+        },
+        cancellation: Authority::new(AdmissionByteBudget::try_new(64 * 1024)?)?,
+    });
+    let (_, current) = watch::channel(1);
+    Ok(AppQueueAuthority {
+        request: origin.map(|value| value as &dyn RequestOrigin),
+        stopping: Arc::new(AtomicBool::new(false)),
+        grant: QuotaPublicationGrant::new(session, current, expected),
+    })
 }

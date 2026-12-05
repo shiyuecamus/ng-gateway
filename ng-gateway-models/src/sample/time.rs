@@ -1,6 +1,7 @@
 //! Explicit clock provenance and deterministic timestamp selection at output boundaries.
 
 use super::{PointSample, QualityValidity, SampleUpdateKind};
+use crate::sample::Freshness;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -97,7 +98,7 @@ impl PointSample {
             return Err("source observation requires reception time");
         }
         if self.received_time.is_none()
-            && (self.value.is_some() || self.freshness == super::Freshness::Current)
+            && (self.value.is_some() || self.freshness == Freshness::Current)
         {
             return Err("initialized or current point requires reception time");
         }
@@ -171,7 +172,8 @@ mod tests {
         value::NGValue,
     };
     use chrono::Duration;
-    use std::sync::Arc;
+    use serde_json::Value;
+    use std::{error::Error, sync::Arc};
 
     /// Test times are deliberately fixed so processing time cannot satisfy the assertions.
     fn received() -> DateTime<Utc> {
@@ -180,8 +182,7 @@ mod tests {
 
     /// All absence reasons retain a real reception clock and survive the canonical wire.
     #[test]
-    fn unavailable_source_times_never_become_source_instants(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn unavailable_source_times_never_become_source_instants() -> Result<(), Box<dyn Error>> {
         for status in [
             SourceTimeStatus::NotProvided,
             SourceTimeStatus::NotBound,
@@ -210,7 +211,7 @@ mod tests {
     /// An old source clock may correctly describe an unchanged value and is never rewritten.
     #[test]
     fn resolved_source_time_without_adverse_clock_evidence_is_preserved(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let source = received() - Duration::days(30);
         let sample =
             PointSample::observed(1, Arc::from("value"), NGValue::Boolean(true), received())
@@ -232,8 +233,7 @@ mod tests {
 
     /// Known clock faults affect exported selection while retaining the exact device timestamp.
     #[test]
-    fn unreliable_clock_fallback_preserves_all_source_evidence(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn unreliable_clock_fallback_preserves_all_source_evidence() -> Result<(), Box<dyn Error>> {
         for (failure, unsynchronized, validity, expected) in [
             (
                 Some(true),
@@ -310,7 +310,7 @@ mod tests {
 
     /// No initialization path may manufacture a source, reception or exported data time.
     #[test]
-    fn initialization_has_no_data_or_gateway_timestamp() -> Result<(), Box<dyn std::error::Error>> {
+    fn initialization_has_no_data_or_gateway_timestamp() -> Result<(), Box<dyn Error>> {
         let sample = PointSample::uninitialized(1, Arc::from("value"), received());
         assert_eq!(sample.data_time(), None);
         assert_eq!(sample.gateway_time(), None);
@@ -333,14 +333,14 @@ mod tests {
 
     /// Forged availability and derived timestamps are rejected at the wire boundary.
     #[test]
-    fn conflicting_or_forged_time_evidence_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    fn conflicting_or_forged_time_evidence_is_rejected() -> Result<(), Box<dyn Error>> {
         let sample =
             PointSample::observed(1, Arc::from("value"), NGValue::Boolean(true), received());
         let json = serde_json::to_value(&sample)?;
         for (field, value) in [
             ("sourceTimeStatus", serde_json::json!("provided")),
             ("sourceTime", serde_json::json!(received())),
-            ("dataTime", serde_json::Value::Null),
+            ("dataTime", Value::Null),
             ("reportTime", serde_json::json!(received())),
         ] {
             let mut forged = json.clone();

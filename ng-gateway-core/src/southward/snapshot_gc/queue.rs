@@ -2,7 +2,7 @@
 
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use parking_lot::Mutex;
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 use tokio::sync::Notify;
 
 const CAPACITY: usize = 1024;
@@ -25,7 +25,7 @@ pub(super) struct Receiver(Shared<Mailbox>);
 
 impl Mailbox {
     /// Admit the fixed array and actual shared control before constructing either endpoint.
-    pub(super) fn open(original: &ByteBudget) -> io::Result<(Sender, Receiver)> {
+    pub(super) fn open(original: &ByteBudget) -> StdResult<(Sender, Receiver)> {
         let mailbox = Shared::try_new(original, || Self {
             state: Mutex::new(Slots {
                 ids: [0; CAPACITY],
@@ -42,14 +42,14 @@ impl Mailbox {
 
 impl Sender {
     /// Refuse a full or retired worker without evicting any previously accepted device.
-    pub(super) fn try_send(&mut self, device_id: i32) -> io::Result<()> {
+    pub(super) fn try_send(&mut self, device_id: i32) -> StdResult<()> {
         {
             let mut slots = self.0.state.lock();
             if !slots.receiver_open {
-                return Err(io::ErrorKind::BrokenPipe.into());
+                return Err(StdErrorKind::BrokenPipe.into());
             }
             if slots.len == CAPACITY {
-                return Err(io::ErrorKind::WouldBlock.into());
+                return Err(StdErrorKind::WouldBlock.into());
             }
             let tail = (slots.head + slots.len) % CAPACITY;
             slots.ids[tail] = device_id;
@@ -104,15 +104,16 @@ mod tests {
     use ng_gateway_runtime::admission::ByteBudget;
     use std::{
         future::{poll_fn, Future},
-        io,
+        io::{Error, ErrorKind as StdErrorKind, Result as StdResult},
         mem::size_of,
         pin::pin,
         task::Poll,
         time::Duration,
     };
+    use tokio::time;
 
     #[tokio::test]
-    async fn full_fifo_reuses_backing() -> io::Result<()> {
+    async fn full_fifo_reuses_backing() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let baseline = original.used_bytes();
         let (mut sender, mut receiver) = Mailbox::open(&original)?;
@@ -127,7 +128,7 @@ mod tests {
         }
         assert_eq!(
             sender.try_send(CAPACITY as i32).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+            StdErrorKind::WouldBlock
         );
         assert_eq!(original.used_bytes(), retained);
         for id in 0..16 {
@@ -147,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_refuses_before_allocation() -> io::Result<()> {
+    fn fifo_refuses_before_allocation() -> StdResult<()> {
         let sizing = ByteBudget::try_new(64 * 1024)?;
         let (sized, sized_rx) = Mailbox::open(&sizing)?;
         let capacity = sizing.used_bytes();
@@ -155,10 +156,10 @@ mod tests {
 
         let original = ByteBudget::try_new(capacity)?;
         let baseline = original.used_bytes();
-        let remaining = original.reserve(1).ok_or(io::ErrorKind::OutOfMemory)?;
+        let remaining = original.reserve(1).ok_or(StdErrorKind::OutOfMemory)?;
         assert!(matches!(
             Mailbox::open(&original),
-            Err(error) if error.kind() == io::ErrorKind::OutOfMemory
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory
         ));
         assert_eq!(original.used_bytes(), baseline + 1);
         drop(remaining);
@@ -168,7 +169,7 @@ mod tests {
         assert_eq!(original.used_bytes(), capacity);
         assert_eq!(
             sender.try_send(7).unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
+            StdErrorKind::BrokenPipe
         );
         drop(sender);
         assert_eq!(original.used_bytes(), baseline);
@@ -176,7 +177,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_wait_preserves_wake() -> io::Result<()> {
+    async fn dropped_wait_preserves_wake() -> StdResult<()> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let (mut sender, mut receiver) = Mailbox::open(&original)?;
         {
@@ -189,9 +190,9 @@ mod tests {
         }
         sender.try_send(11)?;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            time::timeout(Duration::from_secs(1), receiver.recv())
                 .await
-                .map_err(io::Error::other)?,
+                .map_err(Error::other)?,
             Some(11)
         );
         let mut waiting = pin!(receiver.recv());
@@ -203,9 +204,9 @@ mod tests {
         .await;
         drop(sender);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), waiting)
+            time::timeout(Duration::from_secs(1), waiting)
                 .await
-                .map_err(io::Error::other)?,
+                .map_err(Error::other)?,
             None
         );
         Ok(())

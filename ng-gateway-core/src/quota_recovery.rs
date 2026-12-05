@@ -11,6 +11,7 @@ use ng_gateway_domain::{
     settings::Settings,
 };
 use ng_gateway_runtime::admission::ByteBudget;
+use tokio::task;
 
 /// At startup, only confirm the already loaded policy. No new file edit or live publication
 /// may substitute for the original intent and actual boot owner.
@@ -31,7 +32,7 @@ pub(crate) async fn reconcile<P: QuotaIntentFamily>(
         .ok_or(NGError::DataAdmission)?;
     let settings = settings.clone();
     let intent = change.intent.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = task::spawn_blocking(move || {
         // Startup runs at most one journal reconciliation at a time and joins it
         // before activation proceeds. File and parse backing retire with this credit.
         let _credit = credit;
@@ -96,6 +97,7 @@ mod tests {
         domain::resource_quota::{
             northward_events::NorthwardEventsQuotaPatch, QuotaAmount, QuotaEdit,
         },
+        lifecycle::installation::DatabaseOpen,
         settings::Sqlite,
     };
     use ng_gateway_repository::installation::SqliteRepository;
@@ -118,14 +120,16 @@ mod tests {
             let db_path = temporary.path().join("boot.sqlite");
             let database = Sqlite {
                 path: db_path.to_str().ok_or("invalid fixture path")?.into(),
-                auto_create: true,
-                max_connections: 1,
+                max_read_connections: 1,
                 ..Sqlite::default()
             };
             let original_database = ByteBudget::try_new(16 * 1024 * 1024)?;
-            let repository =
-                SqliteRepository::open(&database, original_database.clone(), [0x51; 32].into())
-                    .await?;
+            let repository = SqliteRepository::open(
+                &database,
+                original_database.clone().into(),
+                DatabaseOpen::InitializeEmpty([0x51; 32].into()),
+            )
+            .await?;
             let changes = repository.quota_changes();
             let original_settings = Settings::new(path.to_string_lossy().into_owned())?;
             let metrics = NGMetricsHub::new()?;
@@ -164,8 +168,12 @@ mod tests {
             drop(original);
             drop(original_receiver);
             repository.close().await?;
-            let repository =
-                SqliteRepository::open(&database, original_database, [0x51; 32].into()).await?;
+            let repository = SqliteRepository::open(
+                &database,
+                original_database.into(),
+                DatabaseOpen::Run([0x52; 32].into()),
+            )
+            .await?;
             let changes = repository.quota_changes();
             let settings = Settings::new(path.to_string_lossy().into_owned())?;
             let (sender, _receiver) = bounded(&metrics, "new-event-boot-owner", 2)?;

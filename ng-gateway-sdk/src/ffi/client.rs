@@ -14,6 +14,7 @@ use bytes::Bytes;
 use maitake_sync::{blocking::Mutex, spin::Spinlock, WaitQueue};
 use std::{
     ffi::c_void,
+    mem,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::{self, NonNull},
     slice,
@@ -97,7 +98,7 @@ impl HostObject {
     }
 
     pub(super) fn into_raw(mut self) -> NgNativeObject {
-        std::mem::replace(&mut self.raw, NgNativeObject::absent())
+        mem::replace(&mut self.raw, NgNativeObject::absent())
     }
 }
 

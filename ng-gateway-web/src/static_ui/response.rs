@@ -16,10 +16,17 @@ use actix_web::{
 };
 use bytes::Bytes;
 use futures_util::stream;
+use header::{
+    ContentEncoding, Encoding, HeaderName, IfMatch, IfModifiedSince, IfNoneMatch, IfRange,
+    IfUnmodifiedSince, Preference, Quality, QualityItem, Range,
+};
 use ng_gateway_runtime::admission::ByteLease;
+use ng_gateway_ui_manifest::UiManifestLimits;
 use std::{
     convert::Infallible,
+    mem,
     pin::Pin,
+    str,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -43,7 +50,7 @@ impl MessageBody for MultipartBody {
         if this.cursor == this.chunks.len() {
             return Poll::Ready(None);
         }
-        let chunk = std::mem::take(&mut this.chunks[this.cursor]);
+        let chunk = mem::take(&mut this.chunks[this.cursor]);
         this.cursor += 1;
         Poll::Ready(Some(Ok(chunk)))
     }
@@ -59,13 +66,11 @@ fn base(asset: &Asset, representation: &Representation, status: StatusCode) -> H
     ));
     response.insert_header((
         header::ACCEPT_RANGES,
-        HeaderValue::from_static(
-            if representation.encoding == header::ContentEncoding::Identity {
-                "bytes"
-            } else {
-                "none"
-            },
-        ),
+        HeaderValue::from_static(if representation.encoding == ContentEncoding::Identity {
+            "bytes"
+        } else {
+            "none"
+        }),
     ));
     if status != StatusCode::PRECONDITION_FAILED && status != StatusCode::RANGE_NOT_SATISFIABLE {
         response.insert_header((
@@ -89,32 +94,30 @@ fn conditional(
     representation: &Representation,
 ) -> Result<Option<StatusCode>, StatusCode> {
     if req.headers().contains_key(header::IF_MATCH) {
-        let value = header::IfMatch::parse(req).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if let header::IfMatch::Items(items) = value {
+        let value = IfMatch::parse(req).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let IfMatch::Items(items) = value {
             if !items.iter().any(|tag| tag.strong_eq(&representation.tag)) {
                 return Ok(Some(StatusCode::PRECONDITION_FAILED));
             }
         }
     } else if let (Some(modified), Ok(header::IfUnmodifiedSince(since))) =
-        (asset.modified, header::IfUnmodifiedSince::parse(req))
+        (asset.modified, IfUnmodifiedSince::parse(req))
     {
         if modified > since {
             return Ok(Some(StatusCode::PRECONDITION_FAILED));
         }
     }
     if req.headers().contains_key(header::IF_NONE_MATCH) {
-        let value = header::IfNoneMatch::parse(req).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let value = IfNoneMatch::parse(req).map_err(|_| StatusCode::BAD_REQUEST)?;
         let matches = match value {
-            header::IfNoneMatch::Any => true,
-            header::IfNoneMatch::Items(items) => {
-                items.iter().any(|tag| tag.weak_eq(&representation.tag))
-            }
+            IfNoneMatch::Any => true,
+            IfNoneMatch::Items(items) => items.iter().any(|tag| tag.weak_eq(&representation.tag)),
         };
         if matches {
             return Ok(Some(StatusCode::NOT_MODIFIED));
         }
     } else if let (Some(modified), Ok(header::IfModifiedSince(since))) =
-        (asset.modified, header::IfModifiedSince::parse(req))
+        (asset.modified, IfModifiedSince::parse(req))
     {
         if modified <= since {
             return Ok(Some(StatusCode::NOT_MODIFIED));
@@ -127,10 +130,10 @@ fn if_range(req: &HttpRequest, representation: &Representation) -> bool {
     if !req.headers().contains_key(header::IF_RANGE) {
         return true;
     }
-    match header::IfRange::parse(req) {
-        Ok(header::IfRange::EntityTag(tag)) => tag.strong_eq(&representation.tag),
+    match IfRange::parse(req) {
+        Ok(IfRange::EntityTag(tag)) => tag.strong_eq(&representation.tag),
         // A date is not a strong validator unless its uniqueness is proven.
-        Ok(header::IfRange::Date(_)) => false,
+        Ok(IfRange::Date(_)) => false,
         Err(_) => false,
     }
 }
@@ -170,8 +173,8 @@ fn multipart(
         .and_then(|n| n.checked_add(1))
         .ok_or(UiError::Overflow("multipart fragments"))?;
     let vector = count
-        .checked_mul(std::mem::size_of::<Bytes>())
-        .and_then(|n| n.checked_add(std::mem::size_of::<MultipartBody>()))
+        .checked_mul(mem::size_of::<Bytes>())
+        .and_then(|n| n.checked_add(mem::size_of::<MultipartBody>()))
         .ok_or(UiError::Overflow("multipart body"))?;
     let lease = service
         .control
@@ -181,8 +184,7 @@ fn multipart(
     let mut chunks = Vec::new();
     chunks.try_reserve_exact(count)?;
     let boundary = snapshot::boundary(&representation.tag, representation.boundary_suffix);
-    let boundary =
-        std::str::from_utf8(&boundary).map_err(|_| UiError::Invalid("multipart boundary"))?;
+    let boundary = str::from_utf8(&boundary).map_err(|_| UiError::Invalid("multipart boundary"))?;
     let mut metadata = 0usize;
     let mut length = 0u64;
     for (index, (start, end)) in ranges.iter().copied().enumerate() {
@@ -267,9 +269,6 @@ pub(super) fn serve(req: &HttpRequest, service: &UiService) -> HttpResponse {
     serve_before(req, service, deadline)
 }
 
-#[cfg(test)]
-thread_local! { pub(super) static REVOKE_BEFORE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-
 /// Keep one original request deadline through every status and conditional result.
 pub(super) fn serve_before(
     req: &HttpRequest,
@@ -289,9 +288,8 @@ pub(super) fn serve_before(
         .control
         .quota
         .observe_retained(service.control.budget.used_bytes());
-    #[cfg(test)]
-    if REVOKE_BEFORE_PUBLICATION.replace(false) {
-        service.control.revoke(super::preparation::Reason::Stopping);
+    if let Some(checkpoint) = service.control.before_publication.get() {
+        checkpoint(&service.control);
     }
     if can_publish(service, deadline) {
         response
@@ -396,13 +394,13 @@ fn prepared_response(req: &HttpRequest, service: &UiService, deadline: Instant) 
             || decoded
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))))
-        || matches!(decoded.as_ref(), "/health" | "/metrics")
+        || (decoded == "/health" || decoded.starts_with("/health/") || decoded == "/metrics")
     {
         return HttpResponse::NotFound().finish();
     }
     let key = decoded.strip_prefix('/').unwrap_or(&decoded);
     let key = if key.is_empty() { "index.html" } else { key };
-    let limits: ng_gateway_ui_manifest::UiManifestLimits = policy.into();
+    let limits: UiManifestLimits = policy.into();
     if limits.validate_path(key).is_err() {
         return HttpResponse::BadRequest().finish();
     }
@@ -446,8 +444,7 @@ fn prepared_response(req: &HttpRequest, service: &UiService, deadline: Instant) 
             .streaming(stream::empty::<Result<Bytes, Infallible>>());
     }
     if let Some(raw) = req.headers().get(header::RANGE).filter(|_| {
-        representation.encoding == header::ContentEncoding::Identity
-            && if_range(req, representation)
+        representation.encoding == ContentEncoding::Identity && if_range(req, representation)
     }) {
         if raw.len() > policy.max_range_header_bytes {
             service
@@ -474,9 +471,9 @@ fn prepared_response(req: &HttpRequest, service: &UiService, deadline: Instant) 
         if representation.body.is_empty() {
             return unsatisfied(service, asset, representation);
         }
-        match header::Range::parse(req) {
-            Ok(header::Range::Unregistered(..)) => {}
-            Ok(header::Range::Bytes(specifications)) => {
+        match Range::parse(req) {
+            Ok(Range::Unregistered(..)) => {}
+            Ok(Range::Bytes(specifications)) => {
                 service
                     .control
                     .quota
@@ -550,11 +547,11 @@ fn representation<'a>(
         return Ok(&asset.identity);
     }
     let encodings = [
-        header::ContentEncoding::Identity,
-        header::ContentEncoding::Brotli,
-        header::ContentEncoding::Zstd,
-        header::ContentEncoding::Gzip,
-        header::ContentEncoding::Deflate,
+        ContentEncoding::Identity,
+        ContentEncoding::Brotli,
+        ContentEncoding::Zstd,
+        ContentEncoding::Gzip,
+        ContentEncoding::Deflate,
     ];
     let mut qualities = [None; 5];
     let mut wildcard = None;
@@ -570,18 +567,18 @@ fn representation<'a>(
             // The aggregate parser discards invalid items. Parse each standard
             // QualityItem directly so an invalid q-value cannot become identity.
             let item = raw
-                .parse::<header::QualityItem<header::Preference<header::Encoding>>>()
+                .parse::<QualityItem<Preference<Encoding>>>()
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
             let destination = match item.item {
-                header::Preference::Any => Some(&mut wildcard),
-                header::Preference::Specific(header::Encoding::Known(known)) => encodings
+                Preference::Any => Some(&mut wildcard),
+                Preference::Specific(Encoding::Known(known)) => encodings
                     .iter()
                     .position(|supported| *supported == known)
                     .map(|index| &mut qualities[index]),
-                header::Preference::Specific(header::Encoding::Unknown(token)) => {
+                Preference::Specific(Encoding::Unknown(token)) => {
                     // Reuse the standard HTTP token grammar; typed QualityItem can
                     // leave an extra parameter embedded in an otherwise unknown name.
-                    header::HeaderName::from_bytes(token.as_bytes())
+                    HeaderName::from_bytes(token.as_bytes())
                         .map_err(|_| StatusCode::BAD_REQUEST)?;
                     None
                 }
@@ -598,8 +595,8 @@ fn representation<'a>(
         return Ok(&asset.identity);
     }
     let identity_allowed = qualities[0].map_or_else(
-        || wildcard != Some(header::Quality::ZERO),
-        |quality| quality > header::Quality::ZERO,
+        || wildcard != Some(Quality::ZERO),
+        |quality| quality > Quality::ZERO,
     );
     // Range is evaluated on identity when the client accepts it. Otherwise the
     // valid Range is ignored and the complete negotiated coded body is served.
@@ -608,11 +605,9 @@ fn representation<'a>(
         return Ok(&asset.identity);
     }
     let mut selected = None;
-    let mut quality = header::Quality::ZERO;
+    let mut quality = Quality::ZERO;
     for (index, candidate) in asset.coded.iter().enumerate() {
-        let candidate_quality = qualities[index + 1]
-            .or(wildcard)
-            .unwrap_or(header::Quality::ZERO);
+        let candidate_quality = qualities[index + 1].or(wildcard).unwrap_or(Quality::ZERO);
         if candidate_quality > quality {
             selected = Some(candidate);
             quality = candidate_quality;

@@ -6,12 +6,13 @@ use crate::{
         TemplateMetadata, UiDataType, Union, UnionCase,
     },
 };
-use calamine::{Reader, Xlsx};
+use calamine::{Data, Reader, Xlsx};
 use std::{
     error::Error,
     io::{Cursor, Write},
+    mem,
 };
-use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -297,7 +298,7 @@ fn real_invalid_workbook_keeps_exact_totals_but_only_bounded_field_diagnostics()
         result
             .errors
             .iter()
-            .map(|error| std::mem::size_of_val(error)
+            .map(|error| mem::size_of_val(error)
                 + error.field.capacity()
                 + error.message.capacity())
             .sum::<usize>()
@@ -397,7 +398,7 @@ fn remaining_resource_dimensions_refuse_at_their_actual_consumer_and_recover() -
             "{resource}"
         );
     }
-    let cell_bytes = 6 * std::mem::size_of::<calamine::Data>()
+    let cell_bytes = 6 * mem::size_of::<Data>()
         + "Device Name".len()
         + "Device Type".len()
         + "firstmetersecondmeter".len();
@@ -427,7 +428,7 @@ fn remaining_resource_dimensions_refuse_at_their_actual_consumer_and_recover() -
         ..limits
     };
     limit_is(accepts(&bytes, &small), "workbook sheets");
-    let zip = zip::ZipArchive::new(Cursor::new(&bytes))?;
+    let zip = ZipArchive::new(Cursor::new(&bytes))?;
     let (mut shared_bytes, mut style_bytes) = (0, 0);
     for index in 0..zip.len() {
         let entry = zip.by_index_data(index)?;
@@ -482,7 +483,7 @@ fn remaining_resource_dimensions_refuse_at_their_actual_consumer_and_recover() -
     )?;
     writer.write_all(text.as_bytes())?;
     let compressed = writer.finish()?.into_inner();
-    let zip = zip::ZipArchive::new(Cursor::new(&compressed))?;
+    let zip = ZipArchive::new(Cursor::new(&compressed))?;
     let entry = zip.by_index_data(0)?;
     let ratio = entry.size().div_ceil(entry.compressed_size());
     assert!(ratio > 1);

@@ -1,5 +1,11 @@
 /* Independent Snap7 server fixture. The reference library owns every wire byte. */
+#if defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include "snap7.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,13 +56,35 @@ int main(int argc, char **argv) {
         Srv_Destroy(&server);
         return 5;
     }
+    Dl_info identity;
+    if (!dladdr((const void *)Srv_Create, &identity) || !identity.dli_fname) {
+        Srv_Stop(server);
+        Srv_Destroy(&server);
+        return 7;
+    }
+    printf("NATIVE_IDENTITY Snap7 image=%s\n", identity.dli_fname);
     printf("READY %u\n", port);
     fflush(stdout);
-    while (!stopping) usleep(10000);
+    struct pollfd supervisor = { .fd = STDIN_FILENO, .events = POLLIN };
+    while (!stopping) {
+        const int observed = poll(&supervisor, 1, 100);
+        if (observed < 0 && errno != EINTR) {
+            Srv_Stop(server);
+            Srv_Destroy(&server);
+            return 8;
+        }
+        if (observed <= 0) {
+            continue;
+        }
+        char command[16];
+        if (!fgets(command, sizeof(command), stdin) || strcmp(command, "stop\n") == 0) {
+            stopping = 1;
+        }
+    }
     if (Srv_Stop(server)) return 6;
     Srv_Destroy(&server);
     printf("FINAL ");
     for (unsigned int index = 0; index < sizeof(memory); index++) printf("%02x", memory[index]);
-    printf("\n");
-    return 0;
+    printf("\nNATIVE_TERMINAL server_stopped=true\n");
+    return EXIT_SUCCESS;
 }

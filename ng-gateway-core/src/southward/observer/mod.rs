@@ -17,7 +17,7 @@ use ng_gateway_sdk::{
     southward::transport::SouthwardTransportMeter,
     supervision::{
         observer::{Observer, ObserverFactory, SouthwardObserverLabels},
-        state::{ConnectionState, Phase, RetryBudgetSnapshot},
+        state::{ConnectionState, FailureReport, Phase, RetryBudgetSnapshot},
     },
 };
 use std::{
@@ -163,7 +163,7 @@ impl Observer for SouthwardChannelObserver {
         self.ingress.notify();
     }
 
-    fn on_failure(&self, _: &ng_gateway_sdk::supervision::state::FailureReport) {
+    fn on_failure(&self, _: &FailureReport) {
         // Failure counts are handled by phase transitions.
     }
 

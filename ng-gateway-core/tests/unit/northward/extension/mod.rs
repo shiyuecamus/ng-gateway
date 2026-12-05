@@ -2,19 +2,31 @@ use super::{
     super::alarm_monitor::{ExtensionStoreSourceProbe, QuotaAlarmMonitor},
     *,
 };
+use ::chrono::{Duration as ChronoDuration, Utc};
+use ::futures::{
+    executor,
+    task::{self as futures_task, ArcWake},
+};
+use ::tempfile::TempDir;
 use futures::FutureExt;
-use ng_gateway_common::settings::resource_quotas::{configuration, QuotaFileWriter};
+use ng_gateway_common::{
+    metrics::NGMetricsHub,
+    settings::resource_quotas::{configuration, QuotaFileWriter},
+};
 use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticatedSessionLease},
     domain::{
         auth::Claims,
         resource_alarm::{
-            QuotaAlarm, QuotaAlarmAction, QuotaAlarmPhase, QuotaAlarmRuleEdit, QuotaAlarmScope,
+            QuotaAlarm, QuotaAlarmAction, QuotaAlarmHealth, QuotaAlarmPhase, QuotaAlarmRuleEdit,
+            QuotaAlarmScope,
         },
         resource_quota::{
             ExtensionStoreQuotaPatch, QuotaAmount, QuotaChangePhase, QuotaEdit, QuotaPolicyWitness,
         },
     },
+    error::auth::AuthError,
+    lifecycle::StartupContext,
     ports::{
         quota_alarm::QuotaAlarmReader, quota_journal::QuotaIntent,
         runtime_quotas::QuotaPublicationGrant,
@@ -23,17 +35,43 @@ use ng_gateway_domain::{
 };
 use ng_gateway_native::{budget::HostBudgetProvider, extension::ExtensionStoreProvider};
 use ng_gateway_repository::installation::SqliteRepository;
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::{admission::ByteBudget, cancellation::Cancellation};
 use ng_gateway_sdk::{
     admission::ByteBudget as SessionBudget, cancellation::Authority,
     ffi::extension::NativeExtensionStore,
 };
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
-use std::{error::Error, num::NonZeroU64, task::Context, time::Duration};
-use tokio::task::JoinSet;
+use serde_json::Value;
+use std::{
+    error::Error, fs, num::NonZeroU64, path::Path, slice, task::Context, thread, time::Duration,
+};
+use tokio::{
+    runtime::Handle as RuntimeHandle,
+    sync::{watch, Notify},
+    task::{self, JoinSet},
+    time,
+};
+use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn observed_hub(
+    store: AppExtensionStore,
+    runtime: Handle,
+    limits: ExtensionStoreSettings,
+) -> NGResult<(HostExtensionStoreHub, Arc<ActorObservation>)> {
+    let hub = HostExtensionStoreHub::new(store, runtime, limits)?;
+    let observation = Arc::new(ActorObservation::default());
+    hub.owner
+        .state
+        .observation
+        .set(Arc::clone(&observation))
+        .map_err(|_| {
+            NGError::InvalidStateError("extension observation is already installed".into())
+        })?;
+    Ok((hub, observation))
+}
 
 #[path = "../native_northward_instance/mod.rs"]
 mod native_instance;
@@ -61,21 +99,22 @@ fn alarm_grant(revision: i64) -> TestResult<QuotaPublicationGrant> {
         },
         cancellation: Authority::new(SessionBudget::try_new(64 * 1024)?)?,
     });
-    let (_, policy) = tokio::sync::watch::channel(1);
+    let (_, policy) = watch::channel(1);
     Ok(QuotaPublicationGrant::new(session, policy, revision))
 }
 
 struct StoreFixture {
     repository: SqliteRepository,
     db: DatabaseConnection,
-    _directory: tempfile::TempDir,
+    _directory: TempDir,
 }
 
-/// Use one physical installed checkout for the actor and direct fixture assertions.
+/// Retain the actual single reader and pin a shared SQLite lock when testing writer retirement.
 async fn database() -> TestResult<StoreFixture> {
     let directory = tempfile::tempdir()?;
     let (repository, db) =
-        InstalledSqlite::open_at_with_pool(&directory.path().join("extension.sqlite")).await?;
+        InstalledSqlite::open_at_with_reader_pool(&directory.path().join("extension.sqlite"))
+            .await?;
     Ok(StoreFixture {
         repository,
         db,
@@ -88,9 +127,15 @@ async fn blocked_database_cannot_create_an_unbounded_extension_mailbox() -> Test
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         ExtensionStoreSettings::default(),
     )?;
     hub.start(&startup()?).await?;
@@ -100,7 +145,7 @@ async fn blocked_database_cannot_create_an_unbounded_extension_mailbox() -> Test
         requests.spawn(async move { client.exists("probe").await });
     }
     let rejected = matches!(
-        tokio::time::timeout(Duration::from_millis(100), requests.join_next()).await,
+        time::timeout(Duration::from_millis(100), requests.join_next()).await,
         Ok(Some(Ok(Err(NorthwardError::ResourceExhausted { .. }))))
     );
     blocked.rollback().await?;
@@ -134,14 +179,20 @@ async fn live_quota_decrease_and_increase_keep_original_sql_and_mailbox_ownershi
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
     let initial = ExtensionStoreSettings {
         max_pending: 2,
         request_timeout_ms: 5000,
         ..limits()
     };
-    let hub = HostExtensionStoreHub::new(
+    let (hub, observation) = observed_hub(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         initial,
     )?;
     hub.start(&startup()?).await?;
@@ -150,7 +201,7 @@ async fn live_quota_decrease_and_increase_keep_original_sql_and_mailbox_ownershi
     let owner = hub.quota_snapshot().owner_id;
     let mut first = Box::pin(a.set_raw("old-active", serde_json::json!(1)));
     assert!(first.as_mut().now_or_never().is_none());
-    tokio::time::timeout(Duration::from_secs(1), hub.owner.state.started.notified()).await?;
+    time::timeout(Duration::from_secs(1), observation.started.notified()).await?;
     let mut second = Box::pin(b.set_raw("old-queue", serde_json::json!(2)));
     assert!(second.as_mut().now_or_never().is_none());
     let before = hub.quota_snapshot();
@@ -206,7 +257,7 @@ async fn live_quota_decrease_and_increase_keep_original_sql_and_mailbox_ownershi
         ..initial
     };
     assert!(matches!(
-        hub.publish_quota(uuid::Uuid::nil(), bytes_revision, high),
+        hub.publish_quota(Uuid::nil(), bytes_revision, high),
         Err(NGError::ConfigurationConflict(_))
     ));
     let high_revision = hub.publish_quota(owner, bytes_revision, high)?;
@@ -225,7 +276,7 @@ async fn live_quota_decrease_and_increase_keep_original_sql_and_mailbox_ownershi
     );
     assert_eq!(saturated.bytes.used.0, 6144);
     blocked.rollback().await?;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         tokio::try_join!(first, second, third)
     })
     .await??;
@@ -261,7 +312,7 @@ async fn next_operation_policy_preserves_queued_result_and_original_deadline() -
     };
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         initial,
     )?;
     hub.start(&startup()?).await?;
@@ -298,7 +349,7 @@ async fn next_operation_policy_preserves_queued_result_and_original_deadline() -
         client.set_raw("too-long", original.clone()).await,
         Err(NorthwardError::ResourceExhausted { .. })
     ));
-    let timeout = tokio::time::timeout(Duration::from_secs(2), client.exists("legacy")).await?;
+    let timeout = time::timeout(Duration::from_secs(2), client.exists("legacy")).await?;
     assert!(matches!(
         timeout,
         Err(NorthwardError::Timeout { timeout_ms: 25, .. })
@@ -312,7 +363,7 @@ async fn next_operation_policy_preserves_queued_result_and_original_deadline() -
     );
 
     block.rollback().await?;
-    let (count, value) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (count, value) = time::timeout(Duration::from_secs(2), async {
         tokio::try_join!(active, queued)
     })
     .await??;
@@ -345,7 +396,7 @@ async fn extension_refusal_window_evicts_details_without_losing_counts_or_leakin
     let initial = limits();
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         initial,
     )?;
     hub.start(&startup()?).await?;
@@ -381,12 +432,18 @@ async fn byte_capacity_is_reserved_for_the_response_before_starting_a_request() 
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
     let mut budget = limits();
     budget.max_pending = 8;
     budget.max_bytes = budget.max_request_bytes + budget.max_result_bytes;
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         budget,
     )?;
     hub.start(&startup()?).await?;
@@ -411,17 +468,17 @@ async fn accepted_settled_reply_has_no_lingering_producer_admission() -> TestRes
     let mut budget = limits();
     budget.request_timeout_ms = 5000;
     budget.max_bytes = budget.max_request_bytes + budget.max_result_bytes;
-    let hub = HostExtensionStoreHub::new(
+    let (hub, observation) = observed_hub(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         budget,
     )?;
     hub.start(&startup()?).await?;
     let pause = Arc::new(ReplyPublicationPause::default());
-    *hub.owner.state.reply_publication_pause.lock().await = Some(Arc::clone(&pause));
+    *observation.reply_publication_pause.lock().await = Some(Arc::clone(&pause));
     let client = hub.client(1);
     assert_eq!(client.len().await?, 0);
-    tokio::time::timeout(Duration::from_secs(1), pause.published.notified()).await?;
+    time::timeout(Duration::from_secs(1), pause.published.notified()).await?;
     let successful = hub.quota_snapshot();
     assert_eq!(successful.successful_handoffs.0, 1);
     assert!(successful.last_successful_handoff_age_ms.is_some());
@@ -445,39 +502,45 @@ async fn deadline_expires_queued_work_but_shutdown_retains_started_sql_until_joi
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
-    let hub = HostExtensionStoreHub::new(
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
+    let (hub, observation) = observed_hub(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         limits(),
     )?;
     hub.start(&startup()?).await?;
     let client = hub.client(1);
     let mut started = Box::pin(client.set_raw("started", serde_json::json!(1)));
     assert!(started.as_mut().now_or_never().is_none());
-    tokio::time::timeout(Duration::from_secs(1), hub.owner.state.started.notified()).await?;
+    time::timeout(Duration::from_secs(1), observation.started.notified()).await?;
     let mut queued = Box::pin(client.set_raw("expired", serde_json::json!(2)));
     assert!(queued.as_mut().now_or_never().is_none());
-    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+    let (first, second) = time::timeout(Duration::from_secs(2), async {
         tokio::join!(started, queued)
     })
     .await?;
     assert!(
-        matches!(first, Err(NorthwardError::Timeout { operation, .. }) if operation.contains("submitted"))
+        matches!(&first, Err(NorthwardError::Timeout { operation, .. }) if operation.contains("submitted")),
+        "{first:?}"
     );
     assert!(
-        matches!(second, Err(NorthwardError::Timeout { operation, .. }) if operation.contains("no database operation"))
+        matches!(&second, Err(NorthwardError::Timeout { operation, .. }) if operation.contains("no database operation")),
+        "{second:?}"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), hub.shutdown())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(20), hub.shutdown())
+        .await
+        .is_err());
     assert!(matches!(
         client.set_raw("after-stop", serde_json::json!(3)).await,
         Err(NorthwardError::NotConnected)
     ));
     blocked.rollback().await?;
-    tokio::time::timeout(Duration::from_secs(2), hub.shutdown()).await??;
+    time::timeout(Duration::from_secs(2), hub.shutdown()).await??;
     let stored = store_fixture
         .repository
         .app_extensions()
@@ -505,25 +568,31 @@ async fn cancellation_before_execution_never_mutates_storage_and_receipts_keep_c
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
     let mut budget = limits();
     budget.request_timeout_ms = 5000;
     budget.max_pending = 2;
-    let hub = HostExtensionStoreHub::new(
+    let (hub, observation) = observed_hub(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         budget,
     )?;
     hub.start(&startup()?).await?;
     let client = hub.client(1);
     let mut active = Box::pin(client.set_raw("active", serde_json::json!(1)));
     assert!(active.as_mut().now_or_never().is_none());
-    tokio::time::timeout(Duration::from_secs(1), hub.owner.state.started.notified()).await?;
+    time::timeout(Duration::from_secs(1), observation.started.notified()).await?;
     let mut cancelled = Box::pin(client.set_raw("cancelled", serde_json::json!(2)));
     assert!(cancelled.as_mut().now_or_never().is_none());
     drop(cancelled);
     blocked.rollback().await?;
     // Completion leaves the receipt in its bounded oneshot until the caller accepts it.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    time::sleep(Duration::from_millis(30)).await;
     assert!(hub.quota_snapshot().pending.available.0 < 2);
     active.await?;
     assert!(!client.exists("cancelled").await?);
@@ -538,21 +607,21 @@ async fn plugin_without_a_tokio_runtime_uses_the_host_database_and_timer() -> Te
     let store_fixture = database().await?;
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         limits(),
     )?;
     hub.start(&startup()?).await?;
     let client = hub.client(1);
-    let native = std::thread::spawn(move || {
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        futures::executor::block_on(async {
+    let native = thread::spawn(move || {
+        assert!(RuntimeHandle::try_current().is_err());
+        executor::block_on(async {
             client
                 .set_raw("credential", serde_json::json!({"version": 1}))
                 .await?;
             client.get_raw("credential").await
         })
     });
-    let value = tokio::task::spawn_blocking(move || native.join())
+    let value = task::spawn_blocking(move || native.join())
         .await?
         .map_err(|_| "plugin thread panicked")??;
     assert_eq!(value, Some(serde_json::json!({"version": 1})));
@@ -564,7 +633,7 @@ async fn plugin_without_a_tokio_runtime_uses_the_host_database_and_timer() -> Te
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_storage_distinguishes_null_and_app_scope() -> TestResult {
     let store_fixture = database().await?;
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = RuntimeHandle::current();
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
         runtime.clone(),
@@ -588,25 +657,22 @@ async fn native_storage_distinguishes_null_and_app_scope() -> TestResult {
     // SAFETY: Both installed providers stay alive while their clients retain this table.
     let first = unsafe { NativeExtensionStore::from_abi(left.callbacks(), &sdk) }?;
     let second = unsafe { NativeExtensionStore::from_abi(right.callbacks(), &sdk) }?;
-    let native = std::thread::spawn(move || {
-        assert!(tokio::runtime::Handle::try_current().is_err());
-        futures::executor::block_on(async {
+    let native = thread::spawn(move || {
+        assert!(RuntimeHandle::try_current().is_err());
+        executor::block_on(async {
             assert_eq!(first.get_raw("shared").await?, None);
-            first.set_raw("shared", serde_json::Value::Null).await?;
+            first.set_raw("shared", Value::Null).await?;
             second
                 .set_raw("shared", serde_json::json!({"app":2}))
                 .await?;
-            assert_eq!(
-                first.get_raw("shared").await?,
-                Some(serde_json::Value::Null)
-            );
+            assert_eq!(first.get_raw("shared").await?, Some(Value::Null));
             assert_eq!(
                 second.get_raw("shared").await?,
                 Some(serde_json::json!({"app":2}))
             );
             assert_eq!(
                 first.get_many_raw(&["shared", "missing"]).await?,
-                HashMap::from([("shared".into(), serde_json::Value::Null)])
+                HashMap::from([("shared".into(), Value::Null)])
             );
             assert_eq!(first.keys().await?, ["shared"]);
             assert_eq!(second.len().await?, 1);
@@ -614,11 +680,23 @@ async fn native_storage_distinguishes_null_and_app_scope() -> TestResult {
             assert!(first.delete("shared").await?);
             assert_eq!(first.get_raw("shared").await?, None);
             assert!(second.exists("shared").await?);
-            assert_eq!(first.clear().await?, 0);
+            first.set_raw("retired-a", Value::Null).await?;
+            first.set_raw("retired-b", Value::Null).await?;
+            first.set_raw("retained", Value::Null).await?;
+            assert_eq!(
+                first
+                    .delete_many(&["retired-a", "retired-a", "retired-b", "shared"])
+                    .await?,
+                2
+            );
+            assert_eq!(first.delete_many(&["retired-a", "retired-b"]).await?, 0);
+            assert_eq!(first.keys().await?, ["retained"]);
+            assert!(second.exists("shared").await?);
+            assert_eq!(first.clear().await?, 1);
             Ok::<_, NorthwardError>(())
         })
     });
-    tokio::task::spawn_blocking(move || native.join())
+    task::spawn_blocking(move || native.join())
         .await?
         .map_err(|_| "native caller thread panicked")??;
     assert_eq!(
@@ -637,7 +715,7 @@ async fn native_storage_distinguishes_null_and_app_scope() -> TestResult {
     // SAFETY: Stale metadata is checked by the original live application provider.
     let stale_client = unsafe { NativeExtensionStore::from_abi(stale, &sdk) }?;
     assert!(matches!(
-        stale_client.set_raw("stale", serde_json::Value::Null).await,
+        stale_client.set_raw("stale", Value::Null).await,
         Err(NorthwardError::NotConnected)
     ));
     let expired_at = Instant::now()
@@ -672,12 +750,18 @@ async fn native_abandonment_preserves_started_sql() -> TestResult {
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
-    let runtime = tokio::runtime::Handle::current();
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
+    let runtime = RuntimeHandle::current();
     let options = ExtensionStoreSettings {
         request_timeout_ms: 5000,
         ..limits()
     };
-    let hub = HostExtensionStoreHub::new(
+    let (hub, observation) = observed_hub(
         store_fixture.repository.app_extensions(),
         runtime.clone(),
         options,
@@ -691,15 +775,13 @@ async fn native_abandonment_preserves_started_sql() -> TestResult {
     let client = unsafe { NativeExtensionStore::from_abi(provider.callbacks(), &sdk) }?;
     let mut waiting = Box::pin(client.set_raw("started-native", serde_json::json!({"sequence":1})));
     assert!(waiting.as_mut().now_or_never().is_none());
-    tokio::time::timeout(Duration::from_secs(2), hub.owner.state.started.notified()).await?;
+    time::timeout(Duration::from_secs(2), observation.started.notified()).await?;
     drop(waiting);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), hub.shutdown())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(25), hub.shutdown())
+        .await
+        .is_err());
     blocked.rollback().await?;
-    tokio::time::timeout(Duration::from_secs(2), hub.shutdown()).await??;
+    time::timeout(Duration::from_secs(2), hub.shutdown()).await??;
     assert_eq!(
         store_fixture
             .repository
@@ -717,9 +799,9 @@ async fn native_abandonment_preserves_started_sql() -> TestResult {
 }
 
 #[derive(Default)]
-struct NativeReplyWake(tokio::sync::Notify);
+struct NativeReplyWake(Notify);
 
-impl futures::task::ArcWake for NativeReplyWake {
+impl ArcWake for NativeReplyWake {
     fn wake_by_ref(owned: &Arc<Self>) {
         owned.0.notify_one();
     }
@@ -730,12 +812,18 @@ async fn native_delivery_requires_waiter_consumption() -> TestResult {
     let store_fixture = database().await?;
     let db = store_fixture.db.clone();
     let blocked = db.begin().await?;
-    let runtime = tokio::runtime::Handle::current();
+    blocked
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) FROM app_ext",
+        ))
+        .await?;
+    let runtime = RuntimeHandle::current();
     let options = ExtensionStoreSettings {
         request_timeout_ms: 5000,
         ..limits()
     };
-    let hub = HostExtensionStoreHub::new(
+    let (hub, observation) = observed_hub(
         store_fixture.repository.app_extensions(),
         runtime.clone(),
         options,
@@ -750,18 +838,18 @@ async fn native_delivery_requires_waiter_consumption() -> TestResult {
     let mut waiting = Box::pin(client.set_raw("published-native", serde_json::json!(1)));
     let wake = Arc::new(NativeReplyWake::default());
     {
-        let waker = futures::task::waker(Arc::clone(&wake));
+        let waker = futures_task::waker(Arc::clone(&wake));
         let mut context = Context::from_waker(&waker);
         assert!(waiting.as_mut().poll(&mut context).is_pending());
     }
-    tokio::time::timeout(Duration::from_secs(2), hub.owner.state.started.notified()).await?;
+    time::timeout(Duration::from_secs(2), observation.started.notified()).await?;
     blocked.rollback().await?;
     // Observe the C receiver publishing the result. The original waiter never polls it again.
-    tokio::time::timeout(Duration::from_secs(2), wake.0.notified()).await?;
+    time::timeout(Duration::from_secs(2), wake.0.notified()).await?;
     drop(waiting);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         while hub.quota_snapshot().pending.available.0 != 4 {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -781,7 +869,7 @@ async fn input_and_legacy_result_limits_reject_without_partial_success() -> Test
     let store_fixture = database().await?;
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         limits(),
     )?;
     hub.start(&startup()?).await?;
@@ -808,7 +896,12 @@ async fn input_and_legacy_result_limits_reject_without_partial_success() -> Test
     store_fixture
         .repository
         .app_extensions()
-        .upsert(1, "legacy".into(), serde_json::json!("a".repeat(2048)))
+        .upsert(
+            1,
+            "legacy".into(),
+            serde_json::json!("a".repeat(2048)),
+            Instant::now() + Duration::from_secs(5),
+        )
         .await?;
     assert!(matches!(
         client.get_raw("legacy").await,
@@ -839,7 +932,7 @@ async fn deepest_advertised_value_roundtrips_without_exhausting_the_internal_dec
     budget.max_json_depth = 64;
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         budget,
     )?;
     hub.start(&startup()?).await?;
@@ -865,7 +958,7 @@ async fn database_and_join_failures_never_turn_into_success_on_retry() -> TestRe
     let db = store_fixture.db.clone();
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         limits(),
     )?;
     hub.start(&startup()?).await?;
@@ -883,7 +976,7 @@ async fn database_and_join_failures_never_turn_into_success_on_retry() -> TestRe
         .as_ref()
         .ok_or("missing actor")?
         .abort();
-    tokio::time::timeout(Duration::from_secs(1), hub.tx.closed()).await?;
+    time::timeout(Duration::from_secs(1), hub.tx.closed()).await?;
     let exited = hub.quota_snapshot();
     assert!(!exited.accepting);
     assert!(matches!(
@@ -913,7 +1006,7 @@ async fn preparation_is_taskless_and_closed_preparation_never_reactivates() -> T
     let store_fixture = database().await?;
     let hub = HostExtensionStoreHub::new(
         store_fixture.repository.app_extensions(),
-        tokio::runtime::Handle::current(),
+        RuntimeHandle::current(),
         limits(),
     )?;
     {
@@ -949,8 +1042,8 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
     )
     .await?;
 
-    let runtime = tokio::runtime::Handle::current();
-    let hub = HostExtensionStoreHub::new(
+    let runtime = RuntimeHandle::current();
+    let (hub, observation) = observed_hub(
         repository.app_extensions(),
         runtime.clone(),
         ExtensionStoreSettings {
@@ -962,10 +1055,10 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
     let context = startup()?;
     hub.start(&context).await?;
     let hold = Arc::new(ReplyPublicationPause::default());
-    *hub.owner.state.reply_publication_pause.lock().await = Some(Arc::clone(&hold));
+    *observation.reply_publication_pause.lock().await = Some(Arc::clone(&hold));
     let client = hub.client(1);
     assert_eq!(client.len().await?, 0);
-    tokio::time::timeout(Duration::from_secs(1), hold.published.notified()).await?;
+    time::timeout(Duration::from_secs(1), hold.published.notified()).await?;
     let mut first = Box::pin(client.exists("first"));
     let mut second = Box::pin(client.exists("second"));
     assert!(first.as_mut().now_or_never().is_none());
@@ -985,7 +1078,7 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
             &runtime,
             &context,
             alarm_source(directory.path())?,
-            Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?),
+            Arc::new(NGMetricsHub::new()?),
         )
         .await?;
     let firing = wait_for_alarm(reader.as_ref(), |alarm| {
@@ -997,14 +1090,14 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
     let writer = repository.quota_alarm_writer();
     let grant = alarm_grant(1)?;
     let stale_grant = alarm_grant(0)?;
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(15);
+    let expires = Utc::now() + ChronoDuration::seconds(15);
     let acknowledge = QuotaAlarmAction {
         acknowledge: true,
         silence_until: Some(expires),
         reason: "Investigating original storage pressure".into(),
     };
     let too_long = QuotaAlarmAction {
-        silence_until: Some(chrono::Utc::now() + chrono::Duration::days(2)),
+        silence_until: Some(Utc::now() + ChronoDuration::days(2)),
         ..acknowledge.clone()
     };
     assert!(matches!(
@@ -1023,13 +1116,11 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
                 &stale_grant
             )
             .await,
-        Err(NGError::Authentication(
-            ng_gateway_domain::error::auth::AuthError::Forbidden
-        ))
+        Err(NGError::Authentication(AuthError::Forbidden))
     ));
     assert_eq!(
         reader.latest(EXTENSION_STORE).await?.as_slice(),
-        std::slice::from_ref(&firing)
+        slice::from_ref(&firing)
     );
     let acknowledged = writer
         .administer(EXTENSION_STORE, firing.id, acknowledge.clone(), 1, &grant)
@@ -1051,7 +1142,7 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
     })
     .await?;
     let witness = draining_cleared.recovery.ok_or("missing recovery window")?;
-    tokio::time::sleep(Duration::from_millis(1150)).await;
+    time::sleep(Duration::from_millis(1150)).await;
     let current = reader.latest(EXTENSION_STORE).await?;
     assert_eq!(
         current.first().ok_or("missing acknowledged alarm")?.phase,
@@ -1142,9 +1233,7 @@ async fn durable_utilization_alarm_requires_new_business_progress_after_pressure
         writer
             .edit_rule(EXTENSION_STORE, edit, 1, &stale_grant)
             .await,
-        Err(NGError::Authentication(
-            ng_gateway_domain::error::auth::AuthError::Forbidden
-        ))
+        Err(NGError::Authentication(AuthError::Forbidden))
     ));
     assert!(reader
         .rule_events(EXTENSION_STORE, edit.rule_id)
@@ -1181,8 +1270,8 @@ async fn refusal_and_progress_alarms_follow_actual_original_owner_facts() -> Tes
     ] {
         db.execute_unprepared(sql).await?;
     }
-    let runtime = tokio::runtime::Handle::current();
-    let hub = HostExtensionStoreHub::new(
+    let runtime = RuntimeHandle::current();
+    let (hub, observation) = observed_hub(
         repository.app_extensions(),
         runtime.clone(),
         ExtensionStoreSettings {
@@ -1194,10 +1283,10 @@ async fn refusal_and_progress_alarms_follow_actual_original_owner_facts() -> Tes
     let context = startup()?;
     hub.start(&context).await?;
     let hold = Arc::new(ReplyPublicationPause::default());
-    *hub.owner.state.reply_publication_pause.lock().await = Some(Arc::clone(&hold));
+    *observation.reply_publication_pause.lock().await = Some(Arc::clone(&hold));
     let client = hub.client(1);
     assert_eq!(client.len().await?, 0);
-    tokio::time::timeout(Duration::from_secs(1), hold.published.notified()).await?;
+    time::timeout(Duration::from_secs(1), hold.published.notified()).await?;
 
     let mut first = Box::pin(client.exists("active-charge-one"));
     let mut second = Box::pin(client.exists("active-charge-two"));
@@ -1211,7 +1300,7 @@ async fn refusal_and_progress_alarms_follow_actual_original_owner_facts() -> Tes
             &runtime,
             &context,
             alarm_source(directory.path())?,
-            Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?),
+            Arc::new(NGMetricsHub::new()?),
         )
         .await?;
     for _ in 0..34 {
@@ -1219,7 +1308,7 @@ async fn refusal_and_progress_alarms_follow_actual_original_owner_facts() -> Tes
             client.len().await,
             Err(NorthwardError::ResourceExhausted { .. })
         ));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
     }
     let refusals = wait_for_alarm(reader.as_ref(), |alarm| {
         alarm.rule_id == 5 && alarm.phase == QuotaAlarmPhase::Firing
@@ -1261,13 +1350,11 @@ async fn refusal_and_progress_alarms_follow_actual_original_owner_facts() -> Tes
     Ok(())
 }
 
-async fn alarm_database(
-    directory: &std::path::Path,
-) -> TestResult<(SqliteRepository, DatabaseConnection)> {
+async fn alarm_database(directory: &Path) -> TestResult<(SqliteRepository, DatabaseConnection)> {
     let path = directory.join("quota.sqlite");
     let settings = Sqlite {
         path: path.to_str().ok_or("invalid fixture path")?.into(),
-        max_connections: 2,
+        max_read_connections: 2,
         ..Sqlite::default()
     };
     let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
@@ -1285,8 +1372,7 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
             .to_str()
             .ok_or("invalid fixture path")?
             .into(),
-        auto_create: true,
-        max_connections: 2,
+        max_read_connections: 2,
         ..Sqlite::default()
     };
     let original_database = ByteBudget::try_new(16 * 1024 * 1024)?;
@@ -1301,9 +1387,9 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
     .await?;
     let file = directory.path().join("gateway.toml");
     let original = "[general.northward.extension_store]\nmax_pending = 7\n";
-    std::fs::write(&file, original)?;
+    fs::write(&file, original)?;
     let settings = Settings::new(file.to_string_lossy().into_owned())?;
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = RuntimeHandle::current();
     let hub = HostExtensionStoreHub::new(
         repository.app_extensions(),
         runtime.clone(),
@@ -1333,7 +1419,7 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
     };
     let mut operation = changes.prepare(1, Uuid::new_v4(), intent).await?;
     // A real independent TOML edit defeats the original before hash.
-    std::fs::write(&file, original.to_owned() + "# External edit\n")?;
+    fs::write(&file, original.to_owned() + "# External edit\n")?;
     assert!(matches!(
         prepared.persist(|| Ok(())),
         Err(NGError::ConfigurationConflict(_))
@@ -1350,7 +1436,7 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
             &runtime,
             &startup,
             alarm_source(directory.path())?,
-            Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?),
+            Arc::new(NGMetricsHub::new()?),
         )
         .await?;
     let unresolved = wait_for_alarm(reader.as_ref(), |item| {
@@ -1364,7 +1450,7 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
         .all(|item| item.rule_id != 7));
 
     // Restore the fixture's input and reconcile the original idempotent edit.
-    std::fs::write(&file, original)?;
+    fs::write(&file, original)?;
     let prepared = QuotaFileWriter::open(&settings)?
         .prepare(operation.intent.edit.expected_source_hash.as_deref(), patch)?;
     assert_eq!(prepared.after_hash(), operation.intent.source_after);
@@ -1426,14 +1512,14 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
     Ok(())
 }
 
-fn alarm_source(directory: &std::path::Path) -> TestResult<ExtensionStoreSourceProbe> {
+fn alarm_source(directory: &Path) -> TestResult<ExtensionStoreSourceProbe> {
     let settings = Settings::new(
         directory
             .join("gateway.toml")
             .to_string_lossy()
             .into_owned(),
     )?;
-    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(32 * 1024 * 1024)?;
+    let budget = ByteBudget::try_new(32 * 1024 * 1024)?;
     Ok(ExtensionStoreSourceProbe::new(settings, budget))
 }
 
@@ -1450,9 +1536,9 @@ async fn external_source_drift_uses_real_file_witness_and_never_auto_applies() -
     .await?;
     let file = directory.path().join("gateway.toml");
     let original = "[general.northward.extension_store]\nmax_pending = 7\n";
-    std::fs::write(&file, original)?;
+    fs::write(&file, original)?;
     let settings = Settings::new(file.to_string_lossy().into_owned())?;
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = RuntimeHandle::current();
     let hub = HostExtensionStoreHub::new(
         repository.app_extensions(),
         runtime.clone(),
@@ -1460,7 +1546,7 @@ async fn external_source_drift_uses_real_file_witness_and_never_auto_applies() -
     )?;
     let context = startup()?;
     hub.start(&context).await?;
-    let metrics = Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?);
+    let metrics = Arc::new(NGMetricsHub::new()?);
     let before_sampling = String::from_utf8(metrics.gather_prometheus_text()?.body)?;
     assert!(!before_sampling.contains(
         "ng_gateway_extension_store_alarm_observation_timestamp_seconds{kind=\"journal\"}",
@@ -1478,7 +1564,7 @@ async fn external_source_drift_uses_real_file_witness_and_never_auto_applies() -
         .await?;
     wait_for_alarm_health(&monitor, |health| health.source_available && health.current).await?;
 
-    std::fs::write(&file, "unterminated = \"\n")?;
+    fs::write(&file, "unterminated = \"\n")?;
     wait_for_alarm_health(&monitor, |health| !health.source_available).await?;
     assert!(reader.latest(EXTENSION_STORE).await?.is_empty());
     assert_eq!(hub.quota_snapshot().pending.limit.0, 7);
@@ -1487,7 +1573,7 @@ async fn external_source_drift_uses_real_file_witness_and_never_auto_applies() -
          BEGIN SELECT RAISE(ABORT, 'isolated persistence fault'); END",
     )
     .await?;
-    std::fs::write(&file, original.replace("= 7", "= 4"))?;
+    fs::write(&file, original.replace("= 7", "= 4"))?;
     wait_for_alarm_health(&monitor, |health| {
         health.source_available && health.persistence_unavailable
     })
@@ -1510,7 +1596,7 @@ async fn external_source_drift_uses_real_file_witness_and_never_auto_applies() -
     assert_eq!(hub.quota_snapshot().pending.limit.0, 7);
     assert_eq!(hub.quota_snapshot().policy_revision.0, 1);
 
-    std::fs::write(&file, original)?;
+    fs::write(&file, original)?;
     let clearing = wait_for_alarm(reader.as_ref(), |item| {
         item.id == drift.id && item.recovery.is_some()
     })
@@ -1532,14 +1618,14 @@ async fn external_source_drift_uses_real_file_witness_and_never_auto_applies() -
 
 async fn wait_for_alarm_health(
     monitor: &QuotaAlarmMonitor,
-    condition: impl Fn(ng_gateway_domain::domain::resource_alarm::QuotaAlarmHealth) -> bool,
+    condition: impl Fn(QuotaAlarmHealth) -> bool,
 ) -> TestResult {
-    tokio::time::timeout(Duration::from_secs(6), async {
+    time::timeout(Duration::from_secs(6), async {
         loop {
             if condition(monitor.health(EXTENSION_STORE.resource())) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await?;
@@ -1550,7 +1636,7 @@ async fn wait_for_alarm(
     reader: &dyn QuotaAlarmReader,
     mut visible: impl FnMut(&QuotaAlarm) -> bool,
 ) -> TestResult<QuotaAlarm> {
-    tokio::time::timeout(Duration::from_secs(6), async {
+    time::timeout(Duration::from_secs(6), async {
         loop {
             if let Some(alarm) = reader
                 .latest(EXTENSION_STORE)
@@ -1560,24 +1646,21 @@ async fn wait_for_alarm(
             {
                 return Ok(alarm);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await?
 }
 
 /// Explicit original start witnesses; each test remains independent of process globals.
-fn startup() -> TestResult<ng_gateway_domain::lifecycle::StartupContext> {
+fn startup() -> TestResult<StartupContext> {
     let budget = {
-        let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
-            root.checked_add(4096).expect("test quota total"),
-        )
-        .expect("test budget admission")
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
+            .expect("test budget admission")
     };
-    Ok(ng_gateway_domain::lifecycle::StartupContext {
+    Ok(StartupContext {
         deadline: Instant::now() + Duration::from_secs(5),
-        cancellation: ng_gateway_runtime::cancellation::Cancellation::scope(None, budget)?,
+        cancellation: Cancellation::scope(None, budget)?,
     })
 }

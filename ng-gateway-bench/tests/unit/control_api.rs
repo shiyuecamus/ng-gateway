@@ -1,4 +1,5 @@
 use super::*;
+use ::anyhow::Result as AnyhowResult;
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -9,9 +10,7 @@ use tokio::{
 type Requests = Vec<(String, Value)>;
 
 /// A localhost HTTP peer exercises the actual reqwest caller, never a configured field endpoint.
-async fn peer(
-    responses: Vec<Value>,
-) -> anyhow::Result<(String, JoinHandle<anyhow::Result<Requests>>)> {
+async fn peer(responses: Vec<Value>) -> AnyhowResult<(String, JoinHandle<AnyhowResult<Requests>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     let task = tokio::spawn(async move {
@@ -66,8 +65,7 @@ fn operation(id: Uuid, state: ControlOperationState) -> Value {
 }
 
 #[tokio::test]
-async fn admission_is_followed_by_durable_query_and_outcomes_remain_distinct() -> anyhow::Result<()>
-{
+async fn admission_is_followed_by_durable_query_and_outcomes_remain_distinct() -> AnyhowResult<()> {
     for state in [
         ControlOperationState::ServiceAccepted,
         ControlOperationState::PartialServiceAccepted,
@@ -116,7 +114,7 @@ async fn admission_is_followed_by_durable_query_and_outcomes_remain_distinct() -
 }
 
 #[tokio::test]
-async fn pending_at_observation_deadline_is_not_service_acceptance() -> anyhow::Result<()> {
+async fn pending_at_observation_deadline_is_not_service_acceptance() -> AnyhowResult<()> {
     let id = Uuid::new_v4();
     let (base, server) = peer(vec![
         envelope(operation(id, ControlOperationState::Registered)),
@@ -146,7 +144,7 @@ async fn pending_at_observation_deadline_is_not_service_acceptance() -> anyhow::
 }
 
 #[tokio::test]
-async fn reject_foreign_operation_results() -> anyhow::Result<()> {
+async fn reject_foreign_operation_results() -> AnyhowResult<()> {
     let id = Uuid::new_v4();
     let (base, server) = peer(vec![
         envelope(operation(id, ControlOperationState::Registered)),

@@ -4,10 +4,30 @@ use super::*;
 use crate::{
     association::Link,
     config::{Association, Limits, MmsConfig, TlsFile, TlsLimits, Transport},
+    converter,
+    model::MmsChannel,
     stream::Stream,
 };
+#[cfg(target_os = "macos")]
+use ::exacl::{AclEntry, Perm};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ::nix::{sys::stat::Mode, unistd};
+use ::rustls::{
+    crypto::aws_lc_rs, server::WebPkiClientVerifier, version as rustls_version, ProtocolVersion,
+    ServerConfig,
+};
+use ::tempfile::TempDir;
+use ::time::{Duration as TimeDuration, OffsetDateTime};
+use base64::engine::general_purpose;
 use ng_gateway_sdk::{
-    southward::transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
+    cancellation::Cancellation,
+    revocation::{Authority, Context, CrlGeneration},
+    southward::{
+        model::{ChannelModel, ConnectionPolicy},
+        preparation::{Prepared as PreparationPrepared, Resources},
+        transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
+        types::{CollectionType, ReportType, Status},
+    },
     supervision::converter::SouthwardModelConverter,
 };
 use rcgen::{
@@ -15,30 +35,38 @@ use rcgen::{
     CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose,
     RevokedCertParams,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::fs as unix_fs;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
+    collections::BTreeMap,
+    env,
     error::Error,
-    fs,
-    io::{self, Read, Write},
+    fs::{self, File, OpenOptions, Permissions},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Write},
+    net::TcpListener as NetTcpListener,
     path::PathBuf,
     process::{Command, Stdio},
+    result::Result as GenericResult,
+    sync::Mutex,
+    thread,
 };
-use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::oneshot,
+    time,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = GenericResult<T, Box<dyn Error>>;
 
 #[test]
 #[ignore = "paired with the isolated Core native material verification"]
 fn retain_signed_fixture_through_native_material_verification() -> Result<()> {
-    let runtime = PathBuf::from(
-        std::env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing fixture root")?,
-    );
+    let runtime =
+        PathBuf::from(env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing fixture root")?);
     let fixture = Fixture::new(false, false)?;
     let staging = runtime.join("policy.tmp");
     let ready = runtime.join("policy.json");
@@ -49,7 +77,7 @@ fn retain_signed_fixture_through_native_material_verification() -> Result<()> {
         if Instant::now() >= deadline {
             return Err("native material fixture was never retired".into());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     drop(fixture);
     println!("OBSERVED_NATIVE_MMS_SIGNED_FIXTURE_RETIRED");
@@ -58,7 +86,7 @@ fn retain_signed_fixture_through_native_material_verification() -> Result<()> {
 
 /// Real local CA, independent client/server keys, signed leafs and a complete signed CRL.
 struct Fixture {
-    directory: tempfile::TempDir,
+    directory: TempDir,
     policy: TlsConfig,
     root: CertificateDer<'static>,
     crl: CertificateRevocationListDer<'static>,
@@ -88,7 +116,7 @@ impl Fixture {
     ) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         #[cfg(unix)]
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
         let now = OffsetDateTime::now_utc();
         let mut root = CertificateParams::new(Vec::<String>::new())?;
         root.distinguished_name
@@ -153,7 +181,7 @@ impl Fixture {
             fs::write(&path, bytes)?;
             #[cfg(unix)]
             if private {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                fs::set_permissions(&path, Permissions::from_mode(0o600))?;
             }
             #[cfg(not(unix))]
             let _ = private;
@@ -189,20 +217,17 @@ impl Fixture {
     }
 
     /// Server-only mode is intentionally a negative mutual-authentication case.
-    fn server_config(&self, mutual: bool) -> Result<rustls::ServerConfig> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
+    fn server_config(&self, mutual: bool) -> Result<ServerConfig> {
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls_version::TLS13, &rustls_version::TLS12])?;
         let builder = if mutual {
             let mut roots = RootCertStore::empty();
             roots.add(self.root.clone())?;
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider,
-            )
-            .with_crls([self.crl.clone()])
-            .enforce_revocation_expiration()
-            .build()?;
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .with_crls([self.crl.clone()])
+                .enforce_revocation_expiration()
+                .build()?;
             builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()
@@ -223,7 +248,7 @@ async fn roundtrip(fixture: &Fixture, prepared: &Arc<Prepared>, mutual: bool) ->
         stream.read_exact(&mut bytes).await?;
         stream.write_all(&bytes).await?;
         stream.shutdown().await?;
-        Ok::<_, std::io::Error>(())
+        Ok::<_, IoError>(())
     });
     let result: Result<bool> = async {
         let (configuration, evidence) = prepared.attempt();
@@ -258,8 +283,7 @@ async fn roundtrip(fixture: &Fixture, prepared: &Arc<Prepared>, mutual: bool) ->
 #[tokio::test]
 async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Result<()> {
     let fixture = Fixture::new(false, false)?;
-    let authority: Arc<dyn ng_gateway_sdk::revocation::Authority> =
-        Arc::new(TestAuthority::default());
+    let authority: Arc<dyn Authority> = Arc::new(TestAuthority::default());
     let prepared = Prepared::load(
         &fixture.policy,
         Arc::clone(&authority),
@@ -278,7 +302,7 @@ async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Res
         let (config, authentication) = prepared.attempt();
         let socket = TcpStream::connect(address).await?;
         let connector = TlsConnector::from(config);
-        let (mut io, mut peer) = tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut io, mut peer) = time::timeout(Duration::from_secs(3), async {
             tokio::try_join!(
                 connector.connect(
                     prepared.server_name.clone(),
@@ -329,17 +353,17 @@ async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Res
         };
         let result = link.close_tls(writer, unfinished, deadline).await;
         if expired {
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+            assert!(matches!(result, Err(error) if error.kind() == StdErrorKind::TimedOut));
         } else {
             result?;
         }
         let mut bytes = [0; 8];
-        let result = tokio::time::timeout(Duration::from_secs(3), peer.read(&mut bytes)).await?;
+        let result = time::timeout(Duration::from_secs(3), peer.read(&mut bytes)).await?;
         if unfinished || poisoned || expired {
             assert!(
                 matches!(&result, Err(error) if matches!(
                     error.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                 )),
                 "{case} must not send application data or a graceful close: {result:?}"
             );
@@ -430,8 +454,7 @@ async fn complete_material_authenticates_both_peers_and_preserves_real_tls_io() 
 async fn independent_openssl_requires_client_identity_and_observes_both_tls_versions() -> Result<()>
 {
     let openssl = PathBuf::from(
-        std::env::var_os("NG_IEC61850_OPENSSL")
-            .ok_or("select the independent OpenSSL executable")?,
+        env::var_os("NG_IEC61850_OPENSSL").ok_or("select the independent OpenSSL executable")?,
     );
     if !openssl.is_absolute() || !openssl.is_file() {
         return Err("the independent OpenSSL executable must be an absolute local path".into());
@@ -447,7 +470,7 @@ async fn independent_openssl_requires_client_identity_and_observes_both_tls_vers
     let server_certificate = fixture.directory.path().join("openssl-server.der");
     fs::write(&server_certificate, fixture.server.as_ref())?;
     let server_key = fixture.directory.path().join("openssl-server-key.der");
-    fs::OpenOptions::new()
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -455,10 +478,10 @@ async fn independent_openssl_requires_client_identity_and_observes_both_tls_vers
         .write_all(fixture.server_key.secret_der())?;
 
     for (flag, version) in [
-        ("-tls1_2", rustls::ProtocolVersion::TLSv1_2),
-        ("-tls1_3", rustls::ProtocolVersion::TLSv1_3),
+        ("-tls1_2", ProtocolVersion::TLSv1_2),
+        ("-tls1_3", ProtocolVersion::TLSv1_3),
     ] {
-        let reservation = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let reservation = NetTcpListener::bind(("127.0.0.1", 0))?;
         let address = reservation.local_addr()?;
         drop(reservation);
         let diagnostics = fixture.directory.path().join(format!("openssl{flag}.log"));
@@ -476,18 +499,18 @@ async fn independent_openssl_requires_client_identity_and_observes_both_tls_vers
             .arg(&fixture.policy.revocation_lists[0].path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&diagnostics)?)
+            .stderr(File::create(&diagnostics)?)
             .spawn()?;
 
-        let exchange = tokio::time::timeout(Duration::from_secs(6), async {
+        let exchange = time::timeout(Duration::from_secs(6), async {
             let stream = loop {
                 match TcpStream::connect(address).await {
                     Ok(socket) => break socket,
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    Err(error) if error.kind() == StdErrorKind::ConnectionRefused => {
                         if peer.try_wait()?.is_some() {
                             return Err("the independent OpenSSL peer exited before binding".into());
                         }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        time::sleep(Duration::from_millis(20)).await;
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -514,12 +537,12 @@ async fn independent_openssl_requires_client_identity_and_observes_both_tls_vers
         })
         .await;
 
-        let joined = tokio::time::timeout(Duration::from_secs(3), async {
+        let joined = time::timeout(Duration::from_secs(3), async {
             loop {
                 if let Some(status) = peer.try_wait()? {
-                    return Ok::<_, io::Error>(status);
+                    return Ok::<_, IoError>(status);
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
@@ -529,7 +552,7 @@ async fn independent_openssl_requires_client_identity_and_observes_both_tls_vers
         }
         if !matches!(exchange, Ok(Ok(()))) {
             let mut output = String::new();
-            fs::File::open(diagnostics)?
+            File::open(diagnostics)?
                 .take(4096)
                 .read_to_string(&mut output)?;
             return Err(format!("OpenSSL {flag} exchange failed: {exchange:?}\n{output}").into());
@@ -605,7 +628,7 @@ async fn complete_material_limits_and_private_file_permissions_are_enforced() ->
         fixture.policy.limits = TlsLimits::default();
         fs::set_permissions(
             &fixture.policy.private_key.path,
-            fs::Permissions::from_mode(0o644),
+            Permissions::from_mode(0o644),
         )?;
         assert!(Prepared::load(
             &fixture.policy,
@@ -644,8 +667,8 @@ fn malformed_certificate_cannot_supply_a_validity_interval() {
 async fn cancelled_material_waiter_retains_one_task_and_shutdown_joins_real_completion(
 ) -> Result<()> {
     let mut work = Work::default();
-    let cancel = ng_gateway_sdk::cancellation::Cancellation::from(CancellationToken::new());
-    let (finish, completion) = tokio::sync::oneshot::channel();
+    let cancel = Cancellation::from(CancellationToken::new());
+    let (finish, completion) = oneshot::channel();
     let original = Duration::from_millis(500);
     let caller = Instant::now() + Duration::from_millis(100);
     let first = work
@@ -719,8 +742,7 @@ async fn connector_material_bootstrap_is_reused_and_retirement_seals_future_io()
 #[tokio::test]
 async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() -> Result<()> {
     let fixture = Fixture::with_lifetime(false, false, TimeDuration::seconds(5))?;
-    let authority: Arc<dyn ng_gateway_sdk::revocation::Authority> =
-        Arc::new(TestAuthority::default());
+    let authority: Arc<dyn Authority> = Arc::new(TestAuthority::default());
     let prepared = Prepared::load(
         &fixture.policy,
         Arc::clone(&authority),
@@ -736,7 +758,7 @@ async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() 
         io.write_all(b"B").await?;
         let mut byte = [0u8; 1];
         assert_eq!(io.read(&mut byte).await?, 0);
-        Ok::<_, std::io::Error>(())
+        Ok::<_, IoError>(())
     });
     let (configuration, evidence) = prepared.attempt();
     let socket = TcpStream::connect(address).await?;
@@ -758,7 +780,7 @@ async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() 
     security
         .check(&cancel, Instant::now() + Duration::from_secs(1))
         .await?;
-    let mut io = crate::stream::Stream::Tls {
+    let mut io = Stream::Tls {
         io: Box::new(io),
         security: Arc::clone(&security),
     };
@@ -766,7 +788,7 @@ async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() 
     io.read_exact(&mut byte).await?;
     assert_eq!(byte, *b"B");
     let remaining = u64::try_from(security.validity.expires.saturating_sub(current_seconds()?))?;
-    tokio::time::sleep(Duration::from_secs(remaining) + Duration::from_millis(20)).await;
+    time::sleep(Duration::from_secs(remaining) + Duration::from_millis(20)).await;
     assert!(matches!(
         security
             .check(&cancel, Instant::now() + Duration::from_secs(1))
@@ -778,7 +800,7 @@ async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() 
         .await
         .err()
         .ok_or("expired application IO was accepted")?;
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(error.kind(), StdErrorKind::PermissionDenied);
     io.shutdown().await?;
     drop(io);
     peer.await??;
@@ -792,7 +814,7 @@ async fn tls_material_rejects_special_files_and_symlink_references() -> Result<(
     let mut fixture = Fixture::new(false, false)?;
     let original = fixture.policy.private_key.clone();
     let link = fixture.directory.path().join("key-link.pem");
-    std::os::unix::fs::symlink(&original.path, &link)?;
+    unix_fs::symlink(&original.path, &link)?;
     fixture.policy.private_key.path = link;
     assert!(Prepared::load(
         &fixture.policy,
@@ -802,12 +824,9 @@ async fn tls_material_rejects_special_files_and_symlink_references() -> Result<(
     .await
     .is_err());
     let fifo = fixture.directory.path().join("key-fifo");
-    nix::unistd::mkfifo(
-        &fifo,
-        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-    )?;
+    unistd::mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR)?;
     fixture.policy.private_key.path = fifo;
-    assert!(tokio::time::timeout(
+    assert!(time::timeout(
         Duration::from_secs(1),
         Prepared::load(
             &fixture.policy,
@@ -833,11 +852,7 @@ async fn darwin_tls_private_keys_require_private_parent_and_no_extended_acl() ->
     .await?;
     exacl::setfacl(
         &[&fixture.policy.private_key.path],
-        &[exacl::AclEntry::allow_group(
-            "everyone",
-            exacl::Perm::READ,
-            None,
-        )],
+        &[AclEntry::allow_group("everyone", Perm::READ, None)],
         None,
     )?;
     assert_eq!(
@@ -858,19 +873,15 @@ async fn darwin_tls_private_keys_require_private_parent_and_no_extended_acl() ->
         Instant::now() + Duration::from_secs(5),
     )
     .await?;
-    fs::set_permissions(fixture.directory.path(), fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(fixture.directory.path(), Permissions::from_mode(0o755))?;
     assert!(
         matches!(Prepared::load(&fixture.policy, Arc::new(TestAuthority::default()), Instant::now() + Duration::from_secs(5)).await,
         Err(DriverError::ConfigurationError(message)) if message.contains("private directory"))
     );
-    fs::set_permissions(fixture.directory.path(), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(fixture.directory.path(), Permissions::from_mode(0o700))?;
     exacl::setfacl(
         &[fixture.directory.path()],
-        &[exacl::AclEntry::allow_group(
-            "everyone",
-            exacl::Perm::READ,
-            None,
-        )],
+        &[AclEntry::allow_group("everyone", Perm::READ, None)],
         None,
     )?;
     assert!(
@@ -884,13 +895,11 @@ async fn darwin_tls_private_keys_require_private_parent_and_no_extended_acl() ->
 /// Unit peers have a real in-memory floor; production always injects the durable host authority.
 #[derive(Default)]
 struct TestAuthority {
-    floors: std::sync::Mutex<
-        std::collections::BTreeMap<[u8; 32], ng_gateway_sdk::revocation::CrlGeneration>,
-    >,
+    floors: Mutex<BTreeMap<[u8; 32], CrlGeneration>>,
 }
 #[async_trait::async_trait]
-impl ng_gateway_sdk::revocation::Authority for TestAuthority {
-    fn check(&self, generations: &[ng_gateway_sdk::revocation::CrlGeneration]) -> DriverResult<()> {
+impl Authority for TestAuthority {
+    fn check(&self, generations: &[CrlGeneration]) -> DriverResult<()> {
         let floors = self
             .floors
             .lock()
@@ -908,11 +917,7 @@ impl ng_gateway_sdk::revocation::Authority for TestAuthority {
         Ok(())
     }
 
-    async fn admit(
-        &self,
-        generations: Vec<ng_gateway_sdk::revocation::CrlGeneration>,
-        context: ng_gateway_sdk::revocation::Context,
-    ) -> DriverResult<()> {
+    async fn admit(&self, generations: Vec<CrlGeneration>, context: Context) -> DriverResult<()> {
         if context.cancel.is_cancelled() || Instant::now() >= context.deadline {
             return Err(DriverError::ServiceUnavailable);
         }
@@ -946,14 +951,14 @@ async fn forged_crl_signature_and_wrong_signer_cannot_advance_host_knowledge() -
     *last ^= 1;
     let pem = format!(
         "-----BEGIN X509 CRL-----\n{}\n-----END X509 CRL-----\n",
-        base64::engine::general_purpose::STANDARD.encode(&der)
+        general_purpose::STANDARD.encode(&der)
     );
     fs::write(&fixture.policy.revocation_lists[0].path, &pem)?;
     fixture.policy.revocation_lists[0].sha256 = hex::encode(Sha256::digest(pem.as_bytes()));
     let authority = Arc::new(TestAuthority::default());
     let result = Prepared::load(
         &fixture.policy,
-        Arc::clone(&authority) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        Arc::clone(&authority) as Arc<dyn Authority>,
         Instant::now() + Duration::from_secs(5),
     )
     .await;
@@ -985,7 +990,7 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
     let authority = Arc::new(TestAuthority::default());
     let prepared = Prepared::load(
         &fixture.policy,
-        Arc::clone(&comparison) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        Arc::clone(&comparison) as Arc<dyn Authority>,
         Instant::now() + Duration::from_secs(5),
     )
     .await?;
@@ -1000,33 +1005,31 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
                 .policy
                 .material_envelope_bytes(fixture.policy.limits.max_material_bytes)?
     );
-    let material = ng_gateway_sdk::southward::preparation::Prepared::new(
-        Arc::clone(&prepared) as Arc<dyn ng_gateway_sdk::southward::preparation::Resources>,
-        Arc::new(()),
-    );
-    let model = ng_gateway_sdk::southward::model::ChannelModel {
+    let material =
+        PreparationPrepared::new(Arc::clone(&prepared) as Arc<dyn Resources>, Arc::new(()));
+    let model = ChannelModel {
         id: 1,
         driver_id: 1,
         name: "material-policy".into(),
-        collection_type: ng_gateway_sdk::southward::types::CollectionType::Collection,
+        collection_type: CollectionType::Collection,
         period: Some(1000),
-        report_type: ng_gateway_sdk::southward::types::ReportType::Change,
-        status: ng_gateway_sdk::southward::types::Status::Enabled,
-        connection_policy: ng_gateway_sdk::southward::model::ConnectionPolicy::default(),
+        report_type: ReportType::Change,
+        status: Status::Enabled,
+        connection_policy: ConnectionPolicy::default(),
         driver_config: serde_json::json!({ "protocol": "mms", "association": {}, "transport": { "kind": "tls", "host": "127.0.0.1", "port": 102, "security": fixture.policy } }),
     };
-    let mut channel = crate::converter::Iec61850Converter.convert_runtime_channel(model.clone())?;
+    let mut channel = converter::Iec61850Converter.convert_runtime_channel(model.clone())?;
     let typed = channel
-        .downcast_ref::<crate::model::MmsChannel>()
+        .downcast_ref::<MmsChannel>()
         .ok_or("MMS runtime channel")?;
     let owner = Material::from_prepared(
         material.clone(),
         typed,
-        Arc::clone(&authority) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        Arc::clone(&authority) as Arc<dyn Authority>,
     )?;
     owner
         .inspect(
-            &ng_gateway_sdk::cancellation::Cancellation::from(CancellationToken::new()),
+            &Cancellation::from(CancellationToken::new()),
             Instant::now() + Duration::from_secs(5),
         )
         .await?;
@@ -1057,9 +1060,9 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
     owner.shutdown().await?;
     let mut changed = model;
     changed.driver_config["transport"]["security"]["serverName"] = "different.example.test".into();
-    channel = crate::converter::Iec61850Converter.convert_runtime_channel(changed)?;
+    channel = converter::Iec61850Converter.convert_runtime_channel(changed)?;
     let typed = channel
-        .downcast_ref::<crate::model::MmsChannel>()
+        .downcast_ref::<MmsChannel>()
         .ok_or("MMS runtime channel")?;
     assert!(Material::from_prepared(material, typed, authority).is_err());
     Ok(())
@@ -1071,7 +1074,7 @@ async fn compiler_rejects_revoked_local_identity_and_inconsistent_client_chain_b
     let revoked = Fixture::with_revoked_serial(false, TimeDuration::days(1), Some(1))?;
     let authority = Arc::new(TestAuthority::default());
     assert!(
-        matches!(Prepared::load(&revoked.policy, Arc::clone(&authority) as Arc<dyn ng_gateway_sdk::revocation::Authority>, Instant::now() + Duration::from_secs(5)).await,
+        matches!(Prepared::load(&revoked.policy, Arc::clone(&authority) as Arc<dyn Authority>, Instant::now() + Duration::from_secs(5)).await,
         Err(DriverError::ConfigurationError(message)) if message.contains("local client certificate chain is revoked"))
     );
     assert!(authority
@@ -1085,7 +1088,7 @@ async fn compiler_rejects_revoked_local_identity_and_inconsistent_client_chain_b
     let pem = |der: &[u8]| {
         format!(
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            base64::engine::general_purpose::STANDARD.encode(der)
+            general_purpose::STANDARD.encode(der)
         )
     };
     let wrong = [original.as_slice(), pem(other.root.as_ref()).as_bytes()].concat();

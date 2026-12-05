@@ -16,10 +16,13 @@ use ng_gateway_utils::hash::sha256_hex;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     env,
-    fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read, Write},
+    fs::{self, File, Metadata, OpenOptions, TryLockError},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Write},
+    iter,
     path::{Path, PathBuf},
+    str as std_str,
 };
+use tempfile::Builder;
 use toml_edit::{DocumentMut, Formatted, Item, Table, TableLike, Value};
 
 /// Limit the control-plane copy and TOML parse before entering the configuration writer.
@@ -147,7 +150,7 @@ impl<P: GlobalQuotaPatch> PreparedQuotaPolicy<P> {
             return Err(unsupported_source());
         }
         let staging = if self.before_hash() != Some(self.after_hash()) {
-            let mut staging = tempfile::Builder::new()
+            let mut staging = Builder::new()
                 .prefix(".ng-config-")
                 .tempfile_in(&self.writer.directory)
                 .map_err(|error| config_io("create private configuration staging file", error))?;
@@ -250,12 +253,12 @@ impl FileContents {
         let parent = path.parent().ok_or_else(unsupported_source)?;
         let writable_parent = match fs::metadata(parent) {
             Ok(meta) => meta.is_dir() && !meta.permissions().readonly(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) if error.kind() == StdErrorKind::NotFound => false,
             Err(error) => return Err(config_io("inspect configuration directory", error)),
         };
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 let mut fallback = path.as_os_str().to_owned();
                 fallback.push(".toml");
                 if Path::new(&fallback).is_file() {
@@ -289,7 +292,7 @@ impl FileContents {
 
     fn text(&self) -> NGResult<&str> {
         let bytes = self.bytes.as_deref().unwrap_or_default();
-        std::str::from_utf8(bytes.strip_prefix(BOM).unwrap_or(bytes)).map_err(|_| invalid_source())
+        std_str::from_utf8(bytes.strip_prefix(BOM).unwrap_or(bytes)).map_err(|_| invalid_source())
     }
 }
 
@@ -481,9 +484,9 @@ fn validated_settings<P: GlobalQuotaPatch>(path: &Path, text: &str) -> NGResult<
 }
 
 fn override_name(table: &[&str], key: &str) -> Option<String> {
-    let candidate = std::iter::once(ENV_PREFIX)
+    let candidate = iter::once(ENV_PREFIX)
         .chain(table.iter().copied())
-        .chain(std::iter::once(key))
+        .chain(iter::once(key))
         .collect::<Vec<_>>()
         .join(ENV_SEPARATOR);
     // The existing configuration loader folds environment names to lowercase.
@@ -570,7 +573,7 @@ fn sync_source(file: &Path, directory: &Path, expected_hash: &str) -> NGResult<(
     Ok(())
 }
 
-fn single_link(_metadata: &fs::Metadata) -> bool {
+fn single_link(_metadata: &Metadata) -> bool {
     #[cfg(unix)]
     return _metadata.nlink() == 1;
     #[cfg(not(unix))]
@@ -591,7 +594,7 @@ fn invalid_source() -> NGError {
     NGError::ConfigurationError("The startup configuration failed validation".into())
 }
 
-fn config_io(operation: &'static str, error: io::Error) -> NGError {
+fn config_io(operation: &'static str, error: IoError) -> NGError {
     // Never include TOML contents or deployment paths in a public diagnostic.
     NGError::Error(format!("Failed to {operation}: {}", error.kind()))
 }

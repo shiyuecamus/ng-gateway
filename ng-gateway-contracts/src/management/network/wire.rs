@@ -1,20 +1,35 @@
 //! Exercise the declared route bodies and observations through their actual serializers.
 
-use super::{request, response as view};
-use crate::management::{connection::DecimalU64, schema};
+use crate::management::{
+    connection::DecimalU64,
+    network::{
+        request::{
+            ConfigureApRequest, ConfigureInterfaceRequest, WifiConnectRequest,
+            WifiDisconnectRequest,
+        },
+        response::{
+            ApMode, ApStatus, InterfaceKind, IpAddressView, IpConfigView, IpMethod, Ipv4Config,
+            Ipv6Config, LinkState, NetworkCapabilities, NetworkInterfaceDetail,
+            NetworkInterfaceSummary, PlatformSupport, SavedWifiConnection, StaApCapability,
+            StaticIpView, WifiAccessPoint, WifiBand, WifiConnectPreflight, WifiScanResult,
+            WifiScanStatus, WifiSecurity, WifiStaStatus, WiredStatus, WirelessInterfaceCapability,
+        },
+    },
+    schema,
+};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde_json::{json, Value};
 use std::{borrow::Cow, env, error::Error, net::IpAddr, path::Path};
 use validator::Validate;
 
-type Ipv4 = view::Ipv4Config<'static, Vec<view::IpAddressView>>;
-type Ipv6 = view::Ipv6Config<'static, Vec<view::IpAddressView>>;
-type Summary = view::NetworkInterfaceSummary<'static, Ipv4, Ipv6>;
-type Detail = view::NetworkInterfaceDetail<'static, Summary>;
-type Wireless = view::WirelessInterfaceCapability<'static, Vec<view::WifiBand>>;
-type Capabilities = view::NetworkCapabilities<'static, Vec<Wireless>>;
-type Scan = view::WifiScanResult<'static, Vec<view::WifiAccessPoint<'static>>>;
-type Wired = view::WiredStatus<Summary, Vec<Summary>>;
+type Ipv4 = Ipv4Config<'static, Vec<IpAddressView>>;
+type Ipv6 = Ipv6Config<'static, Vec<IpAddressView>>;
+type Summary = NetworkInterfaceSummary<'static, Ipv4, Ipv6>;
+type Detail = NetworkInterfaceDetail<'static, Summary>;
+type Wireless = WirelessInterfaceCapability<'static, Vec<WifiBand>>;
+type Capabilities = NetworkCapabilities<'static, Vec<Wireless>>;
+type Scan = WifiScanResult<'static, Vec<WifiAccessPoint<'static>>>;
+type Wired = WiredStatus<Summary, Vec<Summary>>;
 
 struct NetworkRequest;
 
@@ -26,10 +41,10 @@ impl JsonSchema for NetworkRequest {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "anyOf": [
-                generator.subschema_for::<request::ConfigureInterfaceRequest>(),
-                generator.subschema_for::<request::WifiConnectRequest>(),
-                generator.subschema_for::<request::WifiDisconnectRequest>(),
-                generator.subschema_for::<request::ConfigureApRequest>(),
+                generator.subschema_for::<ConfigureInterfaceRequest>(),
+                generator.subschema_for::<WifiConnectRequest>(),
+                generator.subschema_for::<WifiDisconnectRequest>(),
+                generator.subschema_for::<ConfigureApRequest>(),
             ]
         })
     }
@@ -50,10 +65,10 @@ impl JsonSchema for NetworkView {
                 generator.subschema_for::<Capabilities>(),
                 generator.subschema_for::<Wired>(),
                 generator.subschema_for::<Scan>(),
-                generator.subschema_for::<view::WifiStaStatus<'static>>(),
-                generator.subschema_for::<view::WifiConnectPreflight<'static>>(),
-                generator.subschema_for::<Vec<view::SavedWifiConnection<'static>>>(),
-                generator.subschema_for::<view::ApStatus<'static>>(),
+                generator.subschema_for::<WifiStaStatus<'static>>(),
+                generator.subschema_for::<WifiConnectPreflight<'static>>(),
+                generator.subschema_for::<Vec<SavedWifiConnection<'static>>>(),
+                generator.subschema_for::<ApStatus<'static>>(),
                 {"type": "boolean"},
             ],
         })
@@ -99,18 +114,18 @@ fn interface(address: IpAddr) -> Summary {
     Summary {
         name: "test0",
         display_name: Some("Meter interface"),
-        kind: view::InterfaceKind::Ethernet,
-        link_state: view::LinkState::Up,
+        kind: InterfaceKind::Ethernet,
+        link_state: LinkState::Up,
         mac_address: None,
-        ipv4: Some(view::Ipv4Config {
-            addresses: vec![view::IpAddressView {
+        ipv4: Some(Ipv4Config {
+            addresses: vec![IpAddressView {
                 address,
                 prefix_length: 24,
             }],
             gateway: None,
             dns: &[],
             search_domains: &[],
-            method: view::IpMethod::Static,
+            method: IpMethod::Static,
         }),
         ipv6: None,
         wifi_mode: None,
@@ -138,7 +153,7 @@ fn observations() -> Result<Value, Box<dyn Error>> {
         tx_errors: Some(DecimalU64(0)),
     };
     let capabilities = Capabilities {
-        platform: view::PlatformSupport::ReadOnly,
+        platform: PlatformSupport::ReadOnly,
         os: "fixture",
         arch: "fixture",
         network_manager_available: false,
@@ -147,23 +162,23 @@ fn observations() -> Result<Value, Box<dyn Error>> {
         can_scan_wifi: false,
         can_connect_wifi: false,
         can_manage_ap: false,
-        ap_mode: view::ApMode::Unavailable,
-        sta_ap_capability: view::StaApCapability::Unknown,
+        ap_mode: ApMode::Unavailable,
+        sta_ap_capability: StaApCapability::Unknown,
         wireless_interfaces: vec![Wireless {
             name: "test1",
             phy: "radio",
             supported_modes: &[],
             supports_sta_ap_concurrent: false,
-            supported_bands: vec![view::WifiBand::Band2_4Ghz],
+            supported_bands: vec![WifiBand::Band2_4Ghz],
             current_mode: None,
         }],
     };
     let scan = Scan {
-        access_points: vec![view::WifiAccessPoint {
+        access_points: vec![WifiAccessPoint {
             ssid: "management",
             bssid: "00:00:00:00:00:01",
-            security: view::WifiSecurity::Wpa2Psk,
-            band: view::WifiBand::Band2_4Ghz,
+            security: WifiSecurity::Wpa2Psk,
+            band: WifiBand::Band2_4Ghz,
             channel: 1,
             frequency: 2412,
             signal_dbm: -69,
@@ -171,10 +186,10 @@ fn observations() -> Result<Value, Box<dyn Error>> {
             max_bitrate_kbps: None,
             is_connected: false,
         }],
-        status: view::WifiScanStatus::Ready,
+        status: WifiScanStatus::Ready,
         message: None,
     };
-    let access_point = view::ApStatus {
+    let access_point = ApStatus {
         active: false,
         interface_name: None,
         ssid: None,
@@ -185,23 +200,23 @@ fn observations() -> Result<Value, Box<dyn Error>> {
         connected_clients: None,
         ip_address: None,
         prefix_length: None,
-        ap_mode: view::ApMode::Unavailable,
+        ap_mode: ApMode::Unavailable,
         sta_will_disconnect: false,
         sta_restore_failed: true,
     };
-    let preflight = view::WifiConnectPreflight {
+    let preflight = WifiConnectPreflight {
         ssid: "management",
         ap_will_stop: true,
         connection_will_be_lost: false,
         ap_can_restore: true,
         warnings: &[],
     };
-    let station = view::WifiStaStatus {
+    let station = WifiStaStatus {
         connected: true,
         interface_name: Some("test1"),
         ssid: Some("management"),
         bssid: None,
-        security: Some(view::WifiSecurity::Wpa2Psk),
+        security: Some(WifiSecurity::Wpa2Psk),
         band: None,
         channel: None,
         frequency: None,
@@ -213,13 +228,13 @@ fn observations() -> Result<Value, Box<dyn Error>> {
         speed_mbps: None,
         connected_secs: Some(DecimalU64(u64::MAX)),
     };
-    let profile = view::SavedWifiConnection {
+    let profile = SavedWifiConnection {
         uuid: "profile",
         ssid: "management",
         is_active: true,
         autoconnect: true,
-        security: view::WifiSecurity::Wpa2Psk,
-        ip_config: view::IpConfigView::Static(view::StaticIpView {
+        security: WifiSecurity::Wpa2Psk,
+        ip_config: IpConfigView::Static(StaticIpView {
             ip_address: address,
             prefix_length: 24,
             gateway: None,
@@ -243,11 +258,11 @@ fn observations() -> Result<Value, Box<dyn Error>> {
 }
 
 fn named_network_commands() -> Result<(), Box<dyn Error>> {
-    let ok: request::ConfigureInterfaceRequest = serde_json::from_value(json!({
+    let ok: ConfigureInterfaceRequest = serde_json::from_value(json!({
         "ip_config":{"method":"static","ip_address":"192.0.2.20","prefix_length":24}
     }))?;
     ok.validate()?;
-    let invalid: request::ConfigureInterfaceRequest = serde_json::from_value(json!({
+    let invalid: ConfigureInterfaceRequest = serde_json::from_value(json!({
         "ip_config":{"method":"static","ip_address":"192.0.2.20","prefix_length":0}
     }))?;
     assert!(invalid.validate().is_err());
@@ -257,19 +272,17 @@ fn named_network_commands() -> Result<(), Box<dyn Error>> {
         json!({"ip_config":{"method":"dhcp","searchDomains":[]}}),
         json!({"ip_config":{"method":"static","ip_address":"fe80::1%test0","prefix_length":24}}),
     ] {
-        assert!(serde_json::from_value::<request::ConfigureInterfaceRequest>(old).is_err());
+        assert!(serde_json::from_value::<ConfigureInterfaceRequest>(old).is_err());
     }
-    assert!(serde_json::from_value::<request::WifiConnectRequest>(
+    assert!(serde_json::from_value::<WifiConnectRequest>(
         json!({"ssid":"management","interfaceName":"test1"})
     )
     .is_err());
-    assert!(serde_json::from_value::<request::WifiDisconnectRequest>(
-        json!({"disableAutoconnect":true})
-    )
-    .is_err());
     assert!(
-        serde_json::from_value::<request::ConfigureApRequest>(json!({"countryCode":"US"})).is_err()
+        serde_json::from_value::<WifiDisconnectRequest>(json!({"disableAutoconnect":true}))
+            .is_err()
     );
+    assert!(serde_json::from_value::<ConfigureApRequest>(json!({"countryCode":"US"})).is_err());
     Ok(())
 }
 

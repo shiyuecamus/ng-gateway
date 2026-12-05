@@ -10,7 +10,7 @@ use ng_gateway_sdk::{
 use std::{
     cell::Cell,
     error::Error,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     sync::{Arc, Barrier},
     thread,
 };
@@ -108,17 +108,17 @@ fn delegated_owners_use_host_credit() -> Result<(), Box<dyn Error>> {
 
     let pressure = original
         .reserve(original.limit() - control)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     // SAFETY: This second retention uses the same active original account.
     let another = unsafe { HostBudget::from_abi(provider.callbacks()) }?;
     assert!(matches!(
         PluginBudget::from_host(another),
-        Err(error) if error.kind() == io::ErrorKind::OutOfMemory
+        Err(error) if error.kind() == StdErrorKind::OutOfMemory
     ));
     let constructed = Cell::new(false);
     assert!(matches!(
         Shared::try_new(&budget, || constructed.set(true)),
-        Err(error) if error.kind() == io::ErrorKind::OutOfMemory
+        Err(error) if error.kind() == StdErrorKind::OutOfMemory
     ));
     assert!(!constructed.get());
     assert_eq!(budget.used_bytes(), original.limit());
@@ -157,17 +157,17 @@ fn plugin_projection_keeps_host_credit_through_concurrent_final_aliases(
     let required = PreparedShared::<[u8; 128]>::bytes()?;
     let pressure = original
         .reserve(original.limit() - control - required + 1)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         PreparedShared::<[u8; 128]>::try_new(&budget),
-        Err(error) if error.kind() == io::ErrorKind::OutOfMemory
+        Err(error) if error.kind() == StdErrorKind::OutOfMemory
     ));
     assert_eq!(original.used_bytes(), original.limit() - required + 1);
     drop(pressure);
     assert_eq!(original.used_bytes(), control);
 
     let payload = PreparedShared::<[u8; 128]>::try_new(&budget)?.initialize([0x17; 128])?;
-    let view = payload.try_map(|value| Ok::<_, io::Error>(&value[..]))?;
+    let view = payload.try_map(|value| Ok::<_, IoError>(&value[..]))?;
     assert_eq!(original.used_bytes(), control + required);
     assert_eq!(
         (budget.limit(), budget.used_bytes()),
@@ -214,17 +214,17 @@ fn plugin_credit_checks_source_generation_for_split_merge_and_release() -> Resul
     assert!(!first.is_same_domain(&other));
     let mut owned = first
         .reserve(128)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let mut shared = same
         .reserve(100)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     let mut separate = other
         .reserve(64)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(!owned.merge(&mut separate));
     let mut part = owned
         .split(16)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::InvalidInput))?;
     assert!(part.grow(32));
     assert!(owned.merge(&mut part));
     assert!(owned.merge(&mut shared));

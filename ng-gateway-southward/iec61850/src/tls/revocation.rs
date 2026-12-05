@@ -1,6 +1,6 @@
 //! Authenticate complete issuer scopes and preserve RFC 5280 generation ordering.
 
-use crate::config::config_error;
+use crate::{config::config_error, tls::signature};
 use der_parser::der::parse_der_integer;
 use ng_gateway_sdk::{
     error::DriverResult,
@@ -8,7 +8,7 @@ use ng_gateway_sdk::{
 };
 use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 use x509_parser::{
     extensions::ParsedExtension, parse_x509_certificate, revocation_list::CertificateRevocationList,
 };
@@ -18,9 +18,9 @@ pub(super) fn authenticate(
     crl: &CertificateRevocationList<'_>,
     original: &[u8],
     issuers: &[CertificateDer<'_>],
-    deadline: std::time::Instant,
+    deadline: Instant,
 ) -> DriverResult<CrlGeneration> {
-    super::signature::validate(&crl.tbs_cert_list.signature, &crl.signature_algorithm)?;
+    signature::validate(&crl.tbs_cert_list.signature, &crl.signature_algorithm)?;
     let mut seen = BTreeSet::new();
     let mut number = None;
     let mut key_identifier = None;
@@ -79,7 +79,7 @@ pub(super) fn authenticate(
         }
         let matching=issuer.extensions().iter().any(|extension|matches!(extension.parsed_extension(),ParsedExtension::SubjectKeyIdentifier(identifier) if identifier.0==key_identifier));
         if !matching
-            || !super::signature::matches_key(&crl.signature_algorithm, issuer.public_key())?
+            || !signature::matches_key(&crl.signature_algorithm, issuer.public_key())?
             || crl.verify_signature(issuer.public_key()).is_err()
         {
             continue;

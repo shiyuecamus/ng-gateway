@@ -1,3 +1,5 @@
+use asn1::Limits;
+use data::Limits as DataLimits;
 use ng_proto_iec61850::{
     asn1::{self, BitStringValue, DecodeBudget},
     mms::data::{self, Data, FloatingPoint},
@@ -12,10 +14,10 @@ fn equivalent_ber_forms_compare_as_values_and_leave_original_observations_intact
     // 11.2.1's zero-padding restriction belongs to CER/DER, not general BER.
     let primitive = [0x84, 3, 3, 0, 0x10];
     let constructed = [0xa4, 8, 3, 2, 0, 0, 3, 2, 3, 0x17];
-    let mut first = DecodeBudget::new(asn1::Limits::default())?;
-    let mut second = DecodeBudget::new(asn1::Limits::default())?;
-    let left = data::decode(&primitive, data::Limits::default(), &mut first)?;
-    let right = data::decode(&constructed, data::Limits::default(), &mut second)?;
+    let mut first = DecodeBudget::new(Limits::default())?;
+    let mut second = DecodeBudget::new(Limits::default())?;
+    let left = data::decode(&primitive, DataLimits::default(), &mut first)?;
+    let right = data::decode(&constructed, DataLimits::default(), &mut second)?;
     assert_ne!(left, right);
     assert!(left.same_value(&right)?);
     let Data::BitString(raw) = right else {
@@ -23,10 +25,10 @@ fn equivalent_ber_forms_compare_as_values_and_leave_original_observations_intact
     };
     assert_eq!(raw.as_bits()?.bytes(), [0, 0x17]);
     // MMS boolean TRUE accepts nonzero BER content without changing its value.
-    let mut first = DecodeBudget::new(asn1::Limits::default())?;
-    let mut second = DecodeBudget::new(asn1::Limits::default())?;
-    let left = data::decode(&[0x83, 1, 1], data::Limits::default(), &mut first)?;
-    let right = data::decode(&[0x83, 1, 0xff], data::Limits::default(), &mut second)?;
+    let mut first = DecodeBudget::new(Limits::default())?;
+    let mut second = DecodeBudget::new(Limits::default())?;
+    let left = data::decode(&[0x83, 1, 1], DataLimits::default(), &mut first)?;
+    let right = data::decode(&[0x83, 1, 0xff], DataLimits::default(), &mut second)?;
     assert!(left.same_value(&right)?);
     Ok(())
 }

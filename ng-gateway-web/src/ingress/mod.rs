@@ -1,10 +1,20 @@
 //! Original HTTP arrival, immutable resource limits and standard bounded JSON.
 
+use ng_gateway_common::settings::resource_quotas;
+use web::Data;
 #[macro_use]
 pub(crate) mod decode;
 pub(crate) mod owner;
 
-use crate::{capability::ObservationOutputBinding, ManagementServices};
+use crate::{
+    capability::ObservationOutputBinding,
+    ingress::{
+        decode::{Decode, Failure, Scope},
+        owner::{Direction, Origin, Owner, Upgrade},
+    },
+    response::{error::WebError, WebResult},
+    ManagementServices,
+};
 use actix_web::{
     dev::{Decompress, Payload, ServiceRequest, ServiceResponse},
     error::PayloadError,
@@ -13,7 +23,8 @@ use actix_web::{
         StatusCode,
     },
     middleware::Next,
-    web, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, ResponseError,
+    mime as actix_web_mime, web, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse,
+    ResponseError,
 };
 use futures_util::{future::Either, Stream};
 use ng_gateway_domain::{
@@ -22,13 +33,13 @@ use ng_gateway_domain::{
     web::input::{RequestInput, RequestOrigin},
 };
 use ng_gateway_runtime::{
-    admission::{ByteBudget, ByteLease},
+    admission::{blocking::BlockingWork, output::Output, ByteBudget, ByteLease},
     allocation::Shared,
 };
 use pin_project_lite::pin_project;
 use std::{
     future::{ready, Future, Ready},
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     marker::PhantomData,
     mem,
     ops::Deref,
@@ -37,14 +48,18 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{sync::OwnedSemaphorePermit, time::Sleep};
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{self, Sleep},
+};
 
 /// The API entry witness is created before authentication and payload extraction.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestArrival {
     pub(crate) received_at: Instant,
     /// The shared original slot survives extraction and accepted backend work.
-    pub(crate) origin: Shared<owner::Origin>,
+    pub(crate) origin: Shared<Origin>,
     /// The same checked view is available to responders after resource extraction.
     pub(crate) business: Shared<dyn RequestOrigin>,
 }
@@ -69,32 +84,27 @@ impl RequestArrival {
         &self,
         input: RequestInput<T>,
         make: Make,
-    ) -> RequestInput<crate::response::WebResult<U>>
+    ) -> RequestInput<WebResult<U>>
     where
         T: Send + 'static,
         U: Send + 'static,
         Make: FnOnce(T, RequestInput<()>) -> Work + Send + 'static,
-        Work: Future<Output = crate::response::WebResult<U>> + Send + 'static,
+        Work: Future<Output = WebResult<U>> + Send + 'static,
     {
         if !Shared::ptr_eq(input.origin(), &self.business) {
-            return input.map(|_| Err(crate::response::error::WebError::ServiceUnavailable));
+            return input.map(|_| Err(WebError::ServiceUnavailable));
         }
-        owner::Origin::run_input(&self.origin, input, make)
+        Origin::run_input(&self.origin, input, make)
             .await
             .map(|result| result.map_err(input_error).and_then(|result| result))
     }
 
     /// Retain the source's existing complete file-workspace allowance in this request.
-    pub(crate) fn reserve_quota_source(
-        &self,
-        request: &RequestInput<()>,
-    ) -> crate::response::WebResult<()> {
+    pub(crate) fn reserve_quota_source(&self, request: &RequestInput<()>) -> WebResult<()> {
         if !Shared::ptr_eq(request.origin(), &self.business) {
-            return Err(crate::response::error::WebError::ServiceUnavailable);
+            return Err(WebError::ServiceUnavailable);
         }
-        let result = request.reserve(
-            ng_gateway_common::settings::resource_quotas::SOURCE_OBSERVATION_RESERVATION_BYTES,
-        );
+        let result = request.reserve(resource_quotas::SOURCE_OBSERVATION_RESERVATION_BYTES);
         self.origin.observe_quota_source_reservation(&result);
         result.map_err(input_error)
     }
@@ -110,19 +120,16 @@ impl RequestArrival {
         context: RequestInput<()>,
         value: T,
         make: Make,
-    ) -> crate::response::WebResult<U>
+    ) -> WebResult<U>
     where
         T: Send + 'static,
         U: Send + 'static,
-        Make: FnOnce(T) -> crate::response::WebResult<U> + Send + 'static,
+        Make: FnOnce(T) -> WebResult<U> + Send + 'static,
     {
         let original = context.origin().allocation_budget().clone();
         let output = context.origin().output_owner().map_err(input_error)?;
         let input = context.map(|()| value);
-        let (work, result) =
-            ng_gateway_runtime::admission::blocking::BlockingWork::new(&original, move || {
-                move || Ok(input.map(make))
-            })
+        let (work, result) = BlockingWork::new(&original, move || move || Ok(input.map(make)))
             .map_err(input_error)?;
         output
             .spawn_blocking(work)
@@ -134,15 +141,12 @@ impl RequestArrival {
     }
 
     /// The actual native producer uses the same host as the original arrival owner.
-    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+    pub(crate) fn runtime(&self) -> &Handle {
         self.origin.runtime()
     }
 
     /// Admit a computed Copy command without constructing uncharged heap storage.
-    pub(crate) fn fixed<T: Copy>(
-        &self,
-        value: T,
-    ) -> Result<RequestInput<T>, crate::response::error::WebError> {
+    pub(crate) fn fixed<T: Copy>(&self, value: T) -> Result<RequestInput<T>, WebError> {
         let budget = self.business.allocation_budget().clone();
         RequestInput::new(self.business.clone(), || {
             Ok((value, ByteLease::new(budget)))
@@ -152,15 +156,12 @@ impl RequestArrival {
 
     /// The existing importer hands off a charged physical copy to its accepted owner.
     /// This does not qualify the importer's earlier workbook or native allocations.
-    pub(crate) fn copy_input<T: decode::Decode>(
-        &self,
-        value: &T,
-    ) -> Result<RequestInput<T>, crate::response::error::WebError> {
+    pub(crate) fn copy_input<T: Decode>(&self, value: &T) -> Result<RequestInput<T>, WebError> {
         RequestInput::new(self.business.clone(), || {
-            let mut scope = decode::Scope::new(self.business.allocation_budget());
+            let mut scope = Scope::new(self.business.allocation_budget());
             let copy = value
                 .copy_value(&mut scope)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             Ok((copy, scope.into_credit()))
         })
         .map_err(input_error)
@@ -168,13 +169,11 @@ impl RequestArrival {
 }
 
 /// Preserve fixed capacity/deadline outcomes before a computed command is accepted.
-pub(crate) fn input_error(error: io::Error) -> crate::response::error::WebError {
+pub(crate) fn input_error(error: IoError) -> WebError {
     match error.kind() {
-        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => {
-            crate::response::error::WebError::TooManyRequests
-        }
-        io::ErrorKind::TimedOut => crate::response::error::WebError::RequestTimeout,
-        _ => crate::response::error::WebError::ServiceUnavailable,
+        StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => WebError::TooManyRequests,
+        StdErrorKind::TimedOut => WebError::RequestTimeout,
+        _ => WebError::ServiceUnavailable,
     }
 }
 
@@ -187,11 +186,11 @@ pub(crate) async fn capture_arrival<B>(
         let mut extensions = request.extensions_mut();
         if extensions.get::<RequestArrival>().is_none() {
             let admission = request
-                .app_data::<Shared<owner::Owner>>()
+                .app_data::<Shared<Owner>>()
                 .ok_or(JsonFailure::RequestAdmission)?;
             let received_at = Instant::now();
-            let origin = owner::Owner::arrive(admission, received_at).map_err(JsonFailure::from)?;
-            let business = owner::Origin::business(&origin).map_err(JsonFailure::from)?;
+            let origin = Owner::arrive(admission, received_at).map_err(JsonFailure::from)?;
+            let business = Origin::business(&origin).map_err(JsonFailure::from)?;
             extensions.insert(business.clone());
             extensions.insert(RequestArrival {
                 received_at,
@@ -212,15 +211,12 @@ pub(crate) async fn capture_arrival<B>(
 }
 
 /// Preserve the actual arrival when a WebSocket upgrades the HTTP transport.
-pub(crate) fn upgrade_output(
-    request: &HttpRequest,
-    timeout: Duration,
-) -> io::Result<owner::Upgrade> {
+pub(crate) fn upgrade_output(request: &HttpRequest, timeout: Duration) -> StdResult<Upgrade> {
     let extensions = request.extensions();
     let arrival = extensions
         .get::<RequestArrival>()
-        .ok_or(io::ErrorKind::NotConnected)?;
-    owner::Origin::upgrade_output(&arrival.origin, timeout)
+        .ok_or(StdErrorKind::NotConnected)?;
+    Origin::upgrade_output(&arrival.origin, timeout)
 }
 
 /// Bind native output before compression transforms a response produced in this scope.
@@ -228,8 +224,7 @@ pub(crate) async fn bind_output<B>(
     request: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<B>, Error> {
-    let owner =
-        ng_gateway_runtime::admission::output::Output::current().map_err(JsonFailure::from)?;
+    let owner = Output::current().map_err(JsonFailure::from)?;
     let mut response = next.call(request).await?;
     let observation = response
         .response_mut()
@@ -370,14 +365,14 @@ enum JsonFailure {
 }
 
 impl JsonFailure {
-    fn observed(self, origin: &owner::Origin) -> Error {
+    fn observed(self, origin: &Origin) -> Error {
         origin.record_json_refusal(&self);
         self.into()
     }
 }
 
 impl ResponseError for JsonFailure {
-    fn status_code(&self) -> actix_web::http::StatusCode {
+    fn status_code(&self) -> StatusCode {
         match self {
             Self::ContentType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -428,13 +423,13 @@ impl ResponseError for JsonFailure {
     }
 }
 
-impl From<io::Error> for JsonFailure {
-    fn from(error: io::Error) -> Self {
+impl From<IoError> for JsonFailure {
+    fn from(error: IoError) -> Self {
         match error.kind() {
-            io::ErrorKind::TimedOut => Self::Deadline,
-            io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => Self::RequestCapacity,
-            io::ErrorKind::FileTooLarge => Self::TooLarge,
-            io::ErrorKind::InvalidData => Self::Malformed,
+            StdErrorKind::TimedOut => Self::Deadline,
+            StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => Self::RequestCapacity,
+            StdErrorKind::FileTooLarge => Self::TooLarge,
+            StdErrorKind::InvalidData => Self::Malformed,
             _ => Self::RequestAdmission,
         }
     }
@@ -445,9 +440,9 @@ impl From<PayloadError> for JsonFailure {
         match error {
             PayloadError::Overflow => Self::TooLarge,
             PayloadError::Io(error) => match error.kind() {
-                io::ErrorKind::TimedOut => Self::Deadline,
-                io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => Self::RequestCapacity,
-                io::ErrorKind::FileTooLarge => Self::TooLarge,
+                StdErrorKind::TimedOut => Self::Deadline,
+                StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => Self::RequestCapacity,
+                StdErrorKind::FileTooLarge => Self::TooLarge,
                 _ => Self::Malformed,
             },
             _ => Self::Malformed,
@@ -490,20 +485,20 @@ impl BodyBacking {
     }
 
     /// Admit the old/new capacity peak before copying, within the caller's byte limit.
-    pub(crate) fn extend(&mut self, input: &[u8]) -> io::Result<()> {
+    pub(crate) fn extend(&mut self, input: &[u8]) -> StdResult<()> {
         let needed = self
             .bytes
             .len()
             .checked_add(input.len())
             .filter(|needed| *needed <= self.limit)
-            .ok_or(io::ErrorKind::FileTooLarge)?;
+            .ok_or(StdErrorKind::FileTooLarge)?;
         if needed > self.bytes.capacity() {
             let capacity = needed
                 .max(
                     self.bytes
                         .capacity()
                         .checked_mul(2)
-                        .ok_or(io::ErrorKind::OutOfMemory)?,
+                        .ok_or(StdErrorKind::OutOfMemory)?,
                 )
                 .max(4096.min(self.limit))
                 .min(self.limit);
@@ -511,13 +506,13 @@ impl BodyBacking {
                 .credit
                 .budget()
                 .reserve(capacity)
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(capacity)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if bytes.capacity() != capacity {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             bytes.extend_from_slice(&self.bytes);
             let old = mem::replace(&mut self.bytes, bytes);
@@ -555,7 +550,7 @@ pin_project! {
     pub(crate) struct JsonRead<T> {
         body: Decompress<Payload>,
         backing: BodyBacking,
-        origin: Shared<owner::Origin>,
+        origin: Shared<Origin>,
         business: Shared<dyn RequestOrigin>,
         #[pin]
         timer: Sleep,
@@ -565,7 +560,7 @@ pin_project! {
     }
 }
 
-impl<T: decode::Decode> Future for JsonRead<T> {
+impl<T: Decode> Future for JsonRead<T> {
     type Output = Result<RequestJson<T>, Error>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -578,7 +573,7 @@ impl<T: decode::Decode> Future for JsonRead<T> {
                 *this.finished = true;
                 return Poll::Ready(Err(JsonFailure::Deadline.observed(this.origin)));
             }
-            if let Err(error) = this.origin.check_for(owner::Direction::Input) {
+            if let Err(error) = this.origin.check_for(Direction::Input) {
                 *this.finished = true;
                 return Poll::Ready(Err(JsonFailure::from(error).observed(this.origin)));
             }
@@ -615,9 +610,9 @@ impl<T: decode::Decode> Future for JsonRead<T> {
                             &this.backing.bytes,
                         )
                         .map_err(|error| {
-                            io::Error::from(match error {
-                                decode::Failure::Capacity => io::ErrorKind::OutOfMemory,
-                                decode::Failure::Malformed => io::ErrorKind::InvalidData,
+                            IoError::from(match error {
+                                Failure::Capacity => StdErrorKind::OutOfMemory,
+                                Failure::Malformed => StdErrorKind::InvalidData,
                             })
                         })
                     });
@@ -640,7 +635,7 @@ impl<T: decode::Decode> Future for JsonRead<T> {
     }
 }
 
-impl<T: decode::Decode> FromRequest for RequestJson<T> {
+impl<T: Decode> FromRequest for RequestJson<T> {
     type Error = Error;
     type Future = Either<JsonRead<T>, Ready<Result<Self, Error>>>;
 
@@ -664,7 +659,7 @@ impl<T: decode::Decode> FromRequest for RequestJson<T> {
             )));
         }
         let json = request.mime_type().ok().flatten().is_some_and(|mime| {
-            mime.subtype() == actix_web::mime::JSON || mime.suffix() == Some(actix_web::mime::JSON)
+            mime.subtype() == actix_web_mime::JSON || mime.suffix() == Some(actix_web_mime::JSON)
         });
         if !json {
             return Either::Right(ready(Err(JsonFailure::ContentType.into())));
@@ -672,7 +667,7 @@ impl<T: decode::Decode> FromRequest for RequestJson<T> {
         if ContentLength::parse(request).is_ok_and(|length| length.0 > policy.max_bytes) {
             return Either::Right(ready(Err(JsonFailure::TooLarge.observed(&arrival.origin))));
         }
-        let output = match owner::Origin::output(&arrival.origin, owner::Direction::Input) {
+        let output = match Origin::output(&arrival.origin, Direction::Input) {
             Ok(output) => output,
             Err(error) => {
                 return Either::Right(ready(Err(
@@ -698,7 +693,7 @@ impl<T: decode::Decode> FromRequest for RequestJson<T> {
             backing: BodyBacking::new(arrival.origin.allocation_budget(), policy.max_bytes),
             origin: arrival.origin,
             business: arrival.business,
-            timer: tokio::time::sleep_until(deadline.into()),
+            timer: time::sleep_until(deadline.into()),
             deadline,
             finished: false,
             kind: PhantomData,
@@ -714,7 +709,7 @@ pub(crate) struct EngineeringJson<T> {
 
 pin_project! {
     pub(crate) struct EngineeringRead<T>
-    where T: decode::Decode,
+    where T: Decode,
     {
         #[pin]
         body: <RequestJson<T> as FromRequest>::Future,
@@ -722,12 +717,12 @@ pin_project! {
     }
 }
 
-impl<T: decode::Decode> EngineeringRead<T> {
+impl<T: Decode> EngineeringRead<T> {
     /// Acquire the original count owner before taking or decoding payload bytes.
     pub(crate) fn new(
         request: &HttpRequest,
         payload: &mut Payload,
-        uploads: &Arc<tokio::sync::Semaphore>,
+        uploads: &Arc<Semaphore>,
     ) -> Result<Self, Error> {
         let admission = Arc::clone(uploads)
             .try_acquire_owned()
@@ -739,7 +734,7 @@ impl<T: decode::Decode> EngineeringRead<T> {
     }
 }
 
-impl<T: decode::Decode> Future for EngineeringRead<T> {
+impl<T: Decode> Future for EngineeringRead<T> {
     type Output = Result<EngineeringJson<T>, Error>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -758,12 +753,12 @@ impl<T: decode::Decode> Future for EngineeringRead<T> {
     }
 }
 
-impl<T: decode::Decode> FromRequest for EngineeringJson<T> {
+impl<T: Decode> FromRequest for EngineeringJson<T> {
     type Error = Error;
     type Future = Either<EngineeringRead<T>, Ready<Result<Self, Error>>>;
 
     fn from_request(request: &HttpRequest, payload: &mut Payload) -> Self::Future {
-        let Some(state) = request.app_data::<web::Data<ManagementServices>>() else {
+        let Some(state) = request.app_data::<Data<ManagementServices>>() else {
             return Either::Right(ready(Err(JsonFailure::Admission.into())));
         };
         match EngineeringRead::new(request, payload, &state.engineering_uploads) {

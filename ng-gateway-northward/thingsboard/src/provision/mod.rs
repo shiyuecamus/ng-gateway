@@ -258,9 +258,12 @@ impl ProvisionCredentials {
 #[cfg(test)]
 mod tests {
     use super::{ProvisionCredentials, ProvisionResponse};
+    use crate::config::ProvisionMethod;
+    use ng_gateway_sdk::error::NorthwardError;
+    use std::error::Error as StdError;
     #[test]
     fn x509_accepts_only_public_certificate_and_refuses_remote_private_key_object(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let response: ProvisionResponse = serde_json::from_value(
             serde_json::json!({"status":"SUCCESS","credentialsType":"X509_CERTIFICATE","credentialsValue":"local-public-certificate"}),
         )?;
@@ -272,14 +275,14 @@ mod tests {
         )?;
         assert!(matches!(
             response.extract_credentials(),
-            Err(ng_gateway_sdk::error::NorthwardError::DeserializationError { .. })
+            Err(NorthwardError::DeserializationError { .. })
         ));
         Ok(())
     }
 
     #[test]
     fn basic_optional_wire_fields_preserve_valid_authentication_combinations(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for (wire, valid) in [
             (serde_json::json!({"clientId":"id"}), true),
             (
@@ -303,9 +306,7 @@ mod tests {
             )?;
             let credential = response.extract_credentials()?;
             assert_eq!(
-                credential
-                    .validate_for(&crate::config::ProvisionMethod::MqttBasic)
-                    .is_ok(),
+                credential.validate_for(&ProvisionMethod::MqttBasic).is_ok(),
                 valid
             );
         }

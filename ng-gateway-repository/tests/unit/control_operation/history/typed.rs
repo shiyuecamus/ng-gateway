@@ -2,7 +2,11 @@
 
 use super::*;
 use ng_gateway_runtime::admission::ByteBudget;
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    mem,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -11,10 +15,7 @@ const CANCELLATION: &str = r#"{"requestId":"00000000-0000-0000-0000-000000000000
 
 /// The original native decoder remains the oracle for type, position and exact diagnostic text.
 fn same_error(actual: ControlError, expected: ControlError) {
-    assert_eq!(
-        std::mem::discriminant(&actual),
-        std::mem::discriminant(&expected)
-    );
+    assert_eq!(mem::discriminant(&actual), mem::discriminant(&expected));
     if let (ControlError::Encoding(actual), ControlError::Encoding(expected)) = (&actual, &expected)
     {
         assert_eq!(actual.classify(), expected.classify());
@@ -261,7 +262,7 @@ fn typed_history_receipts_refuse_recover_transfer_and_retire_without_work_accumu
     let mut output = ByteLease::new(original.clone());
     let pressure = original
         .reserve(original.limit() - original.used_bytes())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
     assert!(matches!(
         HistoryJson::new(&text, &receiving).binding(),
         Err(ControlError::ReceivingCapacity)

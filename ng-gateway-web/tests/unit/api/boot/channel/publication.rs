@@ -14,11 +14,12 @@ use ng_gateway_domain::{
     settings::EngineeringSettings,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
-use ng_gateway_test_support::sqlite::database_cause;
+use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows};
 use sea_orm::{
     sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
+    Value,
 };
-use std::io;
+use std::io::Error as IoError;
 
 async fn publish(
     db: &DatabaseConnection,
@@ -62,7 +63,7 @@ async fn insert_sqlite_valid_but_undecodable_date(
 async fn seed_publication(
     db: &DatabaseConnection,
     record: &EngineeringPublicationRecord,
-    created_at: sea_orm::Value,
+    created_at: Value,
 ) -> TestResult {
     let request_json = "{}";
     let contract_json = "null";
@@ -74,7 +75,7 @@ async fn seed_publication(
         .and_then(|bytes| bytes.checked_add(published_by.len()))
         .and_then(|bytes| bytes.checked_add(512))
         .and_then(|bytes| i64::try_from(bytes).ok())
-        .ok_or_else(|| io::Error::other("publication fixture charge overflow"))?;
+        .ok_or_else(|| IoError::other("publication fixture charge overflow"))?;
     let settings = EngineeringSettings::default();
     let maximum_bytes = i64::try_from(settings.max_publication_bytes)?;
     let maximum_count = i64::try_from(settings.max_publications)?;
@@ -87,7 +88,7 @@ async fn seed_publication(
         ))
         .await?;
     if capacity.rows_affected() != 1 {
-        return Err(io::Error::other("publication fixture capacity was not admitted").into());
+        return Err(IoError::other("publication fixture capacity was not admitted").into());
     }
     let inserted = transaction
         .execute_raw(Statement::from_sql_and_values(
@@ -108,7 +109,7 @@ async fn seed_publication(
         ))
         .await?;
     if inserted.rows_affected() != 1 {
-        return Err(io::Error::other("publication fixture row was not inserted").into());
+        return Err(IoError::other("publication fixture row was not inserted").into());
     }
     transaction.commit().await?;
     Ok(())
@@ -122,7 +123,7 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
         .await?;
     let source_digest = AssetDigest::from([2; 32]);
     fixture.seed_reference(source_digest).await?;
-    publish(&fixture.db, 1, 1, None, source_digest).await?;
+    publish(&fixture.seed_db, 1, 1, None, source_digest).await?;
     let owner = web_owner()?;
     let runtime = RuntimeState::new(1, "installed-fixture");
     let reply = load_page(
@@ -150,7 +151,7 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     assert_eq!(publication.source_digest.0, <[u8; 32]>::from(source_digest));
     drop(reply);
 
-    let updated = fixture.db.execute_raw(ng_gateway_test_support::sqlite_rows::statement(
+    let updated = fixture.seed_db.execute_raw(sqlite_rows::statement(
         "UPDATE channel_configuration SET desired_revision=2,state='pending',last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE channel_id=1 AND desired_revision=1",
         [],
     )).await?;
@@ -181,9 +182,16 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     // This valid persisted state is far beyond JavaScript's exact integer range.
     sqlx::query("UPDATE channel_configuration SET desired_revision=? WHERE channel_id=1")
         .bind(i64::MAX)
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
-    publish(&fixture.db, 1, i64::MAX, Some(i64::MAX - 1), source_digest).await?;
+    publish(
+        &fixture.seed_db,
+        1,
+        i64::MAX,
+        Some(i64::MAX - 1),
+        source_digest,
+    )
+    .await?;
     let reply = load_page(
         &fixture,
         params(1, 10, None, None, Some("id"), Some(SortOrder::Asc)),
@@ -228,9 +236,9 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     fixture
         .seed_channel(2, "publication second", "{}", "{}", Some(1000), 0)
         .await?;
-    insert_sqlite_valid_but_undecodable_date(&fixture.db, 2, source_digest).await?;
+    insert_sqlite_valid_but_undecodable_date(&fixture.seed_db, 2, source_digest).await?;
     sqlx::query("DELETE FROM channel_configuration WHERE channel_id=1")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let oracle = fixture
         .publication_timestamp(2)
@@ -255,7 +263,7 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
                 return Err(error.into());
             };
             let Some(DbErr::Custom(message)) = database_cause(cause) else {
-                return Err(io::Error::other(format!(
+                return Err(IoError::other(format!(
                     "publication corruption lost its original precedence/category: {error}"
                 ))
                 .into());
@@ -264,7 +272,7 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
         }
         Ok(reply) => {
             drop(reply);
-            return Err(io::Error::other(
+            return Err(IoError::other(
                 "corrupt publication was accepted despite missing earlier configuration",
             )
             .into());

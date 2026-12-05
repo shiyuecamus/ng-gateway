@@ -14,11 +14,11 @@ use ng_gateway_models::{
     },
     value::NGValue,
 };
-use std::sync::Arc;
+use std::{error::Error as StdError, sync::Arc};
 
 #[test]
 fn native_point_patch_keeps_unchanged_reported_and_unavailable_evidence(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let original = ByteBudget::try_new(32 * 1024)?;
     let before = original.used_bytes();
     let time = DateTime::<Utc>::from_timestamp(100, 123_456_789).ok_or("fixture time")?;
@@ -109,8 +109,8 @@ fn native_point_patch_keeps_unchanged_reported_and_unavailable_evidence(
 }
 
 #[test]
-fn native_point_patch_refuses_inconsistent_presence_without_charge(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn native_point_patch_refuses_inconsistent_presence_without_charge() -> Result<(), Box<dyn StdError>>
+{
     let original = ByteBudget::try_new(8192)?;
     let before = original.used_bytes();
     let source = PointPatch {

@@ -1,5 +1,10 @@
 use super::{InstalledLogSink, NgLogSink};
-use std::{cell::Cell, ffi::c_void, io, ptr, thread};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    io::{Error as IoError, Result as StdResult},
+    ptr, thread,
+};
 
 type Observation = Option<(usize, usize, u64)>;
 
@@ -17,7 +22,7 @@ extern "C" fn batch(context: *mut c_void, data: *const u8, length: u64) {
 }
 
 #[test]
-fn worker_borrows_original_slices() -> io::Result<()> {
+fn worker_borrows_original_slices() -> StdResult<()> {
     static MARKER: u8 = 7;
     let context = ptr::from_ref(&MARKER).cast_mut().cast::<c_void>();
     let table = || NgLogSink {
@@ -41,8 +46,8 @@ fn worker_borrows_original_slices() -> io::Result<()> {
         )
     };
     assert!(missing_event.is_none());
-    let sink = sink.ok_or_else(|| io::Error::other("valid batch log table was refused"))?;
-    let single = single.ok_or_else(|| io::Error::other("valid event log table was refused"))?;
+    let sink = sink.ok_or_else(|| IoError::other("valid batch log table was refused"))?;
+    let single = single.ok_or_else(|| IoError::other("valid event log table was refused"))?;
     assert!(sink.batches());
     assert!(!single.batches());
     let context_address = context.addr();
@@ -66,6 +71,6 @@ fn worker_borrows_original_slices() -> io::Result<()> {
                 );
             })
             .join()
-            .map_err(|_| io::Error::other("log sink worker failed"))
+            .map_err(|_| IoError::other("log sink worker failed"))
     })
 }

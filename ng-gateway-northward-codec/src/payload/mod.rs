@@ -1,4 +1,3 @@
-#[cfg(feature = "phase01-observation")]
 mod mapping_observer;
 
 use crate::{
@@ -9,13 +8,22 @@ use crate::{
     },
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use mapping_observer::MappingObservation;
 use ng_gateway_models::sample::PointSample;
-use ng_gateway_sdk::northward::{
-    model::MetadataText, runtime_api::NorthwardRuntimeApi, NorthwardData,
+use ng_gateway_sdk::{
+    northward::{model::MetadataText, runtime_api::NorthwardRuntimeApi, NorthwardData},
+    sdk,
 };
-use serde::{ser::SerializeMap, Deserialize, Serialize};
+use serde::{
+    de::Error as DeserializeError, ser::SerializeMap, Deserialize, Deserializer, Serialize,
+    Serializer,
+};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    sync::Arc,
+};
 
 /// Bounded JSON output for a transport handoff, independent of native lifetime admission.
 /// All format writers share this fallible byte ceiling; intermediate mapping trees have
@@ -48,17 +56,17 @@ impl From<PayloadBuffer> for Vec<u8> {
         output.bytes
     }
 }
-impl std::io::Write for PayloadBuffer {
+impl Write for PayloadBuffer {
     /// Enforce the wire ceiling before growing or copying any incoming output chunk.
-    fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         let required = self
             .bytes
             .len()
             .checked_add(value.len())
             .filter(|length| *length <= self.limit)
             .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                IoError::new(
+                    StdErrorKind::InvalidData,
                     "encoded uplink exceeds configured payload ceiling",
                 )
             })?;
@@ -72,16 +80,16 @@ impl std::io::Write for PayloadBuffer {
                 .min(self.limit);
             self.bytes
                 .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if self.bytes.capacity() > self.limit {
-                return Err(std::io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
         }
         self.bytes.extend_from_slice(value);
         Ok(value.len())
     }
     /// In-memory output has no buffered I/O to flush.
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -136,20 +144,20 @@ impl UplinkEventKind {
 }
 
 impl Serialize for UplinkEventKind {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
     }
 }
 
 impl<'de> Deserialize<'de> for UplinkEventKind {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
         match s.as_str() {
             "device_connected" => Ok(UplinkEventKind::DeviceConnected),
             "device_disconnected" => Ok(UplinkEventKind::DeviceDisconnected),
             "telemetry" => Ok(UplinkEventKind::Telemetry),
             "attributes" => Ok(UplinkEventKind::Attributes),
-            other => Err(serde::de::Error::custom(format!(
+            other => Err(DeserializeError::custom(format!(
                 "unknown event_kind: {other}"
             ))),
         }
@@ -183,7 +191,7 @@ mod properties;
 
 /// Serialize the render context as flat template variables.
 impl Serialize for RenderContext<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("app_id", &self.app_id.to_string())?;
         map.serialize_entry("app_name", self.app_name.as_ref())?;
@@ -298,7 +306,7 @@ pub fn encode_uplink_payload(
     ctx: &RenderContext<'_>,
     data: &NorthwardData,
     runtime: &Arc<dyn NorthwardRuntimeApi>,
-    output: &mut impl std::io::Write,
+    output: &mut impl Write,
 ) -> Result<(), EncodeError> {
     ctx.control.check()?;
     let mut controlled = ControlledWriter {
@@ -339,31 +347,13 @@ pub fn encode_uplink_payload(
             output,
         ),
         UplinkPayloadConfig::MappedJson { config, limits } => {
-            #[cfg(feature = "phase01-observation")]
-            let mut observation = mapping_observer::MappingObservation::new(ctx.app_id, data)
-                .map_err(serde_json::Error::io)?;
-            let mapped = encode_mapped_json(
-                ctx,
-                data,
-                config,
-                limits,
-                #[cfg(feature = "phase01-observation")]
-                &mut observation,
-            );
-            #[cfg(feature = "phase01-observation")]
-            {
-                let mut measured = mapping_observer::Output {
-                    writer: output,
-                    written: 0,
-                };
-                let result =
-                    mapped.and_then(|value| encode_mapped_output(value, data, &mut measured));
-                observation
-                    .finish(result.is_ok(), measured.written)
-                    .map_err(serde_json::Error::io)?;
-                result
+            let mut observation = MappingObservation::begin(|| (ctx.app_id, data));
+            let mapped = encode_mapped_json(ctx, data, config, limits, observation.as_mut());
+            if let Some(observer) = observation {
+                return observer.encode(output, |writer| {
+                    mapped.and_then(|value| encode_mapped_output(value, data, writer))
+                });
             }
-            #[cfg(not(feature = "phase01-observation"))]
             mapped.and_then(|value| encode_mapped_output(value, data, output))
         }
     }
@@ -374,7 +364,7 @@ fn encode_mapped_json(
     data: &NorthwardData,
     cfg: &MappedJsonConfig,
     limits: &MappingLimits,
-    #[cfg(feature = "phase01-observation")] observation: &mut mapping_observer::MappingObservation,
+    observation: Option<&mut MappingObservation>,
 ) -> Result<Value, EncodeError> {
     limits.validate_config(cfg)?;
     let rules: Vec<MappedRule> = cfg
@@ -388,12 +378,8 @@ fn encode_mapped_json(
         rules,
         limits: limits.clone(),
     };
-    #[cfg(feature = "phase01-observation")]
-    let clock = observation.start.map(|_| std::time::Instant::now());
-    let compiled = CompiledMappedJson::compile(&spec, &ctx.control);
-    #[cfg(feature = "phase01-observation")]
-    observation.compiled(clock);
-    let compiled = compiled?;
+    let compile = || CompiledMappedJson::compile(&spec, &ctx.control);
+    let compiled = MappingObservation::compile(observation, compile)?;
 
     let input = build_mapping_input(
         ctx.plugin_type.as_ref(),
@@ -445,7 +431,7 @@ struct MappedSampleEnvelope<'a> {
 fn encode_mapped_output(
     mapped: Value,
     data: &NorthwardData,
-    output: &mut impl std::io::Write,
+    output: &mut impl Write,
 ) -> Result<(), EncodeError> {
     let samples = match data {
         NorthwardData::Telemetry(data) => CanonicalSamples::Telemetry {
@@ -467,25 +453,25 @@ fn encode_mapped_output(
         &MappedSampleEnvelope {
             mapped,
             samples,
-            sample_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT,
+            sample_contract: sdk::SDK_BOOT_CONTRACT,
         },
     )
     .map_err(EncodeError::Json)
 }
 
 /// Caller-owned output remains live until the real writer returns, including control failure.
-pub(super) struct ControlledWriter<'a, W: std::io::Write> {
+pub(super) struct ControlledWriter<'a, W: Write> {
     pub(super) output: &'a mut W,
     pub(super) control: &'a MappingControl,
 }
-impl<W: std::io::Write> std::io::Write for ControlledWriter<'_, W> {
-    fn write(&mut self, value: &[u8]) -> std::io::Result<usize> {
+impl<W: Write> Write for ControlledWriter<'_, W> {
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         self.control.check_io()?;
         let written = self.output.write(value)?;
         self.control.check_io()?;
         Ok(written)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.control.check_io()?;
         self.output.flush()
     }
@@ -500,6 +486,7 @@ mod sample_mapping_tests {
         value::NGValue,
     };
     use ng_gateway_sdk::northward::{model::AttributeData, NorthwardData};
+    use serde_json::Value;
     use std::{error::Error, sync::Arc};
 
     #[test]
@@ -531,7 +518,7 @@ mod sample_mapping_tests {
             &NorthwardData::Attributes(attributes),
             &mut bytes,
         )?;
-        let decoded: serde_json::Value = serde_json::from_slice(bytes.as_ref())?;
+        let decoded: Value = serde_json::from_slice(bytes.as_ref())?;
         assert_eq!(decoded["mapped"]["samples"], "user-owned");
         assert_eq!(decoded["samples"]["kind"], "attributes");
         assert_eq!(
@@ -563,7 +550,7 @@ mod sample_mapping_tests {
             ));
             let mut bytes = PayloadBuffer::new(16384);
             encode_mapped_output(serde_json::json!({"projected":"custom"}), &data, &mut bytes)?;
-            let json: serde_json::Value = serde_json::from_slice(bytes.as_ref())?;
+            let json: Value = serde_json::from_slice(bytes.as_ref())?;
             let restored: PointSample =
                 serde_json::from_value(json["samples"]["client"][0].clone())?;
             assert_eq!(restored, sample);

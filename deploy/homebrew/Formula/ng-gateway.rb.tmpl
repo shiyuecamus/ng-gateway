@@ -64,7 +64,7 @@ class NgGateway < Formula
       config.write default_config
     end
 
-    # SQLite database is created automatically from the boot baseline on first start.
+    # The operator explicitly initializes an empty database before starting the service.
     # We only ensure the default data directory exists for the default config:
     # - data dir is `./data` (relative to runtime_dir)
     (runtime_dir/"data").mkpath
@@ -126,6 +126,9 @@ class NgGateway < Formula
         - stdout: #{var}/log/ng-gateway.log
         - stderr: #{var}/log/ng-gateway.error.log
 
+      First installation only (empty database):
+        ng-gateway --init-empty
+
       Start/Stop/Status (recommended: run as a background service):
         brew services start ng-gateway
         brew services list
@@ -133,8 +136,8 @@ class NgGateway < Formula
         brew services stop ng-gateway
 
       Health checks:
-        - HTTP:  curl -fsS http://127.0.0.1:8978/health   # -> OK
-        - HTTPS: curl -kfsS https://127.0.0.1:8979/health # if enabled (self-signed: -k)
+        - HTTP:  curl -fsS http://127.0.0.1:8978/health/ready   # -> OK
+        - HTTPS: curl -kfsS https://127.0.0.1:8979/health/ready # if enabled (self-signed: -k)
 
       Web access (defaults, if UI is enabled in gateway.toml):
         - UI:  http://127.0.0.1:8978/

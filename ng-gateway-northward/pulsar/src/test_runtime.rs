@@ -8,6 +8,7 @@ use ng_gateway_sdk::{
         runtime_api::{NorthwardRuntimeApi, PointChanges, PointList, ScopeChanges},
     },
 };
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Supply no host metadata or persistence to isolated handle and supervisor tests.
@@ -16,6 +17,9 @@ pub(crate) struct NoMetadataRuntime;
 #[async_trait::async_trait]
 impl ExtensionStore for NoMetadataRuntime {
     async fn delete(&self, _: &str) -> NorthwardResult<bool> {
+        Err(NorthwardError::NotConnected)
+    }
+    async fn delete_many(&self, _: &[&str]) -> NorthwardResult<u64> {
         Err(NorthwardError::NotConnected)
     }
     async fn exists(&self, _: &str) -> NorthwardResult<bool> {
@@ -30,16 +34,13 @@ impl ExtensionStore for NoMetadataRuntime {
     async fn len(&self) -> NorthwardResult<usize> {
         Err(NorthwardError::NotConnected)
     }
-    async fn get_raw(&self, _: &str) -> NorthwardResult<Option<serde_json::Value>> {
+    async fn get_raw(&self, _: &str) -> NorthwardResult<Option<Value>> {
         Err(NorthwardError::NotConnected)
     }
-    async fn set_raw(&self, _: &str, _: serde_json::Value) -> NorthwardResult<()> {
+    async fn set_raw(&self, _: &str, _: Value) -> NorthwardResult<()> {
         Err(NorthwardError::NotConnected)
     }
-    async fn get_many_raw(
-        &self,
-        _: &[&str],
-    ) -> NorthwardResult<HashMap<String, serde_json::Value>> {
+    async fn get_many_raw(&self, _: &[&str]) -> NorthwardResult<HashMap<String, Value>> {
         Err(NorthwardError::NotConnected)
     }
 }

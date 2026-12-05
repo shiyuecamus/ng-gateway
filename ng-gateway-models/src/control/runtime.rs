@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, Weak,
@@ -157,7 +158,7 @@ impl<P> LiveInvocation<P> {
         let state = registry.open()?;
         Ok(state.entries.get(&self.operation).is_some_and(|entry| {
             entry.generation == self.generation
-                && std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(&self.owner))
+                && ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(&self.owner))
         }))
     }
 }
@@ -193,9 +194,10 @@ impl<P> Drop for ActiveControl<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{error::Error, thread};
 
     #[test]
-    fn old_guards_only_retire_their_own_generation() -> Result<(), Box<dyn std::error::Error>> {
+    fn old_guards_only_retire_their_own_generation() -> Result<(), Box<dyn Error>> {
         let owner = Arc::new(7);
         for replacement in [Arc::clone(&owner), Arc::new(8)] {
             let registry = Arc::new(LiveControlRegistry::new(2));
@@ -217,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn superseded_guards_hold_slots_until_drop() -> Result<(), Box<dyn std::error::Error>> {
+    fn superseded_guards_hold_slots_until_drop() -> Result<(), Box<dyn Error>> {
         let registry = Arc::new(LiveControlRegistry::new(2));
         let owner = Arc::new(());
         let id = Uuid::from_u128(1);
@@ -243,8 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn generation_exhaustion_and_poison_withdraw_admission(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn generation_exhaustion_and_poison_withdraw_admission() -> Result<(), Box<dyn Error>> {
         let exhausted = Arc::new(LiveControlRegistry::new(1));
         exhausted.open()?.last_generation = u64::MAX;
         let id = Uuid::from_u128(1);
@@ -262,7 +263,7 @@ mod tests {
         let poisoned = Arc::new(LiveControlRegistry::new(1));
         let active = poisoned.register(id, &owner)?;
         let fault = Arc::clone(&poisoned);
-        assert!(std::thread::spawn(move || {
+        assert!(thread::spawn(move || {
             let _locked = fault.open().expect("isolated registry starts healthy");
             panic!("isolated registry fault");
         })

@@ -1,3 +1,8 @@
+use broadcast::Receiver as BroadcastReceiver;
+use bytes::Bytes;
+use oneshot::{Receiver as OneshotReceiver, Sender};
+use serde_json::Value;
+use watch::Receiver;
 pub mod envelope;
 pub mod event_ingress;
 pub mod extension;
@@ -9,10 +14,16 @@ pub mod supervised;
 pub mod types;
 
 use crate::{
-    admission::DataLease,
+    admission::{ByteBudget, DataLease},
     allocation::Shared,
+    capability::{Context, Definition, Reply},
+    delivery::{DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
-    northward::extension::ExtensionStore,
+    installation::InstallationRoot,
+    northward::{
+        event_ingress::NorthwardEventSender, extension::ExtensionStore, types::TargetType,
+    },
+    retry::RetryPolicy,
     supervision::{
         observer::{NoopObserverFactory, ObserverFactory},
         state::ConnectionState,
@@ -70,8 +81,10 @@ use uuid::Uuid;
 /// ```
 #[derive(Clone)]
 pub struct NorthwardInitContext {
+    /// Installed filesystem root supplied by the host creating this native instance.
+    pub installation_root: InstallationRoot,
     /// Exact original process domain for actual actor output and runtime storage.
-    pub allocation_budget: crate::admission::ByteBudget,
+    pub allocation_budget: ByteBudget,
     /// Extension store for plugin-specific persistent data (host-owned storage).
     pub extension_store: Arc<dyn ExtensionStore>,
     /// App ID for logging and metrics
@@ -81,14 +94,14 @@ pub struct NorthwardInitContext {
     /// Plugin-specific configuration
     pub config: Arc<dyn PluginConfig>,
     /// In-process ingress for business events and optional durable control receipts.
-    pub events_tx: event_ingress::NorthwardEventSender,
+    pub events_tx: NorthwardEventSender,
     /// Read-only runtime API for high-throughput encoding paths.
     ///
     /// Plugins should treat this as a stable interface and avoid depending on
     /// gateway core internal data structures.
     pub runtime: Arc<dyn NorthwardRuntimeApi>,
     /// Retry policy for connection management with exponential backoff
-    pub retry_policy: crate::retry::RetryPolicy,
+    pub retry_policy: RetryPolicy,
     /// Host-provided supervision observer factory (low-frequency control plane).
     pub observer_factory: Arc<dyn ObserverFactory>,
 }
@@ -367,7 +380,7 @@ macro_rules! ng_plugin_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v1!(
+        $crate::ng_native_artifact_entry_v2!(
             $crate::ffi::abi::NG_PLUGIN_NORTHWARD,
             $plugin_type,
             $name,
@@ -375,7 +388,8 @@ macro_rules! ng_plugin_factory {
             NG_PLUGIN_METADATA_JSON,
             $crate::northward::log::set_log_sink,
             $crate::northward::log::set_max_level,
-            ng_gateway_create_factory_v1,
+            $crate::northward::log::poll_log_retirement,
+            ng_gateway_create_factory_v2,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::northward::PluginFactory>,
             >,
@@ -398,7 +412,7 @@ macro_rules! ng_plugin_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v1(
+        unsafe extern "C" fn ng_gateway_create_factory_v2(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -419,11 +433,12 @@ macro_rules! ng_plugin_factory {
             debug: bool,
         ) -> ::std::io::Result<$crate::allocation::Shared<dyn $crate::northward::PluginFactory>> {
             let handle = binding.handle().clone();
+            let log_budget = binding.budget().clone();
             let factory = $crate::ffi::runtime_aware::RuntimeAwarePluginFactory::try_new::<$factory>(
                 binding, $cap, <$factory as ::core::default::Default>::default,
             )?;
             // Logging begins only after runtime and concrete factory admission succeed.
-            $crate::northward::log::init_plugin_tracing(handle, debug);
+            $crate::northward::log::init_plugin_tracing(handle, log_budget, debug)?;
             Ok(factory)
         }
 
@@ -440,7 +455,7 @@ impl_downcast!(sync PluginConfig);
 /// # Async runtime semantics
 ///
 /// `create_plugin` is asynchronous. When the host loads a `cdylib` plugin,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v1`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v2`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwarePluginFactory`], which:
 ///
 /// - spawns the inner construction future onto the plugin's own
@@ -457,7 +472,7 @@ impl_downcast!(sync PluginConfig);
 #[async_trait]
 pub trait PluginFactory: DowncastSync + Send + Sync {
     /// Static observations belong to this exact factory and require no connection.
-    fn capabilities(&self) -> &'static [crate::capability::Definition] {
+    fn capabilities(&self) -> &'static [Definition] {
         &[]
     }
 
@@ -477,10 +492,7 @@ pub trait PluginFactory: DowncastSync + Send + Sync {
     ///
     /// This is a pure, low-frequency, allocation-bounded conversion;
     /// implementations MUST NOT perform any network or blocking I/O here.
-    fn convert_plugin_config(
-        &self,
-        config: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>>;
+    fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>>;
 
     /// Validate an app config replacement before database commit and old
     /// instance shutdown. This is a pure protocol-owner decision.
@@ -545,17 +557,14 @@ pub trait Plugin: DowncastSync + Send + Sync {
     ///     }
     /// });
     /// ```
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>>;
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>>;
 
     /// Admit bounded delivery work and return its independent completion ticket.
     ///
     /// Success confirms admission only. The host awaits the ticket outside this
     /// mailbox; a plugin must finish it at a native broker or local-application
     /// boundary, never merely after queueing the payload.
-    async fn submit_delivery(
-        &self,
-        request: crate::delivery::DeliveryRequest,
-    ) -> NorthwardResult<crate::delivery::DeliveryTicket>;
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket>;
 
     /// Invoke a plugin-specific control-plane capability.
     ///
@@ -572,9 +581,9 @@ pub trait Plugin: DowncastSync + Send + Sync {
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        _request: bytes::Bytes,
-        _context: crate::capability::Context,
-    ) -> NorthwardResult<crate::capability::Reply> {
+        _request: Bytes,
+        _context: Context,
+    ) -> NorthwardResult<Reply> {
         Err(NorthwardError::CapabilityNotSupported {
             capability_id: capability_id.to_string(),
         })
@@ -665,7 +674,7 @@ impl NorthwardData {
 }
 
 /// Type alias for command receiver channel
-pub type EventReceiver = broadcast::Receiver<NorthwardEvent>;
+pub type EventReceiver = BroadcastReceiver<NorthwardEvent>;
 
 /// Business events emitted by northward plugins (aligned with southbound design)
 ///
@@ -679,8 +688,7 @@ pub type EventReceiver = broadcast::Receiver<NorthwardEvent>;
 /// Plugin (business logic)
 ///   → events_tx.send(NorthwardEvent::RpcResponseReceived(...).into())
 ///   → AppActor event bridge
-///   → Gateway event handler
-///   → Route to southbound devices
+///   → Gateway observes receipt of the platform response
 /// ```
 ///
 /// **Connection State Flow** (separate channel):
@@ -696,7 +704,8 @@ pub enum NorthwardEvent {
     /// RPC response received from platform
     ///
     /// This event is sent when the platform responds to a client RPC request.
-    /// Gateway should route this response back to the originating device.
+    /// The host records receipt. Delivery back to the originating device is reserved
+    /// for a future implementation. A broker acknowledgement does not confirm device delivery.
     RpcResponseReceived(ServerRpcResponse),
 
     /// Command received from platform
@@ -717,7 +726,7 @@ pub enum NorthwardEvent {
 #[derive(Debug)]
 pub struct NorthwardIngress {
     event: NorthwardEvent,
-    receipt: Option<oneshot::Sender<Uuid>>,
+    receipt: Option<Sender<Uuid>>,
     transport: Option<Shared<DataLease>>,
 }
 
@@ -726,12 +735,12 @@ impl NorthwardIngress {
     /// Rejected, interrupted or unregistered requests close the receipt without success.
     pub fn awaiting_durable_control(
         event: NorthwardEvent,
-    ) -> (Self, Option<oneshot::Receiver<Uuid>>) {
+    ) -> (Self, Option<OneshotReceiver<Uuid>>) {
         let durable = matches!(
             &event,
             NorthwardEvent::WritePoint(_)
                 | NorthwardEvent::CommandReceived(Command {
-                    target_type: types::TargetType::SubDevice,
+                    target_type: TargetType::SubDevice,
                     ..
                 })
         );
@@ -764,7 +773,7 @@ impl NorthwardIngress {
         self,
     ) -> (
         NorthwardEvent,
-        Option<oneshot::Sender<Uuid>>,
+        Option<Sender<Uuid>>,
         Option<Shared<DataLease>>,
     ) {
         (self.event, self.receipt, self.transport)

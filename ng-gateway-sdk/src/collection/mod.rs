@@ -6,6 +6,7 @@
 //! Construct results with [`output::CollectionOutput`] before allocating samples;
 //! raw-data conversion and post-construction permit attachment are intentionally absent.
 
+use ng_gateway_models::value::NGValue;
 pub mod output;
 pub mod plan;
 
@@ -20,12 +21,12 @@ use crate::{
 };
 
 use std::{
-    fmt,
+    fmt::{Debug, Formatter, Result as FmtResult},
     future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::{sync::OwnedSemaphorePermit, time};
 use tokio_util::sync::CancellationToken;
 
 /// A host-issued attempt identifier within one immutable connection binding.
@@ -143,7 +144,7 @@ impl CollectionContext {
         let result = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(self.deadline.into()) => { self.cancel.cancel(); Err(DriverError::Timeout(Duration::ZERO)) },
+            _ = time::sleep_until(self.deadline.into()) => { self.cancel.cancel(); Err(DriverError::Timeout(Duration::ZERO)) },
             result = work => result,
         };
         pending.completed = true;
@@ -207,7 +208,7 @@ pub struct CollectionOutcome {
     coverage: Vec<PointCollectionResult>,
     permits: Vec<OwnedSemaphorePermit>,
     /// Single retained owners for shared String/Binary alias backing.
-    _materials: Vec<ng_gateway_models::value::NGValue>,
+    _materials: Vec<NGValue>,
     /// Keep canonical key backing alive through final host disposition.
     _plan_owner: Arc<CollectionPlan>,
     /// Native byte-domain credit retires after every payload and permit-vector allocation.
@@ -223,8 +224,8 @@ struct PendingOutcomePermit {
     permit: Option<OwnedSemaphorePermit>,
 }
 
-impl fmt::Debug for CollectionOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for CollectionOutcome {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("CollectionOutcome")
             .field("identity", &self.identity)

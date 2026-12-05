@@ -18,8 +18,22 @@ pub mod subscription;
 pub mod type_qualification;
 pub mod work;
 
-use crate::mms::{codec::VariableDefinition, data::AccessResult, report::rcb::Kind};
-use std::{fmt, str::FromStr};
+use crate::{
+    engineering::observation::VariableDirectory,
+    error::ProtocolError,
+    mms::{
+        codec::VariableDefinition,
+        data::AccessResult,
+        report::{
+            rcb::{Kind, Triggers},
+            ReportedOptions,
+        },
+    },
+};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// A validated engineering graph; all access is borrowed and no mutator exists.
 #[derive(Debug)]
@@ -85,7 +99,7 @@ pub struct LogicalDevice {
     pub logical_nodes: Vec<LogicalNode>,
     pub(crate) node_indices: Box<[usize]>,
     /// Closed native variable directory; absent on declarations and type-only observations.
-    pub(crate) observed_directory: Option<observation::VariableDirectory>,
+    pub(crate) observed_directory: Option<VariableDirectory>,
 }
 
 impl LogicalDevice {
@@ -314,7 +328,7 @@ pub enum BasicType {
 }
 
 impl FromStr for BasicType {
-    type Err = crate::error::ProtocolError;
+    type Err = ProtocolError;
 
     /// Interpret exact declared primitive names once; no aliases or representation coercions exist.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -355,11 +369,7 @@ impl FromStr for BasicType {
             "SvOptFlds" => BasicType::SampledValueOptions,
             "LogOptFlds" => BasicType::LogOptions,
             "EntryID" => BasicType::EntryId,
-            _ => {
-                return Err(crate::error::ProtocolError::InvalidValue(
-                    "declared basic data type",
-                ))
-            }
+            _ => return Err(ProtocolError::InvalidValue("declared basic data type")),
         })
     }
 }
@@ -404,8 +414,8 @@ impl FunctionalConstraint {
     }
 }
 
-impl fmt::Display for FunctionalConstraint {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for FunctionalConstraint {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(match self {
             Self::St => "ST",
             Self::Mx => "MX",
@@ -484,8 +494,8 @@ pub enum ValueKind {
     Set,
 }
 
-impl fmt::Display for ValueKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ValueKind {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter.write_str(match self {
             Self::Specification => "Spec",
             Self::Configuration => "Conf",
@@ -557,8 +567,8 @@ pub enum ReportEvidence {
 /// Actual diagnostics never authorize reservation, enablement or ownership transfer.
 #[derive(Debug)]
 pub struct ObservedReportState {
-    pub reported_options: crate::mms::report::ReportedOptions,
-    pub reported_triggers: crate::mms::report::rcb::Triggers,
+    pub reported_options: ReportedOptions,
+    pub reported_triggers: Triggers,
     pub enabled: bool,
     pub reservation: Option<bool>,
     pub sequence_number: u16,

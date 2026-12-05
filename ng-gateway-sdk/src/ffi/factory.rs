@@ -21,16 +21,23 @@ use crate::{
     allocation::Shared,
     capability::Definition,
     error::{DriverError, NorthwardError},
+    ffi::{owned::Prepared, southward_material},
+    installation::InstallationRoot,
     northward::PluginFactory,
     southward::DriverFactory,
 };
 
 use ng_gateway_models::artifact_platform::BinaryOsType;
+#[cfg(not(unix))]
+use std::str::from_utf8;
+#[cfg(unix)]
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     num::NonZeroUsize,
     panic::{catch_unwind, AssertUnwindSafe},
-    ptr,
+    path::Path,
+    ptr, slice,
 };
 
 pub(super) struct Factory<T> {
@@ -65,7 +72,7 @@ pub unsafe extern "C" fn preparation_bytes(
     match catch_unwind(AssertUnwindSafe(|| {
         if !prepared.is_absent() {
             // SAFETY: The verified host retains the exact offered resource from this image.
-            let Some(material) = (unsafe { super::southward_material::borrow(prepared) }) else {
+            let Some(material) = (unsafe { southward_material::borrow(prepared) }) else {
                 return Err(DriverError::ValidationError(
                     "foreign prepared channel material".into(),
                 ));
@@ -103,7 +110,7 @@ pub unsafe fn create<T: Send + Sync + 'static>(
     bootstrap: NgFactoryBootstrap,
     output: *mut NgFactoryResult,
     name: &'static str,
-    make: impl FnOnce(LibraryBinding, bool) -> io::Result<T>,
+    make: impl FnOnce(LibraryBinding, bool) -> StdResult<T>,
 ) -> u32 {
     if output.is_null() || !output.is_aligned() {
         return NG_STATUS_INVALID_BUFFER;
@@ -114,8 +121,9 @@ pub unsafe fn create<T: Send + Sync + 'static>(
         reserved: 0,
     };
     let mut status = NG_STATUS_INVALID_BUFFER;
-    if let Some(workers) = NonZeroUsize::new(bootstrap.worker_threads as usize)
-        .filter(|_| bootstrap.flags & !NG_FACTORY_DEBUG == 0)
+    if let Some((workers, blocking)) = NonZeroUsize::new(bootstrap.worker_threads as usize)
+        .zip(NonZeroUsize::new(bootstrap.max_blocking_threads as usize))
+        .filter(|_| bootstrap.flags & !NG_FACTORY_DEBUG == 0 && bootstrap.reserved == 0)
     {
         let made = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: The caller supplies the original retained host accounting table.
@@ -123,9 +131,23 @@ pub unsafe fn create<T: Send + Sync + 'static>(
                 .map_err(|error| (budget_status(error), 0))?;
             let generation = budget.generation();
             let original = ByteBudget::from_host(budget).map_err(io_status)?;
-            let slot = owned::Prepared::<Factory<T>>::new(&original).map_err(io_status)?;
+            let root = bootstrap.installation_root;
+            if root.data.is_null() || root.len == 0 || root.len > InstallationRoot::MAX_BYTES as u64
+            {
+                return Err((NG_STATUS_INVALID_BUFFER, 0));
+            }
+            // SAFETY: The factory caller keeps the checked immutable slice alive through this call.
+            let bytes = unsafe { slice::from_raw_parts(root.data, root.len as usize) };
+            #[cfg(unix)]
+            let path = Path::new(<OsStr as OsStrExt>::from_bytes(bytes));
+            #[cfg(not(unix))]
+            let path = Path::new(from_utf8(bytes).map_err(|_| (NG_STATUS_INVALID_BUFFER, 0))?);
+            if !path.is_absolute() || bytes.contains(&0) {
+                return Err((NG_STATUS_INVALID_BUFFER, 0));
+            }
+            let slot = Prepared::<Factory<T>>::new(&original).map_err(io_status)?;
             let binding = runtime
-                .initialize_native(&original, generation, workers, name)
+                .initialize_native(&original, generation, workers, blocking, path, name)
                 .map_err(io_status)?;
             let value = make(binding.clone(), bootstrap.flags & NG_FACTORY_DEBUG != 0)
                 .map_err(io_status)?;
@@ -323,7 +345,7 @@ pub unsafe extern "C" fn start_plugin(
                         );
                     }
                 };
-                let Ok(storage) = owned::Prepared::new(budget) else {
+                let Ok(storage) = Prepared::new(budget) else {
                     return Reply::status(NG_STATUS_RESOURCE_LIMIT);
                 };
                 match factory.convert_plugin_config(config) {
@@ -411,14 +433,14 @@ fn budget_status(error: BudgetError) -> u32 {
     }
 }
 
-fn io_status(error: io::Error) -> (u32, i32) {
+fn io_status(error: IoError) -> (u32, i32) {
     if let Some(errno) = error.raw_os_error() {
         return (NG_STATUS_NATIVE_IO, errno);
     }
     let status = match error.kind() {
-        io::ErrorKind::InvalidInput => NG_STATUS_INVALID_BUFFER,
-        io::ErrorKind::OutOfMemory => NG_STATUS_RESOURCE_LIMIT,
-        io::ErrorKind::WouldBlock => NG_STATUS_BUSY,
+        StdErrorKind::InvalidInput => NG_STATUS_INVALID_BUFFER,
+        StdErrorKind::OutOfMemory => NG_STATUS_RESOURCE_LIMIT,
+        StdErrorKind::WouldBlock => NG_STATUS_BUSY,
         _ => NG_STATUS_PLUGIN_FAILURE,
     };
     (status, 0)

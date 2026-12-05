@@ -13,7 +13,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
 };
@@ -25,7 +25,7 @@ pub struct SampleGenerationProvider {
 
 impl SampleGenerationProvider {
     /// Publish after the original channel ingress exists.
-    pub fn new(original: &ByteBudget, ingress: Arc<dyn SampleIngress>) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget, ingress: Arc<dyn SampleIngress>) -> StdResult<Self> {
         let endpoint = Endpoint::new(original, || ingress)?;
         Ok(Self { endpoint })
     }

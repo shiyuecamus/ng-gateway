@@ -7,6 +7,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindowError;
+use serde_json::{Error as JsonError, Value};
 
 /// Original profile receiving and storage failure categories.
 #[derive(Debug, thiserror::Error)]
@@ -25,12 +26,11 @@ pub enum UserProfileJsonError {
     #[error("user JSON receiving capacity exhausted")]
     Capacity,
     #[error(transparent)]
-    Decode(#[from] serde_json::Error),
+    Decode(#[from] JsonError),
 }
 
 /// Optional additional information remains bounded by the original receiving lease.
-pub type UserProfileJsonDecoder<'a> =
-    dyn FnMut(&[u8]) -> Result<serde_json::Value, UserProfileJsonError> + 'a;
+pub type UserProfileJsonDecoder<'a> = dyn FnMut(&[u8]) -> Result<Value, UserProfileJsonError> + 'a;
 
 /// Resolved fields whose borrowed text remains attached to the snapshot.
 pub struct UserProfileFields<'a> {
@@ -49,7 +49,7 @@ pub struct UserProfileFields<'a> {
     /// Original status field.
     pub status: Status,
     /// SQL NULL stays None; JSON null stays Some(Value::Null).
-    pub additional_info: Option<serde_json::Value>,
+    pub additional_info: Option<Value>,
     /// Original nullable creation date.
     pub created_at: Option<DateTime<Utc>>,
     /// Original nullable update date.
@@ -59,7 +59,7 @@ pub struct UserProfileFields<'a> {
 /// Metadata from the count and its validated window.
 #[derive(Clone, Copy)]
 pub struct UserProfilePageBounds {
-    /// Count before the independent row query.
+    /// Total matching records in the same database snapshot as the page rows.
     pub total: u64,
     /// Number of pages at the requested size.
     pub pages: u32,

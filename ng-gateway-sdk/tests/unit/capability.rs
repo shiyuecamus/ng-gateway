@@ -1,7 +1,13 @@
 use super::*;
+use crate::{capability::tests, southward::opcua_client};
 use ng_gateway_error::capability::CapabilityError;
 use serde::Serializer;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use serde_json::Value;
+use std::{
+    future,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 struct Reservation {
@@ -55,7 +61,7 @@ fn response_clone_retains_admission_after_context_and_original_reply_leave(
     drop(bytes);
     assert_eq!(quota.available_permits(), 0);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&retained)
+        serde_json::from_slice::<Value>(&retained)
             .map_err(|cause| CapabilityError::ExecutionError(cause.to_string()))?["value"],
         "observed"
     );
@@ -92,7 +98,7 @@ fn host_refuses_foreign_reply_origin_and_retains_the_original_admitted_backing(
 ) -> Result<(), CapabilityError> {
     let (context, quota) = context(128);
     let reply = context.retain(context.respond(&())?)?;
-    let (foreign, foreign_quota) = super::tests::context(128);
+    let (foreign, foreign_quota) = tests::context(128);
     assert!(matches!(
         context.retain(foreign.respond(&())?),
         Err(CapabilityError::ConfigurationError(_))
@@ -118,11 +124,11 @@ async fn deadline_and_revocation_stop_pending_observation_without_renewing_autho
     context.deadline = Instant::now() + Duration::from_millis(10);
     assert!(matches!(
         context
-            .observe(std::future::pending::<Result<(), CapabilityError>>())
+            .observe(future::pending::<Result<(), CapabilityError>>())
             .await,
         Err(CapabilityError::Timeout(_))
     ));
-    let (context, _) = super::tests::context(128);
+    let (context, _) = tests::context(128);
     context.cancellation().cancel();
     assert!(matches!(
         context.respond(&0),
@@ -137,7 +143,7 @@ async fn deadline_and_revocation_stop_pending_observation_without_renewing_autho
 }
 #[test]
 fn registry_rejects_repeated_platforms_and_invalid_wire_schemas() {
-    let mut definition = crate::southward::opcua_client::PUBLIC_CERTIFICATE_CAPABILITIES[0];
+    let mut definition = opcua_client::PUBLIC_CERTIFICATE_CAPABILITIES[0];
     definition.platforms = &[BinaryOsType::Linux, BinaryOsType::Linux];
     assert!(definition.validate().is_err());
     definition.platforms = &[BinaryOsType::Linux];
@@ -201,7 +207,7 @@ async fn completed_poll_rechecks_the_original_absolute_deadline() {
     context.deadline = Instant::now() + Duration::from_millis(5);
     let result = context
         .observe(async {
-            std::thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(15));
             Ok::<(), CapabilityError>(())
         })
         .await;
@@ -215,7 +221,7 @@ async fn completed_failed_poll_preserves_the_original_native_cause() {
     context.deadline = Instant::now() + Duration::from_millis(5);
     let result = context
         .observe(async {
-            std::thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(15));
             Err::<(), CapabilityError>(CapabilityError::ExecutionError(
                 "original native refusal".into(),
             ))

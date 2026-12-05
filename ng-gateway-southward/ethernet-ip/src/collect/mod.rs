@@ -1,19 +1,34 @@
 //! Original collection planning, complete alias projection and owned native reads.
+use tokio::time;
 mod plan;
 
 use self::plan::Plan;
-use crate::{handle::EthernetIpHandle, pool::EipSessionPool, value_codec};
+use crate::{
+    handle::EthernetIpHandle,
+    operation::Input,
+    pool::EipSessionPool,
+    value_codec::{NativeValue, ScalarProjection},
+};
 use chrono::{DateTime, Utc};
 use futures::future::{poll_fn, BoxFuture};
-use ng_gateway_models::sample::PointSample;
+use ng_gateway_models::{
+    sample::PointSample,
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
-use rust_ethernet_ip::client::{ReadObservation, ReadTarget};
+use rust_ethernet_ip::{
+    client::{ReadObservation, ReadTarget},
+    error::EtherNetIpError,
+    BatchConfig, EipClient,
+};
 use std::{
     alloc::Layout,
+    borrow::Cow,
+    mem,
     ops::Range,
     sync::Arc,
     task::Poll,
@@ -57,12 +72,12 @@ impl EthernetIpHandle {
         let mut lease = tokio::select! {
             biased;
             _ = pool.cancellation.cancelled() => return Err(DriverError::ServiceUnavailable),
-            result = tokio::time::timeout_at(context.deadline().into(), slot.client.lock()) =>
+            result = time::timeout_at(context.deadline().into(), slot.client.lock()) =>
                 result.map_err(|_| DriverError::Timeout(Duration::ZERO))?,
         };
         context.remaining()?;
         pool.check()?;
-        let operation = crate::operation::Input {
+        let operation = Input {
             deadline: context.deadline(),
             response_bytes: self.inner.config.max_response_bytes,
             request: context.cancellation().clone(),
@@ -90,7 +105,7 @@ impl EthernetIpHandle {
             return Err(invalid(&error.to_string()));
         }
         let retirement = pool.cancellation.clone().drop_guard();
-        client.configure_batch_operations(rust_ethernet_ip::BatchConfig {
+        client.configure_batch_operations(BatchConfig {
             max_operations_per_packet: usize::from(self.inner.config.batch_size),
             max_packet_size: 504,
             packet_timeout_ms: self.inner.config.timeout,
@@ -113,10 +128,8 @@ impl EthernetIpHandle {
                 })
             }
             Err(error) => {
-                if matches!(
-                    &error,
-                    rust_ethernet_ip::error::EtherNetIpError::MetadataCapacity { .. }
-                ) && client.is_quiescent()
+                if matches!(&error, EtherNetIpError::MetadataCapacity { .. })
+                    && client.is_quiescent()
                     && pool.check().is_ok()
                     && context.remaining().is_ok()
                 {
@@ -175,7 +188,7 @@ impl EthernetIpHandle {
             .size()
             .checked_mul(parallel)
             .ok_or_else(|| invalid("native futures overflow"))?;
-        let result_bytes = rust_ethernet_ip::EipClient::typed_read_storage_bytes(count)
+        let result_bytes = EipClient::typed_read_storage_bytes(count)
             .map_err(|error| invalid(&error.to_string()))?;
         let target_bytes = Layout::array::<ReadTarget<'_>>(count)
             .map_err(|_| invalid("native target descriptors overflow"))?
@@ -189,7 +202,7 @@ impl EthernetIpHandle {
                     0
                 })
                 .and_then(|bytes| {
-                    bytes.checked_add(2 * usize::from(u8::MAX) * std::mem::size_of::<u16>() + 512)
+                    bytes.checked_add(2 * usize::from(u8::MAX) * mem::size_of::<u16>() + 512)
                 })
                 .ok_or_else(|| invalid("native payload bound overflow"))?;
             sum.checked_add(bytes)
@@ -320,7 +333,7 @@ impl EthernetIpHandle {
                             .received_at
                             .ok_or_else(|| invalid("native value has no actual receive time"))?,
                     );
-                    let raw = match value_codec::NativeValue::try_from(&value) {
+                    let raw = match NativeValue::try_from(&value) {
                         Ok(raw) => raw,
                         Err(error) => {
                             tracing::warn!(tag=group.first.target.address.name(),%error,"Native scalar is not an admitted host value");
@@ -328,13 +341,13 @@ impl EthernetIpHandle {
                         }
                     };
                     let heap_bytes = raw.heap_bytes()?;
-                    output.with_shared_value(heap_bytes, || Ok(ng_gateway_models::value::NGValue::from(raw)), |output, wire| {
+                    output.with_shared_value(heap_bytes, || Ok(NGValue::from(raw)), |output, wire| {
                 for point in planning.points[group.aliases.clone()].iter().copied() {
-                    if (point.wire_data_type() == ng_gateway_models::value::data_type::DataType::Binary) != binary_only && separate_binary { continue; }
+                    if (point.wire_data_type() == DataType::Binary) != binary_only && separate_binary { continue; }
                     context.remaining()?;
                     match point.target.address.project(&value, result.wire_type) {
-                        Ok(std::borrow::Cow::Borrowed(_)) => output.project(point.id, 0, |expected| {
-                            let value = match ng_gateway_models::value::NGValue::try_from(value_codec::ScalarProjection {
+                        Ok(Cow::Borrowed(_)) => output.project(point.id, 0, |expected| {
+                            let value = match NGValue::try_from(ScalarProjection {
                                 value: wire, wire: point.wire_data_type(), logical: point.logical_data_type(), transform: &point.transform,
                             }) {
                                 Ok(value) => value,
@@ -342,15 +355,15 @@ impl EthernetIpHandle {
                             };
                             Ok(Some(PointSample::observed(point.id, Arc::clone(&expected.point_key), value, received)))
                         })?,
-                        Ok(std::borrow::Cow::Owned(selected)) => {
-                            let prepared = match value_codec::NativeValue::try_from(&selected) {
+                        Ok(Cow::Owned(selected)) => {
+                            let prepared = match NativeValue::try_from(&selected) {
                                 Ok(prepared) => prepared,
                                 Err(error) => { tracing::warn!(point_id=point.id,%error,"CIP selected value rejected"); continue; }
                             };
                             let heap_bytes = prepared.heap_bytes()?;
                             output.project(point.id, heap_bytes, |expected| {
-                                let material = ng_gateway_models::value::NGValue::from(prepared);
-                                let value = match ng_gateway_models::value::NGValue::try_from(value_codec::ScalarProjection {
+                                let material = NGValue::from(prepared);
+                                let value = match NGValue::try_from(ScalarProjection {
                                     value: &material, wire: point.wire_data_type(), logical: point.logical_data_type(), transform: &point.transform,
                                 }) {
                                     Ok(value) => value,

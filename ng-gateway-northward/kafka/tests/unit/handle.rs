@@ -1,7 +1,9 @@
 //! No host or broker is supplied: actual handle admission must precede mapping work.
 use super::*;
+use ::tokio_util::sync::CancellationToken;
 use ng_gateway_northward_codec::payload::UplinkPayloadConfig;
 use ng_gateway_sdk::{
+    cancellation::Cancellation as CancellationCancellation,
     error::{NorthwardError, NorthwardResult},
     northward::{
         model::{DeviceConnectedData, PointSnapshot},
@@ -11,8 +13,10 @@ use ng_gateway_sdk::{
 
 use std::{
     error::Error,
+    io::ErrorKind as StdErrorKind,
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 
 /// No metadata provider or native client is involved in mailbox admission.
 struct NoHost;
@@ -58,7 +62,7 @@ async fn disabled_uplink_excludes_events_before_queue_and_native_admission(
             "fixture".into(),
             Arc::new(NoHost),
             tx.clone(),
-            Cancellation::from(&tokio_util::sync::CancellationToken::new()),
+            Cancellation::from(&CancellationToken::new()),
             original.clone(),
         );
         let ticket = handle
@@ -121,7 +125,7 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
         "fixture".into(),
         Arc::new(NoHost),
         tx.clone(),
-        ng_gateway_sdk::cancellation::Cancellation::from(tokio_util::sync::CancellationToken::new()),
+        CancellationCancellation::from(CancellationToken::new()),
         original,
     );
     let request = || DeliveryRequest {
@@ -161,7 +165,7 @@ async fn original_attempt_revocation_refuses_before_cpu_encoding() -> Result<(),
     )?;
     config.uplink.device_connected.enabled = true;
     let (tx, mut rx) = mpsc::channel(1);
-    let token = tokio_util::sync::CancellationToken::new();
+    let token = CancellationToken::new();
     let handle = KafkaHandle::new(
         Arc::new(config),
         196,
@@ -210,7 +214,7 @@ async fn original_domain_reserves_both_backings_before_mailbox_admission(
         "fixture".into(),
         Arc::new(NoHost),
         tx.clone(),
-        Cancellation::from(&tokio_util::sync::CancellationToken::new()),
+        Cancellation::from(&CancellationToken::new()),
         original.clone(),
     );
     let request = || DeliveryRequest {
@@ -240,7 +244,7 @@ async fn original_domain_reserves_both_backings_before_mailbox_admission(
     assert!(matches!(
         handle.submit_delivery(request()).await,
         Err(NorthwardError::MemoryAdmission {
-            kind: io::ErrorKind::OutOfMemory
+            kind: StdErrorKind::OutOfMemory
         })
     ));
     assert_eq!(tx.capacity(), 1);

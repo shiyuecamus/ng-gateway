@@ -5,6 +5,7 @@ use ng_gateway_sdk::{
     },
     ui_text,
 };
+use opcua_client::{services::subscriptions::PublishLimits, transport::admission::RequestSend};
 use serde_json::json;
 
 use crate::types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy};
@@ -26,7 +27,7 @@ fn build_channel_nodes() -> Vec<Node> {
             path: "maxPendingServiceRequests".into(),
             label: ui_text!(en = "Pending Service Limit", zh = "未完成普通服务请求数"),
             data_type: UiDataType::Integer,
-            default_value: Some(json!(opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT.get())),
+            default_value: Some(json!(RequestSend::DEFAULT_SERVICE_LIMIT.get())),
             order: Some(15),
             ui: None,
             rules: Some(Rules {
@@ -40,7 +41,7 @@ fn build_channel_nodes() -> Vec<Node> {
             path: "maxPendingPublishRequests".into(),
             label: ui_text!(en = "Publish Window", zh = "未完成Publish请求数"),
             data_type: UiDataType::Integer,
-            default_value: Some(json!(opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS.get())),
+            default_value: Some(json!(PublishLimits::DEFAULT_MAX_PENDING_REQUESTS.get())),
             order: Some(14),
             ui: None,
             rules: Some(Rules {

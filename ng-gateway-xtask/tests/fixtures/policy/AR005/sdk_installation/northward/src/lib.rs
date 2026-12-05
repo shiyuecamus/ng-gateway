@@ -15,7 +15,8 @@ use rumqttc::{
     AsyncClient, ConnectReturnCode, Event, EventLoop, MqttOptions, Outgoing, Packet, PublishOptions,
 };
 use serde::Deserialize;
-use std::{io::ErrorKind, net::SocketAddr, sync::Arc};
+use serde_json::Value;
+use std::{io::ErrorKind as StdErrorKind, net::SocketAddr, sync::Arc};
 use tokio::{sync::Semaphore, time::timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -34,10 +35,7 @@ impl PluginConfig for Settings {}
 struct Configuration;
 
 impl NorthwardModelConverter for Configuration {
-    fn convert_plugin_config(
-        &self,
-        value: serde_json::Value,
-    ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+    fn convert_plugin_config(&self, value: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
         let config: Settings =
             serde_json::from_value(value).map_err(|error| NorthwardError::ConfigurationError {
                 message: error.to_string(),
@@ -223,12 +221,12 @@ impl PublishHandle {
             .budget
             .reserve(length)
             .ok_or(DeliveryError::ReceivingCapacity {
-                kind: ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         let mut body = Vec::new();
         body.try_reserve_exact(length)
             .map_err(|_| DeliveryError::ReceivingCapacity {
-                kind: ErrorKind::OutOfMemory,
+                kind: StdErrorKind::OutOfMemory,
             })?;
         serde_json::to_writer(&mut body, request.data.as_ref())
             .map_err(|error| DeliveryError::PayloadRejected(error.to_string()))?;

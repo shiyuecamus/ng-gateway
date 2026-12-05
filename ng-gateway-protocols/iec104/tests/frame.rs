@@ -1,4 +1,5 @@
 use ng_proto_iec104::frame::{Error, Frame, Function, Header, Kind, Sequence, MAX_FRAME_BYTES};
+use std::ptr;
 
 /// Only the six assigned U functions and the single S layout are accepted.
 #[test]
@@ -95,7 +96,7 @@ fn independent_information_supervisory_and_all_unnumbered_vectors() -> Result<()
         }
     );
     assert_eq!(frame.payload(), &bytes[6..]);
-    assert!(std::ptr::eq(frame.payload().as_ptr(), bytes[6..].as_ptr()));
+    assert!(ptr::eq(frame.payload().as_ptr(), bytes[6..].as_ptr()));
     assert_eq!(
         Header::try_from([0x68, 4, 1, 0, 0xfe, 0xff])?.kind(),
         Kind::Supervisory {

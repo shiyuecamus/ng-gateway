@@ -4,7 +4,7 @@ use ng_gateway_sdk::collection::CollectionContext;
 use std::{
     env,
     fs::OpenOptions,
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Error as IoError, Result as StdResult, Write},
     path::PathBuf,
     sync::{Mutex, OnceLock},
     time::Instant,
@@ -47,6 +47,11 @@ fn capture() -> Option<&'static Capture> {
             })
         })
         .as_ref()
+}
+
+/// Inspect the prepared batch topology only for an active snapshot capture.
+pub(crate) fn publication_devices(count: impl FnOnce() -> usize) -> Option<usize> {
+    capture().map(|_| count())
 }
 
 /// Record the actual two-device state only after the original atomic commit succeeds.
@@ -95,20 +100,20 @@ pub(crate) fn published(
 }
 
 /// Write the original publication trace once both snapshot and collector owners retire.
-pub fn write() -> io::Result<()> {
+pub fn write() -> StdResult<()> {
     if env::var_os(OUTPUT_ENV).is_none() {
         return Ok(());
     }
     let owner = CAPTURE
         .get()
         .and_then(Option::as_ref)
-        .ok_or_else(|| io::Error::other("snapshot observation never started"))?;
+        .ok_or_else(|| IoError::other("snapshot observation never started"))?;
     let entries = owner
         .entries
         .lock()
-        .map_err(|_| io::Error::other("snapshot observations are unavailable"))?;
+        .map_err(|_| IoError::other("snapshot observations are unavailable"))?;
     if entries.full || entries.rows.is_empty() {
-        return Err(io::Error::other(
+        return Err(IoError::other(
             "snapshot observations are empty or exceeded their bound",
         ));
     }

@@ -17,19 +17,24 @@ use super::{
     handle::PulsarHandle,
     session::{PulsarSession, PulsarSessionArgs},
 };
+use crate::config::SubscriptionLimits;
 use ng_gateway_northward_codec::downlink::{DownlinkKind, DownlinkRouteTable};
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
+    cancellation::Cancellation,
     error::{NorthwardError, NorthwardResult},
-    northward::event_ingress::NorthwardEventSender,
-    northward::{runtime_api::NorthwardRuntimeApi, NorthwardInitContext},
+    installation::InstallationRoot,
+    northward::{
+        event_ingress::NorthwardEventSender, runtime_api::NorthwardRuntimeApi, NorthwardInitContext,
+    },
     retry::RetryPolicy,
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+use pulsar::ConsumerMessageLimits;
 
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
@@ -37,6 +42,7 @@ use tokio::sync::{mpsc, Mutex};
 /// Pulsar supervised connector (constructed from init context, no I/O).
 #[derive(Clone)]
 pub struct PulsarConnector {
+    installation_root: InstallationRoot,
     config: Arc<PulsarPluginConfig>,
     /// Original SDK domain, never a numerically equivalent replacement root.
     allocation_budget: ByteBudget,
@@ -78,6 +84,7 @@ impl PulsarConnector {
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
         Ok(Self {
+            installation_root: ctx.installation_root,
             config,
             attempt: Shared::try_new(&allocation_budget, || Mutex::new(None)).map_err(|error| {
                 NorthwardError::RuntimeError {
@@ -125,7 +132,11 @@ impl Connector for PulsarConnector {
         .await?;
         *owner = Some(Shared::clone(&attempt));
         let pulsar = match attempt
-            .connect(&self.config.connection, &self.config.uplink.producer)
+            .connect(
+                &self.config.connection,
+                &self.config.uplink.producer,
+                self.installation_root.path(),
+            )
             .await
         {
             Ok(client) => client,
@@ -150,17 +161,15 @@ impl Connector for PulsarConnector {
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),
                 outbound_tx,
-                ng_gateway_sdk::cancellation::Cancellation::from(&attempt.cancel),
+                Cancellation::from(&attempt.cancel),
                 self.allocation_budget.clone(),
             )),
             pulsar,
             attempt,
             outbound_rx,
             downlink_routes: self.downlink_routes.clone(),
-            downlink_limits: pulsar::ConsumerMessageLimits::try_from(&self.config.downlink)?,
-            subscription_limits: crate::config::SubscriptionLimits::try_from(
-                &self.config.downlink,
-            )?,
+            downlink_limits: ConsumerMessageLimits::try_from(&self.config.downlink)?,
+            subscription_limits: SubscriptionLimits::try_from(&self.config.downlink)?,
             events_tx: self.events_tx.clone(),
             retry_policy: self.retry_policy,
             app_id: self.app_id,

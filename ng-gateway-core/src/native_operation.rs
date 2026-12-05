@@ -7,6 +7,22 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+/// Typed access to an installed native component or a fixture-provided implementation.
+#[derive(Clone, Debug)]
+pub(crate) enum ComponentBackend<N, F> {
+    Native(N),
+    Fixture(F),
+}
+
+impl<N, F> ComponentBackend<N, F> {
+    pub(crate) fn as_ref(&self) -> ComponentBackend<&N, &F> {
+        match self {
+            Self::Native(driver) => ComponentBackend::Native(driver),
+            Self::Fixture(driver) => ComponentBackend::Fixture(driver),
+        }
+    }
+}
+
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct OperationScope {

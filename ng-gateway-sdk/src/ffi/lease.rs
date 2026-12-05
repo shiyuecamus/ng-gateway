@@ -6,7 +6,11 @@ use super::abi::{
 };
 use crate::{admission::ByteBudget, allocation::Shared};
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
-use std::{ffi::c_void, io, ptr};
+use std::{
+    ffi::c_void,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    ptr,
+};
 
 /// Retention state shared by native callback publishers on either side of the ABI.
 pub struct Publication<Owner> {
@@ -27,9 +31,9 @@ impl<Owner> Default for Publication<Owner> {
 
 impl<Owner> Publication<Owner> {
     /// Install the one owner before giving any recipient the callback address.
-    pub fn install(&mut self, owner: Owner) -> io::Result<()> {
+    pub fn install(&mut self, owner: Owner) -> StdResult<()> {
         if !self.open || self.keepalive.is_some() {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         self.keepalive = Some(owner);
         Ok(())
@@ -88,7 +92,7 @@ pub struct Endpoint<T: Send + Sync + 'static> {
 
 impl<T: Send + Sync + 'static> Endpoint<T> {
     /// Admit the actual control before constructing a value or publishing an address.
-    pub fn new(budget: &ByteBudget, make: impl FnOnce() -> T) -> io::Result<Self> {
+    pub fn new(budget: &ByteBudget, make: impl FnOnce() -> T) -> StdResult<Self> {
         let context = Shared::try_new(budget, || Context {
             value: make(),
             published: Mutex::new_with_raw_mutex(Publication::default(), Spinlock::new()),

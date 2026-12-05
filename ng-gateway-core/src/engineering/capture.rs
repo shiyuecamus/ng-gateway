@@ -1,5 +1,6 @@
 //! Host-owned live capture; every response belongs to one runtime binding and association.
 
+use crate::engineering::observed;
 use bytes::Bytes;
 use chrono::Utc;
 use ng_engineering_iec61850::{
@@ -15,11 +16,20 @@ use ng_gateway_domain::{
     error::{engineering::EngineeringError, NGError, NGResult},
     ports::capability::{Capabilities, CapabilityBinding},
 };
-use ng_gateway_sdk::engineering::CapturedDeclarationProvenance;
+use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance};
 use ng_proto_iec61850::engineering::directory::Name as VariableName;
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{Error as DeserializeError, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fmt, time::Instant};
+use std::{
+    collections::BTreeSet,
+    fmt::{Formatter, Result as FmtResult},
+    iter, mem,
+    sync::Arc,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -40,27 +50,22 @@ enum DirectoryResult {
         continue_after: Option<String>,
     },
 }
-fn bounded_names<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
+fn bounded_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     struct Names;
-    impl<'de> serde::de::Visitor<'de> for Names {
+    impl<'de> Visitor<'de> for Names {
         type Value = Vec<String>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, f: &mut Formatter<'_>) -> FmtResult {
             f.write_str("bounded native directory names")
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut sequence: A,
-        ) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
             let mut names = Vec::new();
             while let Some(name) = sequence.next_element::<String>()? {
                 if names.len() >= 65536 || name.is_empty() || name.len() > 255 {
-                    return Err(serde::de::Error::custom(
+                    return Err(DeserializeError::custom(
                         "directory name count or bytes exceed the native bound",
                     ));
                 }
-                names.try_reserve(1).map_err(serde::de::Error::custom)?;
+                names.try_reserve(1).map_err(DeserializeError::custom)?;
                 names.push(name);
             }
             Ok(names)
@@ -81,9 +86,7 @@ impl TryFrom<DeclarationFacts<'_>> for CapturedDeclarationProvenance {
                 let bytes = serde_json::to_vec(facts.0)
                     .map_err(|error| EngineeringError::Task(error.to_string()))?;
                 Self::Published {
-                    snapshot_digest: ng_gateway_sdk::engineering::AssetDigest::from(
-                        <[u8; 32]>::from(Sha256::digest(bytes)),
-                    ),
+                    snapshot_digest: AssetDigest::from(<[u8; 32]>::from(Sha256::digest(bytes))),
                 }
             }
         })
@@ -195,7 +198,7 @@ pub(super) struct CapturedSource {
     pub original: Bytes,
     pub metadata: AssetSource,
     pub declarations: CapturedDeclarations,
-    pub binding: Box<dyn CapabilityBinding>,
+    pub binding: Arc<dyn CapabilityBinding>,
 }
 /// Capture explicit domains with complete directory pagination and a single total deadline.
 pub(super) async fn capture(
@@ -252,7 +255,7 @@ pub(super) async fn capture(
     let mut reports = BTreeSet::new();
     let mut named_types = BTreeSet::new();
     for (class, domain) in
-        std::iter::once((DirectoryClass::Domains, None)).chain(selected.iter().flat_map(|domain| {
+        iter::once((DirectoryClass::Domains, None)).chain(selected.iter().flat_map(|domain| {
             [
                 (DirectoryClass::Variables, Some(domain.as_str())),
                 (DirectoryClass::DataSets, Some(domain.as_str())),
@@ -320,7 +323,7 @@ pub(super) async fn capture(
                 return Err(EngineeringError::Capacity("observed directory names").into());
             }
             for name in &names {
-                builder.index(name.len() + std::mem::size_of::<String>() * 4)?;
+                builder.index(name.len() + mem::size_of::<String>() * 4)?;
                 if name.is_empty() || name.len() > 255 || !seen.insert(name.clone()) {
                     return Err(EngineeringError::InvalidInput(
                         "directory repeats or exceeds a native identifier".into(),
@@ -342,7 +345,7 @@ pub(super) async fn capture(
                             return Err(EngineeringError::Capacity("observed data sets").into());
                         }
                         builder.index(
-                            domain.len() + name.len() + std::mem::size_of::<(String, String)>() * 4,
+                            domain.len() + name.len() + mem::size_of::<(String, String)>() * 4,
                         )?;
                         data_sets.insert((domain.to_owned(), name.clone()));
                         continue;
@@ -358,7 +361,7 @@ pub(super) async fn capture(
                                 builder.index(
                                     domain.len()
                                         + item.len()
-                                        + std::mem::size_of::<(String, String)>() * 4,
+                                        + mem::size_of::<(String, String)>() * 4,
                                 )?;
                                 reports.insert((domain.to_owned(), item));
                             }
@@ -375,7 +378,7 @@ pub(super) async fn capture(
                                 + root.logical_node.len()
                                 + 2
                                 + root.object.len()
-                                + std::mem::size_of::<(String, String)>() * 4,
+                                + mem::size_of::<(String, String)>() * 4,
                         )?;
                         roots.insert((
                             domain.to_owned(),
@@ -433,10 +436,10 @@ pub(super) async fn capture(
             response.as_ref(),
         )?;
         for name in mms_replay::named_references(response.as_ref(), maximum)
-            .map_err(super::observed::replay_error)?
+            .map_err(observed::replay_error)?
         {
             if !named_types.contains(&name) {
-                builder.index(name.name_bytes() + std::mem::size_of::<TypeName>() * 4)?;
+                builder.index(name.name_bytes() + mem::size_of::<TypeName>() * 4)?;
                 named_types.insert(name);
             }
         }
@@ -461,7 +464,7 @@ pub(super) async fn capture(
         )?);
         let response = binding.admit(TYPE.into()).await?.execute(payload).await?;
         if item.split('$').nth(1) == Some("EX") {
-            builder.index(domain.len() + item.len() + std::mem::size_of::<ReadVariable>() * 2)?;
+            builder.index(domain.len() + item.len() + mem::size_of::<ReadVariable>() * 2)?;
             namespace_reads
                 .try_reserve(1)
                 .map_err(|_| EngineeringError::Capacity("namespace read descriptors"))?;
@@ -470,7 +473,7 @@ pub(super) async fn capture(
                 item: item.clone(),
             });
         } else if item == "LLN0$SP$GrRef" {
-            builder.index(domain.len() + item.len() + std::mem::size_of::<ReadVariable>() * 2)?;
+            builder.index(domain.len() + item.len() + mem::size_of::<ReadVariable>() * 2)?;
             hierarchy_reads
                 .try_reserve(1)
                 .map_err(|_| EngineeringError::Capacity("hierarchy read descriptors"))?;
@@ -479,7 +482,7 @@ pub(super) async fn capture(
                 item: item.clone(),
             });
         } else if item.split('$').nth(1) == Some("CF") {
-            builder.index(domain.len() + item.len() + std::mem::size_of::<ReadVariable>() * 2)?;
+            builder.index(domain.len() + item.len() + mem::size_of::<ReadVariable>() * 2)?;
             configuration_reads
                 .try_reserve(1)
                 .map_err(|_| EngineeringError::Capacity("configuration read descriptors"))?;
@@ -490,10 +493,10 @@ pub(super) async fn capture(
         }
         builder.record(&Operation::VariableType { domain, item }, response.as_ref())?;
         for name in mms_replay::named_references(response.as_ref(), maximum)
-            .map_err(super::observed::replay_error)?
+            .map_err(observed::replay_error)?
         {
             if !named_types.contains(&name) {
-                builder.index(name.name_bytes() + std::mem::size_of::<TypeName>() * 4)?;
+                builder.index(name.name_bytes() + mem::size_of::<TypeName>() * 4)?;
                 named_types.insert(name);
             }
         }
@@ -531,10 +534,10 @@ pub(super) async fn capture(
         )?;
         fetched.insert(name);
         for dependency in mms_replay::named_references(response.as_ref(), maximum)
-            .map_err(super::observed::replay_error)?
+            .map_err(observed::replay_error)?
         {
             if !fetched.contains(&dependency) && !named_types.contains(&dependency) {
-                builder.index(dependency.name_bytes() + std::mem::size_of::<TypeName>() * 4)?;
+                builder.index(dependency.name_bytes() + mem::size_of::<TypeName>() * 4)?;
                 named_types.insert(dependency);
             }
         }
@@ -630,19 +633,40 @@ fn identifier(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{capture, CaptureJob, DIRECTORY, MEMBERS, REPORT, TYPE};
+    use crate::{auth::tests::Fixture, engineering::observed};
     use async_trait::async_trait;
     use bytes::Bytes;
     use ng_engineering_iec61850::mms_capture::{Archive, Operation, ReadPhase};
     use ng_gateway_domain::{
         authentication::{AuthenticatedPrincipal, AuthenticationAuthority, AuthorizationDecision},
-        domain::{capability::CapabilityTarget, configuration::ConfigurationRevision},
-        error::{NGError, NGResult},
+        domain::{
+            capability::CapabilityTarget, configuration::ConfigurationRevision,
+            engineering::AssetSource, ied_contract::CapturedDeclarations,
+        },
+        error::{engineering::EngineeringError, NGError, NGResult},
         ports::capability::{
             Capabilities, CapabilityBinding, CapabilityInvocation, CapabilityPublication,
             CapabilityResult, Observation, ObservationPublication,
         },
     };
-    use serde_json::json;
+    use ng_gateway_error::capability::CapabilityError;
+    use ng_gateway_native::budget::HostBudgetProvider;
+    use ng_gateway_runtime::admission::{
+        blocking::BlockingWork, future::AdmittedFuture, ByteBudget as AdmissionByteBudget,
+    };
+    use ng_gateway_sdk::{
+        admission::{ByteBudget, ByteLease},
+        cancellation::Authority,
+        capability::{Context, ResponseReservation},
+    };
+    use ng_proto_iec61850::{
+        engineering::{
+            selection::Error as SelectionError, FunctionalConstraint, MmsScalar, NodeKind,
+            ReportEvidence, ValueType,
+        },
+        mms::data::{AccessError, AccessResult, Data},
+    };
+    use serde_json::{json, value::RawValue, Value};
     use std::{
         error::Error,
         sync::{
@@ -665,52 +689,37 @@ mod tests {
         deadline: Instant,
         cancelled: CancellationToken,
     }
-    struct FixtureReservation(ng_gateway_sdk::admission::ByteBudget);
-    impl ng_gateway_sdk::capability::ResponseReservation for FixtureReservation {
+    struct FixtureReservation(ByteBudget);
+    impl ResponseReservation for FixtureReservation {
         fn response_limit(&self) -> usize {
             8 * 1024 * 1024
         }
-        fn allocation_budget(&self) -> &ng_gateway_sdk::admission::ByteBudget {
+        fn allocation_budget(&self) -> &ByteBudget {
             &self.0
         }
-        fn reserve_response(
-            &self,
-            size: usize,
-        ) -> Result<
-            ng_gateway_sdk::admission::ByteLease,
-            ng_gateway_error::capability::CapabilityError,
-        > {
-            self.0.reserve(size).ok_or(
-                ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+        fn reserve_response(&self, size: usize) -> Result<ByteLease, CapabilityError> {
+            self.0
+                .reserve(size)
+                .ok_or(CapabilityError::ResourceExhausted {
                     resource: "capture fixture response",
-                },
-            )
+                })
         }
     }
-    struct FixturePublication(
-        ng_gateway_sdk::capability::Context,
-        CancellationToken,
-        ng_gateway_runtime::admission::ByteBudget,
-    );
+    struct FixturePublication(Context, CancellationToken, AdmissionByteBudget);
     #[async_trait]
     impl ObservationPublication for FixturePublication {
         /// This parsing-only fixture has no host executor and refuses native submission.
         fn spawn_blocking(
             self: Arc<Self>,
-            _work: ng_gateway_runtime::admission::blocking::BlockingWork,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<
-                'static,
-                ng_gateway_domain::error::NGResult<()>,
-            >,
-        > {
-            Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
+            _work: BlockingWork,
+        ) -> NGResult<AdmittedFuture<'static, NGResult<()>>> {
+            Err(NGError::ServiceUnavailable)
         }
 
-        fn context(&self) -> &ng_gateway_sdk::capability::Context {
+        fn context(&self) -> &Context {
             &self.0
         }
-        fn host_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+        fn host_budget(&self) -> &AdmissionByteBudget {
             &self.2
         }
         fn check(&self) -> NGResult<()> {
@@ -722,26 +731,15 @@ mod tests {
         async fn verify(&self) -> NGResult<()> {
             self.check()
         }
-        fn revoked(
-            self: Arc<Self>,
-        ) -> ng_gateway_domain::error::NGResult<
-            ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
-        > {
+        fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>> {
             let budget = self.host_budget().clone();
-            ng_gateway_runtime::admission::future::AdmittedFuture::new(
-                &budget,
-                move || async move {
-                    tokio::select! {
-                        _ = self.context().cancellation().cancelled() => {},
-                        _ = self.1.cancelled() => {},
-                    }
-                },
-            )
-            .ok_or_else(|| {
-                ng_gateway_domain::error::NGError::ResourceExhausted(
-                    "publication revocation future".into(),
-                )
+            AdmittedFuture::new(&budget, move || async move {
+                tokio::select! {
+                    _ = self.context().cancellation().cancelled() => {},
+                    _ = self.1.cancelled() => {},
+                }
             })
+            .ok_or_else(|| NGError::ResourceExhausted("publication revocation future".into()))
         }
     }
     impl CapabilityPublication for FixturePublication {
@@ -779,23 +777,22 @@ mod tests {
                 .get(index)
                 .ok_or(NGError::ServiceUnavailable)?;
             let budget = {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                let root = AdmissionByteBudget::control_bytes().expect("test root layout");
+                AdmissionByteBudget::try_new(
                     root.checked_add(16 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
             };
-            let sdk = ng_gateway_native::budget::HostBudgetProvider::retained_sdk(&budget)?;
-            let context = ng_gateway_sdk::capability::Context::new(
+            let sdk = HostBudgetProvider::retained_sdk(&budget)?;
+            let context = Context::new(
                 self.deadline,
-                ng_gateway_sdk::cancellation::Authority::new(sdk.clone()).map_err(|_| {
+                Authority::new(sdk.clone()).map_err(|_| {
                     NGError::ResourceExhausted("capability cancellation storage".into())
                 })?,
                 Arc::new(FixtureReservation(sdk)),
             )?;
-            let raw: &serde_json::value::RawValue = serde_json::from_slice(payload)?;
+            let raw: &RawValue = serde_json::from_slice(payload)?;
             let reply = context.respond(raw)?;
             let publication = Arc::new(FixturePublication(context, self.cancelled.clone(), budget));
             publication.check()?;
@@ -875,8 +872,8 @@ mod tests {
             _: AuthenticatedPrincipal,
             deadline: Instant,
             cancelled: CancellationToken,
-        ) -> NGResult<Box<dyn CapabilityBinding>> {
-            Ok(Box::new(Binding {
+        ) -> NGResult<Arc<dyn CapabilityBinding>> {
+            Ok(Arc::new(Binding {
                 script: Arc::clone(&self.0),
                 deadline,
                 cancelled,
@@ -897,11 +894,9 @@ mod tests {
     #[tokio::test]
     async fn captured_named_type_closure_replays_exact_scopes_and_rejects_missing_or_cyclic_definitions(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = Fixture::new().await?;
         let principal = auth.ready().await?;
-        let reply = |kind: &str,
-                     specification: serde_json::Value|
-         -> Result<Bytes, Box<dyn Error>> {
+        let reply = |kind: &str, specification: Value| -> Result<Bytes, Box<dyn Error>> {
             Ok(Bytes::from(serde_json::to_vec(
                 &json!({"config_epoch":"1","session_epoch":"1","result":{"kind":kind,"deletable":false,"specification":specification}}),
             )?))
@@ -932,8 +927,7 @@ mod tests {
         let captured = capture(
             &FixtureCapabilities(Arc::clone(&script)),
             CaptureJob {
-                declarations:
-                    ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                declarations: CapturedDeclarations::Unrecorded {},
                 channel_id: 1,
                 revision: "1".parse()?,
                 domains: vec!["PlantDomain".into()],
@@ -945,8 +939,7 @@ mod tests {
         )
         .await?;
         assert_eq!(script.calls.load(Ordering::Acquire), 6);
-        let model =
-            super::super::observed::compile(&captured.original, &captured.metadata, 1024 * 1024)?;
+        let model = observed::compile(&captured.original, &captured.metadata, 1024 * 1024)?;
         let node = model.servers()[0]
             .device("PlantDomain")
             .and_then(|device| device.node("GGIO1"))
@@ -954,14 +947,10 @@ mod tests {
             .ok_or("resolved FCD absent")?;
         assert!(matches!(
             node.child("stVal").ok_or("resolved value absent")?.kind,
-            ng_proto_iec61850::engineering::NodeKind::Value(
-                ng_proto_iec61850::engineering::ValueType::Observed(
-                    ng_proto_iec61850::engineering::MmsScalar::Boolean
-                )
-            )
+            NodeKind::Value(ValueType::Observed(MmsScalar::Boolean))
         ));
         for mutation in 0..3 {
-            let mut archive: serde_json::Value = serde_json::from_slice(&captured.original)?;
+            let mut archive: Value = serde_json::from_slice(&captured.original)?;
             let records = archive["records"]
                 .as_array_mut()
                 .ok_or("named archive absent")?;
@@ -979,7 +968,7 @@ mod tests {
                 }
             }
             assert!(
-                super::super::observed::compile(
+                observed::compile(
                     &serde_json::to_vec(&archive)?,
                     &captured.metadata,
                     1024 * 1024
@@ -995,7 +984,7 @@ mod tests {
     #[tokio::test]
     async fn configuration_capture_batches_cf_without_borrowing_namespace_or_status_reads(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = Fixture::new().await?;
         let principal = auth.ready().await?;
         let names = ["GGIO1$CF$Ind", "GGIO1$EX$NamPlt", "GGIO1$ST$Ind"];
         let type_reply = |components| -> Result<Bytes, Box<dyn Error>> {
@@ -1030,8 +1019,7 @@ mod tests {
         let captured = capture(
             &FixtureCapabilities(Arc::clone(&script)),
             CaptureJob {
-                declarations:
-                    ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                declarations: CapturedDeclarations::Unrecorded {},
                 channel_id: 1,
                 revision: "1".parse()?,
                 domains: vec!["PlantDomain".into()],
@@ -1042,11 +1030,8 @@ mod tests {
             CancellationToken::new(),
         )
         .await?;
-        let archive: Archive<
-            '_,
-            ng_gateway_domain::domain::engineering::AssetSource,
-            ng_gateway_domain::domain::ied_contract::CapturedDeclarations,
-        > = serde_json::from_slice(&captured.original)?;
+        let archive: Archive<'_, AssetSource, CapturedDeclarations> =
+            serde_json::from_slice(&captured.original)?;
         assert_eq!(script.calls.load(Ordering::Acquire), 8);
         let configuration = archive
             .records
@@ -1057,11 +1042,7 @@ mod tests {
         assert!(
             matches!(&configuration[0].operation,Operation::ConfigurationRead {variables} if variables.len()==1 && variables[0].item=="GGIO1$CF$Ind")
         );
-        let model = super::super::observed::compile(
-            &captured.original,
-            &captured.metadata,
-            4 * 1024 * 1024,
-        )?;
+        let model = observed::compile(&captured.original, &captured.metadata, 4 * 1024 * 1024)?;
         let object = model.servers()[0]
             .device("PlantDomain")
             .ok_or("domain")?
@@ -1072,10 +1053,10 @@ mod tests {
         assert_eq!(object.observed_reads.len(), 1);
         assert_eq!(
             object.observed_reads[0].functional_constraint,
-            ng_proto_iec61850::engineering::FunctionalConstraint::Cf
+            FunctionalConstraint::Cf
         );
         assert!(
-            matches!(&object.observed_reads[0].result,ng_proto_iec61850::mms::data::AccessResult::Success(ng_proto_iec61850::mms::data::Data::Structure(values)) if matches!(values.as_slice(),[ng_proto_iec61850::mms::data::Data::Integer(4)]))
+            matches!(&object.observed_reads[0].result,AccessResult::Success(Data::Structure(values)) if matches!(values.as_slice(),[Data::Integer(4)]))
         );
         auth.service.stop().await?;
         Ok(())
@@ -1084,7 +1065,7 @@ mod tests {
     #[tokio::test]
     async fn namespace_capture_batches_exact_requests_and_replays_failures_and_original_values(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = Fixture::new().await?;
         let principal = auth.ready().await?;
         for (object_count, request_bytes, first_batch) in [(33, 16384, 32), (5, 254, 4)] {
             let mut names = (0..object_count)
@@ -1122,7 +1103,7 @@ mod tests {
             let captured = capture(
                 &FixtureCapabilities(Arc::clone(&script)),
                 CaptureJob {
-                declarations: ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                    declarations: CapturedDeclarations::Unrecorded {},
                     channel_id: 1,
                     revision: "1".parse()?,
                     domains: vec!["PlantDomain".into()],
@@ -1141,8 +1122,8 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(reads.len(), 2);
                 assert!(reads.iter().all(|request| request.1.len() <= request_bytes));
-                let first: serde_json::Value = serde_json::from_slice(&reads[0].1)?;
-                let last: serde_json::Value = serde_json::from_slice(&reads[1].1)?;
+                let first: Value = serde_json::from_slice(&reads[0].1)?;
+                let last: Value = serde_json::from_slice(&reads[1].1)?;
                 assert_eq!(
                     first["variables"]
                         .as_array()
@@ -1162,11 +1143,7 @@ mod tests {
                     json!({"domain":"PlantDomain","item":ordered[first_batch]})
                 );
             }
-            let model = super::super::observed::compile(
-                &captured.original,
-                &captured.metadata,
-                8 * 1024 * 1024,
-            )?;
+            let model = observed::compile(&captured.original, &captured.metadata, 8 * 1024 * 1024)?;
             let node = model.servers()[0]
                 .device("PlantDomain")
                 .ok_or("domain")?
@@ -1175,15 +1152,13 @@ mod tests {
             assert_eq!(node.objects.len(), object_count);
             assert!(matches!(
                 node.object("Ind0").ok_or("failed owner")?.observed_reads[0].result,
-                ng_proto_iec61850::mms::data::AccessResult::Failure(
-                    ng_proto_iec61850::mms::data::AccessError::AccessDenied
-                )
+                AccessResult::Failure(AccessError::AccessDenied)
             ));
             assert!(node
                 .objects
                 .iter()
                 .all(|object| object.default_values.is_empty()));
-            let original: serde_json::Value = serde_json::from_slice(&captured.original)?;
+            let original: Value = serde_json::from_slice(&captured.original)?;
             let first_read = object_count + 3;
             for mutation in 0..6 {
                 let mut archive = original.clone();
@@ -1214,7 +1189,7 @@ mod tests {
                     }
                 }
                 assert!(
-                    super::super::observed::compile(
+                    observed::compile(
                         &serde_json::to_vec(&archive)?,
                         &captured.metadata,
                         8 * 1024 * 1024
@@ -1282,7 +1257,7 @@ mod tests {
     #[tokio::test]
     async fn captured_rcb_requires_ordered_matching_configuration_witnesses_and_keeps_actual_state(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = Fixture::new().await?;
         let principal = auth.ready().await?;
         for conf_rev in ["7", "8"] {
             let script = Arc::new(Script {
@@ -1304,7 +1279,7 @@ mod tests {
             let captured = capture(
                 &FixtureCapabilities(Arc::clone(&script)),
                 CaptureJob {
-                declarations: ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                    declarations: CapturedDeclarations::Unrecorded {},
                     channel_id: 1,
                     revision: "1".parse()?,
                     domains: vec!["PlantDomain".into()],
@@ -1316,11 +1291,8 @@ mod tests {
             )
             .await?;
             assert_eq!(script.calls.load(Ordering::Acquire), 7);
-            let archive: Archive<
-                '_,
-                ng_gateway_domain::domain::engineering::AssetSource,
-                ng_gateway_domain::domain::ied_contract::CapturedDeclarations,
-            > = serde_json::from_slice(&captured.original)?;
+            let archive: Archive<'_, AssetSource, CapturedDeclarations> =
+                serde_json::from_slice(&captured.original)?;
             assert!(matches!(
                 archive.records[4].operation,
                 Operation::ReportRead {
@@ -1339,16 +1311,9 @@ mod tests {
                     ..
                 }
             ));
-            let compiled = super::super::observed::compile(
-                &captured.original,
-                &captured.metadata,
-                1024 * 1024,
-            );
+            let compiled = observed::compile(&captured.original, &captured.metadata, 1024 * 1024);
             if conf_rev == "8" {
-                assert!(matches!(
-                    compiled,
-                    Err(ng_gateway_domain::error::engineering::EngineeringError::InvalidInput(_))
-                ));
+                assert!(matches!(compiled, Err(EngineeringError::InvalidInput(_))));
                 continue;
             }
             let model = compiled?;
@@ -1359,8 +1324,7 @@ mod tests {
                 .reports[0];
             assert_eq!(report.report_id.as_deref(), Some("ActualEvents"));
             assert_eq!(report.conf_rev, 7);
-            let ng_proto_iec61850::engineering::ReportEvidence::Observed(state) = &report.evidence
-            else {
+            let ReportEvidence::Observed(state) = &report.evidence else {
                 return Err("captured RCB became declared".into());
             };
             assert!(state.enabled);
@@ -1368,7 +1332,7 @@ mod tests {
             assert_eq!(state.sequence_number, 9);
             assert!(state.owner.is_none());
             for mutation in 0..5 {
-                let mut archive: serde_json::Value = serde_json::from_slice(&captured.original)?;
+                let mut archive: Value = serde_json::from_slice(&captured.original)?;
                 let records = archive["records"]
                     .as_array_mut()
                     .ok_or("archive records absent")?;
@@ -1390,7 +1354,7 @@ mod tests {
                     }
                 }
                 assert!(
-                    super::super::observed::compile(
+                    observed::compile(
                         &serde_json::to_vec(&archive)?,
                         &captured.metadata,
                         1024 * 1024
@@ -1407,7 +1371,7 @@ mod tests {
     #[tokio::test]
     async fn captured_dataset_replays_duplicate_slots_full_scope_and_access_in_the_common_graph(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = Fixture::new().await?;
         let principal = auth.ready().await?;
         let type_reply = Bytes::from(serde_json::to_vec(
             &json!({"config_epoch":"1","session_epoch":"1","result":{"kind":"variableType","deletable":false,"specification":{"kind":"structure","packed":false,"components":[{"name":"stVal","specification":{"kind":"boolean"}}]}}}),
@@ -1434,7 +1398,7 @@ mod tests {
             let result = capture(
                 &FixtureCapabilities(Arc::clone(&script)),
                 CaptureJob {
-                declarations: ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                    declarations: CapturedDeclarations::Unrecorded {},
                     channel_id: 1,
                     revision: "1".parse()?,
                     domains: vec!["PlantDomain".into()],
@@ -1451,11 +1415,7 @@ mod tests {
                 continue;
             }
             let captured = result?;
-            let model = super::super::observed::compile(
-                &captured.original,
-                &captured.metadata,
-                1024 * 1024,
-            )?;
+            let model = observed::compile(&captured.original, &captured.metadata, 1024 * 1024)?;
             let device = model.servers()[0]
                 .device("PlantDomain")
                 .ok_or("captured domain missing")?;
@@ -1467,7 +1427,7 @@ mod tests {
             assert_eq!(set.members[0].variable, set.members[1].variable);
             assert!(matches!(
                 set.members[2].binding(),
-                Err(ng_proto_iec61850::engineering::selection::Error::MemberAccess)
+                Err(SelectionError::MemberAccess)
             ));
         }
         auth.service.stop().await?;
@@ -1476,7 +1436,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_pages_cross_association_and_repeated_domain_fail_before_more_work(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+        let auth = Fixture::new().await?;
         let principal = auth.ready().await?;
         for (replies, maximum_calls) in [
             (vec![page(vec![], true, Some("PlantDomain"), "1")?], 1),
@@ -1511,7 +1471,7 @@ mod tests {
             assert!(capture(
                 &FixtureCapabilities(Arc::clone(&script)),
                 CaptureJob {
-                declarations: ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                    declarations: CapturedDeclarations::Unrecorded {},
                     channel_id: 1,
                     revision: "1".parse()?,
                     domains: vec!["PlantDomain".into()],
@@ -1534,8 +1494,7 @@ mod tests {
         assert!(capture(
             &FixtureCapabilities(Arc::clone(&script)),
             CaptureJob {
-                declarations:
-                    ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                declarations: CapturedDeclarations::Unrecorded {},
                 channel_id: 1,
                 revision: "1".parse()?,
                 domains: vec!["PlantDomain".into(), "PlantDomain".into()],

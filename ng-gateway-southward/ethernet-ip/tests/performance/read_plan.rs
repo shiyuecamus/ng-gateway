@@ -3,10 +3,10 @@ use rust_ethernet_ip::{
         selection::{AddressKind, TagSelection},
         ReadTarget,
     },
-    TagPath,
+    Result as RustEthernetIpResult, TagPath,
 };
 use std::{error::Error, hint::black_box, time::Instant};
-fn execute(addresses: &[TagSelection]) -> rust_ethernet_ip::Result<usize> {
+fn execute(addresses: &[TagSelection]) -> RustEthernetIpResult<usize> {
     let mut covered = 0;
     while covered < addresses.len() {
         let count = ReadTarget::packet_prefix(
@@ -22,7 +22,7 @@ fn execute(addresses: &[TagSelection]) -> rust_ethernet_ip::Result<usize> {
     }
     Ok(black_box(covered))
 }
-fn compile(name: &str) -> rust_ethernet_ip::Result<TagSelection> {
+fn compile(name: &str) -> RustEthernetIpResult<TagSelection> {
     TagSelection::try_from((&TagPath::parse(name)?, AddressKind::Atomic))
 }
 
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let compiled = names
         .iter()
         .map(|name| compile(name))
-        .collect::<rust_ethernet_ip::Result<Vec<TagSelection>>>()?;
+        .collect::<RustEthernetIpResult<Vec<TagSelection>>>()?;
     for _ in 0..3 {
         assert_eq!(execute(&compiled)?, 4096);
     }
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let rebuilt = names
             .iter()
             .map(|name| compile(name))
-            .collect::<rust_ethernet_ip::Result<Vec<TagSelection>>>()?;
+            .collect::<RustEthernetIpResult<Vec<TagSelection>>>()?;
         assert_eq!(execute(&rebuilt)?, 4096);
         black_box(&rebuilt);
         drop(rebuilt);

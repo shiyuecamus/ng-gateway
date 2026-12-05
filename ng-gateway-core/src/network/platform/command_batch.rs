@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 use super::{interface_commands::InterfaceCommands, native_input};
+use crate::network::platform::settings_data;
 use ng_gateway_domain::{
     error::{NGError, NGResult},
     web::input::RequestInput,
@@ -19,11 +20,15 @@ use nix::{
     unistd::Pid,
 };
 use std::{
+    alloc::Layout,
     ffi::OsString,
-    fmt,
+    fmt::{Display, Formatter, Result as FmtResult},
     future::poll_fn,
-    io::{self, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    mem,
     process::{ExitStatus, Stdio},
+    str as std_str,
+    task::Poll,
 };
 #[cfg(target_os = "macos")]
 use tokio::runtime::Handle;
@@ -70,8 +75,8 @@ struct CommandLine<'a> {
     args: &'a [&'a str],
 }
 
-impl fmt::Display for CommandLine<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for CommandLine<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         write!(output, "{} ", self.program)?;
         for (index, value) in self.args.iter().enumerate() {
             if index != 0 {
@@ -112,8 +117,8 @@ impl<'a> LossyTrimmed<'a> {
     }
 }
 
-impl fmt::Display for LossyTrimmed<'_> {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for LossyTrimmed<'_> {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         for chunk in self.0.utf8_chunks() {
             output.write_str(chunk.valid())?;
             if !chunk.invalid().is_empty() {
@@ -129,7 +134,7 @@ pub(in crate::network) fn lossy_text(context: &RequestInput<()>, bytes: &[u8]) -
     context
         .derive(|| {
             let mut credit = ByteLease::new(context.origin().allocation_budget().clone());
-            let text = super::settings_data::formatted(
+            let text = settings_data::formatted(
                 &mut credit,
                 format_args!("{}", LossyTrimmed::new(bytes)),
             )?;
@@ -143,17 +148,17 @@ fn diagnostic(context: &RequestInput<()>, bytes: Buffer) -> NGResult<String> {
     context
         .derive(|| {
             let source =
-                std::str::from_utf8(bytes.as_ref()).map_err(|_| io::ErrorKind::InvalidData)?;
+                std_str::from_utf8(bytes.as_ref()).map_err(|_| StdErrorKind::InvalidData)?;
             let credit = context
                 .origin()
                 .allocation_budget()
                 .reserve(source.len())
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let mut text = String::new();
             text.try_reserve_exact(source.len())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if text.capacity() != source.len() {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             text.push_str(source);
             Ok((text, credit))
@@ -166,12 +171,12 @@ fn io_failure(
     context: &RequestInput<()>,
     owner: &Output,
     line: &CommandLine<'_>,
-    cause: io::Error,
+    cause: IoError,
 ) -> NGError {
     let projected = (|| {
         let mut bytes = Buffer::new(owner.clone())?;
         write!(bytes, "Command execution failed: {line} — {cause}")?;
-        Ok::<_, io::Error>(bytes)
+        Ok::<_, IoError>(bytes)
     })();
     match projected {
         Ok(bytes) => match diagnostic(context, bytes) {
@@ -208,7 +213,7 @@ fn status_failure(
         if !stdout.is_empty() {
             write!(bytes, " | stdout: {stdout}")?;
         }
-        Ok::<_, io::Error>(bytes)
+        Ok::<_, IoError>(bytes)
     })();
     match projected {
         Ok(bytes) => match diagnostic(context, bytes) {
@@ -226,17 +231,17 @@ fn status_failure(
 }
 
 /// Request group termination, preserving a primary read/cancellation error separately.
-fn stop_child(group: u32, child: &mut Child) -> io::Result<()> {
+fn stop_child(group: u32, child: &mut Child) -> StdResult<()> {
     #[cfg(unix)]
     {
-        let group = i32::try_from(group).map_err(|_| io::ErrorKind::InvalidData)?;
+        let group = i32::try_from(group).map_err(|_| StdErrorKind::InvalidData)?;
         match killpg(Pid::from_raw(group), Signal::SIGKILL) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
             Err(error) => {
                 if let Err(leader) = child.start_kill() {
                     warn!(%leader, "network command leader termination failed");
                 }
-                Err(io::Error::from_raw_os_error(error as i32))
+                Err(IoError::from_raw_os_error(error as i32))
             }
         }
     }
@@ -263,16 +268,15 @@ pub(in crate::network) async fn read_child(
     let _staging: ByteLease = context
         .origin()
         .allocation_budget()
-        .reserve(std::mem::size_of::<[[u8; 8192]; 2]>())
-        .ok_or_else(|| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
+        .reserve(mem::size_of::<[[u8; 8192]; 2]>())
+        .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
     // Command owns its program/argument/environment OsString copies until its real child wait.
     // Admit their visible records and text before constructing those receiving representations.
-    let records = std::alloc::Layout::array::<OsString>(
-        args.len().checked_add(1).ok_or(NGError::DataAdmission)?,
-    )
-    .map_err(|_| NGError::DataAdmission)?
-    .size();
-    let env_records = std::alloc::Layout::array::<(OsString, OsString)>(environment.len())
+    let records =
+        Layout::array::<OsString>(args.len().checked_add(1).ok_or(NGError::DataAdmission)?)
+            .map_err(|_| NGError::DataAdmission)?
+            .size();
+    let env_records = Layout::array::<(OsString, OsString)>(environment.len())
         .map_err(|_| NGError::DataAdmission)?
         .size();
     let text = args
@@ -294,7 +298,7 @@ pub(in crate::network) async fn read_child(
     let _command_credit = owner
         .allocation_budget()
         .reserve(copies)
-        .ok_or_else(|| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
+        .ok_or_else(|| NGError::network_admission(StdErrorKind::OutOfMemory.into()))?;
     let line = CommandLine { program, args };
     debug!(command = %line, "Running network configuration command");
     let mut command = Command::new(program);
@@ -323,8 +327,8 @@ pub(in crate::network) async fn read_child(
     let mut out = child.stdout.take();
     let mut err = child.stderr.take();
     let received = async {
-        let out = out.as_mut().ok_or(io::ErrorKind::InvalidData)?;
-        let err = err.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+        let out = out.as_mut().ok_or(StdErrorKind::InvalidData)?;
+        let err = err.as_mut().ok_or(StdErrorKind::InvalidData)?;
         let mut out_open = true;
         let mut err_open = true;
         let mut out_bytes = [0u8; 8192];
@@ -333,8 +337,8 @@ pub(in crate::network) async fn read_child(
             tokio::select! {
                 biased;
                 stopped = poll_fn(|cx| match owner.poll_output(cx) {
-                    Ok(()) => std::task::Poll::Pending,
-                    Err(error) => std::task::Poll::Ready(error),
+                    Ok(()) => Poll::Pending,
+                    Err(error) => Poll::Ready(error),
                 }) => return Err(stopped),
                 count = out.read(&mut out_bytes), if out_open => {
                     let count = count?;
@@ -349,8 +353,8 @@ pub(in crate::network) async fn read_child(
         tokio::select! {
             biased;
             stopped = poll_fn(|cx| match owner.poll_output(cx) {
-                Ok(()) => std::task::Poll::Pending,
-                Err(error) => std::task::Poll::Ready(error),
+                Ok(()) => Poll::Pending,
+                Err(error) => Poll::Ready(error),
             }) => Err(stopped),
             status = child.wait() => status,
         }
@@ -377,11 +381,11 @@ pub(in crate::network) async fn read_child(
             }
             if matches!(
                 primary.kind(),
-                io::ErrorKind::OutOfMemory
-                    | io::ErrorKind::WouldBlock
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::TimedOut
+                StdErrorKind::OutOfMemory
+                    | StdErrorKind::WouldBlock
+                    | StdErrorKind::ConnectionAborted
+                    | StdErrorKind::BrokenPipe
+                    | StdErrorKind::TimedOut
             ) {
                 Err(NGError::network_admission(primary))
             } else {
@@ -394,7 +398,9 @@ pub(in crate::network) async fn read_child(
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use crate::request_input_fixture;
     use futures::task::AtomicWaker;
+    use ng_gateway_domain::error::network::NetworkAdmissionError;
     use ng_gateway_runtime::{
         admission::{
             blocking::BlockingWork, future::AdmittedFuture, output::OutputOwner, ByteBudget,
@@ -403,14 +409,21 @@ mod native_input_tests {
     };
     #[cfg(unix)]
     use nix::sys::signal::kill;
-    #[cfg(unix)]
-    use std::os::unix::process::ExitStatusExt;
     use std::{
+        error::Error as StdError,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
         task::Context,
+    };
+    #[cfg(unix)]
+    use std::{fs, os::unix::process::ExitStatusExt, path::Path, time::Duration};
+    #[cfg(unix)]
+    use tokio::{
+        runtime::{Builder, Runtime},
+        time::{self, Instant},
     };
 
     #[derive(Debug)]
@@ -425,16 +438,16 @@ mod native_input_tests {
     struct TestOutput(Arc<Gate>);
 
     impl OutputOwner for TestOutput {
-        fn check_output(&self) -> io::Result<()> {
+        fn check_output(&self) -> StdResult<()> {
             if self.0.timed_out.load(Ordering::Acquire) {
-                Err(io::ErrorKind::TimedOut.into())
+                Err(StdErrorKind::TimedOut.into())
             } else if self.0.stopped.load(Ordering::Acquire) {
-                Err(io::ErrorKind::ConnectionAborted.into())
+                Err(StdErrorKind::ConnectionAborted.into())
             } else {
                 Ok(())
             }
         }
-        fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()> {
+        fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()> {
             self.0.wake.register(context.waker());
             self.check_output()
         }
@@ -444,8 +457,8 @@ mod native_input_tests {
         fn spawn_blocking(
             &self,
             _: BlockingWork,
-        ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
-            Err(io::ErrorKind::Unsupported.into())
+        ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+            Err(StdErrorKind::Unsupported.into())
         }
         fn cancel_output(&self) {
             self.0.stopped.store(true, Ordering::Release);
@@ -453,8 +466,8 @@ mod native_input_tests {
         }
     }
 
-    fn fixture(original: &ByteBudget) -> io::Result<(RequestInput<()>, Output, Arc<Gate>)> {
-        let context = crate::request_input_fixture::input(original, || ())?;
+    fn fixture(original: &ByteBudget) -> StdResult<(RequestInput<()>, Output, Arc<Gate>)> {
+        let context = request_input_fixture::input(original, || ())?;
         let gate = Arc::new(Gate {
             original: original.clone(),
             stopped: AtomicBool::new(false),
@@ -467,7 +480,7 @@ mod native_input_tests {
 
     #[test]
     fn native_lossy_unicode_trim_and_command_display_are_byte_exact(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for value in [
             b"".as_slice(),
             b"  text\n",
@@ -494,7 +507,7 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn native_nonzero_status_diagnostic_keeps_error_family_text_and_receipt(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let (context, owner, gate) = fixture(&original)?;
@@ -523,22 +536,19 @@ mod native_input_tests {
     }
 
     #[cfg(unix)]
-    fn owned_runtime(
-        original: &ByteBudget,
-    ) -> io::Result<(tokio::runtime::Runtime, RuntimeContext)> {
-        Ok(RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original.clone(),
-        )?
-        .into())
+    fn owned_runtime(original: &ByteBudget) -> StdResult<(Runtime, RuntimeContext)> {
+        Ok(
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original.clone())?
+                .into(),
+        )
     }
 
     /// Creation precedes printf data; cancellation waits for the complete newline-terminated PID.
     #[cfg(unix)]
-    async fn wait_for_child_pid(path: &std::path::Path) -> Result<i32, Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    async fn wait_for_child_pid(path: &Path) -> Result<i32, Box<dyn StdError>> {
+        let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            match std::fs::read_to_string(path) {
+            match fs::read_to_string(path) {
                 Ok(text) if text.ends_with('\n') => {
                     let pid = text.trim().parse::<i32>()?;
                     if pid <= 0 {
@@ -547,19 +557,19 @@ mod native_input_tests {
                     return Ok(pid);
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == StdErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            if tokio::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err("native child did not publish its complete PID".into());
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            time::sleep(Duration::from_millis(5)).await;
         }
     }
 
     #[cfg(unix)]
-    fn assert_reaped(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        let pid: i32 = std::fs::read_to_string(path)?.trim().parse()?;
+    fn assert_reaped(path: &Path) -> Result<(), Box<dyn StdError>> {
+        let pid: i32 = fs::read_to_string(path)?.trim().parse()?;
         assert_eq!(
             kill(Pid::from_raw(pid), None),
             Err(Errno::ESRCH),
@@ -571,7 +581,7 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn ordinary_fixture_success_and_failure_return_only_after_actual_child_wait(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let (runtime, execution) = owned_runtime(&original)?;
         let (context, owner, gate) = fixture(&original)?;
@@ -588,7 +598,7 @@ mod native_input_tests {
                 &[],
             )
             .await?;
-            assert_reaped(std::path::Path::new(path))?;
+            assert_reaped(Path::new(path))?;
             assert_eq!(output.as_ref(), b"ok");
             assert!(original.used_bytes() > before);
             drop(output);
@@ -611,8 +621,8 @@ mod native_input_tests {
             assert!(error
                 .to_string()
                 .ends_with("exit code Some(7): err | stdout: out"));
-            assert_reaped(std::path::Path::new(path))?;
-            Ok::<_, Box<dyn std::error::Error>>(())
+            assert_reaped(Path::new(path))?;
+            Ok::<_, Box<dyn StdError>>(())
         })?;
         drop(owner);
         drop(gate);
@@ -624,8 +634,8 @@ mod native_input_tests {
 
     /// The read receiver keeps original lossy/trim text while refusing before its copy.
     #[test]
-    fn read_output_text_refusal_preserves_the_domain_then_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn read_output_text_refusal_preserves_the_domain_then_recovers() -> Result<(), Box<dyn StdError>>
+    {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let (context, owner, gate) = fixture(&original)?;
@@ -635,9 +645,9 @@ mod native_input_tests {
             .ok_or("text pressure")?;
         assert!(matches!(
             lossy_text(&context, b" \t\xffx\n"),
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         drop(pressure);
         assert_eq!(original.used_bytes(), before);
@@ -655,7 +665,7 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn ordinary_fixture_output_refusal_kills_and_reaps_before_returning_capacity(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let (runtime, execution) = owned_runtime(&original)?;
         let (context, owner, gate) = fixture(&original)?;
@@ -671,11 +681,11 @@ mod native_input_tests {
         ], &[]));
         assert!(matches!(
             result,
-            Err(NGError::NetworkAdmission(
-                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
-            ))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
-        assert_reaped(std::path::Path::new(path))?;
+        assert_reaped(Path::new(path))?;
         drop(pressure);
         runtime.block_on(read_child(
             &context,
@@ -695,7 +705,7 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn ordinary_fixture_original_cancellation_waits_for_killed_child(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let (runtime, execution) = owned_runtime(&original)?;
         let (context, owner, gate) = fixture(&original)?;
@@ -714,17 +724,17 @@ mod native_input_tests {
                 wait_for_child_pid(&path).await?;
                 gate.stopped.store(true, Ordering::Release);
                 gate.wake.wake();
-                Ok::<(), Box<dyn std::error::Error>>(())
+                Ok::<(), Box<dyn StdError>>(())
             };
             let (result, cancelled) = tokio::join!(run, cancel);
             cancelled?;
             assert!(matches!(
                 result,
                 Err(NGError::NetworkAdmission(
-                    ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
+                    NetworkAdmissionError::Unavailable(_)
                 ))
             ));
-            Ok::<(), Box<dyn std::error::Error>>(())
+            Ok::<(), Box<dyn StdError>>(())
         })?;
         assert_reaped(&path)?;
         drop(owner);
@@ -738,7 +748,7 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn restore_environment_nonzero_failure_prevents_followup_after_actual_wait(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let (runtime, execution) = owned_runtime(&original)?;
         let (context, owner, gate) = fixture(&original)?;
@@ -779,7 +789,7 @@ mod native_input_tests {
             .await
         });
         assert_reaped(&pid)?;
-        assert_eq!(std::fs::read_to_string(&value)?, "office 字");
+        assert_eq!(fs::read_to_string(&value)?, "office 字");
         let Err(NGError::Error(message)) = result else {
             return Err(format!(
                 "native restoration failure was erased; followup_executed={}",
@@ -803,7 +813,7 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn restore_environment_cancellation_is_not_downgraded_and_waits_for_child(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for timed_out in [false, true] {
             let original = ByteBudget::try_new(64 * 1024 * 1024)?;
             let (runtime, execution) = owned_runtime(&original)?;
@@ -818,7 +828,7 @@ mod native_input_tests {
                     signal.timed_out.store(timed_out, Ordering::Release);
                     signal.stopped.store(true, Ordering::Release);
                     signal.wake.wake();
-                    Ok::<(), Box<dyn std::error::Error>>(())
+                    Ok::<(), Box<dyn StdError>>(())
                 };
                 let arguments = [
                     "-c",
@@ -830,14 +840,14 @@ mod native_input_tests {
                 let child = read_child(&context, &owner, "/bin/sh", &arguments, &environment);
                 let (result, cancelled) = tokio::join!(child, cancel);
                 cancelled?;
-                Ok::<_, Box<dyn std::error::Error>>(result)
+                Ok::<_, Box<dyn StdError>>(result)
             })?;
             if timed_out {
                 assert!(matches!(
                     stopped,
-                    Err(NGError::NetworkAdmission(
-                        ng_gateway_domain::error::network::NetworkAdmissionError::Deadline(_)
-                    ))
+                    Err(NGError::NetworkAdmission(NetworkAdmissionError::Deadline(
+                        _
+                    )))
                 ));
             } else {
                 assert!(matches!(stopped, Err(NGError::NetworkAdmission(_))));

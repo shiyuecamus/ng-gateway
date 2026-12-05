@@ -1,6 +1,14 @@
 //! Keep native mappings, review data and committed publication state within their response owner.
 
 use super::{super::page_projection::configuration_state, browse_projection::SliceView};
+use goose::{
+    CapturedDeclarationsView, MappedSourceView, Source as GooseSource, Tag as GooseTag,
+    TrafficDomain as GooseTrafficDomain,
+};
+use mms::{
+    MappedReportView, MappingPreviewView, ReportPointMapping as MmsReportPointMapping,
+    ReportReservation as MmsReportReservation,
+};
 use ng_gateway_contracts::management::{
     channel::{ChannelConfigurationView, ChannelPublicationView, Sha256Digest},
     engineering::publication::{
@@ -112,7 +120,7 @@ pub(super) struct MappingBody(pub MappingPreview);
 impl Serialize for MappingBody {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let page = &self.0;
-        mms::MappingPreviewView {
+        MappingPreviewView {
             digest: Sha256Digest(page.digest.into()),
             server: page.server,
             access_point: page.access_point.as_deref(),
@@ -124,13 +132,9 @@ impl Serialize for MappingBody {
     }
 }
 
-type Report<'a> =
-    mms::MappedReportView<'a, SliceView<'a, ReportPointMapping, mms::ReportPointMapping>>;
-type Source<'a> = goose::MappedSourceView<
-    goose::Source<&'a str, &'a SourceRequest>,
-    &'a IedContract,
-    &'a [AssetDigest],
->;
+type Report<'a> = MappedReportView<'a, SliceView<'a, ReportPointMapping, MmsReportPointMapping>>;
+type Source<'a> =
+    MappedSourceView<GooseSource<&'a str, &'a SourceRequest>, &'a IedContract, &'a [AssetDigest]>;
 type Mapping<'a> = PublicationMappingView<
     SliceView<'a, MappedDevice, MappedDeviceView<'a>>,
     SliceView<'a, MappedPoint, MappedPointView<'a>>,
@@ -188,17 +192,17 @@ fn point(value: &MappedPoint) -> MappedPointView<'_> {
 }
 
 fn report(value: &MappedReport) -> Report<'_> {
-    mms::MappedReportView {
+    MappedReportView {
         rcb: &value.rcb,
         kind: &value.kind,
         report_id: &value.report_id,
         data_set: &value.data_set,
         conf_rev: value.conf_rev,
         reservation: match value.reservation {
-            ReportReservation::UrUnreserved => mms::ReportReservation::UrUnreserved {},
-            ReportReservation::BrTimed { seconds } => mms::ReportReservation::BrTimed { seconds },
+            ReportReservation::UrUnreserved => MmsReportReservation::UrUnreserved {},
+            ReportReservation::BrTimed { seconds } => MmsReportReservation::BrTimed { seconds },
             ReportReservation::BrImplicitNoReservationField => {
-                mms::ReportReservation::BrImplicitNoReservationField {}
+                MmsReportReservation::BrImplicitNoReservationField {}
             }
         },
         members: &value.members,
@@ -206,8 +210,8 @@ fn report(value: &MappedReport) -> Report<'_> {
     }
 }
 
-fn report_point(value: &ReportPointMapping) -> mms::ReportPointMapping {
-    mms::ReportPointMapping {
+fn report_point(value: &ReportPointMapping) -> MmsReportPointMapping {
+    MmsReportPointMapping {
         point_index: value.point_index,
         value_member: value.value_member,
         quality_member: value.quality_member,
@@ -217,31 +221,31 @@ fn report_point(value: &ReportPointMapping) -> mms::ReportPointMapping {
 
 fn source(value: &MappedSource) -> Source<'_> {
     let source = &value.source;
-    goose::MappedSourceView {
-        source: goose::Source {
+    MappedSourceView {
+        source: GooseSource {
             id: &source.id,
             selection: &source.selection,
             publisher: source.publisher,
             tag: match source.tag {
-                Tag::Untagged => goose::Tag::Untagged {},
+                Tag::Untagged => GooseTag::Untagged {},
                 Tag::Tagged {
                     identifier,
                     priority,
-                } => goose::Tag::Tagged {
+                } => GooseTag::Tagged {
                     identifier,
                     priority,
                 },
             },
             traffic_domain: match source.traffic_domain {
-                TrafficDomain::Normal => goose::TrafficDomain::Normal,
-                TrafficDomain::Simulated => goose::TrafficDomain::Simulated,
+                TrafficDomain::Normal => GooseTrafficDomain::Normal,
+                TrafficDomain::Simulated => GooseTrafficDomain::Simulated,
             },
             tal_multiplier: source.tal_multiplier,
             expiry_offset_ms: source.expiry_offset_ms,
             max_tal_ms: source.max_tal_ms,
             recovery_confirmations: source.recovery_confirmations,
         },
-        declarations: goose::CapturedDeclarationsView {
+        declarations: CapturedDeclarationsView {
             snapshot_digest: Sha256Digest(value.declarations.snapshot_digest.into()),
             contract: &value.declarations.contract,
         },

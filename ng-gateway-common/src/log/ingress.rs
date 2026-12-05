@@ -3,17 +3,18 @@
 use super::queue::Queue;
 use ng_gateway_runtime::admission::ByteBudget;
 use std::{
-    io, mem,
+    io::Result as StdResult,
+    iter, mem,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
     },
 };
 use tokio::{
     runtime::Handle,
     sync::{Mutex as AsyncMutex, Notify},
-    task::{JoinError, JoinHandle},
+    task::{self as tokio_task, JoinError, JoinHandle},
 };
 use tracing::Instrument;
 
@@ -26,6 +27,7 @@ struct State<T> {
 }
 
 pub(super) struct Ingress<T> {
+    capacity: AtomicUsize,
     state: Mutex<State<T>>,
     available: Notify,
     worker: OnceLock<AsyncMutex<Option<JoinHandle<()>>>>,
@@ -48,6 +50,7 @@ impl<T> Default for Ingress<T> {
             }),
             available: Notify::new(),
             worker: OnceLock::new(),
+            capacity: AtomicUsize::new(1),
             payload_refusals: AtomicU64::new(0),
             queue_refusals: AtomicU64::new(0),
         }
@@ -55,6 +58,13 @@ impl<T> Default for Ingress<T> {
 }
 
 impl<T> Ingress<T> {
+    pub(super) fn set_capacity(&self, size: usize) {
+        self.capacity.store(size.max(1), Ordering::Release);
+    }
+    pub(super) fn capacity(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.capacity.load(Ordering::Acquire)).unwrap_or(NonZeroUsize::MIN)
+    }
+
     fn state(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -116,7 +126,7 @@ impl<T: Send + 'static> Ingress<T> {
     pub(super) fn ensure_started(
         self: &Arc<Self>,
         executor: &Handle,
-        ingest: fn(T),
+        ingest: impl FnMut(T) + Send + 'static,
         startup: &'static str,
     ) -> bool {
         let state = self.state();
@@ -136,7 +146,7 @@ impl<T: Send + 'static> Ingress<T> {
         true
     }
 
-    async fn run(&self, ingest: fn(T)) {
+    async fn run(&self, mut ingest: impl FnMut(T)) {
         loop {
             let (batch, remaining) = {
                 let mut state = self.state();
@@ -146,7 +156,7 @@ impl<T: Send + 'static> Ingress<T> {
                     drop(retired);
                     return;
                 }
-                let batch = std::iter::from_fn(|| state.queue.pop_front())
+                let batch = iter::from_fn(|| state.queue.pop_front())
                     .take(INGEST_BATCH_SIZE)
                     .collect::<Vec<_>>();
                 (batch, !state.queue.is_empty())
@@ -160,7 +170,7 @@ impl<T: Send + 'static> Ingress<T> {
                 ingest(item);
             }
             if remaining {
-                tokio::task::yield_now().await;
+                tokio_task::yield_now().await;
             }
         }
     }
@@ -178,7 +188,7 @@ impl<T> Admission<'_, T> {
         original: &ByteBudget,
         limit: NonZeroUsize,
         item: T,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let result = self.ingress.state().queue.enqueue(original, limit, item);
         if result.is_ok() {
             self.ingress.available.notify_one();
@@ -213,14 +223,18 @@ mod tests {
     use ng_gateway_runtime::admission::ByteBudget;
     use std::{
         future::{poll_fn, Future},
-        io,
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
         num::NonZeroUsize,
         pin::pin,
         sync::{Arc, Mutex},
         task::Poll,
         time::Duration,
     };
-    use tokio::runtime::{Builder, Handle};
+    use tokio::{
+        runtime::{Builder, Handle, Id},
+        sync::oneshot::{self, Sender},
+        time,
+    };
 
     struct Recorded {
         value: u32,
@@ -237,12 +251,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retires_after_admitted_copy() -> io::Result<()> {
+    async fn retires_after_admitted_copy() -> StdResult<()> {
         let original = ByteBudget::try_new(4096)?;
         let baseline = original.used_bytes();
         let owner = Arc::new(Ingress::<Recorded>::default());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let limit = NonZeroUsize::new(2).ok_or(io::ErrorKind::InvalidInput)?;
+        let limit = NonZeroUsize::new(2).ok_or(StdErrorKind::InvalidInput)?;
         let item = |value| Recorded {
             value,
             seen: Arc::clone(&seen),
@@ -255,9 +269,9 @@ mod tests {
         ));
         owner
             .try_enter()
-            .ok_or(io::ErrorKind::BrokenPipe)?
+            .ok_or(StdErrorKind::BrokenPipe)?
             .enqueue(&original, limit, item(1))?;
-        let still_preparing = owner.try_enter().ok_or(io::ErrorKind::BrokenPipe)?;
+        let still_preparing = owner.try_enter().ok_or(StdErrorKind::BrokenPipe)?;
         owner.close();
         assert!(owner.try_enter().is_none());
         assert!(!owner.ensure_started(
@@ -278,16 +292,16 @@ mod tests {
         }
         still_preparing.enqueue(&original, limit, item(2))?;
 
-        let joined = tokio::time::timeout(Duration::from_secs(2), owner.join())
+        let joined = time::timeout(Duration::from_secs(2), owner.join())
             .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?
+            .map_err(IoError::other)?;
         assert!(joined);
-        assert!(!owner.join().await.map_err(io::Error::other)?);
+        assert!(!owner.join().await.map_err(IoError::other)?);
         assert_eq!(
             *seen
                 .lock()
-                .map_err(|_| io::Error::other("records poisoned"))?,
+                .map_err(|_| IoError::other("records poisoned"))?,
             [1, 2]
         );
         assert_eq!(original.used_bytes(), baseline);
@@ -297,14 +311,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn idle_waits_for_refusal() -> io::Result<()> {
+    async fn idle_waits_for_refusal() -> StdResult<()> {
         let owner = Arc::new(Ingress::<u32>::default());
         assert!(owner.ensure_started(
             &Handle::current(),
             drop,
             "Fixture log ingress worker started"
         ));
-        let still_preparing = owner.try_enter().ok_or(io::ErrorKind::BrokenPipe)?;
+        let still_preparing = owner.try_enter().ok_or(StdErrorKind::BrokenPipe)?;
         owner.close();
         let mut waiting = pin!(owner.join());
         poll_fn(|cx| {
@@ -313,17 +327,17 @@ mod tests {
         })
         .await;
         still_preparing.refuse_payload();
-        assert!(tokio::time::timeout(Duration::from_secs(2), waiting)
+        assert!(time::timeout(Duration::from_secs(2), waiting)
             .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?);
+            .map_err(IoError::other)?
+            .map_err(IoError::other)?);
         assert_eq!(owner.payload_refused_total(), 1);
         assert_eq!(owner.queue_refused_total(), 0);
         Ok(())
     }
 
     #[tokio::test]
-    async fn close_prevents_worker_start() -> io::Result<()> {
+    async fn close_prevents_worker_start() -> StdResult<()> {
         let owner = Arc::new(Ingress::<u32>::default());
         owner.close();
         owner.close();
@@ -333,13 +347,13 @@ mod tests {
             drop,
             "Fixture log ingress worker started"
         ));
-        assert!(!owner.join().await.map_err(io::Error::other)?);
+        assert!(!owner.join().await.map_err(IoError::other)?);
         assert!(owner.worker.get().is_none());
         Ok(())
     }
 
     #[test]
-    fn worker_uses_original_executor() -> io::Result<()> {
+    fn worker_uses_original_executor() -> StdResult<()> {
         let host = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -347,10 +361,9 @@ mod tests {
         let request = Builder::new_current_thread().enable_all().build()?;
         let original = ByteBudget::try_new(4096)?;
         let baseline = original.used_bytes();
-        let ingress =
-            Arc::new(Ingress::<tokio::sync::oneshot::Sender<tokio::runtime::Id>>::default());
-        let (send, got) = tokio::sync::oneshot::channel();
-        let receive = |send: tokio::sync::oneshot::Sender<tokio::runtime::Id>| {
+        let ingress = Arc::new(Ingress::<Sender<Id>>::default());
+        let (send, got) = oneshot::channel();
+        let receive = |send: Sender<Id>| {
             let _ = send.send(Handle::current().id());
         };
         request.block_on(async {
@@ -362,19 +375,19 @@ mod tests {
             ));
         });
         drop(request);
-        let limit = NonZeroUsize::new(1).ok_or(io::ErrorKind::InvalidInput)?;
+        let limit = NonZeroUsize::new(1).ok_or(StdErrorKind::InvalidInput)?;
         ingress
             .try_enter()
-            .ok_or(io::ErrorKind::BrokenPipe)?
+            .ok_or(StdErrorKind::BrokenPipe)?
             .enqueue(&original, limit, send)?;
         ingress.close();
         host.block_on(async {
-            assert!(tokio::time::timeout(Duration::from_secs(2), ingress.join())
+            assert!(time::timeout(Duration::from_secs(2), ingress.join())
                 .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?);
-            assert_eq!(got.await.map_err(io::Error::other)?, host.handle().id());
-            Ok::<(), io::Error>(())
+                .map_err(IoError::other)?
+                .map_err(IoError::other)?);
+            assert_eq!(got.await.map_err(IoError::other)?, host.handle().id());
+            Ok::<(), IoError>(())
         })?;
         assert_eq!(original.used_bytes(), baseline);
         Ok(())

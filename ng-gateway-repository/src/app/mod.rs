@@ -1,8 +1,10 @@
+use std::sync::Arc;
 mod configuration;
 mod queue_quota;
 mod read;
 
 use crate::{
+    app::read::AppSnapshot,
     app_ext::clear_app,
     persistence::{
         app::{
@@ -12,15 +14,13 @@ use crate::{
         configuration_state::ConfigurationState,
     },
     resource_alarm::SqliteQuotaAlarms,
+    writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
 use chrono::Utc;
 use ng_gateway_domain::{
     domain::app_sub::AppSubInfo,
-    error::{
-        storage::{StorageError, TransactionRollbackFailure},
-        NGError, NGResult, StorageResult,
-    },
+    error::{storage::StorageError, NGError, NGResult, StorageResult},
     ports::{
         app::{AppDeletionStore, AppReferenceReader},
         app_read::{AppRead, AppReadError, AppReader, AppRows},
@@ -35,12 +35,13 @@ use sea_orm::{
 /// Repository for northward app operations.
 pub(crate) struct AppRepository {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl AppRepository {
     /// Attach the installed pool to application transactions.
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 
     /// Create new northward app
@@ -95,12 +96,10 @@ impl AppReader for AppRepository {
         let receiving = receiving.storage_credit();
         let snapshot = match selection {
             AppRead::Page(query) => {
-                Some(read::AppSnapshot::select_page(&self.db, query, receiving).await?)
+                Some(AppSnapshot::select_page(&self.db, query, receiving).await?)
             }
-            AppRead::List => Some(read::AppSnapshot::select_list(&self.db, receiving).await?),
-            AppRead::Detail(id) => {
-                read::AppSnapshot::select_detail(&self.db, id, receiving).await?
-            }
+            AppRead::List => Some(AppSnapshot::select_list(&self.db, receiving).await?),
+            AppRead::Detail(id) => AppSnapshot::select_detail(&self.db, id, receiving).await?,
         };
         let Some(snapshot) = snapshot else {
             return Ok(false);
@@ -113,7 +112,28 @@ impl AppReader for AppRepository {
 #[async_trait]
 impl AppDeletionStore for AppRepository {
     async fn delete(&self, app_id: i32) -> NGResult<()> {
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes: 0,
+                    work: self.writer.application_work_limit(),
+                    deadline: None,
+                },
+                || Ok(DeleteApp(app_id)),
+            )
+            .await
+    }
+}
+
+struct DeleteApp(i32);
+#[async_trait]
+impl WriteCommand for DeleteApp {
+    type Output = ();
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<()> {
+        let app_id = self.0;
+        let transaction = db.begin().await.map_err(StorageError::database)?;
         let result: NGResult<()> = async {
             clear_app(&transaction, app_id)
                 .await
@@ -134,22 +154,6 @@ impl AppDeletionStore for AppRepository {
             Ok(())
         }
         .await;
-        match result {
-            Ok(()) => transaction
-                .commit()
-                .await
-                .map_err(StorageError::database)
-                .map_err(NGError::from),
-            Err(primary) => match transaction.rollback().await {
-                Ok(()) => Err(primary),
-                Err(rollback) => {
-                    let failure = TransactionRollbackFailure {
-                        primary,
-                        rollback: StorageError::database(rollback),
-                    };
-                    Err(StorageError::TransactionRollback(Box::new(failure)).into())
-                }
-            },
-        }
+        commit.conclude(transaction, result).await
     }
 }

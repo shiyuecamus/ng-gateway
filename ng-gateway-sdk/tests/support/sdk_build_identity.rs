@@ -1,4 +1,7 @@
 use super::*;
+use std::error::Error as StdError;
+#[cfg(unix)]
+use std::os::unix::fs as unix_fs;
 
 /// Preserve domain framing and lowercase output across digest representation changes.
 #[test]
@@ -36,7 +39,7 @@ fn local_custom_inputs_bind_exact_files_environment_and_mandatory_paths() -> Bui
         .collect(&mut fields, &mut watched, &mut environment, &mut |_| {
             Ok(value.clone())
         })?;
-        Ok::<_, Box<dyn std::error::Error>>((fields, watched, environment))
+        Ok::<_, Box<dyn StdError>>((fields, watched, environment))
     };
     let (first, watched, environment) = collect(&declaration, None)?;
     assert!(watched.contains(&header) && watched.contains(&root.path().join("native/include")));
@@ -119,7 +122,7 @@ fn declared_input_parent_symlinks_escapes_and_output_files_fail_before_read() ->
     let external = tempfile::tempdir()?;
     let output = tempfile::tempdir()?;
     fs::write(external.path().join("header.h"), b"outside")?;
-    std::os::unix::fs::symlink(external.path(), root.path().join("native"))?;
+    unix_fs::symlink(external.path(), root.path().join("native"))?;
     for path in [
         root.path().join("native/header.h"),
         root.path().join("../header.h"),
@@ -324,7 +327,7 @@ fn symlinked_optional_roots_and_direct_inputs_are_rejected() -> BuildResult<()> 
     let mut fields = BTreeMap::new();
     fs::write(external.path().join("schema.xsd"), b"schema")?;
     let assets = directory.path().join("assets");
-    std::os::unix::fs::symlink(external.path(), &assets)?;
+    unix_fs::symlink(external.path(), &assets)?;
     assert!(collect_sources(
         directory.path(),
         &assets,
@@ -334,7 +337,7 @@ fn symlinked_optional_roots_and_direct_inputs_are_rejected() -> BuildResult<()> 
     )
     .is_err());
     let support = directory.path().join("build_identity.rs");
-    std::os::unix::fs::symlink(external.path().join("schema.xsd"), &support)?;
+    unix_fs::symlink(external.path().join("schema.xsd"), &support)?;
     assert!(collect_input(
         directory.path(),
         &support,

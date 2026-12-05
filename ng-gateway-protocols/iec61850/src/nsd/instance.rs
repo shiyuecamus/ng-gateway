@@ -8,12 +8,23 @@ use super::{
 };
 use crate::{
     engineering::{
-        BasicType, DataNode, EnumValue, FunctionalConstraint, LogicalNode, MmsScalar, NodeKind,
-        ValueType,
+        mapping::Rules, namespace::coverage::Position, BasicType, DataNode, EnumValue,
+        FunctionalConstraint, LogicalNode, MmsScalar, NodeKind, ValueType,
     },
     mms::data::{AccessResult, Data},
+    nsd::{
+        namespace::{Declarations, State},
+        profile::{
+            Context as ProfileContext, SubstitutionEvidence as ProfileSubstitutionEvidence, Support,
+        },
+        set::Budget,
+    },
 };
-use std::mem::size_of;
+use std::{
+    iter,
+    mem::{self, size_of},
+    ptr,
+};
 
 /// Exact declaration context is supplied only by the complete LN compiler.
 #[derive(Clone, Copy)]
@@ -23,15 +34,15 @@ pub(super) struct Context<'context, 'declaration, 'original> {
     /// Only this object may use the scope-bound namespace components below.
     pub object: &'declaration DataNode,
     /// All four exact scope-bound owners; unknown states remain explicit in the binding.
-    pub namespaces: &'context super::namespace::Declarations<'declaration, 'original>,
+    pub namespaces: &'context Declarations<'declaration, 'original>,
     /// Exact member original from complete LN matching; local SCL type IDs supply no parameter.
     pub parameter: Option<Definition<'original>>,
     /// Complete actual evidence and exact documentary claims; no default predicate exists.
-    pub profile: Option<super::profile::Context<'declaration, 'context>>,
+    pub profile: Option<ProfileContext<'declaration, 'context>>,
     /// Complete exact DO/SDO owner path for this effective scope.
     pub path: &'context [&'declaration DataNode],
     /// Exact compact template/concrete selection, absent only on the independent root type pass.
-    pub position: Option<crate::engineering::namespace::coverage::Position<'declaration>>,
+    pub position: Option<Position<'declaration>>,
 }
 
 /// One internally matched documentary assertion preserves its exact locator with the derived evidence.
@@ -46,7 +57,7 @@ impl<'context> Context<'context, '_, '_> {
     fn indices(self, position: usize) -> Option<&'context [u32]> {
         let owner = self.path.get(position)?;
         match self.position {
-            Some(crate::engineering::namespace::coverage::Position::Instance {
+            Some(Position::Instance {
                 path,
                 bounds_known: true,
             }) => {
@@ -63,12 +74,12 @@ impl<'context> Context<'context, '_, '_> {
     /// Exact captured CF projection order resolves the same scalar object without copied paths.
     fn observed_control_model(
         self,
-        budget: &mut super::set::Budget<'_>,
+        budget: &mut Budget<'_>,
     ) -> Result<ControlModelObservation, Error> {
         let Some(profile) = self.profile else {
             return Ok(ControlModelObservation::Unestablished);
         };
-        if profile.mapping != Some(crate::engineering::mapping::Rules::Iec81Edition2) {
+        if profile.mapping != Some(Rules::Iec81Edition2) {
             return Ok(ControlModelObservation::Unestablished);
         }
         if profile.observation.observed_directory.is_none() {
@@ -157,7 +168,7 @@ impl<'context> Context<'context, '_, '_> {
             let Some(position) = projection
                 .child_order
                 .iter()
-                .position(|index| std::ptr::eq(&actual.children[*index], child))
+                .position(|index| ptr::eq(&actual.children[*index], child))
             else {
                 return Ok(ControlModelObservation::Unestablished);
             };
@@ -196,9 +207,9 @@ impl<'context> Context<'context, '_, '_> {
         object: &DataNode,
         scope: &Scope<'_>,
         set: &NamespaceSet<'_>,
-        budget: &mut super::set::Budget<'_>,
+        budget: &mut Budget<'_>,
     ) -> Result<Option<ControlModel>, Error> {
-        if !std::ptr::eq(object, self.object)
+        if !ptr::eq(object, self.object)
             || (0..self.path.len()).any(|index| self.indices(index).is_none())
         {
             return Ok(None);
@@ -280,7 +291,7 @@ impl<'context> Context<'context, '_, '_> {
                 return Ok(None);
             };
             if member.attribute("name") != Some(*label)
-                || std::mem::replace(&mut witnessed[position], true)
+                || mem::replace(&mut witnessed[position], true)
             {
                 return Ok(None);
             }
@@ -310,7 +321,7 @@ impl<'context> Context<'context, '_, '_> {
                         .map(|(index, part)| {
                             (part.name.as_ref(), self.indices(index).unwrap_or(&[]))
                         })
-                        .chain(std::iter::once(("ctlModel", &[][..]))),
+                        .chain(iter::once(("ctlModel", &[][..]))),
                 )
         };
         let lower = indices.partition_point(|index| compare(index).is_lt());
@@ -353,7 +364,7 @@ impl<'context> Context<'context, '_, '_> {
     fn substitution(
         self,
         object: &DataNode,
-        budget: &mut super::set::Budget<'_>,
+        budget: &mut Budget<'_>,
     ) -> Result<AppliedSubstitution<'context>, Error> {
         let Some(profile) = self.profile else {
             return Ok(AppliedSubstitution {
@@ -361,7 +372,7 @@ impl<'context> Context<'context, '_, '_> {
                 locator: None,
             });
         };
-        if !std::ptr::eq(object, self.object) || profile.observation.observed_directory.is_none() {
+        if !ptr::eq(object, self.object) || profile.observation.observed_directory.is_none() {
             return Ok(AppliedSubstitution {
                 evidence: SubstitutionEvidence::Unknown,
                 locator: None,
@@ -397,7 +408,7 @@ impl<'context> Context<'context, '_, '_> {
                         actual.array_dimensions.is_empty() || self.position.is_some()
                     } else {
                         match self.position {
-                            Some(crate::engineering::namespace::coverage::Position::Instance {
+                            Some(Position::Instance {
                                 path,
                                 bounds_known: true,
                             }) => path
@@ -459,20 +470,17 @@ impl<'context> Context<'context, '_, '_> {
         })
     }
     /// A namespace difference requires both exact pinned original owners.
-    fn difference(
-        left: super::namespace::State<'_, '_>,
-        right: super::namespace::State<'_, '_>,
-    ) -> Fact {
+    fn difference(left: State<'_, '_>, right: State<'_, '_>) -> Fact {
         match (left, right) {
             (
-                super::namespace::State::Matched {
+                State::Matched {
                     component: left, ..
                 },
-                super::namespace::State::Matched {
+                State::Matched {
                     component: right, ..
                 },
             ) => {
-                if std::ptr::eq(left, right) {
+                if ptr::eq(left, right) {
                     Fact::False
                 } else {
                     Fact::True
@@ -539,7 +547,7 @@ pub struct DataObject<'declaration, 'original> {
     /// Complete original CDC presence and group obligations.
     pub presence: Assessment<'original>,
     /// Exact cited substitution statement and independent closed observed SV evidence.
-    pub substitution: super::profile::SubstitutionEvidence,
+    pub substitution: ProfileSubstitutionEvidence,
     /// Exact declared ctlModel and independent generation-bound CF read evidence.
     pub control_model: ControlModelEvidence,
     /// A cited support statement conflicts with complete actual object evidence.
@@ -611,7 +619,7 @@ impl<'original> Scope<'original> {
         object: &'declaration DataNode,
         context: Option<Context<'_, 'declaration, 'original>>,
         set: Option<&NamespaceSet<'original>>,
-        budget: &mut super::set::Budget<'_>,
+        budget: &mut Budget<'_>,
     ) -> Result<DataObject<'declaration, 'original>, Error> {
         let limits = budget.limits;
         let NodeKind::DataObject { cdc: Some(cdc), .. } = &object.kind else {
@@ -812,13 +820,13 @@ impl<'original> Scope<'original> {
                 ) => Evidence::Named {
                     name: "MFsubst",
                     fact: match substitution {
-                        super::profile::SubstitutionEvidence::Unknown => Fact::Unknown,
-                        super::profile::SubstitutionEvidence::Declared {
-                            support: super::profile::Support::Supported,
+                        ProfileSubstitutionEvidence::Unknown => Fact::Unknown,
+                        ProfileSubstitutionEvidence::Declared {
+                            support: Support::Supported,
                             ..
                         } => Fact::True,
-                        super::profile::SubstitutionEvidence::Declared {
-                            support: super::profile::Support::Unsupported,
+                        ProfileSubstitutionEvidence::Declared {
+                            support: Support::Unsupported,
                             ..
                         } => Fact::False,
                     },
@@ -840,8 +848,7 @@ impl<'original> Scope<'original> {
                     }
                 }
                 (Rule::Named { name, .. }, Some(context))
-                    if matches!(name, "MOlnNs" | "MOdataNs")
-                        && std::ptr::eq(object, context.object) =>
+                    if matches!(name, "MOlnNs" | "MOdataNs") && ptr::eq(object, context.object) =>
                 {
                     budget.spend(3)?;
                     Evidence::Named {
@@ -882,8 +889,8 @@ impl<'original> Scope<'original> {
         let profile_conflict = control_evidence.conflict()
             || matches!(
                 substitution,
-                super::profile::SubstitutionEvidence::Declared {
-                    support: super::profile::Support::Unsupported,
+                ProfileSubstitutionEvidence::Declared {
+                    support: Support::Unsupported,
                     observed_sv: true,
                     ..
                 }
@@ -922,8 +929,8 @@ impl<'original> Scope<'original> {
     pub(super) fn assess_declaration_with_budget<'declaration>(
         &self,
         logical_node: &'declaration LogicalNode,
-        profile: Option<super::profile::Context<'declaration, '_>>,
-        budget: &mut super::set::Budget<'_>,
+        profile: Option<ProfileContext<'declaration, '_>>,
+        budget: &mut Budget<'_>,
     ) -> Result<Declaration<'declaration, 'original>, Error> {
         let limits = budget.limits;
         budget.spend(

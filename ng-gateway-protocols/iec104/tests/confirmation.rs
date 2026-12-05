@@ -3,11 +3,12 @@ use ng_proto_iec104::{
     command::{Message, Request},
     confirmation::{Confirmation, Operation, Transaction},
 };
+use std::error::Error as StdError;
 
 /// All process-control layouts retain exact qualifiers, values and CP56 timestamps.
 #[test]
 fn every_execute_layout_matches_full_native_facts_and_distinguishes_select_and_deactivation(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for (untimed, value) in [
         (45, vec![1]),
         (46, vec![2]),
@@ -62,7 +63,7 @@ fn every_execute_layout_matches_full_native_facts_and_distinguishes_select_and_d
 }
 
 /// Literal vectors keep COT, OA, full IOA and SCO independent of constructors.
-fn transaction() -> Result<(Transaction, Identifier, Vec<u8>), Box<dyn std::error::Error>> {
+fn transaction() -> Result<(Transaction, Identifier, Vec<u8>), Box<dyn StdError>> {
     let request = [45, 1, 6, 9, 0x34, 0x12, 7, 0, 1, 1];
     let identifier = Identifier::try_from(&request[..6])?;
     let transaction = Transaction::try_from(Request::try_from(Message::try_from((
@@ -75,7 +76,7 @@ fn transaction() -> Result<(Transaction, Identifier, Vec<u8>), Box<dyn std::erro
 /// ACT_CON is acceptance; execution requires the subsequent matching ACT_TERM.
 #[test]
 fn acceptance_and_completion_require_the_original_identity_and_order(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let (mut tx, mut identifier, body) = transaction()?;
     assert_eq!(u32::from(tx.target().address), 0x010007);
     identifier.transmission.cause = Cause::ActivationTerm;
@@ -107,8 +108,7 @@ fn acceptance_and_completion_require_the_original_identity_and_order(
 
 /// Standardized errors and negative confirmations never become positive acceptance.
 #[test]
-fn correlated_rejection_is_terminal_and_cannot_be_overwritten(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn correlated_rejection_is_terminal_and_cannot_be_overwritten() -> Result<(), Box<dyn StdError>> {
     for cause in [
         Cause::ActivationCon,
         Cause::UnknownTypeId,
@@ -133,7 +133,7 @@ fn correlated_rejection_is_terminal_and_cannot_be_overwritten(
 /// Literal SE/COT vectors separate selection and release from process execution.
 #[test]
 fn select_and_cancel_confirm_exact_native_facts_without_execute_completion(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for (type_id, value) in [
         (45, vec![0x81]),
         (46, vec![0x82]),
@@ -233,7 +233,7 @@ fn select_and_cancel_confirm_exact_native_facts_without_execute_completion(
 /// Bitstring objects have no SE qualifier; neither selection nor cancellation is invented.
 #[test]
 fn bitstring_deactivation_and_system_services_have_no_selection_transaction(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for wire in [
         vec![51, 1, 8, 0, 1, 0, 7, 0, 0, 1, 2, 3, 4],
         vec![100, 1, 6, 0, 1, 0, 0, 0, 0, 20],
@@ -247,8 +247,8 @@ fn bitstring_deactivation_and_system_services_have_no_selection_transaction(
 
 /// Phase conversion changes only COT and SE, retaining every admitted wire fact.
 #[test]
-fn phase_conversion_keeps_output_mode_value_and_original_timestamp(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn phase_conversion_keeps_output_mode_value_and_original_timestamp() -> Result<(), Box<dyn StdError>>
+{
     for (kind, value) in [
         (45, vec![5]),
         (46, vec![14]),

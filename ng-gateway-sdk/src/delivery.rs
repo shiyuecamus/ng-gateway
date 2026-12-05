@@ -6,8 +6,13 @@ use crate::{
     error::{NorthwardError, NorthwardResult},
     northward::NorthwardData,
 };
+use oneshot::{Receiver, Sender};
 
-use std::{io, sync::Arc, time::Instant};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -79,17 +84,17 @@ struct BudgetCounter {
     limit: usize,
 }
 
-impl io::Write for BudgetCounter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl Write for BudgetCounter {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let remaining = self.limit.saturating_sub(self.written);
         if bytes.len() > remaining {
-            return Err(io::Error::other("delivery byte budget exhausted"));
+            return Err(IoError::other("delivery byte budget exhausted"));
         }
         self.written += bytes.len();
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -121,7 +126,7 @@ pub struct DeliveryReceipt {
 pub enum DeliveryError {
     /// Keep the native admission cause without allocating its original transient text.
     #[error("transient delivery failure: Memory admission refused: {kind}")]
-    ReceivingCapacity { kind: io::ErrorKind },
+    ReceivingCapacity { kind: StdErrorKind },
     /// The transport association ended before confirmation.
     #[error("delivery session disconnected")]
     Disconnected,
@@ -157,7 +162,7 @@ impl DeliveryError {
 pub struct DeliveryTicket {
     /// Host-generated attempt identity.
     pub delivery_id: Uuid,
-    completion: oneshot::Receiver<Result<DeliveryReceipt, DeliveryError>>,
+    completion: Receiver<Result<DeliveryReceipt, DeliveryError>>,
 }
 
 impl DeliveryTicket {
@@ -188,7 +193,7 @@ impl DeliveryTicket {
 #[derive(Debug)]
 pub struct DeliveryCompletion {
     delivery_id: Uuid,
-    sender: oneshot::Sender<Result<DeliveryReceipt, DeliveryError>>,
+    sender: Sender<Result<DeliveryReceipt, DeliveryError>>,
 }
 
 impl DeliveryCompletion {
@@ -211,7 +216,7 @@ mod tests {
         northward::{model::DeviceConnectedData, NorthwardData},
     };
 
-    use std::io;
+    use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
     use uuid::Uuid;
 
     #[tokio::test]
@@ -227,10 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn received_delivery_credit_retires_with_the_last_payload_owner() -> io::Result<()> {
+    fn received_delivery_credit_retires_with_the_last_payload_owner() -> StdResult<()> {
         let original = ByteBudget::try_new(8192)?;
         let initial = original.used_bytes();
-        let credit = original.reserve(1024).ok_or(io::ErrorKind::OutOfMemory)?;
+        let credit = original.reserve(1024).ok_or(StdErrorKind::OutOfMemory)?;
         let receiving = Shared::try_new(&original, || DataLease::from(credit))?;
         let owned = Shared::try_new(&original, || {
             BackingOwner::new(

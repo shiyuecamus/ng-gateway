@@ -10,6 +10,7 @@ use sea_orm::{
     ActiveValue::{NotSet, Set},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "app")]
@@ -19,9 +20,9 @@ pub struct Model {
     pub plugin_id: i32,
     pub name: String,
     pub description: Option<String>,
-    pub config: serde_json::Value,
-    pub retry_policy: serde_json::Value,
-    pub queue_policy: serde_json::Value,
+    pub config: Value,
+    pub retry_policy: Value,
+    pub queue_policy: Value,
     pub status: Status,
     pub created_at: Option<DateTimeUtc>,
     pub updated_at: Option<DateTimeUtc>,

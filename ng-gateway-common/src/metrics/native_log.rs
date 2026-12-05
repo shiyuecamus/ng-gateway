@@ -56,7 +56,7 @@ mod tests {
     use super::NativeLogRefusals;
     use crate::metrics::NGMetricsHub;
     use prometheus::TextEncoder;
-    use std::{error::Error, io, thread};
+    use std::{error::Error, io::Error as IoError, thread};
 
     #[test]
     fn scrapes_preserve_refusal_totals() -> Result<(), Box<dyn Error>> {
@@ -64,13 +64,13 @@ mod tests {
         let (empty, populated) = thread::scope(|scope| {
             let empty = scope.spawn(|| refusals.snapshot([0, 0], [0, 0]));
             let populated = scope.spawn(|| refusals.snapshot([3, 7], [2, 5]));
-            Ok::<_, io::Error>((
+            Ok::<_, IoError>((
                 empty
                     .join()
-                    .map_err(|_| io::Error::other("empty scrape failed"))?,
+                    .map_err(|_| IoError::other("empty scrape failed"))?,
                 populated
                     .join()
-                    .map_err(|_| io::Error::other("populated scrape failed"))?,
+                    .map_err(|_| IoError::other("populated scrape failed"))?,
             ))
         })?;
         let encoder = TextEncoder::new();

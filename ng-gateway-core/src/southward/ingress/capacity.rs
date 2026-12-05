@@ -11,9 +11,9 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::SouthwardRetainedStateLimits,
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::ingress::IngressError;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
@@ -156,6 +156,8 @@ fn record_refusal(counter: &AtomicU64) {
 /// The original channel charge also owns its bounded historical measurements.
 #[derive(Debug)]
 pub(super) struct ChannelRetainedBudget {
+    /// Aggregate only once per batch. Each surviving point retains the channel that owns its charge.
+    backing: Mutex<ByteLease>,
     id: Uuid,
     pub(super) used: AtomicUsize,
     peak: AtomicUsize,
@@ -164,13 +166,28 @@ pub(super) struct ChannelRetainedBudget {
 }
 
 impl ChannelRetainedBudget {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(memory: &ByteBudget) -> Self {
         Self {
+            backing: Mutex::new(ByteLease::new(memory.clone())),
             id: Uuid::new_v4(),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             refused_channel: AtomicU64::new(0),
             refused_gateway: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut backing = self.backing.lock();
+        if let Some(left) = backing.bytes().checked_sub(bytes) {
+            backing.shrink_to(left);
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        } else {
+            // Retain the original charge if a corrupt accounting record attempts a second release.
+            tracing::error!(channel_owner = %self.id, bytes, "invalid retained-state retirement");
         }
     }
 
@@ -223,6 +240,19 @@ impl BatchReservation {
             channel.record_channel_refusal();
         })?;
         if channel_increase != 0 {
+            let mut backing = channel.backing.lock();
+            if !backing.grow(channel_increase) {
+                channel.used.fetch_sub(channel_increase, Ordering::AcqRel);
+                global.fetch_sub(global_increase, Ordering::AcqRel);
+                record_refusal(&owner.refused_gateway);
+                record_refusal(&channel.refused_gateway);
+                return Err(IngressError::BudgetExceeded {
+                    scope: "process",
+                    limit: backing.budget().limit(),
+                });
+            }
+        }
+        if channel_increase != 0 {
             channel.peak.fetch_max(channel_used, Ordering::Relaxed);
         }
         Ok(Self {
@@ -241,9 +271,7 @@ impl BatchReservation {
                 .fetch_sub(self.global_decrease, Ordering::AcqRel);
         }
         if self.channel_decrease != 0 {
-            self.channel
-                .used
-                .fetch_sub(self.channel_decrease, Ordering::AcqRel);
+            self.channel.release(self.channel_decrease);
         }
         self.global_increase = 0;
         self.channel_increase = 0;
@@ -257,9 +285,7 @@ impl Drop for BatchReservation {
                 .fetch_sub(self.global_increase, Ordering::AcqRel);
         }
         if self.channel_increase != 0 {
-            self.channel
-                .used
-                .fetch_sub(self.channel_increase, Ordering::AcqRel);
+            self.channel.release(self.channel_increase);
         }
     }
 }

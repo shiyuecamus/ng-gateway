@@ -1,4 +1,9 @@
-use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_native::sample_batch::PendingIngress;
+use ng_gateway_runtime::{
+    admission::ByteBudget,
+    allocation::{Buffer, Shared},
+};
+use tokio::runtime::Handle;
 pub mod bus;
 pub mod index;
 pub(crate) mod ingress;
@@ -14,7 +19,6 @@ pub mod observer;
 mod queries;
 pub(crate) mod snapshot_cache;
 mod snapshot_gc;
-#[cfg(feature = "phase01-observation")]
 pub mod snapshot_observation;
 pub(crate) mod topology;
 
@@ -23,19 +27,34 @@ use self::{
     snapshot_cache::SnapshotScope, snapshot_gc::SnapshotGcRuntime,
 };
 
-use crate::capability::InstalledDefinitions;
+use crate::{
+    capability::InstalledDefinitions,
+    southward::{
+        ingress::{capacity::RetainedStateQuotaOwner, ChannelSampleIngress, SampleAllocation},
+        loader::SouthwardRegistration,
+        material_quota::MaterialQuotaOwner,
+        native_models::RuntimeChannelView,
+        topology::ChannelCandidateState,
+    },
+};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
+    engineering::Originals,
+    revocation::Authority,
     southward::{
+        transport::ethernet::EthernetCaptureRegistry,
         types::{DeviceState, Status},
         RuntimeDevice,
     },
     supervision::state::ConnectionState,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{atomic::AtomicUsize, Arc},
+};
 
 // === Public aliases / data structures used across southward and other modules ===
 
@@ -90,7 +109,7 @@ pub struct PointSnapshotEntry {
     /// Source-observation cadence, separate from semantic change detection.
     pub observation_revision: u64,
     /// Accounting owned only by the authoritative entry, never snapshot clones.
-    pub(crate) allocation: Option<ingress::SampleAllocation>,
+    pub(crate) allocation: Option<SampleAllocation>,
     /// Complete source evidence and gateway freshness.
     pub sample: PointSample,
 }
@@ -133,6 +152,15 @@ impl DeviceDataSnapshot {
             .or_else(|| self.server_attributes.get(&point_id))
     }
 
+    /// Borrow the same authoritative point as the immutable lookup.
+    fn entry_mut(&mut self, point_id: i32) -> Option<&mut PointSnapshotEntry> {
+        self.telemetry
+            .get_mut(&point_id)
+            .or_else(|| self.client_attributes.get_mut(&point_id))
+            .or_else(|| self.shared_attributes.get_mut(&point_id))
+            .or_else(|| self.server_attributes.get_mut(&point_id))
+    }
+
     /// Borrow the authoritative table for an incoming sample in this scope.
     fn entries_mut(&mut self, scope: SnapshotScope) -> &mut HashMap<i32, PointSnapshotEntry> {
         match scope {
@@ -165,18 +193,17 @@ pub struct ChannelInstance {
     /// Persisted desired revision represented by this runtime instance.
     pub configuration_revision: u64,
     /// Current host admission binding; replaced together with this instance.
-    pub(crate) ingress: Arc<ingress::ChannelSampleIngress>,
+    pub(crate) ingress: Arc<ChannelSampleIngress>,
     /// Driver instance (direct, aligned with AppActor::plugin).
     pub(crate) driver: RuntimeDriver,
     /// Immutable definitions accepted from the issuing factory.
     pub(crate) definitions: InstalledDefinitions,
     /// Public certificate captured from this exact configured driver before transport activation.
-    pub(crate) boot_certificate:
-        Option<ng_gateway_runtime::allocation::Shared<ng_gateway_runtime::allocation::Buffer<u8>>>,
-    /// Immutable identity witnessed from the exact image that created this runtime.
-    pub driver_artifact: ng_gateway_domain::domain::driver::DriverArtifactIdentity,
+    pub(crate) boot_certificate: Option<Shared<Buffer<u8>>>,
+    /// Verified identity, display name and factory retained from this channel generation.
+    pub(crate) registration: Arc<SouthwardRegistration>,
     /// Runtime channel (parsed and cached for driver init and updates).
-    pub(crate) config: Arc<native_models::RuntimeChannelView>,
+    pub(crate) config: Arc<RuntimeChannelView>,
     /// Connection state (snapshot stream value).
     pub state: Arc<ConnectionState>,
     /// Channel status (enabled/disabled).
@@ -270,23 +297,24 @@ impl DeviceInstance {
 #[derive(Clone)]
 pub(crate) struct SouthwardRuntime {
     /// Immutable-source reads share the gateway engineering owner and its actual job/byte limits.
-    pub(crate) originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
+    pub(crate) originals: Arc<dyn Originals>,
     /// Original worker and byte reservations across preparation and retained resources.
-    pub(crate) material_quota: Arc<material_quota::MaterialQuotaOwner>,
+    pub(crate) material_quota: Arc<MaterialQuotaOwner>,
 
     /// The host's durable revocation authority is independent of channel replacement.
-    pub(crate) revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
+    pub(crate) revocations: Arc<dyn Authority>,
     /// Host-shared exclusive physical interface leases for native Ethernet captures.
-    pub(crate) ethernet_captures:
-        Arc<ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry>,
+    pub(crate) ethernet_captures: Arc<EthernetCaptureRegistry>,
     /// One owned candidate per channel, retained through cancellation or failed cleanup.
-    pub(crate) candidates: Arc<DashMap<i32, topology::ChannelCandidateState>>,
+    pub(crate) candidates: Arc<DashMap<i32, ChannelCandidateState>>,
     /// Retained sample bytes reserved across every channel's authoritative state.
-    pub(crate) ingress_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) ingress_bytes: Arc<AtomicUsize>,
+    /// Actual current-state byte backing shared by all channel generations.
+    pub(crate) retained_memory: ByteBudget,
     /// Policy and diagnostics on the same authoritative retained counters.
-    pub(crate) retained_state_quota: Arc<ingress::capacity::RetainedStateQuotaOwner>,
+    pub(crate) retained_state_quota: Arc<RetainedStateQuotaOwner>,
     /// Poll results and report patch staging share this budget until disposition.
-    pub(crate) pending_ingress: ng_gateway_native::sample_batch::PendingIngress,
+    pub(crate) pending_ingress: PendingIngress,
     /// Aggregated runtime index (channels, devices, points, actions, mappings).
     pub(crate) index: Arc<RuntimeIndex>,
     /// Device data snapshots: device_id -> DeviceDataSnapshot.
@@ -299,8 +327,8 @@ pub(crate) struct SouthwardRuntime {
 #[derive(Clone)]
 pub struct NGSouthwardManager {
     /// Exact process original retained for actual driver output construction.
-    pub(crate) allocation_budget: ng_gateway_runtime::admission::ByteBudget,
-    pub(super) host_runtime: tokio::runtime::Handle,
+    pub(crate) allocation_budget: ByteBudget,
+    pub(super) host_runtime: Handle,
     /// Aggregated runtime state (index + caches + maintenance runtimes).
     pub(crate) runtime: Arc<SouthwardRuntime>,
     /// Driver registry for creating new drivers.

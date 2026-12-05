@@ -1,6 +1,7 @@
 //! Constructed declarations preserve every original descendant under one cumulative budget.
 
 use ng_proto_iec61850::{
+    engineering::Model,
     nsd::{
         instance::EnumerationRelationship,
         presence::RuleSet,
@@ -23,10 +24,7 @@ fn original() -> Result<Document, Error> {
 }
 
 /// Local SCL type IDs differ deliberately; complete children are instantiated without mocks.
-fn declaration(
-    inner: &str,
-    values: &str,
-) -> Result<ng_proto_iec61850::engineering::Model, Box<dyn StdError>> {
+fn declaration(inner: &str, values: &str) -> Result<Model, Box<dyn StdError>> {
     let xml = format!(
         r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="structure-source"/><IED name="IED"><AccessPoint name="AP"><Server><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="Ind" type="Sps"/></LNodeType><DOType id="Sps" cdc="SPS"><DA name="data" fc="ST" bType="Struct" type="PrivateCompound"/></DOType><DAType id="PrivateCompound"><BDA name="flag" bType="BOOLEAN"/><BDA name="inner" bType="Struct" type="PrivateInner"/><BDA name="state" bType="Enum" type="PrivateState"/></DAType><DAType id="PrivateInner">{inner}</DAType><EnumType id="PrivateState">{values}</EnumType></DataTypeTemplates></SCL>"#
     );

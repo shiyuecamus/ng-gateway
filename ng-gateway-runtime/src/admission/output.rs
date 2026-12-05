@@ -2,7 +2,14 @@
 
 use super::{blocking::BlockingWork, future::AdmittedFuture, ByteBudget, ByteLease};
 use crate::allocation::Shared;
-use std::{fmt, future::Future, io, mem, ops::Deref, task::Context};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    future::Future,
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+    mem,
+    ops::Deref,
+    task::Context,
+};
 
 tokio::task_local! {
     /// The requestless native ResponseError interface observes this existing owner.
@@ -10,18 +17,18 @@ tokio::task_local! {
 }
 
 /// Shared response ownership survives middleware and native encoding until flush or teardown.
-pub trait OutputOwner: fmt::Debug + Send + Sync + 'static {
+pub trait OutputOwner: Debug + Send + Sync + 'static {
     /// Fence a real native write against original authority and deadline.
-    fn check_output(&self) -> io::Result<()>;
+    fn check_output(&self) -> StdResult<()>;
     /// Register the actual sending task for revocation while checking original authority.
-    fn poll_output(&self, context: &mut Context<'_>) -> io::Result<()>;
+    fn poll_output(&self, context: &mut Context<'_>) -> StdResult<()>;
     /// Borrow the producing byte domain; retained storage keeps its lease, not an operation permit.
     fn allocation_budget(&self) -> &ByteBudget;
     /// Register actual blocking work with the producing host's existing task owner.
     fn spawn_blocking(
         &self,
         work: BlockingWork,
-    ) -> io::Result<AdmittedFuture<'static, io::Result<()>>>;
+    ) -> StdResult<AdmittedFuture<'static, StdResult<()>>>;
     /// Cancel the original observation when its pending native result is abandoned.
     fn cancel_output(&self);
 }
@@ -45,15 +52,15 @@ impl Output {
     }
 
     /// Missing request ownership never creates a replacement budget or ordinary route.
-    pub fn current() -> io::Result<Self> {
+    pub fn current() -> StdResult<Self> {
         RENDER_OUTPUT
             .try_with(Clone::clone)
-            .map_err(|_| io::ErrorKind::NotConnected.into())
+            .map_err(|_| StdErrorKind::NotConnected.into())
     }
 
     /// Admit/fallibly allocate the actual concrete delegate and shared control.
     /// The trait view shares that same pinned allocation, without an erased Box.
-    pub fn new<T: OutputOwner>(owner: T) -> io::Result<Self> {
+    pub fn new<T: OutputOwner>(owner: T) -> StdResult<Self> {
         let budget = owner.allocation_budget().clone();
         let concrete = Shared::try_new(&budget, move || owner)?;
         Ok(Self {
@@ -77,7 +84,7 @@ pub struct Buffer {
 
 impl Buffer {
     /// Match the canonical JSON writer's small initial backing before serialization.
-    pub fn new(owner: Output) -> io::Result<Self> {
+    pub fn new(owner: Output) -> StdResult<Self> {
         owner.check_output()?;
         let credit = ByteLease::new(owner.allocation_budget().clone());
         let mut value = Self {
@@ -94,13 +101,13 @@ impl Buffer {
         &self.owner
     }
 
-    fn reserve(&mut self, additional: usize) -> io::Result<()> {
+    fn reserve(&mut self, additional: usize) -> StdResult<()> {
         self.owner.check_output()?;
         let needed = self
             .bytes
             .len()
             .checked_add(additional)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         if needed <= self.bytes.capacity() {
             return Ok(());
         }
@@ -108,19 +115,19 @@ impl Buffer {
             self.bytes
                 .capacity()
                 .checked_mul(2)
-                .ok_or(io::ErrorKind::OutOfMemory)?,
+                .ok_or(StdErrorKind::OutOfMemory)?,
         );
         let credit = self
             .owner
             .allocation_budget()
             .reserve(capacity)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(capacity)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if bytes.capacity() != capacity {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         bytes.extend_from_slice(&self.bytes);
         drop(mem::replace(&mut self.bytes, bytes));
@@ -135,14 +142,14 @@ impl AsRef<[u8]> for Buffer {
     }
 }
 
-impl io::Write for Buffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.reserve(bytes.len())?;
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.owner.check_output()
     }
 }
@@ -152,8 +159,8 @@ impl Deref for Output {
         &*self.state
     }
 }
-impl fmt::Debug for Output {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for Output {
+    fn fmt(&self, out: &mut Formatter<'_>) -> FmtResult {
         out.debug_struct("Output").finish_non_exhaustive()
     }
 }
@@ -163,10 +170,13 @@ mod tests {
     use super::*;
     use std::{
         cell::Cell,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+        ptr,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc, Barrier,
         },
+        thread,
     };
 
     thread_local! { static RETIRED_STATE: Cell<usize> = const { Cell::new(0) }; }
@@ -184,17 +194,17 @@ mod tests {
         fn spawn_blocking(
             &self,
             _work: BlockingWork,
-        ) -> io::Result<AdmittedFuture<'static, io::Result<()>>> {
-            Err(io::ErrorKind::Unsupported.into())
+        ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+            Err(StdErrorKind::Unsupported.into())
         }
         fn cancel_output(&self) {
             // Metadata-only fixtures never start an invocation or native task.
         }
 
-        fn check_output(&self) -> io::Result<()> {
+        fn check_output(&self) -> StdResult<()> {
             Ok(())
         }
-        fn poll_output(&self, _: &mut Context<'_>) -> io::Result<()> {
+        fn poll_output(&self, _: &mut Context<'_>) -> StdResult<()> {
             Ok(())
         }
         fn allocation_budget(&self) -> &ByteBudget {
@@ -203,7 +213,7 @@ mod tests {
     }
     impl Drop for Delegate {
         fn drop(&mut self) {
-            observe_state(std::ptr::from_ref(self) as usize);
+            observe_state(ptr::from_ref(self) as usize);
             self.live_credit_at_drop
                 .store(self.budget.used_bytes(), Ordering::Release);
             self.drops.fetch_add(1, Ordering::AcqRel);
@@ -212,7 +222,7 @@ mod tests {
 
     #[test]
     fn output_metadata_refuses_before_shared_storage_and_keeps_credit_through_delegate_retirement(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -222,9 +232,9 @@ mod tests {
         let live = Arc::new(AtomicUsize::new(0));
         let occupied = budget
             .reserve(budget.limit() - budget.used_bytes())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         assert!(
-            matches!(Output::new(Delegate { budget: budget.clone(), drops: Arc::clone(&drops), live_credit_at_drop: Arc::clone(&live) }), Err(error) if error.kind() == io::ErrorKind::OutOfMemory)
+            matches!(Output::new(Delegate { budget: budget.clone(), drops: Arc::clone(&drops), live_credit_at_drop: Arc::clone(&live) }), Err(error) if error.kind() == StdErrorKind::OutOfMemory)
         );
         assert_eq!(drops.load(Ordering::Acquire), 1);
         drop(occupied);
@@ -234,8 +244,7 @@ mod tests {
             live_credit_at_drop: Arc::clone(&live),
         })?;
         let retained = budget.used_bytes();
-        let shared_address =
-            std::ptr::from_ref::<dyn OutputOwner>(&*output.state) as *const () as usize;
+        let shared_address = ptr::from_ref::<dyn OutputOwner>(&*output.state) as *const () as usize;
         let alias = output.clone();
         assert!(output.ptr_eq(&alias));
         drop(output);
@@ -257,7 +266,7 @@ mod tests {
 
     #[test]
     fn concurrent_output_clones_retire_the_delegate_once_and_recover_original_credit(
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -271,7 +280,7 @@ mod tests {
             live_credit_at_drop: Arc::clone(&live),
         })?;
         let barrier = Arc::new(Barrier::new(9));
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for _ in 0..8 {
                 let alias = output.clone();
                 let barrier = Arc::clone(&barrier);

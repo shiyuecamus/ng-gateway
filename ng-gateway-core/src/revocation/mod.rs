@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use futures::FutureExt;
-use ng_gateway_domain::domain::revocation::RevocationLimits;
+use ng_gateway_domain::{domain::revocation::RevocationLimits, error::storage::WriterError};
 use ng_gateway_repository::revocation::{Error as RepositoryError, RevocationStore};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -10,16 +10,19 @@ use ng_gateway_sdk::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    mem,
     panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, RwLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
+    runtime::Handle,
     sync::{oneshot, Mutex, Semaphore},
     task::JoinSet,
+    time,
 };
 
 /// One host object is injected into all native drivers and survives their replacement.
@@ -43,7 +46,7 @@ struct State {
     /// Durable floor on the original installed application pool.
     store: RevocationStore,
     /// All database work is driven on the host runtime.
-    runtime: tokio::runtime::Handle,
+    runtime: Handle,
     /// Startup-validated logical count and memory bounds.
     limits: RevocationLimits,
     /// Cache contains only committed complete issuer/scope records.
@@ -65,7 +68,7 @@ impl Revocations {
     pub(crate) async fn new(
         store: RevocationStore,
         limits: RevocationLimits,
-        runtime: tokio::runtime::Handle,
+        runtime: Handle,
     ) -> DriverResult<Arc<Self>> {
         limits
             .validate()
@@ -203,7 +206,7 @@ impl Authority for Revocations {
             .map_err(|_| exhausted())?;
         let charge = generations
             .capacity()
-            .checked_mul(std::mem::size_of::<CrlGeneration>())
+            .checked_mul(mem::size_of::<CrlGeneration>())
             .and_then(|size| size.checked_add(256))
             .ok_or_else(exhausted)?;
         let bytes = Arc::clone(&self.state.bytes)
@@ -252,13 +255,13 @@ impl Authority for Revocations {
         // host timer under its own reactor without retaining an enter guard across await.
         let deadline = {
             let _entered = self.state.runtime.enter();
-            tokio::time::sleep_until(context.deadline.into())
+            time::sleep_until(context.deadline.into())
         };
         tokio::pin!(deadline);
         tokio::select! {
             biased;
             _=context.cancel.cancelled()=>Err(DriverError::ServiceUnavailable),
-            _=&mut deadline=>Err(DriverError::Timeout(std::time::Duration::ZERO)),
+            _=&mut deadline=>Err(DriverError::Timeout(Duration::ZERO)),
             result=response=>result.map_err(|_| DriverError::ServiceUnavailable)?,
         }
     }
@@ -270,7 +273,7 @@ impl State {
         let _writer = tokio::select! {
             biased;
             _=context.cancel.cancelled()=>return Err(DriverError::ServiceUnavailable),
-            _=tokio::time::sleep_until(context.deadline.into())=>return Err(DriverError::Timeout(std::time::Duration::ZERO)),
+            _=time::sleep_until(context.deadline.into())=>return Err(DriverError::Timeout(Duration::ZERO)),
             lock=self.writer.lock()=>lock,
         };
         authority(context)?;
@@ -287,14 +290,17 @@ impl State {
             }
             floor.updating = true;
         }
-        let result = self.store.admit(&generations, self.limits.max_scopes).await;
+        let result = self
+            .store
+            .admit(generations, self.limits.max_scopes, context.clone())
+            .await;
         let mut floor = self
             .floor
             .write()
             .map_err(|_| DriverError::ServiceUnavailable)?;
         floor.updating = false;
         match result {
-            Ok(()) => {
+            Ok(generations) => {
                 for item in generations {
                     floor.generations.insert(item.scope, item);
                 }
@@ -303,11 +309,29 @@ impl State {
             Err(cause) => {
                 if matches!(
                     cause,
-                    RepositoryError::Storage(_) | RepositoryError::Corrupt
+                    RepositoryError::Storage(_)
+                        | RepositoryError::Writer(
+                            WriterError::Unavailable
+                                | WriterError::CommitUnknown { .. }
+                                | WriterError::RollbackUnconfirmed { .. }
+                        )
+                        | RepositoryError::Corrupt
                 ) {
                     floor.fault = true;
                 }
-                Err(DriverError::ConfigurationError(cause.to_string()))
+                match cause {
+                    RepositoryError::Writer(WriterError::Capacity | WriterError::TooLarge) => {
+                        Err(DriverError::DataAdmission)
+                    }
+                    RepositoryError::Writer(WriterError::Expired) => {
+                        Err(DriverError::Timeout(Duration::ZERO))
+                    }
+                    RepositoryError::Cancelled
+                    | RepositoryError::Writer(WriterError::Unavailable) => {
+                        Err(DriverError::ServiceUnavailable)
+                    }
+                    cause => Err(DriverError::ConfigurationError(cause.to_string())),
+                }
             }
         }
     }
@@ -319,7 +343,7 @@ fn authority(context: &Context) -> DriverResult<()> {
         return Err(DriverError::ServiceUnavailable);
     }
     if Instant::now() >= context.deadline {
-        return Err(DriverError::Timeout(std::time::Duration::ZERO));
+        return Err(DriverError::Timeout(Duration::ZERO));
     }
     Ok(())
 }

@@ -5,14 +5,15 @@ use nix::{
     dir::Dir,
     errno::Errno,
     fcntl::{openat, renameat, AtFlags, OFlag},
+    libc::dev_t,
     sys::stat::{fstatat, mkdirat, Mode},
     unistd::{geteuid, linkat, unlinkat, UnlinkatFlags},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, Metadata, TryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
@@ -196,10 +197,7 @@ pub(super) struct Store {
     authority: AuthorityState,
     owner: Option<(File, FileId)>,
     max_payload: usize,
-    #[cfg(test)]
-    pub(super) fault: Option<Step>,
-    #[cfg(test)]
-    pub(super) crash: Option<Step>,
+    pub(super) checkpoint: Option<Box<dyn Fn(Step) -> Result<()> + Send + Sync>>,
 }
 
 /// Each irreversible boundary can be independently failed or process-crashed in tests.
@@ -239,11 +237,10 @@ impl Store {
         {
             return Err(Error::Invalid("store input bounds"));
         }
-        let full = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
+        if !path.is_absolute() {
+            return Err(Error::Invalid("unresolved TLS store path"));
+        }
+        let full = path;
         let name = full
             .file_name()
             .ok_or(Error::Invalid("store final component"))?
@@ -261,7 +258,7 @@ impl Store {
             }
         }
         let root = Self::directory(&parent, &name, true, context)?;
-        Self::private_directory(&root, &full)?;
+        Self::private_directory(&root, full)?;
         let root_id = FileId::from(&root.metadata()?);
         Self::namespace(&root)?;
         let lock = Self::open_file(&root, "store.lock", OFlag::O_RDWR | OFlag::O_CREAT, 1)?;
@@ -275,17 +272,14 @@ impl Store {
             parent,
             root,
             name,
-            path: full,
+            path: full.to_path_buf(),
             root_id,
             lock,
             lock_id,
             authority: AuthorityState::Opening,
             owner: None,
             max_payload,
-            #[cfg(test)]
-            fault: None,
-            #[cfg(test)]
-            crash: None,
+            checkpoint: None,
         };
         store.verify(context)?;
         store.owner(context)?;
@@ -299,12 +293,7 @@ impl Store {
         Ok(store)
     }
 
-    fn directory(
-        parent: &File,
-        name: &std::ffi::OsStr,
-        create: bool,
-        context: &Context,
-    ) -> Result<File> {
+    fn directory(parent: &File, name: &OsStr, create: bool, context: &Context) -> Result<File> {
         let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
         match openat(parent, name, flags, Mode::empty()) {
             Ok(fd) => Ok(File::from(fd)),
@@ -316,7 +305,7 @@ impl Store {
                     Err(e) => return Err(Error::Io(e.into())),
                 }
                 Ok(File::from(
-                    openat(parent, name, flags, Mode::empty()).map_err(io::Error::from)?,
+                    openat(parent, name, flags, Mode::empty()).map_err(IoError::from)?,
                 ))
             }
             Err(error) => Err(Error::Io(error.into())),
@@ -330,7 +319,7 @@ impl Store {
                 flags | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
                 Mode::from_bits_truncate(0o600),
             )
-            .map_err(io::Error::from)?,
+            .map_err(IoError::from)?,
         );
         let m = file.metadata()?;
         if !m.is_file()
@@ -376,7 +365,7 @@ impl Store {
         Ok(())
     }
     fn at_id(&self, name: &str) -> Result<FileId> {
-        let m = fstatat(&self.root, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        let m = fstatat(&self.root, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(IoError::from)?;
         Ok(FileId {
             device: stat_device(m.st_dev),
             inode: m.st_ino,
@@ -389,7 +378,7 @@ impl Store {
             self.name.as_os_str(),
             AtFlags::AT_SYMLINK_NOFOLLOW,
         )
-        .map_err(io::Error::from)?;
+        .map_err(IoError::from)?;
         if (FileId {
             device: stat_device(m.st_dev),
             inode: m.st_ino,
@@ -445,10 +434,10 @@ impl Store {
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
-        .map_err(io::Error::from)?;
+        .map_err(IoError::from)?;
         let mut count = 0;
         for entry in dir.iter() {
-            let entry = entry.map_err(io::Error::from)?;
+            let entry = entry.map_err(IoError::from)?;
             let name = entry.file_name().to_bytes();
             if name == b"." || name == b".." {
                 continue;
@@ -490,12 +479,12 @@ impl Store {
                         return Err(Error::Invalid("ownership marker hard link"));
                     }
                     unlinkat(&self.root, "owner.pending", UnlinkatFlags::NoRemoveDir)
-                        .map_err(io::Error::from)?;
+                        .map_err(IoError::from)?;
                     self.root.sync_all()?;
                 }
                 Ok(())
             }
-            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Err(Error::Io(error)) if error.kind() == StdErrorKind::NotFound => {
                 for purpose in [Purpose::Authority, Purpose::Identity] {
                     if self.present(purpose.names().0)? || self.present(purpose.names().1)? {
                         return Err(Error::Invalid("unowned material directory"));
@@ -509,7 +498,7 @@ impl Store {
                     1,
                 ) {
                     Ok(file) => file,
-                    Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(Error::Io(error)) if error.kind() == StdErrorKind::AlreadyExists => {
                         let mut file =
                             Self::open_file(&self.root, "owner.pending", OFlag::O_RDWR, 1)?;
                         let mut b = [0; 64];
@@ -533,9 +522,9 @@ impl Store {
                     "OWNER",
                     AtFlags::empty(),
                 )
-                .map_err(io::Error::from)?;
+                .map_err(IoError::from)?;
                 unlinkat(&self.root, "owner.pending", UnlinkatFlags::NoRemoveDir)
-                    .map_err(io::Error::from)?;
+                    .map_err(IoError::from)?;
                 self.root.sync_all()?;
                 Ok(())
             }
@@ -558,8 +547,7 @@ impl Store {
                         "unselected authority staging conflicts with committed identity",
                     ));
                 }
-                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir)
-                    .map_err(io::Error::from)?;
+                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir).map_err(IoError::from)?;
                 self.root.sync_all()?;
                 continue;
             }
@@ -592,8 +580,7 @@ impl Store {
                 // Only this owned, unpublished, incomplete draft is removed. A committed
                 // record is never rewritten or replaced by recovery.
                 self.verify(context)?;
-                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir)
-                    .map_err(io::Error::from)?;
+                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir).map_err(IoError::from)?;
                 self.root.sync_all()?;
             }
         }
@@ -686,7 +673,7 @@ impl Store {
                 Self::private_file(&file, &self.path.join(name), 1)?;
                 Ok(Some(file))
             }
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(Error::Io(e)) if e.kind() == StdErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -916,8 +903,7 @@ impl Store {
                     return Err(Error::Invalid("existing authority draft differs"));
                 }
             } else {
-                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir)
-                    .map_err(io::Error::from)?;
+                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir).map_err(IoError::from)?;
             }
         }
         let reusing = self.present(pending)?;
@@ -928,7 +914,7 @@ impl Store {
             1,
         ) {
             Ok(file) => file,
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(Error::Io(e)) if e.kind() == StdErrorKind::AlreadyExists => {
                 Self::open_file(&self.root, pending, OFlag::O_RDWR, 1)?
             }
             Err(e) => return Err(e),
@@ -954,17 +940,16 @@ impl Store {
         context.check()?;
         let publish = match stamp.purpose {
             Purpose::Authority => linkat(&self.root, pending, &self.root, target, AtFlags::empty())
-                .map_err(io::Error::from),
+                .map_err(IoError::from),
             Purpose::Identity => {
-                renameat(&self.root, pending, &self.root, target).map_err(io::Error::from)
+                renameat(&self.root, pending, &self.root, target).map_err(IoError::from)
             }
         };
         publish?;
         let finish = (|| -> Result<()> {
             self.step(Step::Published)?;
             if stamp.purpose == Purpose::Authority {
-                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir)
-                    .map_err(io::Error::from)?;
+                unlinkat(&self.root, pending, UnlinkatFlags::NoRemoveDir).map_err(IoError::from)?;
             }
             self.root.sync_all()?;
             self.step(Step::DirectorySynced)?;
@@ -978,27 +963,18 @@ impl Store {
         Ok(id)
     }
     fn step(&self, step: Step) -> Result<()> {
-        #[cfg(test)]
-        if self.crash == Some(step) {
-            std::process::exit(77);
-        }
-        #[cfg(test)]
-        if self.fault == Some(step) {
-            return Err(Error::Io(io::Error::other(
-                "injected private-store IO failure",
-            )));
-        }
-        let _ = step;
-        Ok(())
+        self.checkpoint
+            .as_ref()
+            .map_or(Ok(()), |observe| observe(step))
     }
 }
 
 #[cfg(target_os = "macos")]
-fn stat_device(value: nix::libc::dev_t) -> u64 {
+fn stat_device(value: dev_t) -> u64 {
     value as u64
 }
 #[cfg(not(target_os = "macos"))]
-fn stat_device(value: nix::libc::dev_t) -> u64 {
+fn stat_device(value: dev_t) -> u64 {
     value
 }
 
@@ -1014,11 +990,10 @@ pub(super) fn read_original<'a>(
     if path.as_os_str().len() > 4096 {
         return Err(Error::Invalid("original path bound"));
     }
-    let full = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
+    if !path.is_absolute() {
+        return Err(Error::Invalid("unresolved TLS material path"));
+    }
+    let full = path;
     let parent_path = full.parent().ok_or(Error::Invalid("original parent"))?;
     let name = full
         .file_name()
@@ -1042,14 +1017,14 @@ pub(super) fn read_original<'a>(
             OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
-        .map_err(io::Error::from)?,
+        .map_err(IoError::from)?,
     );
     let before = file.metadata()?;
     if !before.is_file() || before.nlink() != 1 || before.permissions().mode() & 0o022 != 0 {
         return Err(Error::Invalid("original regular file admission"));
     }
     if secret {
-        Store::private_file(&file, &full, 1)?;
+        Store::private_file(&file, full, 1)?;
     }
     let size = usize::try_from(before.len()).map_err(|_| Error::Invalid("original extent"))?;
     if size > maximum {
@@ -1070,7 +1045,7 @@ pub(super) fn read_original<'a>(
         }
         let after = file.metadata()?;
         let located =
-            fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+            fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(IoError::from)?;
         if offset != size
             || FileId::from(&before) != FileId::from(&after)
             || before.len() != after.len()
@@ -1084,7 +1059,7 @@ pub(super) fn read_original<'a>(
             return Err(Error::Invalid("original identity or bytes changed"));
         }
         if secret {
-            Store::private_file(&file, &full, 1)?;
+            Store::private_file(&file, full, 1)?;
         }
         context.check()
     })();
@@ -1098,12 +1073,17 @@ pub(super) fn read_original<'a>(
 #[cfg(test)]
 mod retirement_tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        error::Error as StdError,
+        fs,
+        result::Result as GenericResult,
+        time::{Duration, Instant},
+    };
     use tokio_util::sync::CancellationToken;
 
     #[test]
     fn retirement_unlocks_before_inherited_file_aliases_close(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    ) -> GenericResult<(), Box<dyn StdError>> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().canonicalize()?.join("pki");
         let ctx = Context {
@@ -1113,17 +1093,17 @@ mod retirement_tests {
         };
         let mut owner = Store::open(&path, 4096, &ctx)?;
         owner.publish(Stamp::authority(), b"original-authority", &ctx)?;
-        let original = std::fs::read(path.join("authority.record"))?;
+        let original = fs::read(path.join("authority.record"))?;
         let inherited = owner.lock.try_clone()?;
         assert!(matches!(Store::open(&path, 4096, &ctx), Err(Error::Busy)));
         owner.retire()?;
         let reopened = Store::open(&path, 4096, &ctx)?;
-        assert_eq!(std::fs::read(path.join("authority.record"))?, original);
+        assert_eq!(fs::read(path.join("authority.record"))?, original);
         let second_alias = reopened.lock.try_clone()?;
         assert!(matches!(Store::open(&path, 4096, &ctx), Err(Error::Busy)));
         drop(reopened);
         let _final_owner = Store::open(&path, 4096, &ctx)?;
-        assert_eq!(std::fs::read(path.join("authority.record"))?, original);
+        assert_eq!(fs::read(path.join("authority.record"))?, original);
         drop(second_alias);
         drop(inherited);
         Ok(())

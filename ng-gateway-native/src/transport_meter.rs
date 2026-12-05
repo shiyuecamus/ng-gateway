@@ -11,7 +11,7 @@ use ng_gateway_sdk::{
 };
 use std::{
     ffi::c_void,
-    io,
+    io::Result as StdResult,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
 };
@@ -23,7 +23,7 @@ pub struct TransportMeterProvider {
 
 impl TransportMeterProvider {
     /// Admit the actual callback context from the original channel domain.
-    pub fn new(original: &ByteBudget, meter: Arc<dyn SouthwardTransportMeter>) -> io::Result<Self> {
+    pub fn new(original: &ByteBudget, meter: Arc<dyn SouthwardTransportMeter>) -> StdResult<Self> {
         let context = Endpoint::new(original, || meter)?;
         Ok(Self { context })
     }

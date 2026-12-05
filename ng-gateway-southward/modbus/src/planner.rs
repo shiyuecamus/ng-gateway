@@ -1,5 +1,6 @@
 //! Pure original address/PDU planning; no gateway values, points, I/O or clock.
 
+use std::mem;
 /// Native read service and its original address space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Function {
@@ -235,13 +236,13 @@ impl Plan {
             }
         }
         plan.retained_bytes = bytes
-            .checked_add(plan.batches.capacity() * std::mem::size_of::<Batch>())
+            .checked_add(plan.batches.capacity() * mem::size_of::<Batch>())
             .and_then(|size| {
                 size.checked_add(
                     inputs.len()
-                        * (std::mem::size_of::<Vec<u16>>()
-                            + std::mem::size_of::<Input>()
-                            + std::mem::size_of::<usize>()),
+                        * (mem::size_of::<Vec<u16>>()
+                            + mem::size_of::<Input>()
+                            + mem::size_of::<usize>()),
                 )
             })
             .ok_or(Error::Capacity(
@@ -250,7 +251,7 @@ impl Plan {
         for batch in &plan.batches {
             plan.retained_bytes = plan
                 .retained_bytes
-                .checked_add(batch.slices.capacity() * std::mem::size_of::<Slice>())
+                .checked_add(batch.slices.capacity() * mem::size_of::<Slice>())
                 .ok_or(Error::Capacity("native slice reservation overflow"))?;
         }
         Ok(plan)

@@ -11,12 +11,11 @@ use crate::{
 use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
 use bytes::Bytes;
 use fixture::{arrival, receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult};
-use ng_gateway_contracts::management::device::{DevicePageRequest, DevicePageView};
+use ng_gateway_contracts::management::device::{
+    DeviceDetailView, DeviceListView, DevicePageRequest, DevicePageView,
+};
 use ng_gateway_domain::{
-    domain::{
-        common::{SortOrder, SortParams},
-        device::DeviceInfo,
-    },
+    domain::common::{SortOrder, SortParams},
     enums::common::{EntityType, Status},
     ports::topology::{DeviceRead, DeviceRows, TopologyReadError},
     web::input::{InputParts, RequestInput},
@@ -34,22 +33,24 @@ use sea_orm::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use sqlx::sqlite::SqliteResultLimitError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     mem::{discriminant, size_of},
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
         Arc,
     },
     time::Duration,
 };
-use tokio::sync::oneshot;
+use test::TestRequest;
+use tokio::{sync::oneshot, time};
 
 type Reply<T> = RequestInput<WebResult<WebResponse<T>>>;
 
 /// Original six fields delegated to the pinned derive, not a receiver mirror.
 #[derive(Debug, Serialize, FromQueryResult)]
-#[serde(rename_all = "camelCase")]
 struct OriginalDeviceInfo {
     id: i32,
     channel_id: i32,
@@ -102,7 +103,7 @@ async fn clear_targets_keep_parent_scope_order_and_request_credit() -> TestResul
             .await?;
     }
     sqlx::query("INSERT INTO point(id,device_id,name,key,driver_config) VALUES (11,7,'outside','x','{}'),(9,3,'last','y','{}'),(4,3,'first','z','{}')")
-        .execute(fixture.db.get_sqlite_connection_pool())
+        .execute(fixture.seed_db.get_sqlite_connection_pool())
         .await?;
     let reader = fixture.reader();
     let input = receiving(&owner)?;
@@ -181,7 +182,7 @@ async fn by_channel(
     channel: i32,
     sort: SortParams,
     owner: &Shared<Owner>,
-) -> WebResult<Reply<Vec<DeviceInfo>>> {
+) -> WebResult<Reply<DeviceListView>> {
     let input = receiving(owner).map_err(input_error)?;
     receive(
         fixture,
@@ -192,7 +193,11 @@ async fn by_channel(
     .await
 }
 
-async fn detail(fixture: &Fixture, id: i32, owner: &Shared<Owner>) -> WebResult<Reply<DeviceInfo>> {
+async fn detail(
+    fixture: &Fixture,
+    id: i32,
+    owner: &Shared<Owner>,
+) -> WebResult<Reply<DeviceDetailView>> {
     let input = receiving(owner).map_err(input_error)?;
     receive(
         fixture,
@@ -208,48 +213,48 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("response data missing").into()),
-        Err(error) => Err(io::Error::other(format!("unexpected receiving error: {error}")).into()),
+            .ok_or_else(|| IoError::other("response data missing").into()),
+        Err(error) => Err(IoError::other(format!("unexpected receiving error: {error}")).into()),
     }
 }
 
 fn inner_error<T>(reply: &Reply<T>) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid device projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid device projection was accepted").into()),
     }
 }
 
 fn outer_error<T>(value: WebResult<T>) -> TestResult<WebError> {
     match value {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid request succeeded").into()),
+        Ok(_) => Err(IoError::other("invalid request succeeded").into()),
     }
 }
 
 fn accepted<T>(input: RequestInput<WebResult<T>>) -> TestResult<RequestInput<T>> {
     match input.transpose() {
         Ok(value) => Ok(value),
-        Err(error) => Err(io::Error::other(format!("receiving fixture failed: {}", *error)).into()),
+        Err(error) => Err(IoError::other(format!("receiving fixture failed: {}", *error)).into()),
     }
 }
 
 fn render<T: Serialize>(reply: Reply<T>, path: &str) -> TestResult<Bytes> {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().uri(path).to_http_request());
+        .respond_to(&TestRequest::get().uri(path).to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("device body is not owned Bytes").into())
+        .map_err(|_| IoError::other("device body is not owned Bytes").into())
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -276,13 +281,13 @@ async fn six_fields_optional_json_and_original_deferred_null_errors_are_preserve
             .len(),
         6
     );
-    assert_eq!(wire["data"]["driverConfig"]["x"], 2);
+    assert_eq!(wire["data"]["driver_config"]["x"], 2);
     assert_eq!(
-        wire["data"]["driverConfig"]["unsigned"].as_u64(),
+        wire["data"]["driver_config"]["unsigned"].as_u64(),
         Some(u64::MAX)
     );
     assert_eq!(
-        wire["data"]["driverConfig"]["wide"].as_u64(),
+        wire["data"]["driver_config"]["wide"].as_u64(),
         Some(9_007_199_254_740_993)
     );
 
@@ -313,7 +318,7 @@ async fn six_fields_optional_json_and_original_deferred_null_errors_are_preserve
             WebError::StorageError(error) => {
                 database_cause(error).ok_or("projection lost its native database cause")?
             }
-            other => return Err(io::Error::other(format!("wrong error category: {other}")).into()),
+            other => return Err(IoError::other(format!("wrong error category: {other}")).into()),
         };
         assert_eq!(discriminant(actual), discriminant(&expected));
         assert_eq!(actual.to_string(), expected.to_string());
@@ -463,14 +468,14 @@ async fn sort_whitelist_defaults_ties_and_filters_keep_the_original_sql() -> Tes
         ),
         (sort(None, Some(SortOrder::Desc)), vec![10, 50, 30]),
         (
-            sort(Some("deviceName"), Some(SortOrder::Desc)),
+            sort(Some("device_name"), Some(SortOrder::Desc)),
             vec![30, 50, 10],
         ),
         (sort(Some("id"), Some(SortOrder::Desc)), vec![50, 30, 10]),
     ] {
         let reply = by_channel(&fixture, 1, ordering, &owner).await?;
         assert_eq!(
-            data(&reply)?.iter().map(|row| row.id).collect::<Vec<_>>(),
+            data(&reply)?.0.iter().map(|row| row.id).collect::<Vec<_>>(),
             ids
         );
         drop(reply);
@@ -502,7 +507,7 @@ async fn paging_bounds_empty_windows_and_missing_channel_and_device_remain_disti
         drop(reply);
     }
     let reply = by_channel(&fixture, 999, SortParams::default(), &owner).await?;
-    assert!(data(&reply)?.is_empty());
+    assert!(data(&reply)?.0.is_empty());
     drop(reply);
     let missing = outer_error(detail(&fixture, 999, &owner).await)?;
     assert!(matches!(missing,WebError::NotFound(ref value) if value=="DEVICE"));
@@ -565,7 +570,7 @@ async fn native_row_and_receiving_quota_recover_in_the_same_domain_and_wire_alia
             .ok_or("native row quota was bypassed")?;
         drop(retention);
         assert!(matches!(&refused, TopologyReadError::Storage(error)
-                if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+                if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
         drop(refused);
         drop(row_pressure);
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -632,8 +637,8 @@ async fn native_row_and_receiving_quota_recover_in_the_same_domain_and_wire_alia
         let observed: Value = serde_json::from_slice(&wire)?;
         let config = match shape {
             0 => &observed["data"]["records"][0]["driver_config"],
-            1 => &observed["data"][0]["driverConfig"],
-            _ => &observed["data"]["driverConfig"],
+            1 => &observed["data"][0]["driver_config"],
+            _ => &observed["data"]["driver_config"],
         };
         assert_eq!(config["payload"].as_str(), Some(payload.as_str()));
         drop(observed);
@@ -699,7 +704,7 @@ async fn by_channel_preserves_sql_identity_order() -> TestResult {
 }
 
 /// Release the real blocking thread even when an assertion unwinds the test.
-struct Release(Option<std::sync::mpsc::Sender<()>>);
+struct Release(Option<Sender<()>>);
 impl Release {
     fn finish(mut self) -> TestResult {
         self.0
@@ -752,7 +757,7 @@ async fn actual_second_worker_retains_received_devices_after_waiter_loss_and_sto
     let finished = Arc::clone(&completed);
     let original = budget.clone();
     let (entered, entering) = oneshot::channel();
-    let (release, releasing) = std::sync::mpsc::channel();
+    let (release, releasing) = mpsc::channel();
     let release = Release(Some(release));
     let waiter = tokio::spawn(async move {
         arrival
@@ -783,7 +788,7 @@ async fn actual_second_worker_retains_received_devices_after_waiter_loss_and_sto
             })
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), entering).await??;
+    time::timeout(Duration::from_secs(2), entering).await??;
     waiter.abort();
     assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
     assert!(!completed.load(Ordering::Acquire));
@@ -794,7 +799,7 @@ async fn actual_second_worker_retains_received_devices_after_waiter_loss_and_sto
     assert!(!completed.load(Ordering::Acquire));
     drop(stopped); // Cancelling the stop waiter must not abandon the native join.
     release.finish()?;
-    tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+    time::timeout(Duration::from_secs(2), owner.stop()).await??;
     assert!(owner.is_retired());
     assert!(completed.load(Ordering::Acquire));
     drop(owner);

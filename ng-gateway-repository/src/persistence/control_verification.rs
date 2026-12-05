@@ -1,5 +1,6 @@
 //! SQLite representation of engineering authority verification.
 
+use control::ControlVerificationState as ControlControlVerificationState;
 use ng_gateway_domain::domain::control;
 use sea_orm::{sea_query::StringLen, DeriveActiveEnum, EnumIter};
 
@@ -13,7 +14,7 @@ pub(crate) enum ControlVerificationState {
     Verified,
 }
 
-impl From<ControlVerificationState> for control::ControlVerificationState {
+impl From<ControlVerificationState> for ControlControlVerificationState {
     fn from(state: ControlVerificationState) -> Self {
         match state {
             ControlVerificationState::Unverified => Self::Unverified,

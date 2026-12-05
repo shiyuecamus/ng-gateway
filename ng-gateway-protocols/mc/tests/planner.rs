@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use ng_proto_mc::{
     device::Addressing,
+    error::Error as ErrorError,
     frame::{Format, Status},
     planner::{
         Limits, ReadFrame, ReadPlan, ReadReply, ReadSpec, ReadStatus, WriteFrame, WritePlan,
@@ -254,7 +255,7 @@ fn random_device_plans_obey_target_counts_weighted_points_and_original_positions
                 value: Bytes::from_static(&[1, 2, 3, 4]),
             })
         })
-        .collect::<Result<Vec<_>, ng_proto_mc::error::Error>>()?;
+        .collect::<Result<Vec<_>, ErrorError>>()?;
     let plan = WritePlan::new(limits(), &specs)?;
     assert_eq!(plan.frames().len(), 2);
     for frame in plan.frames() {
@@ -270,7 +271,7 @@ fn random_device_plans_obey_target_counts_weighted_points_and_original_positions
                 value: Bytes::from_static(&[1]),
             })
         })
-        .collect::<Result<Vec<_>, ng_proto_mc::error::Error>>()?;
+        .collect::<Result<Vec<_>, ErrorError>>()?;
     let plan = WritePlan::new(limits(), &specs)?;
     assert_eq!(plan.frames().len(), 2);
     Ok(())
@@ -386,7 +387,7 @@ fn invalid_original_legacy_spans_remain_errors_before_merge_selection() -> TestR
     };
     assert!(matches!(
         ReadPlan::new(config, &[spec("D4294967295", 4)?]),
-        Err(ng_proto_mc::error::Error::Field {
+        Err(ErrorError::Field {
             field: "complete device span",
             ..
         })

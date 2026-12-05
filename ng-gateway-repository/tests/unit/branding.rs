@@ -1,6 +1,7 @@
 //! Real SQLite branding behavior with pre-admitted owned mutation parameters.
 
 use super::{SqliteBranding, BRANDING_SINGLETON_ID};
+use crate::writer::SqliteWriter;
 use ng_gateway_domain::{
     error::storage::StorageError,
     ports::branding::{BrandingAssetKind, BrandingReader, BrandingWriter},
@@ -11,10 +12,16 @@ use ng_gateway_runtime::{
 };
 use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
 use sea_orm::{
-    prelude::DateTimeUtc, ConnAcquireErr, ConnectOptions, ConnectionTrait, Database,
-    DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, RuntimeErr, Statement,
+    prelude::DateTimeUtc,
+    sqlx::{sqlite::SqliteResultLimitError, Error as SqlxError},
+    ConnAcquireErr, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
+    DbErr, FromQueryResult, RuntimeErr, Statement,
 };
-use std::{error::Error, io, time::Duration};
+use std::{
+    error::Error,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    time::Duration,
+};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -46,15 +53,15 @@ impl BrandingSnapshot {
     }
 }
 
-fn admitted_title(original: &ByteBudget, text: &str) -> io::Result<(String, Shared<DataLease>)> {
+fn admitted_title(original: &ByteBudget, text: &str) -> StdResult<(String, Shared<DataLease>)> {
     let credit = original
         .reserve(text.len())
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
     let owner = Shared::try_new(original, || DataLease::from(credit))?;
     let mut title = String::new();
     title
         .try_reserve_exact(text.len())
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
     assert_eq!(title.capacity(), text.len());
     title.push_str(text);
     Ok((title, owner))
@@ -64,25 +71,31 @@ fn admitted_asset(
     original: &ByteBudget,
     mime: &str,
     source: &[u8],
-) -> io::Result<(String, Vec<u8>, Shared<DataLease>)> {
+) -> StdResult<(String, Vec<u8>, Shared<DataLease>)> {
     let bytes = mime
         .len()
         .checked_add(source.len())
-        .ok_or(io::ErrorKind::OutOfMemory)?;
-    let credit = original.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
+    let credit = original.reserve(bytes).ok_or(StdErrorKind::OutOfMemory)?;
     let owner = Shared::try_new(original, || DataLease::from(credit))?;
     let mut owned_mime = String::new();
     owned_mime
         .try_reserve_exact(mime.len())
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
     assert_eq!(owned_mime.capacity(), mime.len());
     owned_mime.push_str(mime);
     let mut data = Vec::new();
     data.try_reserve_exact(source.len())
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
     assert_eq!(data.capacity(), source.len());
     data.extend_from_slice(source);
     Ok((owned_mime, data, owner))
+}
+
+fn branding(db: DatabaseConnection) -> Result<SqliteBranding, Box<dyn Error>> {
+    let infrastructure = ByteBudget::try_new(2 * 1024 * 1024)?;
+    let writer = SqliteWriter::start(db.clone(), db.clone(), Default::default(), &infrastructure)?;
+    Ok(SqliteBranding::new(db, writer))
 }
 
 async fn database(
@@ -109,7 +122,7 @@ async fn metadata_and_selected_asset_do_not_materialize_unrelated_blobs() -> Tes
     InstalledSqlite::initialize_at(&path).await?;
     let url = format!("sqlite:{}", path.display());
     let db = database(&url, None).await?;
-    let writer = SqliteBranding::new(db.clone());
+    let writer = branding(db.clone())?;
     let (title, owner) = admitted_title(&original, "bounded metadata")?;
     writer.update_title(title, &owner).await?;
     drop(owner);
@@ -122,7 +135,7 @@ async fn metadata_and_selected_asset_do_not_materialize_unrelated_blobs() -> Tes
     db.close().await?;
 
     let db = database(&url, Some(2048)).await?;
-    let writer = SqliteBranding::new(db.clone());
+    let writer = branding(db.clone())?;
     let mut metadata_received = false;
     writer
         .metadata(&mut |view| {
@@ -145,9 +158,9 @@ async fn metadata_and_selected_asset_do_not_materialize_unrelated_blobs() -> Tes
         .expect_err("full model must exceed the real result cap");
     assert!(
         matches!(full, DbErr::Query(RuntimeErr::SqlxError(ref error))
-        if matches!(error.as_ref(), sea_orm::sqlx::Error::Decode(source)
-            if matches!(source.downcast_ref::<sea_orm::sqlx::sqlite::SqliteResultLimitError>(),
-                Some(sea_orm::sqlx::sqlite::SqliteResultLimitError::Bytes { limit: 2048 }))))
+        if matches!(error.as_ref(), SqlxError::Decode(source)
+            if matches!(source.downcast_ref::<SqliteResultLimitError>(),
+                Some(SqliteResultLimitError::Bytes { limit: 2048 }))))
     );
     let mut favicon_received = false;
     let favicon = writer
@@ -157,9 +170,9 @@ async fn metadata_and_selected_asset_do_not_materialize_unrelated_blobs() -> Tes
     assert!(!favicon_received);
     assert!(
         matches!(database_cause(&favicon), Some(DbErr::Query(RuntimeErr::SqlxError(error)))
-        if matches!(error.as_ref(), sea_orm::sqlx::Error::Decode(source)
-            if matches!(source.downcast_ref::<sea_orm::sqlx::sqlite::SqliteResultLimitError>(),
-                Some(sea_orm::sqlx::sqlite::SqliteResultLimitError::Bytes { limit: 2048 }))))
+        if matches!(error.as_ref(), SqlxError::Decode(source)
+            if matches!(source.downcast_ref::<SqliteResultLimitError>(),
+                Some(SqliteResultLimitError::Bytes { limit: 2048 }))))
     );
 
     // A mutation does not SELECT or RETURNING the existing oversized favicon.
@@ -192,7 +205,7 @@ async fn borrowed_asset_keeps_one_snapshot_across_replacement_and_pool_close() -
     InstalledSqlite::initialize_at(&path).await?;
     let url = format!("sqlite:{}", path.display());
     let db = database(&url, None).await?;
-    let writer = SqliteBranding::new(db.clone());
+    let writer = branding(db.clone())?;
     let (mime, bytes, owner) = admitted_asset(&original, "image/png", b"original")?;
     writer.update_logo(mime, bytes, &owner).await?;
     drop(owner);
@@ -232,7 +245,7 @@ async fn targeted_updates_preserve_other_columns_and_the_original_trigger_clock(
     InstalledSqlite::initialize_at(&path).await?;
     let url = format!("sqlite:{}", path.display());
     let db = database(&url, None).await?;
-    let writer = SqliteBranding::new(db.clone());
+    let writer = branding(db.clone())?;
     let initial = BrandingSnapshot::read(&db)
         .await?
         .ok_or("missing initial row")?;
@@ -312,7 +325,7 @@ async fn missing_singleton_keeps_missing_entity_errors_without_upsert() -> TestR
     InstalledSqlite::initialize_at(&path).await?;
     let url = format!("sqlite:{}", path.display());
     let db = database(&url, None).await?;
-    let writer = SqliteBranding::new(db.clone());
+    let writer = branding(db.clone())?;
     let removed = db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -360,7 +373,7 @@ async fn mutation_errors_preserve_execution_acquisition_and_disconnected_categor
     InstalledSqlite::initialize_at(&path).await?;
     let url = format!("sqlite:{}", path.display());
     let db = database(&url, None).await?;
-    let writer = SqliteBranding::new(db.clone());
+    let writer = branding(db.clone())?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "CREATE TRIGGER branding_test_rejection BEFORE UPDATE OF app_title ON branding BEGIN SELECT RAISE(ABORT,'branding fixture rejection'); END",
@@ -374,7 +387,7 @@ async fn mutation_errors_preserve_execution_acquisition_and_disconnected_categor
     assert!(matches!(
         database_cause(&rejected),
         Some(DbErr::Exec(RuntimeErr::SqlxError(error)))
-            if matches!(error.as_ref(), sea_orm::sqlx::Error::Database(source)
+            if matches!(error.as_ref(), SqlxError::Database(source)
                 if source.code().as_deref() == Some("1811")
                     && source.message() == "branding fixture rejection")
     ));
@@ -391,7 +404,7 @@ async fn mutation_errors_preserve_execution_acquisition_and_disconnected_categor
         Some(DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed))
     ));
 
-    let disconnected = SqliteBranding::new(DatabaseConnection::default());
+    let disconnected = branding(DatabaseConnection::default())?;
     let (title, owner) = admitted_title(&original, "disconnected")?;
     let unavailable = disconnected
         .update_title(title, &owner)

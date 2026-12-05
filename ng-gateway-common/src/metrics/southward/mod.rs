@@ -11,7 +11,7 @@
 pub mod devices;
 
 use self::devices::{DeviceMetrics, PreparedDeviceMetrics};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use dashmap::{mapref::entry::Entry, DashMap};
 use ng_gateway_domain::{
     core::metrics::{
@@ -268,12 +268,8 @@ impl SouthwardChannelMetricHandles {
             total_operations: total,
             successful_operations: successful,
             failed_operations: failed,
-            average_response_time: chrono::Duration::nanoseconds(
-                (avg_ns.min(i64::MAX as u64)) as i64,
-            ),
-            last_operation_time: chrono::Duration::nanoseconds(
-                (last_ns.min(i64::MAX as u64)) as i64,
-            ),
+            average_response_time: Duration::nanoseconds((avg_ns.min(i64::MAX as u64)) as i64),
+            last_operation_time: Duration::nanoseconds((last_ns.min(i64::MAX as u64)) as i64),
             bytes_sent: self.bytes_sent_total.get(),
             bytes_received: self.bytes_received_total.get(),
             reconnection_count: self.reconnect_total.get() as u32,
@@ -719,18 +715,6 @@ impl SouthwardMetricsHub {
         }
     }
 
-    /// Get a channel metrics snapshot for REST/WS.
-    pub(crate) fn snapshot_channel_metrics(
-        &self,
-        channel_id: i32,
-        driver: &str,
-    ) -> ChannelMetricsSnapshot {
-        self.channels
-            .get(&(channel_id, Arc::<str>::from(driver)))
-            .map(|h| h.snapshot_metrics())
-            .unwrap_or_default()
-    }
-
     /// Register a channel and return its pre-resolved metric handles.
     pub(crate) fn register_channel(
         &self,
@@ -1093,7 +1077,7 @@ mod device_metrics_admission_tests {
     use super::*;
     use crate::metrics::NGMetricsHub;
     use ng_gateway_runtime::admission::ByteBudget;
-    use std::error::Error;
+    use std::{error::Error, iter};
 
     /// Rejected unregistered identities must never increase resident metric cardinality.
     #[test]
@@ -1101,7 +1085,7 @@ mod device_metrics_admission_tests {
         let hub = NGMetricsHub::new()?;
         let metrics = hub.register_southward_channel_metrics(10071, Arc::from("metrics-c2"))?;
         assert!(metrics.snapshot_device_metrics(987654).is_none());
-        metrics.record_report_batch(std::iter::once(987654), false, 1234);
+        metrics.record_report_batch(iter::once(987654), false, 1234);
         assert!(
             metrics.snapshot_device_metrics(987654).is_none(),
             "an unconfigured failed report allocated a resident device metric entry"
@@ -1143,7 +1127,7 @@ mod device_metrics_admission_tests {
                 .expect("test budget admission")
         };
         assert!(matches!(
-            PreparedDeviceMetrics::new(std::iter::once(10), denied.clone()),
+            PreparedDeviceMetrics::new(iter::once(10), denied.clone()),
             Err(NGError::ResourceExhausted(_))
         ));
         assert_eq!(

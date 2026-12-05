@@ -3,6 +3,7 @@
 use super::topology::{ChannelInput, ChannelTopologyInput};
 use crate::error::NGResult;
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 /// A persisted desired revision whose applied history is retained.
 pub struct PendingRevision {
@@ -32,6 +33,8 @@ pub trait ChannelRestoration: Send + Sync {
 
 /// Runtime validation called at the original points inside the recovery writer.
 pub trait ReactivationRuntime: Send {
+    /// The original coordinator fence may revoke an unstarted activation write.
+    fn stop_signal(&self) -> CancellationToken;
     /// Validate the staged topology and retain the prepared activation.
     fn validate(&mut self, topology: ChannelTopologyInput) -> NGResult<()>;
 

@@ -1,26 +1,34 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use ng_gateway_domain::{
-    domain::native_artifact::{NativeImageError, NativeImageLimits, PluginKind},
+    domain::native_artifact::{
+        NativeImageError, NativeImageLimits, PluginKind, PluginRuntimeLimits,
+    },
     enums::common::SourceType,
+    lifecycle::installation::RuntimePaths,
 };
 use ng_gateway_native::plugin_identity::resident::{ExpectedImage, NativeImageRegistry};
 use ng_gateway_sdk::{
-    ffi::abi::{NgPluginApiV1, NgPluginEntryV1, NG_ABI_MAJOR, NG_PLUGIN_SOUTHWARD},
+    ffi::abi::{NG_PLUGIN_SOUTHWARD, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
 };
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
 use std::{
+    error::Error as StdError,
     fs,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::{
+    sync::oneshot,
+    task,
+    time::{self, Instant},
+};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn StdError>>;
 struct Callback(Arc<AtomicUsize>);
 impl Drop for Callback {
     fn drop(&mut self) {
@@ -28,7 +36,7 @@ impl Drop for Callback {
     }
 }
 struct NativeObject {
-    entry: NgPluginEntryV1,
+    log_level: unsafe extern "C" fn(u8) -> u32,
 }
 
 #[tokio::test]
@@ -36,6 +44,7 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
 ) -> TestResult {
     let valid = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        true,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -43,6 +52,7 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     )?;
     let rejected = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         "pre-boot",
         SDK_VERSION,
         Some(SDK_BUILD_ID),
@@ -55,13 +65,22 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
         max_concurrent_loads: 1,
     };
     assert!(matches!(
-        NativeImageRegistry::process(oversized_policy.clone(), &native_budget::original(), 0),
+        NativeImageRegistry::process(
+            oversized_policy.clone(),
+            &native_budget::original(),
+            PluginRuntimeLimits {
+                worker_threads: 0,
+                ..Default::default()
+            },
+            &RuntimePaths::capture(".").expect("absolute test installation root")
+        ),
         Err(NativeImageError::Configuration(_))
     ));
     let images = NativeImageRegistry::process(
         oversized_policy.clone(),
         &native_budget::original(),
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let image = images.with_image(valid.path(), None, Ok).await?;
     let expected = ExpectedImage::try_from((image.checksum(), image.size() as i64))?;
@@ -77,39 +96,35 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     assert!(Arc::ptr_eq(&image, &same));
     let drops = Arc::new(AtomicUsize::new(0));
     let object = images.initialize(
-        image.as_ref(),
+        &image,
         PluginKind::Southward,
         SourceType::BuiltIn,
         7,
-        |image, resources| {
+        |grant, resources| {
             resources.retain_callback(Callback(Arc::clone(&drops)))?;
-            let entry = *unsafe {
-                image
-                    .library()
-                    .get::<NgPluginEntryV1>(b"ng_gateway_plugin_v1\0")
-            }
-            .map_err(|error| NativeImageError::Load(error.to_string()))?;
-            Ok(NativeObject { entry })
+            Ok(NativeObject {
+                log_level: grant.log_callbacks()?.set_max_level,
+            })
         },
     )?;
     assert!(images
         .initialize(
-            image.as_ref(),
+            &image,
             PluginKind::Southward,
             SourceType::BuiltIn,
             8,
             |_, _| Ok(NativeObject {
-                entry: object.entry
+                log_level: object.log_level
             })
         )
         .is_err());
     let lease = Arc::downgrade(&image);
     drop(image);
     drop(same);
-    // SAFETY: The registry keeps this verified image and its entry resident.
-    let table =
-        unsafe { (object.entry)(NG_ABI_MAJOR, core::mem::size_of::<NgPluginApiV1>() as u32) };
-    assert!(!table.is_null());
+    // SAFETY: The registered image and the verified function outlive every external mapping handle.
+    assert_eq!(unsafe { (object.log_level)(3) }, NG_STATUS_OK);
+    // SAFETY: The fixture checks the level without dereferencing any caller memory.
+    assert_eq!(unsafe { (object.log_level)(255) }, NG_STATUS_INVALID_BUFFER);
     let retained = lease.upgrade().ok_or("the original image was retired")?;
     let identity = retained.artifact_identity(PluginKind::Southward, SourceType::BuiltIn)?;
     assert_eq!(identity.boot_contract, SDK_BOOT_CONTRACT);
@@ -133,6 +148,7 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     );
     let third = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some("different-unloaded-image"),
@@ -147,7 +163,7 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     assert_eq!(images.observation()?.refused_count, 1);
 
     let (started_tx, started_rx) = oneshot::channel();
-    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
     let owner = Arc::clone(&images);
     let path = rejected.path().to_path_buf();
     let caller = tokio::spawn(async move {
@@ -174,9 +190,9 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     assert_eq!(charged.peak_loads, 1);
     assert_eq!(charged.refused_loads, 1);
     finish_tx.send(())?;
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         while images.stats().expect("registry accounting").active_loads != 0 {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -185,14 +201,15 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     assert_eq!(after.active.active_loads, 0);
     assert_eq!(after.owner_id, charged.owner_id);
     assert_eq!(after.active.images, 2);
-    let applied_workers = tokio::runtime::Handle::current().metrics().num_workers();
     assert!(matches!(
         NativeImageRegistry::process(
             oversized_policy.clone(),
             &native_budget::original(),
-            applied_workers
-                .checked_add(1)
-                .ok_or("worker policy overflow")?,
+            PluginRuntimeLimits {
+                max_blocking_threads: 3,
+                ..Default::default()
+            },
+            &RuntimePaths::capture(".").expect("absolute test installation root")
         ),
         Err(NativeImageError::Configuration(_))
     ));
@@ -201,8 +218,19 @@ async fn source_mutation_probe_rejection_cancellation_and_registration_preserve_
     assert!(NativeImageRegistry::process(
         changed,
         &native_budget::original(),
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root")
     )
     .is_err());
+    let stop = Instant::now() + Duration::from_secs(2);
+    images.retire_log_producers(stop).await?;
+    images
+        .retire_log_producers(stop + Duration::from_secs(60))
+        .await?;
+    assert!(matches!(
+        images.with_image(rejected.path(), None, Ok).await,
+        Err(NativeImageError::Owner(_))
+    ));
+    assert_eq!(images.stats()?.bound_runtimes, 1);
     Ok(())
 }

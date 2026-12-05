@@ -1,3 +1,4 @@
+use env::VarError;
 #[path = "../build_environment.rs"]
 mod build_environment;
 
@@ -6,12 +7,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs, io,
-    path::{Path, PathBuf},
+    env,
+    error::Error as StdError,
+    fs,
+    io::ErrorKind as StdErrorKind,
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
-type BuildResult<T> = Result<T, Box<dyn std::error::Error>>;
+type BuildResult<T> = Result<T, Box<dyn StdError>>;
 
 pub const TRACKED_ENV: &[&str] = &[
     "NG_GATEWAY_BUILD_CONTEXT",
@@ -153,7 +157,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
     let cargo = env::var("CARGO")?;
     let context = match env::var("NG_GATEWAY_BUILD_CONTEXT") {
         Ok(text) => serde_json::from_str::<Value>(&text)?,
-        Err(env::VarError::NotPresent) => Value::Null,
+        Err(VarError::NotPresent) => Value::Null,
         Err(error) => return Err(error.into()),
     };
     let cohort = cohort_directory(&cargo, manifest_dir, &context)?;
@@ -228,7 +232,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
 
     let Some(build_root) = cohort else {
         fields.insert("identity-scope".into(), b"standalone-sdk".to_vec());
-        let header = manifest_dir.join("abi/ng_gateway_plugin_v1.h");
+        let header = manifest_dir.join("abi/ng_gateway_plugin_v2.h");
         collect_input(
             manifest_dir,
             &header,
@@ -248,7 +252,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
                     &mut fields,
                     &mut watched,
                 )?,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == StdErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -279,7 +283,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
         if path.as_os_str().is_empty()
             || path
                 .components()
-                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                .any(|part| !matches!(part, Component::Normal(_)))
             || !input_roots.insert(relative)
         {
             return Err("plugin build input roots must be distinct relative paths".into());
@@ -340,7 +344,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
                         &mut fields,
                         &mut watched,
                     )?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == StdErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -409,7 +413,7 @@ fn collect_sources(
         Ok(_) => {
             return Err(format!("Plugin source root is not a directory: {}", path.display()).into())
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
     watched.insert(path.to_path_buf());
@@ -505,7 +509,7 @@ fn validate_input_path(root: &Path, path: &Path) -> BuildResult<()> {
     let relative = path.strip_prefix(root)?;
     let mut current = root.to_path_buf();
     for part in relative.components() {
-        if !matches!(part, std::path::Component::Normal(_)) {
+        if !matches!(part, Component::Normal(_)) {
             return Err("Plugin build input must stay inside its original root".into());
         }
         current.push(part);
@@ -518,7 +522,7 @@ fn validate_input_path(root: &Path, path: &Path) -> BuildResult<()> {
                 .into());
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) if error.kind() == StdErrorKind::NotFound => break,
             Err(error) => return Err(error.into()),
         }
     }
@@ -581,7 +585,7 @@ impl CustomInputs<'_> {
             if relative.as_os_str().is_empty()
                 || relative
                     .components()
-                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                    .any(|part| !matches!(part, Component::Normal(_)))
                 || !names.insert(name)
             {
                 return Err("local build inputs must be distinct relative paths".into());
@@ -605,8 +609,8 @@ impl CustomInputs<'_> {
 fn environment_value(name: &str) -> BuildResult<Option<String>> {
     match env::var(name) {
         Ok(value) => Ok(Some(value)),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => {
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => {
             Err(format!("Build environment input {name} is not Unicode").into())
         }
     }

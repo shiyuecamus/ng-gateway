@@ -9,7 +9,8 @@ use crate::ffi::budget::HostBudget;
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
 use std::{
     alloc::Layout,
-    fmt, io,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use triomphe::{Arc, UniqueArc};
@@ -60,37 +61,37 @@ pub struct ByteBudget(Option<Owner>);
 
 impl ByteBudget {
     /// Exact Arc control and counter size of a directly constructed SDK budget.
-    pub fn control_bytes() -> io::Result<usize> {
+    pub fn control_bytes() -> StdResult<usize> {
         let (layout, _) = Layout::new::<AtomicUsize>()
             .extend(Layout::new::<ByteBudgetState>())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         Ok(layout.pad_to_align().size())
     }
 
     /// Construct a standalone byte domain and admit its own counter before allocation.
-    pub fn try_new(limit: usize) -> io::Result<Self> {
+    pub fn try_new(limit: usize) -> StdResult<Self> {
         let used = Self::control_bytes()?;
         if limit < used {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let owner = Arc::try_new(ByteBudgetState {
             limit,
             used: AtomicUsize::new(used),
         })
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| StdErrorKind::OutOfMemory)?;
         Ok(Self(Some(Owner::Local(owner))))
     }
 
     /// Retain one native host domain and charge its complete local control before allocating.
-    pub fn from_host(budget: HostBudget) -> io::Result<Self> {
+    pub fn from_host(budget: HostBudget) -> StdResult<Self> {
         let (layout, _) = Layout::new::<AtomicUsize>()
             .extend(Layout::new::<HostControl>())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         let charge =
-            u64::try_from(layout.pad_to_align().size()).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            u64::try_from(layout.pad_to_align().size()).map_err(|_| StdErrorKind::OutOfMemory)?;
         budget
             .charge(charge)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         let mut owner = match UniqueArc::try_new(HostControl {
             budget: None,
             charge,
@@ -98,7 +99,7 @@ impl ByteBudget {
             Ok(owner) => owner,
             Err(_) => {
                 HostControl::return_credit(&budget, charge);
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
         };
         owner.budget = Some(budget);
@@ -186,8 +187,8 @@ impl ByteBudget {
     }
 }
 
-impl fmt::Debug for ByteBudget {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for ByteBudget {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("ByteBudget")
             .field("limit", &self.limit())
@@ -320,12 +321,12 @@ impl From<ByteLease> for DataLease {
 
 impl DataLease {
     /// Transfer an already live original-domain receipt without returning its charge.
-    pub fn merge(&self, other: &mut ByteLease) -> io::Result<()> {
+    pub fn merge(&self, other: &mut ByteLease) -> StdResult<()> {
         let mut credit = self.credit.lock();
         if credit.merge(other) {
             Ok(())
         } else {
-            Err(io::ErrorKind::InvalidInput.into())
+            Err(StdErrorKind::InvalidInput.into())
         }
     }
     /// Borrow the same original domain without locking or constructing a new authority.
@@ -340,12 +341,12 @@ impl DataLease {
 
     /// Admit additional actual storage while all existing aliases retain earlier credit.
     /// New working/storage credit stays until the final actual receiving owner retires.
-    pub fn grow(&self, bytes: usize) -> io::Result<()> {
+    pub fn grow(&self, bytes: usize) -> StdResult<()> {
         let mut credit = self.credit.lock();
         if credit.grow(bytes) {
             Ok(())
         } else {
-            Err(io::ErrorKind::OutOfMemory.into())
+            Err(StdErrorKind::OutOfMemory.into())
         }
     }
 

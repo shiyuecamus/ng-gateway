@@ -2,33 +2,41 @@
 
 use super::{PluginShutdown, RuntimeAwarePlugin};
 use crate::{
+    admission::ByteBudget,
+    allocation::{Buffer, Shared},
     delivery::{DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::{model::DeviceConnectedData, NorthwardData, Plugin},
     supervision::state::{ConnectionState, Phase},
 };
 use std::{
+    error::Error as StdError,
+    future::Future,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::{Arc, Mutex},
+    task::{Context, Waker},
     time::{Duration, Instant},
 };
 use tokio::{
     runtime::{Builder, Handle},
-    sync::{mpsc, watch, Notify},
+    sync::{mpsc, watch, Mutex as SyncMutex, Notify},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use watch::Receiver;
 
 struct StopProbe {
     start_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
     failure: bool,
-    state: watch::Receiver<Arc<ConnectionState>>,
+    state: Receiver<Arc<ConnectionState>>,
 }
 
 #[test]
-fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none() -> Result<(), Box<dyn StdError>>
+{
     let native = Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -37,11 +45,9 @@ fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none(
     let (plugin, _, release) = {
         let native_guard = native.enter();
         let result = fixture(false, None, {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         })?;
         drop(native_guard);
         result
@@ -50,7 +56,7 @@ fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none(
         plugin.start().await?;
         let result = plugin
             .submit_delivery(DeliveryRequest {
-                delivery_id: uuid::Uuid::new_v4(),
+                delivery_id: Uuid::new_v4(),
                 data: Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
                     device_id: 1,
                     device_name: "fixture".into(),
@@ -80,7 +86,7 @@ impl Plugin for StopProbe {
     async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
         Err(NorthwardError::NotConnected)
     }
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.state.clone()
     }
     async fn stop(&self) -> NorthwardResult<()> {
@@ -99,14 +105,14 @@ impl Plugin for StopProbe {
 fn fixture(
     failure: bool,
     start_gate: Option<(Arc<Notify>, Arc<Notify>)>,
-    original: crate::admission::ByteBudget,
+    original: ByteBudget,
 ) -> NorthwardResult<(Arc<RuntimeAwarePlugin>, Arc<Notify>, Arc<Notify>)> {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (_, state) = watch::channel(ConnectionState::arc_now(Phase::Disconnected, 0));
     let (tx, rx) = mpsc::channel(1);
     let plugin = RuntimeAwarePlugin {
-        inner: crate::allocation::Shared::try_new(&original, || StopProbe {
+        inner: Shared::try_new(&original, || StopProbe {
             start_gate,
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
@@ -123,7 +129,7 @@ fn fixture(
         rx: Mutex::new(Some(rx)),
         rt_handle: Handle::current(),
         original,
-        actor_shutdown: tokio::sync::Mutex::new(PluginShutdown::default()),
+        actor_shutdown: SyncMutex::new(PluginShutdown::default()),
     };
     Ok((Arc::new(plugin), entered, release))
 }
@@ -131,25 +137,21 @@ fn fixture(
 #[tokio::test]
 async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> NorthwardResult<()> {
     let (plugin, entered, release) = fixture(false, None, {
-        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-        crate::admission::ByteBudget::try_new(
-            root.checked_add(1024 * 1024).expect("test quota total"),
-        )
-        .expect("test budget admission")
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+            .expect("test budget admission")
     })?;
     let baseline = plugin.original.used_bytes();
     plugin.start().await?;
     let original = plugin.original.clone();
-    assert!(
-        original.used_bytes() > crate::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(original.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
     let stop = tokio::spawn({
         let plugin = Arc::clone(&plugin);
         async move { plugin.stop().await }
     });
     entered.notified().await;
     let retained = original.used_bytes();
-    assert!(retained > crate::admission::ByteBudget::control_bytes().expect("root layout"));
+    assert!(retained > ByteBudget::control_bytes().expect("root layout"));
     stop.abort();
     assert!(stop.await.is_err());
     assert_eq!(original.used_bytes(), retained);
@@ -164,7 +166,7 @@ async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> Nort
     drop(plugin);
     assert_eq!(
         original.used_bytes(),
-        crate::admission::ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::control_bytes().expect("root layout")
     );
     Ok(())
 }
@@ -172,11 +174,9 @@ async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> Nort
 #[tokio::test]
 async fn native_close_failure_is_latched_instead_of_becoming_success() -> NorthwardResult<()> {
     let (plugin, entered, release) = fixture(true, None, {
-        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-        crate::admission::ByteBudget::try_new(
-            root.checked_add(1024 * 1024).expect("test quota total"),
-        )
-        .expect("test budget admission")
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+            .expect("test budget admission")
     })?;
     plugin.start().await?;
     let stop = tokio::spawn({
@@ -201,11 +201,9 @@ async fn native_close_failure_is_latched_instead_of_becoming_success() -> Northw
 async fn stop_before_start_still_joins_connector_cleanup_after_caller_cancellation(
 ) -> NorthwardResult<()> {
     let (plugin, entered, release) = fixture(false, None, {
-        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-        crate::admission::ByteBudget::try_new(
-            root.checked_add(1024 * 1024).expect("test quota total"),
-        )
-        .expect("test budget admission")
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+            .expect("test budget admission")
     })?;
     let first = tokio::spawn({
         let plugin = Arc::clone(&plugin);
@@ -232,11 +230,9 @@ async fn cancelled_start_caller_keeps_the_native_startup_owned_for_stop() -> Nor
         false,
         Some((Arc::clone(&start_entered), Arc::clone(&start_release))),
         {
-            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-            crate::admission::ByteBudget::try_new(
-                root.checked_add(1024 * 1024).expect("test quota total"),
-            )
-            .expect("test budget admission")
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+                .expect("test budget admission")
         },
     )?;
     let start = tokio::spawn({
@@ -259,34 +255,30 @@ async fn cancelled_start_caller_keeps_the_native_startup_owned_for_stop() -> Nor
 
 /// Physical original-domain contenders, independent of actor callbacks and waiters.
 struct Pressure {
-    _large: Vec<crate::allocation::Shared<[u8; 4096]>>,
-    _small: Vec<crate::allocation::Shared<u64>>,
-    _tail: crate::allocation::Buffer<u8>,
+    _large: Vec<Shared<[u8; 4096]>>,
+    _small: Vec<Shared<u64>>,
+    _tail: Buffer<u8>,
 }
 impl Pressure {
     /// Keep actual fixed/control allocations until the explicit pressure owner drops.
-    fn fill(original: &crate::admission::ByteBudget) -> std::io::Result<Self> {
+    fn fill(original: &ByteBudget) -> StdResult<Self> {
         let mut large = Vec::new();
         let mut small = Vec::new();
         loop {
-            match crate::allocation::Shared::try_new(original, || [7_u8; 4096]) {
+            match Shared::try_new(original, || [7_u8; 4096]) {
                 Ok(value) => large.push(value),
-                Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+                Err(error) if error.kind() == StdErrorKind::OutOfMemory => break,
                 Err(error) => return Err(error),
             }
         }
         loop {
-            match crate::allocation::Shared::try_new(original, || 7_u64) {
+            match Shared::try_new(original, || 7_u64) {
                 Ok(value) => small.push(value),
-                Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
+                Err(error) if error.kind() == StdErrorKind::OutOfMemory => break,
                 Err(error) => return Err(error),
             }
         }
-        let tail = crate::allocation::Buffer::try_new(
-            original,
-            original.limit() - original.used_bytes(),
-            |_| 7_u8,
-        )?;
+        let tail = Buffer::try_new(original, original.limit() - original.used_bytes(), |_| 7_u8)?;
         assert_eq!(original.used_bytes(), original.limit());
         Ok(Self {
             _large: large,
@@ -298,13 +290,10 @@ impl Pressure {
 
 /// Actual actor startup must refuse before native callbacks when its original domain is full.
 #[test]
-fn actor_start_refuses_exhausted_original_before_native_start(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let root45 = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-    let original = crate::admission::ByteBudget::try_new(
-        root45.checked_add(1024 * 1024).expect("test quota total"),
-    )
-    .expect("test budget admission");
+fn actor_start_refuses_exhausted_original_before_native_start() -> Result<(), Box<dyn StdError>> {
+    let root45 = ByteBudget::control_bytes().expect("test root layout");
+    let original = ByteBudget::try_new(root45.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
     let native = Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(2)
@@ -345,13 +334,10 @@ fn actor_start_refuses_exhausted_original_before_native_start(
 
 /// Refused stop never claims native completion; a later original-domain retry joins cleanup.
 #[test]
-fn stop_task_quota_refusal_keeps_real_cleanup_retryable() -> Result<(), Box<dyn std::error::Error>>
-{
-    let root46 = crate::admission::ByteBudget::control_bytes().expect("test root layout");
-    let original = crate::admission::ByteBudget::try_new(
-        root46.checked_add(1024 * 1024).expect("test quota total"),
-    )
-    .expect("test budget admission");
+fn stop_task_quota_refusal_keeps_real_cleanup_retryable() -> Result<(), Box<dyn StdError>> {
+    let root46 = ByteBudget::control_bytes().expect("test root layout");
+    let original = ByteBudget::try_new(root46.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
     let native = Builder::new_multi_thread()
         .worker_threads(1)
         .max_blocking_threads(2)
@@ -373,8 +359,8 @@ fn stop_task_quota_refusal_keeps_real_cleanup_retryable() -> Result<(), Box<dyn 
             if reason.starts_with("plugin stop task admission refused:")
     ));
     let mut observed = Box::pin(entered.notified());
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    assert!(std::future::Future::poll(observed.as_mut(), &mut context).is_pending());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(Future::poll(observed.as_mut(), &mut context).is_pending());
     drop(observed);
     drop(pressure);
     assert_eq!(original.used_bytes(), baseline);

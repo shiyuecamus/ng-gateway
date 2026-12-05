@@ -25,14 +25,21 @@ use ng_gateway_test_support::sqlite::InstalledSqlite;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
-    io::{self, Read, Write},
+    env,
+    fs::{self, File, OpenOptions},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
+    iter,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{self, Command, Stdio},
+    str as std_str,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::Semaphore,
+    task,
+    time::{timeout, timeout_at},
+};
 
 const CHILD_CASE: &str =
     "northward::extension::tests::native_instance::capability::isolated_certificate_child";
@@ -46,10 +53,10 @@ const CHILD_ARTIFACTS: [&str; 3] = [
     "sqlite-readback.json",
 ];
 
-fn workspace() -> io::Result<PathBuf> {
+fn workspace() -> StdResult<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
+        .ok_or_else(|| IoError::from(StdErrorKind::NotFound))?
         .canonicalize()
 }
 
@@ -60,16 +67,16 @@ fn canonical_directory(path: &Path) -> TestResult {
     Ok(())
 }
 
-fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::OpenOptions::new()
+fn publish(path: &Path, bytes: &[u8]) -> StdResult<()> {
+    OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(path)?
         .write_all(bytes)
 }
 
-fn digest(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+fn digest(path: &Path) -> StdResult<String> {
+    let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 16384];
     loop {
@@ -89,7 +96,7 @@ struct FileStamp {
     modified: SystemTime,
 }
 
-fn workspace_pki(path: &Path) -> io::Result<Vec<Option<FileStamp>>> {
+fn workspace_pki(path: &Path) -> StdResult<Vec<Option<FileStamp>>> {
     [
         "pki",
         "pki/plugin",
@@ -107,7 +114,7 @@ fn workspace_pki(path: &Path) -> io::Result<Vec<Option<FileStamp>>> {
             size: entry.len(),
             modified: entry.modified()?,
         })),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == StdErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     })
     .collect()
@@ -157,7 +164,7 @@ fn actual_opcua_boot_capability_retains_original_public_certificate() -> TestRes
         .env("NG_PHASE01_OPCUA_IMAGE", &image)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let argv = std::iter::once(command.get_program())
+    let argv = iter::once(command.get_program())
         .chain(command.get_args())
         .map(|value| {
             value
@@ -194,7 +201,7 @@ fn actual_opcua_boot_capability_retains_original_public_certificate() -> TestRes
         }
     }
     let found = (|| -> TestResult {
-        let log = std::str::from_utf8(&output.stdout)?;
+        let log = std_str::from_utf8(&output.stdout)?;
         let passed = format!("test {CHILD_CASE} ... ok");
         if !output.status.success()
             || log.lines().filter(|line| *line == "running 1 test").count() != 1
@@ -292,12 +299,12 @@ async fn isolated_certificate_child() -> TestResult {
     assert_eq!(guard["image_sha256"], digest(&path)?);
     publish(
         &sandbox.join("child-observed.json"),
-        &serde_json::to_vec(&json!({"cwd":cwd, "argv":argv, "pid":std::process::id()}))?,
+        &serde_json::to_vec(&json!({"cwd":cwd, "argv":argv, "pid":process::id()}))?,
     )?;
     let database = runtime.join("gateway.sqlite");
     let repository = InstalledSqlite::open_at(&database).await?;
     let original = ByteBudget::try_new(128 * 1024 * 1024)?;
-    let (factory, provider, checksum) = mapped_factory(&path, &original).await?;
+    let (factory, provider, checksum, images) = mapped_factory(&path, &original).await?;
     let config = serde_json::json!({
         "bind_addr": "127.0.0.1:4840",
         "advertised_endpoints": ["opc.tcp://127.0.0.1:4840/"],
@@ -408,7 +415,7 @@ async fn isolated_certificate_child() -> TestResult {
         assert!(matches!(refused, Err(FactoryError::Status(code)) if code == expected));
         timeout(Duration::from_secs(3), async {
             while count.available_permits() != 1 || observation.used_bytes() != baseline {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await?;
@@ -474,9 +481,11 @@ async fn isolated_certificate_child() -> TestResult {
         Err(FactoryError::Status(NG_STATUS_RESOURCE_RETIRED))
     ));
     drop(instance);
-    timeout(Duration::from_secs(3), async {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    images.retire_log_producers(deadline.into()).await?;
+    timeout_at(deadline.into(), async {
         while !provider.drained() {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -488,7 +497,7 @@ async fn isolated_certificate_child() -> TestResult {
     drop(last_alias);
     timeout(Duration::from_secs(3), async {
         while count.available_permits() != 1 || observation.used_bytes() != baseline {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;

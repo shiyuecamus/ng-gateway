@@ -7,12 +7,12 @@ use super::{
     },
     Finding,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write},
+    io::{Result as StdResult, Write},
     path::{Path, PathBuf},
 };
 
@@ -179,7 +179,7 @@ impl Report {
         workspace: &Workspace,
         assembly: &mut Assembly,
         deferred: &[Finding],
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let receipt = Receipt::<TestQuery>::read(root, TEST_LAYOUT_SCOPE, assembly)?
             .context("The verified workspace test layout scope is absent")?;
         receipt.require_source(Path::new("ng-gateway-xtask/semantic/src/expansions.rs"))?;
@@ -249,7 +249,7 @@ impl Report {
         workspace: &Workspace,
         assembly: &mut Assembly,
         deferred: &[Finding],
-    ) -> Result<Option<Self>> {
+    ) -> AnyhowResult<Option<Self>> {
         let caller_contexts = CallerContexts::read(root, workspace, assembly)?;
         let mut used_contexts = BTreeSet::new();
         let mut report = Self {
@@ -370,7 +370,7 @@ impl Report {
         checked
     }
 
-    pub(super) fn write_text(&self, mut output: impl Write) -> io::Result<()> {
+    pub(super) fn write_text(&self, mut output: impl Write) -> StdResult<()> {
         for scope in &self.scopes {
             for source in &scope.sources {
                 for expansion in &source.expansions {
@@ -419,7 +419,7 @@ impl DefaultCoverage {
         coverage
     }
 
-    pub(super) fn write_text(&self, context: &str, mut output: impl Write) -> io::Result<()> {
+    pub(super) fn write_text(&self, context: &str, mut output: impl Write) -> StdResult<()> {
         writeln!(
             output,
             "{context} macro layout: {} observed, {} resolved, {} needing further expansion, {} without an observation in this context",
@@ -430,7 +430,11 @@ impl DefaultCoverage {
 
 impl CallerContexts {
     /// Read only contexts from the same optional default semantic run as the macro queries.
-    fn read(root: &Path, workspace: &Workspace, assembly: &mut Assembly) -> Result<Option<Self>> {
+    fn read(
+        root: &Path,
+        workspace: &Workspace,
+        assembly: &mut Assembly,
+    ) -> AnyhowResult<Option<Self>> {
         let Some(receipt) =
             Receipt::<ContextQuery>::read_optional(root, CALLER_CONTEXT_SCOPE, assembly)?
         else {
@@ -524,7 +528,7 @@ impl Expansion {
         callee: Span,
         branches: Vec<Branch>,
         deferred: &[Finding],
-    ) -> Result<Self> {
+    ) -> AnyhowResult<Self> {
         let tail = raw
             .get(callee.end..)
             .context("Macro layout caller span is out of range")?;
@@ -634,7 +638,11 @@ impl Expansion {
 
 impl EmittedDerive {
     /// Require one actual child branch for each successfully expanded custom derive slot.
-    fn verify(&self, parent: usize, children: &mut BTreeSet<(usize, Span, usize)>) -> Result<bool> {
+    fn verify(
+        &self,
+        parent: usize,
+        children: &mut BTreeSet<(usize, Span, usize)>,
+    ) -> AnyhowResult<bool> {
         ensure!(
             !self.outcomes.is_empty(),
             "Emitted derive has no slot outcomes"

@@ -1,5 +1,9 @@
 //! Management wire projections for immutable control evidence and explicit operator commands.
 
+#[cfg(test)]
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+#[cfg(test)]
+use std::borrow::Cow;
 mod observation;
 
 use chrono::{DateTime, Utc};
@@ -272,12 +276,12 @@ fn serialize_footprints<S: Serializer>(
 struct PhaseSchema;
 
 #[cfg(test)]
-impl schemars::JsonSchema for PhaseSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for PhaseSchema {
+    fn schema_name() -> Cow<'static, str> {
         "ControlSendPhase".into()
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let phases = [
             ControlSendPhase::Action,
             ControlSendPhase::Cancel,

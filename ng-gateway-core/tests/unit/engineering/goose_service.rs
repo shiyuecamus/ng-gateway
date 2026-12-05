@@ -4,33 +4,80 @@
 use super::{
     super::{
         goose::{Input, NamespaceOriginal, Planner},
-        namespace,
         view::PageBudget,
     },
     EngineeringService, Job, PageReservation, Source, SourceCommit,
 };
+use crate::{
+    auth::tests::Fixture,
+    engineering::{
+        capture as engineering_capture,
+        goose_mapping::{self, SourceInput},
+        goose_publication_fixture::{self, Fixture as GoosePublicationFixtureFixture},
+        namespace::{Input as NamespaceInput, Planner as NamespacePlanner},
+        observed as engineering_observed,
+        tests::Validator,
+    },
+    request_input_fixture,
+    southward::ingress::tests::{goose, native_driver::native_material},
+};
 use bytes::Bytes;
 use chrono::Utc;
+use configuration::Limits as ConfigurationLimits;
+use intent::{Field, MappingRequest as IntentMappingRequest, Point, Source as IntentSource};
+use ng_driver_iec61850::{
+    config::ChannelConfig,
+    converter,
+    goose::{
+        capture::Policy,
+        catalog::{
+            AssetSelection as CatalogAssetSelection, Bounds, Catalog, Reference, Wire,
+            WireSelection,
+        },
+        preparation::{PreparedSource, Request},
+    },
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ng_driver_iec61850::{
     dispatch::IecConnector,
-    goose::configuration::{self, GooseConfig},
+    goose::configuration::{
+        self, GooseConfig, Source as ConfigurationSource, Tag as ConfigurationTag,
+        TrafficDomain as ConfigurationTrafficDomain,
+    },
 };
+use ng_engineering_iec61850::{mms_capture::Archive, mms_input};
 use ng_gateway_domain::{
-    authentication::AuthenticationAuthority,
+    authentication::{AuthenticationAuthority, Permission},
     domain::{
-        engineering::{AssetInfo, AssetSelection, AssetSource, XmlEncoding},
+        engineering::{AssetInfo, AssetSelection, AssetSource, ComparisonStatus, XmlEncoding},
         engineering_goose::SourceRequest,
-        engineering_goose_publication::{self as intent, MappingRequest, Step, Tag, TrafficDomain},
+        engineering_goose_publication::{
+            self as intent, Device, MappingRequest, Step, Tag, TrafficDomain,
+        },
         engineering_publication::{
             EngineeringPublicationRecord, PublicationAcquisition, PublicationChannel,
             PublicationRequest, PublicationTarget,
         },
         ied_contract::{CapturedContract, CapturedDeclarations},
     },
+    enums::common::{
+        DataPointType as CommonDataPointType, ReportType as CommonReportType,
+        Status as CommonStatus,
+    },
     error::{engineering::EngineeringError, NGError},
     ports::engineering::Engineering,
     settings::EngineeringSettings,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_gateway_domain::{
+    domain::{
+        configuration::ConfigurationState,
+        engineering_goose_publication::{
+            Field as EngineeringGoosePublicationField, Point as EngineeringGoosePublicationPoint,
+            Source as EngineeringGoosePublicationSource,
+        },
+    },
+    rbac,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ng_gateway_models::value::data_type::DataType;
@@ -38,17 +85,24 @@ use ng_gateway_native::{
     budget::HostBudgetProvider, engineering_model::EngineeringModelInputProvider,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     engineering::{
         declarations::{
-            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+            DocumentReference, DocumentRole, Edition, IedContract, ObjectComponent, ObjectScope,
+            PartDeclaration, StandardPart, SubstitutionDeclaration, SupportDeclaration,
         },
         model_input::{ModelBounds, ModelInput},
-        namespaces::{MappingPrimitive, NamespaceBasis, NamespaceService},
+        namespaces::{
+            MappingPrimitive, NamespaceBasis, NamespaceRules, NamespaceService, PresenceRules,
+        },
         AssetDigest, CapturedDeclarationProvenance, CompileContext, Compiled, DeclarationSource,
         NsdRole, Original, Originals, Provenance, ReadContext,
     },
     error::DriverError,
     ffi::{budget::HostBudget, engineering_model::NativeEngineeringModelInputs},
+    revocation,
+    southward::preparation::{Context, Prepared},
+    transform::Transform,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ng_gateway_sdk::{
@@ -59,11 +113,31 @@ use ng_gateway_sdk::{
     supervision::{converter::SouthwardModelConverter, protocol::Connector},
 };
 use ng_gateway_test_support::sqlite_rows::ConfigurationRow;
-use ng_proto_iec61850::error::ProtocolError;
+use ng_proto_iec61850::{
+    engineering::{
+        comparison::Status as ProtocolComparisonStatus,
+        observation::{Input as ObservationInput, Limits as ObservationLimits},
+        Model,
+    },
+    error::ProtocolError,
+    goose::wire::Vlan,
+    nsd::Limits as NsdLimits,
+    scl::{Document, Limits},
+};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{json, Value};
-use std::{cell::Cell, error::Error, num::NonZeroU64, sync::Arc, time::Duration};
-use tokio::{runtime::Handle, time::Instant};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    env,
+    error::Error,
+    fs, iter,
+    num::NonZeroU64,
+    str as std_str,
+    sync::Arc,
+    time::{Duration, Instant as TimeInstant},
+};
+use tokio::{fs as tokio_fs, process::Command, runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -74,7 +148,7 @@ const SCL: &[u8] =
 fn captured_source() -> Result<Source, Box<dyn Error>> {
     let now = Utc::now();
     let metadata = AssetSource::Mms {
-        declarations: ng_gateway_sdk::engineering::CapturedDeclarationProvenance::Unrecorded {},
+        declarations: CapturedDeclarationProvenance::Unrecorded {},
         channel_id: 9,
         configuration_revision: "3".parse()?,
         capture_id: Uuid::new_v4(),
@@ -136,16 +210,16 @@ fn captured_source() -> Result<Source, Box<dyn Error>> {
             &json!({"source":metadata,"declarations":{"kind":"unrecorded"},"records":records}),
         )?),
         metadata,
-        ng_proto_iec61850::scl::Limits::default(),
+        Limits::default(),
     )?)
 }
 
 /// Explicit selected roles and identities, with no AP/network/source fallback.
 fn request(declaration: AssetDigest, observation: AssetDigest) -> SourceRequest {
     SourceRequest {
-        namespaces: ng_gateway_sdk::engineering::namespaces::NamespaceBasis {
-            rules: ng_gateway_sdk::engineering::namespaces::NamespaceRules::Iec71Edition2,
-            presence_rules: ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+        namespaces: NamespaceBasis {
+            rules: NamespaceRules::Iec71Edition2,
+            presence_rules: PresenceRules::Tr9010Edition1,
             data: vec![],
             services: vec![],
         },
@@ -169,9 +243,9 @@ fn request(declaration: AssetDigest, observation: AssetDigest) -> SourceRequest 
 async fn goose_publication_compiler_preserves_positions_and_complete_source_evidence(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -192,9 +266,7 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
             service.reserve_model(service.settings.max_model_bytes)?,
         )
         .await?;
-    let declared =
-        ng_proto_iec61850::scl::Document::parse(SCL, ng_proto_iec61850::scl::Limits::default())?
-            .compile()?;
+    let declared = Document::parse(SCL, Limits::default())?.compile()?;
     let digest = AssetDigest::from([1; 32]);
     let observation = raw.as_ref().digest;
     drop(raw);
@@ -212,12 +284,12 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         snapshot_digest: AssetDigest::from([3; 32]),
         contract: Arc::new(Compiled::new(contract, 1024, Box::new(()))),
     };
-    let input = super::super::goose_mapping::SourceInput {
+    let input = SourceInput {
         observation: graph,
         declarations,
     };
-    let field = |member_index, path| intent::Field { member_index, path };
-    let source = intent::Source {
+    let field = |member_index, path| Field { member_index, path };
+    let source = IntentSource {
         id: "source-a".into(),
         selection: request(digest, observation),
         publisher: [2, 17, 34, 51, 68, 85],
@@ -231,18 +303,18 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         max_tal_ms: 5000,
         recovery_confirmations: 2,
     };
-    let point = |key: &str, member| intent::Point {
+    let point = |key: &str, member| Point {
         source_index: 0,
         name: key.into(),
         key: key.into(),
-        r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
+        r#type: CommonDataPointType::Telemetry,
         unit: None,
         value: field(member, vec![]),
         quality: Some(field(0, vec![])),
         source_time: Some(field(4, vec![Step::Component("t".into())])),
     };
     let mut request = MappingRequest {
-        devices: vec![intent::Device {
+        devices: vec![Device {
             domain: "PlantDomain".into(),
             name: "GOOSE device".into(),
         }],
@@ -251,14 +323,7 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
     };
     let inputs = [input];
     let compile = |request: &MappingRequest, policy: &EngineeringSettings| {
-        super::super::goose_mapping::compile(
-            digest,
-            request,
-            &declared,
-            &inputs,
-            policy,
-            &mut || Ok(()),
-        )
+        goose_mapping::compile(digest, request, &declared, &inputs, policy, &mut || Ok(()))
     };
     let output = compile(&request, &settings)?;
     let mut missing_device = request.clone();
@@ -286,7 +351,7 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         output.sources[0].dependencies,
         vec![digest, observation]
             .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>()
     );
@@ -312,35 +377,23 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         Err(EngineeringError::Capacity(_))
     ));
     let mut calls = 0;
-    let completed = super::super::goose_mapping::compile(
-        digest,
-        &request,
-        &declared,
-        &inputs,
-        &settings,
-        &mut || {
+    let completed =
+        goose_mapping::compile(digest, &request, &declared, &inputs, &settings, &mut || {
             calls += 1;
             Ok(())
-        },
-    )?;
+        })?;
     drop(completed);
     let final_call = calls;
     calls = 0;
-    let cancelled = super::super::goose_mapping::compile(
-        digest,
-        &request,
-        &declared,
-        &inputs,
-        &settings,
-        &mut || {
+    let cancelled =
+        goose_mapping::compile(digest, &request, &declared, &inputs, &settings, &mut || {
             calls += 1;
             if calls == final_call {
                 Err(EngineeringError::Stopping)
             } else {
                 Ok(())
             }
-        },
-    );
+        });
     assert!(matches!(cancelled, Err(EngineeringError::Stopping)));
     drop(inputs);
     drop(output);
@@ -354,10 +407,10 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
 async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_through_restart(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -402,10 +455,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     assert_eq!(page.page.observation.source, observation.source);
     assert_eq!(page.page.members.len(), 5);
     for member in &page.page.members {
-        assert_eq!(
-            member.type_relationship.status,
-            ng_gateway_domain::domain::engineering::ComparisonStatus::Agreement
-        );
+        assert_eq!(member.type_relationship.status, ComparisonStatus::Agreement);
         assert!(member.type_relationship.checked > 0);
         assert_eq!(member.type_relationship.unknown, 0);
     }
@@ -450,7 +500,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
             .await,
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
-    let output_owner = crate::request_input_fixture::output(&auth.original_runtime)?;
+    let output_owner = request_input_fixture::output(&auth.original_runtime)?;
     let encoded = output_owner.sync_scope(|| page.encode_json(&page.page))?;
     let body = page.into_body(encoded)?;
     let retained = body.clone();
@@ -492,14 +542,14 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
         .path()
         .join("assets")
         .join(format!("{}.source", observation.digest));
-    let original = std::fs::read(&path)?;
+    let original = fs::read(&path)?;
     let mut changed = original.clone();
     *changed.first_mut().ok_or("empty captured original")? = b'[';
-    std::fs::write(&path, changed)?;
+    fs::write(&path, changed)?;
     let rejected = restored
         .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await;
-    std::fs::write(&path, original)?;
+    fs::write(&path, original)?;
     assert!(matches!(
         rejected,
         Err(NGError::Engineering(EngineeringError::Integrity(_)))
@@ -512,14 +562,14 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
         .path()
         .join("assets")
         .join(format!("{}.source", declaration.digest));
-    let original = std::fs::read(&path)?;
+    let original = fs::read(&path)?;
     let mut changed = original.clone();
     *changed.first_mut().ok_or("empty declared original")? = b'[';
-    std::fs::write(&path, changed)?;
+    fs::write(&path, changed)?;
     let rejected = restored
         .plan_goose_source_fixture(request(declaration.digest, observation.digest))
         .await;
-    std::fs::write(&path, original)?;
+    fs::write(&path, original)?;
     assert!(matches!(
         rejected,
         Err(NGError::Engineering(EngineeringError::Integrity(_)))
@@ -563,9 +613,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
 fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_substituted_claims(
 ) -> Result<(), Box<dyn Error>> {
     let settings = EngineeringSettings::default();
-    let declaration =
-        ng_proto_iec61850::scl::Document::parse(SCL, ng_proto_iec61850::scl::Limits::default())?
-            .compile()?;
+    let declaration = Document::parse(SCL, Limits::default())?.compile()?;
     let declared_info = AssetInfo {
         digest: AssetDigest::from([1; 32]),
         size_bytes: SCL.len() as u64,
@@ -605,7 +653,7 @@ fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_sub
             return Err("fixture lost MMS provenance".into());
         };
         *declarations = CapturedDeclarationProvenance::try_from(
-            super::super::capture::DeclarationFacts(&claims),
+            engineering_capture::DeclarationFacts(&claims),
         )?;
         let mut archive: Value = serde_json::from_slice(&base.original)?;
         archive["source"] = serde_json::to_value(&metadata)?;
@@ -613,11 +661,11 @@ fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_sub
         let source = Source::parse_mms(
             Bytes::from(serde_json::to_vec(&archive)?),
             metadata,
-            ng_proto_iec61850::scl::Limits::default(),
+            Limits::default(),
         )?;
-        let observation = source.compile(ng_proto_iec61850::scl::Limits::default())?;
+        let observation = source.compile(Limits::default())?;
         assert_eq!(
-            super::super::observed::captured_declarations(
+            engineering_observed::captured_declarations(
                 &source.original,
                 &source.metadata(),
                 settings.max_source_bytes,
@@ -675,7 +723,7 @@ fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_sub
             ))
         ));
         assert!(matches!(
-            super::super::observed::captured_declarations(&source.original, &source.metadata(), 1),
+            engineering_observed::captured_declarations(&source.original, &source.metadata(), 1),
             Err(EngineeringError::Capacity(_))
         ));
     }
@@ -687,11 +735,9 @@ fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_sub
 fn goose_preflight_fences_source_roles_selection_budgets_and_late_interruption(
 ) -> Result<(), Box<dyn Error>> {
     let settings = EngineeringSettings::default();
-    let declaration =
-        ng_proto_iec61850::scl::Document::parse(SCL, ng_proto_iec61850::scl::Limits::default())?
-            .compile()?;
+    let declaration = Document::parse(SCL, Limits::default())?.compile()?;
     let source = captured_source()?;
-    let observation = source.compile(ng_proto_iec61850::scl::Limits::default())?;
+    let observation = source.compile(Limits::default())?;
     let declared_info = AssetInfo {
         digest: AssetDigest::from([1; 32]),
         size_bytes: SCL.len() as u64,
@@ -710,8 +756,7 @@ fn goose_preflight_fences_source_roles_selection_budgets_and_late_interruption(
         created_at: Utc::now(),
     };
     let input = || Input {
-        captured_declarations:
-            ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+        captured_declarations: CapturedDeclarations::Unrecorded {},
         namespaces: Vec::new(),
         declaration: &declaration,
         declaration_info: declared_info.clone(),
@@ -742,12 +787,12 @@ fn goose_preflight_fences_source_roles_selection_budgets_and_late_interruption(
         .is_err());
     for policy in [
         EngineeringSettings {
-            validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+            validator_path: Validator::from_environment()?.path,
             max_source_work: 1,
             ..settings.clone()
         },
         EngineeringSettings {
-            validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+            validator_path: Validator::from_environment()?.path,
             max_source_bytes: 4096,
             ..settings.clone()
         },
@@ -793,10 +838,10 @@ fn goose_preflight_fences_source_roles_selection_budgets_and_late_interruption(
 async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_substitution(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -834,12 +879,12 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
         )
         .await?;
     drop(host_job);
-    let reference = ng_driver_iec61850::goose::catalog::Reference {
-        declaration: ng_driver_iec61850::goose::catalog::AssetSelection {
+    let reference = Reference {
+        declaration: CatalogAssetSelection {
             digest: declaration.digest,
             server: 0,
         },
-        observation: ng_driver_iec61850::goose::catalog::AssetSelection {
+        observation: CatalogAssetSelection {
             digest: observation.digest,
             server: 0,
         },
@@ -848,7 +893,7 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
         access_point: "Main".into(),
         subnetwork: "Station".into(),
     };
-    let bounds = ng_driver_iec61850::goose::catalog::Bounds {
+    let bounds = Bounds {
         max_original_bytes: settings.max_input_bytes,
         max_graph_bytes: settings.max_model_bytes,
         max_type_bytes: settings.max_source_bytes,
@@ -856,31 +901,28 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
         max_work: settings.max_source_work,
         max_depth: 64,
     };
-    let output = ng_driver_iec61850::goose::catalog::Catalog::compile(
+    let output = Catalog::compile(
         reference.clone(),
         service.as_ref(),
         bounds,
-        std::time::Instant::now() + Duration::from_secs(5),
+        TimeInstant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )
     .await?;
     let catalog = output
-        .value::<ng_driver_iec61850::goose::catalog::Catalog>()
+        .value::<Catalog>()
         .ok_or("native source catalog type mismatch")?;
     let view = catalog.view()?;
-    assert!(matches!(
-        view.declarations,
-        ng_gateway_sdk::engineering::DeclarationSource::Unrecorded
-    ));
+    assert!(matches!(view.declarations, DeclarationSource::Unrecorded));
     assert_eq!(view.network.destination, Some([1, 12, 205, 1, 0, 1]));
     assert_eq!(view.network.app_id, Some(1));
     assert_eq!(view.network.vlan_id, Some(0));
     assert_eq!(view.network.vlan_priority, Some(4));
-    let wire = ng_driver_iec61850::goose::catalog::Wire::compile(
+    let wire = Wire::compile(
         Arc::clone(&output),
-        ng_driver_iec61850::goose::catalog::WireSelection {
+        WireSelection {
             publisher: [2, 17, 34, 51, 68, 85],
-            vlan: ng_proto_iec61850::goose::wire::Vlan::Tagged {
+            vlan: Vlan::Tagged {
                 identifier: 0,
                 priority: 4,
                 drop_eligible: false,
@@ -896,12 +938,12 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
     );
     assert_eq!(wire.view().data_set_reference, "PlantDomain/LLN0$Events");
     assert_eq!(wire.view().header.app_id, 1);
-    let receiver = crate::southward::ingress::tests::goose::compiled_wire_into_real_receiver(wire)?;
-    assert!(ng_driver_iec61850::goose::catalog::Wire::compile(
+    let receiver = goose::compiled_wire_into_real_receiver(wire)?;
+    assert!(Wire::compile(
         Arc::clone(&output),
-        ng_driver_iec61850::goose::catalog::WireSelection {
+        WireSelection {
             publisher: [2, 17, 34, 51, 68, 85],
-            vlan: ng_proto_iec61850::goose::wire::Vlan::Tagged {
+            vlan: Vlan::Tagged {
                 identifier: 0,
                 priority: 5,
                 drop_eligible: false
@@ -918,48 +960,47 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
     assert!(view
         .relationships
         .iter()
-        .all(|relationship| relationship.status
-            == ng_proto_iec61850::engineering::comparison::Status::Agreement));
+        .all(|relationship| relationship.status == ProtocolComparisonStatus::Agreement));
     assert_eq!(view.reference.observation.digest, observation.digest);
     assert_eq!(view.control.conf_rev, Some(7));
     for limited in [
-        ng_driver_iec61850::goose::catalog::Bounds {
+        Bounds {
             max_catalog_bytes: 1,
             ..bounds
         },
-        ng_driver_iec61850::goose::catalog::Bounds {
+        Bounds {
             max_type_bytes: 1,
             ..bounds
         },
-        ng_driver_iec61850::goose::catalog::Bounds {
+        Bounds {
             max_work: 1,
             ..bounds
         },
     ] {
         assert!(matches!(
-            ng_driver_iec61850::goose::catalog::Catalog::compile(
+            Catalog::compile(
                 reference.clone(),
                 service.as_ref(),
                 limited,
-                std::time::Instant::now() + Duration::from_secs(5),
+                TimeInstant::now() + Duration::from_secs(5),
                 CancellationToken::new(),
             )
             .await,
-            Err(ng_gateway_sdk::error::DriverError::ResourceExhausted { .. })
+            Err(DriverError::ResourceExhausted { .. })
         ));
     }
     let unavailable = Arc::clone(&service.models)
         .try_acquire_many_owned(u32::try_from(service.models.available_permits())?)?;
     assert!(matches!(
-        ng_driver_iec61850::goose::catalog::Catalog::compile(
+        Catalog::compile(
             reference.clone(),
             service.as_ref(),
             bounds,
-            std::time::Instant::now() + Duration::from_secs(5),
+            TimeInstant::now() + Duration::from_secs(5),
             CancellationToken::new(),
         )
         .await,
-        Err(ng_gateway_sdk::error::DriverError::ResourceExhausted { .. })
+        Err(DriverError::ResourceExhausted { .. })
     ));
     drop(unavailable);
     let document = service
@@ -967,11 +1008,11 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
         .await?;
     let mut forged = reference;
     forged.observation.digest = document.digest;
-    assert!(ng_driver_iec61850::goose::catalog::Catalog::compile(
+    assert!(Catalog::compile(
         forged,
         service.as_ref(),
         bounds,
-        std::time::Instant::now() + Duration::from_secs(5),
+        TimeInstant::now() + Duration::from_secs(5),
         CancellationToken::new()
     )
     .await
@@ -998,8 +1039,8 @@ fn namespace_selection_rejects_cross_role_original_aliases_before_loading(
     let valid = || {
         let mut value = request(digest(1), digest(2));
         value.namespaces = NamespaceBasis {
-            rules: ng_gateway_sdk::engineering::namespaces::NamespaceRules::Iec71Edition2,
-            presence_rules: ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+            rules: NamespaceRules::Iec71Edition2,
+            presence_rules: PresenceRules::Tr9010Edition1,
             data: vec![digest(3), digest(4)],
             services: vec![NamespaceService {
                 service: digest(5),
@@ -1059,10 +1100,10 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
     const SERVICE: &[u8] = br#"<ServiceNS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Mapping" version="2003" revision="A" release="4"><ServiceTypeRealizations><ServiceTypeRealization titleID="AddressTitle" name="Address" realize="AbstractAddress"><SubDataAttribute name="Addr" type="Octet6"/></ServiceTypeRealization></ServiceTypeRealizations></ServiceNS>"#;
     const APPLICATION: &[u8] = br#"<ApplicableServiceNS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" version="2" date="2025-04-28T12:00:00Z"><ServiceNsUsage id="Mapping" version="2003"><AppliesTo id="Core" version="2007" revision="B" release="6"/></ServiceNsUsage></ApplicableServiceNS>"#;
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1187,7 +1228,7 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
     let (source, original) = Source::parse_nsd(
         Bytes::copy_from_slice(original),
         NsdRole::Data,
-        ng_proto_iec61850::nsd::Limits::default(),
+        NsdLimits::default(),
         &mut || Ok(()),
     )?;
     let info = AssetInfo {
@@ -1203,12 +1244,12 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
     }];
     let basis = NamespaceBasis {
         data: vec![info.digest],
-        rules: ng_gateway_sdk::engineering::namespaces::NamespaceRules::Iec71Edition2,
-        presence_rules: ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+        rules: NamespaceRules::Iec71Edition2,
+        presence_rules: PresenceRules::Tr9010Edition1,
         services: vec![],
     };
-    let observation = ng_proto_iec61850::engineering::Model::from_observations(
-        ng_proto_iec61850::engineering::observation::Input {
+    let observation = Model::from_observations(
+        ObservationInput {
             variable_directories: &[],
             domains: &[],
             named_types: &[],
@@ -1216,7 +1257,7 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
             data_sets: &[],
             reports: &[],
         },
-        ng_proto_iec61850::engineering::observation::Limits::default(),
+        ObservationLimits::default(),
     )?;
     for (base, status, reason) in [
         ("Core:2007B", "matched", None),
@@ -1226,16 +1267,11 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
         let xml = format!(
             r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="diagnostic-owners"/><IED name="IED"><AccessPoint name="AP"><Server><Authentication/><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/><LN lnClass="GGIO" inst="1" lnType="Gio"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="NamPlt" type="Plate"/></LNodeType><LNodeType id="Gio" lnClass="GGIO"><DO name="NamPlt" type="Plate"/><DO name="Ind" type="Sps"/></LNodeType><DOType id="Plate" cdc="LPL"><DA name="ldNs" fc="EX" bType="VisString255"><Val>{base}</Val></DA></DOType><DOType id="Sps" cdc="SPS"><DA name="stVal" fc="ST" bType="BOOLEAN"/></DOType></DataTypeTemplates></SCL>"#
         );
-        let model = ng_proto_iec61850::scl::Document::parse(
-            xml.as_bytes(),
-            ng_proto_iec61850::scl::Limits::default(),
-        )?
-        .compile()?;
+        let model = Document::parse(xml.as_bytes(), Limits::default())?.compile()?;
         let settings = EngineeringSettings::default();
-        let result = namespace::Planner::new(&settings).compile(
-            namespace::Input {
-                captured_declarations:
-                    &ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+        let result = NamespacePlanner::new(&settings).compile(
+            NamespaceInput {
+                captured_declarations: &CapturedDeclarations::Unrecorded {},
                 observation: &observation.servers()[0],
                 declaration: &model.servers()[0],
                 domain: "IEDLD",
@@ -1288,16 +1324,12 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
                         ),
                     )
                 };
-                let wrong = ng_proto_iec61850::scl::Document::parse(
-                    wrong.as_bytes(),
-                    ng_proto_iec61850::scl::Limits::default(),
-                )?
-                .compile()?;
+                let wrong = Document::parse(wrong.as_bytes(), Limits::default())?.compile()?;
                 assert!(
                     matches!(
-                                namespace::Planner::new(&settings).compile(
-                                    namespace::Input {
-                    captured_declarations: &ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                                NamespacePlanner::new(&settings).compile(
+                                    NamespaceInput {
+                    captured_declarations: &CapturedDeclarations::Unrecorded {},
                         observation: &observation.servers()[0],
                                         declaration: &wrong.servers()[0],
                                         domain: "IEDLD",
@@ -1328,7 +1360,7 @@ fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_de
     let (source, original) = Source::parse_nsd(
         Bytes::copy_from_slice(bytes),
         NsdRole::Data,
-        ng_proto_iec61850::nsd::Limits::default(),
+        NsdLimits::default(),
         &mut || Ok(()),
     )?;
     let info = AssetInfo {
@@ -1344,19 +1376,15 @@ fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_de
     }];
     let basis = NamespaceBasis {
         data: vec![info.digest],
-        rules: ng_gateway_sdk::engineering::namespaces::NamespaceRules::Iec71Edition2,
-        presence_rules: ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+        rules: NamespaceRules::Iec71Edition2,
+        presence_rules: PresenceRules::Tr9010Edition1,
         services: vec![],
     };
     let xml = r#"<SCL xmlns="http://www.iec.ch/61850/2003/SCL" version="2007" revision="B" release="4"><Header id="scope-wire"/><IED name="IED"><AccessPoint name="AP"><Server><Authentication/><LDevice inst="LD"><LN0 lnClass="LLN0" inst="" lnType="Zero"/><LN lnClass="GGIO" inst="1" lnType="Gio"><DOI name="Ind"><SDI name="sub" ix="0"><DAI name="dataNs"><Val>Core:2007B</Val></DAI><DAI name="cdcNs"/></SDI><SDI name="sub" ix="1"><DAI name="dataNs"><Val>Core:2007B</Val></DAI></SDI><SDI name="sub" ix="2"><DAI name="dataNs" valKind="Conf"><Val sGroup="1">One:2020A</Val><Val sGroup="2">Two:2020A</Val></DAI></SDI></DOI></LN></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id="Zero" lnClass="LLN0"><DO name="NamPlt" type="Plate"/></LNodeType><LNodeType id="Gio" lnClass="GGIO"><DO name="Ind" type="Sps"/></LNodeType><DOType id="Plate" cdc="LPL"><DA name="ldNs" fc="EX" bType="VisString255"><Val>Core:2007B</Val></DA></DOType><DOType id="Sps" cdc="SPS"><SDO name="sub" type="Child" count="width"/><DA name="width" fc="CF" bType="INT32"><Val>3</Val></DA><DA name="stVal" fc="ST" bType="BOOLEAN"/></DOType><DOType id="Child" cdc="DPS"><DA name="dataNs" fc="EX" bType="VisString255"><Val>Missing:2007B</Val></DA><DA name="cdcNs" fc="EX" bType="VisString255"><Val>Core:2007B</Val></DA></DOType></DataTypeTemplates></SCL>"#;
-    let model = ng_proto_iec61850::scl::Document::parse(
-        xml.as_bytes(),
-        ng_proto_iec61850::scl::Limits::default(),
-    )?
-    .compile()?;
+    let model = Document::parse(xml.as_bytes(), Limits::default())?.compile()?;
     let settings = EngineeringSettings::default();
-    let observation = ng_proto_iec61850::engineering::Model::from_observations(
-        ng_proto_iec61850::engineering::observation::Input {
+    let observation = Model::from_observations(
+        ObservationInput {
             variable_directories: &[],
             domains: &[],
             named_types: &[],
@@ -1364,12 +1392,11 @@ fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_de
             data_sets: &[],
             reports: &[],
         },
-        ng_proto_iec61850::engineering::observation::Limits::default(),
+        ObservationLimits::default(),
     )?;
-    let result = namespace::Planner::new(&settings).compile(
-        namespace::Input {
-            captured_declarations:
-                &ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+    let result = NamespacePlanner::new(&settings).compile(
+        NamespaceInput {
+            captured_declarations: &CapturedDeclarations::Unrecorded {},
             observation: &observation.servers()[0],
             declaration: &model.servers()[0],
             domain: "IEDLD",
@@ -1427,10 +1454,10 @@ fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_de
 async fn native_source_retains_complete_captured_declarations_and_reverifies_originals(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1510,7 +1537,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         return Err("fixture lost MMS".into());
     };
     *declarations =
-        CapturedDeclarationProvenance::try_from(super::super::capture::DeclarationFacts(&claims))?;
+        CapturedDeclarationProvenance::try_from(engineering_capture::DeclarationFacts(&claims))?;
     let snapshot_digest = match declarations {
         CapturedDeclarationProvenance::Published { snapshot_digest } => *snapshot_digest,
         _ => return Err("fixture lost published digest".into()),
@@ -1521,7 +1548,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     let source = Source::parse_mms(
         Bytes::from(serde_json::to_vec(&archive)?),
         metadata,
-        ng_proto_iec61850::scl::Limits::default(),
+        Limits::default(),
     )?;
     let mut host_job = Job::admit(&service.jobs, None)?;
     let (source, model) = service
@@ -1545,7 +1572,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             },
         )
         .await?;
-    let parsing_limits = ng_proto_iec61850::scl::Limits::default();
+    let parsing_limits = Limits::default();
     let unrecorded = Source::parse_mms(base.original.clone(), base.metadata(), parsing_limits)?;
     let (unrecorded, graph) = service
         .compile(
@@ -1570,7 +1597,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         .await?;
     drop(host_job);
     let context = || ReadContext {
-        deadline: std::time::Instant::now() + Duration::from_secs(5),
+        deadline: TimeInstant::now() + Duration::from_secs(5),
         cancel: CancellationToken::new(),
         max_bytes: settings.max_input_bytes,
         max_model_bytes: settings.max_model_bytes,
@@ -1585,9 +1612,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     )?;
     let budget = HostBudgetProvider::new(&auth.original_runtime)?;
     // SAFETY: The installed budget owner remains published throughout the native retain.
-    let receiving = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
-        HostBudget::from_abi(budget.callbacks())
-    }?)?;
+    let receiving = ByteBudget::from_host(unsafe { HostBudget::from_abi(budget.callbacks()) }?)?;
     // SAFETY: The real engineering host retains these callbacks until the test releases them.
     let native_inputs =
         unsafe { NativeEngineeringModelInputs::from_abi(provider.callbacks(), &receiving) }
@@ -1617,7 +1642,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         settings.max_source_work,
         &|| false,
     );
-    let replay = ng_engineering_iec61850::mms_input::compile(&published, &cpu)?;
+    let replay = mms_input::compile(&published, &cpu)?;
     let server = replay.servers().first().ok_or("no observed server")?;
     assert!(server.ied_name.is_none() && server.access_points.is_empty());
     let observed = server
@@ -1633,7 +1658,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     };
     let interrupted = CompileContext::new(cpu.deadline, cpu.max_bytes, cpu.max_work, &interrupt);
     assert!(matches!(
-        ng_engineering_iec61850::mms_input::compile(&published, &interrupted),
+        mms_input::compile(&published, &interrupted),
         Err(DriverError::ServiceUnavailable)
     ));
     let mut foreign_archive = archive.clone();
@@ -1648,7 +1673,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         declarations: DeclarationSource::Unrecorded,
     };
     assert!(matches!(
-        ng_engineering_iec61850::mms_input::compile(&foreign, &cpu),
+        mms_input::compile(&foreign, &cpu),
         Err(DriverError::ValidationError(reason)) if reason == "observed source mixes associations"
     ));
     let mut smaller = context();
@@ -1687,7 +1712,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     without_claims
         .declarations
         .validate(without_claims.source.provenance())?;
-    ng_engineering_iec61850::mms_input::compile(&without_claims, &cpu)?;
+    mms_input::compile(&without_claims, &cpu)?;
     drop(without_claims);
     assert_eq!(service.outputs.available_permits(), original_before);
     assert_eq!(service.source_outputs.available_permits(), before);
@@ -1710,13 +1735,13 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     // Cached models still reverify exact capture and every supporting document original.
     let again = service.inspect_model(observation.digest, context()).await?;
     drop(again);
-    let compiled = ng_driver_iec61850::goose::catalog::Catalog::compile(
-        ng_driver_iec61850::goose::catalog::Reference {
-            declaration: ng_driver_iec61850::goose::catalog::AssetSelection {
+    let compiled = Catalog::compile(
+        Reference {
+            declaration: CatalogAssetSelection {
                 digest: declaration.digest,
                 server: 0,
             },
-            observation: ng_driver_iec61850::goose::catalog::AssetSelection {
+            observation: CatalogAssetSelection {
                 digest: observation.digest,
                 server: 0,
             },
@@ -1726,7 +1751,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             subnetwork: "Station".into(),
         },
         service.as_ref(),
-        ng_driver_iec61850::goose::catalog::Bounds {
+        Bounds {
             max_original_bytes: settings.max_input_bytes,
             max_graph_bytes: settings.max_model_bytes,
             max_type_bytes: settings.max_source_bytes,
@@ -1734,12 +1759,12 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             max_work: settings.max_source_work,
             max_depth: 64,
         },
-        std::time::Instant::now() + Duration::from_secs(5),
+        TimeInstant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )
     .await?;
     let view = compiled
-        .value::<ng_driver_iec61850::goose::catalog::Catalog>()
+        .value::<Catalog>()
         .ok_or("native published catalogue missing")?
         .view()?;
     let DeclarationSource::Published {
@@ -1761,7 +1786,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         return Err("fixture scope provenance".into());
     };
     *declarations = CapturedDeclarationProvenance::try_from(
-        super::super::capture::DeclarationFacts(&foreign_claims),
+        engineering_capture::DeclarationFacts(&foreign_claims),
     )?;
     let mut foreign_archive: Value = serde_json::from_slice(&base.original)?;
     foreign_archive["source"] = serde_json::to_value(&foreign_metadata)?;
@@ -1769,7 +1794,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     let foreign = Source::parse_mms(
         Bytes::from(serde_json::to_vec(&foreign_archive)?),
         foreign_metadata,
-        ng_proto_iec61850::scl::Limits::default(),
+        Limits::default(),
     )?;
     let mut host_job = Job::admit(&service.jobs, None)?;
     let (foreign, graph) = service
@@ -1794,13 +1819,13 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         )
         .await?;
     drop(host_job);
-    let wrong_scope = ng_driver_iec61850::goose::catalog::Catalog::compile(
-        ng_driver_iec61850::goose::catalog::Reference {
-            declaration: ng_driver_iec61850::goose::catalog::AssetSelection {
+    let wrong_scope = Catalog::compile(
+        Reference {
+            declaration: CatalogAssetSelection {
                 digest: declaration.digest,
                 server: 0,
             },
-            observation: ng_driver_iec61850::goose::catalog::AssetSelection {
+            observation: CatalogAssetSelection {
                 digest: foreign.digest,
                 server: 0,
             },
@@ -1810,7 +1835,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             subnetwork: "Station".into(),
         },
         service.as_ref(),
-        ng_driver_iec61850::goose::catalog::Bounds {
+        Bounds {
             max_original_bytes: settings.max_input_bytes,
             max_graph_bytes: settings.max_model_bytes,
             max_type_bytes: settings.max_source_bytes,
@@ -1818,15 +1843,15 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             max_work: settings.max_source_work,
             max_depth: 64,
         },
-        std::time::Instant::now() + Duration::from_secs(5),
+        TimeInstant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )
     .await?;
-    let rejected = ng_driver_iec61850::goose::catalog::Wire::compile(
+    let rejected = Wire::compile(
         Arc::clone(&wrong_scope),
-        ng_driver_iec61850::goose::catalog::WireSelection {
+        WireSelection {
             publisher: [2, 17, 34, 51, 68, 85],
-            vlan: ng_proto_iec61850::goose::wire::Vlan::Tagged {
+            vlan: Vlan::Tagged {
                 identifier: 0,
                 priority: 4,
                 drop_eligible: false,
@@ -1836,16 +1861,13 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             pdu_flag: false,
         },
     );
-    assert!(matches!(
-        rejected,
-        Err(ng_gateway_sdk::error::DriverError::ConfigurationError(_))
-    ));
+    assert!(matches!(rejected, Err(DriverError::ConfigurationError(_))));
     drop(wrong_scope);
     let document = settings.asset_dir.join(format!("{supporting}.source"));
-    let original = std::fs::read(&document)?;
+    let original = fs::read(&document)?;
     let mut changed = original.clone();
     changed[0] ^= 1;
-    std::fs::write(&document, &changed)?;
+    fs::write(&document, &changed)?;
     assert!(matches!(
         native_inputs.read(observation.digest, context()).await,
         Err(DriverError::ValidationError(_))
@@ -1854,14 +1876,14 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         .inspect_model(observation.digest, context())
         .await
         .is_err());
-    std::fs::write(&document, &original)?;
+    fs::write(&document, &original)?;
     let captured = settings
         .asset_dir
         .join(format!("{}.source", observation.digest));
-    let original = std::fs::read(&captured)?;
+    let original = fs::read(&captured)?;
     let mut changed = original.clone();
     changed[0] ^= 1;
-    std::fs::write(&captured, &changed)?;
+    fs::write(&captured, &changed)?;
     assert!(matches!(
         native_inputs.read(observation.digest, context()).await,
         Err(DriverError::ValidationError(_))
@@ -1870,7 +1892,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         .inspect_model(observation.digest, context())
         .await
         .is_err());
-    std::fs::write(&captured, &original)?;
+    fs::write(&captured, &original)?;
     let cancelled = context();
     cancelled.cancel.cancel();
     assert!(service
@@ -1897,10 +1919,10 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
 async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_parts(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -1952,29 +1974,40 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 created_at: Utc::now(),
             },
             contract: IedContract {
-                substitution: vec![ng_gateway_sdk::engineering::declarations::SubstitutionDeclaration {
-                    support: ng_gateway_sdk::engineering::declarations::SupportDeclaration::Unsupported,
-                    source: support.digest, locator: "PICS S17/server; PlantDomain/GGIO1/Ind".into(),
-                    objects: vec![ng_gateway_sdk::engineering::declarations::ObjectScope {
-                        domain: "PlantDomain".into(), logical_node: "GGIO1".into(),
-                        path: vec![ng_gateway_sdk::engineering::declarations::ObjectComponent { name: "Ind".into(), indices: vec![] }],
+                substitution: vec![SubstitutionDeclaration {
+                    support: SupportDeclaration::Unsupported,
+                    source: support.digest,
+                    locator: "PICS S17/server; PlantDomain/GGIO1/Ind".into(),
+                    objects: vec![ObjectScope {
+                        domain: "PlantDomain".into(),
+                        logical_node: "GGIO1".into(),
+                        path: vec![ObjectComponent {
+                            name: "Ind".into(),
+                            indices: vec![],
+                        }],
                     }],
                 }],
                 manufacturer: None,
                 model: None,
                 firmware: None,
                 domains: vec!["PlantDomain".into()],
-                documents: std::iter::once(DocumentReference {
+                documents: iter::once(DocumentReference {
                     digest: support.digest,
                     roles: vec![DocumentRole::VendorDocumentation, DocumentRole::Pics],
                     label: "Laboratory declarations".into(),
                     locator: None,
-                }).chain([base.digest, data_classes.digest, logical_nodes.digest].into_iter().map(|digest| DocumentReference {
-                    digest,
-                    roles: vec![DocumentRole::StandardReference],
-                    label: "Synthetic modelling owner fixture".into(),
-                    locator: None,
-                })).collect(),
+                })
+                .chain(
+                    [base.digest, data_classes.digest, logical_nodes.digest]
+                        .into_iter()
+                        .map(|digest| DocumentReference {
+                            digest,
+                            roles: vec![DocumentRole::StandardReference],
+                            label: "Synthetic modelling owner fixture".into(),
+                            locator: None,
+                        }),
+                )
+                .collect(),
                 parts: [
                     StandardPart::Scl6,
                     StandardPart::Semantics71,
@@ -1993,7 +2026,10 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                     };
                     PartDeclaration {
                         part,
-                        edition: Edition { major: 2, amendment: 0 },
+                        edition: Edition {
+                            major: 2,
+                            amendment: 0,
+                        },
                         publication: "Explicit synthetic owner rule basis".into(),
                         sources: vec![source],
                     }
@@ -2012,7 +2048,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         started_at: now,
         completed_at: now,
         declarations: CapturedDeclarationProvenance::try_from(
-            super::super::capture::DeclarationFacts(&claims),
+            engineering_capture::DeclarationFacts(&claims),
         )?,
     };
     let record = |operation, result| json!({"operation":operation,"response":{"config_epoch":"4","session_epoch":"7","result":result}});
@@ -2070,22 +2106,15 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             {
                 *capture_id = Uuid::new_v4();
                 *declarations = CapturedDeclarationProvenance::try_from(
-                    super::super::capture::DeclarationFacts(&claims),
+                    engineering_capture::DeclarationFacts(&claims),
                 )?;
             }
             let archive = serde_json::to_vec(
                 &json!({"source":metadata,"declarations":claims,"records":records}),
             )?;
-            let _: ng_engineering_iec61850::mms_capture::Archive<
-                '_,
-                AssetSource,
-                CapturedDeclarations,
-            > = serde_json::from_slice(&archive)?;
-            let capture = Source::parse_mms(
-                Bytes::from(archive),
-                metadata,
-                ng_proto_iec61850::scl::Limits::default(),
-            )?;
+            let _: Archive<'_, AssetSource, CapturedDeclarations> =
+                serde_json::from_slice(&archive)?;
+            let capture = Source::parse_mms(Bytes::from(archive), metadata, Limits::default())?;
             let mut host_job = Job::admit(&service.jobs, None)?;
             let (capture, graph) = service
                 .compile(
@@ -2116,12 +2145,12 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         }
     };
     let observed = persist_capture(claims.clone()).await?;
-    let reference = ng_driver_iec61850::goose::catalog::Reference {
-        declaration: ng_driver_iec61850::goose::catalog::AssetSelection {
+    let reference = Reference {
+        declaration: CatalogAssetSelection {
             digest: declaration.digest,
             server: 0,
         },
-        observation: ng_driver_iec61850::goose::catalog::AssetSelection {
+        observation: CatalogAssetSelection {
             digest: observed.digest,
             server: 0,
         },
@@ -2132,11 +2161,11 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
     };
     let namespaces = NamespaceBasis {
         data: vec![base.digest, data_classes.digest, logical_nodes.digest],
-        rules: ng_gateway_sdk::engineering::namespaces::NamespaceRules::Iec71Edition2,
-        presence_rules: ng_gateway_sdk::engineering::namespaces::PresenceRules::Tr9010Edition1,
+        rules: NamespaceRules::Iec71Edition2,
+        presence_rules: PresenceRules::Tr9010Edition1,
         services: vec![],
     };
-    let bounds = ng_driver_iec61850::goose::catalog::Bounds {
+    let bounds = Bounds {
         max_original_bytes: settings.max_input_bytes,
         max_graph_bytes: settings.max_model_bytes,
         max_type_bytes: settings.max_source_bytes,
@@ -2148,7 +2177,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
     let private_cdc = service
         .import_nsd(
             NsdRole::Data,
-            std::str::from_utf8(include_bytes!(
+            std_str::from_utf8(include_bytes!(
                 "../../../../ng-gateway-protocols/iec61850/tests/fixtures/goose-engineering/data-classes.nsd"
             ))?
             .replacen("revision=\"A\">", "revision=\"A\" namespaceType=\"private\">", 1)
@@ -2215,14 +2244,14 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         let mut invalid_source = reference.clone();
         invalid_source.observation.digest = rejected.digest;
         let admission_before = service.source_outputs.available_permits();
-        let failed = ng_driver_iec61850::goose::preparation::PreparedSource::compile(
-            ng_driver_iec61850::goose::preparation::Request {
+        let failed = PreparedSource::compile(
+            Request {
                 source: invalid_source,
                 namespaces: invalid_namespaces,
             },
             service.as_ref(),
             bounds,
-            std::time::Instant::now() + Duration::from_secs(10),
+            TimeInstant::now() + Duration::from_secs(10),
             CancellationToken::new(),
         )
         .await;
@@ -2230,10 +2259,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             .err()
             .ok_or("invalid capture admitted native source")?;
         assert!(
-            matches!(
-                failure,
-                ng_gateway_sdk::error::DriverError::ConfigurationError(_)
-            ),
+            matches!(failure, DriverError::ConfigurationError(_)),
             "invalid six-part capture {mutation} must reject configuration: {failure:?}"
         );
         assert_eq!(
@@ -2245,9 +2271,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         // Static factory model conversion is exercised without unsafe FFI ownership or network IO.
-        let factory = ng_driver_iec61850::converter::Iec61850Converter;
+        let factory = converter::Iec61850Converter;
         let mut policy = GooseConfig {
-            capture: ng_driver_iec61850::goose::capture::Policy {
+            capture: Policy {
                 interface: "qualification".into(),
                 max_frame_bytes: 9216,
                 kernel_buffer_bytes: 64 * 1024,
@@ -2255,22 +2281,22 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 max_batch_bytes: 64 * 1024,
                 max_timestamp_error_us: 2000,
             },
-            sources: vec![configuration::Source {
+            sources: vec![ConfigurationSource {
                 id: "qualified-events".into(),
                 reference: reference.clone(),
                 namespaces: namespaces.clone(),
                 publisher: [2, 17, 34, 51, 68, 85],
-                tag: configuration::Tag::Tagged {
+                tag: ConfigurationTag::Tagged {
                     identifier: 0,
                     priority: 4,
                 },
-                traffic_domain: configuration::TrafficDomain::Normal,
+                traffic_domain: ConfigurationTrafficDomain::Normal,
                 tal_multiplier: 1,
                 expiry_offset_ms: 0,
                 max_tal_ms: 5000,
                 recovery_confirmations: 2,
             }],
-            limits: configuration::Limits {
+            limits: ConfigurationLimits {
                 compilation: bounds,
                 max_sources: 1,
                 max_points: 2,
@@ -2291,10 +2317,10 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             shutdown_timeout_ms: 2000,
             health_interval_ms: 5,
         };
-        let native = std::env::var("NG_IEC61850_PREPARED_CAPTURE_INTERFACE").ok();
+        let native = env::var("NG_IEC61850_PREPARED_CAPTURE_INTERFACE").ok();
         if let Some(interface) = &native {
             policy.capture.interface = interface.clone();
-            let mac = std::env::var("NG_IEC61850_PREPARED_PUBLISHER_MAC")?;
+            let mac = env::var("NG_IEC61850_PREPARED_PUBLISHER_MAC")?;
             let bytes = mac
                 .split(':')
                 .map(|byte| u8::from_str_radix(byte, 16))
@@ -2312,17 +2338,17 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             period: None,
             status: Status::Enabled,
             connection_policy: ConnectionPolicy::default(),
-            driver_config: serde_json::to_value(ng_driver_iec61850::config::ChannelConfig::Goose(
-                Box::new(policy.clone()),
-            ))?,
+            driver_config: serde_json::to_value(ChannelConfig::Goose(Box::new(policy.clone())))?,
         };
-        if std::env::var_os("NG_PHASE01_IEC61850_IMAGE").is_some() {
-            crate::southward::ingress::tests::native_driver::native_material::exercise_goose_material(
+        if env::var_os("NG_PHASE01_IEC61850_IMAGE").is_some() {
+            native_material::exercise_goose_material(
                 &auth.original_runtime,
                 auth.repository().revocation_store(),
-                Arc::clone(&service) as Arc<dyn ng_gateway_sdk::engineering::Originals>,
+                Arc::clone(&service) as Arc<dyn Originals>,
                 &model,
-                &settings.asset_dir.join(format!("{}.source", support.digest)),
+                &settings
+                    .asset_dir
+                    .join(format!("{}.source", support.digest)),
                 || service.models.available_permits(),
             )
             .await?;
@@ -2332,11 +2358,11 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         polling.collection_type = CollectionType::Collection;
         polling.period = Some(1000);
         assert!(factory.convert_runtime_channel(polling).is_err());
-        let context = ng_gateway_sdk::southward::preparation::Context {
+        let context = Context {
             channel: Arc::clone(&channel),
-            originals: Arc::clone(&service) as Arc<dyn ng_gateway_sdk::engineering::Originals>,
-            revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            deadline: std::time::Instant::now() + Duration::from_secs(10),
+            originals: Arc::clone(&service) as Arc<dyn Originals>,
+            revocations: Arc::new(revocation::Unavailable),
+            deadline: TimeInstant::now() + Duration::from_secs(10),
             cancel: CancellationToken::new(),
         };
         let resources = IecConnector::prepare_configuration(context.clone())
@@ -2367,7 +2393,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             unit: None,
             min_value: None,
             max_value: None,
-            transform: ng_gateway_sdk::transform::Transform::default(),
+            transform: Transform::default(),
             driver_config: json!({"kind":"gooseRead","configuration":{"sourceId":"qualified-events",
                 "value":{"memberIndex":0,"path":[]},"quality":null,"time":null}}),
         };
@@ -2375,29 +2401,21 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         write.access_mode = AccessMode::Write;
         assert!(factory.convert_runtime_point(write).is_err());
         let point = factory.convert_runtime_point(point_model)?;
-        let host_prepared = ng_gateway_sdk::southward::preparation::Prepared::new(
-            Arc::clone(&resources),
-            Arc::new(()),
-        );
+        let host_prepared = Prepared::new(Arc::clone(&resources), Arc::new(()));
         let (native_context, fixture) =
-            crate::southward::ingress::tests::goose::native_factory_context(
-                Arc::clone(&channel),
-                device,
-                point,
-                host_prepared,
-            )?;
+            goose::native_factory_context(Arc::clone(&channel), device, point, host_prepared)?;
         let registry = Arc::clone(&native_context.ethernet_captures);
         let mut missing = native_context.clone();
         missing.prepared = None;
         assert!(matches!(
             IecConnector::new(missing).await,
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(_))
+            Err(DriverError::ConfigurationError(_))
         ));
         let mut incomplete = native_context.clone();
         incomplete.points_by_device.clear();
         assert!(matches!(
             IecConnector::new(incomplete).await,
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(_))
+            Err(DriverError::ConfigurationError(_))
         ));
         assert_eq!(
             registry.reserved_bytes()?,
@@ -2411,9 +2429,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             "construction retains only model admission"
         );
         if native.is_some() {
-            let peer = std::env::var("NG_IEC61850_PREPARED_PEER")?;
-            let interface = std::env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
-            let mut publisher = tokio::process::Command::new(peer);
+            let peer = env::var("NG_IEC61850_PREPARED_PEER")?;
+            let interface = env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
+            let mut publisher = Command::new(peer);
             publisher.arg(interface);
             fixture.exercise_native(connector, publisher).await?;
         } else {
@@ -2428,19 +2446,19 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         let original = settings
             .asset_dir
             .join(format!("{}.source", support.digest));
-        let bytes = tokio::fs::read(&original).await?;
+        let bytes = tokio_fs::read(&original).await?;
         let mut changed = bytes.clone();
         changed[0] ^= 1;
-        tokio::fs::write(&original, &changed).await?;
+        tokio_fs::write(&original, &changed).await?;
         assert!(
             resources.verify(context.clone()).await.is_err(),
             "cached source verification must rehash supporting originals"
         );
-        tokio::fs::write(&original, bytes).await?;
+        tokio_fs::write(&original, bytes).await?;
         resources.verify(context).await?;
         drop(resources);
         // Exercise the sole real coordinator with native conversion and original qualification.
-        let publication_fixture = super::super::goose_publication_fixture::coordinator(
+        let publication_fixture = goose_publication_fixture::coordinator(
             &auth.repository(),
             &auth.db,
             Arc::clone(&service),
@@ -2454,12 +2472,12 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         object.remove("sources");
         object.insert("protocol".into(), "goose".into());
         let acquisition = PublicationAcquisition::Goose {
-            mapping: intent::MappingRequest {
-                devices: vec![intent::Device {
+            mapping: IntentMappingRequest {
+                devices: vec![Device {
                     domain: "PlantDomain".into(),
                     name: "Published GOOSE device".into(),
                 }],
-                sources: vec![intent::Source {
+                sources: vec![EngineeringGoosePublicationSource {
                     id: "qualified-events".into(),
                     selection: SourceRequest {
                         namespaces: namespaces.clone(),
@@ -2477,23 +2495,23 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                         subnetwork: reference.subnetwork.clone(),
                     },
                     publisher: policy.sources[0].publisher,
-                    tag: intent::Tag::Tagged {
+                    tag: Tag::Tagged {
                         identifier: 0,
                         priority: 4,
                     },
-                    traffic_domain: intent::TrafficDomain::Normal,
+                    traffic_domain: TrafficDomain::Normal,
                     tal_multiplier: 1,
                     expiry_offset_ms: 0,
                     max_tal_ms: 5000,
                     recovery_confirmations: 2,
                 }],
-                points: vec![intent::Point {
+                points: vec![EngineeringGoosePublicationPoint {
                     source_index: 0,
                     name: "Published value".into(),
                     key: "published-value".into(),
-                    r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
+                    r#type: CommonDataPointType::Telemetry,
                     unit: None,
-                    value: intent::Field {
+                    value: EngineeringGoosePublicationField {
                         member_index: 0,
                         path: vec![],
                     },
@@ -2507,9 +2525,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             channel: PublicationChannel {
                 name: "qualified-goose-publication".into(),
                 driver_id: 1,
-                status: ng_gateway_domain::enums::common::Status::Disabled,
+                status: CommonStatus::Disabled,
                 period: None,
-                report_type: ng_gateway_domain::enums::common::ReportType::Change,
+                report_type: CommonReportType::Change,
                 connection_policy: ConnectionPolicy::default(),
                 connection_config: connection,
             },
@@ -2541,9 +2559,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             .authorize(
                 principal.user_id,
                 principal.credential_generation,
-                &ng_gateway_domain::authentication::Permission::AnyRole(vec![
-                    ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into(),
-                ]),
+                &Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
             )
             .await?;
         proposal.authorize(preview_digest, principal.clone(), decision)?;
@@ -2632,7 +2648,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                     channel_id: published_channel,
                     base_revision: state.desired_revision_value()?.to_string().parse()?,
                 };
-                enabled.channel.status = ng_gateway_domain::enums::common::Status::Enabled;
+                enabled.channel.status = CommonStatus::Enabled;
                 let reviewed = service
                     .prepare_publication_fixture(
                         declaration.digest,
@@ -2651,8 +2667,8 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                     )
                     .await?;
                 candidate.authorize(expected, principal.clone(), decision)?;
-                let peer = std::env::var("NG_IEC61850_PREPARED_PEER")?;
-                let peer_interface = std::env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
+                let peer = env::var("NG_IEC61850_PREPARED_PEER")?;
+                let peer_interface = env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
                 let (committed, observed) = tokio::join!(
                     coordinator.publish_fixture(candidate),
                     publication_fixture.observe_publisher(
@@ -2664,10 +2680,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 let committed = committed?;
                 observed?;
                 assert_eq!(committed.publication.desired_revision, "2");
-                assert_eq!(
-                    committed.configuration.state,
-                    ng_gateway_domain::domain::configuration::ConfigurationState::Active
-                );
+                assert_eq!(committed.configuration.state, ConfigurationState::Active);
             }
             Ok::<_, Box<dyn Error>>(())
         }
@@ -2676,14 +2689,12 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         shutdown?;
         native_publication?;
         if native.is_some() {
-            let fresh = super::super::goose_publication_fixture::Fixture::attach(
-                &auth.repository(),
-                Arc::clone(&service),
-            )
-            .await?;
+            let fresh =
+                GoosePublicationFixtureFixture::attach(&auth.repository(), Arc::clone(&service))
+                    .await?;
             let restored = async {
-                let peer = std::env::var("NG_IEC61850_PREPARED_PEER")?;
-                let interface = std::env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
+                let peer = env::var("NG_IEC61850_PREPARED_PEER")?;
+                let interface = env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
                 let (restored, observed) = tokio::join!(
                     fresh.coordinator.restore(),
                     fresh.observe_publisher(published_channel, &peer, &interface)
@@ -2708,29 +2719,29 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         drop(coordinator);
         drop(publication_fixture);
     }
-    let prepared = ng_driver_iec61850::goose::preparation::PreparedSource::compile(
-        ng_driver_iec61850::goose::preparation::Request {
+    let prepared = PreparedSource::compile(
+        Request {
             source: reference.clone(),
             namespaces: namespaces.clone(),
         },
         service.as_ref(),
         bounds,
-        std::time::Instant::now() + Duration::from_secs(10),
+        TimeInstant::now() + Duration::from_secs(10),
         CancellationToken::new(),
     )
     .await?;
     assert_eq!(
         prepared
-            .value::<ng_driver_iec61850::goose::preparation::PreparedSource>()
+            .value::<PreparedSource>()
             .ok_or("prepared source")?
             .scope_count(),
         3
     );
-    let wire = ng_driver_iec61850::goose::preparation::PreparedSource::wire(
+    let wire = PreparedSource::wire(
         Arc::clone(&prepared),
-        ng_driver_iec61850::goose::catalog::WireSelection {
+        WireSelection {
             publisher: [2, 17, 34, 51, 68, 85],
-            vlan: ng_proto_iec61850::goose::wire::Vlan::Tagged {
+            vlan: Vlan::Tagged {
                 identifier: 0,
                 priority: 4,
                 drop_eligible: false,

@@ -11,13 +11,23 @@ use super::{
     quota_meter::{EngineeringJobQuota, EngineeringPermit, EngineeringQuotaMeter, Lane},
     validator::{Dialect, SchemaValidator},
 };
-use crate::configuration::{publication::PreparedPublication, ConfigurationCoordinator};
+#[cfg(test)]
+use crate::request_input_fixture;
+use crate::{
+    configuration::{publication::PreparedPublication, ConfigurationCoordinator},
+    engineering::{
+        goose_mapping::{self, SourceInput},
+        observed,
+    },
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use ng_engineering_iec61850::{mms_replay, nsd_input::NamespaceFacts};
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
+    authentication::{
+        AuthenticatedPrincipal, AuthenticationAuthority, AuthorizationDecision, Permission,
+    },
     domain::{
         engineering::{
             AssetInfo, AssetPreview, AssetSource, BrowsePage, BrowseRequest, CaptureRequest,
@@ -25,22 +35,25 @@ use ng_gateway_domain::{
             MappingPreview, MappingRequest,
         },
         engineering_goose::{SourcePlan, SourceRequest},
-        engineering_publication::{IedContractRecord, PublicationRequest},
+        engineering_publication::{
+            IedContractRecord, PublicationAcquisition, PublicationMapping, PublicationRequest,
+        },
         ied_contract::CapturedDeclarations,
         resource_quota::{
             engineering_admission::EngineeringAdmissionQuotaSnapshot,
             engineering_validator::EngineeringValidatorQuotaSnapshot, QuotaAmount, QuotaUsage,
         },
     },
-    error::{engineering::EngineeringError, NGError, NGResult},
+    error::{auth::AuthError, engineering::EngineeringError, NGError, NGResult},
     ports::{
         capability::{Capabilities, CapabilityBinding},
         engineering::{Engineering, EngineeringBodyReservation, EngineeringOutput},
         engineering_publication::{
-            AssetCommit, CaptureWrite, CaptureWriteRuntime, EngineeringAssetReader,
-            EngineeringCaptureStore,
+            AssetCommit, CaptureCommitFence, CaptureWrite, CaptureWriteRuntime,
+            EngineeringAssetReader, EngineeringCaptureStore,
         },
     },
+    rbac,
     settings::{EngineeringAssetQuotaLimits, EngineeringSettings},
     web::input::{InputRetention, RequestInput},
 };
@@ -57,27 +70,35 @@ use ng_gateway_sdk::{
     engineering::{
         declarations::{IedContract, MAX_CONTRACT_BYTES},
         model_input::{ModelBounds, ModelInput},
-        AssetDigest, CapturedDeclarationProvenance, Compiled, DeclarationSource, Original,
+        AssetDigest, CapturedDeclarationProvenance, Compilation, CompilationOutput, CompileContext,
+        Compiled, DeclarationSource, Graph, NsdIdentity, NsdRole, Original, Originals, Provenance,
         ReadContext,
     },
     error::{DriverError, DriverResult},
     ffi::abi::{NgNsdParseLimits, NgSclParseLimits},
 };
-use ng_proto_iec61850::{engineering::Model, nsd, scl::Limits};
+use ng_proto_iec61850::{
+    engineering::{comparison::Error as ComparisonError, Model},
+    error::ProtocolError,
+    nsd::{self, Document, Error as NsdError, Limits as NgProtoIec61850NsdLimits},
+    scl::Limits,
+};
+use nsd::{schema::Format, Limits as NsdLimits};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    io,
+    io::ErrorKind as StdErrorKind,
+    mem,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex, Weak,
+        Arc, Mutex as StdMutex, OnceLock, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant as TimeInstant, SystemTime},
 };
 use tokio::{
     runtime::{Handle, PreparedBlockingTask},
     sync::{oneshot, Mutex, Semaphore},
-    time::{timeout_at, Instant},
+    time::{self, timeout_at, Instant},
 };
 use tokio_util::{context::TokioContext, sync::CancellationToken};
 use tracing::debug;
@@ -103,7 +124,7 @@ struct NativeJob<F, R> {
 /// Parsed source data retires before the compiled model reservation which also covers it.
 struct SourceOwner {
     source: Source,
-    _model: Option<Arc<dyn ng_gateway_sdk::engineering::Graph>>,
+    _model: Option<Arc<dyn Graph>>,
     // NSD construction credit remains with its source until that source is destroyed.
     _source_admission: Option<EngineeringPermit>,
 }
@@ -174,7 +195,7 @@ impl Job {
             ))?);
             let (work, result) = BlockingWork::new(original, move || move || Ok(packet.run()))
                 .map_err(|error| {
-                    if error.kind() == io::ErrorKind::OutOfMemory {
+                    if error.kind() == StdErrorKind::OutOfMemory {
                         EngineeringError::Capacity("engineering native data storage")
                     } else {
                         EngineeringError::io("prepare engineering native data", error)
@@ -270,9 +291,9 @@ impl EngineeringBodyReservation for PageReservation {
 /// Per-entry tick is cache recency only, never a protocol/source clock.
 struct CacheEntry {
     /// Exact validated provenance is bounded by the source contract and cache entry count.
-    source: ng_gateway_domain::domain::engineering::AssetSource,
+    source: AssetSource,
     /// Shared immutable graph holds its own model reservation.
-    graph: Arc<dyn ng_gateway_sdk::engineering::Graph>,
+    graph: Arc<dyn Graph>,
     /// Monotonic local cache ordering.
     tick: u64,
 }
@@ -335,7 +356,7 @@ enum Work {
     },
     /// Explicit namespace ingestion cannot be selected by sniffing supporting documents.
     Nsd {
-        role: ng_gateway_sdk::engineering::NsdRole,
+        role: NsdRole,
         bytes: Vec<u8>,
         principal: AuthenticatedPrincipal,
     },
@@ -364,15 +385,8 @@ enum Work {
         max_bytes: usize,
         max_model_bytes: usize,
     },
-    /// Exercise the host management model cache through its original worker.
-    #[cfg(test)]
-    InspectModel {
-        digest: AssetDigest,
-        max_bytes: usize,
-        max_model_bytes: usize,
-    },
     /// Native synchronous compilation shares this owner's CPU and retained model admission.
-    Compilation(Box<dyn ng_gateway_sdk::engineering::Compilation>),
+    Compilation(Box<dyn Compilation>),
     /// Digest-bound read-only metadata traversal.
     Browse {
         digest: AssetDigest,
@@ -392,19 +406,27 @@ enum Work {
 }
 
 struct SourceCommit<'a> {
-    binding: Option<&'a dyn CapabilityBinding>,
+    binding: Option<Arc<dyn CapabilityBinding>>,
     principal: &'a AuthenticatedPrincipal,
     policy_revision: i64,
 }
 
 struct AssetCommitRuntime<'a> {
     service: &'a EngineeringService,
-    binding: Option<&'a dyn CapabilityBinding>,
+    binding: Option<Arc<dyn CapabilityBinding>>,
     cancelled: &'a CancellationToken,
     deadline: Instant,
 }
 
 impl CaptureWriteRuntime for AssetCommitRuntime<'_> {
+    fn fence(&self) -> CaptureCommitFence {
+        CaptureCommitFence {
+            stopping: Arc::clone(&self.service.stopping),
+            cancelled: self.cancelled.clone(),
+            deadline: self.deadline,
+            binding: self.binding.clone(),
+        }
+    }
     fn check(&self) -> NGResult<()> {
         self.service
             .check(self.cancelled, self.deadline)
@@ -412,7 +434,7 @@ impl CaptureWriteRuntime for AssetCommitRuntime<'_> {
     }
 
     fn check_binding(&self) -> NGResult<()> {
-        if let Some(binding) = self.binding {
+        if let Some(binding) = &self.binding {
             binding.check_runtime()?;
         }
         Ok(())
@@ -435,12 +457,8 @@ impl CaptureWriteRuntime for AssetCommitRuntime<'_> {
 
 /// Typed host response, with no dynamic protocol-driver factory dependency.
 enum Reply {
-    #[cfg(test)]
-    InspectedModel(InspectedModel),
     /// Preserve native compiler errors independently of host storage/task failures.
-    Compilation(
-        ng_gateway_sdk::error::DriverResult<Arc<ng_gateway_sdk::engineering::CompilationOutput>>,
-    ),
+    Compilation(DriverResult<Arc<CompilationOutput>>),
     /// Committed metadata is independent of a compiled model.
     Info(AssetInfo),
     Contract(Box<EngineeringOutput<Option<IedContractRecord>>>),
@@ -468,7 +486,7 @@ pub struct EngineeringService {
     asset_reader: Arc<dyn EngineeringAssetReader>,
     capture_store: Arc<dyn EngineeringCaptureStore>,
     /// Actual runtime-bound observation port is installed once after southward ownership exists.
-    capabilities: std::sync::OnceLock<Arc<dyn Capabilities>>,
+    capabilities: OnceLock<Arc<dyn Capabilities>>,
     /// Import authorization is available independently of the optional live discovery port.
     authentication: Arc<dyn AuthenticationAuthority>,
     /// Full startup resource policy.
@@ -506,7 +524,7 @@ pub struct EngineeringService {
     /// Keeps worker owners joinable even after a caller stops waiting.
     tasks: Mutex<TaskSet<()>>,
     /// Fences new work before shutdown cancellation.
-    stopping: AtomicBool,
+    stopping: Arc<AtomicBool>,
     /// All owned workers inherit cancellation from this root.
     stopped: CancellationToken,
 }
@@ -609,7 +627,7 @@ impl EngineeringService {
             original,
             asset_reader,
             capture_store,
-            capabilities: std::sync::OnceLock::new(),
+            capabilities: OnceLock::new(),
             authentication,
             jobs: EngineeringJobQuota::new(settings.max_jobs, &quota),
             quota,
@@ -632,7 +650,7 @@ impl EngineeringService {
             cache: StdMutex::new(Cache::default()),
             publication: Arc::new(Mutex::new(())),
             tasks: Mutex::new(tasks),
-            stopping: AtomicBool::new(false),
+            stopping: Arc::new(AtomicBool::new(false)),
             stopped: CancellationToken::new(),
         }))
     }
@@ -683,7 +701,7 @@ impl EngineeringService {
         Ok(EngineeringAdmissionQuotaSnapshot {
             owner_id: self.quota.owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: std::time::SystemTime::now().into(),
+            sampled_at: SystemTime::now().into(),
             accepting: !self.stopping.load(Ordering::Acquire),
             jobs: counts.jobs.usage(self.settings.max_jobs),
             cached_models: QuotaUsage {
@@ -753,7 +771,7 @@ impl EngineeringService {
         EngineeringValidatorQuotaSnapshot {
             owner_id: self.quota.owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: std::time::SystemTime::now().into(),
+            sampled_at: SystemTime::now().into(),
             accepting,
             validator_ready: accepting && self.validator.is_some(),
             request_timeout_ms: QuotaAmount(self.settings.request_timeout_ms),
@@ -774,22 +792,20 @@ impl EngineeringService {
     async fn authorize_import(
         &self,
         principal: &AuthenticatedPrincipal,
-    ) -> NGResult<ng_gateway_domain::authentication::AuthorizationDecision> {
+    ) -> NGResult<AuthorizationDecision> {
         let decision = self
             .authentication
             .authorize(
                 principal.user_id,
                 principal.credential_generation,
                 &Permission::Any(vec![
-                    Permission::AnyRole(vec![
-                        ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into()
-                    ]),
+                    Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
                     Permission::Scope("engineering:write".into()),
                 ]),
             )
             .await?;
         if !decision.allowed || decision.credential_generation != principal.credential_generation {
-            return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
+            return Err(AuthError::Forbidden.into());
         }
         Ok(decision)
     }
@@ -843,7 +859,7 @@ impl EngineeringService {
         &self,
         channel_id: i32,
         revision: u64,
-        deadline: std::time::Instant,
+        deadline: TimeInstant,
     ) -> NGResult<()> {
         match self
             .submit(
@@ -887,6 +903,25 @@ impl EngineeringService {
 
     /// Submit into an owned task, then bound the caller's observation lifetime separately.
     async fn submit(&self, work: Work, requested_deadline: Option<Instant>) -> NGResult<Reply> {
+        self.submit_job(
+            requested_deadline,
+            move |service, job, cancelled, deadline| async move {
+                service.run(work, job, &cancelled, deadline).await
+            },
+        )
+        .await
+    }
+
+    /// Retain a typed job input, its execution slot and its original deadline in the worker.
+    async fn submit_job<T, F>(
+        &self,
+        requested_deadline: Option<Instant>,
+        run: impl FnOnce(Arc<Self>, Job, CancellationToken, Instant) -> F + Send + 'static,
+    ) -> NGResult<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = NGResult<T>> + Send + 'static,
+    {
         if self.stopping.load(Ordering::Acquire) {
             return Err(EngineeringError::Stopping.into());
         }
@@ -909,7 +944,7 @@ impl EngineeringService {
             let job_cancel = cancelled.clone();
             tasks
                 .try_spawn_on(&self.runtime, move || async move {
-                    let result = service.run(work, job, &job_cancel, deadline).await;
+                    let result = run(service, job, job_cancel, deadline).await;
                     if send.send(result).is_err() {
                         debug!("engineering worker completed after its caller disconnected");
                     }
@@ -1019,10 +1054,9 @@ impl EngineeringService {
             Work::Compilation(compiler) => {
                 let bytes = compiler.max_bytes();
                 let work = compiler.max_work();
-                let overhead =
-                    std::mem::size_of::<ng_gateway_sdk::engineering::CompilationOutput>()
-                        + 2 * std::mem::size_of::<usize>()
-                        + std::mem::size_of::<BackingOwner<EngineeringPermit, ByteLease>>();
+                let overhead = mem::size_of::<CompilationOutput>()
+                    + 2 * mem::size_of::<usize>()
+                    + mem::size_of::<BackingOwner<EngineeringPermit, ByteLease>>();
                 if bytes == 0 || bytes > self.settings.max_model_bytes {
                     self.quota.refuse_model_envelope();
                     return Err(EngineeringError::Capacity(
@@ -1053,32 +1087,25 @@ impl EngineeringService {
                         (Some(reservation), Some(storage)),
                         move |reservation| {
                             let cancelled = || cancellation.is_cancelled();
-                            let context = ng_gateway_sdk::engineering::CompileContext::new(
-                                deadline.into_std(),
-                                bytes,
-                                work,
-                                &cancelled,
-                            );
+                            let context =
+                                CompileContext::new(deadline.into_std(), bytes, work, &cancelled);
                             context.check()?;
                             let value = compiler.execute(context)?;
                             if value.retained_bytes == 0 || value.retained_bytes > bytes {
-                                return Err(
-                                    ng_gateway_sdk::error::DriverError::ResourceExhausted {
-                                        resource:
-                                            "native source compiler returned an unadmitted value"
-                                                .into(),
-                                    },
-                                );
+                                return Err(DriverError::ResourceExhausted {
+                                    resource: "native source compiler returned an unadmitted value"
+                                        .into(),
+                                });
                             }
                             let retained_bytes = value.retained_bytes;
                             let (model, storage) = reservation;
                             let mut model = model.take().ok_or_else(|| {
-                                ng_gateway_sdk::error::DriverError::ExecutionError(
+                                DriverError::ExecutionError(
                                     "native compilation reservation is absent".into(),
                                 )
                             })?;
                             let retained = model.split(retained_bytes).ok_or_else(|| {
-                                ng_gateway_sdk::error::DriverError::ExecutionError(
+                                DriverError::ExecutionError(
                                     "native source result admission cannot be retained".into(),
                                 )
                             })?;
@@ -1087,13 +1114,11 @@ impl EngineeringService {
                                     "native compilation result storage is absent".into(),
                                 )
                             })?;
-                            Ok(Arc::new(
-                                ng_gateway_sdk::engineering::CompilationOutput::new(
-                                    value.value,
-                                    retained_bytes,
-                                    Box::new(BackingOwner::new(retained, storage)),
-                                ),
-                            ))
+                            Ok(Arc::new(CompilationOutput::new(
+                                value.value,
+                                retained_bytes,
+                                Box::new(BackingOwner::new(retained, storage)),
+                            )))
                         },
                     )
                     .await?
@@ -1195,13 +1220,14 @@ impl EngineeringService {
                 coordinator,
             } => {
                 match &request.acquisition {
-                    ng_gateway_domain::domain::engineering_publication::PublicationAcquisition::Mms {mapping,contract}=>{
+                    PublicationAcquisition::Mms { mapping, contract } => {
                         self.validate_mapping(mapping)?;
                         contract.validate()?;
                     }
-                    ng_gateway_domain::domain::engineering_publication::PublicationAcquisition::Goose {mapping}=>{
-                        super::goose_mapping::validate(digest,mapping,&self.settings)
-                            .inspect_err(|_| self.observe_mapping_item_refusal(mapping.points.len()))?;
+                    PublicationAcquisition::Goose { mapping } => {
+                        goose_mapping::validate(digest, mapping, &self.settings).inspect_err(
+                            |_| self.observe_mapping_item_refusal(mapping.points.len()),
+                        )?;
                     }
                 }
                 let snapshot_admission = self
@@ -1230,16 +1256,32 @@ impl EngineeringService {
                     .load_model(&mut job, &info, cancelled, deadline)
                     .await?;
                 let mut goose_inputs = Vec::new();
-                if let ng_gateway_domain::domain::engineering_publication::PublicationAcquisition::Goose {mapping}=&request.acquisition {
-                    if !matches!(info.source,AssetSource::Scl {..}) {return Err(EngineeringError::InvalidInput("GOOSE publication primary original must be SCL".into()).into());}
-                    goose_inputs.try_reserve_exact(mapping.sources.len()).map_err(|_|EngineeringError::Capacity("GOOSE publication source references"))?;
+                if let PublicationAcquisition::Goose { mapping } = &request.acquisition {
+                    if !matches!(info.source, AssetSource::Scl { .. }) {
+                        return Err(EngineeringError::InvalidInput(
+                            "GOOSE publication primary original must be SCL".into(),
+                        )
+                        .into());
+                    }
+                    goose_inputs
+                        .try_reserve_exact(mapping.sources.len())
+                        .map_err(|_| {
+                            EngineeringError::Capacity("GOOSE publication source references")
+                        })?;
                     for source in &mapping.sources {
-                        self.check(cancelled,deadline)?;
-                        let observation=self.info(source.selection.observation.digest).await?;
-                        GoosePlanner::validate_sources(&info,&observation)?;
-                        let graph=self.load_model(&mut job, &observation,cancelled,deadline).await?;
-                        let declarations=self.native_declarations(&mut job, &observation,None,cancelled,deadline).await?;
-                        goose_inputs.push(super::goose_mapping::SourceInput {observation:graph,declarations});
+                        self.check(cancelled, deadline)?;
+                        let observation = self.info(source.selection.observation.digest).await?;
+                        GoosePlanner::validate_sources(&info, &observation)?;
+                        let graph = self
+                            .load_model(&mut job, &observation, cancelled, deadline)
+                            .await?;
+                        let declarations = self
+                            .native_declarations(&mut job, &observation, None, cancelled, deadline)
+                            .await?;
+                        goose_inputs.push(SourceInput {
+                            observation: graph,
+                            declarations,
+                        });
                     }
                 }
                 let snapshot = coordinator
@@ -1249,24 +1291,53 @@ impl EngineeringService {
                 let settings = self.settings.clone();
                 let material_coordinator = Arc::clone(&coordinator);
                 let compile_cancelled = cancelled.clone();
-                let (proposal, (snapshot_admission, _)) = job.blocking(&self.runtime, &self.original, (snapshot_admission, Some(output)), move |retained| {
-                        let mapping=match &request.acquisition {
-                            ng_gateway_domain::domain::engineering_publication::PublicationAcquisition::Mms {mapping,..}=>
-                                ng_gateway_domain::domain::engineering_publication::PublicationMapping::from(Mapper::new(model.model(),settings.max_mapping_points,settings.max_mapping_bytes).compile(digest,mapping)?),
-                            ng_gateway_domain::domain::engineering_publication::PublicationAcquisition::Goose {mapping}=>
-                                ng_gateway_domain::domain::engineering_publication::PublicationMapping::from(super::goose_mapping::compile(digest,mapping,model.model(),&goose_inputs,&settings,&mut ||{
-                                    if compile_cancelled.is_cancelled() {Err(EngineeringError::Stopping)}
-                                    else if Instant::now()>=deadline {Err(EngineeringError::Deadline)}else{Ok(())}
-                                })?),
-                        };
-                        let output = retained.1.take().ok_or(EngineeringError::Integrity("publication output reservation is absent"))?;
-                        coordinator.prepare_publication(
-                            *request,
-                            EngineeringOutput::new(mapping, Box::new(output)),
-                            snapshot,
-                            settings,
-                        )
-                    })
+                let (proposal, (snapshot_admission, _)) = job
+                    .blocking(
+                        &self.runtime,
+                        &self.original,
+                        (snapshot_admission, Some(output)),
+                        move |retained| {
+                            let mapping = match &request.acquisition {
+                                PublicationAcquisition::Mms { mapping, .. } => {
+                                    PublicationMapping::from(
+                                        Mapper::new(
+                                            model.model(),
+                                            settings.max_mapping_points,
+                                            settings.max_mapping_bytes,
+                                        )
+                                        .compile(digest, mapping)?,
+                                    )
+                                }
+                                PublicationAcquisition::Goose { mapping } => {
+                                    PublicationMapping::from(goose_mapping::compile(
+                                        digest,
+                                        mapping,
+                                        model.model(),
+                                        &goose_inputs,
+                                        &settings,
+                                        &mut || {
+                                            if compile_cancelled.is_cancelled() {
+                                                Err(EngineeringError::Stopping)
+                                            } else if Instant::now() >= deadline {
+                                                Err(EngineeringError::Deadline)
+                                            } else {
+                                                Ok(())
+                                            }
+                                        },
+                                    )?)
+                                }
+                            };
+                            let output = retained.1.take().ok_or(EngineeringError::Integrity(
+                                "publication output reservation is absent",
+                            ))?;
+                            coordinator.prepare_publication(
+                                *request,
+                                EngineeringOutput::new(mapping, Box::new(output)),
+                                snapshot,
+                                settings,
+                            )
+                        },
+                    )
                     .await?;
                 let mut proposal = proposal?;
                 self.check(cancelled, deadline)?;
@@ -1336,17 +1407,16 @@ impl EngineeringService {
                 let (source, model) = self.compile(&mut job, source, reservation).await?;
                 let policy_revision = loop {
                     let read = capture.binding.verify().await?;
-                    let write =
-                        tokio::time::timeout_at(deadline, self.authorize_import(&principal))
-                            .await
-                            .map_err(|_| EngineeringError::Deadline)??;
+                    let write = time::timeout_at(deadline, self.authorize_import(&principal))
+                        .await
+                        .map_err(|_| EngineeringError::Deadline)??;
                     if read.policy_revision == write.policy_revision {
                         break write.policy_revision;
                     }
                     self.check(cancelled, deadline)?;
                 };
                 let evidence = SourceCommit {
-                    binding: Some(capture.binding.as_ref()),
+                    binding: Some(Arc::clone(&capture.binding)),
                     principal: &principal,
                     policy_revision,
                 };
@@ -1474,43 +1544,6 @@ impl EngineeringService {
                     Box::new(output),
                 )))
             }
-            #[cfg(test)]
-            Work::InspectModel {
-                digest,
-                max_bytes,
-                max_model_bytes,
-            } => {
-                let info = self.info(digest).await?;
-                if info.size_bytes > max_bytes as u64
-                    || self.settings.max_model_bytes > max_model_bytes
-                {
-                    return Err(EngineeringError::Capacity(
-                        "requested source original/model bounds",
-                    )
-                    .into());
-                }
-                let graph: Arc<dyn ng_gateway_sdk::engineering::Graph> = if matches!(
-                    info.source,
-                    ng_gateway_domain::domain::engineering::AssetSource::Nsd { .. }
-                ) {
-                    self.load_namespace(&mut job, &info, cancelled, deadline)
-                        .await?
-                } else {
-                    self.load_model(&mut job, &info, cancelled, deadline)
-                        .await?
-                };
-                let declarations = self
-                    .native_declarations(&mut job, &info, None, cancelled, deadline)
-                    .await?;
-                let provenance = source_provenance(info.source)?;
-                drop(job);
-                Ok(Reply::InspectedModel(InspectedModel {
-                    digest,
-                    provenance,
-                    graph,
-                    declarations,
-                }))
-            }
             Work::Original { digest, max_bytes } => {
                 let info = self.info(digest).await?;
                 let (source, bytes) = self.read_original_bytes(&mut job, info, max_bytes).await?;
@@ -1597,7 +1630,7 @@ impl EngineeringService {
                 let (captured_declarations, scratch) = job
                     .blocking(&self.runtime, &self.original, scratch, move |_| {
                         let original = capture_assets.read(&capture_info)?;
-                        super::observed::captured_declarations(
+                        observed::captured_declarations(
                             &original,
                             &capture_info.source,
                             (bytes as usize).checked_sub(original.len()).ok_or(
@@ -1614,16 +1647,10 @@ impl EngineeringService {
                     deadline,
                 )
                 .await?;
-                if let ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Published {
-                    snapshot,
-                } = &captured_declarations
-                {
+                if let CapturedDeclarations::Published { snapshot } = &captured_declarations {
                     for claim in &snapshot.contract.substitution {
                         let original = self.info(claim.source).await?;
-                        if !matches!(
-                            original.source,
-                            ng_gateway_domain::domain::engineering::AssetSource::Document {}
-                        ) {
+                        if !matches!(original.source, AssetSource::Document {}) {
                             return Err(EngineeringError::Integrity(
                                 "PICS assertion source is not a supporting original",
                             )
@@ -1639,35 +1666,22 @@ impl EngineeringService {
                     .data
                     .iter()
                     .copied()
-                    .map(|digest| (digest, ng_gateway_sdk::engineering::NsdRole::Data))
+                    .map(|digest| (digest, NsdRole::Data))
                     .chain(request.namespaces.services.iter().flat_map(|binding| {
                         [
-                            (
-                                binding.service,
-                                ng_gateway_sdk::engineering::NsdRole::Service,
-                            ),
-                            (
-                                binding.applicability,
-                                ng_gateway_sdk::engineering::NsdRole::Applicability,
-                            ),
+                            (binding.service, NsdRole::Service),
+                            (binding.applicability, NsdRole::Applicability),
                         ]
                     }));
                 for (digest, role) in originals {
                     if namespace_owners.iter().any(
-                        |(info, _): &(
-                            AssetInfo,
-                            Arc<
-                                ng_gateway_sdk::engineering::Compiled<
-                                    ng_proto_iec61850::nsd::Document,
-                                >,
-                            >,
-                        )| info.digest == digest,
+                        |(info, _): &(AssetInfo, Arc<Compiled<Document>>)| info.digest == digest,
                     ) {
                         continue;
                     }
                     self.check(cancelled, deadline)?;
                     let info = self.info(digest).await?;
-                    if !matches!(&info.source, ng_gateway_domain::domain::engineering::AssetSource::Nsd { identity, .. } if identity.role() == role)
+                    if !matches!(&info.source, AssetSource::Nsd { identity, .. } if identity.role() == role)
                     {
                         return Err(EngineeringError::Integrity(
                             "GOOSE namespace original has a different committed role",
@@ -1706,25 +1720,25 @@ impl EngineeringService {
                                 });
                             }
                             let result = GoosePlanner::new(&settings).compile(
-                            GooseInput {
-                                captured_declarations,
-                                namespaces,
-                                declaration: declaration.model(),
-                                declaration_info,
-                                observation: observation.model(),
-                                observation_info,
-                            },
-                            request,
-                            &mut || {
-                                if source_cancelled.is_cancelled() {
-                                    Err(ng_proto_iec61850::error::ProtocolError::Cancelled)
-                                } else if Instant::now() >= deadline {
-                                    Err(ng_proto_iec61850::error::ProtocolError::DeadlineExceeded)
-                                } else {
-                                    Ok(())
-                                }
-                            },
-                        );
+                                GooseInput {
+                                    captured_declarations,
+                                    namespaces,
+                                    declaration: declaration.model(),
+                                    declaration_info,
+                                    observation: observation.model(),
+                                    observation_info,
+                                },
+                                request,
+                                &mut || {
+                                    if source_cancelled.is_cancelled() {
+                                        Err(ProtocolError::Cancelled)
+                                    } else if Instant::now() >= deadline {
+                                        Err(ProtocolError::DeadlineExceeded)
+                                    } else {
+                                        Ok(())
+                                    }
+                                },
+                            );
                             let page = result?;
                             let output = retained.1.take().ok_or(EngineeringError::Integrity(
                                 "GOOSE output reservation is absent",
@@ -1763,7 +1777,8 @@ impl EngineeringService {
                 // comparison scratch bound and this bounded CPU worker until join.
                 let comparison_cancelled = cancelled.clone();
                 let quota = Arc::clone(&self.quota);
-                let page = job.blocking(&self.runtime, &self.original, Some(output), move |output| {
+                let page = job
+                    .blocking(&self.runtime, &self.original, Some(output), move |output| {
                         let page = Comparer::new(&settings, &quota).page(
                             ComparisonSources {
                                 declaration: declaration.model(),
@@ -1775,16 +1790,21 @@ impl EngineeringService {
                             request,
                             &mut || {
                                 if comparison_cancelled.is_cancelled() {
-                                    Err(ng_proto_iec61850::engineering::comparison::Error::Cancelled)
+                                    Err(ComparisonError::Cancelled)
                                 } else if Instant::now() >= deadline {
-                                    Err(ng_proto_iec61850::engineering::comparison::Error::Deadline)
-                                } else { Ok(()) }
+                                    Err(ComparisonError::Deadline)
+                                } else {
+                                    Ok(())
+                                }
                             },
                         )?;
-                        let output = output.take().ok_or(EngineeringError::Integrity("comparison output reservation is absent"))?;
+                        let output = output.take().ok_or(EngineeringError::Integrity(
+                            "comparison output reservation is absent",
+                        ))?;
                         Ok::<_, EngineeringError>(EngineeringOutput::new(page, Box::new(output)))
                     })
-                    .await?.0?;
+                    .await?
+                    .0?;
                 self.check(cancelled, deadline)?;
                 drop(job);
                 Ok(Reply::Comparison(Box::new(page)))
@@ -1879,7 +1899,7 @@ impl EngineeringService {
         }
         let (metadata, original) = self.read_original_bytes(job, info, max_bytes).await?;
         if let AssetSource::Nsd { schema, .. } = &metadata {
-            let format = nsd::schema::Format::ALL
+            let format = Format::ALL
                 .into_iter()
                 .find(|format| format.identifier() == schema.as_str())
                 .ok_or(EngineeringError::Integrity(
@@ -1892,11 +1912,11 @@ impl EngineeringService {
                 .validate(Dialect::Nsd(format), original.clone(), cancelled, deadline)
                 .await?;
             self.check(cancelled, deadline)?;
-            let limits = nsd::Limits {
+            let limits = NsdLimits {
                 max_input_bytes: original.len(),
                 max_work: self.settings.max_source_work,
                 max_bytes: self.settings.max_model_bytes,
-                ..nsd::Limits::default()
+                ..NsdLimits::default()
             };
             return Ok(ModelInput {
                 source: Original::new(digest, source_provenance(metadata)?, original),
@@ -1979,8 +1999,7 @@ impl EngineeringService {
         self.check(cancelled, deadline)?;
         let provenance = source_provenance(metadata.clone())?;
         let maximum = self.settings.max_model_bytes;
-        mms_replay::archive_scratch(maximum, original.len())
-            .map_err(super::observed::replay_error)?;
+        mms_replay::archive_scratch(maximum, original.len()).map_err(observed::replay_error)?;
         let declarations = match &metadata {
             AssetSource::Mms {
                 declarations: CapturedDeclarationProvenance::Published { .. },
@@ -1997,7 +2016,7 @@ impl EngineeringService {
                 let parsing = original.clone();
                 let (claims, scratch) = job
                     .blocking(&self.runtime, &self.original, scratch, move |_| {
-                        super::observed::captured_declarations(&parsing, &metadata, maximum)
+                        observed::captured_declarations(&parsing, &metadata, maximum)
                     })
                     .await?;
                 if !matches!(claims?, CapturedDeclarations::Unrecorded {}) {
@@ -2027,14 +2046,14 @@ impl EngineeringService {
         original: Option<Bytes>,
         cancelled: &CancellationToken,
         deadline: Instant,
-    ) -> NGResult<ng_gateway_sdk::engineering::DeclarationSource> {
+    ) -> NGResult<DeclarationSource> {
         self.check(cancelled, deadline)?;
         let snapshot_digest = match &info.source {
-            ng_gateway_domain::domain::engineering::AssetSource::Mms {
+            AssetSource::Mms {
                 declarations: CapturedDeclarationProvenance::Published { snapshot_digest },
                 ..
             } => *snapshot_digest,
-            ng_gateway_domain::domain::engineering::AssetSource::Mms {
+            AssetSource::Mms {
                 declarations: CapturedDeclarationProvenance::Unrecorded {},
                 ..
             } => return Ok(DeclarationSource::Unrecorded),
@@ -2085,7 +2104,7 @@ impl EngineeringService {
                         None => Bytes::from(assets.read(&metadata)?),
                     };
                     let value =
-                        super::observed::captured_declarations(
+                        observed::captured_declarations(
                             &original,
                             &metadata.source,
                             maximum.checked_sub(original.len()).ok_or(
@@ -2116,9 +2135,9 @@ impl EngineeringService {
         let reserved = contract
             .retained_bytes()?
             .checked_add(
-                std::mem::size_of::<Compiled<IedContract>>()
-                    + std::mem::size_of::<EngineeringPermit>()
-                    + 2 * std::mem::size_of::<usize>(),
+                mem::size_of::<Compiled<IedContract>>()
+                    + mem::size_of::<EngineeringPermit>()
+                    + 2 * mem::size_of::<usize>(),
             )
             .ok_or(EngineeringError::Capacity(
                 "native declaration complete owner bytes",
@@ -2259,10 +2278,7 @@ impl EngineeringService {
         job: &mut Job,
         source: Source,
         permit: EngineeringPermit,
-    ) -> NGResult<(
-        SourceOwner,
-        Arc<ng_gateway_sdk::engineering::Compiled<Model>>,
-    )> {
+    ) -> NGResult<(SourceOwner, Arc<Compiled<Model>>)> {
         let mut limits = self.limits();
         if let Some((_, admitted)) = source.scl_input() {
             limits.max_input_bytes = admitted.len();
@@ -2272,14 +2288,10 @@ impl EngineeringService {
             let permit = permit
                 .take()
                 .ok_or(EngineeringError::Integrity("model reservation is absent"))?;
-            let model = Arc::new(ng_gateway_sdk::engineering::Compiled::new(
-                model,
-                permit.num_permits(),
-                Box::new(permit),
-            ));
+            let model = Arc::new(Compiled::new(model, permit.num_permits(), Box::new(permit)));
             let source = SourceOwner {
                 source,
-                _model: Some(Arc::clone(&model) as Arc<dyn ng_gateway_sdk::engineering::Graph>),
+                _model: Some(Arc::clone(&model) as Arc<dyn Graph>),
                 _source_admission: None,
             };
             Ok((source, model))
@@ -2353,7 +2365,7 @@ impl EngineeringService {
         self.check(cancelled, deadline)?;
         let runtime = AssetCommitRuntime {
             service: self,
-            binding: evidence.binding,
+            binding: evidence.binding.clone(),
             cancelled,
             deadline,
         };
@@ -2361,7 +2373,10 @@ impl EngineeringService {
         let write = CaptureWrite {
             principal: evidence.principal,
             policy_revision: evidence.policy_revision,
-            declaration_max_bytes: evidence.binding.map(|_| self.settings.max_browse_bytes),
+            declaration_max_bytes: evidence
+                .binding
+                .as_ref()
+                .map(|_| self.settings.max_browse_bytes),
         };
         if let Some(info) = self.asset_reader.get(source.digest).await? {
             if info.size_bytes != source.original.len() as u64 || info.source != metadata {
@@ -2413,9 +2428,10 @@ impl EngineeringService {
             })
             .await?;
         published?;
+        let digest = info.digest;
         match self
             .capture_store
-            .record_new(&info, &write, &runtime)
+            .record_new(info, &write, &runtime)
             .await?
         {
             AssetCommit::Committed(info) => {
@@ -2429,7 +2445,6 @@ impl EngineeringService {
             }
             AssetCommit::RolledBack(error) => {
                 let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
-                let digest = info.digest;
                 let (cleaned, publication) = job
                     .blocking(&self.runtime, &self.original, publication, move |_| {
                         assets.remove_orphan(digest)
@@ -2457,7 +2472,7 @@ impl EngineeringService {
     fn cache_graph<T: Send + Sync + 'static>(
         &self,
         info: &AssetInfo,
-        model: Arc<ng_gateway_sdk::engineering::Compiled<T>>,
+        model: Arc<Compiled<T>>,
     ) -> Result<(), EngineeringError> {
         info.source.validate()?;
         if model.reserved_bytes == 0 || model.reserved_bytes > self.settings.max_model_bytes {
@@ -2497,13 +2512,12 @@ impl EngineeringService {
         info: &AssetInfo,
         cancelled: &CancellationToken,
         deadline: Instant,
-    ) -> NGResult<Arc<ng_gateway_sdk::engineering::Compiled<Model>>> {
+    ) -> NGResult<Arc<Compiled<Model>>> {
         self.check(cancelled, deadline)?;
         info.source.validate()?;
         if matches!(
             info.source,
-            ng_gateway_domain::domain::engineering::AssetSource::Document {}
-                | ng_gateway_domain::domain::engineering::AssetSource::Nsd { .. }
+            AssetSource::Document {} | AssetSource::Nsd { .. }
         ) {
             return Err(EngineeringError::InvalidInput(
                 "source is not a server engineering model".into(),
@@ -2533,11 +2547,9 @@ impl EngineeringService {
         };
         if let Some(graph) = cached {
             self.verify_original(job, info, cancelled, deadline).await?;
-            return graph
-                .downcast_arc::<ng_gateway_sdk::engineering::Compiled<Model>>()
-                .map_err(|_| {
-                    EngineeringError::Integrity("cached source is not a server model").into()
-                });
+            return graph.downcast_arc::<Compiled<Model>>().map_err(|_| {
+                EngineeringError::Integrity("cached source is not a server model").into()
+            });
         }
         let permit = self.reserve_model(self.settings.max_model_bytes)?;
         let assets = Arc::clone(self.assets.as_ref().ok_or_else(|| self.unavailable())?);
@@ -2580,28 +2592,25 @@ impl EngineeringService {
         &self,
         job: &mut Job,
         input: (Bytes, EngineeringPermit),
-        role: ng_gateway_sdk::engineering::NsdRole,
+        role: NsdRole,
         input_limit: usize,
         cancelled: &CancellationToken,
         deadline: Instant,
-    ) -> NGResult<(
-        SourceOwner,
-        Arc<ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>>,
-    )> {
+    ) -> NGResult<(SourceOwner, Arc<Compiled<Document>>)> {
         self.check(cancelled, deadline)?;
         let (original, reservation) = input;
-        let limits = ng_proto_iec61850::nsd::Limits {
+        let limits = NgProtoIec61850NsdLimits {
             max_input_bytes: input_limit,
             max_bytes: self.settings.max_model_bytes,
             max_work: self.settings.max_source_work,
-            ..ng_proto_iec61850::nsd::Limits::default()
+            ..NgProtoIec61850NsdLimits::default()
         };
         let parse_cancelled = cancelled.clone();
         let (result, mut reservation) = job
             .blocking(&self.runtime, &self.original, reservation, move |_| {
                 Source::parse_nsd(original, role, limits, &mut || {
                     if parse_cancelled.is_cancelled() || Instant::now() >= deadline {
-                        Err(ng_proto_iec61850::nsd::Error::Cancelled)
+                        Err(NsdError::Cancelled)
                     } else {
                         Ok(())
                     }
@@ -2611,7 +2620,7 @@ impl EngineeringService {
         let (source, namespace) = result.map_err(|error| {
             if matches!(
                 error,
-                ng_proto_iec61850::nsd::Error::Capacity {
+                NsdError::Capacity {
                     resource: "semantic work",
                     ..
                 }
@@ -2635,10 +2644,9 @@ impl EngineeringService {
         let reserved_bytes = namespace
             .retained_bytes()
             .checked_add(
-                std::mem::size_of::<
-                    ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>,
-                >() + 2 * std::mem::size_of::<usize>()
-                    + std::mem::size_of::<EngineeringPermit>(),
+                mem::size_of::<Compiled<Document>>()
+                    + 2 * mem::size_of::<usize>()
+                    + mem::size_of::<EngineeringPermit>(),
             )
             .ok_or(EngineeringError::Capacity("complete NSD graph owner"))?;
         if reserved_bytes > reservation.num_permits() {
@@ -2650,7 +2658,7 @@ impl EngineeringService {
             .ok_or(EngineeringError::Integrity(
                 "NSD graph admission cannot be trimmed",
             ))?;
-        let model = Arc::new(ng_gateway_sdk::engineering::Compiled::new(
+        let model = Arc::new(Compiled::new(
             namespace,
             reserved_bytes,
             Box::new(reservation),
@@ -2658,7 +2666,7 @@ impl EngineeringService {
         Ok((
             SourceOwner {
                 source,
-                _model: Some(Arc::clone(&model) as Arc<dyn ng_gateway_sdk::engineering::Graph>),
+                _model: Some(Arc::clone(&model) as Arc<dyn Graph>),
                 _source_admission: Some(source_admission),
             },
             model,
@@ -2672,20 +2680,14 @@ impl EngineeringService {
         info: &AssetInfo,
         cancelled: &CancellationToken,
         deadline: Instant,
-    ) -> NGResult<Arc<ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>>>
-    {
+    ) -> NGResult<Arc<Compiled<Document>>> {
         self.check(cancelled, deadline)?;
-        if !matches!(
-            info.source,
-            ng_gateway_domain::domain::engineering::AssetSource::Nsd { .. }
-        ) {
+        if !matches!(info.source, AssetSource::Nsd { .. }) {
             return Err(EngineeringError::Integrity("namespace source role is absent").into());
         }
         info.source.validate()?;
         let role = match &info.source {
-            ng_gateway_domain::domain::engineering::AssetSource::Nsd { identity, .. } => {
-                identity.role()
-            }
+            AssetSource::Nsd { identity, .. } => identity.role(),
             _ => return Err(EngineeringError::Integrity("namespace source role is absent").into()),
         };
         let cached = {
@@ -2712,7 +2714,8 @@ impl EngineeringService {
         let was_cached = cached.is_some();
         let model = if let Some(graph) = cached {
             self.verify_original(job, info, cancelled, deadline).await?;
-            graph.downcast_arc::<ng_gateway_sdk::engineering::Compiled<ng_proto_iec61850::nsd::Document>>()
+            graph
+                .downcast_arc::<Compiled<Document>>()
                 .map_err(|_| EngineeringError::Integrity("cached source is not an NSD namespace"))?
         } else {
             let reservation = self.reserve_model(self.settings.max_model_bytes)?;
@@ -2738,13 +2741,11 @@ impl EngineeringService {
             .1
         };
         let matches = match &info.source {
-            ng_gateway_domain::domain::engineering::AssetSource::Nsd {
+            AssetSource::Nsd {
                 schema, identity, ..
             } => {
                 model.model().format().identifier() == schema
-                    && ng_gateway_sdk::engineering::NsdIdentity::from(NamespaceFacts(
-                        model.model().identity(),
-                    )) == *identity
+                    && NsdIdentity::from(NamespaceFacts(model.model().identity())) == *identity
             }
             _ => false,
         };
@@ -2807,7 +2808,7 @@ impl Engineering for EngineeringService {
         &self,
         request: RequestInput<CaptureRequest>,
         principal: AuthenticatedPrincipal,
-        deadline: std::time::Instant,
+        deadline: TimeInstant,
     ) -> RequestInput<NGResult<AssetInfo>> {
         let deadline = request
             .origin()
@@ -2817,11 +2818,10 @@ impl Engineering for EngineeringService {
             Some(capabilities) => Arc::clone(capabilities),
             None => return request.map(|_| Err(NGError::ServiceUnavailable)),
         };
-        let authorized =
-            tokio::time::timeout_at(deadline.into(), self.authorize_import(&principal))
-                .await
-                .map_err(|_| NGError::from(EngineeringError::Deadline))
-                .and_then(|value| value);
+        let authorized = time::timeout_at(deadline.into(), self.authorize_import(&principal))
+            .await
+            .map_err(|_| NGError::from(EngineeringError::Deadline))
+            .and_then(|value| value);
         if let Err(error) = authorized {
             return request.map(|_| Err(error));
         }
@@ -2865,7 +2865,7 @@ impl Engineering for EngineeringService {
     }
     async fn import_nsd(
         &self,
-        role: ng_gateway_sdk::engineering::NsdRole,
+        role: NsdRole,
         bytes: Vec<u8>,
         principal: AuthenticatedPrincipal,
     ) -> NGResult<AssetInfo> {
@@ -3026,46 +3026,41 @@ impl Engineering for EngineeringService {
 }
 
 #[async_trait]
-impl ng_gateway_sdk::engineering::Originals for EngineeringService {
-    async fn read(
-        &self,
-        digest: AssetDigest,
-        context: ng_gateway_sdk::engineering::ReadContext,
-    ) -> ng_gateway_sdk::error::DriverResult<ng_gateway_sdk::engineering::Original> {
+impl Originals for EngineeringService {
+    async fn read(&self, digest: AssetDigest, context: ReadContext) -> DriverResult<Original> {
         TokioContext::new(async {
-            if context.cancel.is_cancelled() || context.max_bytes == 0 { return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable); }
+            if context.cancel.is_cancelled() || context.max_bytes == 0 { return Err(DriverError::ServiceUnavailable); }
             let reply = tokio::select! {
                 biased;
-                _ = context.cancel.cancelled() => return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable),
+                _ = context.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
                 reply = self.submit(Work::Original { digest, max_bytes: context.max_bytes }, Some(context.deadline.into())) => reply.map_err(source_read_error)?,
             };
-            let Reply::Original(original) = reply else { return Err(ng_gateway_sdk::error::DriverError::ExecutionError("source original reply kind mismatch".into())); };
+            let Reply::Original(original) = reply else { return Err(DriverError::ExecutionError("source original reply kind mismatch".into())); };
             let provenance = source_provenance(original.source).map_err(source_read_error)?;
-            Ok(ng_gateway_sdk::engineering::Original::new(digest, provenance, original.bytes))
+            Ok(Original::new(digest, provenance, original.bytes))
         }, self.runtime.clone()).await
     }
     async fn compile(
         &self,
-        job: Box<dyn ng_gateway_sdk::engineering::Compilation>,
-        deadline: std::time::Instant,
+        job: Box<dyn Compilation>,
+        deadline: TimeInstant,
         cancel: CancellationToken,
-    ) -> ng_gateway_sdk::error::DriverResult<Arc<ng_gateway_sdk::engineering::CompilationOutput>>
-    {
+    ) -> DriverResult<Arc<CompilationOutput>> {
         TokioContext::new(async {
             if cancel.is_cancelled() {
-                return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable);
+                return Err(DriverError::ServiceUnavailable);
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(ng_gateway_sdk::error::DriverError::Timeout(Duration::ZERO));
+            if TimeInstant::now() >= deadline {
+                return Err(DriverError::Timeout(Duration::ZERO));
             }
             let reply = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable),
+                _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
                 reply = self.submit(Work::Compilation(job), Some(deadline.into())) => reply.map_err(source_read_error)?,
             };
             match reply {
                 Reply::Compilation(result) => result,
-                _ => Err(ng_gateway_sdk::error::DriverError::ExecutionError("native source compilation reply kind mismatch".into())),
+                _ => Err(DriverError::ExecutionError("native source compilation reply kind mismatch".into())),
             }
         }, self.runtime.clone()).await
     }
@@ -3095,74 +3090,39 @@ impl ng_gateway_sdk::engineering::Originals for EngineeringService {
     }
 }
 
-/// Host cache inspection exercises the management graph owner in regressions.
 #[cfg(test)]
-pub(super) struct InspectedModel {
-    pub digest: AssetDigest,
-    pub provenance: ng_gateway_sdk::engineering::Provenance,
-    pub graph: Arc<dyn ng_gateway_sdk::engineering::Graph>,
-    pub declarations: DeclarationSource,
-}
-
-#[cfg(test)]
-impl EngineeringService {
-    pub(super) async fn inspect_model(
-        &self,
-        digest: AssetDigest,
-        context: ng_gateway_sdk::engineering::ReadContext,
-    ) -> ng_gateway_sdk::error::DriverResult<InspectedModel> {
-        TokioContext::new(async {
-            if context.cancel.is_cancelled() { return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable); }
-            let reply = tokio::select! {
-                biased;
-                _ = context.cancel.cancelled() => return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable),
-                reply = self.submit(Work::InspectModel { digest, max_bytes: context.max_bytes, max_model_bytes: context.max_model_bytes }, Some(context.deadline.into())) => reply.map_err(source_read_error)?,
-            };
-            match reply {
-                Reply::InspectedModel(source) => Ok(source),
-                _ => Err(ng_gateway_sdk::error::DriverError::ExecutionError("compiled source reply kind mismatch".into())),
-            }
-        }, self.runtime.clone()).await
-    }
-}
+#[path = "../../../tests/unit/engineering/compiled_model_inspection.rs"]
+mod compiled_model_inspection;
 
 /// Keep source admission/time/integrity failures distinct at the native boundary.
-fn source_read_error(error: NGError) -> ng_gateway_sdk::error::DriverError {
+fn source_read_error(error: NGError) -> DriverError {
     match error {
         NGError::Engineering(EngineeringError::Capacity(resource)) => {
-            ng_gateway_sdk::error::DriverError::ResourceExhausted {
+            DriverError::ResourceExhausted {
                 resource: resource.into(),
             }
         }
-        NGError::Engineering(EngineeringError::Deadline) => {
-            ng_gateway_sdk::error::DriverError::Timeout(Duration::ZERO)
-        }
+        NGError::Engineering(EngineeringError::Deadline) => DriverError::Timeout(Duration::ZERO),
         NGError::Engineering(
             EngineeringError::Stopping | EngineeringError::ValidatorUnavailable(_),
-        ) => ng_gateway_sdk::error::DriverError::ServiceUnavailable,
+        ) => DriverError::ServiceUnavailable,
         NGError::Engineering(EngineeringError::NotFound | EngineeringError::Integrity(_)) => {
-            ng_gateway_sdk::error::DriverError::ValidationError(error.to_string())
+            DriverError::ValidationError(error.to_string())
         }
-        other => ng_gateway_sdk::error::DriverError::ExecutionError(other.to_string()),
+        other => DriverError::ExecutionError(other.to_string()),
     }
 }
 
 /// Convert immutable catalog provenance without promoting a document or inferring an edition.
-fn source_provenance(
-    source: ng_gateway_domain::domain::engineering::AssetSource,
-) -> NGResult<ng_gateway_sdk::engineering::Provenance> {
+fn source_provenance(source: AssetSource) -> NGResult<Provenance> {
     source.validate()?;
     Ok(match source {
-        ng_gateway_domain::domain::engineering::AssetSource::Document {} => {
-            ng_gateway_sdk::engineering::Provenance::Document
-        }
-        ng_gateway_domain::domain::engineering::AssetSource::Scl { profile, .. } => {
-            ng_gateway_sdk::engineering::Provenance::Scl { profile }
-        }
-        ng_gateway_domain::domain::engineering::AssetSource::Nsd {
+        AssetSource::Document {} => Provenance::Document,
+        AssetSource::Scl { profile, .. } => Provenance::Scl { profile },
+        AssetSource::Nsd {
             schema, identity, ..
-        } => ng_gateway_sdk::engineering::Provenance::Nsd { schema, identity },
-        ng_gateway_domain::domain::engineering::AssetSource::Mms {
+        } => Provenance::Nsd { schema, identity },
+        AssetSource::Mms {
             channel_id,
             configuration_revision,
             capture_id,
@@ -3171,7 +3131,7 @@ fn source_provenance(
             started_at,
             completed_at,
             declarations,
-        } => ng_gateway_sdk::engineering::Provenance::Mms {
+        } => Provenance::Mms {
             channel_id,
             configuration_revision: configuration_revision.into(),
             capture_id,
@@ -3207,26 +3167,31 @@ mod nsd_service_tests;
 #[cfg(test)]
 mod commit_tests {
     use super::{EngineeringService, Job, Source, SourceCommit, SourceOwner};
+    use crate::auth::tests::Fixture;
     use async_trait::async_trait;
     use bytes::Bytes;
     use ng_gateway_domain::{
         authentication::{AuthenticationAuthority, AuthorizationDecision, Permission},
         error::{NGError, NGResult},
         ports::capability::{CapabilityBinding, CapabilityInvocation},
+        rbac,
         settings::EngineeringSettings,
     };
     use ng_proto_iec61850::scl::Limits;
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
     use std::{
         error::Error,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
         time::Duration,
     };
     use tokio::{runtime::Handle, time::Instant};
     use tokio_util::sync::CancellationToken;
 
     struct CommitBinding {
-        checks: AtomicUsize,
+        checks: Arc<AtomicUsize>,
         fail_on: usize,
     }
     #[async_trait]
@@ -3253,8 +3218,10 @@ mod commit_tests {
     #[tokio::test]
     async fn source_commit_rechecks_persistent_session_and_rolls_back_runtime_change_after_insert(
     ) -> Result<(), Box<dyn Error>> {
-        for (logout, fail_on) in [(true, 0), (false, 3)] {
-            let auth = crate::auth::tests::Fixture::new().await?;
+        // New publications check before staging, before admission, at transaction entry,
+        // immediately before INSERT, and once more before commit.
+        for (logout, fail_on) in [(true, 0), (false, 5)] {
+            let auth = Fixture::new().await?;
             let principal = auth.ready().await?;
             let directory = tempfile::tempdir()?;
             let settings = EngineeringSettings {
@@ -3266,7 +3233,7 @@ mod commit_tests {
                 auth.asset_reader(),
                 auth.capture_store(),
                 Handle::current(),
-                std::sync::Arc::clone(&auth.service) as std::sync::Arc<dyn AuthenticationAuthority>,
+                Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
                 auth.original_runtime.clone(),
             )
             .await?;
@@ -3275,16 +3242,15 @@ mod commit_tests {
                 .authorize(
                     principal.user_id,
                     principal.credential_generation,
-                    &Permission::AnyRole(vec![
-                        ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into()
-                    ]),
+                    &Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
                 )
                 .await?;
             if logout {
                 auth.service.logout(&principal).await?;
             }
+            let checks = Arc::new(AtomicUsize::new(0));
             let binding = CommitBinding {
-                checks: AtomicUsize::new(0),
+                checks: Arc::clone(&checks),
                 fail_on,
             };
             let bytes = include_bytes!(
@@ -3305,7 +3271,7 @@ mod commit_tests {
                     &CancellationToken::new(),
                     deadline,
                     SourceCommit {
-                        binding: Some(&binding),
+                        binding: Some(Arc::new(binding)),
                         principal: &principal,
                         policy_revision: decision.policy_revision,
                     },
@@ -3320,10 +3286,7 @@ mod commit_tests {
                 expected,
                 "Unexpected source commit result with logout={logout}: {result:?}"
             );
-            assert_eq!(
-                binding.checks.load(Ordering::Acquire),
-                if logout { 1 } else { 3 }
-            );
+            assert_eq!(checks.load(Ordering::Acquire), if logout { 3 } else { 5 });
             assert_eq!(auth.asset_reader().usage().await?, (0, 0));
             assert!(!directory
                 .path()
@@ -3343,7 +3306,7 @@ mod commit_tests {
         for document in [false, true] {
             for duplicate in [false, true] {
                 for logout in [false, true] {
-                    let auth = crate::auth::tests::Fixture::new().await?;
+                    let auth = Fixture::new().await?;
                     let principal = auth.ready().await?;
                     let directory = tempfile::tempdir()?;
                     let settings = EngineeringSettings {
@@ -3355,8 +3318,7 @@ mod commit_tests {
                         auth.asset_reader(),
                         auth.capture_store(),
                         Handle::current(),
-                        std::sync::Arc::clone(&auth.service)
-                            as std::sync::Arc<dyn AuthenticationAuthority>,
+                        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
                         auth.original_runtime.clone(),
                     )
                     .await?;
@@ -3377,8 +3339,8 @@ mod commit_tests {
                         auth.service.logout(&principal).await?;
                     } else {
                         auth.db
-                            .execute_raw(sea_orm::Statement::from_string(
-                                sea_orm::DatabaseBackend::Sqlite,
+                            .execute_raw(Statement::from_string(
+                                DatabaseBackend::Sqlite,
                                 "UPDATE auth_policy_state SET revision=revision+1 WHERE id=1",
                             ))
                             .await?;
@@ -3425,6 +3387,9 @@ mod commit_tests {
 #[cfg(test)]
 mod output_retirement_tests {
     use super::*;
+    use crate::{auth::tests::Fixture, engineering::tests::Validator, request_input_fixture};
+    use serde::{Serialize, Serializer};
+    use std::{error::Error as StdError, io::Write, sync::atomic::AtomicUsize};
 
     /// Actual response serialization retires DTOs before shrinking its logical page credit.
     #[test]
@@ -3440,10 +3405,10 @@ mod output_retirement_tests {
             /// Logical page credit must remain held through DTO destruction.
             pool: Arc<Semaphore>,
             /// Observe physical DTO retirement independently of native byte aliases.
-            drops: Arc<std::sync::atomic::AtomicUsize>,
+            drops: Arc<AtomicUsize>,
         }
-        impl serde::Serialize for ObservedPage {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        impl Serialize for ObservedPage {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_str("semantic page")
             }
         }
@@ -3454,11 +3419,11 @@ mod output_retirement_tests {
             }
         }
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let output = crate::request_input_fixture::output(&original)?;
+        let output = request_input_fixture::output(&original)?;
         let baseline = original.used_bytes();
         let total = PageReservation::pool_capacity(4096, 1)?;
         let pool = Arc::new(Semaphore::new(total));
-        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
         let page = EngineeringOutput::new(
             ObservedPage {
                 pool: Arc::clone(&pool),
@@ -3503,9 +3468,9 @@ mod output_retirement_tests {
         assert_eq!(reservation.capacity(), payload);
         assert_eq!(pool.available_permits(), 0);
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let output = crate::request_input_fixture::output(&original)?;
+        let output = request_input_fixture::output(&original)?;
         let mut bytes = OutputBuffer::new(output)?;
-        std::io::Write::write_all(&mut bytes, &vec![7; payload])?;
+        Write::write_all(&mut bytes, &vec![7; payload])?;
         let body = Box::new(reservation).into_body(bytes)?;
         assert_eq!(body.len(), payload);
         let alias = body.clone();
@@ -3522,11 +3487,11 @@ mod output_retirement_tests {
     /// Keep the observed page reservation through encoding and the last response alias.
     #[tokio::test]
     async fn original_page_pool_measures_live_encoded_aliases_and_exact_refusals(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let auth = crate::auth::tests::Fixture::new().await?;
+    ) -> Result<(), Box<dyn StdError>> {
+        let auth = Fixture::new().await?;
         let workspace = tempfile::tempdir()?;
         let settings = EngineeringSettings {
-            validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+            validator_path: Validator::from_environment()?.path,
             asset_dir: workspace.path().join("assets"),
             max_jobs: 1,
             max_preview_page: 2,
@@ -3560,9 +3525,9 @@ mod output_retirement_tests {
         ));
 
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let output = crate::request_input_fixture::output(&original)?;
+        let output = request_input_fixture::output(&original)?;
         let mut encoded = OutputBuffer::new(output)?;
-        std::io::Write::write_all(&mut encoded, b"page")?;
+        Write::write_all(&mut encoded, b"page")?;
         let body = Box::new(reservation).into_body(encoded)?;
         let alias = body.clone();
         drop(body);
@@ -3597,11 +3562,11 @@ mod output_retirement_tests {
         let total = PageReservation::pool_capacity(payload, jobs)?;
         let pool = Arc::new(Semaphore::new(total));
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let output = crate::request_input_fixture::output(&original)?;
+        let output = request_input_fixture::output(&original)?;
         let mut bodies = Vec::new();
         for _ in 0..jobs {
             let mut bytes = OutputBuffer::new(output.clone())?;
-            std::io::Write::write_all(&mut bytes, &vec![5; payload])?;
+            Write::write_all(&mut bytes, &vec![5; payload])?;
             bodies.push(
                 Box::new(PageReservation::new(&pool, payload, "fixture outputs")?)
                     .into_body(bytes)?,
@@ -3625,7 +3590,7 @@ impl EngineeringService {
         digest: AssetDigest,
         request: MappingRequest,
     ) -> NGResult<EngineeringOutput<MappingPreview>> {
-        let input = crate::request_input_fixture::input(&self.original, || request)
+        let input = request_input_fixture::input(&self.original, || request)
             .map_err(|_| EngineeringError::Capacity("fixture input"))?;
         Engineering::compile_mapping(self, digest, input)
             .await
@@ -3638,7 +3603,7 @@ impl EngineeringService {
         digest: AssetDigest,
         request: BrowseRequest,
     ) -> NGResult<EngineeringOutput<BrowsePage>> {
-        let input = crate::request_input_fixture::input(&self.original, || request)
+        let input = request_input_fixture::input(&self.original, || request)
             .map_err(|_| EngineeringError::Capacity("fixture input"))?;
         Engineering::browse(self, digest, input)
             .await
@@ -3651,7 +3616,7 @@ impl EngineeringService {
         &self,
         request: SourceRequest,
     ) -> NGResult<EngineeringOutput<SourcePlan>> {
-        let input = crate::request_input_fixture::input(&self.original, || request)
+        let input = request_input_fixture::input(&self.original, || request)
             .map_err(|_| EngineeringError::Capacity("fixture input"))?;
         Engineering::plan_goose_source(self, input)
             .await
@@ -3665,7 +3630,7 @@ impl EngineeringService {
         request: PublicationRequest,
         coordinator: Arc<ConfigurationCoordinator>,
     ) -> NGResult<PreparedPublication> {
-        let input = crate::request_input_fixture::input(&self.original, || request)
+        let input = request_input_fixture::input(&self.original, || request)
             .map_err(|_| EngineeringError::Capacity("fixture input"))?;
         self.prepare_publication(digest, input, coordinator)
             .await

@@ -29,6 +29,8 @@ use crate::{
     allocation::{Buffer, PreparedShared, Shared},
     capability::Definition,
     error::DriverError,
+    ffi::{abi, owned::Prepared},
+    installation::InstallationRoot,
     southward::{
         model::SouthwardInitContext, transport::ethernet::EthernetCaptureRegistry, Driver,
         DriverFactory, RuntimeChannel, RuntimeDevice, RuntimePoint,
@@ -176,6 +178,7 @@ pub(super) fn reserve_arc<T>(installed: &DataLease) -> Result<(), u32> {
 /// All service callbacks come from the same original installed channel.
 unsafe fn install(
     request: &NgSouthwardInstanceRequest,
+    root: &InstallationRoot,
     original: &ByteBudget,
     installed: &DataLease,
     models: Models,
@@ -218,6 +221,7 @@ unsafe fn install(
         )
     };
     Ok(SouthwardInitContext {
+        installation_root: root.clone(),
         allocation_budget: original.clone(),
         pending_ingress: pending,
         prepared,
@@ -263,7 +267,7 @@ pub unsafe extern "C" fn create(
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let original = factory.binding.budget();
-        let Ok(storage) = owned::Prepared::<Shared<DriverInstance>>::new(original) else {
+        let Ok(storage) = Prepared::<Shared<DriverInstance>>::new(original) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
         let Ok(instance) = PreparedShared::<DriverInstance>::try_new(original) else {
@@ -280,7 +284,15 @@ pub unsafe extern "C" fn create(
             Err(code) => return code,
         };
         // SAFETY: The complete original service bundle remains installed during retention.
-        let context = match unsafe { install(&request, original, &installed, models) } {
+        let context = match unsafe {
+            install(
+                &request,
+                factory.binding.installation_root(),
+                original,
+                &installed,
+                models,
+            )
+        } {
             Ok(context) => context,
             Err(code) => return code,
         };
@@ -302,7 +314,7 @@ pub unsafe extern "C" fn create(
                     drop(input);
                     let created = tokio::select! {
                         biased;
-                        _ = cancellation.cancelled() => return Reply::status(super::abi::NG_STATUS_CANCELLED),
+                        _ = cancellation.cancelled() => return Reply::status(abi::NG_STATUS_CANCELLED),
                         driver = driver_factory.create_driver(context) => driver,
                     };
                     match created {

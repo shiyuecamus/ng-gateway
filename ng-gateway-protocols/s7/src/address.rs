@@ -3,9 +3,10 @@
 use crate::{
     error::Error,
     scalar::{Area, ScalarType},
+    variable::Variable,
 };
-use std::str::FromStr;
-type Result<T> = std::result::Result<T, Error>;
+use std::{result::Result as GenericResult, str::FromStr};
+type Result<T> = GenericResult<T, Error>;
 
 /// Strongly typed S7 address with pre-parsed fields for zero-cost reuse.
 ///
@@ -29,7 +30,7 @@ impl FromStr for Address {
     type Err = Error;
     fn from_str(input: &str) -> Result<Self> {
         let address = parse_s7_address(input)?;
-        crate::variable::Variable::try_from(&address)?;
+        Variable::try_from(&address)?;
         Ok(address)
     }
 }

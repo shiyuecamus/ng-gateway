@@ -1,3 +1,7 @@
+use ber::{BitString, DecodeBudget as BerDecodeBudget, Limits};
+use codec::{InformationReport, Limits as CodecLimits, ServiceError};
+use data::Limits as DataLimits;
+use initiate::{CallingCapabilities, Limits as InitiateLimits, ParameterCbb, Service};
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as BudgetLimits},
     ber::{self, Class, Element, EncodeLimits, LengthForm, Reader, Tag, Value, Writer},
@@ -14,7 +18,8 @@ use ng_proto_iec61850::{
         },
     },
 };
-use std::borrow::Cow;
+use owner::{Error as OwnerError, Limits as OwnerLimits, State, Ticket};
+use std::{borrow::Cow, str as std_str};
 
 const CAPTURE: &str = include_str!("fixtures/mms_peer_vectors.txt");
 const R1_CAPTURE: &str = include_str!("fixtures/mms_peer_r1_vectors.txt");
@@ -24,7 +29,7 @@ fn hex(text: &str) -> Vec<u8> {
         .0
         .iter()
         .map(|pair| {
-            u8::from_str_radix(std::str::from_utf8(pair).expect("fixture ASCII"), 16)
+            u8::from_str_radix(std_str::from_utf8(pair).expect("fixture ASCII"), 16)
                 .expect("fixture hex")
         })
         .collect()
@@ -45,7 +50,7 @@ fn budget() -> Result<DecodeBudget, ProtocolError> {
     DecodeBudget::new(BudgetLimits::default())
 }
 fn parse(bytes: &[u8]) -> Result<Element<'_>, ProtocolError> {
-    let mut b = ber::DecodeBudget::new(ber::Limits::default())?;
+    let mut b = BerDecodeBudget::new(Limits::default())?;
     let mut r = Reader::new(bytes, &mut b)?;
     let el = r
         .read()?
@@ -73,20 +78,20 @@ fn response_with_id(name: &str, id: u32) -> Result<Vec<u8>, ProtocolError> {
 fn negotiated(window: i16) -> Result<Negotiated, ProtocolError> {
     let a = peer("initiate_request");
     let b = peer("initiate_response");
-    let proposal = initiate::decode(&a, initiate::Limits::default(), &mut budget()?)?;
-    let mut response = initiate::decode(&b, initiate::Limits::default(), &mut budget()?)?;
+    let proposal = initiate::decode(&a, InitiateLimits::default(), &mut budget()?)?;
+    let mut response = initiate::decode(&b, InitiateLimits::default(), &mut budget()?)?;
     response.max_outstanding_calling = window;
     Negotiated::from_response(&proposal, &response, NegotiationLimits::default())
 }
-fn make_owner(window: i16) -> Result<RequestOwner, owner::Error> {
+fn make_owner(window: i16) -> Result<RequestOwner, OwnerError> {
     RequestOwner::new(
         17,
-        owner::Limits {
+        OwnerLimits {
             retired_response_grace_ms: 20,
             ..Default::default()
         },
         negotiated(window)?,
-        codec::Limits::default(),
+        CodecLimits::default(),
         0,
     )
 }
@@ -117,14 +122,14 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     ] {
         let bytes = r1_peer(name);
         let Pdu::Request { invoke_id, service } =
-            codec::decode(&bytes, codec::Limits::default(), &mut budget()?)?
+            codec::decode(&bytes, CodecLimits::default(), &mut budget()?)?
         else {
             panic!("fixture must be a confirmed request: {name}");
         };
         let encoded = codec::encode_request(
             invoke_id,
             &service,
-            codec::Limits::default(),
+            CodecLimits::default(),
             EncodeLimits::default(),
             &mut budget()?,
         )?;
@@ -132,7 +137,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
             // X.690 BER allows any nonzero TRUE octet. The reference peer uses
             // 0x01, while this encoder emits 0xff; both identify the same request.
             assert_eq!(
-                codec::decode(&encoded, codec::Limits::default(), &mut budget()?)?,
+                codec::decode(&encoded, CodecLimits::default(), &mut budget()?)?,
                 Pdu::Request { invoke_id, service },
             );
         } else {
@@ -142,7 +147,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("dataset_directory_response"),
-            codec::Limits::default(),
+            CodecLimits::default(),
             &mut budget()?,
         )?,
         Pdu::Response {
@@ -156,10 +161,10 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("dataset_directory_response"),
-            codec::Limits {
+            CodecLimits {
                 max_variables: 1,
                 max_named_list_members: 3,
-                ..codec::Limits::default()
+                ..CodecLimits::default()
             },
             &mut budget()?,
         )?,
@@ -171,9 +176,9 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("dataset_directory_response"),
-            codec::Limits {
+            CodecLimits {
                 max_named_list_members: 2,
-                ..codec::Limits::default()
+                ..CodecLimits::default()
             },
             &mut budget()?,
         ),
@@ -185,7 +190,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("dataset_read_request"),
-            codec::Limits::default(),
+            CodecLimits::default(),
             &mut budget()?,
         )?,
         Pdu::Request {
@@ -199,7 +204,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("dataset_read_response"),
-            codec::Limits::default(),
+            CodecLimits::default(),
             &mut budget()?,
         )?,
         Pdu::Response {
@@ -210,7 +215,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("dataset_read_with_specification_response"),
-            codec::Limits::default(),
+            CodecLimits::default(),
             &mut budget()?,
         )?,
         Pdu::Response {
@@ -224,7 +229,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("write_config_response"),
-            codec::Limits::default(),
+            CodecLimits::default(),
             &mut budget()?,
         )?,
         Pdu::Response {
@@ -235,7 +240,7 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
     assert!(matches!(
         codec::decode(
             &r1_peer("write_rejected_response"),
-            codec::Limits::default(),
+            CodecLimits::default(),
             &mut budget()?,
         )?,
         Pdu::Response {
@@ -249,8 +254,8 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
         "information_report_ed21",
     ] {
         assert!(matches!(
-            codec::decode(&r1_peer(name), codec::Limits::default(), &mut budget()?)?,
-            Pdu::Unconfirmed(codec::InformationReport {
+            codec::decode(&r1_peer(name), CodecLimits::default(), &mut budget()?)?,
+            Pdu::Unconfirmed(InformationReport {
                 access: VariableAccess::Named(ObjectName::Vmd(report_name)),
                 results,
             }) if report_name == "RPT" && results.len() > 5
@@ -260,11 +265,11 @@ fn independent_named_list_and_write_vectors_preserve_each_mms_outcome() -> Resul
 }
 
 #[test]
-fn unsolicited_information_report_does_not_consume_a_pending_write() -> Result<(), owner::Error> {
+fn unsolicited_information_report_does_not_consume_a_pending_write() -> Result<(), OwnerError> {
     let request_bytes = r1_peer("write_config_request");
     let Pdu::Request {
         service: request, ..
-    } = codec::decode(&request_bytes, codec::Limits::default(), &mut budget()?)?
+    } = codec::decode(&request_bytes, CodecLimits::default(), &mut budget()?)?
     else {
         panic!("captured Write request");
     };
@@ -275,14 +280,14 @@ fn unsolicited_information_report_does_not_consume_a_pending_write() -> Result<(
 
     let report = r1_peer("information_report");
     let ReceiveOutcome::Unconfirmed(frame) = owner.receive(17, &report, 3, &mut budget()?)? else {
-        return Err(owner::Error::Protocol(ProtocolError::InvalidMms(
+        return Err(OwnerError::Protocol(ProtocolError::InvalidMms(
             "captured report was not delivered as unconfirmed",
         )));
     };
     assert_eq!(frame.raw(), report.as_slice());
     assert!(matches!(
         frame.report(),
-        codec::InformationReport {
+        InformationReport {
             access: VariableAccess::Named(ObjectName::Vmd(name)),
             results,
         } if name == "RPT" && results.len() > 5
@@ -339,23 +344,19 @@ fn independent_value_vectors_keep_bits_types_and_full_width_integers() -> Result
         let bytes = hex(value);
         if name == "access_denied" {
             assert!(matches!(
-                data::decode_access_result(
-                    parse(&bytes)?,
-                    data::Limits::default(),
-                    &mut budget()?
-                )?,
+                data::decode_access_result(parse(&bytes)?, DataLimits::default(), &mut budget()?)?,
                 AccessResult::Failure(AccessError::AccessDenied)
             ));
             continue;
         }
-        let value = data::decode(&bytes, data::Limits::default(), &mut budget()?)?;
+        let value = data::decode(&bytes, DataLimits::default(), &mut budget()?)?;
         let encoded = data::encode(
             &value,
-            data::Limits::default(),
+            DataLimits::default(),
             EncodeLimits::default(),
             &mut budget()?,
         )?;
-        let again = data::decode(&encoded, data::Limits::default(), &mut budget()?)?;
+        let again = data::decode(&encoded, DataLimits::default(), &mut budget()?)?;
         assert_eq!(value, again, "{name}");
         if name == "float_negative_zero" {
             assert_eq!(value, Data::Float(FloatingPoint::Binary32(0x80000000)));
@@ -375,13 +376,13 @@ fn independent_value_vectors_keep_bits_types_and_full_width_integers() -> Result
     ] {
         let bytes = vector(wide, name);
         assert_eq!(
-            data::decode(&bytes, data::Limits::default(), &mut budget()?)?,
+            data::decode(&bytes, DataLimits::default(), &mut budget()?)?,
             value
         );
         assert_eq!(
             data::encode(
                 &value,
-                data::Limits::default(),
+                DataLimits::default(),
                 EncodeLimits::default(),
                 &mut budget()?
             )?
@@ -399,17 +400,17 @@ fn floating_point_nan_payloads_and_unknown_formats_are_not_coerced() -> Result<(
         let value = Data::Float(FloatingPoint::Binary32(bits));
         let bytes = data::encode(
             &value,
-            data::Limits::default(),
+            DataLimits::default(),
             EncodeLimits::default(),
             &mut budget()?,
         )?;
         assert_eq!(
-            data::decode(&bytes, data::Limits::default(), &mut budget()?)?,
+            data::decode(&bytes, DataLimits::default(), &mut budget()?)?,
             value
         );
     }
     assert!(matches!(
-        data::decode(&[0x87, 0], data::Limits::default(), &mut budget()?),
+        data::decode(&[0x87, 0], DataLimits::default(), &mut budget()?),
         Err(ProtocolError::InvalidMms(
             "FloatingPoint lacks exponent-width octet"
         ))
@@ -417,7 +418,7 @@ fn floating_point_nan_payloads_and_unknown_formats_are_not_coerced() -> Result<(
     assert!(matches!(
         data::decode(
             &[0x87, 3, 5, 0x3c, 0],
-            data::Limits::default(),
+            DataLimits::default(),
             &mut budget()?
         ),
         Err(ProtocolError::UnsupportedMms {
@@ -426,14 +427,14 @@ fn floating_point_nan_payloads_and_unknown_formats_are_not_coerced() -> Result<(
         })
     ));
     assert!(matches!(
-        data::decode(&[0x88, 0], data::Limits::default(), &mut budget()?),
+        data::decode(&[0x88, 0], DataLimits::default(), &mut budget()?),
         Err(ProtocolError::UnsupportedMms {
             kind: "Data",
             tag: 8
         })
     ));
     assert!(matches!(
-        data::decode(&[0x90, 1, 0xff], data::Limits::default(), &mut budget()?),
+        data::decode(&[0x90, 1, 0xff], DataLimits::default(), &mut budget()?),
         Err(ProtocolError::InvalidMms("MMSString is not valid UTF-8"))
     ));
     Ok(())
@@ -448,7 +449,7 @@ fn native_tcp_capture_decodes_and_requests_encode_identically() -> Result<(), Pr
     ] {
         let bytes = peer(name);
         let Pdu::Request { invoke_id, service } =
-            codec::decode(&bytes, codec::Limits::default(), &mut budget()?)?
+            codec::decode(&bytes, CodecLimits::default(), &mut budget()?)?
         else {
             panic!("request");
         };
@@ -456,7 +457,7 @@ fn native_tcp_capture_decodes_and_requests_encode_identically() -> Result<(), Pr
             codec::encode_request(
                 invoke_id,
                 &service,
-                codec::Limits::default(),
+                CodecLimits::default(),
                 EncodeLimits::default(),
                 &mut budget()?
             )?
@@ -471,7 +472,7 @@ fn native_tcp_capture_decodes_and_requests_encode_identically() -> Result<(), Pr
             more_follows,
         },
         ..
-    } = codec::decode(&names, codec::Limits::default(), &mut budget()?)?
+    } = codec::decode(&names, CodecLimits::default(), &mut budget()?)?
     else {
         panic!("names response");
     };
@@ -485,7 +486,7 @@ fn native_tcp_capture_decodes_and_requests_encode_identically() -> Result<(), Pr
                 specification: TypeSpecification::Structure { components, .. },
             },
         ..
-    } = codec::decode(&attributes, codec::Limits::default(), &mut budget()?)?
+    } = codec::decode(&attributes, CodecLimits::default(), &mut budget()?)?
     else {
         panic!("attribute response");
     };
@@ -499,7 +500,7 @@ fn native_tcp_capture_decodes_and_requests_encode_identically() -> Result<(), Pr
     assert_eq!(components[1].specification, TypeSpecification::UtcTime);
     let missing = peer("read_missing_response");
     assert!(
-        matches!(codec::decode(&missing,codec::Limits::default(),&mut budget()?)?,Pdu::Response{service:Response::Read{results,..},..}if matches!(results.as_slice(),[AccessResult::Failure(AccessError::ObjectNonExistent)]))
+        matches!(codec::decode(&missing,CodecLimits::default(),&mut budget()?)?,Pdu::Response{service:Response::Read{results,..},..}if matches!(results.as_slice(),[AccessResult::Failure(AccessError::ObjectNonExistent)]))
     );
     Ok(())
 }
@@ -508,13 +509,13 @@ fn native_initiate_round_trip_and_negotiation_reject_amplified_limits() -> Resul
 {
     let proposed_bytes = peer("initiate_request");
     let response_bytes = peer("initiate_response");
-    let proposal = initiate::decode(&proposed_bytes, initiate::Limits::default(), &mut budget()?)?;
+    let proposal = initiate::decode(&proposed_bytes, InitiateLimits::default(), &mut budget()?)?;
     let mut response =
-        initiate::decode(&response_bytes, initiate::Limits::default(), &mut budget()?)?;
+        initiate::decode(&response_bytes, InitiateLimits::default(), &mut budget()?)?;
     assert_eq!(
         initiate::encode(
             &proposal,
-            initiate::Limits::default(),
+            InitiateLimits::default(),
             EncodeLimits::default(),
             &mut budget()?
         )?
@@ -524,7 +525,7 @@ fn native_initiate_round_trip_and_negotiation_reject_amplified_limits() -> Resul
     assert_eq!(
         initiate::encode(
             &response,
-            initiate::Limits::default(),
+            InitiateLimits::default(),
             EncodeLimits::default(),
             &mut budget()?
         )?
@@ -533,7 +534,7 @@ fn native_initiate_round_trip_and_negotiation_reject_amplified_limits() -> Resul
     );
     let negotiated = Negotiated::from_response(&proposal, &response, NegotiationLimits::default())?;
     assert_eq!(negotiated.send_pdu_bytes(), 65000);
-    assert!(negotiated.supports(initiate::Service::Read));
+    assert!(negotiated.supports(Service::Read));
     response.max_outstanding_calling = 6;
     assert!(matches!(
         Negotiated::from_response(&proposal, &response, NegotiationLimits::default()),
@@ -550,13 +551,13 @@ fn native_initiate_round_trip_and_negotiation_reject_amplified_limits() -> Resul
     Ok(())
 }
 #[test]
-fn queued_deadline_and_cancel_retire_without_any_writer_lease() -> Result<(), owner::Error> {
+fn queued_deadline_and_cancel_retire_without_any_writer_lease() -> Result<(), OwnerError> {
     let mut owner = make_owner(1)?;
     let baseline = owner.retained_bytes();
     let first = owner.admit(&read(), 10, 0, EncodeLimits::default(), &mut budget()?)?;
     assert!(matches!(
         owner.begin_send(first, 10),
-        Err(owner::Error::DeadlineElapsed)
+        Err(OwnerError::DeadlineElapsed)
     ));
     let expired = owner.expire(10)?;
     assert_eq!(
@@ -583,7 +584,7 @@ fn queued_deadline_and_cancel_retire_without_any_writer_lease() -> Result<(), ow
     Ok(())
 }
 #[test]
-fn response_timeout_holds_remote_window_until_its_own_late_reply() -> Result<(), owner::Error> {
+fn response_timeout_holds_remote_window_until_its_own_late_reply() -> Result<(), OwnerError> {
     let mut owner = make_owner(1)?;
     let first = owner.admit(&read(), 10, 0, EncodeLimits::default(), &mut budget()?)?;
     owner.begin_send(first, 1)?;
@@ -601,7 +602,7 @@ fn response_timeout_holds_remote_window_until_its_own_late_reply() -> Result<(),
     assert_eq!(owner.outstanding_count(), 1);
     assert!(matches!(
         owner.begin_send(second, 11),
-        Err(owner::Error::WindowFull)
+        Err(OwnerError::WindowFull)
     ));
     let late = response_with_id("read_response", first.invoke_id)?;
     assert!(
@@ -623,7 +624,7 @@ fn response_timeout_holds_remote_window_until_its_own_late_reply() -> Result<(),
     Ok(())
 }
 #[test]
-fn writer_expiry_or_cancel_requires_joined_transport_teardown() -> Result<(), owner::Error> {
+fn writer_expiry_or_cancel_requires_joined_transport_teardown() -> Result<(), OwnerError> {
     for cancel in [false, true] {
         let mut owner = make_owner(1)?;
         let ticket = owner.admit(&read(), 10, 0, EncodeLimits::default(), &mut budget()?)?;
@@ -638,20 +639,20 @@ fn writer_expiry_or_cancel_requires_joined_transport_teardown() -> Result<(), ow
         assert!(
             matches!(result.retired.as_slice(),[Retirement::Unconfirmed{ticket:actual,..}]if *actual==ticket)
         );
-        assert_eq!(owner.state(), owner::State::Closing);
+        assert_eq!(owner.state(), State::Closing);
         assert!(matches!(
             owner.admit(&names(), 100, 11, EncodeLimits::default(), &mut budget()?),
-            Err(owner::Error::NotOpen)
+            Err(OwnerError::NotOpen)
         ));
         drop(lease);
         owner.transport_closed()?;
-        assert_eq!(owner.state(), owner::State::Closed);
+        assert_eq!(owner.state(), State::Closed);
         assert_eq!(owner.pending_count(), 0);
     }
     Ok(())
 }
 #[test]
-fn orphan_grace_is_bounded_and_does_not_release_remote_slots_early() -> Result<(), owner::Error> {
+fn orphan_grace_is_bounded_and_does_not_release_remote_slots_early() -> Result<(), OwnerError> {
     let mut owner = make_owner(1)?;
     let ticket = owner.admit(&read(), 10, 0, EncodeLimits::default(), &mut budget()?)?;
     owner.begin_send(ticket, 1)?;
@@ -667,7 +668,7 @@ fn orphan_grace_is_bounded_and_does_not_release_remote_slots_early() -> Result<(
 }
 #[test]
 fn stale_association_wrong_service_and_wrong_result_count_cannot_complete_requests(
-) -> Result<(), owner::Error> {
+) -> Result<(), OwnerError> {
     let mut owner = make_owner(1)?;
     let ticket = owner.admit(&read(), 100, 0, EncodeLimits::default(), &mut budget()?)?;
     owner.begin_send(ticket, 1)?;
@@ -701,7 +702,7 @@ fn stale_association_wrong_service_and_wrong_result_count_cannot_complete_reques
     Ok(())
 }
 #[test]
-fn response_first_observed_after_deadline_is_retired_not_delivered() -> Result<(), owner::Error> {
+fn response_first_observed_after_deadline_is_retired_not_delivered() -> Result<(), OwnerError> {
     let mut owner = make_owner(1)?;
     let ticket = owner.admit(&read(), 10, 0, EncodeLimits::default(), &mut budget()?)?;
     owner.begin_send(ticket, 1)?;
@@ -726,7 +727,7 @@ fn response_first_observed_after_deadline_is_retired_not_delivered() -> Result<(
 }
 #[test]
 fn empty_more_follows_page_and_requested_specification_omission_are_explicit_errors(
-) -> Result<(), owner::Error> {
+) -> Result<(), OwnerError> {
     let mut ledger = make_owner(1)?;
     let ticket = ledger.admit(&names(), 100, 0, EncodeLimits::default(), &mut budget()?)?;
     ledger.begin_send(ticket, 1)?;
@@ -770,7 +771,7 @@ fn codec_budgets_apply_to_recursive_values_and_all_truncated_peer_prefixes(
     assert!(matches!(
         data::decode(
             &array,
-            data::Limits {
+            DataLimits {
                 max_depth: 2,
                 ..Default::default()
             },
@@ -784,7 +785,7 @@ fn codec_budgets_apply_to_recursive_values_and_all_truncated_peer_prefixes(
     let raw = peer("read_response");
     for size in 0..raw.len() {
         assert!(matches!(
-            codec::decode(&raw[..size], codec::Limits::default(), &mut budget()?),
+            codec::decode(&raw[..size], CodecLimits::default(), &mut budget()?),
             Err(ProtocolError::Truncated { .. })
         ));
     }
@@ -794,7 +795,7 @@ fn codec_budgets_apply_to_recursive_values_and_all_truncated_peer_prefixes(
         ..Default::default()
     })?;
     assert!(matches!(
-        codec::decode(&raw, codec::Limits::default(), &mut b),
+        codec::decode(&raw, CodecLimits::default(), &mut b),
         Err(ProtocolError::LimitExceeded {
             resource: "ASN.1 schema items",
             limit: 1
@@ -805,14 +806,14 @@ fn codec_budgets_apply_to_recursive_values_and_all_truncated_peer_prefixes(
 
 #[test]
 fn active_writer_is_exclusive_and_keeps_its_byte_charge_when_reply_arrives_first(
-) -> Result<(), owner::Error> {
+) -> Result<(), OwnerError> {
     let mut ledger = make_owner(2)?;
     let first = ledger.admit(&read(), 100, 0, EncodeLimits::default(), &mut budget()?)?;
     let lease = ledger.begin_send(first, 1)?;
     let second = ledger.admit(&read(), 100, 1, EncodeLimits::default(), &mut budget()?)?;
     assert!(matches!(
         ledger.begin_send(second, 1),
-        Err(owner::Error::WriterBusy)
+        Err(OwnerError::WriterBusy)
     ));
     let before = ledger.retained_bytes();
     let bytes = response_with_id("read_response", first.invoke_id)?;
@@ -823,7 +824,7 @@ fn active_writer_is_exclusive_and_keeps_its_byte_charge_when_reply_arrives_first
     assert_eq!(ledger.outstanding_count(), 0);
     assert!(matches!(
         ledger.begin_send(second, 2),
-        Err(owner::Error::WriterBusy)
+        Err(OwnerError::WriterBusy)
     ));
     assert_eq!(ledger.written(first, 3)?, WriteCompletion::IgnoredRetired);
     assert_eq!(ledger.retained_bytes(), before - lease.bytes.len());
@@ -832,8 +833,8 @@ fn active_writer_is_exclusive_and_keeps_its_byte_charge_when_reply_arrives_first
     Ok(())
 }
 #[test]
-fn negotiated_window_correlates_out_of_order_services_without_reusing_ids(
-) -> Result<(), owner::Error> {
+fn negotiated_window_correlates_out_of_order_services_without_reusing_ids() -> Result<(), OwnerError>
+{
     let mut ledger = make_owner(2)?;
     let first = ledger.admit(&read(), 100, 0, EncodeLimits::default(), &mut budget()?)?;
     ledger.begin_send(first, 1)?;
@@ -848,7 +849,7 @@ fn negotiated_window_correlates_out_of_order_services_without_reusing_ids(
     assert_eq!(ledger.outstanding_count(), 2);
     assert!(matches!(
         ledger.begin_send(third, 5),
-        Err(owner::Error::WindowFull)
+        Err(OwnerError::WindowFull)
     ));
 
     let second_response = response_with_id("get_names_response", second.invoke_id)?;
@@ -876,35 +877,35 @@ fn negotiated_window_correlates_out_of_order_services_without_reusing_ids(
 }
 #[test]
 fn stale_tickets_cannot_advance_current_time_and_grace_overflow_never_closes_early(
-) -> Result<(), owner::Error> {
+) -> Result<(), OwnerError> {
     let mut ledger = make_owner(1)?;
     let ticket = ledger.admit(&read(), 100, 0, EncodeLimits::default(), &mut budget()?)?;
-    let stale = owner::Ticket {
+    let stale = Ticket {
         association: 16,
         ..ticket
     };
     assert!(matches!(
         ledger.cancel(stale, u64::MAX),
-        Err(owner::Error::StaleAssociation)
+        Err(OwnerError::StaleAssociation)
     ));
     assert!(matches!(
         ledger.begin_send(stale, u64::MAX),
-        Err(owner::Error::StaleAssociation)
+        Err(OwnerError::StaleAssociation)
     ));
     assert!(matches!(
         ledger.written(stale, u64::MAX),
-        Err(owner::Error::StaleAssociation)
+        Err(OwnerError::StaleAssociation)
     ));
     ledger.begin_send(ticket, 1)?;
     ledger.written(ticket, 2)?;
     let mut ledger = RequestOwner::new(
         17,
-        owner::Limits {
+        OwnerLimits {
             retired_response_grace_ms: 20,
             ..Default::default()
         },
         negotiated(1)?,
-        codec::Limits::default(),
+        CodecLimits::default(),
         u64::MAX - 100,
     )?;
     let ticket = ledger.admit(
@@ -917,7 +918,7 @@ fn stale_tickets_cannot_advance_current_time_and_grace_overflow_never_closes_ear
     ledger.begin_send(ticket, u64::MAX - 90)?;
     ledger.written(ticket, u64::MAX - 80)?;
     assert!(!ledger.expire(u64::MAX - 3)?.close_required);
-    assert_eq!(ledger.state(), owner::State::Open);
+    assert_eq!(ledger.state(), State::Open);
     let expired = ledger.expire(u64::MAX - 2)?;
     assert!(expired.close_required);
     assert_eq!(
@@ -931,39 +932,39 @@ fn stale_tickets_cannot_advance_current_time_and_grace_overflow_never_closes_ear
 }
 #[test]
 fn byte_admission_and_negotiated_receive_size_fail_before_claiming_or_parsing(
-) -> Result<(), owner::Error> {
+) -> Result<(), OwnerError> {
     let base = RequestOwner::new(
         17,
-        owner::Limits {
+        OwnerLimits {
             max_pending: 1,
             ..Default::default()
         },
         negotiated(1)?,
-        codec::Limits::default(),
+        CodecLimits::default(),
         0,
     )?
     .retained_bytes();
     let bytes = codec::encode_request(
         1,
         &read(),
-        codec::Limits::default(),
+        CodecLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;
     let mut ledger = RequestOwner::new(
         17,
-        owner::Limits {
+        OwnerLimits {
             max_pending: 1,
             max_retained_bytes: base + bytes.len() - 1,
             ..Default::default()
         },
         negotiated(1)?,
-        codec::Limits::default(),
+        CodecLimits::default(),
         0,
     )?;
     assert!(matches!(
         ledger.admit(&read(), 100, 0, EncodeLimits::default(), &mut budget()?),
-        Err(owner::Error::BytesFull)
+        Err(OwnerError::BytesFull)
     ));
     assert_eq!(ledger.pending_count(), 0);
     assert_eq!(ledger.retained_bytes(), base);
@@ -987,20 +988,20 @@ fn byte_admission_and_negotiated_receive_size_fail_before_claiming_or_parsing(
 }
 #[test]
 fn calling_capabilities_advertise_exact_read_and_report_profiles() -> Result<(), ProtocolError> {
-    let poll = initiate::CallingCapabilities::default()
-        .parameter(initiate::ParameterCbb::Str1)
-        .parameter(initiate::ParameterCbb::Str2)
-        .parameter(initiate::ParameterCbb::Vnam)
-        .parameter(initiate::ParameterCbb::Valt)
-        .service(initiate::Service::GetNameList)
-        .service(initiate::Service::Read)
-        .service(initiate::Service::GetVariableAccessAttributes);
+    let poll = CallingCapabilities::default()
+        .parameter(ParameterCbb::Str1)
+        .parameter(ParameterCbb::Str2)
+        .parameter(ParameterCbb::Vnam)
+        .parameter(ParameterCbb::Valt)
+        .service(Service::GetNameList)
+        .service(Service::Read)
+        .service(Service::GetVariableAccessAttributes);
     assert_eq!(poll.parameter_bytes(), [0xf0, 0]);
     assert_eq!(poll.service_bytes(), [0x4a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let reporting = poll
-        .parameter(initiate::ParameterCbb::Vlis)
-        .service(initiate::Service::Write)
-        .service(initiate::Service::GetNamedVariableListAttributes)
+        .parameter(ParameterCbb::Vlis)
+        .service(Service::Write)
+        .service(Service::GetNamedVariableListAttributes)
         .information_reports();
     assert_eq!(reporting.parameter_bytes(), [0xf1, 0]);
     assert_eq!(
@@ -1008,7 +1009,7 @@ fn calling_capabilities_advertise_exact_read_and_report_profiles() -> Result<(),
         [0x4e, 0x08, 0, 0, 0, 0, 0, 0, 0, 0x01, 0]
     );
     let request = peer("initiate_request");
-    let independent = initiate::decode(&request, initiate::Limits::default(), &mut budget()?)?;
+    let independent = initiate::decode(&request, InitiateLimits::default(), &mut budget()?)?;
     assert_eq!(independent.parameter_support.as_bits()?.bytes()[0], 0xf1);
     let supported = independent.services_supported.as_bits()?;
     for (index, bit) in reporting.service_bytes().iter().enumerate() {
@@ -1022,18 +1023,18 @@ fn peer_service_advertisement_is_not_rewritten_as_parameter_intersection(
 ) -> Result<(), ProtocolError> {
     let p = peer("initiate_request");
     let r = peer("initiate_response");
-    let mut proposal = initiate::decode(&p, initiate::Limits::default(), &mut budget()?)?;
-    let response = initiate::decode(&r, initiate::Limits::default(), &mut budget()?)?;
-    proposal.services_supported = ber::BitString::new(0, &[0; 11])?.into();
+    let mut proposal = initiate::decode(&p, InitiateLimits::default(), &mut budget()?)?;
+    let response = initiate::decode(&r, InitiateLimits::default(), &mut budget()?)?;
+    proposal.services_supported = BitString::new(0, &[0; 11])?.into();
     assert!(
         Negotiated::from_response(&proposal, &response, NegotiationLimits::default())?
-            .supports(initiate::Service::Read)
+            .supports(Service::Read)
     );
     assert!(
         Negotiated::from_response(&proposal, &response, NegotiationLimits::default())?
             .supports_information_reports()
     );
-    proposal.parameter_support = ber::BitString::new(5, &[0, 0])?.into();
+    proposal.parameter_support = BitString::new(5, &[0, 0])?.into();
     assert!(matches!(
         Negotiated::from_response(&proposal, &response, NegotiationLimits::default()),
         Err(ProtocolError::InvalidMms(
@@ -1045,7 +1046,7 @@ fn peer_service_advertisement_is_not_rewritten_as_parameter_intersection(
         "pyasn1_061_invalid_int128_min",
     );
     assert!(matches!(
-        data::decode(&malformed, data::Limits::default(), &mut budget()?),
+        data::decode(&malformed, DataLimits::default(), &mut budget()?),
         Err(ProtocolError::InvalidValue(
             "INTEGER has redundant sign octets"
         ))
@@ -1054,18 +1055,17 @@ fn peer_service_advertisement_is_not_rewritten_as_parameter_intersection(
 }
 
 #[test]
-fn whole_service_error_is_correlated_without_becoming_a_success_value() -> Result<(), owner::Error>
-{
+fn whole_service_error_is_correlated_without_becoming_a_success_value() -> Result<(), OwnerError> {
     let mut ledger = make_owner(1)?;
     let ticket = ledger.admit(&read(), 100, 0, EncodeLimits::default(), &mut budget()?)?;
     ledger.begin_send(ticket, 1)?;
     ledger.written(ticket, 2)?;
     let failure = hex("a20a800101a205a003870103");
     assert!(
-        matches!(ledger.receive(17,&failure,3,&mut budget()?)?,ReceiveOutcome::Matched{ticket:actual,pdu:Pdu::ConfirmedError{error:codec::ServiceError{class:7,code:3,..},..}}if actual==ticket)
+        matches!(ledger.receive(17,&failure,3,&mut budget()?)?,ReceiveOutcome::Matched{ticket:actual,pdu:Pdu::ConfirmedError{error:ServiceError{class:7,code:3,..},..}}if actual==ticket)
     );
     assert_eq!(ledger.pending_count(), 0);
-    assert_eq!(ledger.state(), owner::State::Open);
+    assert_eq!(ledger.state(), State::Open);
     let ticket = ledger.admit(&read(), 100, 4, EncodeLimits::default(), &mut budget()?)?;
     ledger.begin_send(ticket, 5)?;
     ledger.written(ticket, 6)?;
@@ -1078,7 +1078,7 @@ fn whole_service_error_is_correlated_without_becoming_a_success_value() -> Resul
     Ok(())
 }
 #[test]
-fn echoed_read_specification_must_match_the_exact_original_object_names() -> Result<(), owner::Error>
+fn echoed_read_specification_must_match_the_exact_original_object_names() -> Result<(), OwnerError>
 {
     let wrong_request = Request::Read {
         specification_with_result: false,
@@ -1095,7 +1095,7 @@ fn echoed_read_specification_must_match_the_exact_original_object_names() -> Res
     let raw = codec::encode_request(
         1,
         &wrong_request,
-        codec::Limits::default(),
+        CodecLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )?;

@@ -21,6 +21,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::time;
 
 /// DNP3 attempt session.
 pub struct Dnp3Session {
@@ -80,10 +81,10 @@ impl Session for Dnp3Session {
 
     async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
         // Periodic scans.
-        let mut interval_integrity = tokio::time::interval(Duration::from_millis(
+        let mut interval_integrity = time::interval(Duration::from_millis(
             self.handle.inner.config.integrity_scan_interval_ms,
         ));
-        let mut interval_event = tokio::time::interval(Duration::from_millis(
+        let mut interval_event = time::interval(Duration::from_millis(
             self.handle.inner.config.event_scan_interval_ms,
         ));
 

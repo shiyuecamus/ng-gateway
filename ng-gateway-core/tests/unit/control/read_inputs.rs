@@ -1,11 +1,16 @@
 //! Full SQLite boot and offline terminal metadata; no runtime control owner is started.
 use super::super::*;
-use ng_gateway_domain::settings::Sqlite;
+use ::chrono::DateTime;
+use ng_gateway_domain::{domain::control::ControlOperationEvent, settings::Sqlite};
 use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
 use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_sdk::sdk;
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{sqlx, DatabaseConnection};
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const COLUMNS: &[&str] = &[
@@ -66,7 +71,7 @@ impl Fixture {
                 .to_str()
                 .ok_or("SQLite path must be UTF-8")?
                 .into(),
-            max_connections: 1,
+            max_read_connections: 1,
             max_value_bytes: 8 * 1024 * 1024,
             max_result_rows: 2048,
             max_result_bytes: 8 * 1024 * 1024,
@@ -76,7 +81,8 @@ impl Fixture {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
         let rows = ByteBudget::try_new(config.result_storage_bytes)?;
         let (installation, db) =
-            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+            InstalledSqlite::open_with_reader_pool(&config, native_budget, [0x41; 32].into())
+                .await?;
         let pool = db.get_sqlite_connection_pool();
         let initial = pool.acquire().await?;
         let options = pool
@@ -93,8 +99,8 @@ impl Fixture {
         assert_eq!(rows.used_bytes(), baseline);
         let id = Uuid::from_u128(153);
         let authority = PhysicalAuthorityId::try_from(Uuid::from_u128(1))?;
-        let created: chrono::DateTime<Utc> = "2026-10-30T00:00:00+00:00".parse()?;
-        let deadline: chrono::DateTime<Utc> = "2030-01-01T00:00:00+00:00".parse()?;
+        let created: DateTime<Utc> = "2026-10-30T00:00:00+00:00".parse()?;
+        let deadline: DateTime<Utc> = "2030-01-01T00:00:00+00:00".parse()?;
         let operation = ControlOperation {
             operation_id: id,
             principal: "fixture:read-only".into(),
@@ -124,12 +130,13 @@ impl Fixture {
             updated_at: created,
         };
         let retained = i64::try_from(serde_json::to_vec(&operation)?.len())?;
-        let mut transaction = db.get_sqlite_connection_pool().begin().await?;
+        let seed_db = InstalledSqlite::fixture_connection(&config).await?;
+        let mut transaction = seed_db.get_sqlite_connection_pool().begin().await?;
         // Only inert parent metadata satisfies the real occupancy foreign keys.
         // No driver image, runtime channel, registration API or provider is created.
         sqlx::query("INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'Read153 fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/not-loaded',?,'{}')")
-            .bind(ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT)
-            .bind(ng_gateway_sdk::sdk::SDK_VERSION)
+            .bind(sdk::SDK_BOOT_CONTRACT)
+            .bind(sdk::SDK_VERSION)
             .bind("a".repeat(64))
             .execute(&mut *transaction).await?;
         sqlx::query("INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(1,1,'Read153 inert channel','{}','{}')")
@@ -157,7 +164,7 @@ impl Fixture {
                 ControlOperationState::FailedBeforeDispatch,
             ),
         ] {
-            let event = ng_gateway_domain::domain::control::ControlOperationEvent {
+            let event = ControlOperationEvent {
                 operation_id: id,
                 sequence,
                 completion_fingerprint: None,
@@ -179,6 +186,7 @@ impl Fixture {
                 .execute(&mut *transaction).await?;
         }
         transaction.commit().await?;
+        seed_db.close().await?;
         let (state, event_count): (String, i64) =
             sqlx::query_as("SELECT state,event_count FROM control_operation WHERE operation_id=?")
                 .bind(id.to_string())
@@ -215,7 +223,7 @@ impl Fixture {
     /// Create only an inert SELECT projection before the first reader prepares its statement.
     pub(super) async fn project(&self, changes: &[(&str, &str)]) -> TestResult {
         if changes.iter().any(|(name, _)| !COLUMNS.contains(name)) {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+            return Err(IoError::from(StdErrorKind::InvalidInput).into());
         }
         let columns = COLUMNS
             .iter()
@@ -245,7 +253,7 @@ impl Fixture {
     }
 
     /// Allocate one receiving capability from this coordinator's existing original domain.
-    pub(super) fn receiving(&self) -> io::Result<Shared<DataLease>> {
+    pub(super) fn receiving(&self) -> StdResult<Shared<DataLease>> {
         Shared::try_new(&self.original, || {
             DataLease::from(ByteLease::new(self.original.clone()))
         })

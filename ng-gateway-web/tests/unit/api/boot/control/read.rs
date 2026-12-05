@@ -7,8 +7,9 @@ use super::{
     ControlReadPrincipal,
 };
 use crate::{
+    api::boot::point,
     extractors::{ValidatedPath, ValidatedQuery},
-    ingress::{owner::Owner, RequestArrival},
+    ingress::{self, owner::Owner, RequestArrival},
     response::{error::WebError, handler::RetainResponse, WebResponse},
 };
 use actix_web::{
@@ -35,12 +36,18 @@ use ng_gateway_runtime::{
     allocation::{Buffer, Shared},
 };
 use serde_json::Value;
-use std::{io, mem::size_of, sync::Arc};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::size_of,
+    sync::Arc,
+};
+use test::TestRequest;
 use uuid::Uuid;
+use web::{Path, Query};
 
 pub(super) fn bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
     body.try_into_bytes()
-        .map_err(|_| io::Error::other("read response is not complete owned bytes").into())
+        .map_err(|_| IoError::other("read response is not complete owned bytes").into())
 }
 pub(super) fn outcome<B: MessageBody>(
     response: HttpResponse<B>,
@@ -49,16 +56,16 @@ pub(super) fn outcome<B: MessageBody>(
     let mime = response
         .headers()
         .get("content-type")
-        .ok_or_else(|| io::Error::other("read response MIME absent"))?
+        .ok_or_else(|| IoError::other("read response MIME absent"))?
         .to_str()?
         .to_owned();
     Ok((status, mime, bytes(response.into_body())?))
 }
-pub(super) fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+pub(super) fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 pub(super) async fn matched_request(
@@ -69,15 +76,15 @@ pub(super) async fn matched_request(
     let app = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .wrap(from_fn(crate::ingress::bind_output))
-            .wrap(from_fn(crate::ingress::capture_arrival))
+            .wrap(from_fn(ingress::bind_output))
+            .wrap(from_fn(ingress::capture_arrival))
             .route(
                 pattern,
                 web::get().to(|| async { HttpResponse::Ok().finish() }),
             ),
     )
     .await;
-    let response = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+    let response = test::call_service(&app, TestRequest::get().uri(uri).to_request()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let (request, response) = response.into_parts();
     drop(response);
@@ -131,7 +138,7 @@ async fn uuid_path_keeps_native_scalar_cardinality_nil_and_error_text() -> TestR
         ),
     ] {
         let request = matched_request(&owner, pattern, uri).await?;
-        let expected = web::Path::<Uuid>::from_request(&request, &mut Payload::None).await;
+        let expected = Path::<Uuid>::from_request(&request, &mut Payload::None).await;
         let actual =
             ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None).await;
         assert_eq!(expected.is_ok(), success, "native branch: {uri}");
@@ -150,7 +157,7 @@ async fn uuid_path_keeps_native_scalar_cardinality_nil_and_error_text() -> TestR
                 assert_eq!(expected.0, StatusCode::NOT_FOUND);
                 assert_eq!(actual, expected, "native scalar failure: {uri}");
             }
-            _ => return Err(io::Error::other("native UUID extraction diverged").into()),
+            _ => return Err(IoError::other("native UUID extraction diverged").into()),
         }
     }
     owner.stop().await?;
@@ -172,7 +179,7 @@ async fn uuid_path_receiving_refuses_recovers_and_retains_final_wire_alias() -> 
     let error = ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("full UUID receiving domain accepted"))?;
+        .ok_or_else(|| IoError::other("full UUID receiving domain accepted"))?;
     assert_eq!(
         error.as_response_error().status_code(),
         StatusCode::TOO_MANY_REQUESTS
@@ -221,7 +228,7 @@ async fn identity_query_keeps_native_required_unknown_duplicate_and_backend_inva
         ("unknown=x&idempotency_key=a", false),
         ("idempotencyKey=a", false),
     ] {
-        let expected = web::Query::<ControlByKeyRequest>::from_query(raw).map_err(Error::from);
+        let expected = Query::<ControlByKeyRequest>::from_query(raw).map_err(Error::from);
         assert_eq!(expected.is_ok(), success);
         let request = request(&owner, raw)?;
         let actual =
@@ -241,7 +248,7 @@ async fn identity_query_keeps_native_required_unknown_duplicate_and_backend_inva
                 assert_eq!(expected.0, StatusCode::BAD_REQUEST);
                 assert_eq!(actual, expected);
             }
-            _ => return Err(io::Error::other("native identity query diverged").into()),
+            _ => return Err(IoError::other("native identity query diverged").into()),
         }
     }
     let raw = format!("idempotency_key={}", "x".repeat(1024));
@@ -271,7 +278,7 @@ async fn by_key_principal_transfer_is_zero_recharge_and_null_response_keeps_orig
     let error = ValidatedQuery::<ControlByKeyRequest>::from_request(&request, &mut Payload::None)
         .await
         .err()
-        .ok_or_else(|| io::Error::other("full identity receiving domain accepted"))?;
+        .ok_or_else(|| IoError::other("full identity receiving domain accepted"))?;
     assert_eq!(
         error.as_response_error().status_code(),
         StatusCode::TOO_MANY_REQUESTS
@@ -303,7 +310,7 @@ async fn by_key_principal_transfer_is_zero_recharge_and_null_response_keeps_orig
     let json: Value = serde_json::from_slice(&body)?;
     assert!(json
         .as_object()
-        .ok_or_else(|| io::Error::other("wire object absent"))?
+        .ok_or_else(|| IoError::other("wire object absent"))?
         .contains_key("data"));
     assert!(json["data"].is_null());
     drop(request);
@@ -337,7 +344,7 @@ async fn point_permission_preserves_three_observations_short_circuit_and_first_e
     ] {
         let actual = ScriptedAuthority::new(&outcomes);
         let baseline = Arc::new(ScriptedAuthority::new(&outcomes));
-        let expected = super::super::point::execution_rule()?
+        let expected = point::execution_rule()?
             .check(
                 "POST",
                 "/control/operations/{id}/cancel",
@@ -358,13 +365,10 @@ async fn point_permission_preserves_three_observations_short_circuit_and_first_e
                 assert_eq!(owner.allocation_budget().used_bytes(), before);
             }
             (Err(expected), Err(actual)) => {
-                assert_eq!(actual.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-                assert_eq!(
-                    actual.to_string(),
-                    WebError::InternalError(expected.to_string()).to_string()
-                );
+                assert_eq!(actual.status_code(), StatusCode::FORBIDDEN);
+                assert_eq!(actual.to_string(), WebError::from(expected).to_string());
             }
-            _ => return Err(io::Error::other("point permission result diverged").into()),
+            _ => return Err(IoError::other("point permission result diverged").into()),
         }
         assert_eq!(actual.observed()?, baseline.observed()?);
     }
@@ -406,13 +410,13 @@ async fn point_permission_quota_refuses_before_authority_and_recovers_without_ne
 /// Plain retained DTO fixture; every owned String and Vec is admitted before allocation.
 fn details_value(receiving: &DataLease) -> TestResult<ControlOperationDetails> {
     let timestamp = DateTime::<Utc>::from_timestamp(1_800_000_000, 0)
-        .ok_or_else(|| io::Error::other("timestamp fixture"))?;
+        .ok_or_else(|| IoError::other("timestamp fixture"))?;
     let operation_id = Uuid::from_u128(2);
     receiving.grow(size_of::<ControlFootprint>())?;
     let mut footprints = Vec::new();
     footprints.try_reserve_exact(1)?;
     if footprints.capacity() != 1 {
-        return Err(io::Error::other("footprint capacity fixture").into());
+        return Err(IoError::other("footprint capacity fixture").into());
     }
     footprints.push(ControlFootprint::Range {
         space: receiving.format(format_args!("fixture"))?,
@@ -451,7 +455,7 @@ fn details_value(receiving: &DataLease) -> TestResult<ControlOperationDetails> {
     let mut events = Vec::new();
     events.try_reserve_exact(1)?;
     if events.capacity() != 1 {
-        return Err(io::Error::other("event capacity fixture").into());
+        return Err(IoError::other("event capacity fixture").into());
     }
     events.push(ControlOperationEvent {
         operation_id,
@@ -485,7 +489,7 @@ async fn retained_details_decimal_wire_and_last_alias_survive_output_refusal_and
     let response = input
         .map(|_| Ok::<_, WebError>(WebResponse::ok(ControlDetailsResponse(value))))
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
     let wire: Value = serde_json::from_slice(&body)?;
@@ -524,7 +528,7 @@ async fn retained_details_decimal_wire_and_last_alias_survive_output_refusal_and
     let pressure = occupy(&original)?;
     let refused = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(refused);
     drop(pressure);
@@ -533,7 +537,7 @@ async fn retained_details_decimal_wire_and_last_alias_survive_output_refusal_and
     let response = input
         .map(|_| Ok::<_, WebError>(WebResponse::ok(ControlDetailsResponse(value))))
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
     assert_eq!(original.used_bytes(), baseline);

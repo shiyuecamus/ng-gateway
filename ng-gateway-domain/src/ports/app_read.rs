@@ -9,6 +9,7 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindowError;
+use serde_json::Error as JsonError;
 use std::ops::ControlFlow;
 
 /// Select the complete persisted application projection.
@@ -98,9 +99,9 @@ pub trait AppRowView {
     /// Borrow a required JSON column, preserving immediate NULL and native type errors.
     fn json(&self, column: AppJson) -> Result<&[u8], AppReadError>;
     /// Preserve the storage adapter's column-aware diagnostic for a JSON byte slice.
-    fn json_error(&self, column: AppJson, error: serde_json::Error) -> StorageError;
+    fn json_error(&self, column: AppJson, error: JsonError) -> StorageError;
     /// Preserve the storage adapter's diagnostic for decoding a JSON value into a policy.
-    fn policy_error(&self, error: serde_json::Error) -> StorageError;
+    fn policy_error(&self, error: JsonError) -> StorageError;
     /// Preserve the storage adapter's diagnostic for stored policy validation.
     fn validation_error(&self, message: String) -> StorageError;
     /// Read the immediate fixed and text fields in the original order.

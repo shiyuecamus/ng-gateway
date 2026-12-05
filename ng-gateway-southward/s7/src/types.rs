@@ -7,8 +7,9 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use ng_proto_s7::{address::Address, tsap::Tsap};
+use ng_proto_s7::{address::Address, error::Error as ErrorError, tsap::Tsap};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::sync::Arc;
 
@@ -201,7 +202,7 @@ pub struct S7Parameter {
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
-    pub default_value: Option<serde_json::Value>,
+    pub default_value: Option<Value>,
     pub max_value: Option<f64>,
     pub min_value: Option<f64>,
     #[serde(default)]
@@ -224,7 +225,7 @@ impl RuntimeParameter for S7Parameter {
     fn required(&self) -> bool {
         self.required
     }
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
     fn max_value(&self) -> Option<f64> {
@@ -289,7 +290,7 @@ pub enum CpuType {
 
 impl CpuType {
     /// Apply family-specific adapter policy after native rack/slot qualification.
-    pub fn tsaps(self, rack: u8, slot: u8) -> Result<(Tsap, Tsap), ng_proto_s7::error::Error> {
+    pub fn tsaps(self, rack: u8, slot: u8) -> Result<(Tsap, Tsap), ErrorError> {
         let station = Tsap::station(3, rack, slot)?;
         Ok(match self {
             Self::S7200 => (Tsap::from(0x1000), Tsap::from(0x1001)),
@@ -302,7 +303,7 @@ impl CpuType {
 /// Serialization is an adapter boundary, not a dependency of native addresses.
 mod address_serde {
     use ng_proto_s7::{address::Address, variable::Variable};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
 
     /// Exact existing runtime-model field names, validated before native construction.
     #[derive(Serialize, Deserialize)]
@@ -336,7 +337,7 @@ mod address_serde {
             bit_index: fields.bit_index,
             transport_size: fields.transport_size,
         };
-        Variable::try_from(&address).map_err(serde::de::Error::custom)?;
+        Variable::try_from(&address).map_err(DeserializeError::custom)?;
         Ok(address)
     }
 }

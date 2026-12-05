@@ -344,11 +344,11 @@ fn build_action_nodes() -> Vec<Node> {
 mod import_profile_tests {
     use super::build_metadata;
     use ng_gateway_sdk::ui_schema::{workbook::TemplateReadLimits, FlattenEntity};
-    use std::io::Cursor;
+    use std::{error::Error as StdError, io::Cursor};
 
     #[test]
     fn retained_4096_point_workbook_remains_valid_with_current_s7_metadata_and_web_profile(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let limits: TemplateReadLimits =
             serde_json::from_str(include_str!("../tests/fixtures/import-profile.json"))?;
         let schemas = build_metadata();

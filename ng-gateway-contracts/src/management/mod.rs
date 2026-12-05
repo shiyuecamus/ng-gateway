@@ -22,6 +22,8 @@ pub mod control;
 pub mod control_history;
 /// Device management wire contracts.
 pub mod device;
+/// Cursor-paged subscription device selection.
+pub mod device_directory;
 /// Driver management wire contracts.
 pub mod driver;
 /// Engineering sources and command bodies.
@@ -29,6 +31,7 @@ pub mod engineering;
 
 /// Sign-in, password change and one-time WebSocket ticket contracts.
 pub mod identity;
+pub mod lifecycle;
 /// Authorized gateway metrics stream messages.
 pub mod metrics;
 /// Authorized device monitoring stream messages.

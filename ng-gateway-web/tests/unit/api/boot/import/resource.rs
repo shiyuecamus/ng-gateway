@@ -4,12 +4,14 @@ use super::tests::workbook;
 use crate::{
     api::boot::{
         device::fixture::{arrival, web_owner, OwnedSystem},
-        import::transport::Service,
+        import::{transport::Service, ExportBody},
     },
-    response::error::WebError,
+    response::{error::WebError, WebResult},
 };
 use actix_multipart::Multipart;
 use actix_web::{http::header, test as http_test, FromRequest};
+use bytes::Bytes;
+use http_test::TestRequest;
 use ng_gateway_domain::{
     domain::{
         driver::TemplateQuery, resource_quota::web_template_transport::WebTemplateQuotaSource,
@@ -21,10 +23,11 @@ use ng_gateway_sdk::ui_schema::{
 };
 use std::{
     error::Error,
+    io::ErrorKind as StdErrorKind,
     sync::{mpsc, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -60,7 +63,7 @@ async fn multipart(bytes: &[u8]) -> TestResult<Multipart> {
             .to_vec();
     body.extend_from_slice(bytes);
     body.extend_from_slice(b"\r\n--file--\r\n");
-    let (request, mut payload) = http_test::TestRequest::post()
+    let (request, mut payload) = TestRequest::post()
         .insert_header((header::CONTENT_TYPE, "multipart/form-data; boundary=file"))
         .set_payload(body)
         .to_http_parts();
@@ -79,6 +82,7 @@ fn file_boundary_and_exhausted_original_domain_refuse_before_work_then_recover()
         let input = service
             .upload(&entry, &mut multipart(&bytes).await?)
             .await?;
+        assert_eq!(input.storage_credit().bytes(), 0);
         let parsed = service
             .prepare(
                 &entry,
@@ -86,12 +90,14 @@ fn file_boundary_and_exhausted_original_domain_refuse_before_work_then_recover()
                 serde_json::to_value(DriverSchemas::default())?,
                 "import-fixture".into(),
                 FlattenEntity::Device,
-                |parsed, _, _| Ok(parsed.rows.len()),
+                |parsed, _, _| Ok(vec![0_u8; parsed.rows.len() * 4096]),
             )
             .await
             .transpose()
             .map_err(|error| error.into_parts().value)?;
-        assert_eq!(*parsed, 2);
+        assert_eq!(parsed.len(), 8192);
+        assert_eq!(parsed.storage_credit().bytes(), parsed.capacity());
+        assert!(owner.allocation_budget().used_bytes() < settings.capacity_bytes);
         drop(parsed);
         let mut oversized = bytes.clone();
         oversized.push(0);
@@ -116,7 +122,51 @@ fn file_boundary_and_exhausted_original_domain_refuse_before_work_then_recover()
         assert_eq!(quota.jobs.used.0, 0);
         assert_eq!(quota.jobs.peak.0, 1);
         drop(entry);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        Ok(())
+    })
+}
+
+#[test]
+fn workbook_cannot_renew_the_original_business_deadline_after_upload() -> TestResult {
+    OwnedSystem::new().block_on(async {
+        let owner = web_owner()?;
+        let entry = arrival(&owner)?;
+        let bytes = workbook(FlattenEntity::Device, "en-US", &[false])?;
+        let settings = TemplateImport {
+            timeout_ms: 250,
+            ..policy()
+        };
+        let deadline = entry.received_at + Duration::from_millis(settings.timeout_ms);
+        let service = Service::new(settings, owner.allocation_budget())?;
+        let input = service
+            .upload(&entry, &mut multipart(&bytes).await?)
+            .await?;
+        assert_eq!(input.origin().deadline(), Some(deadline));
+        let renewed = entry
+            .origin
+            .bind_business_deadline(deadline + Duration::from_secs(1));
+        assert!(renewed.is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
+        time::sleep_until(deadline.into()).await;
+        assert!(Instant::now() >= deadline);
+        let result = service
+            .prepare(
+                &entry,
+                input,
+                serde_json::to_value(DriverSchemas::default())?,
+                "import-fixture".into(),
+                FlattenEntity::Device,
+                |_, _, _| -> WebResult<usize> { panic!("expired workbook ran") },
+            )
+            .await;
+        assert!(matches!(&*result, Err(WebError::RequestTimeout)));
+        assert_eq!(result.origin().deadline(), Some(deadline));
+        assert_eq!(result.storage_credit().bytes(), 0);
+        assert_eq!(service.sample_template_transport().refused_deadline.0, 1);
+        assert_eq!(service.sample_template_transport().jobs.used.0, 0);
+        drop(result);
+        drop(entry);
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }
@@ -158,7 +208,7 @@ fn aborted_import_waiter_keeps_real_job_slot_and_capacity_until_the_native_join(
                 .transpose()
                 .map_err(|error| error.into_parts().value)
         });
-        tokio::time::timeout(Duration::from_secs(2), entered_rx).await??;
+        time::timeout(Duration::from_secs(2), entered_rx).await??;
         waiter.abort();
         assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
         assert!(original.used_bytes() >= reserved);
@@ -174,7 +224,7 @@ fn aborted_import_waiter_keeps_real_job_slot_and_capacity_until_the_native_join(
         assert!(!owner.is_retired());
         drop(stopping);
         release_tx.send(())?;
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         assert!(owner.is_retired());
         // Reuse the same service/semaphore after proved retirement, with a new
         // original HTTP owner in the same process domain. No capacity reset occurs.
@@ -183,7 +233,7 @@ fn aborted_import_waiter_keeps_real_job_slot_and_capacity_until_the_native_join(
             .upload(&arrival(&next_owner)?, &mut multipart(&bytes).await?)
             .await?;
         drop(input);
-        tokio::time::timeout(Duration::from_secs(2), next_owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), next_owner.stop()).await??;
         Ok(())
     })
 }
@@ -210,6 +260,10 @@ fn original_workbook_decoder_quota_refuses_and_releases_a_valid_workbook() -> Te
             return Err("the original decode cap admitted a workbook with multiple parts".into());
         };
         assert!(matches!(&*rejected, WebError::UnprocessableEntity(message) if message.contains("workbook archive entries")));
+        let WebError::UnprocessableEntity(message) = &*rejected else {
+            return Err("expected a retained workbook diagnostic".into());
+        };
+        assert_eq!(rejected.storage_credit().bytes(), message.capacity());
         drop(rejected);
         let denied = service.sample_template_workbook();
         assert_eq!(denied.refused_workbook_resources.0, 1);
@@ -238,7 +292,7 @@ fn original_workbook_decoder_quota_refuses_and_releases_a_valid_workbook() -> Te
         assert_eq!(recovered.refused_workbook_resources.0, 0);
         assert_eq!(replacement.sample_template_transport().jobs.used.0, 0);
         drop(entry);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }
@@ -252,7 +306,7 @@ fn extra_form_part_is_rejected_and_the_next_single_file_request_recovers() -> Te
         let mut body = b"--file\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input.xlsx\"\r\n\r\n".to_vec();
         body.extend_from_slice(&bytes);
         body.extend_from_slice(b"\r\n--file\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nignored\r\n--file--\r\n");
-        let (request, mut payload) = http_test::TestRequest::post()
+        let (request, mut payload) = TestRequest::post()
             .insert_header((header::CONTENT_TYPE, "multipart/form-data; boundary=file"))
             .set_payload(body).to_http_parts();
         let mut parts = Multipart::from_request(&request, &mut payload).await?;
@@ -260,7 +314,7 @@ fn extra_form_part_is_rejected_and_the_next_single_file_request_recovers() -> Te
         assert!(matches!(rejected, Err(WebError::BadRequest(_))));
         let input = service.upload(&arrival(&owner)?, &mut multipart(&bytes).await?).await?;
         drop(input);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }
@@ -289,21 +343,25 @@ fn actual_export_writer_refuses_growth_and_last_byte_alias_retains_its_original_
         assert_eq!(service.sample_template_transport().peak_export_bytes.0, 0);
         drop(error);
         // A new immutable service binding changes policy only after the previous real job joined.
-        let normal = policy(); let reservation = normal.capacity_bytes;
+        let normal = policy();
         let service = Service::new(normal, &original)?;
         let query = entry.fixed(())?; query.reserve(256)?;
         let query = query.map(|()| TemplateQuery { locale: Some("en-US".into()) });
         let output = service.export_template(&entry, query, serde_json::to_value(DriverSchemas::default())?, meta(), FlattenEntity::Device).await
             .transpose().map_err(|error| error.into_parts().value)?;
-        let bytes = bytes::Bytes::from_owner(super::ExportBody::from(output));
+        let retained_bytes = output.capacity() + 256;
+        assert_eq!(output.storage_credit().bytes(), retained_bytes);
+        assert!(original.used_bytes() < normal.capacity_bytes);
+        let held = original.used_bytes();
+        let bytes = Bytes::from_owner(ExportBody::from(output));
         assert!(bytes.starts_with(b"PK"));
         assert_eq!(service.sample_template_transport().peak_export_bytes.0, bytes.len() as u64);
         let alias = bytes.clone(); drop(bytes);
-        assert!(original.used_bytes() >= reservation);
+        assert_eq!(original.used_bytes(), held);
         drop(alias);
-        assert!(original.used_bytes() < reservation);
+        assert!(original.used_bytes() <= held - retained_bytes);
         drop(entry);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         Ok(())
     })
 }

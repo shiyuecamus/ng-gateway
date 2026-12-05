@@ -1,5 +1,8 @@
 //! Streaming stored ZIP output with original-domain queue and physical buffer admission.
 
+use crate::zip_stream::stored::Stored;
+use parking_lot::RawMutex;
+use zip::DateTime;
 mod stored;
 
 use bytes::Bytes;
@@ -10,7 +13,7 @@ use ng_gateway_runtime::{
 };
 use std::{
     future::{poll_fn, Future},
-    io::{self, Write},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
     mem,
     path::PathBuf,
     pin::pin,
@@ -18,11 +21,8 @@ use std::{
 use tokio::runtime::Handle;
 
 /// The single fixed ZIP queue uses existing intrusive waiters and inline 32-slot storage.
-type ZipQueue = GenericChannel<
-    parking_lot::RawMutex,
-    io::Result<Bytes>,
-    ArrayBuf<io::Result<Bytes>, [io::Result<Bytes>; 32]>,
->;
+type ZipQueue =
+    GenericChannel<RawMutex, StdResult<Bytes>, ArrayBuf<StdResult<Bytes>, [StdResult<Bytes>; 32]>>;
 
 /// One fixed original-domain channel retains exactly the existing 32 pending chunks.
 struct ZipChannel {
@@ -39,7 +39,7 @@ pub struct ZipSender(Shared<ZipChannel>);
 pub struct ZipReceiver(Shared<ZipChannel>);
 
 /// Admit the complete fixed queue/control before any native producer factory.
-pub fn channel(owner: Output, runtime: Handle) -> io::Result<(ZipSender, ZipReceiver)> {
+pub fn channel(owner: Output, runtime: Handle) -> StdResult<(ZipSender, ZipReceiver)> {
     owner.check_output()?;
     let original = owner.allocation_budget().clone();
     let shared = Shared::try_new(&original, move || ZipChannel {
@@ -51,7 +51,7 @@ pub fn channel(owner: Output, runtime: Handle) -> io::Result<(ZipSender, ZipRece
 }
 impl ZipSender {
     /// Keep the original fixed-count backpressure while waiting on the real host channel.
-    pub fn blocking_send(&self, value: io::Result<Bytes>) -> io::Result<()> {
+    pub fn blocking_send(&self, value: StdResult<Bytes>) -> StdResult<()> {
         self.0.owner.check_output()?;
         let mut pending = pin!(self.0.queue.send(value));
         self.0.runtime.block_on(poll_fn(|context| {
@@ -59,7 +59,7 @@ impl ZipSender {
             pending
                 .as_mut()
                 .poll(context)
-                .map_err(|_| io::ErrorKind::BrokenPipe.into())
+                .map_err(|_| StdErrorKind::BrokenPipe.into())
         }))
     }
 }
@@ -70,7 +70,7 @@ impl Drop for ZipSender {
 }
 impl ZipReceiver {
     /// Receive one actual admitted chunk without materializing another queue or executor.
-    pub async fn recv(&self) -> Option<io::Result<Bytes>> {
+    pub async fn recv(&self) -> Option<StdResult<Bytes>> {
         self.0.queue.receive().await
     }
 }
@@ -92,13 +92,13 @@ pub struct ChannelWriter<'a> {
 }
 impl<'a> ChannelWriter<'a> {
     const CHUNK: usize = 64 * 1024;
-    fn new(tx: &'a ZipSender, owner: Output) -> io::Result<Self> {
+    fn new(tx: &'a ZipSender, owner: Output) -> StdResult<Self> {
         Ok(Self {
             tx,
             buf: OutputBuffer::new(owner)?,
         })
     }
-    fn flush_chunk(&mut self) -> io::Result<()> {
+    fn flush_chunk(&mut self) -> StdResult<()> {
         if self.buf.as_ref().is_empty() {
             return Ok(());
         }
@@ -110,7 +110,7 @@ impl<'a> ChannelWriter<'a> {
     }
 }
 impl Write for ChannelWriter<'_> {
-    fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, mut bytes: &[u8]) -> StdResult<usize> {
         let written = bytes.len();
         while !bytes.is_empty() {
             let count = (Self::CHUNK - self.buf.as_ref().len()).min(bytes.len());
@@ -122,7 +122,7 @@ impl Write for ChannelWriter<'_> {
         }
         Ok(written)
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.flush_chunk()
     }
 }
@@ -133,10 +133,10 @@ pub fn stream_zip_stored(
     entries: Vec<(String, PathBuf)>,
     tx: &ZipSender,
     owner: Output,
-) -> io::Result<()> {
+) -> StdResult<()> {
     owner.check_output()?;
     let original = owner.allocation_budget().clone();
-    let archive = stored::Stored::prepare(&original, entries, zip::DateTime::default_for_write())?;
+    let archive = Stored::prepare(&original, entries, DateTime::default_for_write())?;
     let mut writer = ChannelWriter::new(tx, owner.clone())?;
     archive.write_to(&mut writer, &owner)?;
     writer.flush()
@@ -145,65 +145,67 @@ pub fn stream_zip_stored(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_runtime::admission::{
+        blocking::BlockingWork, future::AdmittedFuture, output::OutputOwner, ByteBudget,
+    };
     use std::{
         error::Error,
         fs,
-        io::{Cursor, Read},
+        io::{Cursor, Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult},
+        sync::mpsc,
+        task::Context,
         thread,
+        time::Duration,
     };
+    use tokio::runtime::Builder;
+    use zip::ZipArchive;
 
     #[derive(Debug)]
-    pub(super) struct FixtureOutput(pub(super) ng_gateway_runtime::admission::ByteBudget);
-    impl ng_gateway_runtime::admission::output::OutputOwner for FixtureOutput {
-        fn check_output(&self) -> io::Result<()> {
+    pub(super) struct FixtureOutput(pub(super) ByteBudget);
+    impl OutputOwner for FixtureOutput {
+        fn check_output(&self) -> StdResult<()> {
             Ok(())
         }
-        fn poll_output(&self, _: &mut std::task::Context<'_>) -> io::Result<()> {
+        fn poll_output(&self, _: &mut Context<'_>) -> StdResult<()> {
             Ok(())
         }
-        fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+        fn allocation_budget(&self) -> &ByteBudget {
             &self.0
         }
         fn spawn_blocking(
             &self,
-            _: ng_gateway_runtime::admission::blocking::BlockingWork,
-        ) -> io::Result<
-            ng_gateway_runtime::admission::future::AdmittedFuture<'static, io::Result<()>>,
-        > {
-            Err(io::ErrorKind::Unsupported.into())
+            _: BlockingWork,
+        ) -> StdResult<AdmittedFuture<'static, StdResult<()>>> {
+            Err(StdErrorKind::Unsupported.into())
         }
         fn cancel_output(&self) {}
     }
 
     #[test]
     fn receiver_departure_wakes_the_full_fixed_native_queue() -> Result<(), Box<dyn Error>> {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let output = Output::new(FixtureOutput(original.clone()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
         let (tx, rx) = channel(output, runtime.handle().clone())?;
-        let (entered, entering) = std::sync::mpsc::channel();
-        let (done, completing) = std::sync::mpsc::channel();
+        let (entered, entering) = mpsc::channel();
+        let (done, completing) = mpsc::channel();
         let writer = thread::spawn(move || {
             for _ in 0..32 {
                 tx.blocking_send(Ok(Bytes::from_static(b"queued")))?;
             }
-            entered.send(()).map_err(io::Error::other)?;
+            entered.send(()).map_err(IoError::other)?;
             let result = tx.blocking_send(Ok(Bytes::from_static(b"blocked")));
-            done.send(()).map_err(io::Error::other)?;
+            done.send(()).map_err(IoError::other)?;
             result
         });
-        entering.recv_timeout(std::time::Duration::from_secs(1))?;
-        assert!(completing
-            .recv_timeout(std::time::Duration::from_millis(20))
-            .is_err());
+        entering.recv_timeout(Duration::from_secs(1))?;
+        assert!(completing.recv_timeout(Duration::from_millis(20)).is_err());
         drop(rx);
-        completing.recv_timeout(std::time::Duration::from_secs(1))?;
+        completing.recv_timeout(Duration::from_secs(1))?;
         let result = writer
             .join()
-            .map_err(|_| io::Error::other("ZIP sender panicked"))?;
-        assert!(result.is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe));
+            .map_err(|_| IoError::other("ZIP sender panicked"))?;
+        assert!(result.is_err_and(|error| error.kind() == StdErrorKind::BrokenPipe));
         drop(runtime);
         assert_eq!(original.used_bytes(), 24);
         Ok(())
@@ -212,18 +214,16 @@ mod tests {
     #[test]
     fn emitted_native_alias_retains_physical_output_until_last_drop() -> Result<(), Box<dyn Error>>
     {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let output = Output::new(FixtureOutput(original.clone()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
         let (tx, rx) = channel(output.clone(), runtime.handle().clone())?;
         let mut writer = ChannelWriter::new(&tx, output.clone())?;
         writer.write_all(&[7; 64 * 1024])?;
         drop(writer);
         let bytes = runtime
             .block_on(rx.recv())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))??;
+            .ok_or_else(|| IoError::from(StdErrorKind::UnexpectedEof))??;
         assert_eq!(bytes.len(), 64 * 1024);
         let alias = bytes.slice(1..);
         drop(tx);
@@ -249,11 +249,9 @@ mod tests {
             ("host.log.2026-01-27".into(), host),
             ("modbus.log.2026-01-27".into(), modbus),
         ];
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let output = Output::new(FixtureOutput(original.clone()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
         let (tx, rx) = channel(output.clone(), runtime.handle().clone())?;
         let writer = thread::spawn(move || stream_zip_stored(entries, &tx, output));
         let zip_bytes = runtime.block_on(async move {
@@ -261,12 +259,12 @@ mod tests {
             while let Some(item) = rx.recv().await {
                 output.extend_from_slice(&item?);
             }
-            Ok::<_, io::Error>(output)
+            Ok::<_, IoError>(output)
         })?;
         writer
             .join()
-            .map_err(|_| io::Error::other("ZIP test writer panicked"))??;
-        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))?;
+            .map_err(|_| IoError::other("ZIP test writer panicked"))??;
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes))?;
         assert_eq!(archive.len(), 2);
         let mut actual = Vec::new();
         for index in 0..archive.len() {

@@ -1,8 +1,11 @@
 use super::*;
+use crate::types::CpuType;
 use ng_proto_s7::{
     planner::{ReadPlan, ReadStatus},
     scalar::{Area, ReturnCode, ScalarType},
 };
+use std::net::SocketAddr;
+use tokio::{net::TcpStream, time::timeout};
 use tracing::Level;
 
 async fn connect_it_session() -> Option<Arc<Connection>> {
@@ -16,13 +19,20 @@ async fn connect_it_session() -> Option<Arc<Connection>> {
         .parse::<SocketAddr>()
         .unwrap();
     let pair = CpuType::S71500.tsaps(0, 1).unwrap();
-    let (session, ev) = create(Arc::new(ConnectionConfig {
-        socket_addr,
+    let config = Arc::new(ConnectionConfig {
         tsap_src: pair.0.into(),
         tsap_dst: pair.1.into(),
-        connect_timeout: Duration::from_millis(10000), // Very short timeout
+        connect_timeout: Duration::from_secs(10),
         ..Default::default()
-    }));
+    });
+    let stream = timeout(config.connect_timeout, TcpStream::connect(socket_addr))
+        .await
+        .expect("the test device did not accept a connection in time")
+        .expect("the test device refused the connection");
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::warn!(%error, "S7 TCP_NODELAY configuration failed");
+    }
+    let (session, ev) = Connection::with_stream(config, stream);
     let _io = ev.spawn();
     if !session.wait_for_active().await {
         panic!("error: !session.wait_for_connection().await");

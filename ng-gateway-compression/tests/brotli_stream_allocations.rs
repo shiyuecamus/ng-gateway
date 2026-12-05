@@ -1,18 +1,19 @@
 //! Observe every actual allocation/refusal/free in the private Brotli profile.
 
 use ng_gateway_compression::brotli::stream::BrotliWriter;
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::admission::{ByteBudget, ByteBudgetState};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    io::{self, Write},
+    io::{self, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    panic as std_panic, ptr,
 };
 
 /// Only the synchronous native call on this test thread is observed.
 #[derive(Clone, Copy)]
 struct Probe {
     /// Borrowed domain remains alive throughout observe's synchronous closure.
-    budget: *const ng_gateway_runtime::admission::ByteBudgetState,
+    budget: *const ByteBudgetState,
     /// Existing fixture pressure must not hide an early native refund.
     baseline: usize,
     /// Live actual allocation request sizes, including custom headers/padding.
@@ -118,15 +119,15 @@ impl Drop for ProbeReset {
 /// Run a synchronous native operation while retaining the actual domain borrow.
 fn observe(
     budget: &ByteBudget,
-    operation: impl FnOnce() -> io::Result<()>,
-) -> (io::Result<()>, Probe) {
+    operation: impl FnOnce() -> StdResult<()>,
+) -> (StdResult<()>, Probe) {
     PROBE.with(|cell| {
         assert!(
             cell.get().is_none(),
             "native allocation observations cannot nest"
         );
         cell.set(Some(Probe {
-            budget: std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
+            budget: ptr::from_ref::<ByteBudgetState>(
                 budget
                     .local_state()
                     .expect("allocation observation requires a local budget"),
@@ -158,7 +159,7 @@ fn input() -> Vec<u8> {
         .collect()
 }
 
-fn encode(bytes: &[u8], budget: &ByteBudget, flush: bool) -> io::Result<()> {
+fn encode(bytes: &[u8], budget: &ByteBudget, flush: bool) -> StdResult<()> {
     let mut writer = BrotliWriter::new_admitted(io::sink(), budget)?;
     for (index, chunk) in bytes.chunks(16381).enumerate() {
         writer.write_all(chunk)?;
@@ -171,7 +172,7 @@ fn encode(bytes: &[u8], budget: &ByteBudget, flush: bool) -> io::Result<()> {
 }
 
 #[test]
-fn official_profile_workspace_and_staging_cover_observed_capacity_and_recover() -> io::Result<()> {
+fn official_profile_workspace_and_staging_cover_observed_capacity_and_recover() -> StdResult<()> {
     let bytes = input();
     let history = bytes[..65536].repeat(160);
     let root20 = ByteBudget::control_bytes().expect("test root layout");
@@ -211,7 +212,7 @@ fn official_profile_workspace_and_staging_cover_observed_capacity_and_recover() 
 }
 
 #[test]
-fn constructor_and_workspace_quota_refusal_call_no_allocator_and_recover() -> io::Result<()> {
+fn constructor_and_workspace_quota_refusal_call_no_allocator_and_recover() -> StdResult<()> {
     let root22 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(
         root22
@@ -221,12 +222,12 @@ fn constructor_and_workspace_quota_refusal_call_no_allocator_and_recover() -> io
     .expect("test budget admission");
     let occupied = budget
         .reserve(budget.limit() - budget.used_bytes())
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
     let (result, refused) = observe(&budget, || {
         drop(BrotliWriter::new_admitted(io::sink(), &budget)?);
         Ok(())
     });
-    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
+    assert!(matches!(result, Err(e) if e.kind() == StdErrorKind::OutOfMemory));
     assert_eq!(refused.attempts, 0);
     assert_eq!(
         budget.used_bytes(),
@@ -236,9 +237,9 @@ fn constructor_and_workspace_quota_refusal_call_no_allocator_and_recover() -> io
     let mut writer = BrotliWriter::new_admitted(io::sink(), &budget)?;
     let occupied = budget
         .reserve(budget.limit() - budget.used_bytes())
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+        .ok_or(StdErrorKind::OutOfMemory)?;
     let (result, refused) = observe(&budget, || writer.write_all(b"native workspace refusal"));
-    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::OutOfMemory));
+    assert!(matches!(result, Err(e) if e.kind() == StdErrorKind::OutOfMemory));
     assert_eq!(refused.attempts, 0);
     drop(writer);
     assert_eq!(
@@ -260,9 +261,9 @@ fn constructor_and_workspace_quota_refusal_call_no_allocator_and_recover() -> io
 }
 
 #[test]
-fn observer_resets_on_unwind() -> io::Result<()> {
+fn observer_resets_on_unwind() -> StdResult<()> {
     let budget = ByteBudget::try_new(4096)?;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std_panic::catch_unwind(std_panic::AssertUnwindSafe(|| {
         observe(&budget, || panic!("observer fixture unwind"))
     }));
     assert!(result.is_err());

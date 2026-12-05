@@ -1,6 +1,7 @@
 //! Observational registry and count/byte admission before native JSON allocation.
 
 use crate::{
+    capability::ObservationBody,
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
     response::{error::WebError, WebResult},
@@ -10,6 +11,7 @@ use actix_web::{
     http::{header, Method},
     web, HttpRequest, HttpResponse,
 };
+use bytes::Bytes;
 use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::{capability::CapabilityTarget, configuration::ConfigurationRevision},
@@ -21,9 +23,10 @@ use ng_gateway_domain::{
 };
 use serde::Deserialize;
 use tokio::time::timeout_at;
+use web::{Data, Path, Payload, ServiceConfig};
 
 /// This is the sole registered namespace under the installed channel owner.
-pub(crate) fn configure_routes(config: &mut web::ServiceConfig) {
+pub(crate) fn configure_routes(config: &mut ServiceConfig) {
     config
         .route("/{id}/capabilities", web::get().to(inventory))
         .route("/{id}/capabilities/{capability_id}", web::post().to(invoke));
@@ -64,9 +67,9 @@ struct CapabilityPath {
     capability_id: String,
 }
 async fn inventory(
-    path: web::Path<ChannelPath>,
+    path: Path<ChannelPath>,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let result = state
@@ -86,7 +89,7 @@ async fn inventory(
         .await
         .map_err(capability_error)?;
     let configuration_revision = result.configuration_revision;
-    crate::capability::ObservationBody::from(result).into_response(
+    ObservationBody::from(result).into_response(
         HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "no-store"))
             .insert_header((header::CONTENT_TYPE, "application/json"))
@@ -97,11 +100,11 @@ async fn inventory(
     )
 }
 async fn invoke(
-    path: web::Path<CapabilityPath>,
+    path: Path<CapabilityPath>,
     request: HttpRequest,
-    mut payload: web::Payload,
+    mut payload: Payload,
     context: RequestContext,
-    state: web::Data<ManagementServices>,
+    state: Data<ManagementServices>,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let content_type = request
@@ -155,7 +158,7 @@ async fn invoke(
         bytes.extend_from_slice(&chunk);
     }
     let result = invocation
-        .execute(bytes::Bytes::from(bytes.into_boxed_slice()))
+        .execute(Bytes::from(bytes.into_boxed_slice()))
         .await
         .map_err(capability_error)?;
     result
@@ -164,7 +167,7 @@ async fn invoke(
         .await
         .map_err(capability_error)?;
     let configuration_revision = result.configuration_revision;
-    crate::capability::ObservationBody::from(result).into_response(
+    ObservationBody::from(result).into_response(
         HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "no-store"))
             .insert_header((header::CONTENT_TYPE, "application/json"))

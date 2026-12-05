@@ -18,9 +18,16 @@ use ng_gateway_runtime::{
     allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::control::ControlOutcome;
-use serde::{ser::SerializeMap, Serialize, Serializer};
-use serde_json::Value;
-use std::{alloc::Layout, fmt, io};
+use serde::{
+    ser::{Error as SerializeError, SerializeMap},
+    Serialize, Serializer,
+};
+use serde_json::{Error as JsonError, Value};
+use std::{
+    alloc::Layout,
+    fmt::{self, Result as FmtResult, Write as FmtWrite},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+};
 
 /// Original native JSON errors remain distinct from receiving admission refusal.
 #[derive(Debug, thiserror::Error)]
@@ -30,7 +37,7 @@ pub enum CopyError {
     Capacity,
     /// The unchanged native semantic operation rejected its input.
     #[error(transparent)]
-    Json(serde_json::Error),
+    Json(JsonError),
 }
 
 /// The closed borrowed values used by current Control snapshot/evidence copies.
@@ -178,12 +185,12 @@ impl Serialize for RegistrationTarget<'_> {
         let fields = self
             .snapshot
             .as_object()
-            .ok_or_else(|| serde::ser::Error::custom("registration target must be an object"))?;
+            .ok_or_else(|| SerializeError::custom("registration target must be an object"))?;
         let present = fields.contains_key("userAuthorization");
         let count = fields
             .len()
             .checked_add(usize::from(!present))
-            .ok_or_else(|| serde::ser::Error::custom("registration target field count overflow"))?;
+            .ok_or_else(|| SerializeError::custom("registration target field count overflow"))?;
         let mut map = serializer.serialize_map(Some(count))?;
         for (key, value) in fields {
             if key == "userAuthorization" {
@@ -229,8 +236,8 @@ struct Meter {
     escaped: bool,
     overflow: bool,
 }
-impl io::Write for Meter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl Write for Meter {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let mut next = *self;
         let counted = (|| -> Option<()> {
             next.bytes = next.bytes.checked_add(bytes.len())?;
@@ -260,12 +267,12 @@ impl io::Write for Meter {
         })();
         if counted.is_none() {
             self.overflow = true;
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         *self = next;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -335,14 +342,10 @@ fn serialization_work(adapter_work: usize, original: &ByteBudget) -> Result<Byte
     .ok_or(CopyError::Capacity)?;
     reserve(original, add(adapter_work, text_peak(error, 8)?)?)
 }
-fn native_error(
-    error: serde_json::Error,
-    mut work: ByteLease,
-    receiving: &Shared<DataLease>,
-) -> CopyError {
+fn native_error(error: JsonError, mut work: ByteLease, receiving: &Shared<DataLease>) -> CopyError {
     struct Count(usize);
-    impl fmt::Write for Count {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
+    impl FmtWrite for Count {
+        fn write_str(&mut self, text: &str) -> FmtResult {
             self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
             Ok(())
         }

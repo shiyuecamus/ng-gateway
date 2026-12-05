@@ -1,51 +1,29 @@
 //! One process-resident library runtime bound to its host's original byte owner.
 
-use crate::admission::ByteBudget;
+use crate::{admission::ByteBudget, installation::InstallationRoot};
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
+use sha2::{Digest, Sha256};
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     num::{NonZeroU64, NonZeroUsize},
+    path::Path,
 };
 use tokio::runtime::{Builder, Handle, Runtime};
-
-/// Supply an in-process domain to the runtime ownership regressions.
-#[cfg(test)]
-struct Bootstrap {
-    /// Retain the caller's exact process owner throughout the native call.
-    original: ByteBudget,
-    /// Applied worker topology captured by the existing host process owner.
-    worker_threads: NonZeroUsize,
-}
-
-#[cfg(test)]
-impl Bootstrap {
-    /// Capture the original domain and its already-applied worker policy without allocation.
-    pub fn new(original: ByteBudget, worker_threads: NonZeroUsize) -> Self {
-        Self {
-            original,
-            worker_threads,
-        }
-    }
-
-    /// Borrow the original owner without constructing a library-local quota.
-    pub fn budget(&self) -> &ByteBudget {
-        &self.original
-    }
-
-    /// Native creation uses this applied count instead of rereading process environment.
-    pub const fn worker_threads(&self) -> NonZeroUsize {
-        self.worker_threads
-    }
-}
 
 /// Matching original domain and executor minted only by this library's initialized owner.
 #[derive(Clone, Debug)]
 pub struct LibraryBinding {
+    installation_root: InstallationRoot,
     handle: Handle,
     original: ByteBudget,
 }
 
 impl LibraryBinding {
+    /// Borrow the installed root retained in this factory's original resource domain.
+    pub fn installation_root(&self) -> &InstallationRoot {
+        &self.installation_root
+    }
+
     /// Borrow the actual library executor without requiring native TLS on the caller thread.
     pub fn handle(&self) -> &Handle {
         &self.handle
@@ -68,29 +46,11 @@ pub struct LibraryRuntime {
 /// Inline static state needs no separate heap control or replacement budget.
 struct State {
     /// Even a failed native startup permanently binds the original identity.
-    original: Option<(BindingOrigin, NonZeroUsize)>,
+    original: Option<(NonZeroU64, NonZeroUsize, NonZeroUsize, [u8; 32])>,
     /// The actual runtime is never substituted by a host-thread TLS lookup.
     runtime: Option<Runtime>,
     /// Preserve native errno or the exact error kind without an owned diagnostic.
-    failure: Option<(io::ErrorKind, Option<i32>)>,
-}
-
-enum BindingOrigin {
-    #[cfg(test)]
-    Cohort(ByteBudget),
-    Native(NonZeroU64),
-}
-
-impl BindingOrigin {
-    fn matches(&self, other: &Self) -> bool {
-        match (self, other) {
-            #[cfg(test)]
-            (Self::Cohort(left), Self::Cohort(right)) => left.is_same_domain(right),
-            (Self::Native(left), Self::Native(right)) => left == right,
-            #[cfg(test)]
-            _ => false,
-        }
-    }
+    failure: Option<(StdErrorKind, Option<i32>)>,
 }
 
 impl LibraryRuntime {
@@ -108,57 +68,45 @@ impl LibraryRuntime {
         }
     }
 
-    /// Bind once to the original domain and applied policy before native startup.
-    /// Equal limits in a different owner never authorize reuse or rebinding.
-    /// A concurrent state access returns `WouldBlock` before binding or construction.
-    #[cfg(test)]
-    fn initialize(&self, bootstrap: &Bootstrap, name: &'static str) -> io::Result<LibraryBinding> {
-        self.start(
-            BindingOrigin::Cohort(bootstrap.budget().clone()),
-            bootstrap.budget(),
-            bootstrap.worker_threads(),
-            name,
-        )
-    }
-
-    /// Fix process-resident execution to a host generation without retaining a
-    /// new argument after all active factory and instance owners have retired.
+    /// Fix process-resident execution to the admitted host generation. A competing
+    /// initializer fails immediately and a retired host budget need not stay alive.
     pub(crate) fn initialize_native(
         &self,
         original: &ByteBudget,
         generation: NonZeroU64,
         workers: NonZeroUsize,
+        max_blocking_threads: NonZeroUsize,
+        root: &Path,
         name: &'static str,
-    ) -> io::Result<LibraryBinding> {
-        self.start(BindingOrigin::Native(generation), original, workers, name)
-    }
-
-    fn start(
-        &self,
-        origin: BindingOrigin,
-        original: &ByteBudget,
-        workers: NonZeroUsize,
-        name: &'static str,
-    ) -> io::Result<LibraryBinding> {
-        let mut state = self.state.try_lock().ok_or(io::ErrorKind::WouldBlock)?;
+    ) -> StdResult<LibraryBinding> {
+        let mut state = self.state.try_lock().ok_or(StdErrorKind::WouldBlock)?;
+        let root_digest: [u8; 32] = Sha256::digest(root.as_os_str().as_encoded_bytes()).into();
         match state.original.as_ref() {
-            Some((bound, applied)) if !bound.matches(&origin) || *applied != workers => {
-                return Err(io::ErrorKind::InvalidInput.into())
+            Some((bound, applied, blocking, installed))
+                if *bound != generation
+                    || *applied != workers
+                    || *blocking != max_blocking_threads
+                    || *installed != root_digest =>
+            {
+                return Err(StdErrorKind::InvalidInput.into())
             }
             Some(_) => {}
-            None => state.original = Some((origin, workers)),
+            None => state.original = Some((generation, workers, max_blocking_threads, root_digest)),
         }
+        if let Some((kind, errno)) = state.failure {
+            return Err(errno.map_or_else(|| kind.into(), IoError::from_raw_os_error));
+        }
+        let installation_root = InstallationRoot::new(root, original)?;
         if let Some(runtime) = &state.runtime {
             return Ok(LibraryBinding {
+                installation_root,
                 handle: runtime.handle().clone(),
                 original: original.clone(),
             });
         }
-        if let Some((kind, errno)) = state.failure {
-            return Err(errno.map_or_else(|| kind.into(), io::Error::from_raw_os_error));
-        }
         match Builder::new_multi_thread()
             .worker_threads(workers.get())
+            .max_blocking_threads(max_blocking_threads.get())
             .thread_name(name)
             .enable_all()
             .build()
@@ -167,6 +115,7 @@ impl LibraryRuntime {
                 let handle = runtime.handle().clone();
                 state.runtime = Some(runtime);
                 Ok(LibraryBinding {
+                    installation_root,
                     handle,
                     original: original.clone(),
                 })
@@ -194,15 +143,128 @@ mod tests {
         ffi::runtime_aware::RuntimeAwarePluginFactory,
         northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
     };
+    use mpsc::RecvTimeoutError;
+    use serde_json::Value;
 
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+    use std::{
+        error::Error as StdError,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Arc, Condvar, Mutex as StdMutex,
+        },
+        time::Duration,
     };
+
+    /// Supply an in-process domain to the runtime ownership regressions.
+    struct Bootstrap {
+        generation: NonZeroU64,
+        /// Retain the caller's exact process owner throughout the native call.
+        original: ByteBudget,
+        /// Per-image worker topology granted by the process owner.
+        worker_threads: NonZeroUsize,
+        max_blocking_threads: NonZeroUsize,
+    }
+
+    impl Bootstrap {
+        /// Capture the original domain and its already-applied worker policy without allocation.
+        pub fn new(original: ByteBudget, worker_threads: NonZeroUsize) -> Self {
+            Self {
+                generation: NonZeroU64::MIN,
+                original,
+                worker_threads,
+                max_blocking_threads: NonZeroUsize::MIN,
+            }
+        }
+
+        fn foreign(original: ByteBudget, workers: NonZeroUsize) -> Self {
+            Self {
+                generation: NonZeroU64::MIN.saturating_add(1),
+                ..Self::new(original, workers)
+            }
+        }
+
+        /// Borrow the original owner without constructing a library-local quota.
+        pub fn budget(&self) -> &ByteBudget {
+            &self.original
+        }
+
+        /// Native creation uses this applied count instead of rereading process environment.
+        pub const fn worker_threads(&self) -> NonZeroUsize {
+            self.worker_threads
+        }
+    }
+
+    impl LibraryRuntime {
+        fn initialize(&self, boot: &Bootstrap, name: &'static str) -> StdResult<LibraryBinding> {
+            self.initialize_native(
+                boot.budget(),
+                boot.generation,
+                boot.worker_threads(),
+                boot.max_blocking_threads,
+                Path::new("/"),
+                name,
+            )
+        }
+    }
+
+    #[test]
+    fn blocking_threads_obey_the_original_image_grant() -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(1024 * 1024)?;
+        let mut bootstrap = Bootstrap::new(original, NonZeroUsize::MIN);
+        bootstrap.max_blocking_threads = NonZeroUsize::new(2).ok_or("missing blocking capacity")?;
+        let image = LibraryRuntime::new();
+        let binding = image.initialize(&bootstrap, "image-blocking-grant")?;
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let mut jobs = Vec::new();
+        for _ in 0..6 {
+            let (gate, active, peak, tx) = (
+                Arc::clone(&gate),
+                Arc::clone(&active),
+                Arc::clone(&peak),
+                tx.clone(),
+            );
+            jobs.push(binding.handle().spawn_blocking(move || {
+                let threads = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(threads, Ordering::AcqRel);
+                let ready = tx.send(()).is_ok();
+                let guard = gate
+                    .0
+                    .lock()
+                    .map_err(|_| IoError::other("blocking gate poisoned"))?;
+                let (open, _) = gate
+                    .1
+                    .wait_timeout_while(guard, Duration::from_secs(5), |open| !*open)
+                    .map_err(|_| IoError::other("blocking gate wait poisoned"))?;
+                active.fetch_sub(1, Ordering::AcqRel);
+                Ok::<_, IoError>(ready && *open)
+            }));
+        }
+        rx.recv_timeout(Duration::from_secs(2))?;
+        rx.recv_timeout(Duration::from_secs(2))?;
+        let saturated = rx.recv_timeout(Duration::from_millis(100));
+        *gate
+            .0
+            .lock()
+            .map_err(|_| IoError::other("blocking gate poisoned"))? = true;
+        gate.1.notify_all();
+        for job in jobs {
+            assert!(binding.handle().block_on(job)??);
+        }
+        assert_eq!(saturated, Err(RecvTimeoutError::Timeout));
+        assert_eq!(peak.load(Ordering::Acquire), 2);
+        bootstrap.max_blocking_threads = NonZeroUsize::MIN;
+        assert!(
+            matches!(image.initialize(&bootstrap, "image-blocking-grant"), Err(cause) if cause.kind() == StdErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
 
     /// Busy startup cannot spin, bind another owner, or consume its allocation credit.
     #[test]
-    fn concurrent_state_access_refuses_before_binding_and_recovers_after_release() -> io::Result<()>
+    fn concurrent_state_access_refuses_before_binding_and_recovers_after_release() -> StdResult<()>
     {
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
@@ -213,10 +275,10 @@ mod tests {
         let held = runtime
             .state
             .try_lock()
-            .ok_or_else(|| io::Error::other("new runtime state unexpectedly busy"))?;
+            .ok_or_else(|| IoError::other("new runtime state unexpectedly busy"))?;
         assert!(matches!(
             runtime.initialize(&Bootstrap::new(original.clone(), NonZeroUsize::MIN), "busy-native-state"),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+            Err(error) if error.kind() == StdErrorKind::WouldBlock
         ));
         assert!(runtime.state.try_lock().is_none());
         assert!(held.original.is_none() && held.runtime.is_none() && held.failure.is_none());
@@ -254,10 +316,7 @@ mod tests {
         ) -> NorthwardResult<Shared<dyn Plugin>> {
             Err(NorthwardError::NotConnected)
         }
-        fn convert_plugin_config(
-            &self,
-            _: serde_json::Value,
-        ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+        fn convert_plugin_config(&self, _: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
             Err(NorthwardError::NotConnected)
         }
         fn validate_config_transition(
@@ -271,7 +330,7 @@ mod tests {
 
     /// Outer/inner refusal never invokes make, and all copied factory views retain credit.
     #[test]
-    fn both_factory_controls_precede_make_and_last_alias_retires_original_credit() -> io::Result<()>
+    fn both_factory_controls_precede_make_and_last_alias_retires_original_credit() -> StdResult<()>
     {
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
@@ -295,21 +354,21 @@ mod tests {
         for allowance in 0..complete {
             let occupied = original
                 .reserve(original.limit() - baseline - allowance)
-                .ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let called = AtomicBool::new(false);
             let result = RuntimeAwarePluginFactory::try_new(handle.clone(), 1, || {
                 called.store(true, Ordering::Release);
                 Factory
             });
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+            assert!(matches!(result, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
             assert!(!called.load(Ordering::Acquire));
             drop(occupied);
             assert_eq!(original.used_bytes(), baseline);
         }
         let foreign = ByteBudget::try_new(original.limit())?;
         assert!(matches!(runtime.initialize(
-            &Bootstrap::new(foreign.clone(), NonZeroUsize::MIN), "foreign-factory-domain"
-        ), Err(error) if error.kind()==io::ErrorKind::InvalidInput));
+            &Bootstrap::foreign(foreign.clone(), NonZeroUsize::MIN), "foreign-factory-domain"
+        ), Err(error) if error.kind()==StdErrorKind::InvalidInput));
         assert_eq!(
             foreign.used_bytes(),
             ByteBudget::control_bytes().expect("root layout")
@@ -327,7 +386,7 @@ mod tests {
                 called.store(true, Ordering::Release);
                 Factory
             });
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+            assert!(matches!(result, Err(error) if error.kind() == StdErrorKind::InvalidInput));
             assert!(!called.load(Ordering::Acquire));
             assert_eq!(original.used_bytes(), baseline);
         }
@@ -342,7 +401,7 @@ mod tests {
 
     /// Non-UTF8 native path bytes keep one physical backing through mapped aliases.
     #[test]
-    fn copied_path_storage_retains_original_credit_until_its_last_view() -> io::Result<()> {
+    fn copied_path_storage_retains_original_credit_until_its_last_view() -> StdResult<()> {
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -368,7 +427,7 @@ mod tests {
 
     /// Every data/control quota cutoff rolls back physical staging in its own domain.
     #[test]
-    fn copied_path_partial_allocation_refusal_recovers_the_original_domain() -> io::Result<()> {
+    fn copied_path_partial_allocation_refusal_recovers_the_original_domain() -> StdResult<()> {
         let reference = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(4096).expect("test quota total"))
@@ -384,7 +443,7 @@ mod tests {
                     .expect("test budget admission")
             };
             let result = Shared::<[u8]>::try_from_slice(&original, &[1, 2, 3, 4]);
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+            assert!(matches!(result, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
             assert_eq!(
                 original.used_bytes(),
                 ByteBudget::control_bytes().expect("root layout")
@@ -410,28 +469,33 @@ mod tests {
 
     /// A recorded native error remains sticky; this projects State, not an OS failure trigger.
     #[test]
-    fn recorded_initialization_failure_preserves_identity_and_native_error() -> io::Result<()> {
+    fn recorded_initialization_failure_preserves_identity_and_native_error() -> StdResult<()> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let bootstrap = Bootstrap::new(original.clone(), NonZeroUsize::MIN);
         let runtime = LibraryRuntime::new();
-        let saved = io::Error::from_raw_os_error(5);
+        let saved = IoError::from_raw_os_error(5);
         {
-            let mut state = runtime.state.try_lock().ok_or(io::ErrorKind::WouldBlock)?;
-            state.original = Some((BindingOrigin::Cohort(original.clone()), NonZeroUsize::MIN));
+            let mut state = runtime.state.try_lock().ok_or(StdErrorKind::WouldBlock)?;
+            state.original = Some((
+                bootstrap.generation,
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN,
+                Sha256::digest(b"/").into(),
+            ));
             state.failure = Some((saved.kind(), saved.raw_os_error()));
         }
         for _ in 0..2 {
             let error = runtime
                 .initialize(&bootstrap, "recorded-native-error")
                 .err()
-                .ok_or_else(|| io::Error::other("recorded initialization failure was replaced"))?;
+                .ok_or_else(|| IoError::other("recorded initialization failure was replaced"))?;
             assert_eq!(error.kind(), saved.kind());
             assert_eq!(error.raw_os_error(), saved.raw_os_error());
         }
         let foreign = ByteBudget::try_new(original.limit())?;
         assert!(matches!(runtime.initialize(
-            &Bootstrap::new(foreign, NonZeroUsize::MIN), "recorded-native-error"
-        ), Err(error) if error.kind()==io::ErrorKind::InvalidInput));
+            &Bootstrap::foreign(foreign, NonZeroUsize::MIN), "recorded-native-error"
+        ), Err(error) if error.kind()==StdErrorKind::InvalidInput));
         assert!(runtime
             .state
             .try_lock()
@@ -441,7 +505,7 @@ mod tests {
 
     /// Actual runtime and copied handles retain the same original allocation owner.
     #[test]
-    fn initialized_runtime_reuses_exact_domain_and_applied_workers() -> io::Result<()> {
+    fn initialized_runtime_reuses_exact_domain_and_applied_workers() -> StdResult<()> {
         let original = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
@@ -467,15 +531,15 @@ mod tests {
             .is_some_and(|state| state.runtime.is_some()));
         let foreign = ByteBudget::try_new(original.limit()).expect("test budget admission");
         assert!(
-            matches!(runtime.initialize(&Bootstrap::new(foreign.clone(), NonZeroUsize::MIN), "native-owned"), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+            matches!(runtime.initialize(&Bootstrap::foreign(foreign.clone(), NonZeroUsize::MIN), "native-owned"), Err(error) if error.kind() == StdErrorKind::InvalidInput)
         );
         let changed_workers = Bootstrap::new(
             original.clone(),
-            NonZeroUsize::new(2).ok_or(io::ErrorKind::InvalidInput)?,
+            NonZeroUsize::new(2).ok_or(StdErrorKind::InvalidInput)?,
         );
         assert!(matches!(
             runtime.initialize(&changed_workers, "native-owned"),
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput
+            Err(error) if error.kind() == StdErrorKind::InvalidInput
         ));
         drop(first);
         drop(second);
@@ -489,7 +553,7 @@ mod tests {
 
     /// Native runtimes reproduce the applied parent topology without a fresh environment read.
     #[test]
-    fn native_workers_follow_the_applied_parent_policy() -> io::Result<()> {
+    fn native_workers_follow_the_applied_parent_policy() -> StdResult<()> {
         for workers in [1, 2] {
             let original = {
                 let root = ByteBudget::control_bytes().expect("test root layout");
@@ -500,7 +564,7 @@ mod tests {
                 .worker_threads(workers)
                 .build()?;
             let applied = NonZeroUsize::new(parent.handle().metrics().num_workers())
-                .ok_or(io::ErrorKind::InvalidInput)?;
+                .ok_or(StdErrorKind::InvalidInput)?;
             let bootstrap = Bootstrap::new(original.clone(), applied);
             let native = LibraryRuntime::new();
             let handle = native.initialize(&bootstrap, "parent-policy-native")?;

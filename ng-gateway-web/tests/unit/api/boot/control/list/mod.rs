@@ -1,8 +1,14 @@
 //! Native discovery query and actual receiving/output boundaries; no control dispatch.
+use sea_orm::{ConnAcquireErr, DbErr};
+use serde_json::Value;
+use test::TestRequest;
+use watch::Receiver;
+use web::Query;
 #[path = "../list_data.rs"]
 mod fixture;
 use super::{history_record, page_projection, ControlReadPrincipal};
 use crate::{
+    api::boot::control::list_tests::fixture::Fixture,
     extractors::ValidatedQuery,
     history_cursor::{CursorAuthority, HistoryCursorCodec},
     ingress::{
@@ -13,8 +19,12 @@ use crate::{
     response::{error::WebError, handler::RetainResponse, WebResponse},
 };
 use actix_web::{
-    body::MessageBody, dev::Payload, http::StatusCode, test, web, Error, FromRequest, HttpMessage,
-    HttpRequest, HttpResponse, Responder, ResponseError,
+    body::MessageBody,
+    dev::Payload,
+    http::StatusCode,
+    rt::{System, SystemRunner},
+    test, web, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder,
+    ResponseError,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -27,7 +37,10 @@ use ng_gateway_domain::{
         AuthorizationDecision, ControlAuthorizationLease, DispatchAuthorization, IdentityMutation,
         Permission,
     },
-    domain::auth::{Claims, LoginAttempt, LoginOutcome},
+    domain::{
+        auth::{Claims, LoginAttempt, LoginOutcome},
+        control::ControlCapacity,
+    },
     error::{auth::AuthError, rbac::RBACError, NGError},
     ports::control_history::{
         ControlHistoryPosition, ControlHistoryReader, ControlOperationSearch,
@@ -41,52 +54,57 @@ use ng_gateway_runtime::{
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
+use ng_gateway_test_support::sqlite;
 use std::{
     collections::VecDeque,
-    io,
+    error::Error as StdError,
+    fmt::Debug,
+    future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tokio::sync::watch;
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::watch,
+};
 use uuid::Uuid;
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 tokio::task_local! {static TEST_EXECUTION: RuntimeContext;}
 
 /// Test-only system owns its original runtime domain and its shutdown.
 pub(super) struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 impl OwnedSystem {
     pub(super) fn new() -> Self {
         let original = ByteBudget::try_new(64 * 1024 * 1024).expect("discovery fixture domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("discovery fixture runtime")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("discovery fixture runtime")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
-    pub(super) fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    pub(super) fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
 
-pub(super) fn web_owner() -> io::Result<Shared<Owner>> {
+pub(super) fn web_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
         Owner::new(execution.clone(), process.into(), 8, 2)
     })
 }
 pub(super) fn request(owner: &Shared<Owner>, raw: &str) -> TestResult<HttpRequest> {
-    let request = test::TestRequest::get()
+    let request = TestRequest::get()
         .uri(&format!("/?{raw}"))
         .to_http_request();
     let received_at = Instant::now();
@@ -100,7 +118,7 @@ pub(super) fn request(owner: &Shared<Owner>, raw: &str) -> TestResult<HttpReques
     });
     Ok(request)
 }
-pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
+pub(super) fn receiving(owner: &Shared<Owner>) -> StdResult<RequestInput<()>> {
     let origin = Owner::arrive(owner, Instant::now())?;
     let business = Origin::business(&origin)?;
     let budget = business.allocation_budget().clone();
@@ -113,17 +131,17 @@ async fn extract(request: &HttpRequest) -> Result<RequestInput<ControlHistoryPag
 }
 fn bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
     body.try_into_bytes()
-        .map_err(|_| io::Error::other("expected an owned complete body").into())
+        .map_err(|_| IoError::other("expected an owned complete body").into())
 }
 fn error_wire(error: Error) -> TestResult<(StatusCode, Bytes)> {
     let response = HttpResponse::from_error(error);
     Ok((response.status(), bytes(response.into_body())?))
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -174,7 +192,7 @@ async fn operation_query_keeps_native_fields_duplicates_unknowns_and_first_error
         ("authority_id=", false),
     ];
     for (raw, success) in cases {
-        let native = web::Query::<ControlHistoryPageRequest>::from_query(raw).map_err(Error::from);
+        let native = Query::<ControlHistoryPageRequest>::from_query(raw).map_err(Error::from);
         assert_eq!(native.is_ok(), success, "declared native branch: {raw}");
         let request = request(&owner, raw)?;
         let actual = extract(&request).await;
@@ -190,9 +208,7 @@ async fn operation_query_keeps_native_fields_duplicates_unknowns_and_first_error
                 assert_eq!(observed.1, expected.1, "native first error: {raw}");
             }
             _ => {
-                return Err(
-                    io::Error::other(format!("native query result diverged: {raw}")).into(),
-                );
+                return Err(IoError::other(format!("native query result diverged: {raw}")).into());
             }
         }
     }
@@ -202,7 +218,7 @@ async fn operation_query_keeps_native_fields_duplicates_unknowns_and_first_error
         format!("authority_id={}", "a".repeat(4096)),
     ] {
         let expected = error_wire(
-            web::Query::<ControlHistoryPageRequest>::from_query(&raw)
+            Query::<ControlHistoryPageRequest>::from_query(&raw)
                 .err()
                 .ok_or("native error expected")?
                 .into(),
@@ -260,10 +276,7 @@ async fn operation_query_refuses_recovers_and_keeps_the_final_output_alias() -> 
     drop(request);
     let retained = original.used_bytes();
     assert!(retained > baseline);
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&alias)?["data"],
-        "a+b�"
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&alias)?["data"], "a+b�");
     drop(alias);
     assert_eq!(original.used_bytes(), baseline);
     owner.stop().await?;
@@ -304,7 +317,7 @@ impl ScriptedAuthority {
         Ok(self
             .calls
             .lock()
-            .map_err(|_| io::Error::other("fixture mutex poisoned"))?
+            .map_err(|_| IoError::other("fixture mutex poisoned"))?
             .clone())
     }
 }
@@ -371,7 +384,7 @@ impl AuthenticationAuthority for ScriptedAuthority {
         &self,
         _: &AuthenticatedPrincipal,
         _: Permission,
-        _: Box<dyn std::fmt::Debug + Send + Sync>,
+        _: Box<dyn Debug + Send + Sync>,
     ) -> Result<Arc<ControlAuthorizationLease>, AuthError> {
         Err(AuthError::Forbidden)
     }
@@ -381,7 +394,7 @@ impl AuthenticationAuthority for ScriptedAuthority {
     ) -> Result<DispatchAuthorization, AuthError> {
         Err(AuthError::Forbidden)
     }
-    fn policy_events(&self) -> watch::Receiver<i64> {
+    fn policy_events(&self) -> Receiver<i64> {
         watch::channel(0).1
     }
     async fn refresh(&self) -> Result<(), AuthError> {
@@ -456,14 +469,14 @@ async fn list_authority_matches_original_two_observations_short_circuit_and_erro
                 );
             }
             (Err(expected), Err(actual)) => {
-                assert!(matches!(expected, RBACError::Primitive));
-                assert_eq!(actual.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
-                assert_eq!(
-                    actual.to_string(),
-                    WebError::InternalError(expected.to_string()).to_string()
-                );
+                assert!(matches!(
+                    expected,
+                    RBACError::Authorization(AuthError::Forbidden)
+                ));
+                assert_eq!(actual.status_code(), StatusCode::FORBIDDEN);
+                assert_eq!(actual.to_string(), WebError::from(expected).to_string());
             }
-            _ => return Err(io::Error::other("authorization result diverged").into()),
+            _ => return Err(IoError::other("authorization result diverged").into()),
         }
         assert_eq!(actual.observed()?, baseline.observed()?);
     }
@@ -607,7 +620,7 @@ async fn page(
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn actual_sqlite_page_refuses_recovers_and_keeps_last_body_alias() -> TestResult {
     let owner = web_owner()?;
-    let fixture = fixture::Fixture::new().await?;
+    let fixture = Fixture::new().await?;
     fixture
         .seed(1, "user:17", "2026-10-30T00:00:00+00:00")
         .await?;
@@ -619,10 +632,10 @@ async fn actual_sqlite_page_refuses_recovers_and_keeps_last_body_alias() -> Test
     let reply = page(fixture.history.as_ref(), &owner, 1).await?;
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
-    let value: serde_json::Value = serde_json::from_slice(&body)?;
+    let value: Value = serde_json::from_slice(&body)?;
     assert_eq!(
         value["data"]["items"]
             .as_array()
@@ -663,14 +676,14 @@ async fn actual_sqlite_page_refuses_recovers_and_keeps_last_body_alias() -> Test
     let pressure = occupy(&original)?;
     let refused = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(refused);
     drop(pressure);
     let response = page(fixture.history.as_ref(), &owner, 1)
         .await?
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
     assert_eq!(original.used_bytes(), baseline);
@@ -682,7 +695,7 @@ async fn actual_sqlite_page_refuses_recovers_and_keeps_last_body_alias() -> Test
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn actual_sqlite_diagnostics_keep_original_500_and_422_wire_categories() -> TestResult {
     let owner = web_owner()?;
-    let fixture = fixture::Fixture::new().await?;
+    let fixture = Fixture::new().await?;
     fixture
         .seed(1, "user:17", "2026-10-30T00:00:00+00:00")
         .await?;
@@ -708,10 +721,10 @@ async fn actual_sqlite_diagnostics_keep_original_500_and_422_wire_categories() -
         assert!(matches!(&*reply, Err(error) if error.status_code() == status));
         let response = reply
             .retain_response()
-            .respond_to(&test::TestRequest::get().to_http_request());
+            .respond_to(&TestRequest::get().to_http_request());
         assert_eq!(response.status(), status);
         let body = bytes(response.into_body())?;
-        let wire: serde_json::Value = serde_json::from_slice(&body)?;
+        let wire: Value = serde_json::from_slice(&body)?;
         assert!(wire["message"]
             .as_str()
             .ok_or("message absent")?
@@ -731,7 +744,7 @@ async fn actual_sqlite_diagnostics_keep_original_500_and_422_wire_categories() -
 /// Exercise both retained detail reads through the actual installed SQLite owner.
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn installed_details_keep_receipt() -> TestResult {
-    let fixture = fixture::Fixture::new().await?;
+    let fixture = Fixture::new().await?;
     fixture
         .seed(7, "user:7", "2026-10-30T01:02:03+00:00")
         .await?;
@@ -740,7 +753,7 @@ async fn installed_details_keep_receipt() -> TestResult {
     let retention = receiving(&owner)?.into_parts().retention;
     let original = retention.storage_credit();
     let before = original.bytes();
-    let limits = ng_gateway_domain::domain::control::ControlCapacity {
+    let limits = ControlCapacity {
         max_operations: 16,
         max_bytes: 8 * 1024 * 1024,
         max_event_bytes: 4096,
@@ -784,12 +797,11 @@ async fn installed_details_keep_receipt() -> TestResult {
     assert!(matches!(
         history.snapshot(id, &retention).await,
         Err(NGError::StorageError(cause))
-            if matches!(ng_gateway_test_support::sqlite::database_cause(&cause),
-                Some(sea_orm::DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::ConnectionClosed)))
+            if matches!(sqlite::database_cause(&cause),
+                Some(DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed)))
     ));
     // Preserve the distinct original error contract on the admitted identity path.
-    let original_cause =
-        sea_orm::DbErr::ConnectionAcquire(sea_orm::ConnAcquireErr::ConnectionClosed);
+    let original_cause = DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed);
     assert!(matches!(
         history.find_identity("user:7", "control", "fixture-7", &limits, &retention).await,
         Err(NGError::Error(message)) if message==original_cause.to_string()

@@ -2,19 +2,23 @@
 
 use crate::{
     bus::Bus,
+    control,
     error::Error,
+    time::project,
     types::{Cjt188Channel, Cjt188Device, Cjt188Point},
-    value_codec,
+    value_codec::{self, PreparedSample, RawEvidence},
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
+use chrono::Utc;
 use ng_gateway_models::{
+    control::binding::{ControlBinding, PhysicalAuthorityId},
     sample::{time::SourceTimeStatus, QualityValidity, TimeQuality},
     value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
     collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
-    control::{ControlContext, ControlOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
         supervised::SouthwardHandle, CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter,
@@ -138,10 +142,10 @@ impl Cjt188Handle {
 impl SouthwardHandle for Cjt188Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
-        crate::control::resolve(authority_id, request)
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        control::resolve(authority_id, request)
     }
     async fn collect_data(
         &self,
@@ -202,7 +206,7 @@ impl SouthwardHandle for Cjt188Handle {
                     let clock_field = observation.record.field("datetime").or_else(|| observation.record.field("freeze_datetime"));
                     let (source_time, source_time_status) = match clock_field.map(|field| field.state) {
                         Some(State::Present(Value::Calendar(calendar))) => match offset {
-                            Some(minutes) => match crate::time::project(calendar, Some(minutes)) {
+                            Some(minutes) => match project(calendar, Some(minutes)) {
                                 Ok(time) => (Some(time), SourceTimeStatus::Provided),
                                 Err(error) => {
                                     tracing::warn!(%error, "CJT188 source calendar cannot be projected; retaining the value and raw clock evidence");
@@ -220,9 +224,9 @@ impl SouthwardHandle for Cjt188Handle {
                             .record
                             .field(&point.field_key)
                             .ok_or_else(|| invalid("admitted field is missing"))?;
-                        let prepared = value_codec::PreparedSample::new(point, field, observation.received_at, offset, &mut text)?;
+                        let prepared = PreparedSample::new(point, field, observation.received_at, offset, &mut text)?;
                         let quality = if prepared.has_raw_quality() { None } else {
-                            status.map(|status| value_codec::RawEvidence {
+                            status.map(|status| RawEvidence {
                                 protocol: match read.schema().profile() {
                                     Profile::Standard2004 => "cjt188:Standard2004:ST",
                                     Profile::Standard2018 => "cjt188:Standard2018:ST",
@@ -233,15 +237,15 @@ impl SouthwardHandle for Cjt188Handle {
                             })
                         };
                         let clock = clock_field.map(|clock| {
-                            Ok::<_, DriverError>(value_codec::RawEvidence {
+                            Ok::<_, DriverError>(RawEvidence {
                                 protocol: "cjt188/calendar",
                                 bytes: clock.raw.as_ref(),
                                 bit_len: u16::try_from(clock.raw.len() * 8).map_err(|_| invalid("calendar bit length overflow"))?,
                             })
                         }).transpose()?;
                         let heap_bytes = prepared.heap_bytes()?
-                            .checked_add(quality.as_ref().map_or(Ok(0), value_codec::RawEvidence::heap_bytes)?)
-                            .and_then(|bytes| bytes.checked_add(clock.as_ref().map_or(Ok(0), value_codec::RawEvidence::heap_bytes).ok()?))
+                            .checked_add(quality.as_ref().map_or(Ok(0), RawEvidence::heap_bytes)?)
+                            .and_then(|bytes| bytes.checked_add(clock.as_ref().map_or(Ok(0), RawEvidence::heap_bytes).ok()?))
                             .ok_or_else(|| invalid("sample evidence layout overflow"))?;
                         output.project(point.id, heap_bytes, |expected| {
                         let mut sample = prepared.materialize(Arc::clone(&expected.point_key))?.with_source_time(source_time);
@@ -268,7 +272,7 @@ impl SouthwardHandle for Cjt188Handle {
                 Ok(output)
             })
             .await?;
-        output.finish(chrono::Utc::now())
+        output.finish(Utc::now())
     }
     async fn execute_action(
         &self,

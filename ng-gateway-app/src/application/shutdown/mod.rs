@@ -9,12 +9,12 @@ use ng_gateway_domain::{
     },
     lifecycle::{DatabaseUse, RetirementReport},
 };
-use ng_gateway_runtime::admission::ByteBudget;
-use std::future::Future;
+use ng_gateway_runtime::{admission::ByteBudget, cpu::CpuPool};
+use std::{future::Future, sync::Arc};
 use tokio::time::{timeout_at, Instant};
 
 /// The synchronous ingress fence and each logging owner have separate retirement work.
-pub(crate) struct LoggingDrain<Close, Cleanup, Driver, Plugin> {
+pub(crate) struct LoggingDrain<Close, Cleanup, Driver, Plugin, File> {
     /// Close both role ingress endpoints before awaiting any logging task.
     pub(crate) close_ingress: Close,
     /// Confirm the original log file cleanup task has retired.
@@ -23,6 +23,8 @@ pub(crate) struct LoggingDrain<Close, Cleanup, Driver, Plugin> {
     pub(crate) driver: Driver,
     /// Observe the retained northward log ingress task.
     pub(crate) plugin: Plugin,
+    /// Flush and join the run-owned file worker after all producers retire.
+    pub(crate) file: File,
 }
 
 /// The app mutex retains stage evidence and the first deadline across cancellation.
@@ -31,8 +33,11 @@ pub(crate) struct ShutdownProgress {
     web: Option<Result<(), ShutdownStageFailure>>,
     web_database_users_retired: bool,
     gateway: Option<Result<(), ShutdownStageFailure>>,
+    cpu_pool: Option<Arc<CpuPool>>,
+    cpu: Option<Result<(), ShutdownStageFailure>>,
     database: Option<Result<(), ShutdownStageFailure>>,
     logging: Option<Result<(), ShutdownStageFailure>>,
+    file_writer: Option<Result<(), ShutdownStageFailure>>,
     log_ingress_closed: bool,
     driver_log_ingress: Option<Result<(), ShutdownStageFailure>>,
     plugin_log_ingress: Option<Result<(), ShutdownStageFailure>>,
@@ -49,14 +54,22 @@ impl ShutdownProgress {
             web: None,
             web_database_users_retired: false,
             gateway: None,
+            cpu_pool: None,
+            cpu: None,
             database: None,
             logging: None,
+            file_writer: None,
             log_ingress_closed: false,
             driver_log_ingress: None,
             plugin_log_ingress: None,
             result: None,
             failure: ApplicationShutdownFailure::new(original)?,
         })
+    }
+
+    /// Retain the original CPU workers before another initializer can fail or be cancelled.
+    pub(crate) fn install_cpu(&mut self, pool: Arc<CpuPool>) {
+        self.cpu_pool = Some(pool);
     }
 
     /// Retire service owners and their journal before closing native log ingress.
@@ -69,6 +82,7 @@ impl ShutdownProgress {
         logging: LoggingDrain<
             impl FnOnce(),
             impl Future<Output = NGResult<()>>,
+            impl Future<Output = NGResult<bool>>,
             impl Future<Output = NGResult<bool>>,
             impl Future<Output = NGResult<bool>>,
         >,
@@ -91,10 +105,21 @@ impl ShutdownProgress {
         if self.gateway.is_none() {
             self.gateway = Some(settle(ShutdownComponent::Gateway, deadline, gateway).await);
         }
+        if self.cpu.is_none() {
+            if let Some(pool) = &self.cpu_pool {
+                self.cpu = Some(
+                    settle(ShutdownComponent::Cpu, deadline, async {
+                        pool.shutdown().await.map_err(NGError::from)
+                    })
+                    .await,
+                );
+            }
+        }
         // An unconfirmed HTTP request can still use the database even if the
         // field/control owner has retired. Both confirmations are required.
         if self.web_database_users_retired
             && matches!(self.gateway, Some(Ok(())))
+            && !matches!(self.cpu, Some(Err(_)))
             && self.database.is_none()
         {
             self.database = Some(settle(ShutdownComponent::Database, deadline, database).await);
@@ -104,6 +129,7 @@ impl ShutdownProgress {
             cleanup,
             driver,
             plugin,
+            file,
         } = logging;
         if !self.log_ingress_closed {
             close_ingress();
@@ -123,33 +149,53 @@ impl ShutdownProgress {
             async {
                 if driver_result.is_none() {
                     *driver_result = Some(
-                        settle_ingress(ShutdownComponent::DriverLogIngress, deadline, driver).await,
+                        settle_optional(ShutdownComponent::DriverLogIngress, deadline, driver)
+                            .await,
                     );
                 }
             },
             async {
                 if plugin_result.is_none() {
                     *plugin_result = Some(
-                        settle_ingress(ShutdownComponent::PluginLogIngress, deadline, plugin).await,
+                        settle_optional(ShutdownComponent::PluginLogIngress, deadline, plugin)
+                            .await,
                     );
                 }
             },
         );
+        let retired = |stage: &Option<Result<(), ShutdownStageFailure>>| {
+            matches!(
+                stage,
+                Some(Ok(()) | Err(ShutdownStageFailure::Failed { .. }))
+            )
+        };
+        if self.file_writer.is_none()
+            && retired(&self.logging)
+            && retired(&self.driver_log_ingress)
+            && retired(&self.plugin_log_ingress)
+        {
+            self.file_writer =
+                Some(settle_optional(ShutdownComponent::LogFileWriter, deadline, file).await);
+        }
         let failed = |stage: &mut Option<Result<(), ShutdownStageFailure>>| {
             stage.take().and_then(Result::err)
         };
         let failure = ShutdownFailure {
             web: failed(&mut self.web),
             gateway: failed(&mut self.gateway),
+            cpu: failed(&mut self.cpu),
             database: failed(&mut self.database),
             logging: failed(&mut self.logging),
+            file_writer: failed(&mut self.file_writer),
             driver_log_ingress: failed(&mut self.driver_log_ingress),
             plugin_log_ingress: failed(&mut self.plugin_log_ingress),
         };
         let result = if failure.web.is_none()
             && failure.gateway.is_none()
+            && failure.cpu.is_none()
             && failure.database.is_none()
             && failure.logging.is_none()
+            && failure.file_writer.is_none()
             && failure.driver_log_ingress.is_none()
             && failure.plugin_log_ingress.is_none()
         {
@@ -186,7 +232,7 @@ async fn settle(
 }
 
 /// Account for a never-started role as idle, including at the original deadline.
-async fn settle_ingress(
+async fn settle_optional(
     component: ShutdownComponent,
     deadline: Instant,
     future: impl Future<Output = NGResult<bool>>,

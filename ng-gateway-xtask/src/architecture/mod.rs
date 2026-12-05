@@ -45,6 +45,9 @@ mod public_surface_policy;
 /// Ownership contracts for compiled runtime resource construction.
 mod resource_policy;
 
+/// Authored Rust use sites and macro branches in actual Cargo contexts.
+mod use_site_policy;
+
 /// Source identity of compiled semantic evidence.
 mod semantic_receipt;
 

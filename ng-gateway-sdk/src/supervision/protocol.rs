@@ -10,10 +10,17 @@
 
 use super::state::{FailureKind, FailurePhase, FailureReport};
 use crate::{
-    error::{NorthwardError, NorthwardResult},
-    southward::concurrency::CollectorConcurrencyProfile,
+    capability::{Context as CapabilityContext, Definition, Reply},
+    error::{DriverError, DriverResult, NorthwardError, NorthwardResult},
+    southward::{
+        concurrency::CollectorConcurrencyProfile,
+        preparation::{Context, Resources},
+        RuntimeChannel,
+    },
 };
-use std::{error, sync::Arc};
+use bytes::Bytes;
+use mpsc::Sender;
+use std::{error::Error as StdError, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Span;
@@ -23,11 +30,11 @@ use tracing::Span;
 /// Implementations MUST call `try_request_reconnect` (never `await`) to avoid blocking hot paths.
 #[derive(Clone, Debug)]
 pub struct ReconnectHandle {
-    tx: mpsc::Sender<Arc<str>>,
+    tx: Sender<Arc<str>>,
 }
 
 impl ReconnectHandle {
-    pub(crate) fn new(tx: mpsc::Sender<Arc<str>>) -> Self {
+    pub(crate) fn new(tx: Sender<Arc<str>>) -> Self {
         Self { tx }
     }
 
@@ -88,15 +95,11 @@ impl SessionContext {
 #[async_trait::async_trait]
 pub trait Connector: Send + Sync + 'static {
     /// No-IO logical bound for channel-specific immutable material compilation.
-    fn preparation_bytes(
-        _: &dyn crate::southward::RuntimeChannel,
-    ) -> crate::error::DriverResult<usize> {
+    fn preparation_bytes(_: &dyn RuntimeChannel) -> DriverResult<usize> {
         Ok(0)
     }
     /// Prepare without creating a connection, capture lease, or publishing revocation knowledge.
-    async fn prepare_configuration(
-        context: crate::southward::preparation::Context,
-    ) -> crate::error::DriverResult<Option<Arc<dyn crate::southward::preparation::Resources>>> {
+    async fn prepare_configuration(context: Context) -> DriverResult<Option<Arc<dyn Resources>>> {
         context.check()?;
         Ok(None)
     }
@@ -189,7 +192,7 @@ pub trait Connector: Send + Sync + 'static {
     /// This method is control-plane only and defaults to a stable "not
     /// supported" error so SDK-supervised components can expose optional
     /// runtime introspection without changing the hot-path data contracts.
-    fn plugin_capabilities() -> &'static [crate::capability::Definition]
+    fn plugin_capabilities() -> &'static [Definition]
     where
         Self: Sized,
     {
@@ -200,16 +203,16 @@ pub trait Connector: Send + Sync + 'static {
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        _request: bytes::Bytes,
-        _context: crate::capability::Context,
-    ) -> NorthwardResult<crate::capability::Reply> {
+        _request: Bytes,
+        _context: CapabilityContext,
+    ) -> NorthwardResult<Reply> {
         Err(NorthwardError::CapabilityNotSupported {
             capability_id: capability_id.to_string(),
         })
     }
 
     /// Static driver observations, registered without constructing a live connection.
-    fn driver_capabilities() -> &'static [crate::capability::Definition]
+    fn driver_capabilities() -> &'static [Definition]
     where
         Self: Sized,
     {
@@ -220,10 +223,10 @@ pub trait Connector: Send + Sync + 'static {
     async fn invoke_driver_capability(
         &self,
         capability_id: &str,
-        _: bytes::Bytes,
-        _: crate::capability::Context,
-    ) -> crate::error::DriverResult<crate::capability::Reply> {
-        Err(crate::error::DriverError::CapabilityNotSupported {
+        _: Bytes,
+        _: CapabilityContext,
+    ) -> DriverResult<Reply> {
+        Err(DriverError::CapabilityNotSupported {
             capability_id: capability_id.to_owned(),
         })
     }
@@ -256,7 +259,7 @@ pub trait Session: Send + 'static {
     /// Data-plane handle type to publish when Ready.
     type Handle: Send + Sync + 'static;
     /// Error type produced by this session.
-    type Error: error::Error + Send + Sync + 'static;
+    type Error: StdError + Send + Sync + 'static;
 
     /// The data-plane handle is always published as `Arc<Handle>`.
     ///

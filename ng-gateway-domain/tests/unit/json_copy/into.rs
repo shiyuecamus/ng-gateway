@@ -1,9 +1,10 @@
 //! Native into-receivers keep the actual original-domain backing without a second charge.
 use super::*;
+use std::error::Error as StdError;
 
 #[test]
 fn native_into_receivers_match_original_values_and_reject_foreign_domains(
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let initial = original.used_bytes();
     let receiving = Shared::try_new(&original, || {

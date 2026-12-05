@@ -5,17 +5,19 @@ use super::{
     error::{classify, NativeFailure},
     session::build_client_config_base,
 };
-use ng_gateway_northward_codec::downlink::{
-    AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy,
+use ng_gateway_northward_codec::{
+    downlink::{AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy},
+    mapping::control::MappingControl,
 };
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use ng_gateway_sdk::{
+    cancellation::Cancellation,
     error::{NorthwardError, NorthwardResult},
-    northward::event_ingress::NorthwardEventSender,
-    northward::{NorthwardEvent, NorthwardIngress},
+    northward::{event_ingress::NorthwardEventSender, NorthwardEvent, NorthwardIngress},
     retry::{RetryController, RetryDecision},
     supervision::state::FailureKind,
 };
+use oneshot::{Receiver, Sender};
 
 use rdkafka::{
     client::ClientContext,
@@ -26,7 +28,8 @@ use rdkafka::{
     Message, Offset, TopicPartitionList,
 };
 use std::{
-    io, str,
+    io::Result as StdResult,
+    str,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -34,7 +37,7 @@ use std::{
     thread::Builder,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::{runtime::Handle, sync::oneshot, time};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -55,9 +58,9 @@ pub(super) struct ConsumerPlan {
 /// Retains the worker through native close and its actual join.
 pub(super) struct ConsumerOwner {
     scope: NativeJoinScope,
-    exited: oneshot::Receiver<io::Result<()>>,
-    outcome: oneshot::Receiver<NorthwardResult<()>>,
-    failure: oneshot::Receiver<NorthwardError>,
+    exited: Receiver<StdResult<()>>,
+    outcome: Receiver<NorthwardResult<()>>,
+    failure: Receiver<NorthwardError>,
 }
 
 impl ConsumerOwner {
@@ -153,7 +156,7 @@ struct ConsumerWorker {
 }
 
 impl ConsumerWorker {
-    fn run(mut self, failed: oneshot::Sender<NorthwardError>) -> NorthwardResult<()> {
+    fn run(mut self, failed: Sender<NorthwardError>) -> NorthwardResult<()> {
         while !self.cancel.is_cancelled() {
             let (operation, closed) = self.subscribe();
             let error = match operation {
@@ -173,7 +176,7 @@ impl ConsumerWorker {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {},
-                    _ = tokio::time::sleep(delay) => {},
+                    _ = time::sleep(delay) => {},
                 }
             });
         }
@@ -269,9 +272,7 @@ impl ConsumerWorker {
                     })
                 },
             };
-            let control = ng_gateway_northward_codec::mapping::control::MappingControl::for_attempt(
-                ng_gateway_sdk::cancellation::Cancellation::from(&self.cancel),
-            );
+            let control = MappingControl::for_attempt(Cancellation::from(&self.cancel));
             route
                 .decode(&meta, message.payload().unwrap_or(&[]), &control)
                 .map_err(|error| runtime_error(format!("Kafka downlink decode failed: {error}")))
@@ -298,7 +299,7 @@ impl ConsumerWorker {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => Ok(false),
-                result = tokio::time::timeout(CONTROL_RECEIPT_WAIT, async {
+                result = time::timeout(CONTROL_RECEIPT_WAIT, async {
                     self.ingress.send(event).await.map_err(|_| NorthwardError::NotConnected)?;
                     if let Some(receipt) = receipt {
                         receipt.await.map_err(|_| runtime_error("Kafka control was not durably accepted"))?;

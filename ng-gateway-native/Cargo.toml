@@ -7,9 +7,6 @@ license.workspace = true
 publish = false
 description = "Host-owned inspection, admission and retention of native Gateway images"
 
-[features]
-phase01-observation = []
-
 [dependencies]
 ng-gateway-domain.workspace = true
 ng-gateway-models.workspace = true

@@ -1,12 +1,21 @@
 //! Atomic extension writes and bounded SQLite snapshots owned by the host actor.
-use crate::persistence::app_ext::{ActiveModel, Column, Entity};
+use crate::{
+    persistence::app_ext::{ActiveModel, Column, Entity},
+    writer::{input, SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
+};
+use async_trait::async_trait;
+use ng_gateway_domain::error::{
+    storage::{StorageError, WriterError},
+    StorageResult,
+};
+use ng_gateway_runtime::admission::ByteLease;
 use sea_orm::{
     sea_query::{Expr, OnConflict},
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, mem::size_of, sync::Arc, time::Instant};
 use thiserror::Error;
 
 /// A storage limit is distinct from a failed database operation.
@@ -24,40 +33,94 @@ pub enum ExtensionStoreError {
 #[derive(Clone)]
 pub struct AppExtensionStore {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 impl AppExtensionStore {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 
-    /// Atomically insert or replace the exact app/key without loading its previous value.
-    pub async fn upsert(&self, app_id: i32, key: String, value: Value) -> Result<(), DbErr> {
-        Entity::insert(ActiveModel {
-            app_id: Set(app_id),
-            key: Set(key),
-            value: Set(value),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::columns([Column::AppId, Column::Key])
-                .update_column(Column::Value)
-                .to_owned(),
-        )
-        .exec_without_returning(&self.db)
-        .await?;
-        Ok(())
+    /// Atomically insert or replace the app/key if this command starts before the original deadline.
+    pub async fn upsert(
+        &self,
+        app_id: i32,
+        key: String,
+        mut value: Value,
+        deadline: Instant,
+    ) -> StorageResult<()> {
+        let mut admission = WriteAdmission {
+            class: WriteClass::Application,
+            bytes: key.capacity(),
+            work: 1,
+            deadline: Some(deadline),
+        };
+        admission.charge_json(&value, self.writer.application_work_limit())?;
+        self.writer
+            .submit(admission, || {
+                let credit = self.writer.retain_input(admission.bytes)?;
+                input::compact_numbers(&mut value);
+                Ok(ExtensionChange {
+                    app_id,
+                    mutation: Mutation::Upsert(key, value),
+                    _credit: credit,
+                })
+            })
+            .await
+            .map(|_| ())
     }
 
-    /// Delete the exact key and return the confirmed affected-row count.
-    pub async fn delete(&self, app_id: i32, key: &str) -> Result<bool, DbErr> {
-        Ok(Entity::delete_many()
-            .filter(Column::AppId.eq(app_id))
-            .filter(Column::Key.eq(key))
-            .exec(&self.db)
-            .await?
-            .rows_affected
-            > 0)
+    /// Delete the exact key and return its confirmed outcome after deadline-bound queue admission.
+    pub async fn delete(&self, app_id: i32, key: String, deadline: Instant) -> StorageResult<bool> {
+        let admission = WriteAdmission {
+            class: WriteClass::Application,
+            bytes: key.capacity(),
+            work: 1,
+            deadline: Some(deadline),
+        };
+        self.writer
+            .submit(admission, || {
+                Ok(ExtensionChange {
+                    app_id,
+                    mutation: Mutation::Delete(key),
+                    _credit: self.writer.retain_input(admission.bytes)?,
+                })
+            })
+            .await
+            .map(|count| count != 0)
+    }
+
+    /// Delete exactly these keys in one confirmed app-scoped SQLite transaction.
+    pub async fn delete_many(
+        &self,
+        app_id: i32,
+        keys: Vec<String>,
+        deadline: Instant,
+    ) -> StorageResult<u64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut admission = WriteAdmission {
+            class: WriteClass::Application,
+            bytes: keys
+                .capacity()
+                .checked_mul(size_of::<String>())
+                .ok_or(WriterError::TooLarge)?,
+            work: keys.len(),
+            deadline: Some(deadline),
+        };
+        for key in &keys {
+            admission.charge_bytes(key.capacity())?;
+        }
+        self.writer
+            .submit(admission, || {
+                Ok(ExtensionChange {
+                    app_id,
+                    mutation: Mutation::DeleteMany(keys),
+                    _credit: self.writer.retain_input(admission.bytes)?,
+                })
+            })
+            .await
     }
 
     /// Check presence without decoding persisted JSON.
@@ -70,9 +133,26 @@ impl AppExtensionStore {
             > 0)
     }
 
-    /// Clear only this app's entries in the installed pool.
-    pub async fn clear(&self, app_id: i32) -> Result<u64, DbErr> {
-        clear_app(&self.db, app_id).await
+    /// Clear this app's entries when the writer can start within the original deadline.
+    pub async fn clear(&self, app_id: i32, deadline: Instant) -> StorageResult<u64> {
+        let maximum = self.writer.application_work_limit();
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes: 0,
+                    work: maximum.max(1),
+                    deadline: Some(deadline),
+                },
+                || {
+                    Ok(ExtensionChange {
+                        app_id,
+                        mutation: Mutation::Clear(maximum),
+                        _credit: self.writer.retain_input(0)?,
+                    })
+                },
+            )
+            .await
     }
 
     /// Count rows without loading keys or values.
@@ -232,4 +312,75 @@ pub(crate) async fn clear_app(
         .exec(connection)
         .await?
         .rows_affected)
+}
+
+enum Mutation {
+    Upsert(String, Value),
+    Delete(String),
+    DeleteMany(Vec<String>),
+    Clear(usize),
+}
+struct ExtensionChange {
+    app_id: i32,
+    mutation: Mutation,
+    _credit: ByteLease,
+}
+
+#[async_trait]
+impl WriteCommand for ExtensionChange {
+    type Output = u64;
+    type Error = StorageError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> StorageResult<u64> {
+        let tx = db.begin().await.map_err(StorageError::database)?;
+        let result: StorageResult<u64> = async {
+            match self.mutation {
+                Mutation::Upsert(key, value) => {
+                    Entity::insert(ActiveModel {
+                        app_id: Set(self.app_id),
+                        key: Set(key),
+                        value: Set(value),
+                        ..Default::default()
+                    })
+                    .on_conflict(
+                        OnConflict::columns([Column::AppId, Column::Key])
+                            .update_column(Column::Value)
+                            .to_owned(),
+                    )
+                    .exec_without_returning(&tx)
+                    .await
+                    .map_err(StorageError::database)?;
+                    Ok(1)
+                }
+                Mutation::Delete(key) => Entity::delete_many()
+                    .filter(Column::AppId.eq(self.app_id))
+                    .filter(Column::Key.eq(key))
+                    .exec(&tx)
+                    .await
+                    .map(|result| result.rows_affected)
+                    .map_err(StorageError::database),
+                Mutation::DeleteMany(keys) => Entity::delete_many()
+                    .filter(Column::AppId.eq(self.app_id))
+                    .filter(Column::Key.is_in(keys))
+                    .exec(&tx)
+                    .await
+                    .map(|result| result.rows_affected)
+                    .map_err(StorageError::database),
+                Mutation::Clear(maximum) => {
+                    let count = Entity::find()
+                        .filter(Column::AppId.eq(self.app_id))
+                        .count(&tx)
+                        .await
+                        .map_err(StorageError::database)?;
+                    if count > maximum as u64 {
+                        return Err(WriterError::TooLarge.into());
+                    }
+                    clear_app(&tx, self.app_id)
+                        .await
+                        .map_err(StorageError::database)
+                }
+            }
+        }
+        .await;
+        commit.conclude(tx, result).await
+    }
 }

@@ -3,17 +3,23 @@ use super::{
     fixture::{Fixture, TestResult},
     typed::BindingReceiving,
 };
-use crate::control_operation::{
-    native::AuditArguments, statement, ControlError, JsonLimits, SqliteControlOperations,
-    StoredOperation,
+use crate::{
+    control_operation::{
+        native::AuditArguments, statement, ControlError, JsonLimits, SqliteControlOperations,
+        StoredOperation,
+    },
+    writer::SqliteWriter,
 };
 use ng_gateway_domain::domain::control::ControlCapacity;
-use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
+use ng_gateway_models::control::binding::{
+    ControlBinding, ControlBindingError, ControlFootprint, PhysicalAuthorityId,
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
+use std::error::Error as StdError;
 use uuid::Uuid;
 
 const SELECT31: &str = "SELECT ? AS v0,? AS v1,? AS v2,? AS v3,? AS v4,? AS v5,? AS v6,? AS v7,? AS v8,? AS v9,? AS v10,? AS v11,? AS v12,? AS v13,? AS v14,? AS v15,? AS v16,? AS v17,? AS v18,? AS v19,? AS v20,? AS v21,? AS v22,? AS v23,? AS v24,? AS v25,? AS v26,? AS v27,? AS v28,? AS v29,? AS v30";
@@ -48,7 +54,7 @@ async fn all31_native_parameters_match_original_values_without_registration() ->
             "2026-10-30T01:02:03.123456789+00:00",
         )
         .await?;
-    let operation = SqliteControlOperations::new(fixture.db.clone())
+    let operation = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
         .read_operation(Uuid::from_u128(7), &receiving)
         .await?
         .ok_or("missing inert operation")?;
@@ -167,7 +173,7 @@ async fn all31_native_parameters_match_original_values_without_registration() ->
             }
             assert!(refused && accepted);
             transaction.rollback().await?;
-            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            Ok::<(), Box<dyn StdError + Send + Sync>>(())
         })
         .await?;
     drop(receiving);
@@ -246,14 +252,12 @@ fn binding_copy_normalization_keeps_native_first_errors_and_temporary_ownership(
         .ok_or("pressure")?;
     assert!(matches!(
         BindingReceiving::copy(&binding, 0, 65536, &receiving),
-        Err(ControlError::Binding(
-            ng_gateway_models::control::binding::ControlBindingError::InvalidLimits
-        ))
+        Err(ControlError::Binding(ControlBindingError::InvalidLimits))
     ));
     assert!(matches!(
         BindingReceiving::copy(&binding, 16, 1, &receiving),
         Err(ControlError::Binding(
-            ng_gateway_models::control::binding::ControlBindingError::ByteLimitExceeded
+            ControlBindingError::ByteLimitExceeded
         ))
     ));
 

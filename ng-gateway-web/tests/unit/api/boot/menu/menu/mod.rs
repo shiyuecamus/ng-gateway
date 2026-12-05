@@ -1,6 +1,7 @@
 //! Actual Menu snapshots, receiving owner, flat forest writer, and final body aliases.
 //! This module does not qualify the global auth context or raw MenuModel consumers.
 
+use test::TestRequest;
 #[path = "../baseline.rs"]
 mod baseline;
 #[path = "../owned_system.rs"]
@@ -29,22 +30,25 @@ use ng_gateway_runtime::{
 use ng_gateway_test_support::sqlite::{database_cause, sqlite_row_limit};
 use sea_orm::{sqlx, DbErr};
 use serde_json::{json, Value};
-use std::{io, mem::discriminant};
+use sqlx::sqlite::SqliteResultLimitError;
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::discriminant,
+};
 
 fn accepted<T>(input: RequestInput<WebResult<T>>) -> TestResult<RequestInput<T>> {
     match input.transpose() {
         Ok(value) => Ok(value),
-        Err(error) => Err(io::Error::other(format!("fixture receiver failed: {}", *error)).into()),
+        Err(error) => Err(IoError::other(format!("fixture receiver failed: {}", *error)).into()),
     }
 }
 
 fn inner_db<T>(input: &RequestInput<WebResult<T>>) -> TestResult<&DbErr> {
     match &**input {
-        Err(WebError::StorageError(error)) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
-        Err(error) => Err(io::Error::other(format!("wrong database adaptation: {error}")).into()),
-        Ok(_) => Err(io::Error::other("invalid projection was accepted").into()),
+        Err(WebError::StorageError(error)) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
+        Err(error) => Err(IoError::other(format!("wrong database adaptation: {error}")).into()),
+        Ok(_) => Err(IoError::other("invalid projection was accepted").into()),
     }
 }
 
@@ -55,7 +59,7 @@ where
 {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), expected);
     if expected == StatusCode::OK {
         assert_eq!(
@@ -69,7 +73,7 @@ where
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("response is not owned Bytes").into())
+        .map_err(|_| IoError::other("response is not owned Bytes").into())
 }
 
 /// Receive real SQLite rows from the same port the Web routes use.
@@ -85,7 +89,7 @@ async fn read_records(
             records = Some(receiver::receive_records(rows, input.context()));
         })
         .await?;
-    records.ok_or_else(|| io::Error::other("installed menu reader omitted the snapshot").into())
+    records.ok_or_else(|| IoError::other("installed menu reader omitted the snapshot").into())
 }
 
 async fn records(
@@ -135,7 +139,7 @@ fn data(bytes: &[u8]) -> TestResult<Value> {
         .as_object_mut()
         .ok_or("missing response envelope")?
         .remove("data")
-        .ok_or_else(|| io::Error::other("missing response data").into())
+        .ok_or_else(|| IoError::other("missing response data").into())
 }
 
 fn root_ids(value: &Value) -> TestResult<Vec<i64>> {
@@ -146,16 +150,16 @@ fn root_ids(value: &Value) -> TestResult<Vec<i64>> {
         .map(|node| {
             node["id"]
                 .as_i64()
-                .ok_or_else(|| io::Error::other("tree id is not an integer").into())
+                .ok_or_else(|| IoError::other("tree id is not an integer").into())
         })
         .collect()
 }
 
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let available = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, available, |_| 0)
 }
 
@@ -636,7 +640,7 @@ async fn real_row_receive_and_output_refusals_recover_in_original_domain() -> Te
         .err()
         .ok_or("native rows bypassed quota")?;
     assert!(matches!(&refused, MenuReadError::Storage(error)
-            if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+            if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
     drop(refused);
     drop(pressure);
     assert_eq!(fixture.rows.used_bytes(), row_baseline);

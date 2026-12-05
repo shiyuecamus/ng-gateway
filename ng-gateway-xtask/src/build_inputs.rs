@@ -1,7 +1,8 @@
 //! Validate declared global inputs before Cargo can reuse a cached build script.
 
 use crate::build_environment::EnvironmentNames;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context, Result as AnyhowResult};
+use env::VarError;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +21,7 @@ pub(super) struct BuildInputs {
 
 impl BuildInputs {
     /// Validate declared inputs before Cargo can reuse a cached build script.
-    pub(super) fn inspect(root: &Path, arguments: &[String]) -> Result<Self> {
+    pub(super) fn inspect(root: &Path, arguments: &[String]) -> AnyhowResult<Self> {
         let mut command = Command::new("cargo");
         command.args(["metadata", "--format-version=1", "--locked"]);
         let mut target_directory = None;
@@ -71,8 +72,8 @@ impl BuildInputs {
         }
         let metadata: Value = serde_json::from_slice(&output.stdout)?;
         validate_metadata(&metadata, &mut |name| match env::var(name) {
-            Ok(_) | Err(env::VarError::NotPresent) => Ok(()),
-            Err(env::VarError::NotUnicode(_)) => {
+            Ok(_) | Err(VarError::NotPresent) => Ok(()),
+            Err(VarError::NotUnicode(_)) => {
                 bail!("Build environment input {name} is not Unicode")
             }
         })?;
@@ -80,7 +81,7 @@ impl BuildInputs {
     }
 
     /// Keep explicit build output arguments ahead of metadata's environment/config default.
-    fn from_metadata(root: &Path, metadata: &Value, target: Option<PathBuf>) -> Result<Self> {
+    fn from_metadata(root: &Path, metadata: &Value, target: Option<PathBuf>) -> AnyhowResult<Self> {
         let directory = match target {
             Some(directory) => directory,
             None => PathBuf::from(
@@ -119,7 +120,7 @@ impl BuildInputs {
     }
 
     /// Resolve only this invocation's host paths or the fixed Cross target mount.
-    pub(super) fn resolve_artifact(&self, reported: &Path, cross: bool) -> Result<PathBuf> {
+    pub(super) fn resolve_artifact(&self, reported: &Path, cross: bool) -> AnyhowResult<PathBuf> {
         if !reported.is_absolute()
             || reported
                 .components()
@@ -171,7 +172,10 @@ impl BuildInputs {
 }
 
 /// Only workspace and local dependency declarations own global native inputs.
-fn validate_metadata(metadata: &Value, read: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+fn validate_metadata(
+    metadata: &Value,
+    read: &mut dyn FnMut(&str) -> AnyhowResult<()>,
+) -> AnyhowResult<()> {
     let mut names = BTreeSet::new();
     names.extend(EnvironmentNames::try_from(
         &metadata["metadata"]["ng-plugin-build"]["env"],
@@ -194,11 +198,14 @@ fn validate_metadata(metadata: &Value, read: &mut dyn FnMut(&str) -> Result<()>)
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+    use anyhow::Result as AnyhowResult;
 
     /// Explicit build CLI output roots override Cargo's resolved environment/config default.
     #[test]
-    fn metadata_output_root_and_explicit_target_directory_keep_cargo_precedence() -> Result<()> {
+    fn metadata_output_root_and_explicit_target_directory_keep_cargo_precedence() -> AnyhowResult<()>
+    {
         let metadata = serde_json::json!({"target_directory":"/configured/output",
             "packages":[{"name":"ng-gateway-bin","id":"host-id","source":null},
             {"name":"registry-only","id":"registry-id","source":"registry"}]});
@@ -222,7 +229,8 @@ mod tests {
 
     /// An already cached SDK script cannot bypass exact local/global input admission.
     #[test]
-    fn metadata_preflight_checks_local_inputs_and_preserves_error_without_values() -> Result<()> {
+    fn metadata_preflight_checks_local_inputs_and_preserves_error_without_values(
+    ) -> AnyhowResult<()> {
         let metadata = serde_json::json!({"metadata":{"ng-plugin-build":{"env":["CC"]}},
             "packages":[{"source":null,"metadata":{"ng-plugin-build":{"inputs":[],"env":["CUSTOM_NATIVE_FLAGS","CC"]}}},
             {"source":"registry","metadata":{"ng-plugin-build":{"env":["IGNORED_REGISTRY_SETTING"]}}}]});

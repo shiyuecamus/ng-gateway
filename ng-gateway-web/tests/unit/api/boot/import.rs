@@ -2,8 +2,20 @@
 //! No Gateway, authority, collection, Session or native-bus path is started here.
 
 use super::{super::device::fixture, validate_for_commit};
+use http_test::TestRequest;
+use sea_orm::sqlx;
+use tokio::time;
+use web::Data as WebData;
 
-use crate::{response::error::WebError, DriverTemplateReads};
+use crate::{
+    api::boot::{
+        channel, device, driver,
+        import::{resource_tests, transport::Service},
+    },
+    ingress,
+    response::error::WebError,
+    DriverTemplateReads,
+};
 use actix_web::{
     http::{header, StatusCode},
     middleware::from_fn,
@@ -12,11 +24,10 @@ use actix_web::{
 use calamine::{Data, Reader, Xlsx};
 use ng_gateway_domain::{
     domain::{action::NewAction, device::NewDevice, point::NewPoint},
-    enums::common::DataType,
     lifecycle::ApplicationReadiness,
+    settings::TemplateImport,
 };
-use ng_gateway_models::value::data_type::DataType as ModelDataType;
-use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     sdk::SDK_BOOT_CONTRACT,
@@ -26,10 +37,9 @@ use ng_gateway_sdk::{
         UiDataType,
     },
 };
-use ng_gateway_test_support::sqlite::InstalledSqlite;
 use rust_xlsxwriter::{Workbook, Worksheet};
-use serde_json::Value;
-use std::{error::Error, io::Cursor};
+use serde_json::{Map, Value};
+use std::{error::Error, io::Cursor, time::Duration};
 
 use fixture::{web_owner, Fixture, OwnedSystem, Seed};
 
@@ -263,7 +273,7 @@ fn independently_read_exported_templates_preserve_columns_and_exact_metadata() -
                 assert_eq!(cell, &Data::String(column.label.clone()));
             }
             let metadata_rows = reader.worksheet_range("__meta__")?;
-            let actual: serde_json::Map<String, Value> = metadata_rows
+            let actual: Map<String, Value> = metadata_rows
                 .rows()
                 .skip(1)
                 .map(|row| (row[0].to_string(), Value::String(row[1].to_string())))
@@ -300,13 +310,13 @@ impl ApplicationReadiness for PreviewReady {
 }
 
 fn template_reads(
-    repository: &SqliteRepository,
+    fixture: &Fixture,
     original: &ByteBudget,
-) -> TestResult<web::Data<DriverTemplateReads>> {
+) -> TestResult<WebData<DriverTemplateReads>> {
     let readiness =
         Shared::try_new(original, || PreviewReady)?.map(|ready| ready as &dyn ApplicationReadiness);
-    Ok(web::Data::new(DriverTemplateReads {
-        reader: repository.driver_template_reader(),
+    Ok(WebData::new(DriverTemplateReads {
+        reader: fixture.driver_template_reader(),
         readiness,
     }))
 }
@@ -318,40 +328,34 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
     OwnedSystem::new().block_on(async {
         let fixture = Fixture::new().await?;
         fixture.seed(Seed::new(7, "existing device")).await?;
-        sea_orm::sqlx::query(
-            "UPDATE driver SET driver_type='import-fixture', metadata=? WHERE id=1",
-        )
-        .bind(serde_json::to_string(&DriverSchemas::default())?)
-        .execute(fixture.db.get_sqlite_connection_pool())
-        .await?;
-        let (repository, reader_pool) =
-            InstalledSqlite::open_at_with_pool(fixture.installed.path()).await?;
-        let changes_before: i64 = sea_orm::sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(reader_pool.get_sqlite_connection_pool())
+        sqlx::query("UPDATE driver SET driver_type='import-fixture', metadata=? WHERE id=1")
+            .bind(serde_json::to_string(&DriverSchemas::default())?)
+            .execute(fixture.seed_db.get_sqlite_connection_pool())
+            .await?;
+        let mut observer = fixture
+            .seed_db
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await?;
+        let changes_before: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *observer)
             .await?;
         let owner = web_owner()?;
-        let templates = template_reads(&repository, owner.allocation_budget())?;
-        let mut policy = super::resource_tests::policy();
+        let templates = template_reads(&fixture, owner.allocation_budget())?;
+        let mut policy = resource_tests::policy();
         policy.capacity_bytes = 4 * 1024 * 1024;
         policy.max_export_bytes = 1024 * 1024;
         policy.limits.max_file_bytes = 1024 * 1024;
-        let imports =
-            crate::api::boot::import::transport::Service::new(policy, owner.allocation_budget())?;
+        let imports = Service::new(policy, owner.allocation_budget())?;
         let app = http_test::init_service(
             App::new()
-                .app_data(web::Data::new(imports))
+                .app_data(WebData::new(imports))
                 .app_data(templates)
                 .app_data(owner.clone())
-                .wrap(from_fn(crate::ingress::capture_arrival))
-                .service(
-                    web::scope("/api/channel").configure(super::super::channel::configure_routes),
-                )
-                .service(
-                    web::scope("/api/device").configure(super::super::device::configure_routes),
-                )
-                .service(
-                    web::scope("/api/driver").configure(super::super::driver::configure_routes),
-                ),
+                .wrap(from_fn(ingress::capture_arrival))
+                .service(web::scope("/api/channel").configure(channel::configure_routes))
+                .service(web::scope("/api/device").configure(device::configure_routes))
+                .service(web::scope("/api/driver").configure(driver::configure_routes)),
         )
         .await;
 
@@ -369,7 +373,7 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
         ] {
             for locale in ["en-US", "zh-CN"] {
                 for bad in [true, false] {
-                    let request = http_test::TestRequest::post()
+                    let request = TestRequest::post()
                         .uri(preview_uri)
                         .insert_header(("X-Gateway-Contract", SDK_BOOT_CONTRACT))
                         .insert_header((
@@ -396,7 +400,7 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
                     }
                 }
 
-                let request = http_test::TestRequest::get()
+                let request = TestRequest::get()
                     .uri(&format!("/api/driver/template/1/{entity}?locale={locale}"))
                     .insert_header(("X-Gateway-Contract", SDK_BOOT_CONTRACT))
                     .to_request();
@@ -430,7 +434,7 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
                     assert_eq!(cell, &Data::String(column.label));
                 }
                 let meta = reader.worksheet_range("__meta__")?;
-                let fields: serde_json::Map<String, Value> = meta
+                let fields: Map<String, Value> = meta
                     .rows()
                     .skip(1)
                     .map(|row| (row[0].to_string(), Value::String(row[1].to_string())))
@@ -461,7 +465,7 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
         ] {
             let response = http_test::call_service(
                 &app,
-                http_test::TestRequest::post()
+                TestRequest::post()
                     .uri(uri)
                     .insert_header((
                         header::CONTENT_TYPE,
@@ -479,7 +483,7 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
         // A fresh valid request recovers after the malformed and wrong-entity files.
         let response = http_test::call_service(
             &app,
-            http_test::TestRequest::post()
+            TestRequest::post()
                 .uri("/api/device/7/import-point-preview")
                 .insert_header((
                     header::CONTENT_TYPE,
@@ -496,17 +500,17 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
         assert_eq!(response.status(), StatusCode::OK);
         let preview: Value = http_test::read_body_json(response).await;
         assert_eq!(preview["data"]["valid"], 2);
-        let changes_after: i64 = sea_orm::sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(reader_pool.get_sqlite_connection_pool())
+        let changes_after: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *observer)
             .await?;
         assert_eq!(
             changes_after, changes_before,
             "preview/download modified the database"
         );
         drop(app);
-        tokio::time::timeout(std::time::Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         drop(owner);
-        repository.close().await?;
+        drop(observer);
         fixture.close().await?;
         Ok(())
     })
@@ -516,28 +520,20 @@ fn original_preview_and_download_handlers_use_real_isolated_sqlite_and_recover()
 fn original_combined_preview_reports_all_invalid_rows_after_diagnostic_truncation() -> TestResult {
     OwnedSystem::new().block_on(async {
         let fixture = Fixture::new().await?;
-        sea_orm::sqlx::query(
-            "UPDATE driver SET driver_type='import-fixture', metadata=? WHERE id=1",
-        )
-        .bind(serde_json::to_string(&DriverSchemas::default())?)
-        .execute(fixture.db.get_sqlite_connection_pool())
-        .await?;
-        let repository = fixture.installed.open_repository().await?;
+        sqlx::query("UPDATE driver SET driver_type='import-fixture', metadata=? WHERE id=1")
+            .bind(serde_json::to_string(&DriverSchemas::default())?)
+            .execute(fixture.seed_db.get_sqlite_connection_pool())
+            .await?;
         let owner = web_owner()?;
-        let templates = template_reads(&repository, owner.allocation_budget())?;
-        let imports = crate::api::boot::import::transport::Service::new(
-            ng_gateway_domain::settings::TemplateImport::default(),
-            owner.allocation_budget(),
-        )?;
+        let templates = template_reads(&fixture, owner.allocation_budget())?;
+        let imports = Service::new(TemplateImport::default(), owner.allocation_budget())?;
         let app = http_test::init_service(
             App::new()
                 .app_data(templates)
-                .app_data(web::Data::new(imports))
+                .app_data(WebData::new(imports))
                 .app_data(owner.clone())
-                .wrap(from_fn(crate::ingress::capture_arrival))
-                .service(
-                    web::scope("/api/channel").configure(super::super::channel::configure_routes),
-                ),
+                .wrap(from_fn(ingress::capture_arrival))
+                .service(web::scope("/api/channel").configure(channel::configure_routes)),
         )
         .await;
         for bad_rows in [vec![true; 1000], vec![false; 2]] {
@@ -545,7 +541,7 @@ fn original_combined_preview_reports_all_invalid_rows_after_diagnostic_truncatio
             let bytes = workbook(FlattenEntity::DevicePoints, "en-US", &bad_rows)?;
             let response = http_test::call_service(
                 &app,
-                http_test::TestRequest::post()
+                TestRequest::post()
                     .uri("/api/channel/1/import-device-points-preview")
                     .insert_header((
                         header::CONTENT_TYPE,
@@ -566,8 +562,7 @@ fn original_combined_preview_reports_all_invalid_rows_after_diagnostic_truncatio
             assert_eq!(errors.len(), if invalid == 0 { 0 } else { 50 });
         }
         drop(app);
-        tokio::time::timeout(std::time::Duration::from_secs(2), owner.stop()).await??;
-        repository.close().await?;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         fixture.close().await?;
         Ok(())
     })
@@ -670,35 +665,29 @@ fn original_four_preview_routes_and_whole_batch_guard_refuse_invalid_optional_ce
     OwnedSystem::new().block_on(async {
         let fixture = Fixture::new().await?;
         fixture.seed(Seed::new(7, "typed existing device")).await?;
-        sea_orm::sqlx::query(
-            "UPDATE driver SET driver_type='import-fixture', metadata=? WHERE id=1",
-        )
-        .bind(serde_json::to_string(&scalar_schemas())?)
-        .execute(fixture.db.get_sqlite_connection_pool())
-        .await?;
-        let (repository, reader_pool) =
-            InstalledSqlite::open_at_with_pool(fixture.installed.path()).await?;
-        let before: i64 = sea_orm::sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(reader_pool.get_sqlite_connection_pool())
+        sqlx::query("UPDATE driver SET driver_type='import-fixture', metadata=? WHERE id=1")
+            .bind(serde_json::to_string(&scalar_schemas())?)
+            .execute(fixture.seed_db.get_sqlite_connection_pool())
+            .await?;
+        let mut observer = fixture
+            .seed_db
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await?;
+        let before: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *observer)
             .await?;
         let owner = web_owner()?;
-        let templates = template_reads(&repository, owner.allocation_budget())?;
-        let imports = crate::api::boot::import::transport::Service::new(
-            ng_gateway_domain::settings::TemplateImport::default(),
-            owner.allocation_budget(),
-        )?;
+        let templates = template_reads(&fixture, owner.allocation_budget())?;
+        let imports = Service::new(TemplateImport::default(), owner.allocation_budget())?;
         let app = http_test::init_service(
             App::new()
                 .app_data(templates)
-                .app_data(web::Data::new(imports))
+                .app_data(WebData::new(imports))
                 .app_data(owner.clone())
-                .wrap(from_fn(crate::ingress::capture_arrival))
-                .service(
-                    web::scope("/api/channel").configure(super::super::channel::configure_routes),
-                )
-                .service(
-                    web::scope("/api/device").configure(super::super::device::configure_routes),
-                ),
+                .wrap(from_fn(ingress::capture_arrival))
+                .service(web::scope("/api/channel").configure(channel::configure_routes))
+                .service(web::scope("/api/device").configure(device::configure_routes)),
         )
         .await;
         for (entity, uri) in [
@@ -725,7 +714,7 @@ fn original_four_preview_routes_and_whole_batch_guard_refuse_invalid_optional_ce
                     let bytes = scalar_workbook(entity, locale, case)?;
                     let response = http_test::call_service(
                         &app,
-                        http_test::TestRequest::post()
+                        TestRequest::post()
                             .uri(uri)
                             .insert_header((
                                 header::CONTENT_TYPE,
@@ -779,16 +768,16 @@ fn original_four_preview_routes_and_whole_batch_guard_refuse_invalid_optional_ce
                 }
             }
         }
-        let after: i64 = sea_orm::sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(reader_pool.get_sqlite_connection_pool())
+        let after: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut *observer)
             .await?;
         assert_eq!(
             before, after,
             "read-only preview changed the actual database"
         );
         drop(app);
-        tokio::time::timeout(std::time::Duration::from_secs(2), owner.stop()).await??;
-        repository.close().await?;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        drop(observer);
         fixture.close().await?;
         Ok(())
     })
@@ -828,7 +817,7 @@ fn original_point_and_action_model_converters_keep_affine_fields_and_exact_any_v
                 } else {
                     let model = NewAction::from_validated_row(row, &context)?;
                     let parameter = model.inputs.0.first().ok_or("missing parameter")?;
-                    assert_eq!(parameter.data_type, ModelDataType::UInt64);
+                    assert_eq!(parameter.data_type, DataType::UInt64);
                     assert_eq!(
                         parameter.default_value,
                         Some(if index == 0 {
@@ -837,7 +826,7 @@ fn original_point_and_action_model_converters_keep_affine_fields_and_exact_any_v
                             Value::Null
                         })
                     );
-                    assert_eq!(parameter.transform_data_type, Some(ModelDataType::Float64));
+                    assert_eq!(parameter.transform_data_type, Some(DataType::Float64));
                     assert_eq!(parameter.transform_scale, Some(0.01));
                     assert_eq!(parameter.transform_offset, Some(-3.125));
                     assert!(parameter.transform_negate);

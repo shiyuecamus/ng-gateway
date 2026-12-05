@@ -11,6 +11,7 @@ use ng_proto_iec61850::{
         codec::{ObjectName, TypeComponent, TypeSpecification, VariableDefinition},
         model::{Limits, Shape},
     },
+    scl::{Document, Limits as SclLimits},
 };
 use std::{borrow::Cow, error::Error};
 
@@ -286,9 +287,9 @@ fn complete_member_shapes_enforce_cumulative_bytes_and_depth() -> Result<(), Box
 #[test]
 fn complete_member_shapes_reject_declaration_only_as_observed_wire_evidence(
 ) -> Result<(), Box<dyn Error>> {
-    let model = ng_proto_iec61850::scl::Document::parse(
+    let model = Document::parse(
         include_bytes!("fixtures/scl/engineering.scd"),
-        ng_proto_iec61850::scl::Limits::default(),
+        SclLimits::default(),
     )?
     .compile()?;
     let server = &model.servers()[0];

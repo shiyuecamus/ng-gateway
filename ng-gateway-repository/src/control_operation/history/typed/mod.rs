@@ -2,6 +2,7 @@
 //! Content cache storage uses a separately qualified public-layout envelope;
 //! no production code references Serde's version-private types.
 
+use serde_json::{error::Category, Error as JsonError};
 mod content_envelope;
 
 use self::content_envelope::ContentEnvelope;
@@ -12,7 +13,10 @@ use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::Shared,
 };
-use std::{alloc::Layout, fmt};
+use std::{
+    alloc::Layout,
+    fmt::{self, Result as FmtResult, Write},
+};
 
 /// Borrow one native SQL TEXT value while decoding into an explicit receiving domain.
 pub(super) struct HistoryJson<'a> {
@@ -124,11 +128,11 @@ impl<'a> HistoryJson<'a> {
     /// Partial data and parser work have retired; retain only the live native message bound.
     fn native_error(
         &self,
-        error: serde_json::Error,
+        error: JsonError,
         mut working: ByteLease,
         message: ErrorText,
     ) -> ControlError {
-        let retained = if error.classify() == serde_json::error::Category::Data {
+        let retained = if error.classify() == Category::Data {
             let mut length = ErrorLength(0);
             if fmt::write(&mut length, format_args!("{error}")).is_err() {
                 drop(error);
@@ -514,8 +518,8 @@ impl ErrorText {
 
 /// Count actual error Display bytes without creating another diagnostic allocation.
 struct ErrorLength(usize);
-impl fmt::Write for ErrorLength {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
+impl Write for ErrorLength {
+    fn write_str(&mut self, text: &str) -> FmtResult {
         self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
         Ok(())
     }

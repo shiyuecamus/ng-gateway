@@ -1,6 +1,6 @@
 use super::SouthwardTransportMeter;
 use std::{
-    io::{IoSlice, Result as IoResult},
+    io::{IoSlice, Result as StdResult},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -47,7 +47,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for MeteredStream<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
-    ) -> Poll<IoResult<()>> {
+    ) -> Poll<StdResult<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &poll {
@@ -66,7 +66,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Poll<IoResult<usize>> {
+    ) -> Poll<StdResult<usize>> {
         let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &poll {
             let n = *n as u64;
@@ -77,11 +77,11 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         poll
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
@@ -89,7 +89,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
-    ) -> Poll<IoResult<usize>> {
+    ) -> Poll<StdResult<usize>> {
         let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = &poll {
             let n = *n as u64;
@@ -109,7 +109,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug, Default)]
     struct TestMeter {
@@ -131,7 +131,7 @@ mod tests {
     async fn metered_stream_counts_write_and_read() {
         let meter_impl = Arc::new(TestMeter::default());
         let meter: Arc<dyn SouthwardTransportMeter> = meter_impl.clone();
-        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let (a, mut b) = io::duplex(64 * 1024);
 
         let mut metered = MeteredStream::new(a, Arc::clone(&meter));
 

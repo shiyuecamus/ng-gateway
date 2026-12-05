@@ -1,6 +1,6 @@
 //! Check Cargo-resolved runtime dependencies against each package's role.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque},
@@ -220,7 +220,7 @@ pub(super) fn is_pure_layer(package: &str) -> bool {
 }
 
 /// Inspect default and explicit non-benchmark Cargo feature requests on each platform.
-pub(super) fn inspect(root: &Path) -> Result<Report> {
+pub(super) fn inspect(root: &Path) -> AnyhowResult<Report> {
     let host_platform = host_platform(root)?;
     let mut missing_public_layers = Vec::new();
     let mut layers_not_enabled_for_crates_io = Vec::new();
@@ -309,7 +309,7 @@ pub(super) fn inspect(root: &Path) -> Result<Report> {
     })
 }
 
-fn host_platform(root: &Path) -> Result<String> {
+fn host_platform(root: &Path) -> AnyhowResult<String> {
     let output = Command::new("rustc")
         .arg("-vV")
         .current_dir(root)
@@ -331,7 +331,7 @@ impl Graph {
     fn record_vendor_packages(
         &self,
         observed: &mut BTreeMap<PathBuf, (String, String)>,
-    ) -> Result<()> {
+    ) -> AnyhowResult<()> {
         let vendor = self.root.join("third-party");
         for package in self
             .packages
@@ -419,7 +419,7 @@ impl Graph {
         platform: &str,
         feature_selection: &'static str,
         requested: &[String],
-    ) -> Result<PlatformReport> {
+    ) -> AnyhowResult<PlatformReport> {
         let public_layers = self.public_layers();
         let public: Vec<_> = public_layers.keys().copied().collect();
         let mut target_runtime =
@@ -480,7 +480,7 @@ impl Graph {
         features
     }
 
-    fn load(root: &Path, platform: &str, features: &[&str]) -> Result<Self> {
+    fn load(root: &Path, platform: &str, features: &[&str]) -> AnyhowResult<Self> {
         let mut command = Command::new("cargo");
         command.args([
             "metadata",
@@ -583,7 +583,7 @@ impl Graph {
         layers: &[&str],
         closure: Closure,
         forbidden: impl Fn(&Package) -> bool,
-    ) -> Result<Vec<Finding>> {
+    ) -> AnyhowResult<Vec<Finding>> {
         let mut findings = Vec::new();
         for layer in layers {
             let mut roots = self
@@ -678,7 +678,7 @@ impl Report {
         manifest: &Path,
         name: &str,
         crate_root: &Path,
-    ) -> Result<bool> {
+    ) -> AnyhowResult<bool> {
         let externs = self
             .host_normal_externs
             .get(manifest)
@@ -702,7 +702,7 @@ impl Report {
             .map(String::as_str)
     }
 
-    pub(super) fn write_text(&self, output: &mut impl Write) -> Result<()> {
+    pub(super) fn write_text(&self, output: &mut impl Write) -> AnyhowResult<()> {
         for platform in &self.platforms {
             for (scope, findings) in [
                 ("target_runtime", &platform.target_runtime),
@@ -733,12 +733,12 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::{host_platform, Closure, Graph, WEB_INTERNAL_DEPENDENCIES};
-    use anyhow::{ensure, Context, Result};
+    use anyhow::{ensure, Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use std::{fs, path::Path, process::Command};
 
     #[test]
-    fn web_storage_edge() -> Result<()> {
+    fn web_storage_edge() -> AnyhowResult<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().canonicalize()?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -812,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn renamed_transitive_runtime_edge_follows_feature_and_target() -> Result<()> {
+    fn renamed_transitive_runtime_edge_follows_feature_and_target() -> AnyhowResult<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().canonicalize()?;
         let fixture =

@@ -9,6 +9,7 @@
 //! - instrumentation is done at the I/O boundary (AsyncRead/AsyncWrite wrappers)
 //! - metering callbacks are expected to be cheap (atomics / lock-free ring buffer)
 
+use crate::installation::InstallationRoot;
 pub mod ethernet;
 pub mod noop;
 pub mod stream;
@@ -16,8 +17,9 @@ pub mod udp;
 
 use std::{
     fmt::Debug,
-    io::{Error, ErrorKind, Result as IoResult},
+    io::{Error, ErrorKind as StdErrorKind, Result as StdResult},
     net::SocketAddr,
+    path::Path,
     sync::Arc,
 };
 use stream::MeteredStream;
@@ -62,7 +64,7 @@ pub trait SouthwardTransportMeter: Send + Sync + Debug {
 pub async fn connect_tcp_metered(
     addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
-) -> IoResult<MeteredStream<TcpStream>> {
+) -> StdResult<MeteredStream<TcpStream>> {
     let stream = TcpStream::connect(addr).await?;
     Ok(MeteredStream::new(stream, meter))
 }
@@ -72,11 +74,11 @@ pub async fn connect_tcp_metered_with_timeout(
     addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
     connect_timeout_ms: u64,
-) -> IoResult<MeteredStream<TcpStream>> {
+) -> StdResult<MeteredStream<TcpStream>> {
     let d = TokioDuration::from_millis(connect_timeout_ms.max(1));
     match timeout(d, connect_tcp_metered(addr, meter)).await {
         Ok(r) => r,
-        Err(_elapsed) => Err(Error::new(ErrorKind::TimedOut, "tcp connect timeout")),
+        Err(_elapsed) => Err(Error::new(StdErrorKind::TimedOut, "tcp connect timeout")),
     }
 }
 
@@ -87,7 +89,7 @@ pub async fn connect_tcp_metered_with_timeout(
 pub async fn bind_udp_metered(
     bind_addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
-) -> IoResult<MeteredUdpSocket> {
+) -> StdResult<MeteredUdpSocket> {
     let sock = UdpSocket::bind(bind_addr).await?;
     Ok(MeteredUdpSocket::new(sock, meter))
 }
@@ -97,11 +99,11 @@ pub async fn bind_udp_metered_with_timeout(
     bind_addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
     bind_timeout_ms: u64,
-) -> IoResult<MeteredUdpSocket> {
+) -> StdResult<MeteredUdpSocket> {
     let d = TokioDuration::from_millis(bind_timeout_ms.max(1));
     match timeout(d, bind_udp_metered(bind_addr, meter)).await {
         Ok(r) => r,
-        Err(_elapsed) => Err(Error::new(ErrorKind::TimedOut, "udp bind timeout")),
+        Err(_elapsed) => Err(Error::new(StdErrorKind::TimedOut, "udp bind timeout")),
     }
 }
 
@@ -125,9 +127,30 @@ pub struct SerialConnectConfig {
 /// - This helper keeps serial metering setup consistent across drivers.
 pub fn connect_serial_metered(
     cfg: SerialConnectConfig,
+    root: &InstallationRoot,
     meter: Arc<dyn SouthwardTransportMeter>,
-) -> IoResult<MeteredStream<SerialStream>> {
-    let stream = tokio_serial::new(cfg.port, cfg.baud_rate)
+) -> StdResult<MeteredStream<SerialStream>> {
+    #[cfg(unix)]
+    let port = if Path::new(&cfg.port).is_relative() {
+        root.resolve(&cfg.port)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                Error::new(
+                    StdErrorKind::InvalidInput,
+                    "serial backend requires a UTF-8 device name",
+                )
+            })?
+    } else {
+        cfg.port
+    };
+    // Non-Unix serial backends take device names such as COM1 directly.
+    #[cfg(not(unix))]
+    let port = {
+        let _ = root;
+        cfg.port
+    };
+    let stream = tokio_serial::new(port, cfg.baud_rate)
         .data_bits(cfg.data_bits)
         .stop_bits(cfg.stop_bits)
         .parity(cfg.parity)

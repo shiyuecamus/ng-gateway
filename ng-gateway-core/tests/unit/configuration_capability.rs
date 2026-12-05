@@ -1,17 +1,79 @@
 //! Actual persistent authentication and installed runtime exercise observation fences.
 use super::*;
-use crate::{capability::CapabilityOwner, lifecycle::StartPolicy};
-use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, AuthenticationAuthority, IdentityMutation},
-    domain::{
-        app::AppActivation, capability::CapabilityTarget, configuration::ConfigurationRevision,
+#[cfg(target_os = "macos")]
+use crate::{allocation_observation::Attribution, capability::cold_allocation_tests};
+use crate::{
+    auth::tests::Fixture as TestsFixture,
+    capability::{native_response::retained_authority_bytes, CapabilityOwner},
+    lifecycle::StartPolicy,
+    northward::{
+        bus::{NorthwardEventEnvelope, NorthwardEventsBus},
+        loader::{NorthwardRegistration, NorthwardRegistry},
+        manager::NGNorthwardManager,
     },
-    ports::capability::{Capabilities, Observation},
-    settings::CapabilitySettings,
 };
-use ng_gateway_models::artifact_platform::BinaryOsType;
-use ng_gateway_runtime::admission::blocking::BlockingWork;
-use ng_gateway_sdk::capability::Definition;
+use ::bytes::Bytes;
+use ::dashmap::DashMap;
+use ::tokio_util::sync::CancellationToken as SyncCancellationToken;
+use ng_gateway_common::metrics::{
+    channel::{self, InstrumentedReceiver},
+    NGMetricsHub,
+};
+use ng_gateway_domain::{
+    authentication::{
+        AuthenticatedPrincipal, AuthenticationAuthority, IdentityMutation, Permission,
+        RolePermission,
+    },
+    domain::{
+        app::AppActivation, auth::LoginAttempt, capability::CapabilityTarget,
+        configuration::ConfigurationRevision, native_artifact::NorthwardProbeInfo, role::NewRole,
+        user::NewUser,
+    },
+    enums::{common::Status, role::RoleType},
+    error::NGError as ErrorNGError,
+    ports::capability::{Capabilities, CapabilityInvocation, Observation, ObservationResponse},
+    settings::{CapabilitySettings, ExtensionStoreSettings, Northward},
+};
+use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
+use ng_gateway_runtime::{
+    admission::{blocking::BlockingWork, ByteBudget},
+    allocation::Shared as AllocationShared,
+};
+use ng_gateway_sdk::{
+    allocation::{PreparedShared, Shared},
+    capability::{Context, Definition, Reply, ResourcePermission},
+    delivery::{DeliveryRequest, DeliveryTicket},
+    error::{NorthwardError, NorthwardResult},
+    northward::{
+        model::QueuePolicy, opcua_server, NorthwardInitContext, Plugin, PluginConfig, PluginFactory,
+    },
+    retry::RetryPolicy,
+    sdk,
+    supervision::observer::{NorthwardObserverLabels, Observer},
+};
+#[cfg(target_os = "macos")]
+use sea_orm::{
+    sqlx::{self, sqlite::SqliteArguments, Executor, Row},
+    ConnectionTrait, DatabaseBackend as SeaOrmDatabaseBackend, Statement as SeaOrmStatement,
+};
+use serde_json::Value;
+#[cfg(target_os = "macos")]
+use std::{alloc::Layout, env};
+use std::{
+    error::Error as StdError,
+    io::ErrorKind as StdErrorKind,
+    sync::{atomic::AtomicUsize, mpsc},
+    time::{Duration as TimeDuration, Instant as StdTimeInstant},
+};
+use tokio::{
+    runtime::{Builder, Handle},
+    sync::{
+        oneshot,
+        watch::{self, Receiver, Sender},
+    },
+    task,
+    time::{self, Instant as TimeInstant},
+};
 
 pub(super) const ID: &str = "ng:southward:fixture:observe";
 pub(super) const DEFINITIONS: &[Definition] = &[Definition {
@@ -32,38 +94,37 @@ pub(super) const DEFINITIONS: &[Definition] = &[Definition {
 }];
 struct Harness {
     topology: Fixture,
-    authentication: crate::auth::tests::Fixture,
+    authentication: TestsFixture,
     principal: AuthenticatedPrincipal,
     owner: Arc<CapabilityOwner>,
-    northward: Arc<crate::northward::manager::NGNorthwardManager>,
-    plugins: crate::northward::loader::NorthwardRegistry,
+    authority_bytes: usize,
+    northward: Arc<NGNorthwardManager>,
+    plugins: NorthwardRegistry,
 }
 
 /// The original Core owner and actual SDK driver callback run without touching their locks first.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn actual_owner_first_admission_and_sdk_response_cold64_trace(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let budget = fixture.owner.observed_allocation_budget().clone();
-    let fail = std::env::var("NG_COLD64_NULL_ORDINAL")
+    let fail = env::var("NG_COLD64_NULL_ORDINAL")
         .ok()
         .map(|value| value.parse::<usize>())
         .transpose()?
         .unwrap_or(0);
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, fail);
-    let invocation =
-        crate::capability::cold_allocation_tests::in_phase("Host.admission", fixture.invocation())
-            .await;
-    let admission = crate::capability::cold_allocation_tests::end_host(window, "admission");
+    let window = cold_allocation_tests::begin_host(&budget, fail);
+    let invocation = Attribution::during("Host.admission", fixture.invocation()).await;
+    let admission = cold_allocation_tests::end_host(window, "admission");
     let invocation = invocation?;
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, fail);
-    let response = crate::capability::cold_allocation_tests::in_phase(
+    let window = cold_allocation_tests::begin_host(&budget, fail);
+    let response = Attribution::during(
         "Host.execution",
-        invocation.execute(bytes::Bytes::from_static(b"null")),
+        invocation.execute(Bytes::from_static(b"null")),
     )
     .await;
-    let execution = crate::capability::cold_allocation_tests::end_host(window, "execution");
+    let execution = cold_allocation_tests::end_host(window, "execution");
     let response = response?;
     eprintln!("ACTUAL_HOST_FIRST_CAPABILITY_COLD64 admission={admission} execution={execution}");
     drop(response);
@@ -75,23 +136,23 @@ async fn actual_owner_first_admission_and_sdk_response_cold64_trace(
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn actual_policy_query_returns_revision_and_reports_allocation_phases(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let budget = fixture.owner.observed_allocation_budget().clone();
-    let statement = sea_orm::Statement::from_string(
-        sea_orm::DatabaseBackend::Sqlite,
+    let statement = SeaOrmStatement::from_string(
+        SeaOrmDatabaseBackend::Sqlite,
         "SELECT revision FROM auth_policy_state WHERE id=1",
     );
-    let window = crate::capability::cold_allocation_tests::begin_query_factory(&budget);
+    let window = cold_allocation_tests::begin_query_factory(&budget);
     let query = {
-        let _phase = crate::capability::cold_allocation_tests::phase("DB.query-one.factory");
-        sea_orm::ConnectionTrait::query_one_raw(&fixture.authentication.db, statement)
+        let _phase = Attribution::enter("DB.query-one.factory");
+        ConnectionTrait::query_one_raw(&fixture.authentication.reader, statement)
     };
-    let layout = std::alloc::Layout::for_value(&query);
-    let allocations = crate::capability::cold_allocation_tests::end_query_factory(window, layout);
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
-    let row = crate::capability::cold_allocation_tests::in_phase("DB.query-one.poll", query).await;
-    let polled = crate::capability::cold_allocation_tests::end_host(window, "query-poll");
+    let layout = Layout::for_value(&query);
+    let allocations = cold_allocation_tests::end_query_factory(window, layout);
+    let window = cold_allocation_tests::begin_host(&budget, 0);
+    let row = Attribution::during("DB.query-one.poll", query).await;
+    let polled = cold_allocation_tests::end_host(window, "query-poll");
     let row = row?.ok_or("actual policy revision row absent")?;
     let revision: i64 = row.try_get("", "revision")?;
     assert!(revision >= 0);
@@ -106,90 +167,78 @@ async fn actual_policy_query_returns_revision_and_reports_allocation_phases(
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connection_return(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let budget = fixture.owner.observed_allocation_budget().clone();
-    let pool = fixture.authentication.db.get_sqlite_connection_pool();
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let pool = fixture.authentication.reader.get_sqlite_connection_pool();
+    let window = cold_allocation_tests::begin_host(&budget, 0);
     let acquiring = {
-        let _phase = crate::capability::cold_allocation_tests::phase("SQLx.acquire.factory");
+        let _phase = Attribution::enter("SQLx.acquire.factory");
         pool.acquire()
     };
-    let acquire_factory =
-        crate::capability::cold_allocation_tests::end_host(window, "acquire-factory");
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
-    let connection =
-        crate::capability::cold_allocation_tests::in_phase("SQLx.acquire.poll", acquiring).await;
-    let acquire_poll = crate::capability::cold_allocation_tests::end_host(window, "acquire-poll");
+    let acquire_factory = cold_allocation_tests::end_host(window, "acquire-factory");
+    let window = cold_allocation_tests::begin_host(&budget, 0);
+    let connection = Attribution::during("SQLx.acquire.poll", acquiring).await;
+    let acquire_poll = cold_allocation_tests::end_host(window, "acquire-poll");
     let mut connection = connection?;
 
     // Empty native arguments have the same prepared-statement semantics as the
     // actual policy query after SeaORM's argument adapter has converted them.
-    let query = sea_orm::sqlx::query_with(
-        sea_orm::sqlx::AssertSqlSafe(
-            "SELECT revision FROM auth_policy_state WHERE id=1".to_owned(),
-        ),
-        sea_orm::sqlx::sqlite::SqliteArguments::default(),
+    let query = sqlx::query_with(
+        sqlx::AssertSqlSafe("SELECT revision FROM auth_policy_state WHERE id=1".to_owned()),
+        SqliteArguments::default(),
     );
-    let window = crate::capability::cold_allocation_tests::begin_query_factory(&budget);
+    let window = cold_allocation_tests::begin_query_factory(&budget);
     let fetch = {
-        let _phase = crate::capability::cold_allocation_tests::phase("SQLx.fetch-one.factory");
-        sea_orm::sqlx::Executor::fetch_one(&mut *connection, query)
+        let _phase = Attribution::enter("SQLx.fetch-one.factory");
+        Executor::fetch_one(&mut *connection, query)
     };
-    let layout = std::alloc::Layout::for_value(&fetch);
-    let fetch_match = crate::capability::cold_allocation_tests::end_query_factory(window, layout);
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
-    let row =
-        crate::capability::cold_allocation_tests::in_phase("SQLx.fetch-one.poll", fetch).await;
-    let fetch_poll = crate::capability::cold_allocation_tests::end_host(window, "fetch-one-poll");
+    let layout = Layout::for_value(&fetch);
+    let fetch_match = cold_allocation_tests::end_query_factory(window, layout);
+    let window = cold_allocation_tests::begin_host(&budget, 0);
+    let row = Attribution::during("SQLx.fetch-one.poll", fetch).await;
+    let fetch_poll = cold_allocation_tests::end_host(window, "fetch-one-poll");
     let row = row?;
-    let first_revision: i64 = sea_orm::sqlx::Row::try_get(&row, "revision")?;
+    let first_revision: i64 = Row::try_get(&row, "revision")?;
     assert!(first_revision >= 0);
     drop(row);
 
-    let query = sea_orm::sqlx::query_with(
-        sea_orm::sqlx::AssertSqlSafe(
-            "SELECT revision FROM auth_policy_state WHERE id=1".to_owned(),
-        ),
-        sea_orm::sqlx::sqlite::SqliteArguments::default(),
+    let query = sqlx::query_with(
+        sqlx::AssertSqlSafe("SELECT revision FROM auth_policy_state WHERE id=1".to_owned()),
+        SqliteArguments::default(),
     );
-    let window = crate::capability::cold_allocation_tests::begin_query_factory(&budget);
+    let window = cold_allocation_tests::begin_query_factory(&budget);
     let fetch = {
-        let _phase = crate::capability::cold_allocation_tests::phase("SQLx.fetch-optional.factory");
-        sea_orm::sqlx::Executor::fetch_optional(&mut *connection, query)
+        let _phase = Attribution::enter("SQLx.fetch-optional.factory");
+        Executor::fetch_optional(&mut *connection, query)
     };
-    let layout = std::alloc::Layout::for_value(&fetch);
-    let optional_match =
-        crate::capability::cold_allocation_tests::end_query_factory(window, layout);
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
-    let row =
-        crate::capability::cold_allocation_tests::in_phase("SQLx.fetch-optional.poll", fetch).await;
-    let optional_poll =
-        crate::capability::cold_allocation_tests::end_host(window, "fetch-optional-poll");
+    let layout = Layout::for_value(&fetch);
+    let optional_match = cold_allocation_tests::end_query_factory(window, layout);
+    let window = cold_allocation_tests::begin_host(&budget, 0);
+    let row = Attribution::during("SQLx.fetch-optional.poll", fetch).await;
+    let optional_poll = cold_allocation_tests::end_host(window, "fetch-optional-poll");
     let row = row?.ok_or("actual SQLite policy revision row absent")?;
-    let optional_revision: i64 = sea_orm::sqlx::Row::try_get(&row, "revision")?;
+    let optional_revision: i64 = Row::try_get(&row, "revision")?;
     assert_eq!(optional_revision, first_revision);
     drop(row);
 
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let window = cold_allocation_tests::begin_host(&budget, 0);
     let returning = {
-        let _phase = crate::capability::cold_allocation_tests::phase("SQLx.return.factory");
+        let _phase = Attribution::enter("SQLx.return.factory");
         connection.return_to_pool()
     };
-    let return_factory =
-        crate::capability::cold_allocation_tests::end_host(window, "return-factory");
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
-    crate::capability::cold_allocation_tests::in_phase("SQLx.return.poll", returning).await;
-    let return_poll = crate::capability::cold_allocation_tests::end_host(window, "return-poll");
+    let return_factory = cold_allocation_tests::end_host(window, "return-factory");
+    let window = cold_allocation_tests::begin_host(&budget, 0);
+    Attribution::during("SQLx.return.poll", returning).await;
+    let return_poll = cold_allocation_tests::end_host(window, "return-poll");
     drop(connection);
     let connection = pool.acquire().await?;
-    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let window = cold_allocation_tests::begin_host(&budget, 0);
     {
-        let _phase = crate::capability::cold_allocation_tests::phase("SQLx.connection.drop");
+        let _phase = Attribution::enter("SQLx.connection.drop");
         drop(connection);
     }
-    let connection_drop =
-        crate::capability::cold_allocation_tests::end_host(window, "connection-drop");
+    let connection_drop = cold_allocation_tests::end_host(window, "connection-drop");
 
     fixture.close().await?;
     eprintln!("ACTUAL_SQLITE_PUBLIC_PHASES acquire_factory64={acquire_factory} acquire_poll64={acquire_poll} fetch_one_factory={fetch_match} fetch_one_poll64={fetch_poll} fetch_optional_factory={optional_match} fetch_optional_poll64={optional_poll} return_factory64={return_factory} return_poll64={return_poll} connection_drop64={connection_drop} diagnostic_only=true");
@@ -198,34 +247,30 @@ async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connectio
 
 /// Native publication eligibility follows the actual callback after its supervisor is cancelled.
 #[test]
-fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn std::error::Error>> {
-    let host = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let native = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn StdError>> {
+    let host = Builder::new_current_thread().enable_all().build()?;
+    let native = Builder::new_current_thread().enable_all().build()?;
     let fixture = host.block_on(Harness::on(native.handle().clone()))?;
     let publication = host.block_on(fixture.owner.admit_certificate_preview(Observation {
         principal: fixture.principal.clone(),
         received_at: Instant::now(),
     }))?;
     let budget = publication.host_budget().clone();
-    let (entered, entering) = tokio::sync::oneshot::channel();
-    let (release, releasing) = std::sync::mpsc::sync_channel(0);
+    let (entered, entering) = oneshot::channel();
+    let (release, releasing) = mpsc::sync_channel(0);
     let (work, result) = BlockingWork::new(&budget, move || {
         move || {
             entered
                 .send(())
-                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+                .map_err(|_| StdErrorKind::ConnectionAborted)?;
             releasing
                 .recv()
-                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+                .map_err(|_| StdErrorKind::ConnectionAborted)?;
             Ok(())
         }
     })?;
     host.block_on(Arc::clone(&publication).spawn_blocking(work)?)?;
-    native.block_on(async { tokio::time::timeout(Duration::from_secs(2), entering).await })??;
+    native.block_on(async { time::timeout(Duration::from_secs(2), entering).await })??;
     native.shutdown_background();
 
     let (overlap, overlap_result) = BlockingWork::new(&budget, || || Ok(()))?;
@@ -234,12 +279,12 @@ fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn std::error:
     drop(registration);
     drop(overlap_result);
     let completion_failed = host
-        .block_on(async { tokio::time::timeout(Duration::from_secs(2), result).await })?
+        .block_on(async { time::timeout(Duration::from_secs(2), result).await })?
         .is_err();
     release.send(())?;
 
     host.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        time::timeout(Duration::from_secs(2), async {
             loop {
                 let (next, result) = BlockingWork::new(&budget, || || Ok(()))?;
                 match Arc::clone(&publication).spawn_blocking(next) {
@@ -250,14 +295,14 @@ fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn std::error:
                     }
                     Err(NGError::ResourceExhausted(_)) => {
                         drop(result);
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        time::sleep(Duration::from_millis(1)).await;
                     }
                     Err(error) => return Err(error),
                 }
             }
         })
         .await??;
-        Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<(), Box<dyn StdError>>(())
     })?;
     drop(publication);
     let shutdown_failed = host.block_on(fixture.owner.shutdown()).is_err();
@@ -268,10 +313,10 @@ fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn std::error:
             .topology
             .coordinator
             .runtime
-            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
             .await?;
         fixture.authentication.service.stop().await?;
-        Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<(), Box<dyn StdError>>(())
     })?;
     assert!(
         refused_while_running,
@@ -291,7 +336,7 @@ fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn std::error:
 /// A departed native waiter cannot detach accepted work from actual host shutdown.
 #[tokio::test]
 async fn native_work_keeps_original_admission_and_host_shutdown_joins_after_waiter_leaves(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let publication = fixture
         .owner
@@ -301,21 +346,21 @@ async fn native_work_keeps_original_admission_and_host_shutdown_joins_after_wait
         })
         .await?;
     let budget = publication.host_budget().clone();
-    let (started, starting) = tokio::sync::oneshot::channel();
-    let (release, released) = std::sync::mpsc::sync_channel(0);
+    let (started, starting) = oneshot::channel();
+    let (release, released) = mpsc::sync_channel(0);
     let (work, result) = BlockingWork::new(&budget, move || {
         move || {
             started
                 .send(())
-                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+                .map_err(|_| StdErrorKind::ConnectionAborted)?;
             released
                 .recv()
-                .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+                .map_err(|_| StdErrorKind::ConnectionAborted)?;
             Ok(())
         }
     })?;
     Arc::clone(&publication).spawn_blocking(work)?.await?;
-    tokio::time::timeout(Duration::from_secs(1), starting).await??;
+    time::timeout(Duration::from_secs(1), starting).await??;
     let (overlap, rejected) = BlockingWork::new(&budget, || || Ok(()))?;
     assert!(matches!(
         Arc::clone(&publication).spawn_blocking(overlap),
@@ -325,45 +370,30 @@ async fn native_work_keeps_original_admission_and_host_shutdown_joins_after_wait
     publication.context().cancellation().cancel();
     drop(result);
     drop(publication);
-    assert!(
-        budget.used_bytes()
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
     assert!(matches!(
         fixture.invocation().await,
         Err(NGError::ResourceExhausted(_))
     ));
     let mut stopped = Box::pin(fixture.owner.shutdown());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), stopped.as_mut())
-            .await
-            .is_err()
-    );
-    assert!(
-        budget.used_bytes()
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(time::timeout(Duration::from_millis(20), stopped.as_mut())
+        .await
+        .is_err());
+    assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
     release.send(())?;
-    tokio::time::timeout(Duration::from_secs(1), stopped.as_mut()).await??;
+    time::timeout(Duration::from_secs(1), stopped.as_mut()).await??;
     drop(stopped);
     fixture.close().await?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     Ok(())
 }
 
 /// Completed native task output is reaped before count admission, without a second quota pool.
 #[tokio::test]
 async fn completed_native_work_is_reaped_before_the_next_original_count_admission(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let (_, registry_baseline) = fixture.owner.admission_state();
     let publication = fixture
@@ -376,28 +406,22 @@ async fn completed_native_work_is_reaped_before_the_next_original_count_admissio
     let budget = publication.host_budget().clone();
     let (work, result) = BlockingWork::new(&budget, || || Ok(41_u64))?;
     Arc::clone(&publication).spawn_blocking(work)?.await?;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), result).await??,
-        41
-    );
+    assert_eq!(time::timeout(Duration::from_secs(1), result).await??, 41);
     // Each observed result must make the same original native execution stage eligible again.
     for value in 0..64_u64 {
         let (work, result) = BlockingWork::new(&budget, move || move || Ok(value))?;
         Arc::clone(&publication).spawn_blocking(work)?.await?;
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), result).await??,
-            value
-        );
+        assert_eq!(time::timeout(Duration::from_secs(1), result).await??, value);
     }
     drop(publication);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    time::timeout(Duration::from_secs(1), async {
         loop {
             match fixture.invocation().await {
                 Ok(invocation) => {
                     drop(invocation);
                     break Ok::<(), NGError>(());
                 }
-                Err(NGError::ResourceExhausted(_)) => tokio::task::yield_now().await,
+                Err(NGError::ResourceExhausted(_)) => task::yield_now().await,
                 Err(error) => break Err(error),
             }
         }
@@ -405,23 +429,16 @@ async fn completed_native_work_is_reaped_before_the_next_original_count_admissio
     .await??;
     assert_eq!(budget.used_bytes(), registry_baseline);
     fixture.close().await?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     Ok(())
 }
 
 /// Foreign domains and dropped registration futures cannot consume or strand native eligibility.
 #[tokio::test]
 async fn native_registration_refuses_foreign_credit_and_recovers_after_unpolled_submission(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let publication = fixture
         .owner
@@ -431,8 +448,7 @@ async fn native_registration_refuses_foreign_credit_and_recovers_after_unpolled_
         })
         .await?;
     let budget = publication.host_budget().clone();
-    let foreign = ng_gateway_runtime::admission::ByteBudget::try_new(budget.limit())
-        .expect("test budget admission");
+    let foreign = ByteBudget::try_new(budget.limit()).expect("test budget admission");
     let (work, refused) = BlockingWork::new(&foreign, || || Ok(()))?;
     assert!(matches!(
         Arc::clone(&publication).spawn_blocking(work),
@@ -441,7 +457,7 @@ async fn native_registration_refuses_foreign_credit_and_recovers_after_unpolled_
     assert!(refused.await.is_err());
     assert_eq!(
         foreign.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::control_bytes().expect("root layout")
     );
     let (work, abandoned) = BlockingWork::new(&budget, || || Ok(()))?;
     drop(Arc::clone(&publication).spawn_blocking(work)?);
@@ -467,29 +483,19 @@ async fn native_registration_refuses_foreign_credit_and_recovers_after_unpolled_
     assert!(!ran.load(Ordering::Acquire));
     let (work, result) = BlockingWork::new(&budget, || || Ok(9_u64))?;
     Arc::clone(&publication).spawn_blocking(work)?.await?;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), result).await??,
-        9
-    );
+    assert_eq!(time::timeout(Duration::from_secs(1), result).await??, 9);
     drop(publication);
     fixture.close().await?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     Ok(())
 }
 
 /// Completed registry metadata must not retain an idle operation grant after its final consumer.
 #[tokio::test]
 async fn native_completed_work_does_not_retain_original_grant_while_host_is_idle(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let (available, registry_baseline) = fixture.owner.admission_state();
     let publication = fixture
@@ -502,14 +508,11 @@ async fn native_completed_work_does_not_retain_original_grant_while_host_is_idle
     let budget = publication.host_budget().clone();
     let (work, result) = BlockingWork::new(&budget, || || Ok(43_u64))?;
     Arc::clone(&publication).spawn_blocking(work)?.await?;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), result).await??,
-        43
-    );
+    assert_eq!(time::timeout(Duration::from_secs(1), result).await??, 43);
     drop(publication);
-    let idle = tokio::time::timeout(Duration::from_secs(1), async {
+    let idle = time::timeout(Duration::from_secs(1), async {
         while fixture.owner.admission_state().0 != available {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await;
@@ -517,16 +520,9 @@ async fn native_completed_work_does_not_retain_original_grant_while_host_is_idle
     assert!(retained >= registry_baseline);
     // Always close the real host before reporting a controlled regression failure.
     fixture.close().await?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     assert!(
         idle.is_ok(),
         "native idle operation grant was not returned; {retained} bytes before cleanup; cleanup restored {}",
@@ -540,22 +536,20 @@ async fn native_completed_work_does_not_retain_original_grant_while_host_is_idle
 #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
 #[test]
 fn native_thread_creation_refusal_retires_inputs_and_reuses_original_admission(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     /// Observe the actual captured input destructor before the result is delivered.
-    struct Input(Arc<std::sync::atomic::AtomicUsize>);
+    struct Input(Arc<AtomicUsize>);
     impl Drop for Input {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    let host = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let host = Builder::new_current_thread().enable_all().build()?;
     // One owned pool requests a page-aligned stack beyond this host's virtual
     // address space. No process limit, system configuration or live pool changes.
     let invalid_stack = (usize::MAX / 2) & !((1usize << 20) - 1);
-    let native = tokio::runtime::Builder::new_current_thread()
+    let native = Builder::new_current_thread()
         .thread_stack_size(invalid_stack)
         .build()?;
     let fixture = host.block_on(Harness::on(native.handle().clone()))?;
@@ -565,7 +559,7 @@ fn native_thread_creation_refusal_retires_inputs_and_reuses_original_admission(
         received_at: Instant::now(),
     }))?;
     let budget = publication.host_budget().clone();
-    let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let destroyed = Arc::new(AtomicUsize::new(0));
     let executed = Arc::new(AtomicBool::new(false));
     for expected in 1..=2 {
         let input = Input(Arc::clone(&destroyed));
@@ -581,7 +575,7 @@ fn native_thread_creation_refusal_retires_inputs_and_reuses_original_admission(
         // rejected worker returned its actual intrinsic native execution stage.
         host.block_on(Arc::clone(&publication).spawn_blocking(work)?)?;
         let result = native.block_on(result);
-        assert!(matches!(result, Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(matches!(result, Err(ref error) if error.kind() == StdErrorKind::WouldBlock));
         assert_eq!(destroyed.load(Ordering::Acquire), expected);
         assert!(!executed.load(Ordering::Acquire));
     }
@@ -589,36 +583,29 @@ fn native_thread_creation_refusal_retires_inputs_and_reuses_original_admission(
     drop(host.block_on(fixture.invocation())?);
     assert_eq!(budget.used_bytes(), registry_baseline);
     host.block_on(fixture.close())?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     drop(native);
     drop(host);
     Ok(())
 }
 impl Harness {
     /// Use the current host runtime for ordinary capability tests.
-    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        Self::on(tokio::runtime::Handle::current()).await
+    async fn new() -> Result<Self, Box<dyn StdError>> {
+        Self::on(Handle::current()).await
     }
 
     /// Bind only the capability task owner to the supplied real runtime.
-    async fn on(runtime: tokio::runtime::Handle) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn on(runtime: Handle) -> Result<Self, Box<dyn StdError>> {
         let topology = Fixture::new(Southward::default()).await?;
         topology.coordinator.reactivate(1, 1).await?;
-        let authentication = crate::auth::tests::Fixture::new().await?;
+        let authentication = TestsFixture::new().await?;
         let principal = authentication.ready().await?;
-        let plugins = Arc::new(dashmap::DashMap::new());
-        let northward = crate::northward::manager::NGNorthwardManager::new(
+        let plugins = Arc::new(DashMap::new());
+        let northward = NGNorthwardManager::new(
             Arc::clone(&plugins),
-            Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?),
+            Arc::new(NGMetricsHub::new()?),
             Arc::clone(&topology.coordinator.runtime),
             topology
                 .installed
@@ -626,8 +613,8 @@ impl Harness {
                 .ok_or("missing original topology installation")?
                 .1
                 .app_extensions(),
-            tokio::runtime::Handle::current(),
-            ng_gateway_domain::settings::ExtensionStoreSettings::default(),
+            Handle::current(),
+            ExtensionStoreSettings::default(),
         )?;
         let owner = CapabilityOwner::new(
             runtime,
@@ -638,20 +625,20 @@ impl Harness {
                 max_pending: 1,
                 max_pending_bytes: 16 * 1024 * 1024,
             },
-            std::time::Duration::from_secs(15),
+            TimeDuration::from_secs(15),
         )?;
+        let authority_bytes = retained_authority_bytes(&owner).await?;
         Ok(Self {
             topology,
             authentication,
             principal,
             owner,
+            authority_bytes,
             northward,
             plugins,
         })
     }
-    async fn invocation(
-        &self,
-    ) -> NGResult<Box<dyn ng_gateway_domain::ports::capability::CapabilityInvocation>> {
+    async fn invocation(&self) -> NGResult<Box<dyn CapabilityInvocation>> {
         self.owner
             .admit(
                 CapabilityTarget::Channel(1),
@@ -659,7 +646,7 @@ impl Harness {
                 "1".parse::<ConfigurationRevision>()?,
                 Observation {
                     principal: self.principal.clone(),
-                    received_at: std::time::Instant::now(),
+                    received_at: StdTimeInstant::now(),
                 },
             )
             .await
@@ -671,7 +658,7 @@ impl Harness {
         self.topology
             .coordinator
             .runtime
-            .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
             .await?;
         self.authentication.service.stop().await?;
         Ok(())
@@ -679,7 +666,7 @@ impl Harness {
 }
 #[tokio::test]
 async fn registry_revision_and_response_lifetime_use_actual_host_admission(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let inventory = fixture
         .owner
@@ -687,11 +674,11 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
             CapabilityTarget::Channel(1),
             Observation {
                 principal: fixture.principal.clone(),
-                received_at: std::time::Instant::now(),
+                received_at: StdTimeInstant::now(),
             },
         )
         .await?;
-    let value: serde_json::Value = serde_json::from_slice(inventory.as_ref())?;
+    let value: Value = serde_json::from_slice(inventory.as_ref())?;
     assert_eq!(value["configurationRevision"], "1");
     assert_eq!(value["definitions"][0]["id"], ID);
     assert!(matches!(
@@ -708,7 +695,7 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
                 "1".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
-                    received_at: std::time::Instant::now()
+                    received_at: StdTimeInstant::now()
                 }
             )
             .await,
@@ -723,7 +710,7 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
                 "2".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
-                    received_at: std::time::Instant::now()
+                    received_at: StdTimeInstant::now()
                 }
             )
             .await,
@@ -740,9 +727,9 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
     let response = fixture
         .invocation()
         .await?
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await?;
-    let payload = bytes::Bytes::from(response);
+    let payload = Bytes::from(response);
     let clone = payload.clone();
     drop(payload);
     assert!(matches!(
@@ -756,7 +743,7 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
 }
 #[tokio::test]
 async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let invocation = fixture.invocation().await?;
     fixture
@@ -765,7 +752,7 @@ async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
         .apply_fixture(update_channel(1, "replaced", serde_json::json!({})))
         .await?;
     assert!(matches!(
-        invocation.execute(bytes::Bytes::from_static(b"null")).await,
+        invocation.execute(Bytes::from_static(b"null")).await,
         Err(NGError::ConfigurationConflict(_))
     ));
     fixture
@@ -787,7 +774,7 @@ async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
                 "3".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
-                    received_at: std::time::Instant::now()
+                    received_at: StdTimeInstant::now()
                 }
             )
             .await,
@@ -806,7 +793,7 @@ async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
 }
 #[tokio::test]
 async fn session_logout_cancels_an_observation_and_shutdown_joins_its_worker(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     fixture
         .topology
@@ -814,8 +801,8 @@ async fn session_logout_cancels_an_observation_and_shutdown_joins_its_worker(
         .capability_pause
         .store(true, Ordering::Release);
     let invocation = fixture.invocation().await?;
-    let response = tokio::spawn(invocation.execute(bytes::Bytes::from_static(b"null")));
-    tokio::time::timeout(
+    let response = tokio::spawn(invocation.execute(Bytes::from_static(b"null")));
+    time::timeout(
         Duration::from_secs(1),
         fixture.topology.controls.capability_entered.notified(),
     )
@@ -826,19 +813,19 @@ async fn session_logout_cancels_an_observation_and_shutdown_joins_its_worker(
         .logout(&fixture.principal)
         .await?;
     assert!(matches!(response.await?, Err(NGError::Authentication(_))));
-    tokio::time::timeout(Duration::from_secs(1), fixture.owner.shutdown()).await??;
+    time::timeout(Duration::from_secs(1), fixture.owner.shutdown()).await??;
     fixture.close().await?;
     Ok(())
 }
 #[tokio::test]
 async fn live_permission_removal_stops_observation_without_returning_stale_authority(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let service = &fixture.authentication.service;
     service
         .mutate_fixture(
             &fixture.principal,
-            IdentityMutation::CreateUser(ng_gateway_domain::domain::user::NewUser {
+            IdentityMutation::CreateUser(NewUser {
                 username: "second-admin".into(),
                 password: "Another private password 789".into(),
                 nickname: "second".into(),
@@ -863,7 +850,7 @@ async fn live_permission_removal_stops_observation_without_returning_stale_autho
         )
         .await?;
     let login = service
-        .login_fixture(ng_gateway_domain::domain::auth::LoginAttempt {
+        .login_fixture(LoginAttempt {
             request_id: Uuid::new_v4(),
             username: Some("second-admin".into()),
             password: Some("Another private password 789".into()),
@@ -883,8 +870,8 @@ async fn live_permission_removal_stops_observation_without_returning_stale_autho
         .capability_pause
         .store(true, Ordering::Release);
     let invocation = fixture.invocation().await?;
-    let response = tokio::spawn(invocation.execute(bytes::Bytes::from_static(b"null")));
-    tokio::time::timeout(
+    let response = tokio::spawn(invocation.execute(Bytes::from_static(b"null")));
+    time::timeout(
         Duration::from_secs(1),
         fixture.topology.controls.capability_entered.notified(),
     )
@@ -907,10 +894,10 @@ async fn live_permission_removal_stops_observation_without_returning_stale_autho
 
 #[tokio::test]
 async fn captured_binding_fences_same_revision_runtime_replacement_and_total_deadline(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
-    let cancelled = tokio_util::sync::CancellationToken::new();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let cancelled = SyncCancellationToken::new();
+    let deadline = StdTimeInstant::now() + Duration::from_secs(2);
     let binding = fixture
         .owner
         .bind(
@@ -925,7 +912,7 @@ async fn captured_binding_fences_same_revision_runtime_replacement_and_total_dea
     let reply = binding
         .admit(ID.into())
         .await?
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await?;
     assert_eq!(reply.configuration_revision, 1);
     drop(reply);
@@ -940,7 +927,7 @@ async fn captured_binding_fences_same_revision_runtime_replacement_and_total_dea
     ));
     drop(binding);
     assert!(!cancelled.is_cancelled());
-    let deadline = std::time::Instant::now() + Duration::from_millis(80);
+    let deadline = StdTimeInstant::now() + Duration::from_millis(80);
     let binding = fixture
         .owner
         .bind(
@@ -955,7 +942,7 @@ async fn captured_binding_fences_same_revision_runtime_replacement_and_total_dea
     let invocation = binding.admit(ID.into()).await?;
     assert!(invocation.deadline() <= deadline);
     drop(invocation);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    time::sleep(Duration::from_millis(100)).await;
     assert!(matches!(
         binding.admit(ID.into()).await,
         Err(NGError::Timeout(_))
@@ -966,14 +953,14 @@ async fn captured_binding_fences_same_revision_runtime_replacement_and_total_dea
 
 #[tokio::test]
 async fn captured_binding_cancellation_cancels_native_work_and_keeps_host_shutdown_joinable(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     fixture
         .topology
         .controls
         .capability_pause
         .store(true, Ordering::Release);
-    let cancelled = tokio_util::sync::CancellationToken::new();
+    let cancelled = SyncCancellationToken::new();
     let binding = fixture
         .owner
         .bind(
@@ -981,20 +968,20 @@ async fn captured_binding_cancellation_cancels_native_work_and_keeps_host_shutdo
             vec![ID.into()],
             "1".parse()?,
             fixture.principal.clone(),
-            std::time::Instant::now() + Duration::from_secs(2),
+            StdTimeInstant::now() + Duration::from_secs(2),
             cancelled.clone(),
         )
         .await?;
     let operation = binding.admit(ID.into()).await?;
-    let waiter = tokio::spawn(operation.execute(bytes::Bytes::from_static(b"null")));
-    tokio::time::timeout(
+    let waiter = tokio::spawn(operation.execute(Bytes::from_static(b"null")));
+    time::timeout(
         Duration::from_secs(1),
         fixture.topology.controls.capability_entered.notified(),
     )
     .await?;
     cancelled.cancel();
     assert!(matches!(waiter.await?, Err(NGError::ServiceUnavailable)));
-    tokio::time::timeout(Duration::from_secs(1), fixture.owner.shutdown()).await??;
+    time::timeout(Duration::from_secs(1), fixture.owner.shutdown()).await??;
     fixture.close().await?;
     Ok(())
 }
@@ -1002,14 +989,14 @@ async fn captured_binding_cancellation_cancels_native_work_and_keeps_host_shutdo
 /// Original arrival time applies before both inventory and operation authentication.
 #[tokio::test]
 async fn original_ingress_cannot_renew_inventory_or_operation_deadlines(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let before = fixture
         .topology
         .controls
         .capability_calls
         .load(Ordering::Acquire);
-    let old = std::time::Instant::now()
+    let old = StdTimeInstant::now()
         .checked_sub(Duration::from_secs(6))
         .ok_or("fixture old arrival")?;
     assert!(matches!(
@@ -1051,7 +1038,7 @@ async fn original_ingress_cannot_renew_inventory_or_operation_deadlines(
     let recovered = fixture
         .invocation()
         .await?
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await?;
     drop(recovered);
     fixture.close().await?;
@@ -1063,7 +1050,7 @@ const APP_DEFINITIONS: &[Definition] = &[
     Definition {
         id: APP_ID,
         permission_scope: "northward-app:read",
-        resource_permission: Some(ng_gateway_sdk::capability::ResourcePermission {
+        resource_permission: Some(ResourcePermission {
             resource: "NORTHWARD_APP",
             operation: "READ",
         }),
@@ -1079,44 +1066,41 @@ const APP_DEFINITIONS: &[Definition] = &[
         timeout_ms: 1000,
         requires_ready: false,
     },
-    ng_gateway_sdk::northward::opcua_server::CAPABILITIES[0],
-    ng_gateway_sdk::northward::opcua_server::CAPABILITIES[1],
+    opcua_server::CAPABILITIES[0],
+    opcua_server::CAPABILITIES[1],
 ];
 
 #[derive(Debug)]
 struct AppConfig;
-impl ng_gateway_sdk::northward::PluginConfig for AppConfig {}
+impl PluginConfig for AppConfig {}
 struct AppPlugin {
-    state: tokio::sync::watch::Sender<Arc<ConnectionState>>,
-    observer: Arc<dyn ng_gateway_sdk::supervision::observer::Observer>,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
+    state: Sender<Arc<ConnectionState>>,
+    observer: Arc<dyn Observer>,
+    calls: Arc<AtomicUsize>,
 }
 #[async_trait]
-impl ng_gateway_sdk::northward::Plugin for AppPlugin {
-    async fn start(&self) -> ng_gateway_sdk::error::NorthwardResult<()> {
+impl Plugin for AppPlugin {
+    async fn start(&self) -> NorthwardResult<()> {
         self.observer.on_state(&self.state.borrow());
         Ok(())
     }
-    async fn stop(&self) -> ng_gateway_sdk::error::NorthwardResult<()> {
+    async fn stop(&self) -> NorthwardResult<()> {
         Ok(())
     }
-    fn subscribe_connection_state(&self) -> tokio::sync::watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.state.subscribe()
     }
-    async fn submit_delivery(
-        &self,
-        _: ng_gateway_sdk::delivery::DeliveryRequest,
-    ) -> ng_gateway_sdk::error::NorthwardResult<ng_gateway_sdk::delivery::DeliveryTicket> {
-        Err(ng_gateway_sdk::error::NorthwardError::NotConnected)
+    async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        Err(NorthwardError::NotConnected)
     }
     async fn invoke_capability(
         &self,
         id: &str,
-        request: bytes::Bytes,
-        context: ng_gateway_sdk::capability::Context,
-    ) -> ng_gateway_sdk::error::NorthwardResult<ng_gateway_sdk::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
         if id != APP_ID || serde_json::from_slice::<()>(&request).is_err() {
-            return Err(ng_gateway_sdk::error::NorthwardError::ValidationFailed {
+            return Err(NorthwardError::ValidationFailed {
                 reason: "invalid fixture observation".into(),
             });
         }
@@ -1126,102 +1110,87 @@ impl ng_gateway_sdk::northward::Plugin for AppPlugin {
             .map_err(Into::into)
     }
 }
-struct AppFactory(Arc<std::sync::atomic::AtomicUsize>);
+struct AppFactory(Arc<AtomicUsize>);
 #[async_trait]
-impl ng_gateway_sdk::northward::PluginFactory for AppFactory {
+impl PluginFactory for AppFactory {
     fn capabilities(&self) -> &'static [Definition] {
         APP_DEFINITIONS
     }
     async fn create_plugin(
         &self,
-        context: ng_gateway_sdk::northward::NorthwardInitContext,
-    ) -> ng_gateway_sdk::error::NorthwardResult<
-        ng_gateway_sdk::allocation::Shared<dyn ng_gateway_sdk::northward::Plugin>,
-    > {
+        context: NorthwardInitContext,
+    ) -> NorthwardResult<Shared<dyn Plugin>> {
         let output_storage =
-            ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
-                .map_err(
-                    |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                        reason: format!("fixture plugin output admission refused: {error}"),
-                    },
-                )?;
+            PreparedShared::try_new(&context.allocation_budget).map_err(|error| {
+                NorthwardError::RuntimeError {
+                    reason: format!("fixture plugin output admission refused: {error}"),
+                }
+            })?;
 
-        let (state, _) = tokio::sync::watch::channel(ConnectionState::arc_now(Phase::Connected, 1));
-        let observer = context.observer_factory.create_northward(
-            ng_gateway_sdk::supervision::observer::NorthwardObserverLabels {
+        let (state, _) = watch::channel(ConnectionState::arc_now(Phase::Connected, 1));
+        let observer = context
+            .observer_factory
+            .create_northward(NorthwardObserverLabels {
                 app_id: context.app_id,
                 plugin_kind: Arc::from("capability-fixture"),
-            },
-        );
+            });
         Ok(output_storage
             .initialize(AppPlugin {
                 state,
                 observer,
                 calls: Arc::clone(&self.0),
             })
-            .map_err(
-                |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                    reason: format!("plugin output initialization failed: {error}"),
-                },
-            )?
-            .map(|value| value as &dyn ng_gateway_sdk::northward::Plugin))
+            .map_err(|error| NorthwardError::RuntimeError {
+                reason: format!("plugin output initialization failed: {error}"),
+            })?
+            .map(|value| value as &dyn Plugin))
     }
-    fn convert_plugin_config(
-        &self,
-        _: serde_json::Value,
-    ) -> ng_gateway_sdk::error::NorthwardResult<Arc<dyn ng_gateway_sdk::northward::PluginConfig>>
-    {
+    fn convert_plugin_config(&self, _: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
         Ok(Arc::new(AppConfig))
     }
     fn validate_config_transition(
         &self,
-        _: &dyn ng_gateway_sdk::northward::PluginConfig,
-        _: &dyn ng_gateway_sdk::northward::PluginConfig,
-    ) -> ng_gateway_sdk::error::NorthwardResult<()> {
+        _: &dyn PluginConfig,
+        _: &dyn PluginConfig,
+    ) -> NorthwardResult<()> {
         Ok(())
     }
 }
 struct AppSetup {
     activation: AppActivation,
-    events: Arc<crate::northward::bus::NorthwardEventsBus>,
-    _receiver: ng_gateway_common::metrics::channel::InstrumentedReceiver<
-        crate::northward::bus::NorthwardEventEnvelope,
-    >,
-    calls: Arc<std::sync::atomic::AtomicUsize>,
+    events: Arc<NorthwardEventsBus>,
+    _receiver: InstrumentedReceiver<NorthwardEventEnvelope>,
+    calls: Arc<AtomicUsize>,
 }
 impl Harness {
     /// Install a real actor through the actual northward manager lifecycle.
-    async fn install_app(&self) -> Result<AppSetup, Box<dyn std::error::Error>> {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let factory: ng_gateway_runtime::allocation::Shared<
-            dyn ng_gateway_sdk::northward::PluginFactory,
-        > = ng_gateway_runtime::allocation::Shared::try_new(
-            &self.topology.coordinator.runtime.allocation_budget,
-            || AppFactory(Arc::clone(&calls)),
-        )
-        .map_err(|error| {
-            ng_gateway_domain::error::NGError::Error(format!(
-                "fixture factory admission refused: {error}"
-            ))
-        })?
-        .map(|value| value as &dyn ng_gateway_sdk::northward::PluginFactory);
+    async fn install_app(&self) -> Result<AppSetup, Box<dyn StdError>> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: AllocationShared<dyn PluginFactory> =
+            AllocationShared::try_new(&self.topology.coordinator.runtime.allocation_budget, || {
+                AppFactory(Arc::clone(&calls))
+            })
+            .map_err(|error| {
+                ErrorNGError::Error(format!("fixture factory admission refused: {error}"))
+            })?
+            .map(|value| value as &dyn PluginFactory);
         self.plugins.insert(
             3,
-            crate::northward::loader::NorthwardRegistration::fixture(
+            NorthwardRegistration::fixture(
                 factory,
-                ng_gateway_domain::domain::native_artifact::NorthwardProbeInfo {
+                NorthwardProbeInfo {
                     plugin_type: "observation-fixture".into(),
                     name: "observation-fixture".into(),
                     description: None,
                     version: "1.0.0".into(),
-                    boot_contract: ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),
-                    sdk_version: ng_gateway_sdk::sdk::SDK_VERSION.into(),
+                    boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
+                    sdk_version: sdk::SDK_VERSION.into(),
                     build_id: "fixture".into(),
                     metadata: Vec::new(),
                     size: 1,
                     checksum: "a".repeat(64),
                     os_type: BinaryOsType::current(),
-                    os_arch: ng_gateway_models::artifact_platform::BinaryArch::current(),
+                    os_arch: BinaryArch::current(),
                 },
             ),
         );
@@ -1230,23 +1199,14 @@ impl Harness {
             plugin_id: 3,
             name: "observation-fixture".into(),
             config: serde_json::json!({}),
-            retry_policy: serde_json::to_value(ng_gateway_sdk::retry::RetryPolicy::default())?,
-            queue_policy: serde_json::to_value(
-                ng_gateway_sdk::northward::model::QueuePolicy::default(),
-            )?,
-            status: ng_gateway_domain::enums::common::Status::Enabled,
+            retry_policy: serde_json::to_value(RetryPolicy::default())?,
+            queue_policy: serde_json::to_value(QueuePolicy::default())?,
+            status: Status::Enabled,
             revision: 1,
         };
-        let metrics = ng_gateway_common::metrics::NGMetricsHub::new()?;
-        let (sender, receiver) = ng_gateway_common::metrics::channel::bounded(
-            &metrics,
-            "observation-fixture-events",
-            4,
-        )?;
-        let events = Arc::new(crate::northward::bus::NorthwardEventsBus::new(
-            sender,
-            &ng_gateway_domain::settings::Northward::default(),
-        )?);
+        let metrics = NGMetricsHub::new()?;
+        let (sender, receiver) = channel::bounded(&metrics, "observation-fixture-events", 4)?;
+        let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
         self.northward
             .create_app_with_policy(
                 &activation,
@@ -1268,7 +1228,7 @@ impl Harness {
 /// Channel/app ID namespaces are distinct while both retain the actual shared host admission.
 #[tokio::test]
 async fn northward_registered_observation_shares_host_admission_without_channel_id_aliasing(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let app = fixture.install_app().await?;
     let inventory = fixture
@@ -1277,11 +1237,11 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
             CapabilityTarget::App(1),
             Observation {
                 principal: fixture.principal.clone(),
-                received_at: std::time::Instant::now(),
+                received_at: StdTimeInstant::now(),
             },
         )
         .await?;
-    let value: serde_json::Value = serde_json::from_slice(inventory.as_ref())?;
+    let value: Value = serde_json::from_slice(inventory.as_ref())?;
     assert_eq!(value["definitions"][0]["id"], APP_ID);
     drop(inventory);
     assert!(matches!(
@@ -1293,7 +1253,7 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
                 "1".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
-                    received_at: std::time::Instant::now(),
+                    received_at: StdTimeInstant::now(),
                 }
             )
             .await,
@@ -1307,17 +1267,12 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
             "1".parse()?,
             Observation {
                 principal: fixture.principal.clone(),
-                received_at: std::time::Instant::now(),
+                received_at: StdTimeInstant::now(),
             },
         )
         .await?;
-    let reply = observation
-        .execute(bytes::Bytes::from_static(b"null"))
-        .await?;
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(reply.as_ref())?["app"],
-        1
-    );
+    let reply = observation.execute(Bytes::from_static(b"null")).await?;
+    assert_eq!(serde_json::from_slice::<Value>(reply.as_ref())?["app"], 1);
     assert_eq!(app.calls.load(Ordering::Acquire), 1);
     assert!(matches!(
         fixture.invocation().await,
@@ -1339,7 +1294,7 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
 /// Replacing an app at the same configuration revision cannot consume an older admitted intent.
 #[tokio::test]
 async fn northward_same_revision_replacement_fences_the_exact_admitted_actor(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let app = fixture.install_app().await?;
     let operation = fixture
@@ -1350,7 +1305,7 @@ async fn northward_same_revision_replacement_fences_the_exact_admitted_actor(
             "1".parse()?,
             Observation {
                 principal: fixture.principal.clone(),
-                received_at: std::time::Instant::now(),
+                received_at: StdTimeInstant::now(),
             },
         )
         .await?;
@@ -1368,7 +1323,7 @@ async fn northward_same_revision_replacement_fences_the_exact_admitted_actor(
     let current = fixture.northward.get_app(1).ok_or("new app missing")?;
     assert!(!Arc::ptr_eq(&old, &current));
     assert!(matches!(
-        operation.execute(bytes::Bytes::from_static(b"null")).await,
+        operation.execute(Bytes::from_static(b"null")).await,
         Err(NGError::ConfigurationConflict(_))
     ));
     assert_eq!(app.calls.load(Ordering::Acquire), 0);
@@ -1380,17 +1335,17 @@ async fn northward_same_revision_replacement_fences_the_exact_admitted_actor(
 /// Native completion does not revoke its response; the actual final backing keeps admission.
 #[tokio::test]
 async fn completed_publication_keeps_original_authority_and_last_body_credit(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let result = fixture
         .invocation()
         .await?
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await?;
     result.publication().verify().await?;
     result.publication().check()?;
     let publication = Arc::clone(result.publication());
-    let bytes = bytes::Bytes::from(result);
+    let bytes = Bytes::from(result);
     let alias = bytes.clone();
     drop(bytes);
     publication.check()?;
@@ -1409,12 +1364,12 @@ async fn completed_publication_keeps_original_authority_and_last_body_credit(
 /// Logout after a completed native read still fences every later response consumer.
 #[tokio::test]
 async fn logout_after_native_completion_revokes_the_retained_publication(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let result = fixture
         .invocation()
         .await?
-        .execute(bytes::Bytes::from_static(b"null"))
+        .execute(Bytes::from_static(b"null"))
         .await?;
     result.publication().check()?;
     fixture
@@ -1438,7 +1393,7 @@ async fn logout_after_native_completion_revokes_the_retained_publication(
 /// A completed app response cannot publish after replacement by another actor at the same revision.
 #[tokio::test]
 async fn app_replacement_after_native_completion_fences_the_retained_publication(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let app = fixture.install_app().await?;
     let operation = fixture
@@ -1449,13 +1404,11 @@ async fn app_replacement_after_native_completion_fences_the_retained_publication
             "1".parse()?,
             Observation {
                 principal: fixture.principal.clone(),
-                received_at: std::time::Instant::now(),
+                received_at: StdTimeInstant::now(),
             },
         )
         .await?;
-    let result = operation
-        .execute(bytes::Bytes::from_static(b"null"))
-        .await?;
+    let result = operation.execute(Bytes::from_static(b"null")).await?;
     result.publication().check()?;
     fixture
         .northward
@@ -1484,7 +1437,7 @@ async fn app_replacement_after_native_completion_fences_the_retained_publication
 /// Local preview consumes the exact native operation pool and original encoded response reservation.
 #[tokio::test]
 async fn local_preview_keeps_original_admission_through_the_final_response_alias(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let (_, registry_baseline) = fixture.owner.admission_state();
     let publication = fixture
@@ -1496,9 +1449,7 @@ async fn local_preview_keeps_original_admission_through_the_final_response_alias
         .await?;
     let budget = publication.host_budget().clone();
     let before = budget.used_bytes();
-    assert!(
-        before > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(before > ByteBudget::control_bytes().expect("root layout"));
     assert!(matches!(
         fixture.invocation().await,
         Err(NGError::ResourceExhausted(_))
@@ -1515,18 +1466,12 @@ async fn local_preview_keeps_original_admission_through_the_final_response_alias
     let reply = publication
         .context()
         .respond(&serde_json::json!({"certificate":"facts"}))?;
-    let response = ng_gateway_domain::ports::capability::ObservationResponse::new(
-        reply,
-        Arc::clone(&publication),
-    )?;
-    let bytes = bytes::Bytes::from(response);
+    let response = ObservationResponse::new(reply, Arc::clone(&publication))?;
+    let bytes = Bytes::from(response);
     let alias = bytes.slice(1..bytes.len() - 1);
     drop(publication);
     drop(bytes);
-    assert!(
-        budget.used_bytes()
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
     assert!(matches!(
         fixture.invocation().await,
         Err(NGError::ResourceExhausted(_))
@@ -1535,23 +1480,16 @@ async fn local_preview_keeps_original_admission_through_the_final_response_alias
     assert_eq!(budget.used_bytes(), registry_baseline);
     drop(fixture.invocation().await?);
     fixture.close().await?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     Ok(())
 }
 
 /// Admission uses the original arrival and dropping a child grant never logs out its principal.
 #[tokio::test]
 async fn local_preview_expired_ingress_and_child_lifetime_do_not_renew_or_revoke_session(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     assert!(matches!(
         fixture
@@ -1591,7 +1529,7 @@ async fn local_preview_expired_ingress_and_child_lifetime_do_not_renew_or_revoke
         .service
         .logout(&fixture.principal)
         .await?;
-    tokio::time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
+    time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
     assert!(matches!(
         publication.check(),
         Err(NGError::Authentication(_))
@@ -1603,8 +1541,7 @@ async fn local_preview_expired_ingress_and_child_lifetime_do_not_renew_or_revoke
 
 /// Host shutdown wakes a blocked local upload and its real grant is released on the final owner.
 #[tokio::test]
-async fn local_preview_host_stop_revokes_unfinished_consumers(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn local_preview_host_stop_revokes_unfinished_consumers() -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let publication = fixture
         .owner
@@ -1615,44 +1552,34 @@ async fn local_preview_host_stop_revokes_unfinished_consumers(
         .await?;
     let budget = publication.host_budget().clone();
     fixture.owner.shutdown().await?;
-    tokio::time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
+    time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
     assert!(matches!(
         publication.check(),
         Err(NGError::ServiceUnavailable)
     ));
-    assert!(
-        budget.used_bytes()
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));
     drop(publication);
     fixture.close().await?;
-    assert_eq!(
-        budget.used_bytes(),
-        fixture.owner.observed_authority_bytes()
-            + ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), fixture.authority_bytes);
     drop(fixture);
-    assert_eq!(
-        budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert_eq!(budget.used_bytes(), 0);
     Ok(())
 }
 
 /// A non-admin principal exercises each original permission alternative and live policy revocation.
 #[tokio::test]
 async fn local_preview_preserves_exact_resource_and_scope_alternatives(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
     let service = &fixture.authentication.service;
     service
         .mutate_fixture(
             &fixture.principal,
-            IdentityMutation::CreateRole(ng_gateway_domain::domain::role::NewRole {
+            IdentityMutation::CreateRole(NewRole {
                 name: "Preview fixture".into(),
                 code: "PREVIEW_FIXTURE".into(),
                 sort: None,
-                r#type: ng_gateway_domain::enums::role::RoleType::Custom,
+                r#type: RoleType::Custom,
                 additional_info: None,
             }),
         )
@@ -1660,7 +1587,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
     service
         .mutate_fixture(
             &fixture.principal,
-            IdentityMutation::CreateUser(ng_gateway_domain::domain::user::NewUser {
+            IdentityMutation::CreateUser(NewUser {
                 username: "preview-operator".into(),
                 password: "Preview private password 123".into(),
                 nickname: "Preview operator".into(),
@@ -1686,7 +1613,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         )
         .await?;
     let login = service
-        .login_fixture(ng_gateway_domain::domain::auth::LoginAttempt {
+        .login_fixture(LoginAttempt {
             request_id: Uuid::new_v4(),
             username: Some("preview-operator".into()),
             password: Some("Preview private password 123".into()),
@@ -1701,7 +1628,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         )
         .await?;
     let login = service
-        .login_fixture(ng_gateway_domain::domain::auth::LoginAttempt {
+        .login_fixture(LoginAttempt {
             request_id: Uuid::new_v4(),
             username: Some("preview-operator".into()),
             password: Some("Changed preview password 456".into()),
@@ -1713,9 +1640,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
             .authorize(
                 operator.user_id,
                 operator.credential_generation,
-                &ng_gateway_domain::authentication::Permission::AnyRole(
-                    vec!["SYSTEM_ADMIN".into()]
-                )
+                &Permission::AnyRole(vec!["SYSTEM_ADMIN".into()])
             )
             .await?
             .allowed
@@ -1740,7 +1665,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
                 &fixture.principal,
                 IdentityMutation::SetRolePermissions {
                     role_id,
-                    permissions: vec![ng_gateway_domain::authentication::RolePermission {
+                    permissions: vec![RolePermission {
                         kind: kind.into(),
                         resource: resource.into(),
                         operation: operation.into(),
@@ -1765,7 +1690,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
                 },
             )
             .await?;
-        tokio::time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
+        time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
         assert!(matches!(
             publication.check(),
             Err(NGError::Authentication(_))
@@ -1781,7 +1706,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
             &fixture.principal,
             IdentityMutation::SetRolePermissions {
                 role_id,
-                permissions: vec![ng_gateway_domain::authentication::RolePermission {
+                permissions: vec![RolePermission {
                     kind: "resource".into(),
                     resource: "NORTHWARD_APP".into(),
                     operation: "READ".into(),
@@ -1800,7 +1725,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         Err(NGError::Authentication(_))
     ));
     let _app = fixture.install_app().await?;
-    for definition in ng_gateway_sdk::northward::opcua_server::CAPABILITIES {
+    for definition in opcua_server::CAPABILITIES {
         let admitted = fixture
             .owner
             .admit(

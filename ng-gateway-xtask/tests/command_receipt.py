@@ -4,6 +4,7 @@
 import copy
 from collections import deque
 from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
 import errno
 import fcntl
 from hashlib import sha256
@@ -11,6 +12,7 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -19,36 +21,40 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-POLICY = Path(__file__).resolve().parents[1] / "policy" / "phase-01"
+POLICY = Path(__file__).resolve().parents[1] / "verification"
 sys.path.insert(0, str(POLICY))
 
-from check import (COMMANDS_BY_GATE, PLAN_INVARIANTS, PLAN_RULES, REQUIRED_P01_WORK, ROOT,
+from check import (COMMANDS_BY_GATE, PLAN_INVARIANTS, PLAN_RULES, REQUIRED_P01_WORK, ROOT, check_effective_scope,
                    digest, read_ledger, require_complete)
 from build_receipt import NATIVE_CARGO_EVENTS, complete_native_products
-from capture_semantic import bind_query
+from architecture.capture_semantic import bind_query
 from command_receipt import (performance_rows, read_json, verify_architecture, verify_command,
                              verify_configuration, verify_contract_obligations, verify_performance,
                              verify_zero_rule_observations)
-from config_check import BUILD_TARGET, COMPOSE, PACKAGE, TESTS, configuration_artifacts
-from contracts_check import CONTRACT_CASE_OBLIGATIONS
-from current_results import capture, require_complete_commands, source_claims, verify_structure
-from execution import RECEIPT_ENV, WORKER_ROOT_ENV, execute, run_verifier
+from contracts.config_check import BUILD_TARGET, COMPOSE, PACKAGE, TESTS, configuration_artifacts
+from contracts.contracts_check import CONTRACT_CASE_OBLIGATIONS
+from current_results import capture, capture_storage, require_complete_commands, source_claims, verify_structure
+from execution import RECEIPT_ENV, WORKER_ROOT_ENV, execute, ordered_measurement_end, run_verifier
+from release.frozen_product import LOCAL_CONFIGURATION, verify_input_changes
 from legal_cargo import PROFILES
-from native_test_cases import selected_images
+from architecture.native_test_cases import selected_images
 from performance.ingress import (ALLOCATING_INGRESS_HEADER, IDENTIFIED_INGRESS_HEADER, INGRESS_HEADER,
                                  SCANNED_INGRESS_HEADER, ingress_samples)
 from performance.delivery import delivery_rows
 from performance.dirty import consume_acknowledgements, parse_trace
 from performance.mapped_json import mapped_round
 from performance.native_abi import actual_boundaries
+from performance.observe_dirty import BASELINE_INPUT_LOSS_RESAMPLES, make_observations
 from performance.observe_mapped_json import physical_coverage
-from performance.observe_zero_rules import collector_window
-from performance.paired_receipt import verify_legacy_summary, zero_rule_summary
-from public_release import PACKAGES, REVISION_LABEL, TAG, VERSION, public_manifests, verify_publication
+from performance.observe_zero_rules import MODBUS_IMAGE, build, collector_window, observed_build_command
+from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy_summary, zero_rule_summary
+from release.public_release import PACKAGES, REVISION_LABEL, TAG, VERSION, public_manifests, verify_publication
 from public_sdk_journey import package_checksums
-from system_verify import published_sdk
+from release.sdk_staging import VERSION as STAGED_SDK_VERSION, verify_workspace_graph
+from rust_cases import verify_case
+from system.verify_foundation import published_sdk
 
-PERFORMANCE_CONTRACT = read_json(POLICY / "performance-workloads.json")
+PERFORMANCE_CONTRACT = read_json(POLICY / "performance/workloads.json")
 CANDIDATE_SOURCE = "a" * 64
 BASELINE_SOURCE = "b" * 64
 WARMUP_NS = 5_000_000_000
@@ -104,6 +110,136 @@ def compare_performance(directory, comparisons, *, summary=None):
 
 class CommandReceipt(unittest.TestCase):
     """Exercise the final verifier independently of the product's coverage state."""
+
+    def test_registered_input_loss_replaces_whole_pair_and_replays_every_attempt(self):
+        shape = {"scope": "fixed_dirty", "points": 10_000, "changed": 100}
+        lost = {"state": "FAILED", "exit_code": 1, "raw_sha256": {"baseline-terminal.json": "raw-red"}}
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            index = {"phase": "P03", "shapes": [shape], "pairs": 5}
+            observed = {}
+            physical_order = []
+
+            def collect(folder, _index, role, _shape, _recipe):
+                folder.mkdir()
+                physical_order.append((folder.name, role))
+                start = 2 * len(physical_order)
+                path = folder / f"{role}-terminal.json"
+                path.write_text(json.dumps({"monotonic_ns": {"start": start, "end": start + 1},
+                                            "elapsed_seconds": 1 / 1_000_000_000}))
+                if folder.name == "fixed_dirty-10000-100-1-baseline":
+                    raise ValueError("original baseline lost its input")
+                observed[folder.name] = {
+                    "state": "PASSED", "accepted_points": 200, "confirmed_dirty_points": 20, "window_ns": 1,
+                    "resources": {edge: {"thermal_state": "matched"} for edge in ("start", "end")},
+                    **{name: folder.name + name for name in ("dirty_sha256", "broker_sha256", "ingress_sha256")},
+                }
+                return observed[folder.name]
+
+            with (patch("performance.observe_dirty.approved_baseline_limits", return_value={}),
+                  patch("performance.observe_dirty.observe_round", side_effect=collect),
+                  patch("performance.observe_dirty.baseline_input_loss", return_value=lost)):
+                measured, = make_observations(work, index, PERFORMANCE_CONTRACT, replay=False)
+            self.assertEqual(index[BASELINE_INPUT_LOSS_RESAMPLES], {"1": 1})
+            self.assertEqual([role for _, role in physical_order[:6]],
+                             ["baseline", "candidate", "baseline", "candidate", "candidate", "baseline"])
+            self.assertEqual(len(physical_order), 12)
+            self.assertEqual(len(measured["discarded_baseline_input_loss"]), 1)
+            self.assertEqual(measured["discarded_baseline_input_loss"][0]["baseline"], lost)
+            self.assertEqual(measured["thermally_matched_pairs"], 5)
+            self.assertTrue(measured["complete"])
+
+            with (patch("performance.observe_dirty.approved_baseline_limits", return_value={}),
+                  patch("performance.observe_dirty.inside", side_effect=lambda path: path.resolve(strict=True)),
+                  patch("performance.observe_dirty.baseline_input_loss", return_value=lost),
+                  patch("performance.observe_dirty.read_round", side_effect=lambda folder, *_: observed[folder.name])):
+                replayed, = make_observations(work, index, PERFORMANCE_CONTRACT, replay=True)
+                self.assertEqual(replayed, measured)
+                index.pop(BASELINE_INPUT_LOSS_RESAMPLES)
+                observed["fixed_dirty-10000-100-1-baseline"] = observed["fixed_dirty-10000-100-1-attempt-2-baseline"]
+                with self.assertRaisesRegex(ValueError, "replay omitted"):
+                    make_observations(work, index, PERFORMANCE_CONTRACT, replay=True)
+
+    def test_a_candidate_failure_or_unrelated_baseline_failure_is_not_resampled(self):
+        shape = {"scope": "fixed_dirty", "points": 10_000, "changed": 100}
+        lost = {"state": "FAILED", "exit_code": 1, "raw_sha256": {"baseline-terminal.json": "raw-red"}}
+        actual = {"state": "PASSED", "accepted_points": 200, "confirmed_dirty_points": 20, "window_ns": 1,
+                  "resources": {edge: {"thermal_state": "matched"} for edge in ("start", "end")},
+                  "ingress_sha256": "candidate-ingress", "dirty_sha256": "candidate-dirty", "broker_sha256": "candidate-broker"}
+        for mode, effects in (
+            ("candidate", (ValueError("baseline"), ValueError("candidate also failed"))),
+            ("unrelated_baseline", (ValueError("unknown baseline error"), actual)),
+        ):
+            index = {"phase": "P03", "shapes": [shape], "pairs": 5}
+            evidence = lost if mode == "candidate" else ValueError("collector still progressed")
+            with (self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory,
+                  patch("performance.observe_dirty.approved_baseline_limits", return_value={}),
+                  patch("performance.observe_dirty.observe_round", side_effect=effects) as producer,
+                  patch("performance.observe_dirty.baseline_input_loss", side_effect=[evidence])):
+                measured, = make_observations(Path(directory), index, PERFORMANCE_CONTRACT, replay=False)
+            self.assertEqual(producer.call_count, 2)
+            self.assertNotIn(BASELINE_INPUT_LOSS_RESAMPLES, index)
+            self.assertNotIn("discarded_baseline_input_loss", measured)
+            self.assertFalse(measured["complete"])
+
+    def test_workload_build_keeps_frozen_feature_out_of_the_current_gateway(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "release"
+            for checkout in (ROOT, ROOT / "ng-gateway-core" / ".."):
+                with self.assertRaisesRegex(ValueError, "Current workload builds require ordinary Release"):
+                    build(output, checkout, {}, features=(FROZEN_OBSERVATION_FEATURE,))
+                self.assertFalse(output.exists())
+        images = {"image": MODBUS_IMAGE}
+        current = observed_build_command(images, ())
+        self.assertNotIn("--features", current)
+        baseline = observed_build_command(images, (FROZEN_OBSERVATION_FEATURE,))
+        self.assertEqual(baseline[baseline.index("--features") + 1], FROZEN_OBSERVATION_FEATURE)
+
+    def test_scope_amendment_preserves_exact_git_approval(self):
+        ledger = read_ledger()
+        check_effective_scope(ledger, verify_evidence=True)
+        amendment = ledger["authority"]["release_and_platform_scope_amendment"]
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "scope.md"
+            changed.write_bytes((ROOT / amendment["path"]).read_bytes() + b"\nextra scope\n")
+            with (patch("check.evidence_path", return_value=changed),
+                  self.assertRaisesRegex(ValueError, "reviewed link relocation")):
+                check_effective_scope(ledger, verify_evidence=True)
+        amendment["sha256"] = "b" * 64
+        with self.assertRaisesRegex(ValueError, "checksum differs from its Git blob"):
+            check_effective_scope(ledger, verify_evidence=True)
+
+    def test_phase_capture_keeps_requested_raw_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            target = root / "cargo"
+            target.mkdir()
+            output = target / "summary.json"
+            retained = target / "retained"
+            with capture_storage(output, target, str(retained)) as path:
+                original = Path(path) / "case.log"
+                original.write_text("completed case\n")
+            self.assertEqual(original.read_text(), "completed case\n")
+            with capture_storage(output, target, str(retained)) as path:
+                self.assertNotEqual(Path(path), original.parent)
+            with capture_storage(output, target, None) as path:
+                transient = Path(path)
+                self.assertTrue(transient.is_dir())
+            self.assertFalse(transient.exists())
+            with self.assertRaisesRegex(ValueError, "escaped the build target"):
+                capture_storage(output, target, str(root / "outside"))
+
+    def test_exact_libtest_case_accepts_a_result_after_native_stdout(self):
+        name = "both_native_callbacks_retire_with_their_original_logging_run"
+        headers = f"\nrunning 1 test\ntest {name} ... INFO native callback worker retired\n"
+        summary = "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stdout"
+            for status, expected in (("ok", True), ("FAILED", False), ("FAILED\nok", False), ("ok\nok", False)):
+                with self.subTest(status=status):
+                    output.write_text(headers + status + "\n" + summary)
+                    self.assertEqual(verify_case(output, name), expected)
+                    self.assertFalse(verify_case(output, "another_named_case"))
 
     def test_native_abi_requires_original_values_and_final_release(self):
         frames = {"accepted": 1000, "committed_batch_ids": [1], "point_key_copy_bytes": 8000}
@@ -217,7 +353,7 @@ class CommandReceipt(unittest.TestCase):
         package = f"path+file://{Path(sdk).parent}#0.2.0"
         plugin = str(ROOT / "ng-gateway-northward/thingsboard/Cargo.toml")
         compiled = {"reason": "compiler-artifact", "package_id": package, "manifest_path": sdk,
-                    "profile": {"test": False}, "features": ["phase01-observation"],
+                    "profile": {"test": False}, "features": [],
                     "target": {"name": "ng_gateway_sdk", "crate_types": ["lib"]}}
         script = {"reason": "build-script-executed", "package_id": package,
                   "env": [["NG_SDK_BUILD_ID", "d" * 64]]}
@@ -239,7 +375,7 @@ class CommandReceipt(unittest.TestCase):
                 selected, _ = complete_native_products(root, root, tests, "2")
                 self.assertEqual(selected, [built])
                 argv = execute_build.call_args.args[0]
-                self.assertEqual(argv[argv.index("--features") + 1], "ng-gateway-sdk/phase01-observation")
+                self.assertNotIn("--features", argv)
                 record({**script, "env": [["NG_SDK_BUILD_ID", "e" * 64]]})
                 with self.assertRaisesRegex(ValueError, "Supplemental native images used SDK features"):
                     complete_native_products(root, root, tests, "2")
@@ -265,7 +401,7 @@ class CommandReceipt(unittest.TestCase):
     def test_worker_wrong_command_and_nonzero_exit_are_rejected(self):
         command = "cargo xtask contracts check"
         for argv, status, expected in (
-            (["python3.13", "-B", str(POLICY / "contracts_check.py"), "--worker", "run"], 0, "not the normal CLI"),
+            (["python3.13", "-B", str(POLICY / "contracts/contracts_check.py"), "--worker", "run"], 0, "not the normal CLI"),
             (["cargo", "xtask", "schema", "verify"], 0, "not the normal CLI"),
             (command.split(), 1, "did not finish successfully"),
         ):
@@ -327,7 +463,7 @@ class CommandReceipt(unittest.TestCase):
                 recorded = [*current, {"reason": "build-finished", "success": True}]
                 builds.write_text("\n".join(map(json.dumps, recorded)) + "\n")
                 with (patch.dict("os.environ", {"CARGO_TARGET_DIR": str(target)}),
-                      patch("config_check.command", return_value=metadata)):
+                      patch("contracts.config_check.command", return_value=metadata)):
                     return configuration_artifacts(directory, object())
 
             with self.subTest(outcome="worker"):
@@ -465,7 +601,7 @@ class CommandReceipt(unittest.TestCase):
             missing = row["claims"][key].pop()
             with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
                 verify_structure(incomplete, source)
-        with (patch("public_release.request") as lookup,
+        with (patch("release.public_release.request") as lookup,
               self.assertRaisesRegex(ValueError, "Missing current public release results")):
             verify_publication(None, source["source_sha256"])
         lookup.assert_not_called()
@@ -771,46 +907,109 @@ class CommandReceipt(unittest.TestCase):
 
 
 class PublicSdkRelease(unittest.TestCase):
-    def test_system_refreshes_only_a_stale_default_sdk_package_cache(self):
+    def test_current_staging_refuses_duplicate_public_packages_and_old_renamed_dev_edges(self):
+        entries = [{"name": name, "id": f"workspace-{name}", "version": STAGED_SDK_VERSION,
+                    "source": None, "manifest_path": str(ROOT / name / "Cargo.toml"), "dependencies": []}
+                   for name in PACKAGES]
+        metadata = {"packages": entries, "workspace_members": [p["id"] for p in entries],
+                    "resolve": {"nodes": [{"id": p["id"]} for p in entries]}}
+        verify_workspace_graph(metadata)
+        entries.append({**entries[0], "id": "registry-old", "version": "0.2.0", "source": "registry"})
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            verify_workspace_graph(metadata)
+        entries.pop()
+        entries[0]["dependencies"].append({"name": "ng-gateway-sdk", "rename": "local_sdk", "kind": "dev",
+                                           "req": "=0.2.0"})
+        with self.assertRaisesRegex(ValueError, "exact released dependency"):
+            verify_workspace_graph(metadata)
+
+    def test_only_the_reviewed_configuration_edit_can_change_the_frozen_tree(self):
+        """Compare real Git trees and index changes without reading any deployment secrets."""
+        before = "8e7729f3f15c77ec6aebe288a1b14678d5ae294b"
+        after = "5b82f9c40abd46a9d31d9e5d1a01c5910f5af9b3"
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=checkout, timeout=15, text=True).strip()
+
+            def configuration_tree(blob, mode="100644"):
+                git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{LOCAL_CONFIGURATION}")
+                # This sparse checkout needs only the reviewed object IDs.
+                git("update-index", "--skip-worktree", LOCAL_CONFIGURATION)
+                return git("write-tree", "--missing-ok")
+
+            git("init", "--quiet", "--object-format=sha1")
+            original = configuration_tree(before)
+            changed = configuration_tree(after)
+            verify_input_changes(original, original, checkout)
+            verify_input_changes(original, changed, checkout)
+            for old, new in (
+                (changed, original), (configuration_tree("1" * 40), changed),
+                (original, configuration_tree("2" * 40)), (original, configuration_tree(after, "100755")),
+            ):
+                with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, "deploy/env/.env"):
+                    verify_input_changes(old, new, checkout)
+            git("update-index", "--force-remove", LOCAL_CONFIGURATION)
+            deleted = git("write-tree")
+            for old, new in ((original, deleted), (deleted, changed)):
+                with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, "deploy/env/.env"):
+                    verify_input_changes(old, new, checkout)
+
+            configuration_tree(after)
+            local = checkout / LOCAL_CONFIGURATION
+            local.parent.mkdir(parents=True)
+            local.write_text("local fixture only\n")
+            verify_input_changes(original, changed, checkout)
+            self.assertEqual(local.read_text(), "local fixture only\n")
+            product = checkout / "product.rs"
+            product.write_text("changed product\n")
+            with self.assertRaisesRegex(ValueError, "product.rs"):
+                verify_input_changes(original, changed, checkout)
+            git("add", "--", "product.rs")
+            staged = git("write-tree", "--missing-ok")
+            product.unlink()
+            for new in (changed, staged):
+                with self.subTest(new=new), self.assertRaisesRegex(ValueError, "product.rs"):
+                    verify_input_changes(original, new, checkout)
+
+    def test_system_compares_public_archives_to_the_frozen_tree_and_rejects_a_stale_override(self):
         commit = "a" * 40
         checksums = {name: "b" * 64 for name in PACKAGES}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            target = root / "target"
-            sources = {}
-            environment = {"NG_GATEWAY_P01_SDK_PUBLIC_INDEX": "sha256:" + "c" * 64,
-                           "CARGO_TARGET_DIR": str(target)}
-            for override, stale in ((None, True), (None, False), (root / "release", True)):
-                with self.subTest(override=override, stale=stale):
+            override_path = root / "release"
+            override_path.mkdir()
+            frozen = {"ng-gateway-sdk/src/lib.rs": "a" * 64}
+            environment = {"NG_GATEWAY_P01_SDK_PUBLIC_INDEX": "sha256:" + "c" * 64}
+            for override in (None, override_path):
+                with self.subTest(override=override):
                     env = dict(environment)
                     if override:
                         env["NG_GATEWAY_P01_SDK_PACKAGES"] = str(override)
-                    cache = [ValueError("Archived from an earlier checkout"), checksums] if stale else [checksums]
                     with (patch.dict(os.environ, env, clear=True),
-                            patch("system_verify.publication_commit", return_value=commit),
-                          patch("system_verify.package_checksums", side_effect=cache) as read,
-                          patch("system_verify.run_recorded", return_value=(0, None)) as cargo,
-                          patch("system_verify.check_public_crates", side_effect=ValueError("fixture stops before lookup"))
+                          patch("system.verify_foundation.publication_commit", return_value=commit),
+                          patch("system.verify_foundation.archived_release_inputs",
+                                return_value=(frozen, "e" * 40)) as archived,
+                          patch("system.verify_foundation.package_checksums",
+                                side_effect=[ValueError("Archived from another checkout")] if override else None,
+                                return_value=checksums) as read,
+                          patch("system.verify_foundation.download_packages") as download,
+                          patch("system.verify_foundation.check_public_crates", side_effect=ValueError("fixture stops before lookup"))
                           as public):
-                        publication, remaining = published_sdk(root, "d" * 64, sources)
+                        publication, remaining = published_sdk(root, "d" * 64)
                     self.assertIsNone(publication)
+                    archived.assert_called_once_with(commit, PACKAGES)
                     if override:
-                        cargo.assert_not_called()
+                        download.assert_not_called()
                         public.assert_not_called()
-                        read.assert_called_once_with(override, commit, sources)
-                        self.assertIn("Archived from an earlier checkout", remaining[0])
+                        read.assert_called_once_with(override, commit, frozen)
+                        self.assertIn("Archived from another checkout", remaining[0])
                     else:
                         self.assertIn("fixture stops before lookup", remaining[0])
-                        self.assertEqual(read.call_count, 2 if stale else 1)
-                        self.assertEqual(read.call_args.args, (target / "package", commit, sources))
+                        download.assert_called_once_with(root / "frozen-sdk-packages")
+                        read.assert_called_once_with(root / "frozen-sdk-packages", commit, frozen)
                         public.assert_called_once()
-                        if stale:
-                            expected = ["cargo", "package", "--locked", "--registry", "crates-io",
-                                        "--target-dir", str(target),
-                                        *(token for name in PACKAGES for token in ("-p", name))]
-                            self.assertEqual(cargo.call_args.args, (expected, root / "frozen-sdk-packages"))
-                        else:
-                            cargo.assert_not_called()
 
     def test_each_public_linux_config_is_bound_to_the_frozen_checkout(self):
         commit = "a" * 40
@@ -844,7 +1043,7 @@ class PublicSdkRelease(unittest.TestCase):
                 kind, value = url.rsplit("/", 2)[1:]
                 return responses[kind, value]
 
-            with patch("public_release.request", side_effect=read):
+            with patch("release.public_release.request", side_effect=read):
                 return public_manifests(index, commit)[0]
 
         self.assertEqual(set(check_index(commit)), {"linux/amd64", "linux/arm64"})
@@ -904,6 +1103,56 @@ class ExecutionPolicy(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.target = self.root / "verification-target"
         self.target.mkdir()
+
+    def test_active_pair_uses_actual_retirement_with_a_backward_wall_clock(self):
+        command = [sys.executable, "-B", "-c", "print('physical fixture finished')"]
+        before = self.root / "before"
+        after = self.root / "after"
+        before.mkdir()
+        after.mkdir()
+        calendar = datetime(2026, 12, 4, tzinfo=UTC)
+        with patch("execution.datetime") as wall_clock:
+            wall_clock.now.side_effect = [calendar, calendar - timedelta(milliseconds=1)]
+            first = execute(command, before, self.target, 10)
+            second = execute(command, after, self.target, 10)
+        for directory, receipt in ((before, first), (after, second)):
+            self.assertEqual(receipt["exit_code"], 0)
+            self.assertEqual(receipt["unretired_group_members_after_leader_exit"], [])
+            self.assertEqual((directory / "command.log").read_text(), "physical fixture finished\n")
+        end = ordered_measurement_end(first, None)
+        self.assertLessEqual(end, second["monotonic_ns"]["start"])
+        self.assertEqual(ordered_measurement_end(second, end), second["monotonic_ns"]["end"])
+        legacy = [{key: value for key, value in owner.items() if key != "monotonic_ns"}
+                  for owner in (first, second)]
+        with self.assertRaisesRegex(ValueError, "runs overlap"):
+            ordered_measurement_end(legacy[1], ordered_measurement_end(legacy[0], None))
+
+    def test_pair_order_rejects_an_actual_overlap_and_bad_monotonic_evidence(self):
+        first = {"monotonic_ns": {"start": 0, "end": 10}, "elapsed_seconds": 10 / 1_000_000_000}
+        initial_end = ordered_measurement_end(first, None)
+        invalid = (
+            ({"monotonic_ns": {"start": 9, "end": 19}, "elapsed_seconds": first["elapsed_seconds"]},
+             "runs overlap"),
+            ({"monotonic_ns": {"start": 10}, "elapsed_seconds": first["elapsed_seconds"]},
+             "run interval"),
+            ({"monotonic_ns": {"start": 10, "end": 20}, "elapsed_seconds": 2},
+             "bounds or duration"),
+            ({"at_utc": datetime(2026, 12, 4, tzinfo=UTC).isoformat(), "elapsed_seconds": 1},
+             "different recorded clocks"),
+        )
+        for terminal, message in invalid:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                ordered_measurement_end(terminal, initial_end)
+
+    def test_legacy_windows_keep_the_original_wall_time_replay(self):
+        first = {"at_utc": "2026-12-04T00:00:00+00:00", "elapsed_seconds": 2}
+        second = {"at_utc": "2026-12-04T00:00:02+00:00", "elapsed_seconds": 1}
+        first_end = ordered_measurement_end(first, None)
+        self.assertEqual(ordered_measurement_end(second, first_end),
+                         datetime(2026, 12, 4, 0, 0, 3, tzinfo=UTC))
+        second["at_utc"] = "2026-12-04T00:00:01+00:00"
+        with self.assertRaisesRegex(ValueError, "runs overlap"):
+            ordered_measurement_end(second, first_end)
 
     def test_local_cold_warm_and_shared_workers_run_at_zero_reported_bytes(self):
         script = self.root / "worker.py"

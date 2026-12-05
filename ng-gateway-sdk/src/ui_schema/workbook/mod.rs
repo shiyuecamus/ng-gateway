@@ -1,12 +1,20 @@
 //! Application workbook bounds around the fixed public ZIP and calamine readers.
 
-use crate::error::DriverError;
-use calamine::{Cell, Data, DataRef, Range};
+use crate::{
+    error::DriverError,
+    ui_schema::{TemplateRow, ValidatedRow},
+};
+use calamine::{Cell, Data, DataRef, Range, Xlsx};
 use quick_xml::{events::Event, Reader as XmlReader};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    fmt::Display,
+    io::{
+        BufReader, Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult, Seek,
+        SeekFrom,
+    },
+    mem, str as std_str,
 };
 use zip::{
     read::{ZipArchive, ZipFileEntry},
@@ -106,7 +114,7 @@ impl TemplateReadLimits {
             .ok_or_else(overflow)?;
         let sparse = self
             .max_cells
-            .checked_mul(std::mem::size_of::<(u32, u32)>())
+            .checked_mul(mem::size_of::<(u32, u32)>())
             .and_then(|n| {
                 self.max_cell_data_bytes
                     .checked_mul(2)
@@ -115,10 +123,7 @@ impl TemplateReadLimits {
             .ok_or_else(overflow)?;
         let rows = (self.max_rows.saturating_sub(1) as usize).min(self.max_cells);
         let mapped = rows
-            .checked_mul(
-                std::mem::size_of::<super::TemplateRow>()
-                    + std::mem::size_of::<super::ValidatedRow>(),
-            )
+            .checked_mul(mem::size_of::<TemplateRow>() + mem::size_of::<ValidatedRow>())
             .and_then(|n| {
                 self.max_mapped_bytes
                     .checked_mul(4)
@@ -172,7 +177,7 @@ fn limit(resource: &'static str) -> DriverError {
     }
 }
 
-fn invalid(message: impl std::fmt::Display) -> DriverError {
+fn invalid(message: impl Display) -> DriverError {
     DriverError::ValidationError(format!("invalid workbook: {message}"))
 }
 
@@ -233,7 +238,7 @@ fn check_directory<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
 }
 
 fn check_entry(entry: &ZipFileEntry<'_>, names: &mut BTreeSet<String>) -> Result<(), DriverError> {
-    let name = std::str::from_utf8(entry.name_raw()).map_err(invalid)?;
+    let name = std_str::from_utf8(entry.name_raw()).map_err(invalid)?;
     if name.is_empty()
         || name.starts_with('/')
         || name.contains(['\\', '\0', ':'])
@@ -267,7 +272,7 @@ struct EntryRead<R> {
 }
 
 impl<R: Read> Read for EntryRead<R> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, output: &mut [u8]) -> StdResult<usize> {
         if output.is_empty() {
             return Ok(0);
         }
@@ -275,8 +280,8 @@ impl<R: Read> Read for EntryRead<R> {
             let mut extra = [0_u8; 1];
             return match self.source.read(&mut extra)? {
                 0 => Ok(0),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                _ => Err(IoError::new(
+                    StdErrorKind::InvalidData,
                     "ZIP expanded size exceeds its checked declaration",
                 )),
             };
@@ -286,8 +291,8 @@ impl<R: Read> Read for EntryRead<R> {
             .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
         let read = self.source.read(&mut output[..count])?;
         if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
+            return Err(IoError::new(
+                StdErrorKind::UnexpectedEof,
                 "ZIP expanded size is shorter than its declaration",
             ));
         }
@@ -461,7 +466,7 @@ pub(super) fn preflight<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
         let entry = archive.by_index_data(index).map_err(zip_error)?;
         check_entry(&entry, &mut names)?;
         let size = entry.size();
-        let name = std::str::from_utf8(entry.name_raw())
+        let name = std_str::from_utf8(entry.name_raw())
             .map_err(invalid)?
             .to_ascii_lowercase();
         if name.ends_with("/sharedstrings.xml") && size > limits.max_shared_string_bytes {
@@ -491,7 +496,7 @@ pub(super) fn preflight<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
     for index in 0..archive.len() {
         check()?;
         let mut entry = archive.by_index(index).map_err(zip_error)?;
-        let name = std::str::from_utf8(entry.name_raw())
+        let name = std_str::from_utf8(entry.name_raw())
             .map_err(invalid)?
             .to_ascii_lowercase();
         let declared_size = entry.size();
@@ -529,7 +534,7 @@ pub(super) fn preflight<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
 
 /// Bound both sparse work and the resulting dense rectangle before Range construction.
 pub(super) fn range<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
-    workbook: &mut calamine::Xlsx<R>,
+    workbook: &mut Xlsx<R>,
     name: &str,
     limits: &TemplateReadLimits,
     check: &mut F,
@@ -566,7 +571,7 @@ pub(super) fn range<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
             return Err(limit("workbook cell bytes"));
         }
         bytes = bytes
-            .checked_add(std::mem::size_of::<Data>())
+            .checked_add(mem::size_of::<Data>())
             .and_then(|n| n.checked_add(text))
             .ok_or_else(|| limit("workbook cell data bytes"))?;
         if bytes > limits.max_cell_data_bytes {

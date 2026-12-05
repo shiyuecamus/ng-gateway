@@ -5,19 +5,21 @@
 
 mod history;
 mod list;
+mod mutation;
 pub(crate) mod native;
 mod receiving;
 pub(crate) mod recovery;
 mod registration;
 
+use crate::{
+    control_operation::mutation::{
+        GrantDispatch, Reconcile, RecordCompletion, RecordTransition, RequestCancellation,
+    },
+    writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
+};
 use native::AuditArguments;
-
-use super::control_authority::{ControlAuthorityRepository, JsonLimits};
-use crate::auth_identity::AuthIdentityRepository;
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, DispatchAuthorization},
+    authentication::{AuthenticatedPrincipal, DispatchAuthorization, SessionProof},
     domain::{
         control::{
             ControlCancellation, ControlCapacity, ControlOperation, ControlOperationEvent,
@@ -25,13 +27,26 @@ use ng_gateway_domain::{
         },
         control_request::CancelControlRequest,
     },
-    error::{storage::StorageError, NGResult},
+    error::{
+        auth::AuthError,
+        storage::{StorageError, WriterError},
+        NGError, NGResult,
+    },
     json_copy::{self, CopyError, Source},
     ports::control_history::{
         ControlHistoryPage, ControlHistoryReader, ControlHistorySnapshot, ControlOperationSearch,
     },
     web::input::InputRetention,
 };
+use std::{
+    io::{Error as IoError, Result as StdResult, Write},
+    mem,
+    sync::Arc,
+};
+
+use super::control_authority::{ControlAuthorityRepository, JsonLimits};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use ng_gateway_models::control::{
     binding::{ControlBinding, ControlBindingError, ControlFootprint, PhysicalAuthorityId},
     phase::ControlSendPhase,
@@ -46,26 +61,27 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, QueryResult,
     Statement, TransactionTrait, Value,
 };
-use serde::Serialize;
-use serde_json::Value as JsonValue;
+use serde::{de::value::Error as ValueError, Serialize};
+use serde_json::{Error as JsonError, Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use std::io::{self, Write};
 use thiserror::Error;
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum ControlError {
+    #[error(transparent)]
+    Writer(#[from] WriterError),
     /// Original-domain receiving storage could not admit control data.
     #[error("control data admission refused")]
     ReceivingCapacity,
     #[error(transparent)]
-    Authorization(#[from] ng_gateway_domain::error::auth::AuthError),
+    Authorization(#[from] AuthError),
     #[error("operator cancellation is unsupported or too late for operation {0}")]
     CancellationUnavailable(Uuid),
     #[error(transparent)]
     Database(#[from] DbErr),
     #[error(transparent)]
-    Encoding(#[from] serde_json::Error),
+    Encoding(#[from] JsonError),
     #[error(transparent)]
     Binding(#[from] ControlBindingError),
     #[error("invalid control input: {0}")]
@@ -154,6 +170,7 @@ struct StoredOperation {
 /// Durable control reads and mutations bound to this installation's original pool.
 pub struct SqliteControlOperations {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
 }
 
 /// Read retained operation discovery from the installed SQLite pool.
@@ -222,9 +239,19 @@ impl ControlHistoryReader for SqliteControlHistoryReader {
 }
 
 impl SqliteControlOperations {
+    /// Keep accepted physical completions independent of discretionary SQL demand.
+    fn write_admission(class: WriteClass, owned_bytes: usize) -> WriteAdmission {
+        WriteAdmission {
+            class,
+            bytes: owned_bytes,
+            work: 1,
+            deadline: None,
+        }
+    }
+
     /// Install the durable operation owner without exposing the underlying connection.
-    pub(super) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(super) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
+        Self { db, writer }
     }
 
     /// Read the operation's retained protocol outcome from the installed pool.
@@ -272,82 +299,19 @@ impl SqliteControlOperations {
         authorization: Option<DispatchAuthorization>,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
-        let db = &self.db;
-        let transaction = begin_write(db).await?;
-        let stored = required(&transaction, operation_id).await?;
-        compare_stage(&stored.operation, expected_state, expected_phase)?;
-        if let Some(witness) = authorization {
-            if stored.operation.principal != format!("user:{}", witness.user_id) {
-                return Err(invalid("dispatch user differs from registered principal"));
-            }
-            if stored.operation.target_snapshot["userAuthorization"]["credentialGeneration"]
-                .as_str()
-                != Some(witness.credential_generation.to_string().as_str())
-            {
-                return Err(invalid(
-                    "dispatch credential differs from registered authorization",
-                ));
-            }
-            let valid = transaction.query_one_raw(statement(
-                "SELECT 1 AS allowed FROM auth_policy_state p,auth_user_state a JOIN user u ON u.id=a.user_id WHERE p.id=1 AND p.revision=? AND a.user_id=? AND a.generation=? AND a.bootstrap_required=0 AND u.status=0",
-                vec![witness.policy_revision.into(), witness.user_id.into(), witness.credential_generation.into()])).await?.is_some();
-            if !valid {
-                return Err(invalid(
-                    "user authorization changed before the dispatch grant",
-                ));
-            }
-        } else if !stored.operation.principal.starts_with("app:") {
-            return Err(invalid(
-                "user control requires a current authorization witness",
-            ));
-        }
-        ControlAuthorityRepository::validate_for_operation(
-            &transaction,
-            stored.operation.channel_id,
-            stored.operation.device_id,
-            &stored.operation.binding,
-            stored.operation.authority_binding_revision,
-            &JsonLimits {
-                max_bytes: stored.max_request_bytes,
-                max_depth: stored.max_json_depth,
-                max_nodes: stored.max_json_nodes,
-            },
-            receiving,
-        )
-        .await?;
-        let operation = &stored.operation;
-        if operation.cancellation.is_some() && phase != ControlSendPhase::Cancel {
-            return Err(ControlError::CancellationUnavailable(operation_id));
-        }
-        if operation.deadline <= Utc::now() {
-            return Err(invalid("control deadline expired before dispatch grant"));
-        }
-        if !operation.state.permits_dispatch(
-            operation.phase,
-            operation.phase_mask,
-            phase,
-            operation.binding.requires_release,
-        ) {
-            return Err(transition_error(
-                operation,
-                ControlOperationState::Dispatching,
-            ));
-        }
-        append(
-            &transaction,
-            &stored,
-            ControlTransition {
-                state: ControlOperationState::Dispatching,
-                reason: format!("Durable send authorization for {phase:?}"),
-                evidence: authorization.map(|witness| serde_json::json!({"userId":witness.user_id,"credentialGeneration":witness.credential_generation.to_string(),"policyRevision":witness.policy_revision.to_string()})),
-            },
-            None,
-            Some(phase),
-            Utc::now(), receiving)
-        .await?;
-        let operation = required(&transaction, operation_id).await?.operation;
-        transaction.commit().await?;
-        Ok(operation)
+        let admission = Self::write_admission(WriteClass::Control, mem::size_of::<GrantDispatch>());
+        self.writer
+            .submit(admission, || {
+                Ok(GrantDispatch {
+                    operation_id,
+                    expected_state,
+                    expected_phase,
+                    phase,
+                    authorization,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
     }
 
     /// Serialize cancellation with grants in the same writer, without resolving another route.
@@ -359,100 +323,36 @@ impl SqliteControlOperations {
         policy_revision: i64,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
-        let db = &self.db;
         request
             .validate()
             .map_err(|error| invalid(&error.to_string()))?;
-        let transaction = begin_write(db).await?;
-        AuthIdentityRepository::guard_authorized_session(&transaction, principal, policy_revision)
-            .await?;
-        let stored = required(&transaction, operation_id).await?;
-        let operation = &stored.operation;
-        let actor = format!("user:{}", principal.user_id);
-        if operation.principal != actor {
-            return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
-        }
-        if operation.fingerprint != request.expected_fingerprint {
-            return Err(ControlError::IdempotencyConflict);
-        }
-        if let Some(existing) = &operation.cancellation {
-            if existing.idempotency_key != request.idempotency_key
-                || existing.reason != request.reason
-            {
-                return Err(ControlError::IdempotencyConflict);
-            }
-            transaction.commit().await?;
-            return Ok(stored.operation);
-        }
-        if transaction.query_one_raw(statement(
-            "SELECT 1 AS occupied FROM control_operation WHERE json_extract(cancellation_json,'$.principal')=? AND json_extract(cancellation_json,'$.idempotencyKey')=? LIMIT 1",
-            vec![actor.clone().into(),request.idempotency_key.clone().into()],
-        )).await?.is_some() {
-            return Err(ControlError::IdempotencyConflict);
-        }
-        let now = Utc::now();
-        if operation.deadline <= now
-            || !operation
-                .state
-                .permits_operator_cancel(operation.phase, operation.phase_mask)
-            || operation.scope != "control"
-            || !operation.binding.supports_operator_cancellation()
-        {
-            return Err(ControlError::CancellationUnavailable(operation_id));
-        }
-        ControlAuthorityRepository::validate_for_operation(
-            &transaction,
-            operation.channel_id,
-            operation.device_id,
-            &operation.binding,
-            operation.authority_binding_revision,
-            &JsonLimits {
-                max_bytes: stored.max_request_bytes,
-                max_depth: stored.max_json_depth,
-                max_nodes: stored.max_json_nodes,
-            },
-            receiving,
-        )
-        .await?;
-        let cancellation = ControlCancellation {
-            request_id: Uuid::new_v4(),
-            principal: actor.clone(),
-            idempotency_key: request.idempotency_key.clone(),
-            reason: request.reason.clone(),
-            requested_at: now,
-        };
-        let cancellation_json = canonical_json(
-            &serde_json::to_value(&cancellation)?,
-            stored.max_event_bytes,
-            stored.max_json_depth,
-            stored.max_json_nodes,
-        )?;
-        let state = if operation.state == ControlOperationState::Registered {
-            ControlOperationState::Cancelled
-        } else {
-            operation.state
-        };
-        let event = ControlOperationEvent { operation_id, sequence: operation.event_count.checked_add(1).ok_or(ControlError::AuditReservationExhausted)?, completion_fingerprint: None,
-            cancellation: Some(cancellation), previous_state: Some(operation.state), state, phase: operation.phase, actor: Some(actor),
-            reason: "Operator cancellation accepted before Operate; selected controls retain occupancy until correlated Cancel confirmation".into(), evidence: None, recorded_at: now };
-        // The compact row projection duplicates the immutable event's cancellation bytes.
-        let encoded_bytes = encoded_size(&event, stored.max_event_bytes)?
-            .checked_add(cancellation_json.len() as u64)
-            .ok_or(ControlError::AuditReservationExhausted)?;
-        if event.sequence > stored.max_events
-            || encoded_bytes > stored.max_event_bytes
-            || encoded_bytes
-                > stored
-                    .remaining_bytes
-                    .saturating_sub(stored.max_event_bytes)
-        {
-            return Err(ControlError::AuditReservationExhausted);
-        }
-        transaction.execute_raw(statement("INSERT INTO control_operation_event(operation_id,sequence,previous_state,state,phase,phase_mask,actor,reason,evidence,cancellation_json,recorded_at,encoded_bytes) VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?)",
-            vec![operation_id.to_string().into(),integer(event.sequence)?.into(),operation.state.to_string().into(),state.to_string().into(),operation.phase.map(|value|value.to_string()).into(),i32::from(operation.phase_mask).into(),event.actor.into(),event.reason.into(),cancellation_json.into(),now.to_rfc3339().into(),integer(encoded_bytes)?.into()])).await?;
-        let result = required(&transaction, operation_id).await?.operation;
-        transaction.commit().await?;
-        Ok(result)
+        let proof = SessionProof::try_from(principal)?;
+        let admission = Self::write_admission(
+            WriteClass::Control,
+            request
+                .reason
+                .len()
+                .saturating_add(request.expected_fingerprint.len())
+                .saturating_add(request.idempotency_key.len()),
+        );
+        self.writer
+            .submit(admission, || {
+                let copied = request
+                    .reason
+                    .len()
+                    .saturating_add(request.expected_fingerprint.len())
+                    .saturating_add(request.idempotency_key.len());
+                let input = self.writer.retain_input(copied)?;
+                Ok(RequestCancellation {
+                    operation_id,
+                    request: BackingOwner::new(request.clone(), input),
+                    proof,
+                    user_id: principal.user_id,
+                    policy_revision,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
     }
 
     /// Persist protocol evidence; this cannot grant a send or erase an unknown result.
@@ -464,52 +364,22 @@ impl SqliteControlOperations {
         transition: ControlTransition,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
-        let db = &self.db;
-        let transaction = begin_write(db).await?;
-        let stored = required(&transaction, operation_id).await?;
-        compare_stage(&stored.operation, expected_state, expected_phase)?;
-        let requires_evidence = matches!(
-            transition.state,
-            ControlOperationState::PartialServiceAccepted
-                | ControlOperationState::PartialProtocolCompleted
-                | ControlOperationState::Selected
-                | ControlOperationState::ReleasePending
-                | ControlOperationState::AwaitingTermination
-                | ControlOperationState::ProtocolSucceeded
-                | ControlOperationState::ProtocolRejected
-        ) || (transition.state == ControlOperationState::Cancelled
-            && stored.operation.phase == Some(ControlSendPhase::Cancel))
-            || (stored.operation.state == ControlOperationState::Registered
-                && transition.state == ControlOperationState::Indeterminate);
-        if requires_evidence && transition.evidence.as_ref().is_none_or(JsonValue::is_null) {
-            return Err(invalid(
-                "protocol state requires retained non-null evidence",
-            ));
+        let mut admission =
+            Self::write_admission(WriteClass::Completion, transition.reason.capacity());
+        if let Some(evidence) = &transition.evidence {
+            admission.charge_json(evidence, self.writer.application_work_limit())?;
         }
-        if stored.operation.state == ControlOperationState::Indeterminate
-            || !stored.operation.state.permits_transition(
-                stored.operation.phase,
-                stored.operation.phase_mask,
-                transition.state,
-                stored.operation.binding.requires_termination,
-                stored.operation.binding.requires_release,
-            )
-        {
-            return Err(transition_error(&stored.operation, transition.state));
-        }
-        append(
-            &transaction,
-            &stored,
-            transition,
-            None,
-            stored.operation.phase,
-            Utc::now(),
-            receiving,
-        )
-        .await?;
-        let operation = required(&transaction, operation_id).await?.operation;
-        transaction.commit().await?;
-        Ok(operation)
+        self.writer
+            .submit(admission, || {
+                Ok(RecordTransition {
+                    operation_id,
+                    expected_state,
+                    expected_phase,
+                    transition,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
     }
 
     /// Retain the owned driver's final report once, without resolving uncertainty or occupancy.
@@ -576,108 +446,18 @@ impl SqliteControlOperations {
         evidence: JsonValue,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
-        let db = &self.db;
-        if evidence.is_null() {
-            return Err(invalid("driver completion evidence cannot be null"));
-        }
-        let transaction = begin_write(db).await?;
-        let stored = required(&transaction, operation_id).await?;
-        let canonical = JsonLimits {
-            max_bytes: stored.max_event_bytes,
-            max_depth: stored.max_json_depth,
-            max_nodes: stored.max_json_nodes,
-        }
-        .canonical(&evidence, receiving)?;
-        let digest = Sha256::digest(canonical.as_bytes());
-        let hex_bytes = digest
-            .len()
-            .checked_mul(2)
-            .ok_or(ControlError::ReceivingCapacity)?;
-        let mut hex_credit = receiving
-            .budget()
-            .reserve(hex_bytes)
-            .ok_or(ControlError::ReceivingCapacity)?;
-        let fingerprint = hex::encode(digest);
-        if !hex_credit.shrink_to(fingerprint.capacity()) {
-            drop(fingerprint);
-            return Err(ControlError::ReceivingCapacity);
-        }
-        let fingerprint = BackingOwner::new(fingerprint, hex_credit);
-        if let Some(previous) = &stored.operation.completion_fingerprint {
-            let recorded = transaction.query_one_raw(statement(
-                "SELECT evidence FROM control_operation_event WHERE operation_id=? AND completion_fingerprint IS NOT NULL",
-                vec![operation_id.to_string().into()],
-            )).await?.ok_or(ControlError::AuditReservationExhausted)?;
-            if previous.as_str() != fingerprint.as_str() || {
-                // Compare the original typed text in place; no extra receiving String is born.
-                let text = crate::native_text::text(&recorded, "evidence")
-                    .map_err(|error| match error {
-                        crate::native_text::TextError::Database(error) => {
-                            ControlError::Database(error)
-                        }
-                        crate::native_text::TextError::Capacity => ControlError::ReceivingCapacity,
-                    })?
-                    .ok_or_else(|| {
-                        DbErr::from(sea_orm::TryGetError::Null("\"evidence\"".into()))
-                    })?;
-                text != canonical.as_str()
-            } {
-                return Err(ControlError::CompletionEvidenceConflict(operation_id));
-            }
-            transaction.commit().await?;
-            return Ok(stored.operation);
-        }
-        let event_fingerprint = receiving
-            .budget()
-            .format(format_args!("{fingerprint}"))
-            .map_err(|_| ControlError::ReceivingCapacity)?;
-        event_fingerprint.consume(|event_fingerprint| async {
-        json_copy::parse(receiving, &canonical)?.consume(|parsed| async {
-        let event = ControlOperationEvent {
-            operation_id,
-            sequence: stored
-                .operation
-                .event_count
-                .checked_add(1)
-                .ok_or(ControlError::AuditReservationExhausted)?,
-            cancellation: None,
-            completion_fingerprint: Some(event_fingerprint),
-            previous_state: Some(stored.operation.state),
-            state: stored.operation.state,
-            phase: stored.operation.phase,
-            actor: None,
-            reason:
-                "Owned driver invocation completed; evidence does not alter the durable outcome"
-                    .into(),
-            evidence: Some(parsed),
-            recorded_at: Utc::now(),
-        };
-        let encoded_bytes = encoded_size(&event, stored.max_event_bytes)?;
-        if event.sequence > stored.max_events || stored.remaining_bytes < stored.max_event_bytes {
-            return Err(ControlError::AuditReservationExhausted);
-        }
-        let mut args = AuditArguments::new(receiving)?;
-        args.display(format_args!("{operation_id}"))?;
-        args.long(integer(event.sequence)?)?;
-        args.retained(fingerprint)?;
-        args.display(format_args!("{}", event.state))?;
-        args.display(format_args!("{}", event.state))?;
-        match event.phase {
-            Some(phase) => args.display(format_args!("{phase}"))?,
-            None => args.nullable_text(None)?,
-        }
-        args.int(i32::from(stored.operation.phase_mask))?;
-        args.nullable_text(None)?;
-        args.text(&event.reason)?;
-        args.retained(canonical)?;
-        args.timestamp(event.recorded_at)?;
-        args.long(integer(encoded_bytes)?)?;
-        args.execute(&transaction, "INSERT INTO control_operation_event(operation_id,sequence,completion_fingerprint,previous_state,state,phase,phase_mask,actor,reason,evidence,recorded_at,encoded_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").await?;
-        let operation = required(&transaction, operation_id).await?.operation;
-        transaction.commit().await?;
-        Ok(operation)
-        }).await
-        }).await
+        let mut admission =
+            Self::write_admission(WriteClass::Completion, mem::size_of::<JsonValue>());
+        admission.charge_json(&evidence, self.writer.application_work_limit())?;
+        self.writer
+            .submit(admission, || {
+                Ok(RecordCompletion {
+                    operation_id,
+                    evidence,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
     }
 
     /// Verify late protocol evidence or record an operator's independent resolution.
@@ -687,197 +467,41 @@ impl SqliteControlOperations {
         resolution: ControlReconciliation,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
-        let db = &self.db;
-        let transaction = begin_write(db).await?;
-        let stored = required(&transaction, operation_id).await?;
-        // A unique late-selection note consumes a reserved evidence slot, not a graph edge.
-        let selection_note = matches!(
-            &resolution,
-            ControlReconciliation::VerifiedSelectionResponse { .. }
+        let mut admission = Self::write_admission(
+            WriteClass::Completion,
+            mem::size_of::<ControlReconciliation>(),
         );
-        let (transition, actor) = match resolution {
-            ControlReconciliation::VerifiedSelectionResponse { reason, evidence } => {
-                let phase = stored.operation.phase;
-                if !matches!(
-                    phase,
-                    Some(ControlSendPhase::Select | ControlSendPhase::SelectWithValue)
-                ) || phase.is_none_or(|phase| stored.operation.phase_mask & phase.bit() == 0)
-                    || stored.operation.phase_mask
-                        & (ControlSendPhase::Operate.bit() | ControlSendPhase::Cancel.bit())
-                        != 0
-                    || evidence.is_null()
-                {
-                    return Err(invalid("late selection requires its original Select grant and retained positive evidence"));
-                }
-                (
-                    ControlTransition {
-                        state: ControlOperationState::Indeterminate,
-                        reason,
-                        evidence: Some(serde_json::Value::Object(
-                            [("lateSelection".into(), evidence)].into_iter().collect(),
-                        )),
-                    },
-                    None,
-                )
+        let (reason, evidence) = match &resolution {
+            ControlReconciliation::VerifiedSelectionResponse { reason, evidence }
+            | ControlReconciliation::VerifiedCompletion {
+                reason, evidence, ..
             }
-            ControlReconciliation::VerifiedCompletion {
-                state,
-                reason,
-                evidence,
-            } => {
-                let phase = stored.operation.phase;
-                if !matches!(
-                    state,
-                    ControlOperationState::ProtocolSucceeded
-                        | ControlOperationState::ProtocolRejected
-                        | ControlOperationState::PartialProtocolCompleted
-                        | ControlOperationState::FailedBeforeDispatch
-                ) || evidence.is_null()
-                    || !(matches!(
-                        phase,
-                        Some(
-                            ControlSendPhase::Operate
-                                | ControlSendPhase::Action
-                                | ControlSendPhase::ParameterWrite
-                        )
-                    ) || (state == ControlOperationState::ProtocolRejected
-                        && matches!(
-                            phase,
-                            Some(ControlSendPhase::Select | ControlSendPhase::SelectWithValue)
-                        )))
-                    || phase.is_none_or(|phase| stored.operation.phase_mask & phase.bit() == 0)
-                {
-                    return Err(invalid("late protocol result requires its original send grant and verifiable evidence"));
-                }
-                (
-                    ControlTransition {
-                        state,
-                        reason,
-                        evidence: Some(evidence),
-                    },
-                    None,
-                )
-            }
-            ControlReconciliation::VerifiedCancelResponse { reason, evidence } => {
-                if stored.operation.phase != Some(ControlSendPhase::Cancel)
-                    || stored.operation.phase_mask & ControlSendPhase::Cancel.bit() == 0
-                    || stored.operation.phase_mask
-                        & (ControlSendPhase::Select.bit() | ControlSendPhase::SelectWithValue.bit())
-                        == 0
-                    || stored.operation.phase_mask & ControlSendPhase::Operate.bit() != 0
-                    || evidence.is_null()
-                {
-                    return Err(invalid(
-                        "late Cancel requires a selected control, its own grant and verifiable response",
-                    ));
-                }
-                (
-                    ControlTransition {
-                        state: ControlOperationState::Cancelled,
-                        reason,
-                        evidence: Some(evidence),
-                    },
-                    None,
-                )
-            }
-            ControlReconciliation::VerifiedRetainedOutcome { reason, evidence } => {
-                if !stored.operation.binding.requires_release
-                    || stored.operation.phase != Some(ControlSendPhase::Operate)
-                    || stored.operation.phase_mask & ControlSendPhase::Operate.bit() == 0
-                    || stored.operation.phase_mask
-                        & (ControlSendPhase::Select.bit() | ControlSendPhase::SelectWithValue.bit())
-                        == 0
-                    || retained_state_from_evidence(&evidence).is_err()
-                {
-                    return Err(invalid(
-                        "late Operate result cannot bypass selected release ownership",
-                    ));
-                }
-                (
-                    ControlTransition {
-                        state: ControlOperationState::ReleasePendingLate,
-                        reason,
-                        evidence: Some(evidence),
-                    },
-                    None,
-                )
-            }
-            ControlReconciliation::VerifiedReleaseResponse {
-                state,
-                reason,
-                evidence,
-            } => {
-                if !stored.operation.binding.requires_release
-                    || stored.operation.phase != Some(ControlSendPhase::Cancel)
-                    || stored.operation.phase_mask & ControlSendPhase::Cancel.bit() == 0
-                    || stored.operation.phase_mask & ControlSendPhase::Operate.bit() == 0
-                    || evidence.is_null()
-                    || Self::retained_outcome_on(&transaction, operation_id).await? != state
-                {
-                    return Err(invalid(
-                        "late release differs from its retained Operate result or Cancel grant",
-                    ));
-                }
-                (
-                    ControlTransition {
-                        state,
-                        reason,
-                        evidence: Some(evidence),
-                    },
-                    None,
-                )
-            }
+            | ControlReconciliation::VerifiedCancelResponse { reason, evidence }
+            | ControlReconciliation::VerifiedRetainedOutcome { reason, evidence }
+            | ControlReconciliation::VerifiedReleaseResponse {
+                reason, evidence, ..
+            } => (reason, evidence),
             ControlReconciliation::Operator {
                 principal,
                 reason,
                 evidence,
+                ..
             } => {
-                validate_text(&principal, 512, "reconciliation principal")?;
-                if evidence.is_null() {
-                    return Err(invalid(
-                        "operator resolution requires recorded verification evidence",
-                    ));
-                }
-                (
-                    ControlTransition {
-                        state: ControlOperationState::ResolvedByOperator,
-                        reason,
-                        evidence: Some(evidence),
-                    },
-                    Some(principal),
-                )
+                admission.charge_bytes(principal.capacity())?;
+                (reason, evidence)
             }
         };
-        let valid_selection_note = selection_note
-            && stored.operation.state == ControlOperationState::Indeterminate
-            && transition.state == ControlOperationState::Indeterminate;
-        if !matches!(
-            stored.operation.state,
-            ControlOperationState::Indeterminate | ControlOperationState::ReleasePendingLate
-        ) || (!valid_selection_note
-            && !stored.operation.state.permits_transition(
-                stored.operation.phase,
-                stored.operation.phase_mask,
-                transition.state,
-                stored.operation.binding.requires_termination,
-                stored.operation.binding.requires_release,
-            ))
-        {
-            return Err(transition_error(&stored.operation, transition.state));
-        }
-        append(
-            &transaction,
-            &stored,
-            transition,
-            actor,
-            stored.operation.phase,
-            Utc::now(),
-            receiving,
-        )
-        .await?;
-        let operation = required(&transaction, operation_id).await?.operation;
-        transaction.commit().await?;
-        Ok(operation)
+        admission.charge_bytes(reason.capacity())?;
+        admission.charge_json(evidence, self.writer.application_work_limit())?;
+        self.writer
+            .submit(admission, || {
+                Ok(Reconcile {
+                    operation_id,
+                    resolution,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
     }
 
     async fn retained_outcome_on<C: ConnectionTrait>(
@@ -1084,12 +708,12 @@ fn operation_from_row(row: QueryResult) -> Result<StoredOperation, ControlError>
         state: row
             .try_get::<String>("", "state")?
             .parse()
-            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+            .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
         phase: row
             .try_get::<Option<String>>("", "phase")?
             .map(|value| value.parse())
             .transpose()
-            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+            .map_err(|error: ValueError| DbErr::Type(error.to_string()))?,
         phase_mask: u8::try_from(row.try_get::<i32>("", "phase_mask")?)
             .map_err(|_| invalid("invalid stored phase mask"))?,
         event_count: nonnegative(row.try_get("", "event_count")?)?,
@@ -1307,7 +931,7 @@ pub(crate) fn canonical_json(
             JsonValue::Object(values) => {
                 let mut keys = values.keys().collect::<Vec<_>>();
                 keys.sort_unstable();
-                let mut map = serde_json::Map::new();
+                let mut map = Map::new();
                 for key in keys {
                     map.insert(key.clone(), normalize(&values[key], depth - 1, nodes)?);
                 }
@@ -1356,15 +980,15 @@ struct Counter {
     maximum: u64,
 }
 impl Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.used = self
             .used
             .checked_add(bytes.len() as u64)
             .filter(|used| *used <= self.maximum)
-            .ok_or_else(|| io::Error::other("control encoded payload limit exceeded"))?;
+            .ok_or_else(|| IoError::other("control encoded payload limit exceeded"))?;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -1378,7 +1002,7 @@ pub(crate) fn encoded_size(value: &impl Serialize, maximum: u64) -> Result<u64, 
 }
 
 /// Preserve operational conflicts and validation failures at every host/API entry point.
-impl From<ControlError> for ng_gateway_domain::error::NGError {
+impl From<ControlError> for NGError {
     fn from(error: ControlError) -> Self {
         if matches!(error, ControlError::ReceivingCapacity) {
             return Self::DataAdmission;

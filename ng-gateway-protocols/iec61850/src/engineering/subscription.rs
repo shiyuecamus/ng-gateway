@@ -8,6 +8,7 @@ use super::{
     Server,
 };
 use crate::{
+    engineering::{mapping::Rules, network::GooseNetwork},
     error::ProtocolError,
     mms::{
         alternate::Selection as AccessSelection,
@@ -15,6 +16,7 @@ use crate::{
         model::{Limits as TypeLimits, Shape},
     },
 };
+use std::mem;
 
 /// An exact source selection; no first AP, subnetwork, control or data-set fallback.
 pub struct Selection<'a> {
@@ -49,7 +51,7 @@ pub struct Plan<'model> {
     /// Original network parameters and decimal timing declarations.
     pub address: &'model GooseAddress,
     /// Canonical explicit communication facts, with no publisher MAC or implicit VLAN tag.
-    pub network: super::network::GooseNetwork,
+    pub network: GooseNetwork,
     /// Ordered declared data-set members, including repeats and access selectors.
     pub declaration: &'model DataSet,
     /// Exact corresponding observed MMS data set; it is never substituted by SCL types.
@@ -78,7 +80,7 @@ impl<'model> Plan<'model> {
         declaration: &'model Server,
         observation: &'model Server,
         selection: Selection<'_>,
-        mapping: Option<super::mapping::Rules>,
+        mapping: Option<Rules>,
         limits: Limits,
         type_charge: &mut usize,
         checkpoint: &mut dyn FnMut() -> Result<(), ProtocolError>,
@@ -193,7 +195,7 @@ impl<'model> Plan<'model> {
             observed.compile_member_shapes(observation, limits.types, type_charge, &mut work)?;
         let relationship_bytes = members
             .len()
-            .checked_mul(std::mem::size_of::<Relationship>())
+            .checked_mul(mem::size_of::<Relationship>())
             .ok_or(ProtocolError::AllocationFailed)?;
         *type_charge = type_charge
             .checked_add(relationship_bytes)

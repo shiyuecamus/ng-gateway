@@ -1,4 +1,7 @@
-use ng_gateway_sdk::retry::{RetryController, RetryDecision, RetryPolicy};
+use ng_gateway_sdk::{
+    error::DriverError,
+    retry::{RetryController, RetryDecision, RetryPolicy},
+};
 use std::{error::Error, time::Duration};
 
 #[test]
@@ -127,7 +130,7 @@ fn invalid_numeric_policies_are_refused_without_normalization() {
     for policy in invalid {
         assert!(matches!(
             RetryController::try_from(&policy),
-            Err(ng_gateway_sdk::error::DriverError::ConfigurationError(_))
+            Err(DriverError::ConfigurationError(_))
         ));
     }
 }

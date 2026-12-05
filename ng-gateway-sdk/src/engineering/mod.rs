@@ -7,6 +7,7 @@ pub mod namespaces;
 use crate::{
     admission::ByteLease,
     allocation::{BackingOwner, Shared},
+    engineering::{declarations::IedContract, model_input::ModelInput},
     error::{DriverError, DriverResult},
     ffi::client::HostObject,
 };
@@ -16,7 +17,12 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use downcast_rs::{impl_downcast, DowncastSync};
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, str::FromStr, sync::Arc, time::Instant};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -39,8 +45,8 @@ impl From<AssetDigest> for [u8; 32] {
         value.0
     }
 }
-impl fmt::Display for AssetDigest {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for AssetDigest {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         for byte in self.0 {
             write!(output, "{byte:02x}")?;
         }
@@ -398,7 +404,7 @@ impl<'a> CompileContext<'a> {
             return Err(DriverError::ServiceUnavailable);
         }
         if Instant::now() >= self.deadline {
-            return Err(DriverError::Timeout(std::time::Duration::ZERO));
+            return Err(DriverError::Timeout(Duration::ZERO));
         }
         Ok(())
     }
@@ -490,7 +496,7 @@ pub enum DeclarationSource {
         /// Digest of the original full captured publication/snapshot, not a current contract hash.
         snapshot_digest: AssetDigest,
         /// Full canonical declaration contract with inseparable host byte admission.
-        contract: Arc<Compiled<declarations::IedContract>>,
+        contract: Arc<Compiled<IedContract>>,
     },
 }
 
@@ -568,7 +574,7 @@ pub trait Originals: Send + Sync + 'static {
         &self,
         digest: AssetDigest,
         context: ReadContext,
-    ) -> DriverResult<model_input::ModelInput>;
+    ) -> DriverResult<ModelInput>;
     /// Reserve host-global count/bytes before CPU work, retain its job through actual join,
     /// and attach result admission before returning across the native boundary.
     async fn compile(
@@ -586,11 +592,7 @@ impl Originals for Unavailable {
     async fn read(&self, _: AssetDigest, _: ReadContext) -> DriverResult<Original> {
         Err(DriverError::ServiceUnavailable)
     }
-    async fn model_input(
-        &self,
-        _: AssetDigest,
-        _: ReadContext,
-    ) -> DriverResult<model_input::ModelInput> {
+    async fn model_input(&self, _: AssetDigest, _: ReadContext) -> DriverResult<ModelInput> {
         Err(DriverError::ServiceUnavailable)
     }
     async fn compile(
@@ -609,6 +611,7 @@ mod declaration_source_tests {
     use declarations::{
         DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
     };
+    use std::error::Error as StdError;
 
     fn contract() -> IedContract {
         let digest = AssetDigest::from([1; 32]);
@@ -637,8 +640,7 @@ mod declaration_source_tests {
     }
 
     #[test]
-    fn capture_role_digest_and_complete_retention_must_agree(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn capture_role_digest_and_complete_retention_must_agree() -> Result<(), Box<dyn StdError>> {
         let digest = AssetDigest::from([2; 32]);
         let now = Utc::now();
         let published = Provenance::Mms {

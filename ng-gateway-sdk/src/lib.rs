@@ -11,6 +11,7 @@ pub mod error;
 #[doc(hidden)]
 pub mod ffi;
 pub mod ingress;
+pub mod installation;
 pub mod log;
 pub mod mqtt;
 pub mod northward;

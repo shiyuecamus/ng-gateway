@@ -6,7 +6,7 @@ use crate::configuration::PayloadCounter;
 use ng_gateway_domain::{
     domain::{
         app::{AppActivation, ChangeAppStatus, NewApp, UpdateApp},
-        app_sub::{AppSubSelection, AppSubUpdate, NewAppSub},
+        app_sub::{AppSubSelection, AppSubUpdate, NewAppSub, SubscriptionChange},
         resource_quota::{
             app_configuration::AppConfigurationQuotaSnapshot,
             northward_app_queue::{AppQueueQuotaChangeRequest, AppQueueQuotaPhase},
@@ -17,8 +17,8 @@ use ng_gateway_domain::{
     lifecycle::StartupContext,
     ports::{
         app::{
-            AppActivationUpdate, AppConfigurationStore, AppDeletionStore, AppQueueScope,
-            AppQueueStore,
+            AppActivationUpdate, AppConfigurationStore, AppDeletionStore, AppQueueAuthority,
+            AppQueueScope, AppQueueStore,
         },
         app_sub::AppSubStore,
         runtime_quotas::QuotaPublicationGrant,
@@ -37,7 +37,10 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tokio::sync::{oneshot, Mutex};
+use tokio::{
+    runtime::Handle,
+    sync::{oneshot, Mutex},
+};
 use tokio_util::sync::CancellationToken;
 
 mod capacity;
@@ -101,7 +104,7 @@ pub(crate) struct AppConfigurationPersistence {
 
 /// One owner serializes app config commits and retains activation after HTTP loss.
 pub(crate) struct AppConfigurationOwner {
-    host_runtime: tokio::runtime::Handle,
+    host_runtime: Handle,
     /// The existing manager's original process domain, never an equivalent quota.
     original: ByteBudget,
     configuration: Arc<dyn AppConfigurationStore>,
@@ -117,12 +120,12 @@ pub(crate) struct AppConfigurationOwner {
     capacity: Arc<AppConfigurationCapacity>,
     /// Original shared runtime atomics remain live across HTTP requests and patches.
     settings: Northward,
-    stopping: AtomicBool,
+    stopping: Arc<AtomicBool>,
 }
 
 impl AppConfigurationOwner {
     pub(crate) fn new(
-        host_runtime: tokio::runtime::Handle,
+        host_runtime: Handle,
         persistence: AppConfigurationPersistence,
         manager: Arc<NGNorthwardManager>,
         events: Arc<NorthwardEventsBus>,
@@ -151,14 +154,14 @@ impl AppConfigurationOwner {
             }),
             capacity: Arc::new(AppConfigurationCapacity::new(limits)),
             settings,
-            stopping: AtomicBool::new(false),
+            stopping: Arc::new(AtomicBool::new(false)),
         }))
     }
 
     /// Observe the owner that actually admits app configuration work.
     pub(crate) fn quota_snapshot(&self) -> AppConfigurationQuotaSnapshot {
         self.capacity
-            .snapshot(!self.stopping.load(Ordering::Acquire))
+            .snapshot(!self.shutdown_token.is_cancelled() && !self.stopping.load(Ordering::Acquire))
     }
 
     /// Restore installed app revisions and subscriptions in the original startup order.
@@ -282,7 +285,10 @@ impl AppConfigurationOwner {
 
     /// Recheck the admitted request's authority and deadline before publication.
     fn check(&self, input: &RequestInput<()>) -> NGResult<()> {
-        if self.stopping.load(Ordering::Acquire) || input.check().is_err() {
+        if self.shutdown_token.is_cancelled()
+            || self.stopping.load(Ordering::Acquire)
+            || input.check().is_err()
+        {
             return Err(NGError::ServiceUnavailable);
         }
         Ok(())
@@ -430,26 +436,44 @@ impl AppConfigurationOwner {
             }
             Operation::CreateSubscription(input) => {
                 self.check(context)?;
-                let mut prepared = None;
+                let expected = self.subscriptions.owner(input.app_id).await?;
+                let prepared = self.prepare_subscription(AppSubSelection {
+                    app_id: input.app_id,
+                    app_disabled: expected.disabled,
+                    all_devices: input.all_devices,
+                    device_ids: input.device_ids.as_deref(),
+                    priority: input.priority,
+                })?;
+                self.check(context)?;
                 self.subscriptions
-                    .create(input, &mut |selection| {
-                        prepared = self.prepare_subscription(selection)?;
-                        self.check(context)
-                    })
+                    .commit(
+                        SubscriptionChange::Create { input, expected },
+                        context.storage_credit().clone(),
+                        context.origin().deadline(),
+                    )
                     .await?;
                 if let Some(prepared) = prepared {
                     self.manager.update_subscription(prepared).await?;
                 }
                 Ok(())
             }
-            Operation::UpdateSubscription(input) => {
+            Operation::UpdateSubscription(patch) => {
                 self.check(context)?;
-                let mut prepared = None;
+                let expected = self
+                    .subscriptions
+                    .preimage(patch.id, context.storage_credit())
+                    .await?;
+                if !patch.has_changes() {
+                    return self.check(context);
+                }
+                let prepared = self.prepare_subscription(patch.resolve(expected.selection()))?;
+                self.check(context)?;
                 self.subscriptions
-                    .update(input, &mut |selection| {
-                        prepared = self.prepare_subscription(selection)?;
-                        self.check(context)
-                    })
+                    .commit(
+                        SubscriptionChange::Update { patch, expected },
+                        context.storage_credit().clone(),
+                        context.origin().deadline(),
+                    )
                     .await?;
                 if let Some(prepared) = prepared {
                     self.manager.update_subscription(prepared).await?;
@@ -457,9 +481,14 @@ impl AppConfigurationOwner {
                 Ok(())
             }
             Operation::DeleteSubscription(id) => {
+                self.check(context)?;
                 let app_id = self
                     .subscriptions
-                    .delete(id, &|| self.check(context))
+                    .commit(
+                        SubscriptionChange::Delete { id },
+                        context.storage_credit().clone(),
+                        context.origin().deadline(),
+                    )
                     .await?;
                 self.manager.remove_subscription(app_id);
                 Ok(())
@@ -569,10 +598,15 @@ impl AppConfigurationOwner {
         grant.check()?;
         let Some(committed) = self
             .app_queue
-            .commit(AppQueueScope { app_id, actor_id }, request, &|| {
-                self.check(context)?;
-                grant.check()
-            })
+            .commit(
+                AppQueueScope { app_id, actor_id },
+                request,
+                AppQueueAuthority {
+                    request: context.origin().clone(),
+                    stopping: Arc::clone(&self.stopping),
+                    grant: grant.clone(),
+                },
+            )
             .await?
         else {
             return Ok(());
@@ -687,7 +721,7 @@ impl AppConfigurationOwner {
                             updated,
                             subscriptions,
                             Arc::clone(&self.events),
-                            self.shutdown_token.child_token(),
+                            CancellationToken::new(),
                             start_timeout_ms,
                         )
                         .await
@@ -771,39 +805,62 @@ fn parse_revision(raw: &str) -> NGResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{northward::loader::NorthwardRegistration, southward::NGSouthwardManager};
+    use crate::{
+        northward::loader::NorthwardRegistration,
+        request_input_fixture,
+        southward::{NGSouthwardManager, SubscriptionFilter},
+    };
     use async_trait::async_trait;
     use dashmap::DashMap;
     use ng_gateway_common::metrics::{channel::bounded, NGMetricsHub};
     use ng_gateway_domain::{
-        domain::{configuration::ConfigurationState, native_artifact::NorthwardProbeInfo},
+        domain::{
+            configuration::ConfigurationState, native_artifact::NorthwardProbeInfo,
+            system_settings::PatchNorthwardSettingsRequest,
+        },
+        error::NGError,
         settings::{AppConfigurationSettings, ExtensionStoreSettings, Southward},
     };
     use ng_gateway_models::{
         artifact_platform::{BinaryArch, BinaryOsType},
         change::{NullablePatch, Patch},
     };
-    use ng_gateway_runtime::allocation::Shared;
+    use ng_gateway_runtime::{admission::ByteBudget as AdmissionByteBudget, allocation::Shared};
     use ng_gateway_sdk::{
+        allocation::{PreparedShared, Shared as AllocationShared},
         delivery::{DeliveryRequest, DeliveryTicket},
-        error::NorthwardResult,
+        engineering,
+        error::{NorthwardError, NorthwardResult},
         northward::{
             model::QueuePolicy, NorthwardInitContext, Plugin, PluginConfig, PluginFactory,
         },
         retry::RetryPolicy,
-        supervision::state::{ConnectionState, Phase},
+        revocation,
+        supervision::{
+            observer::NorthwardObserverLabels,
+            state::{ConnectionState, Phase},
+        },
     };
     use ng_gateway_test_support::sqlite::InstalledSqlite;
     use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-    use std::{sync::atomic::AtomicBool, time::Duration};
-    use tokio::sync::{watch, Semaphore};
+    use serde_json::Value;
+    use std::{
+        error::Error as StdError, io::ErrorKind as StdErrorKind, sync::atomic::AtomicBool,
+        time::Duration,
+    };
+    use tokio::{
+        runtime::Handle,
+        sync::{watch, Semaphore},
+        time::{self, Instant},
+    };
+    use watch::{Receiver, Sender};
 
     #[derive(Debug)]
     struct TestConfig;
     impl PluginConfig for TestConfig {}
 
     struct DelayedPlugin {
-        state: watch::Sender<Arc<ConnectionState>>,
+        state: Sender<Arc<ConnectionState>>,
     }
 
     #[async_trait]
@@ -814,18 +871,16 @@ mod tests {
         async fn stop(&self) -> NorthwardResult<()> {
             Ok(())
         }
-        fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+        fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
             self.state.subscribe()
         }
         async fn submit_delivery(
             &self,
             request: DeliveryRequest,
         ) -> NorthwardResult<DeliveryTicket> {
-            Err(
-                ng_gateway_sdk::error::NorthwardError::CapabilityNotSupported {
-                    capability_id: format!("delivery:{}", request.delivery_id),
-                },
-            )
+            Err(NorthwardError::CapabilityNotSupported {
+                capability_id: format!("delivery:{}", request.delivery_id),
+            })
         }
     }
 
@@ -842,22 +897,21 @@ mod tests {
         async fn create_plugin(
             &self,
             context: NorthwardInitContext,
-        ) -> NorthwardResult<ng_gateway_sdk::allocation::Shared<dyn Plugin>> {
+        ) -> NorthwardResult<AllocationShared<dyn Plugin>> {
             let output_storage =
-                ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
-                    .map_err(
-                        |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                            reason: format!("fixture plugin output admission refused: {error}"),
-                        },
-                    )?;
+                PreparedShared::try_new(&context.allocation_budget).map_err(|error| {
+                    NorthwardError::RuntimeError {
+                        reason: format!("fixture plugin output admission refused: {error}"),
+                    }
+                })?;
 
             if context.app_id <= 0 {
-                return Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {
+                return Err(NorthwardError::ConfigurationError {
                     message: "test app id must be positive".into(),
                 });
             }
             if self.fail_next_create.swap(false, Ordering::AcqRel) {
-                return Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {
+                return Err(NorthwardError::ConfigurationError {
                     message: "test plugin rejected candidate configuration".into(),
                 });
             }
@@ -865,11 +919,9 @@ mod tests {
             self.release
                 .acquire()
                 .await
-                .map_err(
-                    |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                        reason: error.to_string(),
-                    },
-                )?
+                .map_err(|error| NorthwardError::RuntimeError {
+                    reason: error.to_string(),
+                })?
                 .forget();
             let phase = if self.connect_new.load(Ordering::Acquire) {
                 Phase::Connected
@@ -879,29 +931,22 @@ mod tests {
             let initial = ConnectionState::arc_now(phase, 1);
             context
                 .observer_factory
-                .create_northward(
-                    ng_gateway_sdk::supervision::observer::NorthwardObserverLabels {
-                        app_id: context.app_id,
-                        plugin_kind: Arc::from("configuration-fixture"),
-                    },
-                )
+                .create_northward(NorthwardObserverLabels {
+                    app_id: context.app_id,
+                    plugin_kind: Arc::from("configuration-fixture"),
+                })
                 .on_state(&initial);
             let (state, _) = watch::channel(initial);
             Ok(output_storage
                 .initialize(DelayedPlugin { state })
-                .map_err(
-                    |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
-                        reason: format!("plugin output initialization failed: {error}"),
-                    },
-                )?
-                .map(|value| value as &dyn ng_gateway_sdk::northward::Plugin))
+                .map_err(|error| NorthwardError::RuntimeError {
+                    reason: format!("plugin output initialization failed: {error}"),
+                })?
+                .map(|value| value as &dyn Plugin))
         }
-        fn convert_plugin_config(
-            &self,
-            config: serde_json::Value,
-        ) -> NorthwardResult<Arc<dyn PluginConfig>> {
+        fn convert_plugin_config(&self, config: Value) -> NorthwardResult<Arc<dyn PluginConfig>> {
             if !config.is_object() {
-                return Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {
+                return Err(NorthwardError::ConfigurationError {
                     message: "test plugin config must be an object".into(),
                 });
             }
@@ -915,7 +960,7 @@ mod tests {
             if previous.downcast_ref::<TestConfig>().is_none()
                 || candidate.downcast_ref::<TestConfig>().is_none()
             {
-                return Err(ng_gateway_sdk::error::NorthwardError::ConfigurationError {
+                return Err(NorthwardError::ConfigurationError {
                     message: "test plugin config type changed".into(),
                 });
             }
@@ -924,8 +969,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_http_waiter_does_not_detach_app_activation(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    async fn cancelled_http_waiter_does_not_detach_app_activation() -> Result<(), Box<dyn StdError>>
+    {
         let installed = InstalledSqlite::new().await?;
         let (storage, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
         let apps = storage.app_configuration_store();
@@ -942,18 +987,18 @@ mod tests {
             Arc::new(DashMap::new()),
             Arc::clone(&metrics),
             Arc::new(Southward::default()),
-            Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            Arc::new(ng_gateway_sdk::engineering::Unavailable),
+            Arc::new(revocation::Unavailable),
+            Arc::new(engineering::Unavailable),
             {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                let root = AdmissionByteBudget::control_bytes().expect("test root layout");
+                AdmissionByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
-            },
-            tokio::runtime::Handle::current(),
+            }
+            .into(),
+            Handle::current(),
         )?);
         let started = Arc::new(Semaphore::new(0));
         let release = Arc::new(Semaphore::new(0));
@@ -967,11 +1012,7 @@ mod tests {
                 fail_next_create: Arc::clone(&fail_next_create),
                 connect_new: Arc::clone(&connect_new),
             })
-            .map_err(|error| {
-                ng_gateway_domain::error::NGError::Error(format!(
-                    "fixture factory admission refused: {error}"
-                ))
-            })?
+            .map_err(|error| NGError::Error(format!("fixture factory admission refused: {error}")))?
             .map(|value| value as &dyn PluginFactory);
         plugins.insert(
             3,
@@ -998,7 +1039,7 @@ mod tests {
             Arc::clone(&metrics),
             southward,
             storage.app_extensions(),
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             ExtensionStoreSettings::default(),
         )?;
         let (sender, event_receiver) = bounded(&metrics, "app-config-test-events", 4)?;
@@ -1007,7 +1048,7 @@ mod tests {
             "app_configuration": {"max_pending": 1}
         }))?;
         let owner = AppConfigurationOwner::new(
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             persistence(),
             Arc::clone(&manager),
             events,
@@ -1023,14 +1064,14 @@ mod tests {
             queue_policy: QueuePolicy::default(),
         };
         let waiter_owner = Arc::clone(&owner);
-        let input = crate::request_input_fixture::input(&owner.original, || create)?;
+        let input = request_input_fixture::input(&owner.original, || create)?;
         let mut waiter =
             tokio::spawn(async move { waiter_owner.create(input, None).await.into_parts().value });
-        match tokio::time::timeout(Duration::from_secs(3), started.acquire()).await {
+        match time::timeout(Duration::from_secs(3), started.acquire()).await {
             Ok(Ok(permit)) => permit.forget(),
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => {
-                let result = tokio::time::timeout(Duration::from_secs(1), &mut waiter).await??;
+                let result = time::timeout(Duration::from_secs(1), &mut waiter).await??;
                 return Err(format!("app did not enter native start: {result:?}").into());
             }
         }
@@ -1038,7 +1079,7 @@ mod tests {
         assert_eq!(sample.pending.limit.0, 1);
         assert_eq!(sample.pending.used.0, 1);
         assert_eq!(sample.pending.peak.0, 1);
-        let blocked = crate::request_input_fixture::input(&owner.original, || NewApp {
+        let blocked = request_input_fixture::input(&owner.original, || NewApp {
             plugin_id: 3,
             name: "over the publication count".into(),
             description: None,
@@ -1048,19 +1089,17 @@ mod tests {
         })?;
         assert!(matches!(
             owner.create(blocked, None).await.into_parts().value,
-            Err(NGError::ResourceExhausted(_))
+            Err(NGError::AppConfigurationBusy)
         ));
         assert_eq!(owner.quota_snapshot().refused_pending.0, 1);
         waiter.abort();
         assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
         assert_eq!(owner.quota_snapshot().pending.used.0, 1);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), owner.shutdown())
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(20), owner.shutdown())
+            .await
+            .is_err());
         release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(3), owner.shutdown()).await??;
+        time::timeout(Duration::from_secs(3), owner.shutdown()).await??;
         assert_eq!(owner.quota_snapshot().pending.used.0, 0);
         assert!(!owner.quota_snapshot().accepting);
         let app = apps
@@ -1079,7 +1118,7 @@ mod tests {
         // The same real owner publishes subscription create/update/delete and keeps
         // the management resource independent of the app replacement byte limit.
         let subscription_owner = AppConfigurationOwner::new(
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             persistence(),
             Arc::clone(&manager),
             Arc::clone(&owner.events),
@@ -1093,34 +1132,33 @@ mod tests {
                 settings
             },
         )?;
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || NewAppSub {
-                app_id: app.id,
-                all_devices: true,
-                device_ids: None,
-                priority: 10,
-            })?;
+        let input = request_input_fixture::input(&subscription_owner.original, || NewAppSub {
+            app_id: app.id,
+            all_devices: true,
+            device_ids: None,
+            priority: 10,
+        })?;
         let foreign = ByteBudget::try_new(subscription_owner.original.limit())?;
         let foreign_ids = Shared::try_from_slice(&foreign, &[3])?;
         assert!(manager
             .southward_manager
-            .list_connected_devices(crate::southward::SubscriptionFilter::DeviceIds(foreign_ids))
+            .list_connected_devices(SubscriptionFilter::DeviceIds(foreign_ids))
             .is_err());
         let native_ids = Shared::try_from_slice(&subscription_owner.original, &[3, 3])?;
         let occupied = subscription_owner
             .original
             .reserve(subscription_owner.original.limit() - subscription_owner.original.used_bytes())
             .ok_or("fixture counter reservation failed")?;
-        let native = manager.southward_manager.list_connected_devices(
-            crate::southward::SubscriptionFilter::DeviceIds(native_ids.clone()),
-        );
+        let native = manager
+            .southward_manager
+            .list_connected_devices(SubscriptionFilter::DeviceIds(native_ids.clone()));
         println!(
             "CONNECTED_SNAPSHOT_FULL_DOMAIN accepted={} used={}",
             native.is_ok(),
             subscription_owner.original.used_bytes()
         );
         assert!(
-            matches!(native, Err(NGError::IoError(ref error)) if error.kind() == std::io::ErrorKind::OutOfMemory)
+            matches!(native, Err(NGError::IoError(ref error)) if error.kind() == StdErrorKind::OutOfMemory)
         );
         let routing: NGResult<()> =
             match SubscriptionInfo::new(&subscription_owner.original, app.id, true, None, 10) {
@@ -1166,17 +1204,16 @@ mod tests {
         drop(occupied);
         let recovered = manager
             .southward_manager
-            .list_connected_devices(crate::southward::SubscriptionFilter::DeviceIds(native_ids))?;
+            .list_connected_devices(SubscriptionFilter::DeviceIds(native_ids))?;
         assert!(recovered.is_empty());
         drop(recovered);
         assert!(subscriptions.find_by_app_id(app.id).await?.is_none());
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || NewAppSub {
-                app_id: app.id,
-                all_devices: true,
-                device_ids: None,
-                priority: 10,
-            })?;
+        let input = request_input_fixture::input(&subscription_owner.original, || NewAppSub {
+            app_id: app.id,
+            all_devices: true,
+            device_ids: None,
+            priority: 10,
+        })?;
         subscription_owner
             .create_subscription(input)
             .await
@@ -1189,25 +1226,23 @@ mod tests {
         assert!(stored.all_devices);
         assert!(manager.router.has_subscriptions(app.id));
         // Prepare before persistence; omitted IDs must retain the same transaction snapshot.
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
-                id: stored.id,
-                all_devices: Patch::Set(false),
-                device_ids: NullablePatch::Set(vec![9, 3, 9]),
-                priority: Patch::Set(12),
-            })?;
+        let input = request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
+            id: stored.id,
+            all_devices: Patch::Set(false),
+            device_ids: NullablePatch::Set(vec![9, 3, 9]),
+            priority: Patch::Set(12),
+        })?;
         subscription_owner
             .update_subscription(input)
             .await
             .into_parts()
             .value?;
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
-                id: stored.id,
-                all_devices: Patch::Keep,
-                device_ids: NullablePatch::Keep,
-                priority: Patch::Set(13),
-            })?;
+        let input = request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
+            id: stored.id,
+            all_devices: Patch::Keep,
+            device_ids: NullablePatch::Keep,
+            priority: Patch::Set(13),
+        })?;
         subscription_owner
             .update_subscription(input)
             .await
@@ -1243,7 +1278,7 @@ mod tests {
                 .map(|info| info.device_ids().to_vec()),
             Some(vec![3, 9])
         );
-        let context = crate::request_input_fixture::input(&subscription_owner.original, || ())?;
+        let context = request_input_fixture::input(&subscription_owner.original, || ())?;
         let occupied = subscription_owner
             .original
             .reserve(subscription_owner.original.limit() - subscription_owner.original.used_bytes())
@@ -1273,13 +1308,12 @@ mod tests {
         assert_eq!(saved.device_ids.as_deref(), Some(&[9, 3, 9][..]));
         assert!(manager.router.permits(app.id, 3));
 
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
-                id: stored.id,
-                all_devices: Patch::Keep,
-                device_ids: NullablePatch::Set(Vec::new()),
-                priority: Patch::Keep,
-            })?;
+        let input = request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
+            id: stored.id,
+            all_devices: Patch::Keep,
+            device_ids: NullablePatch::Set(Vec::new()),
+            priority: Patch::Keep,
+        })?;
         subscription_owner
             .update_subscription(input)
             .await
@@ -1292,13 +1326,12 @@ mod tests {
         assert_eq!(empty.device_ids.as_deref(), Some(&[][..]));
         assert_eq!(empty.priority, 13);
 
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
-                id: stored.id,
-                all_devices: Patch::Keep,
-                device_ids: NullablePatch::Clear,
-                priority: Patch::Set(11),
-            })?;
+        let input = request_input_fixture::input(&subscription_owner.original, || AppSubUpdate {
+            id: stored.id,
+            all_devices: Patch::Keep,
+            device_ids: NullablePatch::Clear,
+            priority: Patch::Set(11),
+        })?;
         subscription_owner
             .update_subscription(input)
             .await
@@ -1312,8 +1345,7 @@ mod tests {
         assert!(stored.device_ids.is_none());
         assert_eq!(stored.priority, 11);
         assert!(!manager.router.has_subscriptions(app.id));
-        let input =
-            crate::request_input_fixture::input(&subscription_owner.original, || stored.id)?;
+        let input = request_input_fixture::input(&subscription_owner.original, || stored.id)?;
         subscription_owner
             .delete_subscription(input)
             .await
@@ -1322,7 +1354,7 @@ mod tests {
         assert!(subscriptions.find_by_app_id(app.id).await?.is_none());
         subscription_owner.shutdown().await?;
         let update_owner = AppConfigurationOwner::new(
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             persistence(),
             Arc::clone(&manager),
             Arc::clone(&owner.events),
@@ -1330,7 +1362,7 @@ mod tests {
             Northward::default(),
         )?;
         fail_next_create.store(true, Ordering::Release);
-        let input = crate::request_input_fixture::input(&update_owner.original, || UpdateApp {
+        let input = request_input_fixture::input(&update_owner.original, || UpdateApp {
             id: app.id,
             name: "test updated".into(),
             description: None,
@@ -1349,7 +1381,7 @@ mod tests {
         assert_eq!(failed_update.applied_revision.map(|value| value.0), Some(1));
         update_owner.shutdown().await?;
         let delete_owner = AppConfigurationOwner::new(
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             persistence(),
             Arc::clone(&manager),
             Arc::clone(&owner.events),
@@ -1364,12 +1396,15 @@ mod tests {
         .await?;
         db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
-            "CREATE TEMP TRIGGER fail_app_ext_delete BEFORE DELETE ON app_ext BEGIN SELECT RAISE(ABORT,'fixture extension cleanup failure'); END",
+            "CREATE TRIGGER fail_app_ext_delete BEFORE DELETE ON app_ext BEGIN SELECT RAISE(ABORT,'fixture extension cleanup failure'); END",
         ))
         .await?;
-        let input =
-            crate::request_input_fixture::input(&delete_owner.original, || (app.id, "2".into()))?;
-        assert!(delete_owner.delete(input).await.into_parts().value.is_err());
+        let input = request_input_fixture::input(&delete_owner.original, || (app.id, "2".into()))?;
+        assert!(matches!(
+            delete_owner.delete(input).await.into_parts().value,
+            Err(NGError::StorageError(error))
+                if error.to_string().contains("fixture extension cleanup failure")
+        ));
         let failed = states
             .source(app.id)
             .await?
@@ -1382,8 +1417,7 @@ mod tests {
             "DROP TRIGGER fail_app_ext_delete",
         ))
         .await?;
-        let input =
-            crate::request_input_fixture::input(&delete_owner.original, || (app.id, "3".into()))?;
+        let input = request_input_fixture::input(&delete_owner.original, || (app.id, "3".into()))?;
         delete_owner.delete(input).await.into_parts().value?;
         assert!(states.source(app.id).await?.is_none());
         delete_owner.shutdown().await?;
@@ -1392,19 +1426,17 @@ mod tests {
         release.add_permits(1);
         let source_settings = Northward::default();
         let live_owner = AppConfigurationOwner::new(
-            tokio::runtime::Handle::current(),
+            Handle::current(),
             persistence(),
             Arc::clone(&manager),
             Arc::clone(&owner.events),
             CancellationToken::new(),
             source_settings.clone(),
         )?;
-        source_settings.apply_runtime_patch(
-            &ng_gateway_domain::domain::system_settings::PatchNorthwardSettingsRequest {
-                start_timeout_ms: Some(30),
-            },
-        );
-        let input = crate::request_input_fixture::input(&live_owner.original, || NewApp {
+        source_settings.apply_runtime_patch(&PatchNorthwardSettingsRequest {
+            start_timeout_ms: Some(30),
+        });
+        let input = request_input_fixture::input(&live_owner.original, || NewApp {
             plugin_id: 3,
             name: "live-setting-timeout".into(),
             description: None,
@@ -1412,8 +1444,7 @@ mod tests {
             retry_policy: RetryPolicy::default(),
             queue_policy: QueuePolicy::default(),
         })?;
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(1), live_owner.create(input, None)).await?;
+        let outcome = time::timeout(Duration::from_secs(1), live_owner.create(input, None)).await?;
         assert!(outcome.into_parts().value.is_err());
         let timed_out = apps
             .startup_topology()
@@ -1429,7 +1460,9 @@ mod tests {
         assert_eq!(stored.state, ConfigurationState::Failed);
         assert_eq!(stored.desired_revision.0, 1);
         live_owner.shutdown().await?;
-        manager.shutdown().await?;
+        manager
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await?;
         drop(event_receiver);
         drop(states);
         drop(apps);

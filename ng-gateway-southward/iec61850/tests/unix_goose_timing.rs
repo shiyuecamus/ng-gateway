@@ -1,13 +1,18 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use crate::receiver_fixture::{Host, Point};
+use anyhow::Result as AnyhowResult;
+use group::{Context, Limits, Sources};
 use ng_driver_iec61850::goose::{
     capture::{Opener, Policy},
-    group, receiver,
+    group::{self, Input},
+    receiver::{Field, Input as ReceiverInput, Limits as ReceiverLimits, PointBinding},
     runtime::Runtime,
 };
 use ng_gateway_models::sample::Freshness;
 use ng_gateway_sdk::{
     admission::ByteBudget,
+    error::DriverError,
     ingress::{IngressGeneration, SampleIngress},
     southward::{
         transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
@@ -26,8 +31,17 @@ use ng_proto_iec61850::{
     },
     mms::model::Shape,
 };
-use std::{env, sync::Arc, time::Duration};
-use tokio::{process::Command, time::Instant};
+#[cfg(target_os = "linux")]
+use std::fs;
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, Instant as TimeInstant},
+};
+use tokio::{
+    process::Command,
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 #[path = "common/goose_receiver.rs"]
@@ -36,7 +50,7 @@ mod receiver_fixture;
 /// A genuine queued native packet keeps its original source window after reader suspension.
 #[tokio::test]
 #[ignore = "requires the isolated Linux raw capture or macOS BPF/reference VM lab"]
-async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow::Result<()> {
+async fn delayed_native_frame_cannot_establish_a_new_current_window() -> AnyhowResult<()> {
     #[cfg(target_os = "linux")]
     let (interface, peer_interface, peer_binary) = (
         env::var("NG_IEC61850_GOOSE_CAPTURE_INTERFACE")?,
@@ -57,7 +71,7 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
         return Err(anyhow::anyhow!("invalid isolated peer interface"));
     }
     #[cfg(target_os = "linux")]
-    let mac = std::fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
+    let mac = fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
     #[cfg(target_os = "macos")]
     let mac = {
         let output = Command::new("orb")
@@ -103,22 +117,22 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
     let clock_origin = capture.clock_origin();
     let members: Arc<[Shape]> =
         Arc::from([Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean]);
-    let host = Arc::new(receiver_fixture::Host::default());
+    let host = Arc::new(Host::default());
     let pending = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
             .expect("test budget admission")
     };
     let device: Arc<dyn RuntimeDevice> = Arc::new(receiver_fixture::Device);
-    let point: Arc<dyn RuntimePoint> = Arc::new(receiver_fixture::Point {
+    let point: Arc<dyn RuntimePoint> = Arc::new(Point {
         id: 7,
         key: "aged-source".to_owned(),
         transform: Transform::default(),
     });
-    let sources = group::Sources::new(
-        vec![group::Input {
+    let sources = Sources::new(
+        vec![Input {
             id: Arc::from("aged-source"),
-            model: receiver::Input {
+            model: ReceiverInput {
                 declaration: Declaration {
                     ethernet: EthernetHeader {
                         source: source_mac,
@@ -154,23 +168,23 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
                     },
                     recovery_confirmations: 2,
                 },
-                points: vec![receiver::PointBinding {
+                points: vec![PointBinding {
                     device,
                     point,
-                    value: receiver::Field {
+                    value: Field {
                         member_index: 0,
                         path: Vec::new(),
                     },
-                    quality: Some(receiver::Field {
+                    quality: Some(Field {
                         member_index: 1,
                         path: Vec::new(),
                     }),
-                    time: Some(receiver::Field {
+                    time: Some(Field {
                         member_index: 2,
                         path: Vec::new(),
                     }),
                 }],
-                limits: receiver::Limits {
+                limits: ReceiverLimits {
                     max_points: 1,
                     max_devices: 1,
                     max_model_bytes: 16 * 1024,
@@ -181,7 +195,7 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
             }
             .into(),
         }],
-        group::Context {
+        Context {
             channel_id: 1,
             generation: IngressGeneration {
                 config_epoch: 1,
@@ -192,7 +206,7 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
             pending_samples: pending.clone(),
             ethernet: Arc::clone(&registry),
         },
-        group::Limits {
+        Limits {
             max_sources: 1,
             max_points: 1,
             max_model_bytes: 64 * 1024,
@@ -212,7 +226,7 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
         command.args(["-m", "ng-iec61850-r5-lab", "sudo", &peer_binary]);
         command
     };
-    let status = tokio::time::timeout(
+    let status = time::timeout(
         Duration::from_secs(5),
         publisher
             .args([
@@ -230,18 +244,18 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
         return Err(anyhow::anyhow!("bounded reference publisher failed"));
     }
     // No reader has run: this delay is native capture backlog, not a protocol-only clock mock.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    time::sleep(Duration::from_millis(150)).await;
     let cancel = CancellationToken::new();
     let tick_cancel = cancel.clone();
     let tick = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         tick_cancel.cancel();
     });
     assert!(matches!(
         runtime
-            .initialize(&cancel, std::time::Instant::now() + Duration::from_secs(1))
+            .initialize(&cancel, TimeInstant::now() + Duration::from_secs(1))
             .await,
-        Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable)
+        Err(DriverError::ServiceUnavailable)
     ));
     tick.await?;
     let inspection = runtime
@@ -256,7 +270,7 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> anyhow:
         + inspection.counters.probing;
     let samples = host.samples()?;
     runtime
-        .shutdown(std::time::Instant::now() + Duration::from_secs(2))
+        .shutdown(TimeInstant::now() + Duration::from_secs(2))
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);

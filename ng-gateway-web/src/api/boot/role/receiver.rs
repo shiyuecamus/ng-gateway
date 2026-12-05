@@ -6,14 +6,17 @@ use crate::{
     },
     response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_contracts::management::role::{RolePageRecord, RolePageView};
+use ng_gateway_contracts::management::{
+    identity::AuthProfileRole,
+    role::{RolePageRecord, RolePageView},
+};
 use ng_gateway_domain::{
     domain::role::RoleInfo,
     json_bound::value_bound_from_slice,
     ports::role::{RoleJsonError, RoleReadError, RoleRows},
     web::input::RequestInput,
 };
-use std::io;
+use std::{convert, io::ErrorKind as StdErrorKind};
 /// Separate capacity/paging from the unchanged storage error category.
 pub(in crate::api::boot) fn failure(error: RoleReadError) -> WebError {
     match error {
@@ -76,7 +79,7 @@ fn decode<T>(
             Ok(value) => Ok((value, scope.into_credit())),
             Err(error) => {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                Err(StdErrorKind::InvalidData.into())
             }
         }
     });
@@ -87,7 +90,7 @@ pub(in crate::api::boot) fn receive_records(
     snapshot: &dyn RoleRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<Vec<RoleInfo>>> {
-    match decode(snapshot, &input, std::convert::identity) {
+    match decode(snapshot, &input, convert::identity) {
         Ok(value) => value.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }
@@ -145,17 +148,25 @@ pub(in crate::api::boot) fn receive_role(
     })
 }
 
-/// Move full decoded roles into a newly admitted SimpleRole vector; code is not cloned.
+/// Move full decoded roles into a newly admitted profile role vector; code is not cloned.
 pub(in crate::api::boot) fn simple_roles(
     input: RequestInput<Vec<RoleInfo>>,
-) -> RequestInput<WebResult<Vec<ng_gateway_domain::domain::role::SimpleRole>>> {
+) -> RequestInput<WebResult<Vec<AuthProfileRole>>> {
     let parts = input.into_parts();
     let original = parts.retention.origin().allocation_budget().clone();
     let mut scope = Scope::new(&original);
-    let result = (|| -> WebResult<Vec<ng_gateway_domain::domain::role::SimpleRole>> {
+    let result = (|| -> WebResult<Vec<AuthProfileRole>> {
         let mut values = Vec::new();
         for role in parts.value {
-            scope.push(&mut values, role.into()).map_err(capacity)?;
+            scope
+                .push(
+                    &mut values,
+                    AuthProfileRole {
+                        id: role.id,
+                        code: role.code,
+                    },
+                )
+                .map_err(capacity)?;
         }
         Ok(values)
     })();

@@ -1,3 +1,5 @@
+use anyhow::Result as AnyhowResult;
+use tracing::Level;
 #[path = "support/template_metadata.rs"]
 mod template_metadata;
 
@@ -6,10 +8,10 @@ use ng_gateway_sdk::ui_schema::{
     workbook::TemplateReadLimits, FieldError, FlattenEntity, ParsedDriverTemplate, ValidatedRow,
     ValidationCode,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs::File,
     io::{Cursor, Read},
     time::Instant,
 };
@@ -34,10 +36,8 @@ struct Cli {
     xlsx: String,
 }
 
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+fn main() -> AnyhowResult<()> {
+    tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
     let cli = Cli::parse();
     let xlsx_path = cli.xlsx;
@@ -48,7 +48,7 @@ fn main() -> anyhow::Result<()> {
 
     let t1 = Instant::now();
     let limits = TemplateReadLimits::default();
-    let mut file = fs::File::open(&xlsx_path)?.take(limits.max_file_bytes as u64 + 1);
+    let mut file = File::open(&xlsx_path)?.take(limits.max_file_bytes as u64 + 1);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     anyhow::ensure!(
@@ -169,7 +169,7 @@ fn validate_device_group_consistency(rows: &[ValidatedRow]) -> Vec<FieldError> {
             let ref_device_type = current_device_type.map(|s| s.to_string());
             let ref_device_config = current_device_config
                 .cloned()
-                .unwrap_or(Value::Object(serde_json::Map::new()));
+                .unwrap_or(Value::Object(Map::new()));
             refs.insert(
                 device_name.to_string(),
                 DeviceRef {

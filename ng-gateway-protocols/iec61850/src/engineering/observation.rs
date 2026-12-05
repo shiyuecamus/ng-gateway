@@ -6,7 +6,14 @@ use super::{
     ReportControl, ReportDataSet, ReportEvidence, ReportOptions, ReportTriggers, Server, ValueType,
 };
 use crate::{
-    asn1::{BitStringValue, DecodeBudget, Limits as SchemaLimits, ObjectIdentifier},
+    asn1::{
+        retention::{Budget as RetentionBudget, Limits as RetentionLimits},
+        BitStringValue, DecodeBudget, Limits as SchemaLimits, ObjectIdentifier,
+    },
+    engineering::{
+        directory::{Name, Stream},
+        work::Work,
+    },
     error::ProtocolError,
     mms::{
         alternate::{AlternateAccess, Entry, Selection},
@@ -99,7 +106,7 @@ pub struct Variables<'stream, 'name> {
     /// Exact domain on which the original GetNameList requests succeeded.
     pub domain: &'name str,
     /// Canonical original-page stream, never a serialized completeness boolean.
-    pub stream: &'stream super::directory::Stream<'name>,
+    pub stream: &'stream Stream<'name>,
 }
 
 /// Complete raw names are copied only after terminal page and exact FCD coverage validation.
@@ -187,13 +194,12 @@ impl Budget {
                 }
             }
             Data::ObjectIdentifier(value) => {
-                let mut retention =
-                    crate::asn1::retention::Budget::new(crate::asn1::retention::Limits {
-                        max_depth: self.limits.max_depth,
-                        max_nodes: self.limits.max_nodes,
-                        max_bytes: self.limits.max_bytes.saturating_sub(self.bytes),
-                    })
-                    .map_err(|_| Error::Limit("observed OID bytes"))?;
+                let mut retention = RetentionBudget::new(RetentionLimits {
+                    max_depth: self.limits.max_depth,
+                    max_nodes: self.limits.max_nodes,
+                    max_bytes: self.limits.max_bytes.saturating_sub(self.bytes),
+                })
+                .map_err(|_| Error::Limit("observed OID bytes"))?;
                 let owned = ObjectIdentifier::new(value.contents())
                     .and_then(|value| value.retain(&mut retention))
                     .map_err(Error::from)?;
@@ -833,7 +839,7 @@ impl Model {
             )?;
         }
         let mut directory_checkpoint = || Ok(());
-        let mut directory_work = super::work::Work::new(
+        let mut directory_work = Work::new(
             limits.max_bytes.saturating_mul(4),
             &mut directory_checkpoint,
         )
@@ -878,9 +884,7 @@ impl Model {
                     ),
                 )
                 .map_err(Error::from)?;
-                if let super::directory::Name::Fcd(root) =
-                    super::directory::Name::try_from(name).map_err(Error::from)?
-                {
+                if let Name::Fcd(root) = Name::try_from(name).map_err(Error::from)? {
                     let key = (
                         root.logical_node,
                         root.object,

@@ -5,7 +5,18 @@ use crate::{
     stream::Stream,
     tls::Security,
 };
+use acse::{Apdu, AssociateRequest, EntityName, External, Limits as AcseLimits};
+use acse_state::{
+    Association, ConnectResult, Input, Limits as AcseStateLimits, Role as AcseStateRole, State,
+};
+use ber::{BitString, DecodeBudget as BerDecodeBudget, Limits};
 use bytes::Bytes;
+use data::Limits as DataLimits;
+use initiate::{
+    CallingCapabilities, Initiate, Kind, Limits as InitiateLimits, Negotiated, NegotiationLimits,
+    ParameterCbb, Service as InitiateService,
+};
+use mms::{Limits as MmsLimits, Request};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::types::CollectionType,
@@ -22,14 +33,29 @@ use ng_proto_iec61850::{
     session::{codec as session, machine as session_state},
     transport::{Connect, Reassembler, Tpdu, TpduSize, TpktDecoder, TransportLimits},
 };
+use owner::{Limits as OwnerLimits, Sweep};
+use presentation::{
+    ConnectRequest, Context, Limits as PresentationLimits, Pdv, Ppdu, Service, UserData,
+};
+use presentation_state::{
+    Limits as PresentationStateLimits, Presentation, Role as PresentationStateRole,
+};
+use session::{
+    Connection, DecodeBudget as SessionDecodeBudget, EncodeBudget,
+    EncodeLimits as SessionEncodeLimits, Limits as SessionLimits, Spdu,
+};
+use session_state::{Indication, Input as SessionStateInput, Role, Session};
 use std::{
     borrow::Cow,
     fmt::Display,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::{
+    io::{self as tokio_io, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn error(error: impl Display) -> DriverError {
@@ -37,16 +63,16 @@ pub(crate) fn error(error: impl Display) -> DriverError {
 }
 pub(crate) fn budget() -> DriverResult<DecodeBudget> {
     DecodeBudget::new(BudgetLimits {
-        ber: ber::Limits {
+        ber: Limits {
             max_depth: 64,
-            ..ber::Limits::default()
+            ..Limits::default()
         },
         ..BudgetLimits::default()
     })
     .map_err(error)
 }
 fn element(bytes: &[u8]) -> DriverResult<Element<'_>> {
-    let mut budget = ber::DecodeBudget::new(ber::Limits::default()).map_err(error)?;
+    let mut budget = BerDecodeBudget::new(Limits::default()).map_err(error)?;
     let mut reader = Reader::new(bytes, &mut budget).map_err(error)?;
     let value = reader
         .read()
@@ -55,21 +81,18 @@ fn element(bytes: &[u8]) -> DriverResult<Element<'_>> {
     reader.finish().map_err(error)?;
     Ok(value)
 }
-fn session_bytes(spdu: session::Spdu<'_>) -> DriverResult<Bytes> {
+fn session_bytes(spdu: Spdu<'_>) -> DriverResult<Bytes> {
     session::encode_tsdu(
         spdu,
-        &mut session::EncodeBudget::new(session::EncodeLimits::default()).map_err(error)?,
+        &mut EncodeBudget::new(SessionEncodeLimits::default()).map_err(error)?,
     )
     .map_err(error)
 }
-fn presentation_bytes(
-    ppdu: &presentation::Ppdu<'_>,
-    service: presentation::Service,
-) -> DriverResult<Bytes> {
+fn presentation_bytes(ppdu: &Ppdu<'_>, service: Service) -> DriverResult<Bytes> {
     presentation::encode(
         ppdu,
         service,
-        presentation::Limits::default(),
+        PresentationLimits::default(),
         EncodeLimits::default(),
         &mut budget()?,
     )
@@ -178,11 +201,11 @@ pub(crate) struct Link {
     size: TpduSize,
     origin: Instant,
     epoch: u64,
-    session: session_state::Session,
-    presentation: presentation_state::Presentation,
-    association: acse_state::Association,
+    session: Session,
+    presentation: Presentation,
+    association: Association,
     owner: Option<RequestOwner>,
-    codec_limits: mms::Limits,
+    codec_limits: MmsLimits,
     poisoned: bool,
     pub send_bound: usize,
     pub receive_bound: usize,
@@ -223,40 +246,39 @@ impl Link {
             size: TpduSize::Default,
             origin: Instant::now(),
             epoch,
-            session: session_state::Session::new(session_state::Role::Initiator, timeout_ms, 0)
-                .map_err(error)?,
-            presentation: presentation_state::Presentation::new(
-                presentation_state::Role::Initiator,
-                presentation_state::Limits {
+            session: Session::new(Role::Initiator, timeout_ms, 0).map_err(error)?,
+            presentation: Presentation::new(
+                PresentationStateRole::Initiator,
+                PresentationStateLimits {
                     wait_timeout_ms: timeout_ms,
-                    ..presentation_state::Limits::default()
+                    ..PresentationStateLimits::default()
                 },
                 0,
             )
             .map_err(error)?,
-            association: acse_state::Association::new(
-                acse_state::Role::Initiator,
-                acse_state::Limits {
+            association: Association::new(
+                AcseStateRole::Initiator,
+                AcseStateLimits {
                     wait_timeout_ms: timeout_ms,
-                    ..acse_state::Limits::default()
+                    ..AcseStateLimits::default()
                 },
                 0,
             )
             .map_err(error)?,
             owner: None,
-            codec_limits: mms::Limits {
+            codec_limits: MmsLimits {
                 max_variables: cfg.limits.max_read_variables,
                 max_named_list_members: cfg.limits.max_dataset_members,
                 max_report_results: cfg.limits.max_report_results,
                 max_names: cfg.limits.max_discovery_names.min(4096),
-                data: data::Limits {
+                data: DataLimits {
                     max_depth: usize::from(cfg.limits.max_nesting),
                     max_children: usize::try_from(cfg.limits.max_array_elements).map_err(error)?,
                     max_string_bytes: cfg.limits.max_pdu_bytes,
                     max_bit_string_bytes: cfg.limits.max_pdu_bytes,
-                    ..data::Limits::default()
+                    ..DataLimits::default()
                 },
-                ..mms::Limits::default()
+                ..MmsLimits::default()
             },
             poisoned: false,
             send_bound: cfg.limits.max_pdu_bytes,
@@ -305,7 +327,7 @@ impl Link {
             .stream
             .take()
             .ok_or_else(|| error("MMS transport is unavailable"))?;
-        let (reader, writer) = tokio::io::split(stream);
+        let (reader, writer) = tokio_io::split(stream);
         self.reader = Some(reader);
         Ok(Writer {
             stream: writer,
@@ -319,13 +341,13 @@ impl Link {
         mut writer: Writer,
         unfinished_write: bool,
         deadline: Instant,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         if self.security.is_none() || self.poisoned || unfinished_write {
             return Ok(());
         }
         let timed_out = || {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "TLS close_notify exceeded its deadline",
             )
         };
@@ -334,7 +356,7 @@ impl Link {
         }
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(deadline.into()) => Err(timed_out()),
+            _ = time::sleep_until(deadline.into()) => Err(timed_out()),
             result = writer.stream.shutdown() => result,
         }
     }
@@ -351,25 +373,25 @@ impl Link {
         // Descriptor/allocation ceilings remain independent complexity quotas.
         let bound = self.receive_bound + 4096;
         DecodeBudget::new(BudgetLimits {
-            ber: ber::Limits {
+            ber: Limits {
                 max_depth: 64,
                 max_input_bytes: bound * 3,
                 max_work: bound * 8,
-                ..ber::Limits::default()
+                ..Limits::default()
             },
             max_work: bound * 8,
             ..BudgetLimits::default()
         })
         .map_err(error)
     }
-    fn session_limits(&self) -> session::Limits {
+    fn session_limits(&self) -> SessionLimits {
         let bound = self.receive_bound + 4096;
-        session::Limits {
+        SessionLimits {
             max_tsdu_bytes: bound,
             max_user_data_bytes: bound,
             max_input_bytes: bound * 2,
             max_work: bound * 4,
-            ..session::Limits::default()
+            ..SessionLimits::default()
         }
     }
     fn now(&self) -> DriverResult<u64> {
@@ -384,7 +406,7 @@ impl Link {
         )
         .map_err(error)
     }
-    pub fn codec_limits(&self) -> mms::Limits {
+    pub fn codec_limits(&self) -> MmsLimits {
         self.codec_limits
     }
     pub fn invalidate(&mut self) {
@@ -432,17 +454,17 @@ impl Link {
             .receive(
                 self.now()?,
                 &received,
-                &mut session::DecodeBudget::new(self.session_limits()).map_err(error)?,
+                &mut SessionDecodeBudget::new(self.session_limits()).map_err(error)?,
             )
             .map_err(error)?;
-        let Some(session_state::Indication::Data(payload)) = outcome.indication else {
+        let Some(Indication::Data(payload)) = outcome.indication else {
             return Err(error("peer released/aborted Session during MMS exchange"));
         };
         let mut decode = self.wire_budget()?;
-        let presentation::Ppdu::Data(data) = presentation::decode(
+        let Ppdu::Data(data) = presentation::decode(
             payload,
-            presentation::Service::Data { simple: false },
-            presentation::Limits::default(),
+            Service::Data { simple: false },
+            PresentationLimits::default(),
             &mut decode,
         )
         .map_err(error)?
@@ -452,7 +474,7 @@ impl Link {
         self.presentation
             .validate_user_data(&data, self.now()?)
             .map_err(error)?;
-        let presentation::UserData::Fully(mut pdvs) = data else {
+        let UserData::Fully(mut pdvs) = data else {
             return Err(error(
                 "simple Presentation data is unsupported by this binding",
             ));
@@ -499,7 +521,7 @@ impl Link {
             .map(RequestOwner::calling_window)
             .ok_or_else(|| error("MMS not initiated"))
     }
-    pub(crate) fn supports_service(&self, service: initiate::Service) -> DriverResult<bool> {
+    pub(crate) fn supports_service(&self, service: InitiateService) -> DriverResult<bool> {
         self.owner
             .as_ref()
             .map(|owner| owner.supports_service(service))
@@ -523,7 +545,7 @@ impl Link {
             })
             .transpose()
     }
-    pub(crate) fn expire(&mut self) -> DriverResult<owner::Sweep> {
+    pub(crate) fn expire(&mut self) -> DriverResult<Sweep> {
         let now = self.now()?;
         self.owner
             .as_mut()
@@ -531,7 +553,7 @@ impl Link {
             .expire(now)
             .map_err(error)
     }
-    pub(crate) fn cancel(&mut self, ticket: Ticket) -> DriverResult<owner::Sweep> {
+    pub(crate) fn cancel(&mut self, ticket: Ticket) -> DriverResult<Sweep> {
         let now = self.now()?;
         self.owner
             .as_mut()
@@ -580,7 +602,7 @@ impl Link {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> DriverResult<()> {
-        let result = tokio::select! {biased;_ = cancel.cancelled()=>Err(DriverError::ServiceUnavailable),_ = tokio::time::sleep_until(deadline.into())=>Err(error("association deadline elapsed")),result=self.establish_inner(cfg,collection_type,deadline)=>result};
+        let result = tokio::select! {biased;_ = cancel.cancelled()=>Err(DriverError::ServiceUnavailable),_ = time::sleep_until(deadline.into())=>Err(error("association deadline elapsed")),result=self.establish_inner(cfg,collection_type,deadline)=>result};
         if result.is_err() {
             self.poisoned = true;
         }
@@ -610,69 +632,69 @@ impl Link {
         cc.validate_confirmation(&cr).map_err(error)?;
         self.size = cc.tpdu_size;
         self.decoder.set_negotiated_size(self.size).map_err(error)?;
-        let mut calling = initiate::CallingCapabilities::default()
-            .parameter(initiate::ParameterCbb::Str1)
-            .parameter(initiate::ParameterCbb::Str2)
-            .parameter(initiate::ParameterCbb::Vnam)
-            .parameter(initiate::ParameterCbb::Valt)
-            .service(initiate::Service::GetNameList)
-            .service(initiate::Service::Read)
-            .service(initiate::Service::GetVariableAccessAttributes);
-        calling = calling.service(initiate::Service::GetNamedTypeAttributes);
+        let mut calling = CallingCapabilities::default()
+            .parameter(ParameterCbb::Str1)
+            .parameter(ParameterCbb::Str2)
+            .parameter(ParameterCbb::Vnam)
+            .parameter(ParameterCbb::Valt)
+            .service(InitiateService::GetNameList)
+            .service(InitiateService::Read)
+            .service(InitiateService::GetVariableAccessAttributes);
+        calling = calling.service(InitiateService::GetNamedTypeAttributes);
         if collection_type == CollectionType::Report {
             calling = calling
-                .parameter(initiate::ParameterCbb::Vlis)
-                .service(initiate::Service::Write)
-                .service(initiate::Service::GetNamedVariableListAttributes)
+                .parameter(ParameterCbb::Vlis)
+                .service(InitiateService::Write)
+                .service(InitiateService::GetNamedVariableListAttributes)
                 .information_reports();
         }
         let parameters = calling.parameter_bytes();
         let services = calling.service_bytes();
         // This client accepts no reverse confirmed requests. Reports are
         // unconfirmed and have their own announced service capability.
-        let proposal = initiate::Initiate {
-            kind: initiate::Kind::Request,
+        let proposal = Initiate {
+            kind: Kind::Request,
             local_detail: Some(i32::try_from(cfg.limits.max_pdu_bytes).map_err(error)?),
             max_outstanding_calling: i16::try_from(cfg.limits.max_outstanding_requests)
                 .map_err(error)?,
             max_outstanding_called: 0,
             nesting_level: Some(i8::try_from(cfg.limits.max_nesting).map_err(error)?),
             version: 1,
-            parameter_support: ber::BitString::new(5, &parameters).map_err(error)?.into(),
-            services_supported: ber::BitString::new(3, &services).map_err(error)?.into(),
+            parameter_support: BitString::new(5, &parameters).map_err(error)?.into(),
+            services_supported: BitString::new(3, &services).map_err(error)?.into(),
         };
         let initiate_wire = initiate::encode(
             &proposal,
-            initiate::Limits::default(),
+            InitiateLimits::default(),
             EncodeLimits::default(),
             &mut budget()?,
         )
         .map_err(error)?;
         let called_title = a.called_ap_title.as_deref().map(config::oid).transpose()?;
         let calling_title = a.calling_ap_title.as_deref().map(config::oid).transpose()?;
-        let aarq = acse::AssociateRequest {
+        let aarq = AssociateRequest {
             version_one: true,
             application_context: ObjectIdentifier::new(&[0x28, 0xca, 0x22, 2, 3]).map_err(error)?,
-            called: acse::EntityName {
+            called: EntityName {
                 application_title: called_title
                     .as_deref()
                     .map(ObjectIdentifier::new)
                     .transpose()
                     .map_err(error)?,
                 entity_qualifier: a.called_ae_qualifier,
-                ..acse::EntityName::default()
+                ..EntityName::default()
             },
-            calling: acse::EntityName {
+            calling: EntityName {
                 application_title: calling_title
                     .as_deref()
                     .map(ObjectIdentifier::new)
                     .transpose()
                     .map_err(error)?,
                 entity_qualifier: a.calling_ae_qualifier,
-                ..acse::EntityName::default()
+                ..EntityName::default()
             },
             implementation_information: None,
-            information: vec![acse::External {
+            information: vec![External {
                 direct_reference: None,
                 indirect_reference: Some(3),
                 descriptor: None,
@@ -680,35 +702,35 @@ impl Link {
             }],
         };
         self.association
-            .step(acse_state::Input::Associate(&aarq), self.now()?)
+            .step(Input::Associate(&aarq), self.now()?)
             .map_err(error)?;
         let aarq = acse::encode(
-            &acse::Apdu::AssociateRequest(aarq),
-            acse::Limits::default(),
+            &Apdu::AssociateRequest(aarq),
+            AcseLimits::default(),
             EncodeLimits::default(),
             &mut budget()?,
         )
         .map_err(error)?;
         let transfer = ObjectIdentifier::new(&[0x51, 1]).map_err(error)?;
-        let cp = presentation::ConnectRequest {
+        let cp = ConnectRequest {
             version_one: true,
             calling_selector: optional_selector(&a.calling_presentation, 16)?.map(Cow::Owned),
             called_selector: optional_selector(&a.called_presentation, 16)?.map(Cow::Owned),
             user_session_requirements: None,
             contexts: vec![
-                presentation::Context {
+                Context {
                     id: 1,
                     abstract_syntax: ObjectIdentifier::new(&[0x52, 1, 0, 1]).map_err(error)?,
                     transfer_syntaxes: vec![transfer.clone()],
                 },
-                presentation::Context {
+                Context {
                     id: 3,
                     abstract_syntax: ObjectIdentifier::new(&[0x28, 0xca, 0x22, 2, 1])
                         .map_err(error)?,
                     transfer_syntaxes: vec![transfer],
                 },
             ],
-            user_data: Some(presentation::UserData::Fully(vec![presentation::Pdv {
+            user_data: Some(UserData::Fully(vec![Pdv {
                 transfer_syntax: None,
                 context_id: 1,
                 value: EmbeddedValue::SingleAsn1(element(&aarq)?),
@@ -717,18 +739,15 @@ impl Link {
         self.presentation
             .propose(&cp, false, self.now()?)
             .map_err(error)?;
-        let cp = presentation_bytes(
-            &presentation::Ppdu::ConnectRequest(cp),
-            presentation::Service::ConnectRequest,
-        )?;
+        let cp = presentation_bytes(&Ppdu::ConnectRequest(cp), Service::ConnectRequest)?;
         let calling = optional_selector(&a.calling_session, 16)?;
         let called = optional_selector(&a.called_session, 16)?;
-        let mut cn = session::Connection::duplex_v2(&cp);
+        let mut cn = Connection::duplex_v2(&cp);
         cn.calling_selector = calling.as_deref();
         cn.called_selector = called.as_deref();
         let outcome = self
             .session
-            .step(self.now()?, session_state::Input::Connect(cn))
+            .step(self.now()?, SessionStateInput::Connect(cn))
             .map_err(error)?;
         let wire = session_bytes(
             outcome
@@ -742,20 +761,20 @@ impl Link {
             .receive(
                 self.now()?,
                 &accepted,
-                &mut session::DecodeBudget::new(self.session_limits()).map_err(error)?,
+                &mut SessionDecodeBudget::new(self.session_limits()).map_err(error)?,
             )
             .map_err(error)?;
-        let Some(session_state::Indication::Connected(accept)) = outcome.indication else {
+        let Some(Indication::Connected(accept)) = outcome.indication else {
             return Err(error(format!(
                 "Session connection rejected: {:?}",
                 outcome.protocol_error
             )));
         };
         let mut decode = self.wire_budget()?;
-        let presentation::Ppdu::ConnectAccept(mut cpa) = presentation::decode(
+        let Ppdu::ConnectAccept(mut cpa) = presentation::decode(
             accept.user_data,
-            presentation::Service::ConnectAccepted,
-            presentation::Limits::default(),
+            Service::ConnectAccepted,
+            PresentationLimits::default(),
             &mut decode,
         )
         .map_err(error)?
@@ -765,7 +784,7 @@ impl Link {
         self.presentation
             .accept(&cpa, true, self.now()?)
             .map_err(error)?;
-        let Some(presentation::UserData::Fully(mut pdvs)) = cpa.user_data.take() else {
+        let Some(UserData::Fully(mut pdvs)) = cpa.user_data.take() else {
             return Err(error("AARE requires fully encoded Presentation data"));
         };
         if pdvs.len() != 1 || pdvs[0].context_id != 1 {
@@ -774,21 +793,21 @@ impl Link {
         let EmbeddedValue::SingleAsn1(aare) = pdvs.remove(0).value else {
             return Err(error("AARE encoding mismatch"));
         };
-        let acse::Apdu::AssociateResponse(mut aare) =
-            acse::decode_element(aare, acse::Limits::default(), &mut decode).map_err(error)?
+        let Apdu::AssociateResponse(mut aare) =
+            acse::decode_element(aare, AcseLimits::default(), &mut decode).map_err(error)?
         else {
             return Err(error("expected ACSE AARE"));
         };
         self.association
             .step(
-                acse_state::Input::ConnectConfirmation {
-                    result: acse_state::ConnectResult::Accepted,
+                Input::ConnectConfirmation {
+                    result: ConnectResult::Accepted,
                     response: Some(&aare),
                 },
                 self.now()?,
             )
             .map_err(error)?;
-        if self.association.state() != acse_state::State::Associated {
+        if self.association.state() != State::Associated {
             return Err(error("ACSE association refused"));
         }
         if aare.information.len() != 1
@@ -800,12 +819,12 @@ impl Link {
         let EmbeddedValue::SingleAsn1(response) = aare.information.remove(0).encoding else {
             return Err(error("Initiate encoding mismatch"));
         };
-        let response = initiate::decode_element(response, initiate::Limits::default(), &mut decode)
+        let response = initiate::decode_element(response, InitiateLimits::default(), &mut decode)
             .map_err(error)?;
-        let negotiated = initiate::Negotiated::from_response(
+        let negotiated = Negotiated::from_response(
             &proposal,
             &response,
-            initiate::NegotiationLimits {
+            NegotiationLimits {
                 max_pdu_bytes: cfg.limits.max_pdu_bytes,
                 max_outstanding_calling: cfg.limits.max_outstanding_requests,
                 max_outstanding_called: 0,
@@ -815,8 +834,8 @@ impl Link {
         )
         .map_err(error)?;
         for service in [
-            initiate::Service::Read,
-            initiate::Service::GetVariableAccessAttributes,
+            InitiateService::Read,
+            InitiateService::GetVariableAccessAttributes,
         ] {
             if !negotiated.supports(service) {
                 return Err(error(format!(
@@ -829,8 +848,8 @@ impl Link {
         }
         if collection_type == CollectionType::Report {
             for service in [
-                initiate::Service::Write,
-                initiate::Service::GetNamedVariableListAttributes,
+                InitiateService::Write,
+                InitiateService::GetNamedVariableListAttributes,
             ] {
                 if !negotiated.supports(service) {
                     return Err(error(format!(
@@ -838,15 +857,15 @@ impl Link {
                     )));
                 }
             }
-            if !negotiated.supports_parameter(initiate::ParameterCbb::Vlis.support_bit()) {
+            if !negotiated.supports_parameter(ParameterCbb::Vlis.support_bit()) {
                 return Err(error("peer did not negotiate named-variable-list access"));
             }
             if !negotiated.supports_information_reports() {
                 return Err(error("peer does not advertise InformationReport support"));
             }
         }
-        self.has_directory = negotiated.supports(initiate::Service::GetNameList);
-        self.has_write = negotiated.supports(initiate::Service::Write);
+        self.has_directory = negotiated.supports(InitiateService::GetNameList);
+        self.has_write = negotiated.supports(InitiateService::Write);
         self.codec_limits.data.max_depth = usize::from(negotiated.max_nesting());
         self.send_bound = negotiated.send_pdu_bytes();
         self.receive_bound = negotiated.receive_pdu_bytes();
@@ -859,7 +878,7 @@ impl Link {
         self.owner = Some(
             RequestOwner::new(
                 self.epoch,
-                owner::Limits {
+                OwnerLimits {
                     max_pending: usize::from(cfg.limits.max_outstanding_requests),
                     // Includes encoded frames and all pending correlation descriptors.
                     max_retained_bytes: retained_request_bytes,
@@ -877,7 +896,7 @@ impl Link {
     /// association owner may use this; it must classify every received frame.
     pub(crate) async fn submit(
         &mut self,
-        request: &mms::Request<'_>,
+        request: &Request<'_>,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> DriverResult<Ticket> {
@@ -895,7 +914,7 @@ impl Link {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => Err(error("MMS request deadline elapsed")),
+            _ = time::sleep_until(deadline.into()) => Err(error("MMS request deadline elapsed")),
             result = self.submit_inner(request, deadline) => result,
         };
         if result.is_err() {
@@ -905,7 +924,7 @@ impl Link {
     }
     async fn submit_inner(
         &mut self,
-        request: &mms::Request<'_>,
+        request: &Request<'_>,
         deadline: Instant,
     ) -> DriverResult<Ticket> {
         let pending = self.prepare_request(
@@ -924,7 +943,7 @@ impl Link {
     }
     pub(crate) fn prepare_request(
         &mut self,
-        request: &mms::Request<'_>,
+        request: &Request<'_>,
         deadlines: RequestDeadlines,
     ) -> DriverResult<PendingWrite> {
         if self.poisoned || deadlines.response < deadlines.send || Instant::now() >= deadlines.send
@@ -950,7 +969,7 @@ impl Link {
             .ok_or_else(|| error("missing request owner"))?
             .begin_send(ticket, now)
             .map_err(error)?;
-        let data = presentation::UserData::Fully(vec![presentation::Pdv {
+        let data = UserData::Fully(vec![Pdv {
             transfer_syntax: None,
             context_id: 3,
             value: EmbeddedValue::SingleAsn1(element(&lease.bytes)?),
@@ -958,13 +977,10 @@ impl Link {
         self.presentation
             .validate_user_data(&data, self.now()?)
             .map_err(error)?;
-        let bytes = presentation_bytes(
-            &presentation::Ppdu::Data(data),
-            presentation::Service::Data { simple: false },
-        )?;
+        let bytes = presentation_bytes(&Ppdu::Data(data), Service::Data { simple: false })?;
         let outcome = self
             .session
-            .step(self.now()?, session_state::Input::Data(&bytes))
+            .step(self.now()?, SessionStateInput::Data(&bytes))
             .map_err(error)?;
         let frame = session_bytes(
             outcome

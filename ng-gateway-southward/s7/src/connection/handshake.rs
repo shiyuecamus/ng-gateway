@@ -18,7 +18,7 @@ use ng_proto_s7::{
 use std::{sync::Arc, time::Instant};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    time::timeout_at,
+    time::{self, timeout_at},
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
@@ -40,7 +40,7 @@ pub(super) async fn iso_connect(
         deadline,
         cancel: cancel.into(),
     })));
-    tokio::time::timeout_at(deadline.into(), framed.send(offer.encode()?))
+    time::timeout_at(deadline.into(), framed.send(offer.encode()?))
         .await
         .map_err(|_| Error::ErrRequestTimeout)??;
     budget.store(None);

@@ -1,16 +1,16 @@
 //! Host-side lifetime and result ownership of native asynchronous operations.
 
-#[cfg(feature = "phase01-observation")]
-use crate::collection_observation::{self, Event as CollectionEvent};
 use crate::{
     budget::HostBudgetProvider,
     capability_invoke::CapabilityCallbacks,
     capability_response::CapabilityResponseProvider,
     collection::{CollectionCallbacks, ReceivedCollection, VisitCollection},
+    collection_observation::{self, Event as CollectionEvent},
     control_progress::{ControlProgressProvider, HostControlContext},
     factory::FactoryError,
     northward_instance::{DeliveryQuote, NorthwardServices},
     plugin_identity::resident::ResidentImage,
+    sample_batch::PendingIngress,
     southward_control::{ControlAuthority, ControlRequest, ResolveBinding, StartControl},
     southward_instance::{SouthwardDeviceObjects, SouthwardServices, SouthwardTopology},
     southward_material::{
@@ -19,6 +19,7 @@ use crate::{
     wire,
 };
 use bytes::Bytes;
+use json_copy::CopyError;
 use maitake_sync::{blocking::Mutex, spin::Spinlock, WaitQueue};
 use ng_gateway_domain::{domain::control::ControlCapacity, json_copy};
 use ng_gateway_models::control::binding::ControlBinding;
@@ -64,25 +65,22 @@ use ng_gateway_sdk::{
         concurrency::CollectorConcurrencyProfile, types::DataPointType, CollectionGroupKey,
     },
 };
-#[cfg(feature = "phase01-observation")]
 use std::{
     env,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        OnceLock,
-    },
-};
-use std::{
     ffi::c_void,
-    fmt, io,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::ErrorKind as StdErrorKind,
     num::{NonZeroU64, NonZeroUsize},
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::{self, NonNull},
     slice, str,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, time};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -148,7 +146,6 @@ pub struct NativeObject {
     delivery: Option<TicketRoute>,
     southward_lifecycle: Option<SouthwardLifecycle>,
     collection_visit: Option<VisitCollection>,
-    #[cfg(feature = "phase01-observation")]
     observed_collection: Option<CollectionIdentity>,
     material_bytes: Option<RetainedBytes>,
 }
@@ -197,7 +194,6 @@ impl NativeObject {
             delivery: None,
             southward_lifecycle: None,
             collection_visit: None,
-            #[cfg(feature = "phase01-observation")]
             observed_collection: None,
             material_bytes: None,
         })
@@ -281,7 +277,7 @@ impl NativeObject {
     pub fn receive_collection(
         &self,
         context: &CollectionContext,
-        pending: &crate::sample_batch::PendingIngress,
+        pending: &PendingIngress,
     ) -> Result<ReceivedCollection, u32> {
         let visit = self.collection_visit.ok_or(NG_STATUS_INVALID_BUFFER)?;
         // SAFETY: This object's issuing image and verified visit callback remain retained.
@@ -324,7 +320,6 @@ unsafe impl Send for NativeCollectionPlan {}
 unsafe impl Sync for NativeCollectionPlan {}
 
 /// Actual crossing of the preparation callback and its ordinal in a measured image.
-#[cfg(feature = "phase01-observation")]
 #[derive(Clone, Copy, Default)]
 pub struct CollectionPrepareCall {
     /// Whether execution reached the actual C callback.
@@ -333,7 +328,6 @@ pub struct CollectionPrepareCall {
     pub ordinal: Option<u64>,
 }
 
-#[cfg(feature = "phase01-observation")]
 impl CollectionPrepareCall {
     fn enter(&mut self) {
         static IMAGE_TRACE: OnceLock<bool> = OnceLock::new();
@@ -358,7 +352,7 @@ impl NativeCollectionPlan {
         generation: u64,
         devices: &[SouthwardDeviceObjects],
         expected: Arc<CollectionPlan>,
-        #[cfg(feature = "phase01-observation")] callback: &mut CollectionPrepareCall,
+        callback: &mut CollectionPrepareCall,
     ) -> Result<Shared<Self>, FactoryError> {
         let native = instance
             .southward_lifecycle
@@ -396,7 +390,6 @@ impl NativeCollectionPlan {
         .map_err(FactoryError::Io)?;
         let mut raw = NgNativeObject::absent();
         let status = SouthwardDeviceObjects::with_table(devices, original, |devices| {
-            #[cfg(feature = "phase01-observation")]
             {
                 callback.enter();
             }
@@ -451,8 +444,8 @@ impl Drop for NativeCollectionPlan {
     }
 }
 
-impl fmt::Debug for NativeObject {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for NativeObject {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("NativeObject")
             .field("kind", &self.kind)
@@ -469,7 +462,6 @@ impl Drop for NativeObject {
     fn drop(&mut self) {
         // SAFETY: Only this final owner returns the original tagged address to its image.
         let status = unsafe { (self.release)(self.borrow()) };
-        #[cfg(feature = "phase01-observation")]
         if let Some(identity) = self.observed_collection {
             CollectionEvent::Release { status }.record(identity, Instant::now());
         }
@@ -910,8 +902,8 @@ impl NativeOperation {
         let body = terminal.detail.ok_or(DriverError::DataAdmission)?;
         let body = json_copy::parse_slice(context.receiving(), &body)
             .map_err(|error| match error {
-                json_copy::CopyError::Capacity => DriverError::DataAdmission,
-                json_copy::CopyError::Json(_) => {
+                CopyError::Capacity => DriverError::DataAdmission,
+                CopyError::Json(_) => {
                     DriverError::ExecutionError("Invalid native terminal control evidence".into())
                 }
             })?
@@ -993,7 +985,7 @@ impl NativeOperation {
         let outcome = tokio::select! {
             biased;
             _ = context.cancellation().cancelled() => return Err(FactoryError::Status(NG_STATUS_RESOURCE_RETIRED)),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(FactoryError::Status(NG_STATUS_EXPIRED)),
+            _ = time::sleep_until(deadline.into()) => return Err(FactoryError::Status(NG_STATUS_EXPIRED)),
             result = call.outcome() => result,
         };
         if outcome.status != NG_STATUS_OK {
@@ -1028,8 +1020,8 @@ impl NativeOperation {
             request.data.as_ref(),
         )
         .map_err(|error| match error.kind() {
-            io::ErrorKind::InvalidData => FactoryError::Status(NG_STATUS_DELIVERY_PAYLOAD),
-            io::ErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
+            StdErrorKind::InvalidData => FactoryError::Status(NG_STATUS_DELIVERY_PAYLOAD),
+            StdErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
             _ => FactoryError::Io(error),
         })?;
         let receiving = DeliveryQuote::measure(&lifecycle.original, &bytes, request.data.as_ref())
@@ -1213,7 +1205,6 @@ impl NativeOperation {
                     ) => {
                         match callbacks.collection {
                             Some(collection) => {
-                                #[cfg(feature = "phase01-observation")]
                                 let started = collection_observation::start();
                                 // SAFETY: The original instance, exact plan and deadline are retained through dispatch.
                                 let status = unsafe {
@@ -1230,7 +1221,6 @@ impl NativeOperation {
                                         output,
                                     )
                                 };
-                                #[cfg(feature = "phase01-observation")]
                                 if let Some(started) = started {
                                     let finished = Instant::now();
                                     CollectionEvent::Entry {
@@ -1703,7 +1693,6 @@ unsafe fn receive(
                     }
                     _ => None,
                 },
-                #[cfg(feature = "phase01-observation")]
                 observed_collection: match &reception.input {
                     OperationInput::Collect { identity, .. } => Some(*identity),
                     _ => None,
@@ -1739,7 +1728,9 @@ mod reception_cases {
         capability_invoke::CapabilityCallbacks, plugin_identity::resident::NativeImageRegistry,
     };
     use bytes::Bytes;
-    use ng_gateway_domain::domain::native_artifact::NativeImageLimits;
+    use ng_gateway_domain::{
+        domain::native_artifact::NativeImageLimits, lifecycle::installation::RuntimePaths,
+    };
     use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
         ffi::abi::{
@@ -1764,6 +1755,7 @@ mod reception_cases {
         thread,
         time::Duration,
     };
+    use tokio::{process::Command, time};
 
     /// Give the original image policy one independent process per test case.
     async fn run_in_fresh_process(name: &str) -> Result<bool, Box<dyn Error>> {
@@ -1773,7 +1765,7 @@ mod reception_cases {
             return Ok(false);
         }
         let temporary = tempfile::tempdir()?;
-        let mut child = tokio::process::Command::new(env::current_exe()?);
+        let mut child = Command::new(env::current_exe()?);
         child
             .args([
                 selector.as_str(),
@@ -1786,7 +1778,7 @@ mod reception_cases {
             .env("TMP", temporary.path())
             .env("TEMP", temporary.path())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(30), child.output()).await??;
+        let output = time::timeout(Duration::from_secs(30), child.output()).await??;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let passed = format!("test {selector} ... ok");
         if !output.status.success()
@@ -1937,6 +1929,7 @@ mod reception_cases {
     async fn actual_image() -> Result<Arc<ResidentImage>, Box<dyn Error>> {
         let fixture = IdentityFixture::compile(
             NG_PLUGIN_SOUTHWARD,
+            false,
             SDK_BOOT_CONTRACT,
             SDK_VERSION,
             Some(SDK_BUILD_ID),
@@ -1950,7 +1943,8 @@ mod reception_cases {
                 max_concurrent_loads: 1,
             },
             &native_budget::original(),
-            tokio::runtime::Handle::current().metrics().num_workers(),
+            Default::default(),
+            &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;
         Ok(registry.with_image(fixture.path(), None, Ok).await?)
     }
@@ -2075,7 +2069,7 @@ mod reception_cases {
         assert!(original.used_bytes() > baseline);
         drop(receiver);
         assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
-        let done = tokio::time::timeout(Duration::from_secs(1), &mut outcome).await?;
+        let done = time::timeout(Duration::from_secs(1), &mut outcome).await?;
         assert_eq!(done.status, NG_STATUS_CANCELLED);
         assert!(done.object.is_none());
         drop(outcome);

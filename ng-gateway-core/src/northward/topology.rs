@@ -7,22 +7,24 @@
 //! - This is a control-plane path (low frequency).
 //! - Avoid holding `DashMap` guards across `.await`.
 
-#[cfg(test)]
-use super::native::AppInstance;
 use super::{
     super::lifecycle::StartPolicy,
     actor::{AppActor, AppActorParams, AppIo},
     alarm_monitor::ExtensionStoreSourceProbe,
     bus::NorthwardEventsBus,
     configuration::bounded_error,
-    loader::{NativeRegistration, RegisteredFactory},
+    loader::NativeRegistration,
     manager::NGNorthwardManager,
-    native::{configuration_outcome, configuration_start_error, NativeApp},
+    native::{configuration_outcome, configuration_start_error, AppInstance, NativeApp},
     observer::NorthwardAppObserverFactory,
     runtime_api::CoreNorthwardRuntimeApi,
     subscription_sync::{compute_sync_plan, SyncPlan},
 };
-use crate::{capability::InstalledDefinitions, native_operation::OperationScope};
+use crate::{
+    capability::InstalledDefinitions,
+    native_operation::{ComponentBackend, OperationScope},
+    northward::router::SubscriptionInfo,
+};
 
 use ng_gateway_domain::{
     domain::{
@@ -31,6 +33,7 @@ use ng_gateway_domain::{
     },
     enums::common::Status,
     error::{storage::StorageError, NGError, NGResult},
+    lifecycle::StartupContext,
     ports::app::{AppActivationUpdate, AppConfigurationStore, AppStartupRow},
     settings::Settings,
 };
@@ -41,13 +44,13 @@ use ng_gateway_native::{
 };
 use ng_gateway_repository::resource_alarm::SqliteQuotaAlarms;
 use ng_gateway_runtime::allocation::Shared;
-#[cfg(test)]
-use ng_gateway_sdk::northward::{NorthwardInitContext, PluginConfig, PluginFactory};
 use ng_gateway_sdk::{
     ffi::northward_instance::NorthwardIdentity,
+    installation::InstallationRoot,
+    northward::{NorthwardInitContext, PluginConfig, PluginFactory},
     supervision::observer::{NorthwardObserverLabels, ObserverFactory},
 };
-use std::sync::Arc;
+use std::{env, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -58,7 +61,6 @@ enum AppConfiguration<'a> {
         scope: OperationScope,
         value: Shared<NativeObject>,
     },
-    #[cfg(test)]
     Linked {
         factory: &'a Shared<dyn PluginFactory>,
         value: Arc<dyn PluginConfig>,
@@ -74,7 +76,7 @@ impl NGNorthwardManager {
         configuration: &dyn AppConfigurationStore,
         alarms: Arc<SqliteQuotaAlarms>,
         settings: &Settings,
-        context: &ng_gateway_domain::lifecycle::StartupContext,
+        context: &StartupContext,
     ) -> NGResult<()> {
         context.check()?;
         self.extension_store_hub.start(context).await?;
@@ -193,8 +195,8 @@ impl NGNorthwardManager {
             .ok_or_else(|| {
                 NGError::ConfigurationError(format!("Plugin {} is unavailable", app.plugin_id))
             })?;
-        let configuration = match &registration.factory {
-            RegisteredFactory::Native(registration) => {
+        let configuration = match registration.factory.backend() {
+            ComponentBackend::Native(registration) => {
                 let scope = OperationScope::new()?;
                 let value = scope
                     .convert(&registration.factory, &app.config, None)
@@ -205,8 +207,7 @@ impl NGNorthwardManager {
                     value,
                 }
             }
-            #[cfg(test)]
-            RegisteredFactory::Linked(factory) => AppConfiguration::Linked {
+            ComponentBackend::Fixture(factory) => AppConfiguration::Linked {
                 value: factory
                     .convert_plugin_config(app.config.clone())
                     .map_err(|error| NGError::ConfigurationError(error.to_string()))?,
@@ -286,24 +287,30 @@ impl NGNorthwardManager {
                     InstalledDefinitions::Native(Arc::clone(&native.capabilities)),
                 )
             }
-            #[cfg(test)]
             AppConfiguration::Linked { factory, value } => {
                 let plugin = factory
-                    .create_plugin(NorthwardInitContext {
-                        allocation_budget: self.plugin_budget.clone(),
-                        extension_store: self.extension_store_hub.client(app.id),
-                        app_id: app.id,
-                        app_name: app.name.to_owned(),
-                        config: value,
-                        events_tx: events_tx.into(),
-                        runtime,
-                        retry_policy: policies.retry,
-                        observer_factory: observers,
+                    .create_plugin({
+                        let allocation_budget = self.plugin_budget.clone();
+                        NorthwardInitContext {
+                            installation_root: InstallationRoot::new(
+                                &env::current_dir()?,
+                                &allocation_budget,
+                            )?,
+                            allocation_budget,
+                            extension_store: Arc::new(self.extension_store_hub.scoped(app.id)),
+                            app_id: app.id,
+                            app_name: app.name.to_owned(),
+                            config: value,
+                            events_tx: events_tx.into(),
+                            runtime,
+                            retry_policy: policies.retry,
+                            observer_factory: observers,
+                        }
                     })
                     .await
                     .map_err(|error| NGError::Error(format!("Plugin creation failed: {error}")))?;
                 (
-                    AppInstance::Linked(plugin),
+                    AppInstance::fixture(plugin),
                     InstalledDefinitions::Linked(factory.capabilities()),
                 )
             }
@@ -345,7 +352,7 @@ impl NGNorthwardManager {
         let sub = sub
             .as_ref()
             .map(|sub| {
-                super::router::SubscriptionInfo::new(
+                SubscriptionInfo::new(
                     &self.allocation_budget,
                     app.id,
                     sub.all_devices,

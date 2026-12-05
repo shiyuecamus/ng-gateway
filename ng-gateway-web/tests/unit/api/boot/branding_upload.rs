@@ -18,6 +18,7 @@ use actix_web::{
         header::{self, HeaderMap, HeaderValue},
         StatusCode,
     },
+    rt::{System, SystemRunner},
     ResponseError,
 };
 use bytes::Bytes;
@@ -25,6 +26,7 @@ use futures_util::{
     stream,
     task::{waker_ref, ArcWake},
 };
+use mpsc::Sender;
 use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
@@ -33,8 +35,9 @@ use ng_gateway_runtime::{
     execution::{RuntimeContext, RuntimeOwner},
 };
 use std::{
+    error::Error as StdError,
     future::Future,
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -43,11 +46,15 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    runtime::{Builder, Runtime},
+    sync::{mpsc, oneshot},
+    time,
+};
 use tokio_stream::wrappers::ReceiverStream;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-type WireSender = mpsc::Sender<Result<Bytes, PayloadError>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
+type WireSender = Sender<Result<Bytes, PayloadError>>;
 
 const BOUNDARY: &str = "branding-owner-fixture";
 
@@ -56,7 +63,7 @@ tokio::task_local! {
 }
 
 struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 
@@ -64,14 +71,12 @@ impl OwnedSystem {
     fn new() -> Self {
         let original =
             ByteBudget::try_new(64 * 1024 * 1024).expect("branding upload process domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("branding upload runtime owner")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("branding upload runtime owner")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
@@ -89,10 +94,10 @@ struct Intake {
 }
 
 impl Intake {
-    fn new(received_at: Instant) -> io::Result<Self> {
+    fn new(received_at: Instant) -> StdResult<Self> {
         let owner = TEST_EXECUTION.with(|execution| {
             let process =
-                Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+                Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
             Owner::new(execution.clone(), process.into(), 8, 2)
         })?;
         let origin = Owner::arrive(&owner, received_at)?;
@@ -107,7 +112,7 @@ impl Intake {
         })
     }
 
-    async fn shutdown(self) -> io::Result<()> {
+    async fn shutdown(self) -> StdResult<()> {
         let Self { owner, arrival } = self;
         drop(arrival);
         owner.stop().await
@@ -178,10 +183,10 @@ fn pending_multipart() -> (WireSender, Multipart) {
     )
 }
 
-fn send(sender: &WireSender, bytes: impl Into<Bytes>) -> io::Result<()> {
+fn send(sender: &WireSender, bytes: impl Into<Bytes>) -> StdResult<()> {
     sender
         .try_send(Ok(bytes.into()))
-        .map_err(|_| io::Error::other("multipart fixture channel unavailable"))
+        .map_err(|_| IoError::other("multipart fixture channel unavailable"))
 }
 
 fn error(result: WebResult<RequestInput<Upload>>) -> TestResult<WebError> {
@@ -189,7 +194,7 @@ fn error(result: WebResult<RequestInput<Upload>>) -> TestResult<WebError> {
         Err(error) => Ok(error),
         Ok(input) => {
             drop(input);
-            Err(io::Error::other("upload unexpectedly accepted").into())
+            Err(IoError::other("upload unexpectedly accepted").into())
         }
     }
 }
@@ -197,17 +202,17 @@ fn error(result: WebResult<RequestInput<Upload>>) -> TestResult<WebError> {
 fn ready_error(result: Poll<WebResult<RequestInput<Upload>>>) -> TestResult<WebError> {
     match result {
         Poll::Ready(result) => error(result),
-        Poll::Pending => Err(io::Error::other("upload did not retire after rejection").into()),
+        Poll::Pending => Err(IoError::other("upload did not retire after rejection").into()),
     }
 }
 
 /// Contenders retain real bytes in the same domain, with no private-cell-size assumption.
-fn occupy_except(original: &ByteBudget, remaining: usize) -> io::Result<Buffer<u8>> {
+fn occupy_except(original: &ByteBudget, remaining: usize) -> StdResult<Buffer<u8>> {
     let length = original
         .limit()
         .checked_sub(original.used_bytes())
         .and_then(|free| free.checked_sub(remaining))
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, length, |_| 0)
 }
 
@@ -459,7 +464,7 @@ async fn branding_upload_preserves_bound_input_deadline_and_invents_none_when_un
     assert!(poll_once(read.as_mut(), &wakes).is_pending());
     let before_expiry = wakes.0.load(Ordering::Acquire);
     // This timer belongs only to the fixture; the upload helper adds no timeout.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    time::sleep(Duration::from_millis(300)).await;
     assert!(wakes.0.load(Ordering::Acquire) > before_expiry);
     let failure = ready_error(poll_once(read.as_mut(), &wakes))?;
     assert!(matches!(failure, WebError::RequestTimeout));
@@ -471,7 +476,7 @@ async fn branding_upload_preserves_bound_input_deadline_and_invents_none_when_un
 
     let old_arrival = Instant::now()
         .checked_sub(Duration::from_secs(3600))
-        .ok_or_else(|| io::Error::other("fixture arrival underflow"))?;
+        .ok_or_else(|| IoError::other("fixture arrival underflow"))?;
     let intake = Intake::new(old_arrival)?;
     let (sender, mut body) = pending_multipart();
     let mut read = Box::pin(read_single_file_multipart(
@@ -527,7 +532,7 @@ async fn branding_upload_lost_http_waiter_keeps_received_data_until_real_work_fi
             .await
     });
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), entering).await??,
+        time::timeout(Duration::from_secs(2), entering).await??,
         admitted_bytes
     );
     waiter.abort();
@@ -543,8 +548,8 @@ async fn branding_upload_lost_http_waiter_keeps_received_data_until_real_work_fi
     assert!(!finished.load(Ordering::Acquire));
     release
         .send(())
-        .map_err(|_| io::Error::other("accepted upload work vanished"))?;
-    tokio::time::timeout(Duration::from_secs(2), stopped).await??;
+        .map_err(|_| IoError::other("accepted upload work vanished"))?;
+    time::timeout(Duration::from_secs(2), stopped).await??;
     assert!(finished.load(Ordering::Acquire));
     drop(owner);
     assert_eq!(original.used_bytes(), ByteBudget::control_bytes()?);

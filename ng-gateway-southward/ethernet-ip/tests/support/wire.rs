@@ -1,8 +1,8 @@
 //! Bounded loopback EtherNet/IP frame fixtures, independent of the product decoder.
-use std::io;
+use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub async fn packet(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+pub async fn packet(stream: &mut (impl AsyncRead + Unpin)) -> StdResult<Vec<u8>> {
     let mut header = [0u8; 24];
     stream.read_exact(&mut header).await?;
     let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
@@ -16,7 +16,7 @@ pub async fn reply(
     stream: &mut (impl AsyncWrite + Unpin),
     request: &[u8],
     cip: Option<&[u8]>,
-) -> io::Result<()> {
+) -> StdResult<()> {
     let body = if let Some(cip) = cip {
         let mut body = vec![0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0xB2, 0];
         body.extend_from_slice(&(cip.len() as u16).to_le_bytes());
@@ -35,13 +35,13 @@ pub async fn reply(
 /// Establish the encapsulation session and answer the packet-capability probe.
 pub async fn register_and_negotiate(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-) -> io::Result<()> {
+) -> StdResult<()> {
     let registration = packet(stream).await?;
     assert_eq!(&registration[..2], &[0x65, 0]);
     reply(stream, &registration, None).await?;
     let negotiation = packet(stream).await?;
     if cip(&negotiation)? != [3, 2, 0x20, 2, 0x24, 1, 1, 0, 4, 0] {
-        return Err(io::Error::other(
+        return Err(IoError::other(
             "registration did not enter native packet negotiation",
         ));
     }
@@ -54,11 +54,11 @@ pub async fn register_and_negotiate(
 }
 
 /// Admit the standard local fixture controller after session negotiation.
-pub async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
+pub async fn handshake(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> StdResult<()> {
     register_and_negotiate(stream).await?;
     let identity = packet(stream).await?;
     if cip(&identity)? != [1, 2, 0x20, 1, 0x24, 1] {
-        return Err(io::Error::other(
+        return Err(IoError::other(
             "registration did not enter the standard Identity probe",
         ));
     }
@@ -73,23 +73,23 @@ fn identity_reply() -> Vec<u8> {
 }
 
 /// Extract the original CIP service from Direct or the fixture's UCMM envelope.
-pub fn cip(frame: &[u8]) -> io::Result<&[u8]> {
+pub fn cip(frame: &[u8]) -> StdResult<&[u8]> {
     let data = frame
         .get(40..)
-        .ok_or_else(|| io::Error::other("short fixture CPF"))?;
+        .ok_or_else(|| IoError::other("short fixture CPF"))?;
     if data.starts_with(&[0x52, 2, 0x20, 6, 0x24, 1]) {
         let header = data
             .get(..10)
-            .ok_or_else(|| io::Error::other("short fixture UCMM"))?;
+            .ok_or_else(|| IoError::other("short fixture UCMM"))?;
         let length = usize::from(u16::from_le_bytes([header[8], header[9]]));
         data.get(10..10 + length)
-            .ok_or_else(|| io::Error::other("short fixture UCMM payload"))
+            .ok_or_else(|| IoError::other("short fixture UCMM payload"))
     } else {
         Ok(data)
     }
 }
 
-fn guard_reply(request: &[u8]) -> io::Result<Option<Vec<u8>>> {
+fn guard_reply(request: &[u8]) -> StdResult<Option<Vec<u8>>> {
     let data = cip(request)?;
     if data == [1, 2, 0x20, 1, 0x24, 1] {
         return Ok(Some(identity_reply()));
@@ -123,7 +123,7 @@ fn guard_reply(request: &[u8]) -> io::Result<Option<Vec<u8>>> {
 /// unchanged for each test's original writer, framing and value assertions.
 pub async fn data_request(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-) -> io::Result<Vec<u8>> {
+) -> StdResult<Vec<u8>> {
     loop {
         let frame = packet(stream).await?;
         if let Some(data) = guard_reply(&frame)? {
@@ -140,12 +140,12 @@ pub async fn write_reply(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: &[u8],
     response: &[u8],
-) -> io::Result<()> {
+) -> StdResult<()> {
     reply(stream, request, Some(response)).await?;
     let expected = cip(request)?
         .first()
         .copied()
-        .ok_or_else(|| io::Error::other("missing fixture service"))?
+        .ok_or_else(|| IoError::other("missing fixture service"))?
         | 0x80;
     let observed = if request.get(40) == Some(&0x52) && response.starts_with(&[0xD2, 0, 0, 0]) {
         &response[4..]
@@ -164,14 +164,14 @@ pub async fn write_reply(
     match packet(stream).await {
         Ok(frame) => match guard_reply(&frame)? {
             Some(data) => reply(stream, &frame, Some(&data)).await,
-            None => Err(io::Error::other(
+            None => Err(IoError::other(
                 "write completion did not perform its target guard",
             )),
         },
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
             ) =>
         {
             Ok(())
@@ -181,11 +181,9 @@ pub async fn write_reply(
 }
 
 /// Respond to one exact read-only identity/model guard, without consuming tags.
-pub async fn controller_guard(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-) -> io::Result<()> {
+pub async fn controller_guard(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> StdResult<()> {
     let frame = packet(stream).await?;
     let data = guard_reply(&frame)?
-        .ok_or_else(|| io::Error::other("expected read-only controller guard"))?;
+        .ok_or_else(|| IoError::other("expected read-only controller guard"))?;
     reply(stream, &frame, Some(&data)).await
 }

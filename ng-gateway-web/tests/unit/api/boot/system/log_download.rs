@@ -5,20 +5,23 @@ use super::{
     super::device::fixture::{web_owner, OwnedSystem},
     SettingsRead,
 };
-use crate::ingress::ApiJsonLimits;
+use crate::ingress::{self, ApiJsonLimits};
 use actix_web::{
     http::{header, StatusCode},
     middleware::from_fn,
     test as http_test, web, App,
 };
+use http_test::TestRequest;
 use ng_gateway_domain::{lifecycle::ApplicationReadiness, settings::Settings};
 use ng_gateway_runtime::allocation::Shared;
 use std::{
     error::Error,
-    fs,
+    fs::{self, File},
     io::{Cursor, Read},
     time::Duration,
 };
+use tokio::{task, time};
+use web::Data;
 use zip::ZipArchive;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -58,14 +61,14 @@ fn original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_a
         let app = http_test::init_service(
             App::new()
                 .app_data(owner.clone())
-                .app_data(web::Data::new(SettingsRead::new(&settings, readiness)))
+                .app_data(Data::new(SettingsRead::new(&settings, readiness)))
                 .app_data(json)
-                .wrap(from_fn(crate::ingress::capture_arrival))
+                .wrap(from_fn(ingress::capture_arrival))
                 .service(web::scope("/api/system").configure(super::configure_routes)),
         )
         .await;
         let route = "/api/system/settings/logging_files/download";
-        let request = http_test::TestRequest::post()
+        let request = TestRequest::post()
             .uri(route)
             .set_json(serde_json::json!({"files":["second.log","first.log","second.log"]}))
             .to_request();
@@ -104,7 +107,7 @@ fn original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_a
         ] {
             let response = http_test::call_service(
                 &app,
-                http_test::TestRequest::post()
+                TestRequest::post()
                     .uri(route)
                     .set_json(serde_json::json!({"files":files}))
                     .to_request(),
@@ -114,26 +117,26 @@ fn original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_a
             drop(http_test::read_body(response).await);
         }
         // A sparse real file fills the existing 32x64KiB queue without a large input allocation.
-        fs::File::create(logs.join("large.log"))?.set_len(4 * 1024 * 1024)?;
+        File::create(logs.join("large.log"))?.set_len(4 * 1024 * 1024)?;
         let response = http_test::call_service(
             &app,
-            http_test::TestRequest::post()
+            TestRequest::post()
                 .uri(route)
                 .set_json(serde_json::json!({"files":["large.log"]}))
                 .to_request(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        tokio::time::timeout(Duration::from_secs(2), async {
+        time::timeout(Duration::from_secs(2), async {
             while original.used_bytes() < 2 * 1024 * 1024 {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await?;
         drop(response); // Close the actual response receiver while its native writer is backpressured.
         let response = http_test::call_service(
             &app,
-            http_test::TestRequest::post()
+            TestRequest::post()
                 .uri(route)
                 .set_json(serde_json::json!({"files":["first.log"]}))
                 .to_request(),
@@ -147,7 +150,7 @@ fn original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_a
         assert_eq!(value, "first\n");
         drop(archive);
         drop(app);
-        tokio::time::timeout(Duration::from_secs(2), owner.stop()).await??;
+        time::timeout(Duration::from_secs(2), owner.stop()).await??;
         assert!(owner.is_retired());
         Ok(())
     })

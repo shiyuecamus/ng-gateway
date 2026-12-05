@@ -57,9 +57,12 @@ mod test_support;
 #[cfg(test)]
 mod generation_tests {
     use crate::{batch::BatchLimits, prepare_generation, test_support};
-    use opcua_codegen::{ids::NodeIdCodeGenTarget, CodeGenConfig, CodeGenTarget};
-    use sha2::Digest;
-    use std::fs;
+    use opcua_codegen::{
+        error::CodeGenErrorKind, ids::NodeIdCodeGenTarget, CodeGenConfig, CodeGenTarget,
+    };
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::{error::Error as StdError, fs};
     fn limits() -> BatchLimits {
         BatchLimits {
             files: 8,
@@ -80,7 +83,7 @@ mod generation_tests {
 
     #[test]
     fn later_target_input_failure_cannot_delete_or_modify_existing_product(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join("generated"))?;
         let sentinel = root.path().join("generated/node_ids.rs");
@@ -99,7 +102,7 @@ mod generation_tests {
             .err()
             .ok_or("expected undeclared later input rejection")?;
         assert!(
-            matches!(error.kind(),opcua_codegen::error::CodeGenErrorKind::InputContract(message) if message.contains("undeclared source ID")),
+            matches!(error.kind(),CodeGenErrorKind::InputContract(message) if message.contains("undeclared source ID")),
             "{error}"
         );
         assert_eq!(fs::read_to_string(&sentinel)?, "original C2 source");
@@ -109,11 +112,10 @@ mod generation_tests {
     }
 
     #[test]
-    fn raw_rust_header_cannot_reintroduce_facade_or_reexport(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn raw_rust_header_cannot_reintroduce_facade_or_reexport() -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         fs::write(root.path().join("nodes.csv"), "Example,123,Object\n")?;
-        let config = |header: &str| -> Result<CodeGenConfig, Box<dyn std::error::Error>> {
+        let config = |header: &str| -> Result<CodeGenConfig, Box<dyn StdError>> {
             Ok(CodeGenConfig {
                 extra_header: header.to_owned(),
                 sources: vec![test_support::node_ids(root.path())?],
@@ -135,7 +137,7 @@ mod generation_tests {
             .err()
             .ok_or("expected header policy rejection")?;
             assert!(
-                matches!(error.kind(),opcua_codegen::error::CodeGenErrorKind::Other(message) if message.contains("headers may contain comments only")),
+                matches!(error.kind(),CodeGenErrorKind::Other(message) if message.contains("headers may contain comments only")),
                 "{error}"
             );
             assert!(!root.path().join("generated").exists());
@@ -145,7 +147,7 @@ mod generation_tests {
 
     #[test]
     fn actual_ids_generation_produces_artifact_without_applying_product(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         let csv = "Example,123,Object\n";
         fs::write(root.path().join("nodes.csv"), csv)?;
@@ -159,7 +161,7 @@ mod generation_tests {
         assert!(!root.path().join("generated").exists());
         let artifact = root.path().join("generation.json");
         batch.publish_artifact(&artifact)?;
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(artifact)?)?;
+        let value: Value = serde_json::from_slice(&fs::read(artifact)?)?;
         assert_eq!(value["format_version"], 2);
         assert_eq!(value["files"][0]["path"], "generated/node_ids.rs");
         assert!(value["files"][0]["content"]
@@ -168,13 +170,11 @@ mod generation_tests {
         assert_eq!(value["inputs"]["sources"][0]["source_id"], "ids");
         assert_eq!(
             value["inputs"]["sources"][0]["sha256"],
-            hex::encode(sha2::Sha256::digest(csv.as_bytes()))
+            hex::encode(Sha256::digest(csv.as_bytes()))
         );
         assert_eq!(
             value["inputs"]["configuration"]["sha256"],
-            hex::encode(sha2::Sha256::digest(fs::read(
-                root.path().join("recipe.json")
-            )?))
+            hex::encode(Sha256::digest(fs::read(root.path().join("recipe.json"))?))
         );
         assert!(!root.path().join("generated").exists());
         Ok(())

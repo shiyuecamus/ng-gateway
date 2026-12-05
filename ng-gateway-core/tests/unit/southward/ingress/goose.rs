@@ -3,19 +3,43 @@
 //! Native capture, engineering publication and browser activation remain separate gates.
 
 use super::{payload, sample, Fixture};
+use asn1::Limits as Asn1Limits;
 use chrono::Utc;
-use ng_driver_iec61850::goose::{group, receiver};
+use group::{Context as GroupContext, Input as GroupInput, Limits as GroupLimits, Sources};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_driver_iec61850::dispatch::IecConnector;
+use ng_driver_iec61850::{
+    config::PathStep,
+    goose::{catalog::Wire, group, receiver},
+};
 use ng_gateway_domain::settings::Southward;
 use ng_gateway_models::{
-    sample::{Freshness, PointSample, SampleOrigin},
+    sample::{time::ProtocolTimeKind, Freshness, PointSample, SampleOrigin},
     value::{data_type::DataType, NGValue},
 };
+use ng_gateway_runtime::admission::ByteBudget as AdmissionByteBudget;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ng_gateway_sdk::supervision::r#loop::{SupervisorLoop, SupervisorParams};
+use ng_gateway_sdk::{
+    admission::ByteBudget,
+    installation::InstallationRoot,
+    revocation,
+    southward::{
+        model::SouthwardInitContext, preparation::Prepared, transport::noop, RuntimeChannel,
+        RuntimeDevice, RuntimePoint,
+    },
+    supervision::{
+        observer,
+        r#loop::{SupervisorLoop, SupervisorParams},
+    },
+};
 use ng_gateway_sdk::{
     error::DriverError,
-    ingress::{IngressError, IngressGeneration, SampleIngress},
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
+        TimedIngressReceipt,
+    },
     northward::NorthwardData,
+    southward::transport::ethernet::EthernetCaptureRegistry,
     supervision::state::Phase,
 };
 use ng_proto_iec61850::{
@@ -24,19 +48,36 @@ use ng_proto_iec61850::{
         retention::{Budget, Limits, Pool},
         DecodeBudget,
     },
+    ber::{BitString, Class, EncodeLimits, LengthForm, Tag, Writer},
     goose::{
-        binding::{Binding, Declaration},
-        source::{Admission, Commit, Guard, Identity, Invalidation, Outcome, Plan, Policy, Status},
-        supervision::Policy as TimingPolicy,
+        binding::{Binding, Declaration, Limits as BindingLimits},
+        source::{
+            Admission, Commit, Guard, Identity, Ignored, Invalidation, Outcome, Plan, Policy,
+            Status,
+        },
+        supervision::{Policy as TimingPolicy, Reception as SupervisionReception},
         wire::{self, EthernetHeader, Frame, Header, Vlan},
     },
-    mms::{data::Data, model::Shape},
+    mms::{
+        data::{Data, FloatingPoint},
+        model::Shape,
+    },
 };
+use receiver::{
+    Context, Field, Input, Limits as ReceiverLimits, Outcome as ReceiverOutcome, PointBinding,
+    Reception, Source,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{collections::HashMap, env};
 use std::{
     error::Error,
     sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use tokio::{process::Command, time};
+use wire::{Envelope, Limits as WireLimits};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const MEMBERS: [Shape; 4] = [Shape::Boolean, Shape::Bits(13), Shape::Utc, Shape::Boolean];
@@ -52,8 +93,8 @@ impl NativeFactoryFixture {
     /// Drive the actual host generation observer together with the complete native connector.
     pub(crate) async fn exercise_native(
         &self,
-        connector: ng_driver_iec61850::dispatch::IecConnector,
-        mut publisher: tokio::process::Command,
+        connector: IecConnector,
+        mut publisher: Command,
     ) -> TestResult {
         let (supervisor, mut state) = SupervisorLoop::new(
             connector,
@@ -63,7 +104,7 @@ impl NativeFactoryFixture {
         );
         let supervisor = Arc::new(supervisor);
         let owner = Arc::clone(&supervisor).start();
-        let capture_ready = tokio::time::timeout(Duration::from_secs(3), async {
+        let capture_ready = time::timeout(Duration::from_secs(3), async {
             loop {
                 let phase = state.borrow().phase;
                 if phase == Phase::Initializing {
@@ -95,7 +136,7 @@ impl NativeFactoryFixture {
             }
         };
         let observations = async {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            time::timeout(Duration::from_secs(3), async {
                 loop {
                     let phase = state.borrow().phase;
                     if phase == Phase::Connected {
@@ -126,7 +167,7 @@ impl NativeFactoryFixture {
             if !status.success() {
                 return Err("independent prepared-source publisher failed".into());
             }
-            tokio::time::timeout(Duration::from_secs(2), async {
+            time::timeout(Duration::from_secs(2), async {
                 loop {
                     if self
                         ._fixture
@@ -138,7 +179,7 @@ impl NativeFactoryFixture {
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await?;
@@ -159,46 +200,46 @@ impl NativeFactoryFixture {
 /// Create a real host admission context without starting a physical acquisition.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn native_factory_context(
-    channel: Arc<dyn ng_gateway_sdk::southward::RuntimeChannel>,
-    device: Arc<dyn ng_gateway_sdk::southward::RuntimeDevice>,
-    point: Arc<dyn ng_gateway_sdk::southward::RuntimePoint>,
-    prepared: ng_gateway_sdk::southward::preparation::Prepared,
-) -> TestResult<(
-    ng_gateway_sdk::southward::model::SouthwardInitContext,
-    NativeFactoryFixture,
-)> {
+    channel: Arc<dyn RuntimeChannel>,
+    device: Arc<dyn RuntimeDevice>,
+    point: Arc<dyn RuntimePoint>,
+    prepared: Prepared,
+) -> TestResult<(SouthwardInitContext, NativeFactoryFixture)> {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
-    let context = ng_gateway_sdk::southward::model::SouthwardInitContext {
-        allocation_budget: {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+    let context = {
+        let allocation_budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(256 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
-        },
-        channel_id: channel.id(),
-        runtime_channel: channel,
-        devices: vec![Arc::clone(&device)],
-        points_by_device: std::collections::HashMap::from([(device.id(), vec![point])]),
-        ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
-        prepared: Some(prepared),
-        pending_ingress: fixture.manager.runtime.pending_ingress.sdk().clone(),
-        ethernet_captures: Arc::clone(&fixture.manager.runtime.ethernet_captures),
-        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        transport_meter: Arc::new(
-            ng_gateway_sdk::southward::transport::noop::NoopSouthwardTransportMeter,
-        ),
-        observer_factory: Arc::new(ng_gateway_sdk::supervision::observer::NoopObserverFactory),
+        };
+        SouthwardInitContext {
+            installation_root: InstallationRoot::new(
+                &env::current_dir().expect("test launch directory"),
+                &allocation_budget,
+            )
+            .expect("admitted test installation root"),
+            allocation_budget,
+            channel_id: channel.id(),
+            runtime_channel: channel,
+            devices: vec![Arc::clone(&device)],
+            points_by_device: HashMap::from([(device.id(), vec![point])]),
+            ingress: Arc::clone(&fixture.ingress) as Arc<dyn SampleIngress>,
+            prepared: Some(prepared),
+            pending_ingress: fixture.manager.runtime.pending_ingress.sdk().clone(),
+            ethernet_captures: Arc::clone(&fixture.manager.runtime.ethernet_captures),
+            revocations: Arc::new(revocation::Unavailable),
+            transport_meter: Arc::new(noop::NoopSouthwardTransportMeter),
+            observer_factory: Arc::new(observer::NoopObserverFactory),
+        }
     };
     Ok((context, NativeFactoryFixture { _fixture: fixture }))
 }
 
 /// Join the actual host source compiler to real Core admission; this is not peer/profile certification.
-pub(crate) fn compiled_wire_into_real_receiver(
-    wire: ng_driver_iec61850::goose::catalog::Wire,
-) -> TestResult<receiver::Source> {
+pub(crate) fn compiled_wire_into_real_receiver(wire: Wire) -> TestResult<Source> {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let mut frame = packet(0)?;
     let view = wire.view();
@@ -221,26 +262,24 @@ pub(crate) fn compiled_wire_into_real_receiver(
         member(1)?,
         member(0)?,
         member(0)?,
-        Data::Float(ng_proto_iec61850::mms::data::FloatingPoint::Binary32(
-            1_f32.to_bits(),
-        )),
+        Data::Float(FloatingPoint::Binary32(1_f32.to_bits())),
         Data::Structure(vec![member(0)?, member(1)?, member(2)?]),
     ];
     let template = group_model(&fixture, 7, "FixtureLD/LLN0$GO$events")?;
     let mut points = template.points;
     points[0].value.member_index = 1;
-    points[0].quality = Some(receiver::Field {
+    points[0].quality = Some(Field {
         member_index: 0,
         path: Vec::new(),
     });
-    points[0].time = Some(receiver::Field {
+    points[0].time = Some(Field {
         member_index: 4,
-        path: vec![ng_driver_iec61850::config::PathStep::Component("t".into())],
+        path: vec![PathStep::Component("t".into())],
     });
     let model = wire.into_receiver(template.policy, points, template.limits);
-    let mut source = receiver::Source::new(
+    let mut source = Source::new(
         model,
-        receiver::Context {
+        Context {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("host-compiled-wire"),
@@ -256,14 +295,14 @@ pub(crate) fn compiled_wire_into_real_receiver(
     assert!(matches!(
         source.receive(
             frame,
-            receiver::Reception {
+            Reception {
                 received_at: now,
                 processed_at: now,
                 received_utc: Utc::now(),
                 processed_utc: Utc::now()
             }
         )?,
-        receiver::Outcome::Delivered(Commit {
+        ReceiverOutcome::Delivered(Commit {
             status: Status::Active,
             ..
         })
@@ -299,9 +338,9 @@ fn real_receiver_owns_local_catalog_until_its_retired_source_is_destroyed() -> T
     let graph = Arc::downgrade(&model.declaration.members);
     let identity = Arc::downgrade(&model.declaration.control_block_reference);
     let allowance = model.limits.max_model_bytes;
-    let mut source = receiver::Source::new(
+    let mut source = Source::new(
         model,
-        receiver::Context {
+        Context {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("owned-local-catalog"),
@@ -320,14 +359,14 @@ fn real_receiver_owns_local_catalog_until_its_retired_source_is_destroyed() -> T
     assert!(matches!(
         source.receive(
             packet(0)?,
-            receiver::Reception {
+            Reception {
                 received_at: now,
                 processed_at: now,
                 received_utc: Utc::now(),
                 processed_utc: Utc::now(),
             }
         )?,
-        receiver::Outcome::Delivered(Commit {
+        ReceiverOutcome::Delivered(Commit {
             status: Status::Active,
             ..
         })
@@ -367,10 +406,9 @@ fn real_receivers_share_the_host_model_budget_and_reject_before_overcommit() -> 
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let model = group_model(&fixture, 7, "FixtureLD/LLN0$GO$events")?;
     let allowance = model.limits.max_model_bytes;
-    let registry =
-        ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(1, allowance)?;
-    let context = |index| -> TestResult<receiver::Context> {
-        Ok(receiver::Context {
+    let registry = EthernetCaptureRegistry::new(1, allowance)?;
+    let context = |index| -> TestResult<Context> {
+        Ok(Context {
             channel_id: 1,
             source_index: index,
             source_id: Arc::from(format!("shared-catalog-{index}")),
@@ -382,9 +420,9 @@ fn real_receivers_share_the_host_model_budget_and_reject_before_overcommit() -> 
             ethernet: Arc::clone(&registry),
         })
     };
-    let first = receiver::Source::new(model, context(0)?)?;
+    let first = Source::new(model, context(0)?)?;
     assert_eq!(registry.reserved_bytes()?, allowance);
-    let second = receiver::Source::new(
+    let second = Source::new(
         group_model(&fixture, 8, "FixtureLD/LLN0$GO$others")?,
         context(1)?,
     );
@@ -392,7 +430,7 @@ fn real_receivers_share_the_host_model_budget_and_reject_before_overcommit() -> 
     assert_eq!(registry.reserved_bytes()?, allowance);
     drop(first);
     assert_eq!(registry.reserved_bytes()?, 0);
-    let replacement = receiver::Source::new(
+    let replacement = Source::new(
         group_model(&fixture, 8, "FixtureLD/LLN0$GO$others")?,
         context(2)?,
     )?;
@@ -417,16 +455,16 @@ fn real_receiver_rejects_unselected_type_graph_outside_its_model_budget() -> Tes
                 .collect(),
         ),
     ];
-    let model = receiver::Input {
+    let model = Input {
         declaration: Declaration {
             members: shapes.into(),
             ..template.declaration
         },
         ..template
     };
-    let result = receiver::Source::new(
+    let result = Source::new(
         model,
-        receiver::Context {
+        Context {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("complete-catalog-budget"),
@@ -457,16 +495,16 @@ fn real_receiver_rejects_invalid_unselected_member_type_before_activation() -> T
         Shape::Utc,
         Shape::Unsigned(0),
     ];
-    let model = receiver::Input {
+    let model = Input {
         declaration: Declaration {
             members: shapes.into(),
             ..template.declaration
         },
         ..template
     };
-    let result = receiver::Source::new(
+    let result = Source::new(
         model,
-        receiver::Context {
+        Context {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("complete-catalog-type"),
@@ -488,18 +526,11 @@ fn real_receiver_rejects_invalid_unselected_member_type_before_activation() -> T
 
 /// A test-only complete frame builder exercises temporal routing, not peer conformance.
 fn group_frame(reference: &str, tal: u32, sequence: u32) -> TestResult<Vec<u8>> {
-    let mut writer =
-        ng_proto_iec61850::ber::Writer::new(ng_proto_iec61850::ber::EncodeLimits::default())?;
-    let context = |number, constructed| {
-        ng_proto_iec61850::ber::Tag::new(
-            ng_proto_iec61850::ber::Class::Context,
-            constructed,
-            number,
-        )
-    };
+    let mut writer = Writer::new(EncodeLimits::default())?;
+    let context = |number, constructed| Tag::new(Class::Context, constructed, number);
     writer.constructed(
-        ng_proto_iec61850::ber::Tag::new(ng_proto_iec61850::ber::Class::Application, true, 1),
-        ng_proto_iec61850::ber::LengthForm::Definite,
+        Tag::new(Class::Application, true, 1),
+        LengthForm::Definite,
         |writer| {
             writer.primitive(context(0, false), reference.as_bytes())?;
             writer.unsigned_u64(context(1, false), u64::from(tal))?;
@@ -510,16 +541,12 @@ fn group_frame(reference: &str, tal: u32, sequence: u32) -> TestResult<Vec<u8>> 
             writer.unsigned_u64(context(6, false), u64::from(sequence))?;
             writer.unsigned_u64(context(8, false), 42)?;
             writer.unsigned_u64(context(10, false), 4)?;
-            writer.constructed(
-                context(11, true),
-                ng_proto_iec61850::ber::LengthForm::Definite,
-                |writer| {
-                    writer.primitive(context(3, false), &[0xff])?;
-                    writer.primitive(context(4, false), &[3, 0, 0x10])?;
-                    writer.primitive(context(17, false), &[0, 0, 0, 2, 0x12, 0x34, 0x56, 0x9f])?;
-                    writer.primitive(context(3, false), &[0xff])
-                },
-            )
+            writer.constructed(context(11, true), LengthForm::Definite, |writer| {
+                writer.primitive(context(3, false), &[0xff])?;
+                writer.primitive(context(4, false), &[3, 0, 0x10])?;
+                writer.primitive(context(17, false), &[0, 0, 0, 2, 0x12, 0x34, 0x56, 0x9f])?;
+                writer.primitive(context(3, false), &[0xff])
+            })
         },
     )?;
     let payload = writer.finish()?;
@@ -534,11 +561,7 @@ fn group_frame(reference: &str, tal: u32, sequence: u32) -> TestResult<Vec<u8>> 
 }
 
 /// One explicit source model with a distinct point, before any physical capture opens.
-fn group_model(
-    fixture: &Fixture,
-    point: i32,
-    reference: &'static str,
-) -> TestResult<receiver::Input> {
+fn group_model(fixture: &Fixture, point: i32, reference: &'static str) -> TestResult<Input> {
     let device = Arc::clone(
         &fixture
             .manager
@@ -549,7 +572,7 @@ fn group_model(
             .ok_or("device")?
             .config,
     );
-    Ok(receiver::Input {
+    Ok(Input {
         declaration: Declaration {
             ethernet: EthernetHeader {
                 source: [2, 17, 34, 51, 68, 85],
@@ -581,23 +604,23 @@ fn group_model(
             retention: limits(),
             recovery_confirmations: 2,
         },
-        points: vec![receiver::PointBinding {
+        points: vec![PointBinding {
             device,
             point: fixture.manager.get_runtime_point(point).ok_or("point")?,
-            value: receiver::Field {
+            value: Field {
                 member_index: 0,
                 path: Vec::new(),
             },
-            quality: Some(receiver::Field {
+            quality: Some(Field {
                 member_index: 1,
                 path: Vec::new(),
             }),
-            time: Some(receiver::Field {
+            time: Some(Field {
                 member_index: 2,
                 path: Vec::new(),
             }),
         }],
-        limits: receiver::Limits {
+        limits: ReceiverLimits {
             max_points: 1,
             max_devices: 1,
             max_model_bytes: 16 * 1024,
@@ -609,22 +632,19 @@ fn group_model(
 }
 
 /// Two independent sources share the real host budget and original connection fence.
-fn source_group(
-    fixture: &Fixture,
-    registry: &Arc<ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry>,
-) -> TestResult<group::Sources> {
-    Ok(group::Sources::new(
+fn source_group(fixture: &Fixture, registry: &Arc<EthernetCaptureRegistry>) -> TestResult<Sources> {
+    Ok(Sources::new(
         vec![
-            group::Input {
+            GroupInput {
                 id: Arc::from("first"),
                 model: group_model(fixture, 7, "FixtureLD/LLN0$GO$events")?.into(),
             },
-            group::Input {
+            GroupInput {
                 id: Arc::from("second"),
                 model: group_model(fixture, 8, "FixtureLD/LLN0$GO$others")?.into(),
             },
         ],
-        group::Context {
+        GroupContext {
             channel_id: 1,
             generation: fixture.ingress.generation()?,
             clock_origin: Instant::now(),
@@ -632,14 +652,14 @@ fn source_group(
             pending_samples: fixture.manager.runtime.pending_ingress.sdk().clone(),
             ethernet: Arc::clone(registry),
         },
-        group::Limits {
+        GroupLimits {
             max_sources: 2,
             max_points: 2,
             max_model_bytes: 128 * 1024,
             max_retained_frame_bytes: 128 * 1024,
             max_retained_sample_bytes: 128 * 1024,
-            decode: asn1::Limits::default(),
-            wire: wire::Limits::default(),
+            decode: Asn1Limits::default(),
+            wire: WireLimits::default(),
             freshness_retry_ms: 10,
         },
     )?)
@@ -649,10 +669,7 @@ fn source_group(
 #[test]
 fn real_source_group_expires_an_independent_source_during_continuous_healthy_input() -> TestResult {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
-    let registry = ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-        1,
-        8 * 1024 * 1024,
-    )?;
+    let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let mut sources = source_group(&fixture, &registry)?;
     for (reference, tal) in [
         ("FixtureLD/LLN0$GO$events", 50),
@@ -662,7 +679,7 @@ fn real_source_group_expires_an_independent_source_during_continuous_healthy_inp
         sources.receive(
             &frame,
             frame.len(),
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -677,7 +694,7 @@ fn real_source_group_expires_an_independent_source_during_continuous_healthy_inp
         sources.receive(
             &frame,
             frame.len(),
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -696,7 +713,7 @@ fn real_source_group_expires_an_independent_source_during_continuous_healthy_inp
     sources.receive(
         &frame,
         frame.len(),
-        receiver::Reception {
+        Reception {
             received_at: now,
             processed_at: now,
             received_utc: wall,
@@ -726,16 +743,13 @@ fn real_source_group_expires_an_independent_source_during_continuous_healthy_inp
 #[test]
 fn real_source_group_preserves_healthy_peers_after_one_host_projection_is_rejected() -> TestResult {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
-    let registry = ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-        1,
-        8 * 1024 * 1024,
-    )?;
+    let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let mut sources = source_group(&fixture, &registry)?;
     let second = group_frame("FixtureLD/LLN0$GO$others", 5000, 0)?;
     sources.receive(
         &second,
         second.len(),
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -747,7 +761,7 @@ fn real_source_group_preserves_healthy_peers_after_one_host_projection_is_reject
     sources.receive(
         &first,
         first.len(),
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -758,7 +772,7 @@ fn real_source_group_preserves_healthy_peers_after_one_host_projection_is_reject
     sources.receive(
         &second,
         second.len(),
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -791,10 +805,7 @@ fn real_source_group_preserves_healthy_peers_after_one_host_projection_is_reject
 #[test]
 fn real_source_group_filters_foreign_native_identity_before_any_pdu_decode() -> TestResult {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
-    let registry = ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-        1,
-        8 * 1024 * 1024,
-    )?;
+    let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let mut sources = source_group(&fixture, &registry)?;
     let mut frame = group_frame("FixtureLD/LLN0$GO$events", 5000, 0)?;
     frame[6] = 4;
@@ -802,7 +813,7 @@ fn real_source_group_filters_foreign_native_identity_before_any_pdu_decode() -> 
     sources.receive(
         &frame,
         frame.len(),
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -876,7 +887,7 @@ fn receiver(
     fixture: &Fixture,
     pool: &Arc<Pool>,
     ingress: Arc<dyn SampleIngress>,
-) -> TestResult<receiver::Source> {
+) -> TestResult<Source> {
     let generation = fixture.ingress.generation()?;
     let device = Arc::clone(
         &fixture
@@ -891,25 +902,25 @@ fn receiver(
     let points = [(7, 0), (8, 3)]
         .into_iter()
         .map(|(point, member_index)| {
-            Ok(receiver::PointBinding {
+            Ok(PointBinding {
                 device: Arc::clone(&device),
                 point: fixture.manager.get_runtime_point(point).ok_or("point")?,
-                value: receiver::Field {
+                value: Field {
                     member_index,
                     path: Vec::new(),
                 },
-                quality: Some(receiver::Field {
+                quality: Some(Field {
                     member_index: 1,
                     path: Vec::new(),
                 }),
-                time: Some(receiver::Field {
+                time: Some(Field {
                     member_index: 2,
                     path: Vec::new(),
                 }),
             })
         })
         .collect::<TestResult<Vec<_>>>()?;
-    let model = receiver::Input {
+    let model = Input {
         declaration: Declaration {
             ethernet: EthernetHeader {
                 source: [2, 17, 34, 51, 68, 85],
@@ -942,7 +953,7 @@ fn receiver(
             recovery_confirmations: 2,
         },
         points,
-        limits: receiver::Limits {
+        limits: ReceiverLimits {
             max_points: 2,
             max_devices: 1,
             max_model_bytes: 16 * 1024,
@@ -951,9 +962,9 @@ fn receiver(
             max_output_bytes: 16 * 1024,
         },
     };
-    Ok(receiver::Source::new(
+    Ok(Source::new(
         model,
-        receiver::Context {
+        Context {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("goose-driver-fixture"),
@@ -987,14 +998,14 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
     assert!(matches!(
         receiver.receive(
             frame,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
                 processed_utc: Utc::now()
             }
         )?,
-        receiver::Outcome::Delivered(Commit {
+        ReceiverOutcome::Delivered(Commit {
             status: Status::Active,
             ..
         })
@@ -1014,7 +1025,7 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
         assert!(sample.source_quality.raw.is_some());
         assert_eq!(
             sample.protocol_time.map(|time| time.kind),
-            Some(ng_gateway_models::sample::time::ProtocolTimeKind::DatasetStateChanged)
+            Some(ProtocolTimeKind::DatasetStateChanged)
         );
         assert_eq!(
             sample
@@ -1030,10 +1041,7 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
         );
     }
     assert!(pool.used_bytes() > 0);
-    assert!(
-        samples.used_bytes()
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(samples.used_bytes() > AdmissionByteBudget::control_bytes().expect("root layout"));
     receiver.advance(
         receiver.next_deadline()?.ok_or("source deadline")?,
         Utc::now(),
@@ -1073,7 +1081,7 @@ fn real_receiver_capture_retirement_preserves_evidence_and_retries_refused_withd
         )?;
         source.receive(
             packet(0)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -1115,14 +1123,14 @@ fn real_receiver_capture_retirement_preserves_evidence_and_retries_refused_withd
         assert!(matches!(
             source.receive(
                 packet(1)?,
-                receiver::Reception {
+                Reception {
                     received_at: Instant::now(),
                     processed_at: Instant::now(),
                     received_utc: Utc::now(),
                     processed_utc: Utc::now(),
                 }
             )?,
-            receiver::Outcome::Ignored(ng_proto_iec61850::goose::source::Ignored::RetiredCapture)
+            ReceiverOutcome::Ignored(Ignored::RetiredCapture)
         ));
         let withdrawn = fixture
             .manager
@@ -1152,17 +1160,14 @@ fn real_generation_retirement_withdraws_all_points_without_replaying_a_rejected_
 {
     let fixture = Fixture::new(DataType::Boolean, Southward::default())?;
     let generation = fixture.ingress.generation()?;
-    let registry = ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-        1,
-        4 * 1024 * 1024,
-    )?;
+    let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
     let mut sources = source_group(&fixture, &registry)?;
     for reference in ["FixtureLD/LLN0$GO$events", "FixtureLD/LLN0$GO$others"] {
         let frame = group_frame(reference, 5000, 0)?;
         sources.receive(
             &frame,
             frame.len(),
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -1282,7 +1287,7 @@ fn real_receiver_cannot_publish_partial_current_when_one_projected_point_is_abse
     assert!(receiver
         .receive(
             packet(0)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -1316,7 +1321,7 @@ fn real_receiver_rejects_an_old_capture_generation_without_rebinding_its_source(
     )?;
     receiver.receive(
         packet(0)?,
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -1328,7 +1333,7 @@ fn real_receiver_rejects_an_old_capture_generation_without_rebinding_its_source(
     assert!(receiver
         .receive(
             packet(1)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -1365,7 +1370,7 @@ fn real_receiver_reserves_shared_sample_bytes_before_copying_or_host_admission()
     assert!(receiver
         .receive(
             packet(0)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
@@ -1380,26 +1385,26 @@ fn real_receiver_reserves_shared_sample_bytes_before_copying_or_host_admission()
     assert!(matches!(
         receiver.receive(
             packet(1)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
                 processed_utc: Utc::now()
             }
         )?,
-        receiver::Outcome::Probing { .. }
+        ReceiverOutcome::Probing { .. }
     ));
     assert!(matches!(
         receiver.receive(
             packet(2)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
                 processed_utc: Utc::now()
             }
         )?,
-        receiver::Outcome::Delivered(Commit {
+        ReceiverOutcome::Delivered(Commit {
             status: Status::Active,
             ..
         })
@@ -1420,7 +1425,7 @@ fn real_receiver_reuses_unchanged_samples_under_an_exact_live_output_reservation
     )?;
     receiver.receive(
         packet(0)?,
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -1436,14 +1441,14 @@ fn real_receiver_reuses_unchanged_samples_under_an_exact_live_output_reservation
     assert!(matches!(
         receiver.receive(
             packet(1)?,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
                 processed_utc: Utc::now()
             }
         )?,
-        receiver::Outcome::Delivered(Commit {
+        ReceiverOutcome::Delivered(Commit {
             status: Status::Active,
             ..
         })
@@ -1487,7 +1492,7 @@ impl SampleIngress for SlowIngress {
         &self,
         generation: IngressGeneration,
         data: &[NorthwardData],
-    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, IngressError> {
+    ) -> Result<IngressReceipt, IngressError> {
         self.inner.accept(generation, data)
     }
 
@@ -1496,25 +1501,24 @@ impl SampleIngress for SlowIngress {
         generation: IngressGeneration,
         data: &[NorthwardData],
         deadline: Instant,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+    ) -> Result<TimedIngressReceipt, IngressError> {
         let receipt = self.inner.accept_before(generation, data, deadline)?;
-        std::thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(150));
         Ok(receipt)
     }
 
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         let receipt = self
             .inner
             .accept_with_work(generation, data, deadline, work)?;
         if deadline.is_some() {
-            std::thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(150));
         }
         Ok(receipt)
     }
@@ -1522,8 +1526,8 @@ impl SampleIngress for SlowIngress {
     fn accept_patches(
         &self,
         generation: IngressGeneration,
-        patches: &[ng_gateway_sdk::ingress::PointPatch],
-    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, IngressError> {
+        patches: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
         self.inner.accept_patches(generation, patches)
     }
 }
@@ -1542,7 +1546,7 @@ fn real_receiver_finishes_late_host_receipts_with_stale_values_and_original_memb
     frame.pdu.time_allowed_to_live = 100;
     let outcome = receiver.receive(
         frame,
-        receiver::Reception {
+        Reception {
             received_at: Instant::now(),
             processed_at: Instant::now(),
             received_utc: Utc::now(),
@@ -1551,7 +1555,7 @@ fn real_receiver_finishes_late_host_receipts_with_stale_values_and_original_memb
     )?;
     assert!(matches!(
         outcome,
-        receiver::Outcome::Delivered(Commit {
+        ReceiverOutcome::Delivered(Commit {
             status: Status::Expired,
             ..
         })
@@ -1597,19 +1601,19 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
     ];
     let mut bindings = Vec::new();
     for (point, device, member) in [(7, 10, 0), (9, 11, 3)] {
-        let field = |member_index, name: &str| receiver::Field {
+        let field = |member_index, name: &str| Field {
             member_index,
             path: if point == 7 {
                 vec![
-                    ng_driver_iec61850::config::PathStep::Index(0),
-                    ng_driver_iec61850::config::PathStep::Index(2),
-                    ng_driver_iec61850::config::PathStep::Component(name.into()),
+                    PathStep::Index(0),
+                    PathStep::Index(2),
+                    PathStep::Component(name.into()),
                 ]
             } else {
                 Vec::new()
             },
         };
-        bindings.push(receiver::PointBinding {
+        bindings.push(PointBinding {
             device: Arc::clone(
                 &fixture
                     .manager
@@ -1628,8 +1632,8 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
     }
     let pool = Pool::new(128 * 1024)?;
     let generation = fixture.ingress.generation()?;
-    let mut source = receiver::Source::new(
-        receiver::Input {
+    let mut source = Source::new(
+        Input {
             declaration: Declaration {
                 ethernet: EthernetHeader {
                     source: [2, 17, 34, 51, 68, 85],
@@ -1662,7 +1666,7 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
                 recovery_confirmations: 2,
             },
             points: bindings,
-            limits: receiver::Limits {
+            limits: ReceiverLimits {
                 max_points: 2,
                 max_devices: 2,
                 max_model_bytes: 16 * 1024,
@@ -1671,7 +1675,7 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
                 max_output_bytes: 16 * 1024,
             },
         },
-        receiver::Context {
+        Context {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("nested-source"),
@@ -1683,7 +1687,7 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
             ethernet: Arc::clone(&fixture.manager.runtime.ethernet_captures),
         },
     )?;
-    let quality = ng_proto_iec61850::ber::BitString::new(3, &[0, 0x10])?;
+    let quality = BitString::new(3, &[0, 0x10])?;
     let mut frame = packet(0)?;
     frame.pdu.members[0] = Data::Array(
         (0..2)
@@ -1706,14 +1710,14 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
     assert!(matches!(
         source.receive(
             frame,
-            receiver::Reception {
+            Reception {
                 received_at: Instant::now(),
                 processed_at: Instant::now(),
                 received_utc: Utc::now(),
                 processed_utc: Utc::now()
             }
         )?,
-        receiver::Outcome::Delivered(_)
+        ReceiverOutcome::Delivered(_)
     ));
     let first = fixture
         .manager
@@ -1784,13 +1788,9 @@ fn packet(sequence: u32) -> TestResult<Frame<'static>> {
         .step_by(2)
         .map(|at| u8::from_str_radix(&text[at..at + 2], 16))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut decode = DecodeBudget::new(asn1::Limits::default())?;
-    let mut frame = wire::Envelope::parse(
-        &bytes,
-        bytes.len(),
-        (wire::Limits::default()).max_frame_bytes,
-    )
-    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut decode))?;
+    let mut decode = DecodeBudget::new(Asn1Limits::default())?;
+    let mut frame = Envelope::parse(&bytes, bytes.len(), (WireLimits::default()).max_frame_bytes)
+        .and_then(|envelope| envelope.decode(WireLimits::default(), &mut decode))?;
     frame.pdu.sequence_number = sequence;
     Ok(frame.retain(&mut Budget::new(limits())?)?)
 }
@@ -1849,7 +1849,7 @@ fn real_core_receipt_seals_all_projected_points_with_the_exact_source_generation
     let base = Instant::now();
     let Outcome::Plan(plan) = source.plan(
         packet(0)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        SupervisionReception {
             received_at_ms: elapsed(base, Instant::now())?,
             processed_at_ms: elapsed(base, Instant::now())?,
         },
@@ -1905,7 +1905,7 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
     initial.pdu.time_allowed_to_live = 250;
     let Outcome::Plan(plan) = source.plan(
         initial,
-        ng_proto_iec61850::goose::supervision::Reception {
+        SupervisionReception {
             received_at_ms: elapsed(base, Instant::now())?,
             processed_at_ms: elapsed(base, Instant::now())?,
         },
@@ -1921,7 +1921,7 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
             .accept_before(generation, &project(&plan, generation)?, deadline)?;
     assert_eq!(receipt.receipt.accepted_samples, 2);
     assert!(receipt.admitted_no_later_than < deadline);
-    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    thread::sleep(deadline.saturating_duration_since(Instant::now()));
     assert!(pool.used_bytes() > 0);
     let commit = plan.commit(
         Admission {
@@ -1954,7 +1954,7 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
     assert!(matches!(
         source.plan(
             packet(1)?,
-            ng_proto_iec61850::goose::supervision::Reception {
+            SupervisionReception {
                 received_at_ms: elapsed(base, Instant::now())?,
                 processed_at_ms: elapsed(base, Instant::now())?
             }
@@ -1976,7 +1976,7 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
     );
     let Outcome::Plan(plan) = source.plan(
         packet(2)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        SupervisionReception {
             received_at_ms: elapsed(base, Instant::now())?,
             processed_at_ms: elapsed(base, Instant::now())?,
         },
@@ -2021,7 +2021,7 @@ fn retired_host_generation_cannot_acknowledge_a_pending_complete_goose_baseline(
     let mut source = source(generation, &pool)?;
     let Outcome::Plan(plan) = source.plan(
         packet(0)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        SupervisionReception {
             received_at_ms: 0,
             processed_at_ms: 0,
         },
@@ -2060,7 +2060,7 @@ fn a_lost_waiter_retains_the_candidate_until_the_real_original_host_receipt_is_r
     let base = Instant::now();
     let Outcome::Plan(plan) = source.plan(
         packet(0)?,
-        ng_proto_iec61850::goose::supervision::Reception {
+        SupervisionReception {
             received_at_ms: elapsed(base, Instant::now())?,
             processed_at_ms: elapsed(base, Instant::now())?,
         },
@@ -2106,8 +2106,8 @@ fn a_lost_waiter_retains_the_candidate_until_the_real_original_host_receipt_is_r
 }
 
 /// Explicit test catalog policy, independent of frame and retention allowances.
-fn binding_limits() -> ng_proto_iec61850::goose::binding::Limits {
-    ng_proto_iec61850::goose::binding::Limits {
+fn binding_limits() -> BindingLimits {
+    BindingLimits {
         max_depth: 64,
         max_nodes: 65_536,
         max_bytes: 8 * 1024 * 1024,

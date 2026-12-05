@@ -2,7 +2,7 @@
 
 use ng_gateway_sdk::cancellation::Cancellation;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     task::{Context, Poll},
     time::Instant,
@@ -40,22 +40,22 @@ impl<T> Guarded<T> {
         self.deadline = None;
         self.cancel = None;
     }
-    fn admit(&self) -> io::Result<()> {
+    fn admit(&self) -> StdResult<()> {
         if self.cancel.as_ref().is_some_and(Cancellation::is_cancelled) || self.owner.is_cancelled()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+            return Err(IoError::new(
+                StdErrorKind::Interrupted,
                 "original DL/T645 send cancelled",
             ));
         }
         match self.deadline {
             Some(deadline) if Instant::now() < deadline => Ok(()),
-            Some(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
+            Some(_) => Err(IoError::new(
+                StdErrorKind::TimedOut,
                 "original DL/T645 send expired",
             )),
-            None => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            None => Err(IoError::new(
+                StdErrorKind::PermissionDenied,
                 "DL/T645 write has no current authority",
             )),
         }
@@ -66,7 +66,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
 }
@@ -75,7 +75,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if let Err(error) = self.admit() {
             return Poll::Ready(Err(error));
         }
@@ -85,13 +85,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         if let Err(error) = self.admit() {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

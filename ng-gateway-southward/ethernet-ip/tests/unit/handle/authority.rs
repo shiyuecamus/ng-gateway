@@ -1,17 +1,20 @@
 //! Ready partial writes must observe both original deadline and cancellation at every poll.
 use super::{execute_native_control, handshake, options};
+use crate::test_support::native;
+use anyhow::Result as AnyhowResult;
 use rust_ethernet_ip::{
     client::{controller::SymbolicModel, MessagingMode},
     PlcValue,
 };
 use std::{
-    io,
+    io::Result as StdResult,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
+    thread,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -31,7 +34,7 @@ impl AsyncRead for ReadyPartial {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.stream).poll_read(cx, buffer)
     }
 }
@@ -40,7 +43,7 @@ impl AsyncWrite for ReadyPartial {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if !self.armed.load(Ordering::Acquire) {
             return Pin::new(&mut self.stream).poll_write(cx, bytes);
         }
@@ -49,7 +52,7 @@ impl AsyncWrite for ReadyPartial {
             if let Some(cancel) = &self.cancel {
                 cancel.cancel();
             } else {
-                std::thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
             }
         }
         let size = if first {
@@ -63,17 +66,17 @@ impl AsyncWrite for ReadyPartial {
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
 #[tokio::test]
 async fn ready_suffix_cannot_cross_original_deadline_request_or_session_revocation(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     for cause in 0..3 {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let stream = TcpStream::connect(listener.local_addr()?).await?;
@@ -88,7 +91,7 @@ async fn ready_suffix_cannot_cross_original_deadline_request_or_session_revocati
             _ => None,
         };
         let (client, accepted) = tokio::join!(
-            crate::test_support::native::connected_stream(
+            native::connected_stream(
                 ReadyPartial {
                     stream,
                     armed: Arc::clone(&armed),
@@ -113,12 +116,7 @@ async fn ready_suffix_cannot_cross_original_deadline_request_or_session_revocati
         } else {
             Duration::from_secs(1)
         };
-        let options = crate::test_support::native::operation(
-            Instant::now() + lifetime,
-            request,
-            session,
-            65535,
-        )?;
+        let options = native::operation(Instant::now() + lifetime, request, session, 65535)?;
         let result = execute_native_control(client, "Counter", PlcValue::Dint(7), options).await;
         assert!(result.is_err());
         assert_eq!(

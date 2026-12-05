@@ -10,12 +10,12 @@ use crate::{
     operation::{
         NativeObject, NativeOperation, OperationCallbacks, OperationInput, OperationOutcome,
     },
-    plugin_identity::resident::ResidentImage,
+    plugin_identity::resident::{ResidentImage, RuntimeGrant},
     southward_instance::{SouthwardServices, SouthwardTopology},
     southward_material::{MaterialRequest, MaterialServices},
     wire,
 };
-use ng_gateway_domain::{domain::native_artifact::PluginKind, enums::common::SourceType};
+use ng_gateway_domain::domain::native_artifact::PluginKind;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{BackingOwner, Shared},
@@ -23,20 +23,21 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::{
     ffi::{
         abi::{
-            NgDriverModelIdentity, NgFactoryBootstrap, NgFactoryHandle, NgFactoryResult,
-            NgNativeObject, NgOperationKey, NG_FACTORY_DEBUG, NG_OBJECT_DRIVER_ACTION,
-            NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_DRIVER_POINT,
-            NG_OBJECT_PREPARED_MATERIAL, NG_STATUS_INVALID_BUFFER, NG_STATUS_NATIVE_IO,
-            NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+            NgByteSlice, NgDriverModelIdentity, NgFactoryBootstrap, NgFactoryHandle,
+            NgFactoryResult, NgNativeObject, NgOperationKey, NG_FACTORY_DEBUG,
+            NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE,
+            NG_OBJECT_DRIVER_POINT, NG_OBJECT_PREPARED_MATERIAL, NG_STATUS_INVALID_BUFFER,
+            NG_STATUS_NATIVE_IO, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
         },
         northward_instance::NorthwardIdentity,
     },
     southward::model::{ActionModel, ChannelModel, DeviceModel, PointModel},
 };
+use serde_json::Value;
 use std::{
     ffi::c_void,
-    io,
-    num::{NonZeroU32, NonZeroU64},
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    num::NonZeroU64,
     ptr::{self, NonNull},
     sync::Arc,
 };
@@ -67,7 +68,7 @@ pub enum FactoryError {
     #[error("{0}")]
     BindingDiagnostic(BackingOwner<String, ByteLease>),
     #[error("native factory reported an operating system error: {0}")]
-    Io(#[source] io::Error),
+    Io(#[source] IoError),
     #[error("native factory returned an inconsistent output")]
     InvalidOutput,
 }
@@ -102,15 +103,26 @@ unsafe impl Sync for NativeFactory {}
 impl NativeFactory {
     /// Invoke only verified factory operations from this admitted resident image.
     pub fn create(
-        image: Arc<ResidentImage>,
-        kind: PluginKind,
-        source: SourceType,
+        grant: RuntimeGrant<'_>,
         budget: &HostBudgetProvider,
-        workers: NonZeroU32,
         debug: bool,
     ) -> Result<Self, FactoryError> {
-        let callbacks = ArtifactApi::load(&image, kind, source)
-            .and_then(|api| api.factory_callbacks())
+        let original = budget.original();
+        if !ByteBudget::is_same_domain(grant.owner, &original) {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let image = Arc::clone(grant.image);
+        let kind = grant.kind;
+        let api = ArtifactApi::load(&image, kind, grant.source)
+            .map_err(|error| FactoryError::Table(error.to_string()))?;
+        let callbacks = api
+            .factory_callbacks()
+            .map_err(|error| FactoryError::Table(error.to_string()))?;
+        let logs = api
+            .log_callbacks()
+            .map_err(|error| FactoryError::Table(error.to_string()))?;
+        grant
+            .remember_log_retirement(logs.poll_retirement)
             .map_err(|error| FactoryError::Table(error.to_string()))?;
         let mut output = NgFactoryResult {
             handle: ptr::null_mut(),
@@ -119,8 +131,17 @@ impl NativeFactory {
         };
         let bootstrap = NgFactoryBootstrap {
             budget: budget.callbacks(),
-            worker_threads: workers.get(),
+            installation_root: {
+                let root = grant.installation_root.as_os_str().as_encoded_bytes();
+                NgByteSlice {
+                    data: root.as_ptr(),
+                    len: root.len() as u64,
+                }
+            },
+            worker_threads: u32::from(grant.limits.worker_threads),
+            max_blocking_threads: u32::from(grant.limits.max_blocking_threads),
             flags: if debug { NG_FACTORY_DEBUG } else { 0 },
+            reserved: 0,
         };
         // SAFETY: Both functions were verified in the retained image. The output
         // is exclusively owned and the host budget remains available for retention.
@@ -138,12 +159,12 @@ impl NativeFactory {
                 project_driver_properties: callbacks.project_driver_properties,
                 convert_driver_model: callbacks.convert_driver_model,
                 image,
-                original: budget.original(),
+                original,
                 operations: callbacks.operations,
                 kind,
             }),
             (NG_STATUS_NATIVE_IO, errno, None) if errno != 0 => {
-                Err(FactoryError::Io(io::Error::from_raw_os_error(errno)))
+                Err(FactoryError::Io(IoError::from_raw_os_error(errno)))
             }
             (code, 0, None) if code != NG_STATUS_OK && code != NG_STATUS_NATIVE_IO => {
                 Err(FactoryError::Status(code))
@@ -258,13 +279,13 @@ impl NativeFactory {
     pub fn start_configuration(
         &self,
         key: NgOperationKey,
-        input: &serde_json::Value,
+        input: &Value,
     ) -> Result<NativeOperation, FactoryError> {
         if self.kind != PluginKind::Northward {
             return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
         }
         let bytes = wire::json(&self.original, input).map_err(|error| match error.kind() {
-            io::ErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
+            StdErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
             _ => FactoryError::Io(error),
         })?;
         self.start_operation(key, OperationInput::Convert { bytes })

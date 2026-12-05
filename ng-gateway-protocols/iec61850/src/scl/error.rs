@@ -1,5 +1,6 @@
 //! Bounded ingestion failures; callers decide how to expose diagnostics.
 
+use crate::xml::{Error as XmlError, Node};
 /// XML, declaration, reference or resource failure; no partial model is returned.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -49,27 +50,21 @@ pub enum Error {
     Cycle { offset: usize, kind: &'static str },
 }
 
-impl From<crate::xml::Error> for Error {
+impl From<XmlError> for Error {
     /// Attach SCL resource/semantic context at its real XML adaptation boundary.
-    fn from(error: crate::xml::Error) -> Self {
+    fn from(error: XmlError) -> Self {
         match error {
-            crate::xml::Error::InvalidLimits(reason) => Self::InvalidLimits(reason),
-            crate::xml::Error::LimitExceeded { resource, limit } => {
-                Self::LimitExceeded { resource, limit }
-            }
-            crate::xml::Error::AllocationFailed => Self::AllocationFailed,
-            crate::xml::Error::Cancelled => Self::Invalid {
+            XmlError::InvalidLimits(reason) => Self::InvalidLimits(reason),
+            XmlError::LimitExceeded { resource, limit } => Self::LimitExceeded { resource, limit },
+            XmlError::AllocationFailed => Self::AllocationFailed,
+            XmlError::Cancelled => Self::Invalid {
                 offset: 0,
                 reason: "XML caller authority expired",
             },
-            crate::xml::Error::Xml { offset, reason } => Self::Xml { offset, reason },
-            crate::xml::Error::Invalid { offset, reason } => Self::Invalid { offset, reason },
-            crate::xml::Error::Unsupported { offset, feature } => {
-                Self::Unsupported { offset, feature }
-            }
-            crate::xml::Error::Duplicate { offset, kind, name } => {
-                Self::Duplicate { offset, kind, name }
-            }
+            XmlError::Xml { offset, reason } => Self::Xml { offset, reason },
+            XmlError::Invalid { offset, reason } => Self::Invalid { offset, reason },
+            XmlError::Unsupported { offset, feature } => Self::Unsupported { offset, feature },
+            XmlError::Duplicate { offset, kind, name } => Self::Duplicate { offset, kind, name },
         }
     }
 }
@@ -84,7 +79,7 @@ pub(super) trait SclNode {
     fn unsupported(&self, feature: &'static str) -> Error;
 }
 
-impl SclNode for crate::xml::Node<'_> {
+impl SclNode for Node<'_> {
     fn required(&self, name: &'static str) -> Result<&str, Error> {
         self.attribute(name)
             .filter(|value| !value.is_empty())

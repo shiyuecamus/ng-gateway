@@ -10,7 +10,7 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{BackingOwner, Buffer},
 };
-use std::io;
+use std::io::{ErrorKind as StdErrorKind, Result as StdResult};
 
 pub(super) struct RestoreInput {
     environment: BackingOwner<String, ByteLease>,
@@ -50,9 +50,9 @@ impl RestoreInput {
     pub(super) fn environment<'a>(
         &'a self,
         original: &ByteBudget,
-    ) -> io::Result<Buffer<(&'a str, &'a str)>> {
+    ) -> StdResult<Buffer<(&'a str, &'a str)>> {
         if !self.environment.retained().is_admitted_by(original) {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let assignments = || {
             self.environment.lines().filter_map(|line| {
@@ -67,7 +67,7 @@ impl RestoreInput {
         let count = assignments()
             .count()
             .checked_add(1)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut values = Buffer::try_with_capacity(original, count)?;
         for value in assignments() {
             values.try_push_with(|| value)?;
@@ -80,15 +80,17 @@ impl RestoreInput {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use crate::{network::ap_config, request_input_fixture};
+    use std::{error::Error as StdError, fs, io::ErrorKind as StdErrorKind};
 
     #[test]
     fn original_env_first_key_views_duplicates_and_override_are_preserved(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
-        let context = crate::request_input_fixture::input(&original, || ())?;
+        let context = request_input_fixture::input(&original, || ())?;
         let before = original.used_bytes();
         let temp = tempfile::tempdir()?;
-        std::fs::write(temp.path().join(crate::network::ap_config::AP_ENV_FILE), b"# ignored\nSTA_IFACE = \" wlan0 \"\nSTA_IFACE=wlan9\nAP_IFACE=\"ap0\"\nDUP=first\nDUP=second\nA=\" spaced \"\nDEFER_NM_HANDOFF=false\nnot-an-assignment\n")?;
+        fs::write(temp.path().join(ap_config::AP_ENV_FILE), b"# ignored\nSTA_IFACE = \" wlan0 \"\nSTA_IFACE=wlan9\nAP_IFACE=\"ap0\"\nDUP=first\nDUP=second\nA=\" spaced \"\nDEFER_NM_HANDOFF=false\nnot-an-assignment\n")?;
         let directory = temp.path().to_str().ok_or("fixture path is not UTF-8")?;
         let input = RestoreInput::read(&context, directory)?;
         assert_eq!(input.sta_interface, " wlan0 ");
@@ -110,12 +112,12 @@ mod native_input_tests {
 
     #[test]
     fn env_receiving_refusal_preserves_source_and_same_domain_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
-        let context = crate::request_input_fixture::input(&original, || ())?;
+        let context = request_input_fixture::input(&original, || ())?;
         let temp = tempfile::tempdir()?;
-        std::fs::write(
-            temp.path().join(crate::network::ap_config::AP_ENV_FILE),
+        fs::write(
+            temp.path().join(ap_config::AP_ENV_FILE),
             b"STA_IFACE=wlan0\nAP_IFACE=ap0\n",
         )?;
         let input = RestoreInput::read(
@@ -135,15 +137,15 @@ mod native_input_tests {
         let foreign = ByteBudget::try_new(128 * 1024)?;
         assert!(input
             .environment(&foreign)
-            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+            .is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
         Ok(())
     }
 
     #[test]
     fn missing_and_invalid_utf8_environment_keep_original_empty_defaults(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
-        let context = crate::request_input_fixture::input(&original, || ())?;
+        let context = request_input_fixture::input(&original, || ())?;
         let temp = tempfile::tempdir()?;
         let directory = temp.path().to_str().ok_or("fixture path is not UTF-8")?;
         let missing = RestoreInput::read(&context, directory)?;
@@ -152,10 +154,7 @@ mod native_input_tests {
             &*missing.environment(&original)?,
             &[("DEFER_NM_HANDOFF", "true")]
         );
-        std::fs::write(
-            temp.path().join(crate::network::ap_config::AP_ENV_FILE),
-            [0xff, 0xfe],
-        )?;
+        fs::write(temp.path().join(ap_config::AP_ENV_FILE), [0xff, 0xfe])?;
         let invalid = RestoreInput::read(&context, directory)?;
         assert!(invalid.sta_interface.is_empty());
         Ok(())

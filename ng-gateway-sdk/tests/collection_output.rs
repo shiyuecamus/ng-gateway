@@ -1,4 +1,9 @@
-use ng_gateway_models::{sample::PointSample, value::NGValue};
+use bytes::{Bytes, BytesMut};
+use chrono::Utc;
+use ng_gateway_models::{
+    sample::PointSample,
+    value::{binary::BinaryValue, NGValue},
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{
@@ -15,6 +20,7 @@ use ng_gateway_sdk::{
 use std::{
     alloc::Layout,
     error::Error,
+    iter, mem,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -83,7 +89,7 @@ fn exhausted_capacity_rejects_output_before_a_projection_factory_exists(
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining capacity denied")?;
     assert!(matches!(
-        CollectionOutput::new(&context, std::iter::once((10, "device")), 0),
+        CollectionOutput::new(&context, iter::once((10, "device")), 0),
         Err(DriverError::ResourceExhausted { .. })
     ));
     assert_eq!(budget.used_bytes(), budget.limit());
@@ -100,7 +106,7 @@ fn full_shared_budget_prevents_variable_projection_but_allows_the_admitted_scala
     let budget = ByteBudget::try_new(root52.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
     let context = context(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let fixed = budget.used_bytes();
     let occupied = budget
         .reserve(budget.limit() - fixed)
@@ -119,10 +125,10 @@ fn full_shared_budget_prevents_variable_projection_but_allows_the_admitted_scala
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::Int32(42),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     assert_eq!(
         outcome.coverage()[0].status,
         PointCollectionStatus::Observed
@@ -153,7 +159,7 @@ fn original_cancellation_and_identity_denial_never_invoke_the_factory() -> Resul
     let budget = ByteBudget::try_new(root53.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
     let context = context(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let called = AtomicBool::new(false);
     assert!(matches!(
         output.project(8, 0, |_| {
@@ -188,12 +194,12 @@ fn retained_native_ownership_and_unused_credit_end_with_the_actual_result(
         .expect("test budget admission");
     let context = context(budget.clone())?;
     let semaphore = Arc::new(Semaphore::new(1));
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 1)?
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 1)?
         .with_permit(Arc::clone(&semaphore).try_acquire_owned()?)?;
     let fixed = budget.used_bytes();
     output.project(7, 256, |_| Ok(None))?;
     assert_eq!(budget.used_bytes(), fixed);
-    let result = output.finish(chrono::Utc::now())?;
+    let result = output.finish(Utc::now())?;
     assert_eq!(result.coverage()[0].status, PointCollectionStatus::Missing);
     assert!(result.data().is_empty());
     assert_eq!(semaphore.available_permits(), 0);
@@ -215,10 +221,10 @@ fn rejected_factory_payload_dies_before_its_working_credit_is_returned(
         .expect("test budget admission");
     let context = context(budget.clone())?;
     let observed = Arc::new(AtomicUsize::new(0));
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let fixed = budget.used_bytes();
     let result = output.project(7, 512, |point| {
-        let value = bytes::Bytes::from_owner(ObservedBacking {
+        let value = Bytes::from_owner(ObservedBacking {
             bytes: vec![9; 64].into_boxed_slice(),
             budget: budget.clone(),
             observed: Arc::clone(&observed),
@@ -227,7 +233,7 @@ fn rejected_factory_payload_dies_before_its_working_credit_is_returned(
             8,
             Arc::clone(&point.point_key),
             NGValue::Binary(value.as_ref().into()),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     });
     assert!(matches!(result, Err(DriverError::ValidationError(_))));
@@ -250,7 +256,7 @@ fn cancellation_during_metadata_planning_cannot_authorize_sample_storage(
         .expect("test budget admission");
     let context = context(budget.clone())?;
     let cancel = context.cancellation().clone();
-    let devices = std::iter::once((10, "device")).inspect(move |_| {
+    let devices = iter::once((10, "device")).inspect(move |_| {
         cancel.cancel();
     });
     let result = CollectionOutput::new(&context, devices, 0);
@@ -269,7 +275,7 @@ fn variable_string_projection_uses_its_admitted_arc_layout() -> Result<(), Box<d
     let budget = ByteBudget::try_new(root57.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
     let context = context(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let value = "设备";
     let maximum = Layout::new::<[usize; 2]>()
         .extend(Layout::array::<u8>(value.len())?)?
@@ -285,11 +291,11 @@ fn variable_string_projection_uses_its_admitted_arc_layout() -> Result<(), Box<d
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::String(Arc::from(value)),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
     assert_eq!(budget.used_bytes(), budget.limit());
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     let [NorthwardData::Telemetry(data)] = outcome.data() else {
         return Err("missing variable string result".into());
     };
@@ -357,11 +363,11 @@ fn device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration(
                 point.point_id,
                 Arc::clone(&point.point_key),
                 NGValue::Int32(point_id),
-                chrono::Utc::now(),
+                Utc::now(),
             )))
         })?;
     }
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     assert_eq!(
         outcome
             .coverage()
@@ -413,16 +419,16 @@ fn compacted_result_retains_independent_native_bytes_without_a_second_host_reser
         .expect("test budget admission");
     let context = context(budget.clone())?;
     let native = Arc::new(Semaphore::new(8192));
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     output.project(7, 0, |point| {
         Ok(Some(PointSample::observed(
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::Int32(42),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     let bytes = outcome.retained_bytes();
     let permit = Arc::clone(&native).try_acquire_many_owned(u32::try_from(bytes)?)?;
     let before = budget.used_bytes();
@@ -466,14 +472,14 @@ fn shared_text_aliases_keep_one_backing_and_one_charge_at_the_full_global_limit(
     let budget = ByteBudget::try_new(root60.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
     let context = aliases(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let text = "共享原始文本";
     let backing = Layout::new::<[usize; 2]>()
         .extend(Layout::array::<u8>(text.len())?)?
         .0
         .pad_to_align()
         .size();
-    let arena = std::mem::size_of::<NGValue>();
+    let arena = mem::size_of::<NGValue>();
     let fixed = output.admitted_bytes();
     let occupied = budget
         .reserve(budget.limit() - budget.used_bytes() - arena - backing)
@@ -492,7 +498,7 @@ fn shared_text_aliases_keep_one_backing_and_one_charge_at_the_full_global_limit(
                         point.point_id,
                         Arc::clone(&point.point_key),
                         wire.clone(),
-                        chrono::Utc::now(),
+                        Utc::now(),
                     )))
                 })?;
             }
@@ -502,7 +508,7 @@ fn shared_text_aliases_keep_one_backing_and_one_charge_at_the_full_global_limit(
     assert_eq!(called.load(Ordering::SeqCst), 1);
     assert_eq!(budget.used_bytes(), budget.limit());
     assert_eq!(output.admitted_bytes() - fixed, arena + backing);
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     let [NorthwardData::Telemetry(data)] = outcome.data() else {
         return Err("missing shared text result".into());
     };
@@ -536,7 +542,7 @@ fn denied_shared_value_never_runs_factory_and_failed_alias_group_cannot_finish(
     let budget = ByteBudget::try_new(root61.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
     let context = aliases(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let occupied = budget
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining budget denied")?;
@@ -563,7 +569,7 @@ fn denied_shared_value_never_runs_factory_and_failed_alias_group_cannot_finish(
                     point.point_id,
                     Arc::clone(&point.point_key),
                     wire.clone(),
-                    chrono::Utc::now(),
+                    Utc::now(),
                 )))
             })?;
             Err(DriverError::ServiceUnavailable)
@@ -571,7 +577,7 @@ fn denied_shared_value_never_runs_factory_and_failed_alias_group_cannot_finish(
     );
     assert!(matches!(result, Err(DriverError::ServiceUnavailable)));
     assert!(matches!(
-        output.finish(chrono::Utc::now()),
+        output.finish(Utc::now()),
         Err(DriverError::ValidationError(_))
     ));
     drop(context);
@@ -589,13 +595,13 @@ fn shared_binary_compacts_once_before_aliasing_and_scalar_views_release_unused_m
     let budget = ByteBudget::try_new(root62.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
     let context = aliases(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let observed = Arc::new(AtomicUsize::new(0));
     let fixed = output.admitted_bytes();
     output.with_shared_value(
         512,
         || {
-            let native = bytes::Bytes::from_owner(ObservedBacking {
+            let native = Bytes::from_owner(ObservedBacking {
                 bytes: vec![5; 64].into_boxed_slice(),
                 budget: budget.clone(),
                 observed: Arc::clone(&observed),
@@ -609,7 +615,7 @@ fn shared_binary_compacts_once_before_aliasing_and_scalar_views_release_unused_m
                         point.point_id,
                         Arc::clone(&point.point_key),
                         wire.clone(),
-                        chrono::Utc::now(),
+                        Utc::now(),
                     )))
                 })?;
             }
@@ -627,16 +633,16 @@ fn shared_binary_compacts_once_before_aliasing_and_scalar_views_release_unused_m
                     point.point_id,
                     Arc::clone(&point.point_key),
                     NGValue::Int32(123),
-                    chrono::Utc::now(),
+                    Utc::now(),
                 )))
             })
         },
     )?;
     assert_eq!(
         output.admitted_bytes() - before_scalar_view,
-        std::mem::size_of::<NGValue>()
+        mem::size_of::<NGValue>()
     );
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     let [NorthwardData::Telemetry(data)] = outcome.data() else {
         return Err("missing shared binary result".into());
     };
@@ -667,10 +673,10 @@ fn unique_frozen_suffix_is_detached_before_working_credit_shrinks() -> Result<()
     )
     .expect("test budget admission");
     let context = context(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let mut original_suffix = 0usize;
     output.project(7, 65536 + 1024, |point| {
-        let mut raw = bytes::BytesMut::with_capacity(65536);
+        let mut raw = BytesMut::with_capacity(65536);
         raw.extend_from_slice(&[9; 65536]);
         let prefix = raw.split_to(65532);
         drop(prefix);
@@ -680,10 +686,10 @@ fn unique_frozen_suffix_is_detached_before_working_credit_shrinks() -> Result<()
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::Binary(suffix.as_ref().into()),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     let [NorthwardData::Telemetry(data)] = outcome.data() else {
         return Err("missing binary suffix result".into());
     };
@@ -711,10 +717,9 @@ fn canonical_binary_transfers_exact_vec_and_aliases_at_full_credit() -> Result<(
     let budget = ByteBudget::try_new(root64.checked_add(16384).expect("test quota total"))
         .expect("test budget admission");
     let context = aliases(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
-    let backing = ng_gateway_models::value::binary::BinaryValue::heap_bytes_for_len(64)
-        .ok_or("binary layout overflow")?;
-    let arena = std::mem::size_of::<NGValue>();
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
+    let backing = BinaryValue::heap_bytes_for_len(64).ok_or("binary layout overflow")?;
+    let arena = mem::size_of::<NGValue>();
     let occupied = budget
         .reserve(budget.limit() - budget.used_bytes() - arena - backing)
         .ok_or("occupy remaining credit")?;
@@ -740,14 +745,14 @@ fn canonical_binary_transfers_exact_vec_and_aliases_at_full_credit() -> Result<(
                         point.point_id,
                         Arc::clone(&point.point_key),
                         value.clone(),
-                        chrono::Utc::now(),
+                        Utc::now(),
                     )))
                 })?;
             }
             Ok(())
         },
     )?;
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     let [NorthwardData::Telemetry(data)] = outcome.data() else {
         return Err("missing exact binary result".into());
     };
@@ -783,10 +788,9 @@ fn canonical_binary_shrinks_spare_vec_capacity_under_the_original_growth_peak(
     )
     .expect("test budget admission");
     let context = context(budget.clone())?;
-    let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
+    let mut output = CollectionOutput::new(&context, iter::once((10, "device")), 0)?;
     let fixed = output.admitted_bytes();
-    let final_bytes = ng_gateway_models::value::binary::BinaryValue::heap_bytes_for_len(4)
-        .ok_or("binary layout overflow")?;
+    let final_bytes = BinaryValue::heap_bytes_for_len(4).ok_or("binary layout overflow")?;
     output.project(7, 65536 + final_bytes, |point| {
         let mut bytes = Vec::new();
         bytes
@@ -803,11 +807,11 @@ fn canonical_binary_shrinks_spare_vec_capacity_under_the_original_growth_peak(
             point.point_id,
             Arc::clone(&point.point_key),
             NGValue::Binary(bytes.into()),
-            chrono::Utc::now(),
+            Utc::now(),
         )))
     })?;
     assert_eq!(output.admitted_bytes() - fixed, final_bytes);
-    let outcome = output.finish(chrono::Utc::now())?;
+    let outcome = output.finish(Utc::now())?;
     drop(outcome);
     drop(context);
     assert_eq!(

@@ -1,7 +1,10 @@
 //! Original hand-written AppInfo oracle: policy Value conversion and each immediate `?`.
 use super::fixture::TestResult;
 use chrono::{DateTime, Utc};
-use ng_gateway_domain::{domain::app::AppPageQuery, enums::common::Status};
+use ng_gateway_domain::{
+    domain::{app::AppPageQuery, configuration::ConfigurationState},
+    enums::common::Status,
+};
 use ng_gateway_sdk::{
     northward::model::QueuePolicy, retry::RetryPolicy, supervision::state::ConnectionState,
 };
@@ -11,6 +14,7 @@ use sea_orm::{
     Statement, Value,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value as SerdeJsonValue;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct OriginalAppInfo {
@@ -25,7 +29,7 @@ pub(super) struct OriginalAppInfo {
     /// App description
     pub(super) description: Option<String>,
     /// App config
-    pub(super) config: serde_json::Value,
+    pub(super) config: SerdeJsonValue,
     /// App retry policy
     pub(super) retry_policy: RetryPolicy,
     /// App queue policy
@@ -39,7 +43,7 @@ pub(super) struct OriginalAppInfo {
     /// Persisted desired revision as a lossless decimal string.
     pub(super) desired_revision: String,
     pub(super) applied_revision: Option<String>,
-    pub(super) configuration_state: ng_gateway_domain::domain::configuration::ConfigurationState,
+    pub(super) configuration_state: ConfigurationState,
     pub(super) activation_error: Option<String>,
     pub(super) configuration_updated_at: DateTime<Utc>,
     /// Connection state from runtime manager (optional, not from database)

@@ -1,6 +1,7 @@
 //! Host-reserved connection catalog capacity, independent of sample staging.
 
 use crate::{
+    operation,
     pool::{EipSessionPool, SessionSlot},
     types::{EthernetIpChannel, EthernetIpChannelConfig},
 };
@@ -88,7 +89,7 @@ impl EthernetIpChannelConfig {
         let metadata_bytes = SchemaLimits::from(self)
             .storage_bytes()
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-        let operation_bytes = crate::operation::capacity_bytes()?;
+        let operation_bytes = operation::capacity_bytes()?;
         let per_client = size_of::<EipClient>()
             .checked_add(size_of::<SessionSlot>())
             .and_then(|bytes| {

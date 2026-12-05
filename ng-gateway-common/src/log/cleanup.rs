@@ -13,6 +13,7 @@
 //! - never deleting files whose `mtime` is unknown (`modified_at_ms == 0`)
 //! - never deleting files modified within a recent grace window
 
+use chrono::Utc;
 use ng_gateway_domain::{
     error::{lifecycle::ProcessFailure, NGError, NGResult},
     settings::Settings,
@@ -25,11 +26,12 @@ use ng_gateway_runtime::{
 };
 use ng_gateway_utils::log_files::{self, LogDirScan, LogFileMeta};
 use std::{
-    fs, io,
+    fs,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::Mutex, task::JoinHandle, time};
 use tracing::Instrument;
 
 /// Existing grace period protects recently modified files from retention cleanup.
@@ -78,7 +80,7 @@ impl CleanupPlan {
         max_days: u32,
         max_total_size_mb: u64,
         max_files: usize,
-    ) -> io::Result<Self> {
+    ) -> StdResult<Self> {
         files.sort_unstable_by(|a, b| {
             a.modified_at_ms
                 .cmp(&b.modified_at_ms)
@@ -159,7 +161,7 @@ struct CleanupPaths {
 
 impl CleanupPaths {
     /// Copy actual native basenames without using their potentially lossy display key.
-    fn new(plan: &CleanupPlan, directory: &Path, original: &ByteBudget) -> io::Result<Self> {
+    fn new(plan: &CleanupPlan, directory: &Path, original: &ByteBudget) -> StdResult<Self> {
         let count = plan
             .files
             .iter()
@@ -175,7 +177,7 @@ impl CleanupPaths {
             .filter(|entry| entry.state == Disposition::Delete)
         {
             if !log_files::is_safe_file_name(&entry.file.name) {
-                return Err(io::ErrorKind::InvalidInput.into());
+                return Err(StdErrorKind::InvalidInput.into());
             }
             let native = entry.file.native_name();
             let bytes = directory
@@ -184,21 +186,21 @@ impl CleanupPaths {
                 .len()
                 .checked_add(1)
                 .and_then(|value| value.checked_add(native.as_encoded_bytes().len()))
-                .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+                .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
             let mut credit = original
                 .reserve(bytes)
-                .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+                .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
             let mut path = PathBuf::new();
             path.try_reserve_exact(bytes)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             if path.capacity() != bytes {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             path.push(directory);
             path.push(native);
             if !paths._names.merge(&mut credit) {
                 drop(path);
-                return Err(io::ErrorKind::InvalidInput.into());
+                return Err(StdErrorKind::InvalidInput.into());
             }
             paths.values.try_push_with(|| path)?;
         }
@@ -211,19 +213,20 @@ pub fn cleanup_logs_once<T>(
     settings: &Settings,
     dry_run: bool,
     original: &ByteBudget,
-    receive: impl FnOnce(usize, usize) -> io::Result<T>,
+    receive: impl FnOnce(usize, usize) -> StdResult<T>,
 ) -> NGResult<(CleanupReport, T)> {
     let output = settings.logging.output.get();
     let dir = output.file.dir.trim();
     if dir.is_empty() {
         return Err(NGError::from("logging.output.file.dir cannot be empty"));
     }
-    let directory = Path::new(dir);
+    let resolved = settings.paths().resolve(dir);
+    let directory = resolved.as_path();
     let LogDirScan { files, mut names } = LogDirScan::read(directory, original)?;
     let plan = CleanupPlan::new(
         files,
         original,
-        chrono::Utc::now().timestamp_millis(),
+        Utc::now().timestamp_millis(),
         output.file.retention.max_days,
         output.file.retention.max_total_size_mb,
         output.file.rotation.max_files,
@@ -257,7 +260,7 @@ pub fn cleanup_logs_once<T>(
                 let path = path_values
                     .as_mut()
                     .and_then(Iterator::next)
-                    .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
+                    .ok_or(IoError::from(StdErrorKind::InvalidInput))?;
                 match fs::remove_file(path) {
                     Ok(()) => true,
                     Err(error) => {
@@ -283,7 +286,7 @@ pub fn cleanup_logs_once<T>(
         .sum::<usize>()
         + protected_active.iter().map(String::capacity).sum::<usize>();
     if !names.shrink_to(retained) {
-        return Err(NGError::IoError(io::ErrorKind::InvalidInput.into()));
+        return Err(NGError::IoError(StdErrorKind::InvalidInput.into()));
     }
     Ok((
         CleanupReport {
@@ -331,10 +334,10 @@ impl CleanupWorker {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {},
+                    _ = time::sleep(Duration::from_millis(interval_ms)) => {},
                 }
             }
-        }.in_current_span()).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        }.in_current_span()).ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
         let task = execution.handle().spawn(future);
         Ok(Self {
             completion: Mutex::new(CleanupCompletion {
@@ -366,7 +369,20 @@ impl CleanupWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::uuid::Uuid;
     use ng_gateway_runtime::execution::RuntimeOwner;
+    use std::{
+        env,
+        error::Error as StdError,
+        fs::{File, FileTimes},
+        io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+        ptr,
+        time::SystemTime,
+    };
+    use tokio::{
+        runtime::{Builder, Runtime},
+        task as tokio_task, time,
+    };
 
     /// Pure policy fixtures do not claim filesystem or allocation qualification.
     fn meta(name: &str, size: u64, modified_at_ms: i64) -> LogFileMeta {
@@ -386,7 +402,7 @@ mod tests {
         days: u32,
         size: u64,
         count: usize,
-    ) -> io::Result<CleanupPlan> {
+    ) -> StdResult<CleanupPlan> {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let mut input = Buffer::try_with_capacity(&original, files.len())?;
         for file in files {
@@ -396,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_preserves_active_files() -> io::Result<()> {
+    fn cleanup_preserves_active_files() -> StdResult<()> {
         let now = 1_700_000_000_000;
         let plan = policy(
             vec![
@@ -422,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_enforces_max_files_and_size() -> io::Result<()> {
+    fn cleanup_enforces_max_files_and_size() -> StdResult<()> {
         let now = 1_700_000_000_000;
         let files = || {
             vec![
@@ -451,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn active_oldest_preserves_original_conservative_count_policy() -> io::Result<()> {
+    fn active_oldest_preserves_original_conservative_count_policy() -> StdResult<()> {
         let now = 1_700_000_000_000;
         let plan = policy(
             vec![
@@ -477,16 +493,16 @@ mod tests {
 
     #[test]
     fn cleanup_receiver_refusal_precedes_every_deletion_then_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let directory =
-            std::env::temp_dir().join(format!("ng-owned-cleanup-{}", uuid::Uuid::new_v4()));
+    ) -> Result<(), Box<dyn StdError>> {
+        let directory = env::temp_dir().join(format!("ng-owned-cleanup-{}", Uuid::new_v4()));
         fs::create_dir(&directory)?;
         for (index, name) in ["a.log", "b.log"].into_iter().enumerate() {
-            let file = fs::File::create(directory.join(name))?;
+            let file = File::create(directory.join(name))?;
             file.set_len(5)?;
-            file.set_times(fs::FileTimes::new().set_modified(
-                std::time::SystemTime::now() - Duration::from_secs(900 - index as u64),
-            ))?;
+            file.set_times(
+                FileTimes::new()
+                    .set_modified(SystemTime::now() - Duration::from_secs(900 - index as u64)),
+            )?;
         }
         let settings = worker_settings()?;
         let mut output = settings.logging.output.get();
@@ -498,13 +514,13 @@ mod tests {
         let original = ByteBudget::try_new(1024 * 1024)?;
         let held = original
             .reserve(original.limit() - original.used_bytes())
-            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+            .ok_or(IoError::from(StdErrorKind::OutOfMemory))?;
         assert!(
-            matches!(cleanup_logs_once(&settings, false, &original, |_, _| Ok(())), Err(NGError::IoError(error)) if error.kind() == io::ErrorKind::OutOfMemory)
+            matches!(cleanup_logs_once(&settings, false, &original, |_, _| Ok(())), Err(NGError::IoError(error)) if error.kind() == StdErrorKind::OutOfMemory)
         );
         drop(held);
         assert!(
-            matches!(cleanup_logs_once(&settings, false, &original, |_, _| Err::<(), _>(io::ErrorKind::OutOfMemory.into())), Err(NGError::IoError(error)) if error.kind() == io::ErrorKind::OutOfMemory)
+            matches!(cleanup_logs_once(&settings, false, &original, |_, _| Err::<(), _>(StdErrorKind::OutOfMemory.into())), Err(NGError::IoError(error)) if error.kind() == StdErrorKind::OutOfMemory)
         );
         assert!(directory.join("a.log").is_file() && directory.join("b.log").is_file());
         assert_eq!(original.used_bytes(), 24);
@@ -527,8 +543,8 @@ mod tests {
     /// Test input disables real file deletion while keeping the actual loop owner.
     fn worker_settings() -> NGResult<Settings> {
         let settings = Settings::new(
-            std::env::temp_dir()
-                .join(format!("ng-cleanup-worker-{}.toml", uuid::Uuid::new_v4()))
+            env::temp_dir()
+                .join(format!("ng-cleanup-worker-{}.toml", Uuid::new_v4()))
                 .to_string_lossy()
                 .into_owned(),
         )?;
@@ -542,30 +558,26 @@ mod tests {
     #[test]
     fn cleanup_start_refuses_wrong_runtime_and_full_quota_then_recovers() -> NGResult<()> {
         let budget = ByteBudget::try_new(1024 * 1024)?;
-        let owner = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            budget.clone(),
-        )?;
+        let owner =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), budget.clone())?;
         let execution = owner.context();
         let settings = worker_settings()?;
         let shutdown = Cancellation::scope(None, budget.clone())?;
         shutdown.cancel();
         assert!(
-            matches!(CleanupWorker::start(settings.clone(), shutdown.clone(), execution), Err(NGError::IoError(error)) if error.kind()==io::ErrorKind::NotConnected)
+            matches!(CleanupWorker::start(settings.clone(), shutdown.clone(), execution), Err(NGError::IoError(error)) if error.kind()==StdErrorKind::NotConnected)
         );
-        let ordinary = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let ordinary = Builder::new_current_thread().enable_all().build()?;
         {
             let _entered = ordinary.enter();
             assert!(
-                matches!(CleanupWorker::start(settings.clone(), shutdown.clone(), execution), Err(NGError::IoError(error)) if error.kind()==io::ErrorKind::InvalidInput)
+                matches!(CleanupWorker::start(settings.clone(), shutdown.clone(), execution), Err(NGError::IoError(error)) if error.kind()==StdErrorKind::InvalidInput)
             );
         }
         drop(ordinary);
         owner.runtime().block_on(async {
             let held = budget.reserve(budget.limit()-budget.used_bytes()).ok_or(NGError::ServiceUnavailable)?;
-            assert!(matches!(CleanupWorker::start(settings.clone(), shutdown.clone(), execution), Err(NGError::IoError(error)) if error.kind()==io::ErrorKind::OutOfMemory));
+            assert!(matches!(CleanupWorker::start(settings.clone(), shutdown.clone(), execution), Err(NGError::IoError(error)) if error.kind()==StdErrorKind::OutOfMemory));
             drop(held);
             let worker = CleanupWorker::start(settings, shutdown.clone(), execution)?;
             worker.stop().await?;
@@ -587,19 +599,14 @@ mod tests {
             ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
                 .expect("test budget admission")
         };
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            budget.clone(),
-        )?
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), budget.clone())?.into();
         let shutdown = Cancellation::scope(None, budget.clone())?;
         runtime.block_on(async {
             let worker = CleanupWorker::start(worker_settings()?, shutdown.clone(), &execution)?;
-            assert!(
-                tokio::time::timeout(Duration::from_millis(5), worker.stop())
-                    .await
-                    .is_err()
-            );
+            assert!(time::timeout(Duration::from_millis(5), worker.stop())
+                .await
+                .is_err());
             assert!(worker
                 .completion
                 .lock()
@@ -625,27 +632,25 @@ mod tests {
     /// Real join panic evidence survives full quota, repeated wait and last alias.
     #[test]
     fn cleanup_join_failure_uses_preadmitted_evidence_through_last_alias(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
                 .expect("test budget admission")
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let failure = ProcessFailure::new(&budget)?;
             let future = AdmittedFuture::new(&budget, || async { panic!("controlled cleanup join failure"); })
-                .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))?;
             let task = runtime.handle().spawn(future);
-            while !task.is_finished() { tokio::task::yield_now().await; }
+            while !task.is_finished() { tokio_task::yield_now().await; }
             let worker = CleanupWorker { completion: Mutex::new(CleanupCompletion { task: Some(task), failed: false }), failure };
             let held = budget.reserve(budget.limit() - budget.used_bytes()).ok_or("cannot fill original quota")?;
             let first = match worker.stop().await { Err(NGError::Process(failure)) => failure, other => return Err(format!("typed cleanup join failure missing: {other:?}").into()) };
             let again = match worker.stop().await { Err(NGError::Process(failure)) => failure, other => return Err(format!("repeated cleanup failure missing: {other:?}").into()) };
-            assert!(std::ptr::eq(std::error::Error::source(&first).ok_or("first source missing")?, std::error::Error::source(&again).ok_or("repeated source missing")?));
-            assert!(matches!(std::error::Error::source(&first).and_then(|cause| cause.downcast_ref::<NGError>()), Some(NGError::JoinError(error)) if error.is_panic()));
+            assert!(ptr::eq(StdError::source(&first).ok_or("first source missing")?, StdError::source(&again).ok_or("repeated source missing")?));
+            assert!(matches!(StdError::source(&first).and_then(|cause| cause.downcast_ref::<NGError>()), Some(NGError::JoinError(error)) if error.is_panic()));
             drop(held);
             drop(worker);
             let retained = budget.used_bytes();
@@ -653,7 +658,7 @@ mod tests {
             assert_eq!(budget.used_bytes(), retained);
             drop(again);
             assert!(budget.used_bytes() < retained);
-            Ok::<(), Box<dyn std::error::Error>>(())
+            Ok::<(), Box<dyn StdError>>(())
         })?;
         drop(runtime);
         assert_eq!(

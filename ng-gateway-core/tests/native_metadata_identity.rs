@@ -1,6 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use ng_gateway_common::log::control::LogControlRuntime;
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
+use tokio::runtime::Handle;
 
 use dashmap::DashMap;
 use ng_gateway_core::{northward::loader::NorthwardLoader, southward::loader::SouthwardLoader};
@@ -9,17 +11,19 @@ use ng_gateway_domain::{
         driver::DriverArtifactIdentity, native_artifact::NativeImageLimits, plugin::PluginArtifact,
     },
     enums::common::{OsArch, OsType, SourceType},
+    lifecycle::installation::RuntimePaths,
+    settings::LoggingControl,
 };
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use ng_gateway_sdk::{
     ffi::abi::{NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD},
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
 };
-use std::sync::Arc;
+use std::{error::Error as StdError, sync::Arc};
 
 #[tokio::test]
 async fn custom_registration_checks_persisted_identity_before_factory(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let independent_build = if SDK_BUILD_ID.starts_with('0') {
         "1"
     } else {
@@ -28,6 +32,7 @@ async fn custom_registration_checks_persisted_identity_before_factory(
     .repeat(64);
     let driver_fixture = IdentityFixture::compile(
         NG_PLUGIN_SOUTHWARD,
+        false,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some(&independent_build),
@@ -35,12 +40,13 @@ async fn custom_registration_checks_persisted_identity_before_factory(
     )?;
     let plugin_fixture = IdentityFixture::compile(
         NG_PLUGIN_NORTHWARD,
+        false,
         SDK_BOOT_CONTRACT,
         SDK_VERSION,
         Some(&independent_build),
         Some("[]"),
     )?;
-    let host_runtime = tokio::runtime::Handle::current();
+    let host_runtime = Handle::current();
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: 2,
@@ -49,7 +55,8 @@ async fn custom_registration_checks_persisted_identity_before_factory(
             max_concurrent_loads: 1,
         },
         &native_budget::original(),
-        host_runtime.metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let driver = images
         .probe_driver(driver_fixture.path(), SourceType::Custom)
@@ -88,11 +95,13 @@ async fn custom_registration_checks_persisted_identity_before_factory(
         Arc::clone(&south_registry),
         Arc::clone(&images),
         host_runtime.clone(),
+        LogControlRuntime::new(LoggingControl::default().into()),
     );
     let north = NorthwardLoader::new(
         Arc::clone(&north_registry),
         Arc::clone(&images),
         host_runtime.clone(),
+        LogControlRuntime::new(LoggingControl::default().into()),
     );
     for field in [
         "type",

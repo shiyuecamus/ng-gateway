@@ -1,15 +1,22 @@
-use crate::northward::{
-    model::{
-        AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
-        DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
+use crate::{
+    northward::{
+        model::{
+            AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
+            DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint,
+            WritePointResponse,
+        },
+        NorthwardData, NorthwardEvent,
     },
-    NorthwardData, NorthwardEvent,
+    sdk,
 };
 use ng_gateway_plugin_wire::envelope::{
     EnvelopeEvent, EnvelopeKind, EnvelopeMeta, WireEnvelope, WireEnvelopeRef, WirePayload,
 };
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{
+    de::Error as DeserializeError, ser::Error as SerializeError, Deserialize, Deserializer,
+    Serialize, Serializer,
+};
+use serde_json::{Error as JsonError, Value};
 use thiserror::Error;
 
 /// Strongly-typed northward envelope that derives `event.kind` from `payload`.
@@ -37,7 +44,7 @@ impl NorthwardEnvelope {
     /// Create the boot envelope.
     pub fn boot(payload: NorthwardEnvelopePayload) -> Self {
         Self {
-            boot_contract: crate::sdk::SDK_BOOT_CONTRACT.into(),
+            boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
             envelope: None,
             payload,
         }
@@ -77,7 +84,7 @@ impl<'a> NorthwardEnvelopeRef<'a> {
     /// Create the boot envelope.
     pub fn boot(payload: NorthwardEnvelopePayloadRef<'a>) -> Self {
         Self {
-            boot_contract: crate::sdk::SDK_BOOT_CONTRACT,
+            boot_contract: sdk::SDK_BOOT_CONTRACT,
             envelope: None,
             payload,
         }
@@ -160,7 +167,7 @@ pub enum NorthwardEnvelopeDecodeError {
         kind: EnvelopeKind,
         /// JSON decode error.
         #[source]
-        source: serde_json::Error,
+        source: JsonError,
     },
 }
 
@@ -172,7 +179,7 @@ struct NorthwardDataNoTag<'a>(&'a NorthwardData);
 impl Serialize for NorthwardDataNoTag<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         match self.0 {
             NorthwardData::DeviceConnected(d) => d.serialize(serializer),
@@ -194,7 +201,7 @@ struct NorthwardEventNoTag<'a>(&'a NorthwardEvent);
 impl Serialize for NorthwardEventNoTag<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         match self.0 {
             NorthwardEvent::RpcResponseReceived(r) => r.serialize(serializer),
@@ -209,7 +216,7 @@ struct NorthwardPayloadNoTag<'a>(&'a NorthwardEnvelopePayload);
 impl Serialize for NorthwardPayloadNoTag<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         match self.0 {
             NorthwardEnvelopePayload::Data(d) => NorthwardDataNoTag(d).serialize(serializer),
@@ -221,10 +228,10 @@ impl Serialize for NorthwardPayloadNoTag<'_> {
 impl Serialize for NorthwardEnvelope {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
-        if self.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
-            return Err(serde::ser::Error::custom(
+        if self.boot_contract != sdk::SDK_BOOT_CONTRACT {
+            return Err(SerializeError::custom(
                 "only the northward boot contract can be encoded",
             ));
         }
@@ -245,7 +252,7 @@ struct NorthwardPayloadRefNoTag<'a>(&'a NorthwardEnvelopePayloadRef<'a>);
 impl Serialize for NorthwardPayloadRefNoTag<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
         match self.0 {
             NorthwardEnvelopePayloadRef::Data(d) => NorthwardDataNoTag(d).serialize(serializer),
@@ -257,10 +264,10 @@ impl Serialize for NorthwardPayloadRefNoTag<'_> {
 impl Serialize for NorthwardEnvelopeRef<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: serde::Serializer,
+        S: Serializer,
     {
-        if self.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
-            return Err(serde::ser::Error::custom(
+        if self.boot_contract != sdk::SDK_BOOT_CONTRACT {
+            return Err(SerializeError::custom(
                 "only the northward boot contract can be encoded",
             ));
         }
@@ -355,7 +362,7 @@ impl TryFrom<WireEnvelope<Value>> for NorthwardEnvelope {
     type Error = NorthwardEnvelopeDecodeError;
 
     fn try_from(value: WireEnvelope<Value>) -> Result<Self, Self::Error> {
-        if value.boot_contract != crate::sdk::SDK_BOOT_CONTRACT {
+        if value.boot_contract != sdk::SDK_BOOT_CONTRACT {
             return Err(NorthwardEnvelopeDecodeError::BootContract(
                 value.boot_contract,
             ));
@@ -375,6 +382,6 @@ impl<'de> Deserialize<'de> for NorthwardEnvelope {
         D: Deserializer<'de>,
     {
         let wire: WireEnvelope<Value> = WireEnvelope::deserialize(deserializer)?;
-        NorthwardEnvelope::try_from(wire).map_err(serde::de::Error::custom)
+        NorthwardEnvelope::try_from(wire).map_err(DeserializeError::custom)
     }
 }

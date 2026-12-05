@@ -5,10 +5,15 @@ use crate::{
     admission::{task::TaskSet, ByteBudget},
     allocation::Shared,
 };
+use oneshot::{Receiver, Sender};
 use std::{
-    io,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
     thread::{Builder, JoinHandle},
     time::Duration,
 };
@@ -16,6 +21,7 @@ use tokio::{
     runtime::{Handle, PreparedBlockingTask},
     sync::{oneshot, Mutex, Notify},
     task::JoinError,
+    time,
 };
 
 /// One fixed original host registry, retained by every accepted native operation.
@@ -28,7 +34,7 @@ struct Scope {
     /// Original process domain shared with actual worker transport.
     budget: ByteBudget,
     /// Fixed real task-handle backing in the same domain.
-    tasks: Mutex<TaskSet<io::Result<()>>>,
+    tasks: Mutex<TaskSet<StdResult<()>>>,
     /// Accepted native reservations whose actual workers and cleanup have not retired.
     active: AtomicUsize,
     /// Wake the single drainer when the last native reservation retires.
@@ -37,11 +43,13 @@ struct Scope {
     stopping: AtomicBool,
     /// Any actual supervisor failure remains visible through final scope drain.
     failed: AtomicBool,
+    /// Optional installation resource pinned by all native admissions through OS join.
+    retirement_owner: OnceLock<Arc<dyn Send + Sync>>,
 }
 
 impl Scope {
     /// Retain supervisor failures even when no active caller received the native result.
-    fn record_exit(&self, result: Result<io::Result<()>, JoinError>) {
+    fn record_exit(&self, result: Result<StdResult<()>, JoinError>) {
         if !matches!(result, Ok(Ok(()))) {
             self.failed.store(true, Ordering::Release);
         }
@@ -86,18 +94,18 @@ struct NativePermission<K: Fn()> {
     /// Actual native input revocation, retained until after full native join.
     cancel: Option<K>,
     /// Only the actual join owner can publish or close native completion.
-    completion: Option<oneshot::Sender<io::Result<()>>>,
+    completion: Option<Sender<StdResult<()>>>,
     /// Registry ownership survives cancellation of its asynchronous observer.
     admission: NativeAdmission,
 }
 
 impl<K: Fn()> NativePermission<K> {
     /// Publish only after the real thread join has returned, including TLS retirement.
-    fn complete(&mut self, result: io::Result<()>) -> io::Result<()> {
+    fn complete(&mut self, result: StdResult<()>) -> StdResult<()> {
         // User-owned cancellation captures retire before admission and notification.
         let cleanup = catch_unwind(AssertUnwindSafe(|| drop(self.cancel.take())));
-        let result = result.and(cleanup.map_err(|_| io::ErrorKind::Other.into()));
-        let failed = result.as_ref().err().map(io::Error::kind);
+        let result = result.and(cleanup.map_err(|_| StdErrorKind::Other.into()));
+        let failed = result.as_ref().err().map(IoError::kind);
         self.admission.retire(failed.is_some());
         if let Some(completion) = self.completion.take() {
             let _unobserved = completion.send(result);
@@ -106,9 +114,9 @@ impl<K: Fn()> NativePermission<K> {
     }
 
     /// Consume the exact native permission after all thread-local destruction.
-    fn join(mut self) -> io::Result<()> {
+    fn join(mut self) -> StdResult<()> {
         let result = match self.thread.take() {
-            Some(thread) => thread.join().map_err(|_| io::ErrorKind::Other.into()),
+            Some(thread) => thread.join().map_err(|_| StdErrorKind::Other.into()),
             None => Ok(()),
         };
         self.complete(result)
@@ -125,9 +133,9 @@ impl<K: Fn()> Drop for NativePermission<K> {
                     cancel();
                 }
             }));
-            let joined = thread.join().map_err(|_| io::ErrorKind::Other.into());
+            let joined = thread.join().map_err(|_| StdErrorKind::Other.into());
             let result = if cancelled.is_err() {
-                Err(io::ErrorKind::Other.into())
+                Err(StdErrorKind::Other.into())
             } else {
                 joined
             };
@@ -137,7 +145,7 @@ impl<K: Fn()> Drop for NativePermission<K> {
 }
 
 /// Worker-main retirement triggers submission; it never claims that TLS already ended.
-struct MainExited(Option<oneshot::Sender<()>>);
+struct MainExited(Option<Sender<()>>);
 
 impl Drop for MainExited {
     /// Wake the real supervisor on normal return, startup error or unwinding.
@@ -149,10 +157,19 @@ impl Drop for MainExited {
 }
 
 impl NativeJoinScope {
+    /// Pin the original resource shared by the native workers, even when their
+    /// caller and its pool have already disappeared. A second binding is rejected.
+    pub fn retain_until_joined(&self, owner: Arc<dyn Send + Sync>) -> StdResult<()> {
+        self.0
+            .retirement_owner
+            .set(owner)
+            .map_err(|_| StdErrorKind::AlreadyExists.into())
+    }
+
     /// Admit a fixed registry before any worker or native callback may start.
     /// Close native clients and drain this scope before shutting down its runtime.
     /// Abandoning the runtime uses a synchronous final join to prevent detachment.
-    pub fn new(runtime: &Handle, budget: &ByteBudget, capacity: usize) -> io::Result<Self> {
+    pub fn new(runtime: &Handle, budget: &ByteBudget, capacity: usize) -> StdResult<Self> {
         let tasks = TaskSet::new(budget, capacity)?;
         Ok(Self(Shared::try_new(budget, || Scope {
             runtime: runtime.clone(),
@@ -162,6 +179,7 @@ impl NativeJoinScope {
             retired: Notify::new(),
             stopping: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            retirement_owner: OnceLock::new(),
         })?))
     }
 
@@ -177,13 +195,13 @@ impl NativeJoinScope {
         builder: Builder,
         cancel: K,
         work: F,
-    ) -> io::Result<oneshot::Receiver<io::Result<()>>>
+    ) -> StdResult<Receiver<StdResult<()>>>
     where
         K: Fn() + Send + 'static,
         F: FnOnce() + Send + 'static,
     {
         if self.0.stopping.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         let (native_tx, native_rx) = oneshot::channel::<NativePermission<K>>();
         let (exit_tx, exit_rx) = oneshot::channel();
@@ -205,11 +223,11 @@ impl NativeJoinScope {
                 }
             }
             if self.0.stopping.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::BrokenPipe.into());
+                return Err(StdErrorKind::BrokenPipe.into());
             }
             // A cancelled supervisor's blocking join can still own its native work.
             if self.0.active.load(Ordering::Acquire) >= tasks.capacity() {
-                return Err(io::ErrorKind::OutOfMemory.into());
+                return Err(StdErrorKind::OutOfMemory.into());
             }
             let runtime = self.0.runtime.clone();
             tasks.try_spawn_on(&self.0.runtime, move || async move {
@@ -224,20 +242,20 @@ impl NativeJoinScope {
                         Ok(handle) => break handle,
                         Err((_error, same_owner)) => {
                             preparation = same_owner;
-                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            time::sleep(Duration::from_millis(10)).await;
                         }
                     }
                 };
                 native
                     .await
-                    .unwrap_or_else(|_| Err(io::ErrorKind::Other.into()))
+                    .unwrap_or_else(|_| Err(StdErrorKind::Other.into()))
             })?;
             self.0.active.fetch_add(1, Ordering::Relaxed);
             NativeAdmission(Some(Shared::clone(&self.0)))
         };
         // Reject an already cancelled host before any native side effect.
         if native_tx.is_closed() {
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
         // No await separates accepted supervisor registration and native publication.
         let exited = MainExited(Some(exit_tx));
@@ -257,15 +275,15 @@ impl NativeJoinScope {
             // Cancel native startup before joining a refused publication.
             drop(start_tx);
             permission.join()?;
-            return Err(io::ErrorKind::BrokenPipe.into());
+            return Err(StdErrorKind::BrokenPipe.into());
         }
-        start_tx.send(()).map_err(|_| io::ErrorKind::BrokenPipe)?;
+        start_tx.send(()).map_err(|_| StdErrorKind::BrokenPipe)?;
         Ok(done_rx)
     }
 
     /// Join currently accepted native work without replacing or closing this fixed owner.
     /// Cancellation keeps every remaining real handle for a later drain or shutdown.
-    pub async fn drain(&self) -> io::Result<()> {
+    pub async fn drain(&self) -> StdResult<()> {
         let mut tasks = self.0.tasks.lock().await;
         while let Some(result) = tasks.join_next().await {
             self.0.record_exit(result);
@@ -274,14 +292,14 @@ impl NativeJoinScope {
             self.0.retired.notified().await;
         }
         if self.0.failed.load(Ordering::Acquire) {
-            Err(io::ErrorKind::Other.into())
+            Err(StdErrorKind::Other.into())
         } else {
             Ok(())
         }
     }
 
     /// Revoke new workers and join every real supervisor before releasing registry backing.
-    pub async fn shutdown(&self) -> io::Result<()> {
+    pub async fn shutdown(&self) -> StdResult<()> {
         self.0.stopping.store(true, Ordering::Release);
         let result = self.drain().await;
         self.0.tasks.lock().await.close()?;
@@ -289,9 +307,9 @@ impl NativeJoinScope {
     }
 }
 
-impl std::fmt::Debug for NativeJoinScope {
+impl Debug for NativeJoinScope {
     /// Describe ownership without exposing retained native or business data.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("NativeJoinScope").finish_non_exhaustive()
     }
 }

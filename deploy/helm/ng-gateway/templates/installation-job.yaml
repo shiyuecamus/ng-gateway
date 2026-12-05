@@ -1,0 +1,45 @@
+{{- $storage := or .Values.persistence.gatewayData.storageClass .Values.global.storageClass }}
+{{- if and .Values.gateway.enabled .Values.gateway.initializeEmpty .Release.IsInstall .Values.persistence.gatewayData.enabled $storage }}
+{{- if .Values.gateway.autoscaling.enabled }}
+{{- fail "Disable autoscaling while provisioning an empty Gateway database" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ng-gateway.fullname" . }}-install
+  labels:
+    {{- include "ng-gateway.gateway.labels" . | nindent 4 }}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "ng-gateway.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.gateway.podSecurityContext | nindent 8 }}
+      containers:
+        - name: install
+          image: "{{ include "ng-gateway.gateway.image" . }}"
+          imagePullPolicy: {{ include "ng-gateway.gateway.imagePullPolicy" . }}
+          command: ["/app/ng-gateway-bin", "--init-empty", "--config", "/app/gateway.toml"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "ng-gateway.fullname" . }}-config
+            {{- range .Values.gateway.envFromSecrets }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.gateway.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: gateway-data
+              mountPath: /app/data
+      volumes:
+        - name: gateway-data
+          persistentVolumeClaim:
+            claimName: {{ include "ng-gateway.fullname" . }}-data
+{{- end }}

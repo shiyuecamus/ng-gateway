@@ -5,16 +5,21 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, PreparedShared, Shared},
 };
+use nix::libc;
 use serde::{
-    de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error as DeserializeError, IgnoredAny, SeqAccess, Visitor},
     ser::SerializeSeq,
     Deserialize, Deserializer, Serialize, Serializer,
 };
+use serde_json::Deserializer as SerdeJsonDeserializer;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    fmt, fs,
-    io::{self, Read, Write},
+    alloc::Layout,
+    fmt::{Formatter, Result as FmtResult},
+    fs::{self, File, OpenOptions},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
+    mem,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -82,32 +87,32 @@ impl Serialize for StoredRows<'_> {
 
 struct CountBytes(usize);
 impl Write for CountBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.0 = self
             .0
             .checked_add(bytes.len())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
 struct BoundedBytes<'a>(&'a mut Vec<u8>);
 impl Write for BoundedBytes<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         let next = self
             .0
             .len()
             .checked_add(bytes.len())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         if next > self.0.capacity() {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -115,7 +120,7 @@ impl Write for BoundedBytes<'_> {
 struct CountRows;
 impl<'de> Visitor<'de> for CountRows {
     type Value = usize;
-    fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str("autoconnect recovery records")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<usize, A::Error> {
@@ -123,7 +128,7 @@ impl<'de> Visitor<'de> for CountRows {
         while values.next_element::<IgnoredAny>()?.is_some() {
             count = count
                 .checked_add(1)
-                .ok_or_else(|| serde::de::Error::custom("recovery count overflow"))?;
+                .ok_or_else(|| DeserializeError::custom("recovery count overflow"))?;
         }
         Ok(count)
     }
@@ -135,7 +140,7 @@ impl<'de> DeserializeSeed<'de> for ReadRows {
         struct Rows(Vec<StoredProfile>);
         impl<'de> Visitor<'de> for Rows {
             type Value = Vec<StoredProfile>;
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("autoconnect recovery records")
             }
             fn visit_seq<A: SeqAccess<'de>>(
@@ -144,7 +149,7 @@ impl<'de> DeserializeSeed<'de> for ReadRows {
             ) -> Result<Self::Value, A::Error> {
                 while let Some(value) = values.next_element::<StoredProfile>()? {
                     if self.0.len() == self.0.capacity() {
-                        return Err(serde::de::Error::custom("recovery record capacity changed"));
+                        return Err(DeserializeError::custom("recovery record capacity changed"));
                     }
                     self.0.push(value);
                 }
@@ -188,13 +193,13 @@ impl AutoconnectJournal {
         }
     }
 
-    fn reserve_slot(&mut self) -> io::Result<()> {
+    fn reserve_slot(&mut self) -> StdResult<()> {
         if self.profiles.len() == self.profiles.capacity() {
             let next = self
                 .profiles
                 .capacity()
                 .checked_mul(2)
-                .ok_or(io::ErrorKind::OutOfMemory)?
+                .ok_or(StdErrorKind::OutOfMemory)?
                 .max(4);
             self.profiles
                 .try_grow_capacity(self.wire_credit.budget(), next)?;
@@ -208,7 +213,7 @@ impl AutoconnectJournal {
         uuid: Option<&str>,
         previous: bool,
         settings: SettingsReply,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         if self.profiles.iter().any(|profile| {
             profile.pending()
                 && match (profile.connection_uuid.as_deref(), uuid) {
@@ -240,18 +245,18 @@ impl AutoconnectJournal {
     }
 
     /// Pre-reserve even a later usize capacity increase, so progress writes reuse the same buffer.
-    pub(super) fn prepare_write(&mut self) -> io::Result<()> {
+    pub(super) fn prepare_write(&mut self) -> StdResult<()> {
         let mut count = CountBytes(0);
-        serde_json::to_writer(&mut count, &StoredRows(&self.profiles)).map_err(io::Error::other)?;
+        serde_json::to_writer(&mut count, &StoredRows(&self.profiles)).map_err(IoError::other)?;
         let growth = self
             .profiles
             .len()
             .checked_mul(usize::MAX.ilog10() as usize + 1)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let capacity = count
             .0
             .checked_add(growth)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         if self.bytes.capacity() >= capacity {
             return Ok(());
         }
@@ -259,15 +264,15 @@ impl AutoconnectJournal {
             .wire_credit
             .budget()
             .reserve(capacity)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(capacity)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if bytes.capacity() != capacity {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
-        drop(std::mem::replace(&mut self.bytes, bytes));
+        drop(mem::replace(&mut self.bytes, bytes));
         self.wire_credit = credit;
         Ok(())
     }
@@ -279,20 +284,20 @@ impl AutoconnectJournal {
         path: &Path,
         temporary: &Path,
         directory: &Path,
-    ) -> io::Result<()> {
+    ) -> StdResult<()> {
         self.bytes.clear();
         serde_json::to_writer(BoundedBytes(&mut self.bytes), &StoredRows(&self.profiles))
-            .map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
         fs::create_dir_all(directory)?;
         match fs::symlink_metadata(temporary) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 fs::remove_file(temporary)?
             }
-            Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(StdErrorKind::InvalidInput.into()),
+            Err(error) if error.kind() == StdErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let mut file = fs::OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(temporary)?;
@@ -300,18 +305,18 @@ impl AutoconnectJournal {
         file.sync_all()?;
         drop(file);
         fs::rename(temporary, path)?;
-        fs::File::open(directory)?.sync_all()
+        File::open(directory)?.sync_all()
     }
 
-    pub(super) fn load(&mut self, path: &Path) -> io::Result<()> {
+    pub(super) fn load(&mut self, path: &Path) -> StdResult<()> {
         if self.loaded {
             return Ok(());
         }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).custom_flags(nix::libc::O_NONBLOCK);
+        let mut options = OpenOptions::new();
+        options.read(true).custom_flags(libc::O_NONBLOCK);
         let mut file = match options.open(path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 self.loaded = true;
                 return Ok(());
             }
@@ -319,23 +324,21 @@ impl AutoconnectJournal {
         };
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
-        let len = usize::try_from(metadata.len()).map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let maximum = len.checked_add(1).ok_or(io::ErrorKind::OutOfMemory)?;
+        let len = usize::try_from(metadata.len()).map_err(|_| StdErrorKind::OutOfMemory)?;
+        let maximum = len.checked_add(1).ok_or(StdErrorKind::OutOfMemory)?;
         let original = self.wire_credit.budget().clone();
-        let _working = original
-            .reserve(maximum)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let _working = original.reserve(maximum).ok_or(StdErrorKind::OutOfMemory)?;
         let mut fields = original
-            .reserve(len.checked_mul(2).ok_or(io::ErrorKind::OutOfMemory)?)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .reserve(len.checked_mul(2).ok_or(StdErrorKind::OutOfMemory)?)
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(maximum)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if bytes.capacity() != maximum {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         bytes.resize(maximum, 0);
         let mut read = 0;
@@ -347,32 +350,32 @@ impl AutoconnectJournal {
             read += count;
         }
         if read > len {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let bytes = &bytes[..read];
-        let mut decoder = serde_json::Deserializer::from_slice(bytes);
+        let mut decoder = SerdeJsonDeserializer::from_slice(bytes);
         let count = (&mut decoder)
             .deserialize_seq(CountRows)
-            .map_err(io::Error::other)?;
-        decoder.end().map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
+        decoder.end().map_err(IoError::other)?;
         let _records = original
             .reserve(
-                std::alloc::Layout::array::<StoredProfile>(count)
-                    .map_err(|_| io::ErrorKind::OutOfMemory)?
+                Layout::array::<StoredProfile>(count)
+                    .map_err(|_| StdErrorKind::OutOfMemory)?
                     .size(),
             )
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+            .ok_or(StdErrorKind::OutOfMemory)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(count)
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if rows.capacity() != count {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
-        let mut decoder = serde_json::Deserializer::from_slice(bytes);
+        let mut decoder = SerdeJsonDeserializer::from_slice(bytes);
         let rows = ReadRows(rows)
             .deserialize(&mut decoder)
-            .map_err(io::Error::other)?;
-        decoder.end().map_err(io::Error::other)?;
+            .map_err(IoError::other)?;
+        decoder.end().map_err(IoError::other)?;
         let mut profiles = Buffer::try_with_capacity(&original, rows.len())?;
         for row in rows {
             let prepared = PreparedShared::try_new(&original)?;
@@ -380,8 +383,8 @@ impl AutoconnectJournal {
                 .settings_path
                 .capacity()
                 .checked_add(row.connection_uuid.as_ref().map_or(0, String::capacity))
-                .ok_or(io::ErrorKind::OutOfMemory)?;
-            let credit = fields.split(length).ok_or(io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
+            let credit = fields.split(length).ok_or(StdErrorKind::OutOfMemory)?;
             let cleanup_bytes = row.cleanup_bytes;
             // Couple the parsed strings to their receipt before another admission may fail.
             let profile = PendingProfile {
@@ -405,11 +408,15 @@ impl AutoconnectJournal {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use ::zbus::{message::Body, Message};
     use ng_gateway_domain::error::{network::NetworkAdmissionError, NGError};
     use std::{
         collections::HashMap,
+        env,
         error::Error,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
         path::PathBuf,
+        process,
         time::{SystemTime, UNIX_EPOCH},
     };
     use zbus::{OwnedVariant, Variant};
@@ -418,12 +425,11 @@ mod native_input_tests {
     impl TemporaryJournal {
         fn new() -> Result<Self, Box<dyn Error>> {
             let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("ng-autoconnect17-{}-{nonce}", std::process::id()));
+            let path = env::temp_dir().join(format!("ng-autoconnect17-{}-{nonce}", process::id()));
             fs::create_dir(&path)?;
             Ok(Self(path))
         }
-        fn persist(&self, journal: &mut AutoconnectJournal) -> io::Result<()> {
+        fn persist(&self, journal: &mut AutoconnectJournal) -> StdResult<()> {
             journal.persist(
                 &self.0.join("recovery.json"),
                 &self.0.join("recovery.tmp"),
@@ -439,7 +445,7 @@ mod native_input_tests {
         }
     }
 
-    fn body(id: &str, autoconnect: Option<bool>) -> Result<zbus::message::Body, Box<dyn Error>> {
+    fn body(id: &str, autoconnect: Option<bool>) -> Result<Body, Box<dyn Error>> {
         let mut connection = HashMap::from([
             (
                 "type".to_string(),
@@ -474,7 +480,7 @@ mod native_input_tests {
             ),
         ]);
         Ok(
-            zbus::Message::signal("/settings", "org.ng_gateway.Settings", "Changed")
+            Message::signal("/settings", "org.ng_gateway.Settings", "Changed")
                 .build(&values)?
                 .body(),
         )
@@ -686,7 +692,7 @@ mod native_input_tests {
             .load(&path)
             .err()
             .ok_or("oversized cleanup receiving was published")?;
-        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(error.kind(), StdErrorKind::OutOfMemory);
         assert_eq!(restored.len(), 0);
         assert!(!restored.loaded);
         assert_eq!(original.used_bytes(), before);

@@ -14,9 +14,10 @@ use sea_orm::{
     sea_query::*, DatabaseBackend, DbErr, DeriveIden, DeriveIntoActiveModel, IntoActiveModel,
 };
 use std::{
-    convert,
+    convert::TryFrom,
     path::{Path, PathBuf},
 };
+use tokio::fs;
 
 /// Default branding title when the system is first initialized.
 const DEFAULT_APP_TITLE: &str = "NG Gateway";
@@ -44,7 +45,7 @@ const FALLBACK_PNG_1X1_TRANSPARENT: &[u8] = &[
 /// - 16 bytes image directory entry (single image)
 /// - PNG payload
 fn build_ico_with_png(png: &[u8]) -> Vec<u8> {
-    let png_len = <u32 as convert::TryFrom<usize>>::try_from(png.len()).unwrap_or_default();
+    let png_len = <u32 as TryFrom<usize>>::try_from(png.len()).unwrap_or_default();
 
     // ICONDIR
     let mut ico = Vec::with_capacity(6 + 16 + png.len());
@@ -77,7 +78,7 @@ where
     F: FnOnce() -> Vec<u8>,
 {
     for path in candidates {
-        match tokio::fs::read(&path).await {
+        match fs::read(&path).await {
             Ok(bytes) => {
                 tracing::info!(
                     "[branding] loaded default asset name={} path={:?} size={}",
@@ -235,7 +236,7 @@ impl SeedableTrait for BrandingSeed {
     type ActiveModel = ActiveModel;
     type Entity = Entity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(self.clone().into_active_model())
     }
 }

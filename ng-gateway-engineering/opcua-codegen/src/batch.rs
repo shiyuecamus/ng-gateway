@@ -2,8 +2,7 @@
 
 use std::{
     fs::File,
-    io,
-    io::Write,
+    io::{Error as IoError, Result as StdResult, Write},
     path::{Component, Path},
 };
 
@@ -62,17 +61,17 @@ struct LimitedWriter<'a> {
 }
 
 impl Write for LimitedWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
+        let length = u64::try_from(bytes.len()).map_err(IoError::other)?;
         if length > self.remaining {
-            return Err(io::Error::other("generation artifact byte limit exceeded"));
+            return Err(IoError::other("generation artifact byte limit exceeded"));
         }
         let written = self.file.write(bytes)?;
         self.remaining -= written as u64;
         Ok(written)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.file.flush()
     }
 }
@@ -317,7 +316,13 @@ impl PreparedGeneration {
 #[cfg(test)]
 mod tests {
     use super::{BatchLimits, PreparedGeneration};
-    use std::{fs, path::Path};
+    use crate::test_support;
+    use opcua_codegen::error::CodeGenErrorKind;
+    use serde_json::Value;
+    use std::{
+        error::Error as StdError, fs, io::ErrorKind as StdErrorKind, path::Path, sync::Barrier,
+        thread,
+    };
 
     fn limits() -> BatchLimits {
         BatchLimits {
@@ -331,14 +336,13 @@ mod tests {
     fn bound_batch(
         root: &Path,
         limits: BatchLimits,
-    ) -> Result<PreparedGeneration, Box<dyn std::error::Error>> {
+    ) -> Result<PreparedGeneration, Box<dyn StdError>> {
         let mut batch = PreparedGeneration::new(limits)?;
-        batch.bind_inputs(crate::test_support::empty_inputs(root)?)?;
+        batch.bind_inputs(test_support::empty_inputs(root)?)?;
         Ok(batch)
     }
     #[test]
-    fn logical_paths_reject_escape_portability_and_collision(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn logical_paths_reject_escape_portability_and_collision() -> Result<(), Box<dyn StdError>> {
         let mut batch = PreparedGeneration::new(limits())?;
         for path in [
             "/outside.rs",
@@ -369,7 +373,7 @@ mod tests {
 
     #[test]
     fn rejected_or_unsealed_batch_preserves_product_sources_and_artifact(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         let sentinel = root.path().join("product.rs");
         fs::write(&sentinel, "original C2 source")?;
@@ -388,7 +392,7 @@ mod tests {
 
     #[test]
     fn complete_artifact_is_deterministic_and_never_replaces_destination(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         let mut batch = bound_batch(root.path(), limits())?;
         batch.add_file(Path::new("z.rs"), "// source\n", "pub struct Last;")?;
@@ -400,7 +404,7 @@ mod tests {
         batch.publish_artifact(&second)?;
         let bytes = fs::read(&first)?;
         assert_eq!(bytes, fs::read(&second)?);
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let value: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(value["files"][0]["path"], "a.rs");
         assert!(batch.publish_artifact(&first).is_err());
         assert_eq!(bytes, fs::read(&first)?);
@@ -412,7 +416,7 @@ mod tests {
 
     #[test]
     fn concurrent_complete_batches_have_one_winner_without_mixing_outputs(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("generation.json");
         let mut first = bound_batch(root.path(), limits())?;
@@ -421,28 +425,28 @@ mod tests {
         let mut second = bound_batch(root.path(), limits())?;
         second.add_file(Path::new("second.rs"), "", "pub struct Second;")?;
         second.seal()?;
-        let barrier = std::sync::Barrier::new(2);
-        let outcomes = std::thread::scope(|scope| {
+        let barrier = Barrier::new(2);
+        let outcomes = thread::scope(|scope| {
             let publish = |batch: &PreparedGeneration| {
                 barrier.wait();
                 batch
                     .publish_artifact(&path)
                     .map_err(|error| match error.kind() {
-                        opcua_codegen::error::CodeGenErrorKind::Io(_, cause) => Ok(cause.kind()),
+                        CodeGenErrorKind::Io(_, cause) => Ok(cause.kind()),
                         _ => Err(error.to_string()),
                     })
             };
             let first = scope.spawn(move || publish(&first));
             let second = scope.spawn(move || publish(&second));
-            Ok::<_, Box<dyn std::error::Error>>([
+            Ok::<_, Box<dyn StdError>>([
                 first.join().map_err(|_| "first publisher panicked")?,
                 second.join().map_err(|_| "second publisher panicked")?,
             ])
         })?;
         assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
         let failures: Vec<_> = outcomes.iter().filter_map(|r| r.as_ref().err()).collect();
-        assert_eq!(failures, vec![&Ok(std::io::ErrorKind::AlreadyExists)]);
-        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(failures, vec![&Ok(StdErrorKind::AlreadyExists)]);
+        let value: Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(
             value["files"]
                 .as_array()
@@ -459,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn artifact_limits_prevent_publication() -> Result<(), Box<dyn std::error::Error>> {
+    fn artifact_limits_prevent_publication() -> Result<(), Box<dyn StdError>> {
         let root = tempfile::tempdir()?;
         let mut bounded = limits();
         bounded.artifact_bytes = 16;

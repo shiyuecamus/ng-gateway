@@ -1,13 +1,14 @@
 //! Complete action projections retain native rows, query text, and argument receipts.
 
 use crate::{
+    action::parameters,
     native_text::{self, TextError},
-    persistence::action::{
-        Column as ActionColumn, Entity as Action, Model, Parameters as StoredParameters,
+    persistence::{
+        action::{Column as ActionColumn, Entity as Action, Model, Parameters as StoredParameters},
+        read_snapshot::ReadSnapshot,
     },
 };
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use ng_gateway_domain::{
     domain::{
         action::{ActionInfo, ActionPageQuery, Parameters},
@@ -26,16 +27,18 @@ use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
-        Arguments, Either, Executor, Row, Sqlite, Type, ValueRef,
+        Arguments, Row, Sqlite, Type, ValueRef,
     },
     ColumnTrait, ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, EntityTrait,
     PaginatorTrait, QueryFilter, QueryResult, RuntimeErr, TryGetError, TryGetable,
 };
+use serde_json::Error as JsonError;
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
 use std::mem::size_of;
 
 /// The complete original ActionInfo projection in declaration order.
 const SELECT: &str = "SELECT id,device_id,name,command,inputs FROM action";
-/// The count query remains independent from the subsequent row selection.
+/// The count uses the same filter and snapshot as the selected rows.
 const COUNT: &str = "SELECT COUNT(*) FROM action";
 
 /// Preserve native storage errors separately from capacity and invalid paging.
@@ -68,15 +71,15 @@ impl From<TextError> for ReadError {
 }
 
 /// Keep SQLx query errors in the original storage category.
-fn database(error: sqlx::Error) -> ReadError {
+fn database(error: SqlxError) -> ReadError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
 
 /// Preserve acquisition failures without changing the pool error category.
-fn acquire(error: sqlx::Error) -> ReadError {
+fn acquire(error: SqlxError) -> ReadError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()
@@ -155,7 +158,7 @@ impl ActionRow<'_> {
         let prefix = self.prefix()?;
         let inputs = self
             .inputs_json()?
-            .map(|bytes| super::parameters::receive(bytes, receiving, &mut output))
+            .map(|bytes| parameters::receive(bytes, receiving, &mut output))
             .transpose()?;
         let fields = prefix.finish(inputs)?;
         let value = Model {
@@ -184,21 +187,18 @@ impl ActionRow<'_> {
         if raw.is_null() {
             return Ok(None);
         }
-        if !<Option<sqlx::types::Json<StoredParameters>> as Type<Sqlite>>::compatible(
-            &raw.type_info(),
-        ) {
-            return Err(database(sqlx::Error::ColumnDecode {
+        if !<Option<Json<StoredParameters>> as Type<Sqlite>>::compatible(&raw.type_info()) {
+            return Err(database(SqlxError::ColumnDecode {
                 index: format!("{:?}", "inputs"),
-                source: sqlx::error::mismatched_types::<
-                    Sqlite,
-                    Option<sqlx::types::Json<StoredParameters>>,
-                >(&raw.type_info()),
+                source: sqlx_error::mismatched_types::<Sqlite, Option<Json<StoredParameters>>>(
+                    &raw.type_info(),
+                ),
             }));
         }
         row.try_get_unchecked("inputs").map(Some).map_err(database)
     }
     /// Preserve the exact native serde diagnostic and original SQL column wrapper.
-    pub(super) fn json_error(error: serde_json::Error) -> StorageError {
+    pub(super) fn json_error(error: JsonError) -> StorageError {
         native_text::json_error("inputs", error)
     }
 }
@@ -330,7 +330,7 @@ struct ActionSnapshot {
 }
 
 impl ActionSnapshot {
-    /// Count then read rows without a transaction, preserving all original filters.
+    /// Capture the count and filtered rows in one read transaction.
     async fn page(
         db: DatabaseConnection,
         params: ActionPageQuery,
@@ -340,30 +340,39 @@ impl ActionSnapshot {
         let page_size = window.page_size();
         Self::sqlite(&db)?;
         let original = receiving.budget();
-        let total = {
-            let sql = ActionSql::page(original, &params, true)?;
-            let arguments = Self::arguments(&params, None, original)?;
-            let rows = Self::read_rows(&db, original, sql, arguments).await?;
-            if rows.len() != 1 {
-                return Err(database(sqlx::Error::Protocol(
-                    "action count snapshot is not singular".into(),
-                )));
-            }
-            let row = rows.first().ok_or_else(|| {
-                database(sqlx::Error::Protocol(
-                    "action count snapshot lost its row".into(),
-                ))
-            })?;
-            let count: i64 = row.try_get_by_index(0)?;
-            u64::try_from(count).map_err(|_| DbErr::Type("negative action count".into()))?
-        };
-        let sql = ActionSql::page(original, &params, false)?;
-        let arguments = Self::arguments(
-            &params,
-            Some((i64::from(page_size), window.offset())),
-            original,
-        )?;
-        let rows = Self::read_rows(&db, original, sql, arguments).await?;
+        let connection = db
+            .get_sqlite_connection_pool()
+            .acquire()
+            .await
+            .map_err(acquire)?;
+        let (total, rows) = ReadSnapshot::page(connection, database, async |snapshot| {
+            let total = {
+                let sql = ActionSql::page(original, &params, true)?;
+                let arguments = Self::arguments(&params, None, original)?;
+                let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+                if rows.len() != 1 {
+                    return Err(database(SqlxError::Protocol(
+                        "action count snapshot is not singular".into(),
+                    )));
+                }
+                let row = rows.first().ok_or_else(|| {
+                    database(SqlxError::Protocol(
+                        "action count snapshot lost its row".into(),
+                    ))
+                })?;
+                let count: i64 = row.try_get_by_index(0)?;
+                u64::try_from(count).map_err(|_| DbErr::Type("negative action count".into()))?
+            };
+            let sql = ActionSql::page(original, &params, false)?;
+            let arguments = Self::arguments(
+                &params,
+                Some((i64::from(page_size), window.offset())),
+                original,
+            )?;
+            let rows = Self::select_rows(snapshot, original, sql, arguments).await?;
+            Ok((total, rows))
+        })
+        .await?;
         Ok(Self {
             rows,
             pagination: Some(ActionPageBounds {
@@ -455,7 +464,7 @@ impl ActionSnapshot {
             .map_err(|_| ReadError::Capacity)?;
         arguments
             .add(id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(database)?;
         Ok(arguments)
     }
@@ -498,7 +507,7 @@ impl ActionSnapshot {
                 }
                 arguments
                     .add(value)
-                    .map_err(sqlx::Error::Encode)
+                    .map_err(SqlxError::Encode)
                     .map_err(database)?;
             }
         }
@@ -508,7 +517,7 @@ impl ActionSnapshot {
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(device_id)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         if let Some((page_size, offset)) = paging {
@@ -517,11 +526,11 @@ impl ActionSnapshot {
                 .map_err(|_| ReadError::Capacity)?;
             arguments
                 .add(page_size)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
             arguments
                 .add(offset)
-                .map_err(sqlx::Error::Encode)
+                .map_err(SqlxError::Encode)
                 .map_err(database)?;
         }
         Ok(arguments)
@@ -550,59 +559,33 @@ impl ActionSnapshot {
         sql: ActionSql,
         arguments: SqliteArguments,
     ) -> Result<Buffer<QueryResult>, ReadError> {
-        let mut connection = db
+        let connection = db
             .get_sqlite_connection_pool()
             .acquire()
             .await
             .map_err(acquire)?;
-        let mut rows = Buffer::default();
-        let mut first_error = None;
-        let mut completions = 0usize;
-        {
-            // The stream borrows owned SQL, so it retires before that String and
-            // its local credit. Native argument copies carry their independent
-            // original-domain owner even if the accepted task is truly aborted.
-            // SQLite private statement-cache metadata remains its existing boundary.
-            let mut results = (&mut *connection).fetch_many(sqlx::query_with::<Sqlite, _>(
+        ReadSnapshot::statement(connection, database, async |snapshot| {
+            Self::select_rows(snapshot, original, sql, arguments).await
+        })
+        .await
+    }
+
+    async fn select_rows(
+        snapshot: &mut ReadSnapshot<'_>,
+        original: &ByteBudget,
+        sql: ActionSql,
+        arguments: SqliteArguments,
+    ) -> Result<Buffer<QueryResult>, ReadError> {
+        snapshot
+            .rows(
+                original,
                 sqlx::AssertSqlSafe(sql.text.as_str()),
                 arguments,
-            ));
-            while let Some(result) = results.next().await {
-                match result {
-                    Ok(Either::Right(row)) if first_error.is_none() => {
-                        if rows.len() == rows.capacity() {
-                            let capacity = rows.capacity().checked_mul(2).map(|value| value.max(4));
-                            match capacity {
-                                Some(capacity) => {
-                                    if rows.try_grow_capacity(original, capacity).is_err() {
-                                        first_error = Some(ReadError::Capacity);
-                                    }
-                                }
-                                None => first_error = Some(ReadError::Capacity),
-                            }
-                        }
-                        if first_error.is_none() && rows.try_push_with(|| row.into()).is_err() {
-                            first_error = Some(ReadError::Capacity);
-                        }
-                    }
-                    Ok(Either::Right(_)) => {}
-                    Ok(Either::Left(_)) => completions = completions.saturating_add(1),
-                    Err(error) if first_error.is_none() => first_error = Some(database(error)),
-                    Err(_) => {}
-                }
-            }
-        }
-        drop(sql);
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        if completions != 1 {
-            connection.close().await.map_err(database)?;
-            return Err(database(sqlx::Error::Protocol(
-                "action snapshot did not produce exactly one completion".into(),
-            )));
-        }
-        Ok(rows)
+                || ReadError::Capacity,
+                database,
+                "action snapshot did not produce exactly one completion",
+            )
+            .await
     }
 }
 
@@ -639,7 +622,7 @@ pub(crate) async fn receive_by_id(
     let value = snapshot
         .rows()
         .next()
-        .ok_or_else(|| sea_orm::DbErr::Type("action detail snapshot lost its row".into()))?
+        .ok_or_else(|| DbErr::Type("action detail snapshot lost its row".into()))?
         .receive(receiving)?;
     Ok(Some(value))
 }

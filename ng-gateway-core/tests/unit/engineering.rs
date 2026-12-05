@@ -6,7 +6,9 @@ use super::{
     service::EngineeringService,
     validator::{Dialect, SchemaValidator},
 };
+use crate::{auth::tests::Fixture, request_input_fixture};
 use bytes::Bytes;
+use futures::executor;
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::engineering::{
@@ -15,11 +17,16 @@ use ng_gateway_domain::{
         NodeComponent, PointMapping, PrimitiveOrigin, ReportMapping, ReportPointMapping,
         ReportReservation, SelectionClass, XmlEncoding,
     },
+    enums::common::DataPointType,
     error::{engineering::EngineeringError, NGError},
     ports::engineering::Engineering,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::AssetDigest;
+use ng_gateway_runtime::admission::output::Buffer;
+use ng_gateway_sdk::{
+    engineering::{AssetDigest, Compiled, Originals, Provenance, ReadContext},
+    error::DriverError,
+};
 use ng_proto_iec61850::{
     engineering::{
         observation::{self, Fcd, Input as ObservedInput, Limits as ObservedLimits},
@@ -28,10 +35,21 @@ use ng_proto_iec61850::{
     mms::codec::{TypeComponent, TypeSpecification},
     scl::{Document, Limits, Profile},
 };
+use observation::{Fcd as ObservationFcd, Input, Limits as ObservationLimits};
 use sha2::{Digest, Sha256};
+use std::{
+    env,
+    error::Error as StdError,
+    fs,
+    io::Write,
+    path::PathBuf,
+    str as std_str,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant as TimeInstant},
+};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -50,7 +68,7 @@ pub(super) struct Validator {
 impl Validator {
     /// An invalid explicit override fails; test setup never searches for a substitute backend.
     pub fn from_environment() -> Result<Self, NGError> {
-        let path = std::env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
+        let path = env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| EngineeringSettings::default().validator_path);
         if !path.is_absolute() {
@@ -65,9 +83,9 @@ impl Validator {
 /// Supporting bytes persist without a model, validator dependency or activation authority.
 #[tokio::test]
 async fn supporting_documents_keep_exact_bytes_and_never_compile_into_models(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -137,7 +155,7 @@ async fn supporting_documents_keep_exact_bytes_and_never_compile_into_models(
 /// Length provenance survives presentation; missing evidence cannot admit element work.
 #[test]
 fn symbolic_array_browsing_exposes_instance_origin_and_fences_unknown_elements(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SYMBOLIC_SOURCE.as_bytes(), Limits::default())?.compile()?;
     let browser = Browser::new(&model, AssetDigest::from([0; 32]), 64, 256 * 1024);
     let page = browser.page(BrowseRequest {
@@ -227,9 +245,9 @@ fn symbolic_array_browsing_exposes_instance_origin_and_fences_unknown_elements(
 /// Original count evidence and activation denial survive real SQLite and service restart.
 #[tokio::test]
 async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_missing_lengths(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -334,7 +352,7 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
 }
 
 /// Compact multidimensional MMS evidence for browsing and complete scalar mapping.
-fn nested_model() -> Result<Model, Box<dyn std::error::Error>> {
+fn nested_model() -> Result<Model, Box<dyn StdError>> {
     let root = TypeSpecification::Structure {
         packed: false,
         components: vec![TypeComponent {
@@ -383,7 +401,7 @@ fn nested_model() -> Result<Model, Box<dyn std::error::Error>> {
 /// Lazy pages select one axis at a time and never expose a partly selected scalar.
 #[test]
 fn nested_array_browse_pages_preserve_every_dimension_and_selected_index(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = nested_model()?;
     let browser = Browser::new(&model, AssetDigest::from([0; 32]), 64, 256 * 1024);
     let outer = browser.page(BrowseRequest {
@@ -441,7 +459,7 @@ fn nested_array_browse_pages_preserve_every_dimension_and_selected_index(
 /// Multidimensional paths compile to consecutive native indices and reject the old wire field.
 #[test]
 fn nested_scalar_mapping_emits_complete_native_path_and_rejects_partial_or_legacy_selection(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = nested_model()?;
     let mut request = mapping_request();
     request.access_point = None;
@@ -498,7 +516,7 @@ pub(super) fn encoded(encoding: XmlEncoding) -> Vec<u8> {
 
 #[test]
 fn original_utf16_identity_survives_canonical_parsing_and_contradictions_fail(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     for encoding in [XmlEncoding::Utf16Le, XmlEncoding::Utf16Be] {
         let bytes = encoded(encoding);
         let source = Source::parse_scl(Bytes::from(bytes.clone()), Limits::default())?;
@@ -510,7 +528,7 @@ fn original_utf16_identity_survives_canonical_parsing_and_contradictions_fail(
             source.scl_input().ok_or("SCL input")?.0,
             Profile::Edition2_1
         );
-        let canonical = std::str::from_utf8(source.scl_input().ok_or("SCL input")?.1)?;
+        let canonical = std_str::from_utf8(source.scl_input().ok_or("SCL input")?.1)?;
         assert!(canonical.contains("encoding=\"UTF-8\""));
         assert!(!canonical.contains("UTF-16"));
         assert_ne!(
@@ -534,9 +552,9 @@ fn original_utf16_identity_survives_canonical_parsing_and_contradictions_fail(
 
 #[tokio::test]
 async fn offline_asset_upload_preview_original_and_restart_use_the_real_validator(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -599,9 +617,9 @@ async fn offline_asset_upload_preview_original_and_restart_use_the_real_validato
 
 #[tokio::test]
 async fn schema_or_semantic_failure_leaves_no_source_catalog_or_partial_model(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -650,9 +668,9 @@ async fn schema_or_semantic_failure_leaves_no_source_catalog_or_partial_model(
 
 #[tokio::test]
 async fn utf16_upload_preserves_download_bytes_and_enforces_durable_quota(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -695,9 +713,9 @@ async fn utf16_upload_preserves_download_bytes_and_enforces_durable_quota(
 
 #[tokio::test]
 async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -749,7 +767,7 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
 
 #[tokio::test]
 async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_results(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let quota = Arc::new(EngineeringQuotaMeter::new());
     let validator = SchemaValidator::new(
@@ -788,9 +806,9 @@ async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_re
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let _principal = auth.ready().await?;
     let defaults = EngineeringSettings {
         validator_path: Validator::from_environment()?.path,
@@ -838,12 +856,12 @@ async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
 #[cfg(unix)]
 #[tokio::test]
 async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_models(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let script = directory.path().join("nonconforming-validator.py");
     fs::write(&script,"#!/usr/bin/python3\nimport sys\nvalue=sys.stdin.buffer.read()\n# Deliberate capability defect: classic probes pass, valid unsigned whitespace does not.\nvalid=b\"id='validator-boot-probe'\" in value\nsys.exit(0 if valid else 3)\n")?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    fs::set_permissions(&script, Permissions::from_mode(0o700))?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         asset_dir: directory.path().join("assets"),
@@ -885,7 +903,7 @@ async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_mo
 #[cfg(unix)]
 #[tokio::test]
 async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let script = directory.path().join("validator.py");
     fs::write(
@@ -895,7 +913,7 @@ async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
         // return EPERM for a group with no live signal recipients.
         "#!/usr/bin/python3\nimport os, sys, time\nsys.stdin.buffer.read()\ntry:\n    os.write(1, b'x' * 1048576)\nexcept BrokenPipeError:\n    sys.stdout = open(os.devnull, 'w')\nwhile True: time.sleep(1)\n",
     )?;
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&script, Permissions::from_mode(0o700))?;
     let settings = EngineeringSettings {
         validator_path: script.clone(),
         max_diagnostic_bytes: 128,
@@ -951,9 +969,9 @@ async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
 
 #[tokio::test]
 async fn output_bytes_keep_their_reservation_and_release_only_after_the_last_clone(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -1011,7 +1029,7 @@ fn data_location(components: &[(&str, Option<u32>)]) -> BrowseLocation {
 
 #[test]
 fn browse_preserves_native_addresses_logical_devices_fc_and_enum_ordinals(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
     let digest = AssetDigest::from(<[u8; 32]>::from(Sha256::digest(SOURCE.as_bytes())));
     let browser = Browser::new(&model, digest, 64, 256 * 1024);
@@ -1127,7 +1145,7 @@ fn browse_preserves_native_addresses_logical_devices_fc_and_enum_ordinals(
 
 #[test]
 fn browse_virtual_arrays_keep_zero_and_page_large_cardinality_without_expansion(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let source = SOURCE.replace("count=\"3\"", "count=\"65536\"");
     let model = Document::parse(source.as_bytes(), Limits::default())?.compile()?;
     let browser = Browser::new(&model, AssetDigest::from([0; 32]), 64, 256 * 1024);
@@ -1176,7 +1194,7 @@ fn browse_virtual_arrays_keep_zero_and_page_large_cardinality_without_expansion(
 }
 
 #[test]
-fn browse_refuses_invalid_pages() -> Result<(), Box<dyn std::error::Error>> {
+fn browse_refuses_invalid_pages() -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
     let digest = AssetDigest::from([0; 32]);
     let browser = Browser::new(&model, digest, 64, 256 * 1024);
@@ -1264,9 +1282,9 @@ fn browse_refuses_invalid_pages() -> Result<(), Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_clone(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -1303,7 +1321,7 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
     let expected = serde_json::to_vec(&preview.page)?;
-    let output_owner = crate::request_input_fixture::output(&auth.original_runtime)?;
+    let output_owner = request_input_fixture::output(&auth.original_runtime)?;
     let encoded = output_owner
         .clone()
         .sync_scope(|| preview.encode_json(&preview.page))?;
@@ -1328,8 +1346,8 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
         .await?;
     assert_eq!(page.page.digest, info.digest);
     assert_eq!(page.page.nodes[0].name, "Ind");
-    let mut excess = ng_gateway_runtime::admission::output::Buffer::new(output_owner)?;
-    std::io::Write::write_all(&mut excess, &[0; 4097])?;
+    let mut excess = Buffer::new(output_owner)?;
+    Write::write_all(&mut excess, &[0; 4097])?;
     assert!(matches!(
         page.into_body(excess),
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
@@ -1363,7 +1381,7 @@ fn mapping_request() -> MappingRequest {
         access_point: Some("Main".into()),
         points: vec![
             PointMapping {
-                r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
+                r#type: DataPointType::Telemetry,
                 unit: None,
                 name: "status".into(),
                 key: "status".into(),
@@ -1374,7 +1392,7 @@ fn mapping_request() -> MappingRequest {
                 },
             },
             PointMapping {
-                r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
+                r#type: DataPointType::Telemetry,
                 unit: None,
                 name: "array".into(),
                 key: "array-1".into(),
@@ -1411,7 +1429,7 @@ fn mapping_request() -> MappingRequest {
 
 #[test]
 fn mapping_compiles_effective_domain_all_semantic_fields_and_ordered_report_selectors(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
     let preview = Mapper::new(&model, 8192, 16 * 1024 * 1024)
         .compile(AssetDigest::from([0; 32]), &mapping_request())?;
@@ -1446,9 +1464,9 @@ fn mapping_compiles_effective_domain_all_semantic_fields_and_ordered_report_sele
 /// Semantic rejection cannot persist an asset or reinterpret ix as another axis.
 #[tokio::test]
 async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_persistence_gaps(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -1547,7 +1565,7 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
 
 #[test]
 fn mapping_rejects_wrong_array_role_final_field_and_output_admission(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
     let mapper = Mapper::new(&model, 8192, 16 * 1024 * 1024);
     let mut wrong = mapping_request();
@@ -1586,9 +1604,9 @@ fn mapping_rejects_wrong_array_role_final_field_and_output_admission(
 
 #[tokio::test]
 async fn lowered_asset_limits_keep_existing_sources_readable_through_restart(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         validator_path: Validator::from_environment()?.path,
@@ -1672,9 +1690,9 @@ async fn lowered_asset_limits_keep_existing_sources_readable_through_restart(
 
 #[tokio::test]
 async fn complete_mapping_uses_durable_source_and_leases_output_without_creating_topology(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
@@ -1723,7 +1741,7 @@ async fn complete_mapping_uses_durable_source_and_leases_output_without_creating
             .await,
         Err(NGError::Engineering(EngineeringError::Capacity(_)))
     ));
-    let owner = crate::request_input_fixture::output(&auth.original_runtime)?;
+    let owner = request_input_fixture::output(&auth.original_runtime)?;
     let bytes = owner.sync_scope(|| output.encode_json(&output.page))?;
     let body = output.into_body(bytes)?;
     let retained = body.clone();
@@ -1759,7 +1777,7 @@ async fn complete_mapping_uses_durable_source_and_leases_output_without_creating
 
 #[test]
 fn mapping_parameter_and_control_are_dedicated_intents_with_explicit_policy(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let source=SOURCE.replace("<DO name=\"Vector\" type=\"VectorType\"/>","<DO name=\"Vector\" type=\"VectorType\"/><DO name=\"Setpoint\" type=\"ParameterType\"/><DO name=\"Switch\" type=\"ControlType\"/>").replace("</DataTypeTemplates>","<DOType id=\"ParameterType\" cdc=\"ASG\"><DA name=\"setVal\" fc=\"SP\" bType=\"INT32\"/></DOType><DOType id=\"ControlType\" cdc=\"SPC\"><DA name=\"ctlModel\" fc=\"CF\" bType=\"INT32\"/><DA name=\"Oper\" fc=\"CO\" bType=\"Struct\" type=\"OperateType\"/></DOType><DAType id=\"OperateType\"><BDA name=\"ctlVal\" bType=\"BOOLEAN\"/></DAType></DataTypeTemplates>");
     let model = Document::parse(source.as_bytes(), Limits::default())?.compile()?;
     let policy = ControlPolicy {
@@ -1778,7 +1796,7 @@ fn mapping_parameter_and_control_are_dedicated_intents_with_explicit_policy(
         access_point: Some("Main".into()),
         points: vec![
             PointMapping {
-                r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
+                r#type: DataPointType::Telemetry,
                 unit: None,
                 name: "parameter".into(),
                 key: "parameter".into(),
@@ -1787,7 +1805,7 @@ fn mapping_parameter_and_control_are_dedicated_intents_with_explicit_policy(
                 },
             },
             PointMapping {
-                r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
+                r#type: DataPointType::Telemetry,
                 unit: None,
                 name: "control".into(),
                 key: "control".into(),
@@ -1844,7 +1862,7 @@ fn mapping_parameter_and_control_are_dedicated_intents_with_explicit_policy(
 
 #[test]
 fn observed_graph_uses_canonical_browse_and_mapping_without_fabricated_declarations(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let specification = TypeSpecification::Structure {
         packed: true,
         components: vec![
@@ -1862,7 +1880,7 @@ fn observed_graph_uses_canonical_browse_and_mapping_without_fabricated_declarati
             },
         ],
     };
-    let roots = [observation::Fcd {
+    let roots = [ObservationFcd {
         read: None,
         domain: "PlantDomain",
         logical_node: "GGIO1",
@@ -1871,7 +1889,7 @@ fn observed_graph_uses_canonical_browse_and_mapping_without_fabricated_declarati
         specification: &specification,
     }];
     let model = Model::from_observations(
-        observation::Input {
+        Input {
             variable_directories: &[],
             named_types: &[],
             reports: &[],
@@ -1879,7 +1897,7 @@ fn observed_graph_uses_canonical_browse_and_mapping_without_fabricated_declarati
             domains: &["PlantDomain"],
             fcds: &roots,
         },
-        observation::Limits::default(),
+        ObservationLimits::default(),
     )?;
     let browser = Browser::new(&model, AssetDigest::from([0; 32]), 100, 1024 * 1024);
     let page = browser.page(BrowseRequest {
@@ -1951,7 +1969,7 @@ fn observed_graph_uses_canonical_browse_and_mapping_without_fabricated_declarati
 
 #[test]
 fn observed_structure_summary_and_last_member_stay_within_a_small_page_budget(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let specification = TypeSpecification::Structure {
         packed: false,
         components: (0..600)
@@ -1961,7 +1979,7 @@ fn observed_structure_summary_and_last_member_stay_within_a_small_page_budget(
             })
             .collect(),
     };
-    let roots = [observation::Fcd {
+    let roots = [ObservationFcd {
         read: None,
         domain: "PlantDomain",
         logical_node: "GGIO1",
@@ -1970,7 +1988,7 @@ fn observed_structure_summary_and_last_member_stay_within_a_small_page_budget(
         specification: &specification,
     }];
     let model = Model::from_observations(
-        observation::Input {
+        Input {
             variable_directories: &[],
             named_types: &[],
             reports: &[],
@@ -1978,7 +1996,7 @@ fn observed_structure_summary_and_last_member_stay_within_a_small_page_budget(
             domains: &["PlantDomain"],
             fcds: &roots,
         },
-        observation::Limits::default(),
+        ObservationLimits::default(),
     )?;
     let browser = Browser::new(&model, AssetDigest::from([0; 32]), 100, 4096);
     let summary = browser.page(BrowseRequest {
@@ -2017,9 +2035,9 @@ fn observed_structure_summary_and_last_member_stay_within_a_small_page_budget(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let auth = crate::auth::tests::Fixture::new().await?;
+    let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         validator_path: Validator::from_environment()?.path,
@@ -2038,22 +2056,14 @@ async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals
     let info = service
         .import_scl(SOURCE.as_bytes().to_vec(), principal)
         .await?;
-    let context = ng_gateway_sdk::engineering::ReadContext {
-        deadline: std::time::Instant::now() + Duration::from_secs(5),
+    let context = ReadContext {
+        deadline: TimeInstant::now() + Duration::from_secs(5),
         cancel: CancellationToken::new(),
         max_bytes: settings.max_input_bytes,
         max_model_bytes: settings.max_model_bytes,
     };
-    let read = ng_gateway_sdk::engineering::Originals::read(
-        service.as_ref(),
-        info.digest,
-        context.clone(),
-    )
-    .await?;
-    assert!(matches!(
-        read.provenance(),
-        ng_gateway_sdk::engineering::Provenance::Scl { .. }
-    ));
+    let read = Originals::read(service.as_ref(), info.digest, context.clone()).await?;
+    assert!(matches!(read.provenance(), Provenance::Scl { .. }));
     let bytes = read.bytes.clone();
     drop(read);
     assert_eq!(bytes.as_ref(), SOURCE.as_bytes());
@@ -2062,12 +2072,12 @@ async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals
     let second = service.inspect_model(info.digest, context.clone()).await?;
     assert!(Arc::ptr_eq(&first.graph, &second.graph));
     assert!(Arc::clone(&first.graph)
-        .downcast_arc::<ng_gateway_sdk::engineering::Compiled<Model>>()
+        .downcast_arc::<Compiled<Model>>()
         .is_ok());
     let foreign = Arc::clone(&service);
     let foreign_context = context.clone();
-    let worker = std::thread::spawn(move || {
-        futures::executor::block_on(foreign.inspect_model(info.digest, foreign_context))
+    let worker = thread::spawn(move || {
+        executor::block_on(foreign.inspect_model(info.digest, foreign_context))
     });
     let foreign_source = worker
         .join()
@@ -2076,8 +2086,8 @@ async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals
     let mut small = context.clone();
     small.max_bytes = SOURCE.len() - 1;
     assert!(matches!(
-        ng_gateway_sdk::engineering::Originals::read(service.as_ref(), info.digest, small).await,
-        Err(ng_gateway_sdk::error::DriverError::ResourceExhausted { .. })
+        Originals::read(service.as_ref(), info.digest, small).await,
+        Err(DriverError::ResourceExhausted { .. })
     ));
     fs::write(
         settings.asset_dir.join(format!("{}.source", info.digest)),
@@ -2085,7 +2095,7 @@ async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals
     )?;
     assert!(matches!(
         service.inspect_model(info.digest, context).await,
-        Err(ng_gateway_sdk::error::DriverError::ValidationError(_))
+        Err(DriverError::ValidationError(_))
     ));
     service.shutdown().await?;
     // Returned owners remain valid independently of shutdown or cache ownership.

@@ -1,8 +1,12 @@
 //! Recording fixtures shared by independent native capture tests.
-use ng_gateway_models::{sample::PointSample, value::data_type::DataType};
+use anyhow::Result as AnyhowResult;
+use ng_gateway_models::{
+    sample::{Freshness, PointSample},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
@@ -91,7 +95,7 @@ pub(super) struct Host {
     pub(super) retirement_refused: AtomicBool,
 }
 impl Host {
-    pub(super) fn samples(&self) -> anyhow::Result<Vec<PointSample>> {
+    pub(super) fn samples(&self) -> AnyhowResult<Vec<PointSample>> {
         let data = self
             .samples
             .lock()
@@ -115,12 +119,8 @@ impl SampleIngress for Host {
         let mut samples = self.samples.lock().map_err(|_| IngressError::Unavailable)?;
         self.retired.store(true, Ordering::Release);
         for sample in samples.values_mut() {
-            if matches!(
-                sample.freshness,
-                ng_gateway_models::sample::Freshness::Current
-                    | ng_gateway_models::sample::Freshness::Recovering
-            ) {
-                sample.freshness = ng_gateway_models::sample::Freshness::Stale;
+            if matches!(sample.freshness, Freshness::Current | Freshness::Recovering) {
+                sample.freshness = Freshness::Stale;
             }
         }
         Ok(())
@@ -182,21 +182,20 @@ impl SampleIngress for Host {
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 

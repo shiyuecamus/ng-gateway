@@ -9,7 +9,7 @@ use super::{
     session::EthernetIpSession,
     types::{EthernetIpChannel, EthernetIpChannelConfig},
 };
-use crate::{material::CatalogCapacity, pool::EipSessionPool};
+use crate::{material::CatalogCapacity, operation::Input, pool::EipSessionPool};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -24,12 +24,13 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase},
     },
 };
-use rust_ethernet_ip::EipClient;
+use rust_ethernet_ip::{client::controller::ControllerPolicy, EipClient};
 use std::{
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::{net, time};
 
 /// Ethernet/IP connector built from `SouthwardInitContext` (no I/O).
 #[derive(Clone)]
@@ -67,7 +68,7 @@ impl EthernetIpConnector {
             let mut client = EipClient::connect_with_stream_policy(
                 io,
                 cfg.native_policy()?,
-                crate::operation::Input {
+                Input {
                     deadline,
                     response_bytes: cfg.max_response_bytes,
                     request: ctx.cancel.clone().into(),
@@ -78,7 +79,7 @@ impl EthernetIpConnector {
             .await
             .map_err(|error| DriverError::SessionError(error.to_string()))?;
             client
-                .admit_controller(rust_ethernet_ip::client::controller::ControllerPolicy {
+                .admit_controller(ControllerPolicy {
                     model: cfg.controller_profile.into(),
                     identity: cfg.controller_identity.into(),
                 })
@@ -92,7 +93,7 @@ impl EthernetIpConnector {
         tokio::select! {
             biased;
             _=ctx.cancel.cancelled()=>Err(DriverError::ServiceUnavailable),
-            result=tokio::time::timeout_at(deadline.into(),connect)=>result.map_err(|_|DriverError::Timeout(Duration::ZERO))?,
+            result=time::timeout_at(deadline.into(),connect)=>result.map_err(|_|DriverError::Timeout(Duration::ZERO))?,
         }
     }
 
@@ -119,7 +120,7 @@ impl EthernetIpConnector {
         let addresses = tokio::select! {
             biased;
             _=ctx.cancel.cancelled()=>return Err(DriverError::ServiceUnavailable),
-            result=tokio::time::timeout_at(deadline.into(),tokio::net::lookup_host((cfg.host.as_str(),cfg.port)))=>
+            result=time::timeout_at(deadline.into(),net::lookup_host((cfg.host.as_str(),cfg.port)))=>
                 result.map_err(|_|DriverError::Timeout(Duration::ZERO))?.map_err(|error|DriverError::SessionError(error.to_string()))?,
         };
         let mut selected = None;

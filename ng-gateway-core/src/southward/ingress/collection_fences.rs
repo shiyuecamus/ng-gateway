@@ -3,7 +3,12 @@
 use crate::southward::index::{RuntimeIndex, RuntimePointSlice};
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{collection::CollectionPoint, ingress::IngressError};
-use std::{alloc::Layout, fmt, mem, sync::Arc};
+use std::{
+    alloc::Layout,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    mem,
+    sync::Arc,
+};
 
 /// Zero means that no queued polling attempt may replace this point.
 #[derive(Clone, Copy)]
@@ -20,8 +25,8 @@ pub(super) struct CollectionFences {
     lease: ByteLease,
 }
 
-impl fmt::Debug for CollectionFences {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for CollectionFences {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("CollectionFences")
             .field("points", &self.entries.len())
@@ -282,10 +287,11 @@ impl Iterator for ConfiguredPointIds<'_> {
 mod tests {
     use super::*;
     use ng_gateway_sdk::{
+        admission::ByteBudget as AdmissionByteBudget,
         collection::plan::{CollectionPlan, CollectionPointSpec},
         southward::types::DataPointType,
     };
-    use std::{cell::Cell, error::Error};
+    use std::{cell::Cell, error::Error, iter};
 
     fn plan(ids: &[i32]) -> Result<Arc<CollectionPlan>, Box<dyn Error>> {
         Ok(CollectionPlan::new(
@@ -296,12 +302,9 @@ mod tests {
                 kind: DataPointType::Telemetry,
             }),
             {
-                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_sdk::admission::ByteBudget::try_new(
-                    root.checked_add(8192).expect("test quota total"),
-                )
-                .expect("test budget admission")
+                let root = AdmissionByteBudget::control_bytes().expect("test root layout");
+                AdmissionByteBudget::try_new(root.checked_add(8192).expect("test quota total"))
+                    .expect("test budget admission")
             },
         )?)
     }
@@ -334,7 +337,7 @@ mod tests {
         assert!(fences.is_current(7, 1));
         assert!(fences.is_current(9, 1));
         assert!(!fences.is_current(8, 2));
-        fences.register(plan(&[9])?.points(), 3, || (0, std::iter::empty()))?;
+        fences.register(plan(&[9])?.points(), 3, || (0, iter::empty()))?;
         assert!(fences.is_current(7, 1));
         assert!(fences.is_current(9, 3));
         fences.invalidate(9);
@@ -354,7 +357,7 @@ mod tests {
             budget.used_bytes(),
             ByteBudget::control_bytes().expect("root layout")
         );
-        fences.register(plan(&[12])?.points(), 5, || (1, std::iter::once(12)))?;
+        fences.register(plan(&[12])?.points(), 5, || (1, iter::once(12)))?;
         assert!(!fences.is_current(7, 1));
         assert!(fences.is_current(12, 5));
         drop(fences);

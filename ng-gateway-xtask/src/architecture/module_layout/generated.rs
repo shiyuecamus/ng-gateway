@@ -1,7 +1,7 @@
 //! Verify the generated SDK include against the Rust files used by Cargo.
 
 use super::Finding;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,10 +9,11 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    str as std_str,
 };
 use syn::{
-    parse::Parser, punctuated::Punctuated, spanned::Spanned, Expr, Item, ItemMacro, Lit, Token,
-    Visibility,
+    parse::Parser, punctuated::Punctuated, spanned::Spanned, Expr, ExprMacro, Item, ItemMacro, Lit,
+    LitStr, Token, Visibility,
 };
 
 const SDK_SOURCE: &str = "ng-gateway-sdk/src/lib.rs";
@@ -33,7 +34,7 @@ pub(super) struct SdkLayout {
     artifacts: Vec<Artifact>,
 }
 
-pub(super) fn sdk_layout(root: &Path, deferred: &[Finding]) -> Result<Option<SdkLayout>> {
+pub(super) fn sdk_layout(root: &Path, deferred: &[Finding]) -> AnyhowResult<Option<SdkLayout>> {
     let Some(candidate) = deferred.iter().find(|row| {
         row.kind == "include_requires_expansion" && row.source == Path::new(SDK_SOURCE)
     }) else {
@@ -70,7 +71,7 @@ pub(super) fn sdk_layout(root: &Path, deferred: &[Finding]) -> Result<Option<Sdk
     let output = Command::new("python3.13")
         .args([
             "-B",
-            "ng-gateway-xtask/policy/phase-01/non_module_sources.py",
+            "ng-gateway-xtask/verification/architecture/non_module_sources.py",
             "--sdk-generated",
         ])
         .current_dir(root)
@@ -113,7 +114,7 @@ pub(super) fn sdk_layout(root: &Path, deferred: &[Finding]) -> Result<Option<Sdk
                 && hex::encode(Sha256::digest(fs::read(dependencies)?)) == artifact.dep_info_sha256,
             "Generated SDK source or compiler dependency information changed"
         );
-        let file = syn::parse_file(std::str::from_utf8(&input)?)?;
+        let file = syn::parse_file(std_str::from_utf8(&input)?)?;
         let mut constants = BTreeSet::new();
         for item in file.items {
             let Item::Const(value) = item else {
@@ -154,7 +155,7 @@ fn is_sdk_include(item: &ItemMacro) -> bool {
     if !item.mac.path.is_ident("include") {
         return false;
     }
-    let Ok(concat) = item.mac.parse_body::<syn::ExprMacro>() else {
+    let Ok(concat) = item.mac.parse_body::<ExprMacro>() else {
         return false;
     };
     if !concat.mac.path.is_ident("concat") {
@@ -170,7 +171,7 @@ fn is_sdk_include(item: &ItemMacro) -> bool {
     directory.mac.path.is_ident("env")
         && directory
             .mac
-            .parse_body::<syn::LitStr>()
+            .parse_body::<LitStr>()
             .is_ok_and(|path| path.value() == "OUT_DIR")
         && matches!(&name.lit, Lit::Str(name) if name.value() == format!("/{SDK_OUTPUT}"))
 }

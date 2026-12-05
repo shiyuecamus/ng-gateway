@@ -1,11 +1,14 @@
 //! One durable idempotency record for each versioned app queue change.
 
 use super::AppRepository;
-use crate::persistence::{
-    app::{ActiveModel, Column as AppColumn, Entity as App},
-    app_configuration::AppConfigurationRepository,
-    configuration_state::ConfigurationState,
-    integer_enum::Status,
+use crate::{
+    persistence::{
+        app::{ActiveModel, Column as AppColumn, Entity as App},
+        app_configuration::AppConfigurationRepository,
+        configuration_state::ConfigurationState,
+        integer_enum::Status,
+    },
+    writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -22,15 +25,17 @@ use ng_gateway_domain::{
     },
     error::{storage::StorageError, NGError, NGResult},
     ports::app::{
-        AppQueueCommit, AppQueueKey, AppQueueReader, AppQueueScope, AppQueueStatus, AppQueueStore,
+        AppQueueAuthority, AppQueueCommit, AppQueueKey, AppQueueReader, AppQueueScope,
+        AppQueueStatus, AppQueueStore,
     },
 };
 use ng_gateway_sdk::northward::model::QueuePolicy;
 use sea_orm::{
-    ActiveValue::Set, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult, QueryResult,
-    QuerySelect, Statement, TransactionTrait, Value,
+    ActiveValue::Set, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    FromQueryResult, QueryResult, QuerySelect, Statement, TransactionTrait, Value,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value as SerdeJsonValue;
 use uuid::Uuid;
 
 const MAX_RECORDS: i64 = 4096;
@@ -275,7 +280,7 @@ fn invalid_record() -> NGError {
 #[derive(FromQueryResult)]
 struct AppQueueRow {
     id: i32,
-    queue_policy: serde_json::Value,
+    queue_policy: SerdeJsonValue,
     status: Status,
     desired_revision: i64,
     applied_revision: Option<i64>,
@@ -372,58 +377,26 @@ impl AppQueueStore for AppRepository {
         &self,
         scope: AppQueueScope,
         request: AppQueueQuotaChangeRequest,
-        check: &(dyn Fn() -> NGResult<()> + Sync),
+        check: AppQueueAuthority,
     ) -> NGResult<Option<AppQueueCommit>> {
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
-        if let Some(previous) = AppQueueQuotaRecord::lookup(
-            &transaction,
-            scope,
-            AppQueueKey::Request(request.request_id),
-        )
-        .await?
-        {
-            if previous.receipt.edit != request.edit {
-                return Err(NGError::ConfigurationConflict(
-                    "App queue request ID was already used for another edit".into(),
-                ));
-            }
-            return Ok(None);
-        }
-        let current = source(&transaction, scope.app_id)
-            .await?
-            .ok_or_else(|| NGError::ConfigurationError("Northward app is missing".into()))?;
-        let desired = current.propose(request.edit)?;
-        let model = ActiveModel {
-            id: Set(scope.app_id),
-            queue_policy: Set(serde_json::to_value(desired).map_err(|_| {
-                NGError::InvalidStateError("Cannot encode the validated queue policy".into())
-            })?),
-            ..Default::default()
-        };
-        let updated =
-            AppConfigurationRepository::advance(&transaction, model, current.desired_revision.0)
-                .await?;
-        let revision = updated
-            .validate_configuration()
-            .map_err(|error| NGError::InvalidStateError(error.to_string()))?;
-        let record = AppQueueQuotaRecord::register(
-            &transaction,
-            scope.app_id,
-            scope.actor_id,
-            request,
-            QuotaAmount(revision),
-            desired,
-        )
-        .await?;
-        check()?;
-        transaction.commit().await.map_err(StorageError::database)?;
-
-        let activation = Self::activation(updated, revision);
-        Ok(Some(AppQueueCommit::new(
-            record.receipt,
-            activation,
-            desired,
-        )))
+        let deadline = check.request.deadline();
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Application,
+                    bytes: 0,
+                    work: 4,
+                    deadline,
+                },
+                || {
+                    Ok(ChangeQueue {
+                        scope,
+                        request,
+                        check,
+                    })
+                },
+            )
+            .await
     }
 
     async fn settle(
@@ -432,6 +405,114 @@ impl AppQueueStore for AppRepository {
         phase: AppQueueQuotaPhase,
         owner: Option<Uuid>,
     ) -> NGResult<()> {
-        AppQueueQuotaRecord::settle(&self.db, committed.receipt().operation_id, phase, owner).await
+        let operation = committed.receipt().operation_id;
+        self.writer
+            .submit(
+                WriteAdmission {
+                    class: WriteClass::Completion,
+                    bytes: 0,
+                    work: 1,
+                    deadline: None,
+                },
+                || {
+                    Ok(Settle {
+                        operation,
+                        phase,
+                        owner,
+                    })
+                },
+            )
+            .await
+    }
+}
+
+struct ChangeQueue {
+    scope: AppQueueScope,
+    request: AppQueueQuotaChangeRequest,
+    check: AppQueueAuthority,
+}
+
+#[async_trait]
+impl WriteCommand for ChangeQueue {
+    type Output = Option<AppQueueCommit>;
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
+        let Self {
+            scope,
+            request,
+            check,
+        } = self;
+        let transaction = db.begin().await.map_err(StorageError::database)?;
+        let result: NGResult<_> = async {
+            if let Some(previous) = AppQueueQuotaRecord::lookup(
+                &transaction,
+                scope,
+                AppQueueKey::Request(request.request_id),
+            )
+            .await?
+            {
+                if previous.receipt.edit != request.edit {
+                    return Err(NGError::ConfigurationConflict(
+                        "App queue request ID was already used for another edit".into(),
+                    ));
+                }
+                return Ok(None);
+            }
+            let current = source(&transaction, scope.app_id)
+                .await?
+                .ok_or_else(|| NGError::ConfigurationError("Northward app is missing".into()))?;
+            let desired = current.propose(request.edit)?;
+            let model = ActiveModel {
+                id: Set(scope.app_id),
+                queue_policy: Set(serde_json::to_value(desired).map_err(|_| {
+                    NGError::InvalidStateError("Cannot encode the validated queue policy".into())
+                })?),
+                ..Default::default()
+            };
+            let updated = AppConfigurationRepository::advance(
+                &transaction,
+                model,
+                current.desired_revision.0,
+            )
+            .await?;
+            let revision = updated
+                .validate_configuration()
+                .map_err(|error| NGError::InvalidStateError(error.to_string()))?;
+            let record = AppQueueQuotaRecord::register(
+                &transaction,
+                scope.app_id,
+                scope.actor_id,
+                request,
+                QuotaAmount(revision),
+                desired,
+            )
+            .await?;
+            check.check()?;
+
+            let activation = AppRepository::activation(updated, revision);
+            Ok(Some(AppQueueCommit::new(
+                record.receipt,
+                activation,
+                desired,
+            )))
+        }
+        .await;
+        commit.conclude(transaction, result).await
+    }
+}
+
+struct Settle {
+    operation: Uuid,
+    phase: AppQueueQuotaPhase,
+    owner: Option<Uuid>,
+}
+#[async_trait]
+impl WriteCommand for Settle {
+    type Output = ();
+    type Error = NGError;
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<()> {
+        let tx = db.begin().await.map_err(StorageError::database)?;
+        let result = AppQueueQuotaRecord::settle(&tx, self.operation, self.phase, self.owner).await;
+        commit.conclude(tx, result).await
     }
 }

@@ -8,7 +8,7 @@ use crate::{
         data::{BinaryTime, Data, FloatingPoint},
     },
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, mem, sync::Arc};
 
 /// Construction policy for cumulative retained type descriptions.
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +100,7 @@ impl Shape {
                 limit: limits.max_depth,
             });
         }
-        charge(charged, std::mem::size_of::<Shape>(), limits.max_bytes)?;
+        charge(charged, mem::size_of::<Shape>(), limits.max_bytes)?;
         Ok(match spec {
             TypeSpecification::Array { elements, .. } if *elements > limits.max_array_elements => {
                 return Err(ProtocolError::LimitExceeded {
@@ -124,7 +124,7 @@ impl Shape {
                     charged,
                     components
                         .len()
-                        .checked_mul(std::mem::size_of::<(Option<Arc<str>>, Shape)>() + 32)
+                        .checked_mul(mem::size_of::<(Option<Arc<str>>, Shape)>() + 32)
                         .ok_or_else(|| invalid("schema allocation overflow"))?,
                     limits.max_bytes,
                 )?;
@@ -379,10 +379,8 @@ fn charge(used: &mut usize, bytes: usize, limit: usize) -> Result<(), ProtocolEr
 }
 fn length_valid(size: i32, actual: usize) -> bool {
     match size.cmp(&0) {
-        std::cmp::Ordering::Equal => actual == 0,
-        std::cmp::Ordering::Greater => u32::try_from(actual).ok() == Some(size.unsigned_abs()),
-        std::cmp::Ordering::Less => {
-            u32::try_from(actual).is_ok_and(|value| value <= size.unsigned_abs())
-        }
+        Ordering::Equal => actual == 0,
+        Ordering::Greater => u32::try_from(actual).ok() == Some(size.unsigned_abs()),
+        Ordering::Less => u32::try_from(actual).is_ok_and(|value| value <= size.unsigned_abs()),
     }
 }

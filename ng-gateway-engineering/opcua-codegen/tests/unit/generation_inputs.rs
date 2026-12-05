@@ -8,14 +8,15 @@ use opcua_codegen::{
     },
     CodeGenConfig,
 };
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::{
+    error::Error as StdError,
     fs,
     path::Path,
     time::{Duration, Instant},
 };
 
-pub(crate) fn context() -> Result<GenerationContext, Box<dyn std::error::Error>> {
+pub(crate) fn context() -> Result<GenerationContext, Box<dyn StdError>> {
     let budget = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(
@@ -35,7 +36,7 @@ pub(crate) fn context() -> Result<GenerationContext, Box<dyn std::error::Error>>
 pub(crate) fn capture(
     root: &Path,
     config: &CodeGenConfig,
-) -> Result<GenerationInputs, Box<dyn std::error::Error>> {
+) -> Result<GenerationInputs, Box<dyn StdError>> {
     let path = root.join("recipe.json");
     fs::write(&path, serde_json::to_vec(config)?)?;
     Ok(GenerationInputs::capture(
@@ -45,7 +46,7 @@ pub(crate) fn capture(
     )?)
 }
 
-pub(crate) fn empty_inputs(root: &Path) -> Result<GenerationInputs, Box<dyn std::error::Error>> {
+pub(crate) fn empty_inputs(root: &Path) -> Result<GenerationInputs, Box<dyn StdError>> {
     let path = root.join("batch-fixture.json");
     if !path.exists() {
         fs::write(&path, serde_json::to_vec(&CodeGenConfig::default())?)?;
@@ -57,12 +58,12 @@ pub(crate) fn empty_inputs(root: &Path) -> Result<GenerationInputs, Box<dyn std:
     )?)
 }
 
-pub(crate) fn node_ids(root: &Path) -> Result<SourceDeclaration, Box<dyn std::error::Error>> {
+pub(crate) fn node_ids(root: &Path) -> Result<SourceDeclaration, Box<dyn StdError>> {
     Ok(SourceDeclaration {
         id: "ids".to_owned(),
         format: SourceFormat::NodeIds,
         path: "nodes.csv".into(),
-        sha256: hex::encode(sha2::Sha256::digest(fs::read(root.join("nodes.csv"))?))
+        sha256: hex::encode(Sha256::digest(fs::read(root.join("nodes.csv"))?))
             .parse::<SourceDigest>()?,
     })
 }

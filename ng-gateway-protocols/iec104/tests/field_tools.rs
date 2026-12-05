@@ -6,6 +6,7 @@ use ng_proto_iec104::{
     },
     information::{DoubleState, Error as InformationError},
 };
+use std::error::Error as StdError;
 
 /// The closed enum valid sets are independent of the derive; every error retains its raw field.
 #[test]
@@ -97,8 +98,7 @@ fn all_primitive_enum_conversions_preserve_assigned_and_unknown_octets() {
 
 /// QCC raw fields cannot bypass group admission; all four explicit freeze operations remain distinct.
 #[test]
-fn raw_field_generation_preserves_counter_and_vsq_admission(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn raw_field_generation_preserves_counter_and_vsq_admission() -> Result<(), Box<dyn StdError>> {
     for raw in u8::MIN..=u8::MAX {
         let group = raw % 64;
         if (1..=5).contains(&group) {

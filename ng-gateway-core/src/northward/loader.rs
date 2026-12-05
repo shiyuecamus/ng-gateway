@@ -1,12 +1,13 @@
 //! Host registration of immutable, process-resident northward artifacts.
 
+use crate::native_operation::ComponentBackend;
 use dashmap::{mapref::entry::Entry, DashMap};
+use log_control::LogControlRuntime;
 use ng_gateway_common::log::{control as log_control, plugin::create_sink};
 use ng_gateway_domain::{
     domain::{
         native_artifact::{NativeImageError, NorthwardProbeInfo, PluginKind},
         plugin::PluginArtifact,
-        system_settings::LogLevel,
     },
     enums::common::{OsArch, OsType},
 };
@@ -17,10 +18,8 @@ use ng_gateway_native::{
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
 };
 use ng_gateway_runtime::allocation::Shared;
-#[cfg(test)]
-use ng_gateway_sdk::northward::PluginFactory;
-use ng_gateway_sdk::{error::NorthwardError, ffi::abi::NG_STATUS_OK};
-use std::{num::NonZeroU32, path::Path, sync::Arc};
+use ng_gateway_sdk::{error::NorthwardError, ffi::abi::NG_STATUS_OK, northward::PluginFactory};
+use std::{path::Path, sync::Arc};
 use tokio::runtime::Handle;
 
 type SetMaxLevel = unsafe extern "C" fn(u8) -> u32;
@@ -32,10 +31,16 @@ pub struct NorthwardRegistration {
     set_max_level: SetMaxLevel,
 }
 
-pub(super) enum RegisteredFactory {
-    Native(Shared<NativeRegistration>),
-    #[cfg(test)]
-    Linked(Shared<dyn PluginFactory>),
+pub(super) struct RegisteredFactory(
+    ComponentBackend<Shared<NativeRegistration>, Shared<dyn PluginFactory>>,
+);
+
+impl RegisteredFactory {
+    pub(super) fn backend(
+        &self,
+    ) -> ComponentBackend<&Shared<NativeRegistration>, &Shared<dyn PluginFactory>> {
+        self.0.as_ref()
+    }
 }
 
 pub(super) struct NativeRegistration {
@@ -60,7 +65,7 @@ impl NorthwardRegistration {
             0
         }
         Arc::new(Self {
-            factory: RegisteredFactory::Linked(factory),
+            factory: RegisteredFactory(ComponentBackend::Fixture(factory)),
             identity,
             set_max_level,
         })
@@ -73,6 +78,7 @@ pub type NorthwardRegistry = Arc<DashMap<i32, Arc<NorthwardRegistration>>>;
 /// Bounded native registration service sharing the host process image owner.
 #[derive(Clone)]
 pub struct NorthwardLoader {
+    logging: Arc<LogControlRuntime>,
     registry: NorthwardRegistry,
     images: Arc<NativeImageRegistry>,
     host_runtime: Handle,
@@ -83,8 +89,10 @@ impl NorthwardLoader {
         registry: NorthwardRegistry,
         images: Arc<NativeImageRegistry>,
         host_runtime: Handle,
+        logging: Arc<LogControlRuntime>,
     ) -> Self {
         Self {
+            logging,
             registry,
             images,
             host_runtime,
@@ -139,6 +147,7 @@ impl NorthwardLoader {
         let registry = Arc::clone(&self.registry);
         let images = Arc::clone(&self.images);
         let host_runtime = self.host_runtime.clone();
+        let logging = Arc::clone(&self.logging);
         self.images
             .with_image(path, Some(expected_image), move |image| {
                 let publication_guard = publication;
@@ -160,23 +169,15 @@ impl NorthwardLoader {
                     ));
                 }
                 let registration = images.initialize(
-                    image.as_ref(),
+                    &image,
                     PluginKind::Northward,
                     source,
                     plugin_id,
-                    |mapped, resources| {
-                        let workers = u32::try_from(images.worker_threads().get())
-                            .ok()
-                            .and_then(NonZeroU32::new)
-                            .ok_or_else(|| {
-                                NativeImageError::Initialization(
-                                    "northward worker count is not representable by the native ABI"
-                                        .into(),
-                                )
-                            })?;
-                        let callbacks = mapped.log_callbacks(PluginKind::Northward, source)?;
+                    |grant, resources| {
+                        let callbacks = grant.log_callbacks()?;
                         let set_max_level = callbacks.set_max_level;
                         let context = create_sink(
+                            &logging,
                             plugin_id,
                             probe.plugin_type.clone(),
                             images.allocation_budget(),
@@ -192,22 +193,12 @@ impl NorthwardLoader {
                         }
                         let budget = HostBudgetProvider::new(images.allocation_budget())
                             .map_err(|error| NativeImageError::Resource(error.kind()))?;
-                        let factory = NativeFactory::create(
-                            Arc::clone(&image),
-                            PluginKind::Northward,
-                            source,
-                            &budget,
-                            workers,
-                            cfg!(debug_assertions),
-                        )
-                        .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                        let factory = NativeFactory::create(grant, &budget, cfg!(debug_assertions))
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
                         let capabilities = factory
                             .capability_manifest()
                             .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
-                        let desired = log_control::global()
-                            .map_or(u8::from(LogLevel::Info), |runtime| {
-                                runtime.overrides().effective_global_level().into()
-                            });
+                        let desired = u8::from(logging.overrides().effective_global_level());
                         if unsafe { set_max_level(desired) } != 0 {
                             return Err(NativeImageError::Initialization(
                                 "plugin rejected its initial log level".into(),
@@ -221,7 +212,7 @@ impl NorthwardLoader {
                             })
                             .map_err(|error| NativeImageError::Resource(error.kind()))?;
                         Ok(NorthwardRegistration {
-                            factory: RegisteredFactory::Native(factory),
+                            factory: RegisteredFactory(ComponentBackend::Native(factory)),
                             identity: probe.clone(),
                             set_max_level,
                         })
@@ -247,5 +238,10 @@ impl NorthwardLoader {
     }
 }
 fn load_error(error: NativeImageError) -> NorthwardError {
-    NorthwardError::LoadError(error.to_string())
+    match error {
+        NativeImageError::RuntimeSlots { .. } => NorthwardError::ResourceExhausted {
+            resource: error.to_string(),
+        },
+        other => NorthwardError::LoadError(other.to_string()),
+    }
 }

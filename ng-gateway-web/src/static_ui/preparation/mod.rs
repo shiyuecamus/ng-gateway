@@ -9,32 +9,37 @@ use actix_web::web::Data;
 use ng_gateway_domain::{
     domain::resource_quota::web_ui_preparation::WebUiQuotaSource,
     error::{NGError, NGResult},
+    lifecycle::StartupContext,
     settings::{Settings, WebUiLimits},
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     cancellation::Cancellation,
+    execution::ProcessMemory,
 };
 use std::{
     alloc::Layout,
     future::Future,
+    io::Result as StdResult,
     mem::{align_of, size_of},
     pin::Pin,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     task::{Context, Poll},
-    thread,
+    thread::{Builder, JoinHandle as ThreadJoinHandle},
     time::{Duration, Instant},
 };
-use tokio::{sync::Mutex, task::JoinHandle, time::Sleep};
+use tokio::{
+    runtime::Handle,
+    sync::Mutex,
+    task::JoinHandle,
+    time::{self, Instant as TimeInstant, Sleep},
+};
 
 const FAILURE_WORKSPACE_BYTES: usize = 256 * 1024;
 const TOKIO_TASK_ENVELOPE: usize = 2048;
-
-#[cfg(test)]
-thread_local! { static FAIL_NATIVE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,8 @@ pub(super) struct UiControl {
     pub(super) cancellation: Cancellation,
     pub(super) quota: UiQuota,
     reason: AtomicU8,
+    before_spawn: OnceLock<fn() -> StdResult<()>>,
+    pub(super) before_publication: OnceLock<fn(&UiControl)>,
     failures: Arc<FailureCredit>,
     _lease: ByteLease,
 }
@@ -121,7 +128,7 @@ struct Supervised {
 
 /// This named future permits admission of its actual frame before task allocation.
 struct NativeSupervisor {
-    native: Option<thread::JoinHandle<Result<Data<UiService>, Arc<UiFailure>>>>,
+    native: Option<ThreadJoinHandle<Result<Data<UiService>, Arc<UiFailure>>>>,
     native_credit: Arc<NativeCredit>,
     control: Arc<UiControl>,
     timer: Pin<Box<Sleep>>,
@@ -134,7 +141,7 @@ impl Future for NativeSupervisor {
         if this
             .native
             .as_ref()
-            .is_some_and(thread::JoinHandle::is_finished)
+            .is_some_and(ThreadJoinHandle::is_finished)
         {
             let outcome = match this.native.take() {
                 Some(native) => match native.join() {
@@ -164,7 +171,7 @@ impl Future for NativeSupervisor {
         if this.timer.as_mut().poll(cx).is_ready() {
             this.timer
                 .as_mut()
-                .reset(tokio::time::Instant::now() + Duration::from_millis(1));
+                .reset(TimeInstant::now() + Duration::from_millis(1));
             let _ = this.timer.as_mut().poll(cx);
         }
         Poll::Pending
@@ -200,11 +207,12 @@ pub(crate) struct UiPreparation {
 impl UiPreparation {
     pub(crate) fn new(
         settings: &Settings,
-        startup: &ng_gateway_domain::lifecycle::StartupContext,
+        startup: &StartupContext,
+        memory: &ProcessMemory,
     ) -> NGResult<Self> {
         startup.check()?;
         settings.web.ui.validate()?;
-        let budget = ByteBudget::try_new(settings.web.ui.limits.max_retained_bytes)?;
+        let budget = memory.category(settings.web.ui.limits.max_retained_bytes)?;
         let admission = |bytes| {
             budget
                 .reserve(bytes)
@@ -230,6 +238,8 @@ impl UiPreparation {
             cancellation,
             quota: UiQuota::new(),
             reason: AtomicU8::new(Reason::Active as u8),
+            before_spawn: OnceLock::new(),
+            before_publication: OnceLock::new(),
             failures,
             _lease: lease,
         });
@@ -249,8 +259,7 @@ impl UiPreparation {
         F: FnOnce() -> Result<Data<UiService>, Arc<UiFailure>> + Send + 'static,
     {
         let control = &self.control;
-        tokio::runtime::Handle::try_current()
-            .map_err(|_| control.failure(UiError::Invalid("host runtime")))?;
+        Handle::try_current().map_err(|_| control.failure(UiError::Invalid("host runtime")))?;
         let frame = Layout::new::<NativeSupervisor>();
         let task_bytes = size_of::<NativeSupervisor>()
             .checked_mul(2)
@@ -278,30 +287,26 @@ impl UiPreparation {
         });
         let worker_credit = Arc::clone(&native_credit);
         // Timer allocation is also admitted before a native worker can exist.
-        let timer = Box::pin(tokio::time::sleep(Duration::from_millis(1)));
-        #[cfg(test)]
-        if FAIL_NATIVE_SPAWN.replace(false) {
-            return Err(control.failure(UiError::Io {
-                operation: "create native preparation worker",
-                source: std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "injected native spawn refusal",
-                ),
-            }));
-        }
-        let native = thread::Builder::new()
-            .name("ng-ui-prepare".into())
-            .stack_size(WebUiLimits::NATIVE_STACK_BYTES)
-            .spawn(move || {
-                let _credit = worker_credit;
-                work()
-            })
-            .map_err(|source| {
-                control.failure(UiError::Io {
-                    operation: "create native preparation worker",
-                    source,
+        let timer = Box::pin(time::sleep(Duration::from_millis(1)));
+        let spawn = || {
+            Builder::new()
+                .name("ng-ui-prepare".into())
+                .stack_size(WebUiLimits::NATIVE_STACK_BYTES)
+                .spawn(move || {
+                    let _credit = worker_credit;
+                    work()
                 })
-            })?;
+        };
+        let native = match control.before_spawn.get() {
+            Some(checkpoint) => checkpoint().and_then(|()| spawn()),
+            None => spawn(),
+        }
+        .map_err(|source| {
+            control.failure(UiError::Io {
+                operation: "create native preparation worker",
+                source,
+            })
+        })?;
         let supervisor = NativeSupervisor {
             native: Some(native),
             native_credit,
@@ -361,7 +366,7 @@ impl UiPreparation {
                         let failure=self.control.failure(error);worker.failure=Some(Arc::clone(&failure));
                         guard.armed=false;return Err(failure);
                     },
-                    _=tokio::time::sleep_until(tokio::time::Instant::from_std(worker.deadline))=>{
+                    _=time::sleep_until(TimeInstant::from_std(worker.deadline))=>{
                         self.control.revoke(Reason::Deadline);
                         let failure=self.control.failure(UiError::Deadline);worker.failure=Some(Arc::clone(&failure));
                         guard.armed=false;return Err(failure);

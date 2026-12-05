@@ -5,9 +5,14 @@ use ng_gateway_sdk::{
 };
 use rumqttc::{tokio_rustls::rustls::pki_types::ServerName, QoS};
 use serde::{Deserialize, Serialize};
-use std::{fmt::Debug, io};
-fn invalid(reason: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, reason)
+use std::{
+    fmt::Debug,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    path::PathBuf,
+};
+use tokio::sync::Semaphore;
+fn invalid(reason: &'static str) -> IoError {
+    IoError::new(StdErrorKind::InvalidData, reason)
 }
 
 /// Runtime values are explicit; there is no insecure certificate-verification mode.
@@ -45,7 +50,7 @@ impl Default for TransportSettings {
 }
 
 impl TransportSettings {
-    pub(crate) fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> StdResult<()> {
         if !(256..=16 * 1024 * 1024).contains(&self.max_material_bytes)
             || !(1..=8192).contains(&self.max_certificates)
             || !(1..=64).contains(&self.max_resolved_addresses)
@@ -251,7 +256,7 @@ impl TryFrom<&CommunicationConfig> for PublishLimits {
         let host_queue = config
             .outbound_queue_capacity
             .checked_add(config.reply_queue_capacity)
-            .filter(|value| *value <= tokio::sync::Semaphore::MAX_PERMITS)
+            .filter(|value| *value <= Semaphore::MAX_PERMITS)
             .ok_or_else(|| NorthwardError::ConfigurationError {
                 message: "ThingsBoard combined delivery capacity exceeds the supported count bound"
                     .into(),
@@ -483,7 +488,9 @@ impl ThingsBoardPluginConfig {
         }
         let mut settings = self.communication.transport.clone();
         settings.tls = self.uses_tls();
+        let ca_file = settings.ca_path.take().map(PathBuf::from);
         Ok(TransportInput {
+            ca_file,
             host: self.host().into(),
             port: self.port(),
             settings,
@@ -551,11 +558,12 @@ impl ThingsBoardPluginConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::error::Error as StdError;
 
     /// Stored legacy fields receive explicit new defaults and round-trip the actual native policy.
     #[test]
     fn communication_capacity_defaults_and_nondefault_wire_values_round_trip(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let legacy = serde_json::json!({"qos":2,"clean_session":false,"outbound_queue_capacity":3});
         let config: CommunicationConfig = serde_json::from_value(legacy)?;
         config.validate()?;
@@ -641,10 +649,11 @@ mod transport_policy_tests {
     use crate::config::{
         CommunicationConfig, ConnectionConfig, ThingsBoardPluginConfig, TransportSettings,
     };
+    use std::error::Error as StdError;
 
     #[test]
     fn legacy_transport_defaults_and_explicit_tls_policy_round_trip_and_reject_ambiguity(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let legacy: ThingsBoardPluginConfig = serde_json::from_value(
             serde_json::json!({"connection":{"mode":"token","host":"localhost","port":8883,"access_token":"token"},"communication":{}}),
         )?;

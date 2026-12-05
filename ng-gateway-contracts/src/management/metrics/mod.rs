@@ -134,7 +134,7 @@ mod tests {
     use chrono::{DateTime, Duration};
     use schemars::JsonSchema;
     use serde::Serialize;
-    use serde_json::{json, Value};
+    use serde_json::{json, Error as JsonError, Value};
     use std::{env, error::Error, path::Path};
 
     #[derive(JsonSchema, Serialize)]
@@ -179,7 +179,7 @@ mod tests {
         }
     }
 
-    fn snapshots() -> Result<Vec<Value>, serde_json::Error> {
+    fn snapshots() -> Result<Vec<Value>, JsonError> {
         let now = DateTime::UNIX_EPOCH;
         [
             MetricsPayload::Global {

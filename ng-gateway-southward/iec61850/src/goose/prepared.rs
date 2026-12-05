@@ -5,12 +5,16 @@ use super::{
     configuration::GooseConfig,
     preparation::{PreparedSource, Request},
 };
-use crate::{config::config_error, model::GooseChannel};
+use crate::{config::config_error, goose::configuration::Source, model::GooseChannel};
 use ng_gateway_sdk::{
-    engineering::{CompilationOutput, ReadContext},
+    engineering::{
+        namespaces::{MappingPrimitive, NamespaceService},
+        AssetDigest, CompilationOutput, ReadContext,
+    },
     error::{DriverError, DriverResult},
     southward::{
         preparation::{Context, Resources},
+        types::CollectionType,
         RuntimeChannel,
     },
 };
@@ -26,7 +30,7 @@ pub(super) struct Prepared {
 impl Prepared {
     /// Admit policy storage and verification staging without opening an interface.
     pub(super) fn envelope(policy: &GooseConfig) -> DriverResult<usize> {
-        policy.validate(ng_gateway_sdk::southward::types::CollectionType::Report)?;
+        policy.validate(CollectionType::Report)?;
         let mut bytes = size_of::<Self>() + 4 * size_of::<usize>();
         let mut charge = |amount: usize| -> DriverResult<()> {
             bytes = bytes
@@ -42,7 +46,7 @@ impl Prepared {
             policy
                 .sources
                 .capacity()
-                .checked_mul(size_of::<super::configuration::Source>())
+                .checked_mul(size_of::<Source>())
                 .ok_or_else(|| config_error("GOOSE source policy capacity overflow"))?,
         )?;
         charge(policy.sources.len() * size_of::<Arc<CompilationOutput>>())?;
@@ -61,7 +65,7 @@ impl Prepared {
                     .namespaces
                     .data
                     .capacity()
-                    .checked_mul(size_of::<ng_gateway_sdk::engineering::AssetDigest>())
+                    .checked_mul(size_of::<AssetDigest>())
                     .ok_or_else(|| config_error("GOOSE data namespace capacity overflow"))?,
             )?;
             charge(
@@ -69,9 +73,7 @@ impl Prepared {
                     .namespaces
                     .services
                     .capacity()
-                    .checked_mul(size_of::<
-                        ng_gateway_sdk::engineering::namespaces::NamespaceService,
-                    >())
+                    .checked_mul(size_of::<NamespaceService>())
                     .ok_or_else(|| config_error("GOOSE service namespace capacity overflow"))?,
             )?;
             for binding in &source.namespaces.services {
@@ -79,9 +81,7 @@ impl Prepared {
                     binding
                         .primitives
                         .capacity()
-                        .checked_mul(size_of::<
-                            ng_gateway_sdk::engineering::namespaces::MappingPrimitive,
-                        >())
+                        .checked_mul(size_of::<MappingPrimitive>())
                         .ok_or_else(|| config_error("GOOSE mapping primitive capacity overflow"))?,
                 )?;
             }
@@ -158,8 +158,7 @@ impl Resources for Prepared {
             .is_some_and(|channel| {
                 channel.config == self.policy
                     && channel.period.is_none()
-                    && channel.collection_type
-                        == ng_gateway_sdk::southward::types::CollectionType::Report
+                    && channel.collection_type == CollectionType::Report
             })
     }
     async fn verify(&self, context: Context) -> DriverResult<()> {

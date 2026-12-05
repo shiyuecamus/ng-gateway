@@ -11,7 +11,7 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 use opcua_types::{DataValue, DateTime, StatusCode, UAString, Variant};
-use std::sync::Arc;
+use std::{iter, sync::Arc};
 
 /// The UA null-date sentinel means absent time even when an encoding mask includes it.
 #[test]
@@ -104,9 +104,7 @@ fn integer_wire_values_preserve_all_bits_before_logical_projection() -> DriverRe
     ] {
         assert_eq!(
             NGValue::try_from(ScalarProjection {
-                value: &NGValue::from(
-                    NativeValue::try_from(&wire)?.prepare(std::iter::once(kind))?
-                ),
+                value: &NGValue::from(NativeValue::try_from(&wire)?.prepare(iter::once(kind))?),
                 wire: kind,
                 logical: kind,
                 transform: &Transform::default(),
@@ -123,7 +121,7 @@ fn int128_uses_string_without_a_floating_conversion() -> DriverResult<()> {
     assert_eq!(
         NGValue::try_from(ScalarProjection {
             value: &NGValue::from(
-                NativeValue::try_from(&input)?.prepare(std::iter::once(DataType::Int128))?
+                NativeValue::try_from(&input)?.prepare(iter::once(DataType::Int128))?
             ),
             wire: DataType::Int128,
             logical: DataType::Int128,
@@ -132,7 +130,7 @@ fn int128_uses_string_without_a_floating_conversion() -> DriverResult<()> {
         NGValue::Int128(i128::MAX)
     );
     assert!(matches!(
-        NativeValue::try_from(&Variant::Double(1.0))?.prepare(std::iter::once(DataType::Int128)),
+        NativeValue::try_from(&Variant::Double(1.0))?.prepare(iter::once(DataType::Int128)),
         Err(DriverError::ValidationError(_))
     ));
     Ok(())
@@ -142,7 +140,7 @@ fn int128_uses_string_without_a_floating_conversion() -> DriverResult<()> {
 fn wrong_wire_type_is_stale_instead_of_a_fabricated_observation() -> DriverResult<()> {
     let value = Variant::Double(1.0);
     let failure = NativeValue::try_from(&value)?
-        .prepare(std::iter::once(DataType::Int32))
+        .prepare(iter::once(DataType::Int32))
         .map(NGValue::from);
     assert!(matches!(failure, Err(DriverError::ValidationError(_))));
     let sample = OpcUaCodec::point_sample(
@@ -164,7 +162,7 @@ fn wrong_wire_type_is_stale_instead_of_a_fabricated_observation() -> DriverResul
 fn text_aliases_share_one_owner_after_wire_validation() -> DriverResult<()> {
     let input = Variant::String("value".into());
     assert!(matches!(
-        NativeValue::try_from(&input)?.prepare(std::iter::once(DataType::Int64)),
+        NativeValue::try_from(&input)?.prepare(iter::once(DataType::Int64)),
         Err(DriverError::ValidationError(_))
     ));
     let material = NGValue::from(

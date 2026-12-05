@@ -3,7 +3,8 @@
 use crate::{
     import_origins::glob_leaves, native_macro_blocks::UnsafeBlock, Definition, SourceSpan, Span,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result as AnyhowResult};
+use ast::{Attr, BlockExpr, Item, MacroCall, Meta, Module, Path, Use};
 use ra_ap_hir::{db::HirDatabase, HasSource, Macro, ModuleDef, PathResolution, Semantics};
 use ra_ap_syntax::{
     ast::{self, HasAttrs, HasName, HasVisibility},
@@ -15,11 +16,11 @@ use std::collections::{HashSet, VecDeque};
 
 /// A caller-selected expansion root anchored to compiled syntax.
 pub(super) enum Input {
-    Bang(ast::MacroCall),
-    Attribute(ast::Item),
-    Derive(ast::Meta),
+    Bang(MacroCall),
+    Attribute(Item),
+    Derive(Meta),
     EmittedDerive {
-        attribute: ast::Attr,
+        attribute: Attr,
         slot: usize,
         definition: Macro,
         output: SyntaxNode,
@@ -135,7 +136,7 @@ impl MacroExpansion {
         vfs: &Vfs,
         nested_derives: bool,
         inspect_native_blocks: bool,
-    ) -> Result<Vec<Self>> {
+    ) -> AnyhowResult<Vec<Self>> {
         let mut outputs: Vec<Self> = Vec::new();
         let mut examined = HashSet::new();
         let mut pending = VecDeque::from([(first, None, false)]);
@@ -186,7 +187,7 @@ impl MacroExpansion {
                     let WalkEvent::Enter(node) = event else {
                         continue;
                     };
-                    if let Some(item) = ast::Item::cast(node.clone()) {
+                    if let Some(item) = Item::cast(node.clone()) {
                         if semantic.resolve_attr_macro_call(&item).is_some() {
                             for attribute in item.attrs() {
                                 if let Some(path) = attribute.path() {
@@ -245,7 +246,7 @@ impl MacroExpansion {
                             vfs,
                         ));
                     }
-                    if let Some(module) = ast::Module::cast(node.clone()) {
+                    if let Some(module) = Module::cast(node.clone()) {
                         if module.item_list().is_none() {
                             let name = module.name().context("Expanded file module has no name")?;
                             module_layout.external_declarations.push(LayoutSite::new(
@@ -256,7 +257,7 @@ impl MacroExpansion {
                             ));
                         }
                     }
-                    if let Some(nested) = ast::MacroCall::cast(node.clone()) {
+                    if let Some(nested) = MacroCall::cast(node.clone()) {
                         if nested
                             .path()
                             .and_then(|path| path.segment())
@@ -273,12 +274,12 @@ impl MacroExpansion {
                         }
                         pending.push_back((Input::Bang(nested), Some(outputs.len()), in_block));
                     }
-                    if let Some(path) = ast::Path::cast(node.clone()) {
+                    if let Some(path) = Path::cast(node.clone()) {
                         if let Some(dependency) = absolute_root(path, semantic, vfs)? {
                             absolute_roots.push(dependency);
                         }
                     }
-                    let Some(import) = ast::Use::cast(node) else {
+                    let Some(import) = Use::cast(node) else {
                         continue;
                     };
                     let visibility = import
@@ -351,7 +352,7 @@ impl Input {
     fn expand<DB: HirDatabase>(
         &self,
         semantic: &Semantics<'_, DB>,
-    ) -> Result<Vec<(Macro, SyntaxNode)>> {
+    ) -> AnyhowResult<Vec<(Macro, SyntaxNode)>> {
         match self {
             Self::Bang(call) => {
                 let invocation = semantic
@@ -411,7 +412,7 @@ impl Input {
 
 /// Only a compiled custom derive with a successful syntax expansion supplies a child branch.
 fn emitted_derive<DB: HirDatabase>(
-    attribute: &ast::Attr,
+    attribute: &Attr,
     direct: bool,
     semantic: &Semantics<'_, DB>,
     vfs: &Vfs,
@@ -491,14 +492,14 @@ fn emitted_derive<DB: HirDatabase>(
 
 fn block_ancestor(node: &SyntaxNode) -> bool {
     node.ancestors()
-        .any(|parent| ast::BlockExpr::can_cast(parent.kind()))
+        .any(|parent| BlockExpr::can_cast(parent.kind()))
 }
 
 fn absolute_root<DB: HirDatabase>(
-    path: ast::Path,
+    path: Path,
     semantic: &Semantics<'_, DB>,
     vfs: &Vfs,
-) -> Result<Option<AbsoluteRoot>> {
+) -> AnyhowResult<Option<AbsoluteRoot>> {
     if path.qualifier().is_some() {
         return Ok(None);
     }

@@ -1,4 +1,5 @@
 //! Actual MMS types establish representations without synthesizing SCL nameplates.
+use codec::Limits as CodecLimits;
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as DecodeLimits},
     engineering::{
@@ -13,10 +14,11 @@ use ng_proto_iec61850::{
             self, ObjectName, Pdu, Response, TypeComponent, TypeSpecification, VariableDefinition,
         },
         data::AccessResult,
+        named::Definition,
         report::rcb::{Kind, Layout},
     },
 };
-use std::{borrow::Cow, error::Error as StdError};
+use std::{borrow::Cow, error::Error as StdError, str as std_str};
 
 /// Anonymous dimensions must stay compact rather than rejecting or expanding their product.
 #[test]
@@ -337,11 +339,11 @@ fn actual_named_fcd_and_field_types_enter_the_common_graph_without_nameplate_inf
     };
     let boolean = TypeSpecification::Boolean;
     let definitions = [
-        ng_proto_iec61850::mms::named::Definition {
+        Definition {
             name: &names[0],
             specification: &body,
         },
-        ng_proto_iec61850::mms::named::Definition {
+        Definition {
             name: &names[1],
             specification: &boolean,
         },
@@ -685,7 +687,7 @@ fn multiple_fc_projections_merge_semantic_names_without_changing_wire_order(
     let value = path("stVal");
     assert!(matches!(
         ReadBinding::new(server, field(&value), None, None),
-        Err(ng_proto_iec61850::engineering::selection::Error::AmbiguousConstraint)
+        Err(SelectionError::AmbiguousConstraint)
     ));
     let mut selected = field(&value);
     selected.functional_constraint = Some(FunctionalConstraint::St);
@@ -696,7 +698,7 @@ fn multiple_fc_projections_merge_semantic_names_without_changing_wire_order(
     selected.functional_constraint = Some(FunctionalConstraint::Cf);
     assert!(matches!(
         server.resolve(selected),
-        Err(ng_proto_iec61850::engineering::selection::Error::Missing)
+        Err(SelectionError::Missing)
     ));
     Ok(())
 }
@@ -800,7 +802,7 @@ fn observed_dataset_preserves_wire_order_duplicates_scope_range_and_unknown_decl
     );
     assert!(matches!(
         set.members[2].binding(),
-        Err(ng_proto_iec61850::engineering::selection::Error::MemberAccess)
+        Err(SelectionError::MemberAccess)
     ));
     let duplicated = [
         ObservedDataSet {
@@ -861,7 +863,7 @@ fn independent_rcb_vector(name: &str) -> Result<Vec<u8>, Box<dyn StdError>> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .map(|pair| Ok(u8::from_str_radix(std_str::from_utf8(pair)?, 16)?))
         .collect()
 }
 
@@ -875,7 +877,7 @@ fn independent_rcb_evidence_is_observed_and_keeps_foreign_dataset_owner_without_
         let Pdu::Response {
             service: Response::GetVariableAccessAttributes { specification, .. },
             ..
-        } = codec::decode(&type_bytes, codec::Limits::default(), &mut decode)?
+        } = codec::decode(&type_bytes, CodecLimits::default(), &mut decode)?
         else {
             return Err("RCB type vector mismatch".into());
         };
@@ -883,7 +885,7 @@ fn independent_rcb_evidence_is_observed_and_keeps_foreign_dataset_owner_without_
         let Pdu::Response {
             service: Response::Read { results, .. },
             ..
-        } = codec::decode(&value_bytes, codec::Limits::default(), &mut decode)?
+        } = codec::decode(&value_bytes, CodecLimits::default(), &mut decode)?
         else {
             return Err("RCB value vector mismatch".into());
         };

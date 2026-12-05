@@ -1,6 +1,9 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 //! Real native-owner shutdown obligations; peer conformance is tested separately.
 
+use crate::fixture::{Host, Point};
+use anyhow::Result as AnyhowResult;
+use group::{Context, Input, Limits, Sources};
 use ng_driver_iec61850::goose::{
     capture::{Opener, Policy},
     group, receiver,
@@ -16,6 +19,8 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
+use receiver::{Field, Input as ReceiverInput, Limits as ReceiverLimits, PointBinding};
+use tokio::time::{self, Instant as TimeInstant};
 
 use ng_proto_iec61850::{
     asn1::{retention::Limits as RetentionLimits, Limits as DecodeLimits},
@@ -41,10 +46,10 @@ const MEMBERS: [Shape; 1] = [Shape::Boolean];
 /// An empty admitted source still owns its type/frame/sample/native reservations.
 async fn runtime(
     registry: &Arc<EthernetCaptureRegistry>,
-    host: &Arc<fixture::Host>,
+    host: &Arc<Host>,
     budget: &ByteBudget,
     opener: &Opener,
-) -> anyhow::Result<Runtime> {
+) -> AnyhowResult<Runtime> {
     #[cfg(target_os = "linux")]
     let interface = env::var("NG_IEC61850_GOOSE_CAPTURE_INTERFACE")?;
     #[cfg(target_os = "macos")]
@@ -62,19 +67,19 @@ async fn runtime(
             registry,
             Arc::new(NoopSouthwardTransportMeter),
             &CancellationToken::new(),
-            tokio::time::Instant::now() + Duration::from_secs(2),
+            TimeInstant::now() + Duration::from_secs(2),
         )
         .await?;
     let device: Arc<dyn RuntimeDevice> = Arc::new(fixture::Device);
-    let point: Arc<dyn RuntimePoint> = Arc::new(fixture::Point {
+    let point: Arc<dyn RuntimePoint> = Arc::new(Point {
         id: 7,
         key: "stop".into(),
         transform: Transform::default(),
     });
-    let sources = group::Sources::new(
-        vec![group::Input {
+    let sources = Sources::new(
+        vec![Input {
             id: Arc::from("shutdown-source"),
-            model: receiver::Input {
+            model: ReceiverInput {
                 declaration: Declaration {
                     ethernet: EthernetHeader {
                         source: [2, 0, 0, 0, 0, 1],
@@ -106,17 +111,17 @@ async fn runtime(
                     },
                     recovery_confirmations: 2,
                 },
-                points: vec![receiver::PointBinding {
+                points: vec![PointBinding {
                     device,
                     point,
-                    value: receiver::Field {
+                    value: Field {
                         member_index: 0,
                         path: Vec::new(),
                     },
                     quality: None,
                     time: None,
                 }],
-                limits: receiver::Limits {
+                limits: ReceiverLimits {
                     max_points: 1,
                     max_devices: 1,
                     max_model_bytes: 16 * 1024,
@@ -127,7 +132,7 @@ async fn runtime(
             }
             .into(),
         }],
-        group::Context {
+        Context {
             channel_id: 1,
             generation: IngressGeneration {
                 config_epoch: 1,
@@ -138,7 +143,7 @@ async fn runtime(
             pending_samples: budget.clone(),
             ethernet: Arc::clone(registry),
         },
-        group::Limits {
+        Limits {
             max_sources: 1,
             max_points: 1,
             max_model_bytes: 64 * 1024,
@@ -156,9 +161,9 @@ async fn runtime(
 #[tokio::test]
 #[ignore = "requires real Ethernet capture permissions and an isolated interface"]
 async fn native_shutdown_waiter_drop_retains_all_owners_until_confirmed_generation_withdrawal(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
-    let host = Arc::new(fixture::Host::default());
+    let host = Arc::new(Host::default());
     let budget = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
@@ -183,7 +188,7 @@ async fn native_shutdown_waiter_drop_retains_all_owners_until_confirmed_generati
     assert!(reserved > 0 && runtime.sources().is_some());
     let deadline = Instant::now() + Duration::from_secs(2);
     assert!(
-        tokio::time::timeout(Duration::from_millis(25), runtime.shutdown(deadline))
+        time::timeout(Duration::from_millis(25), runtime.shutdown(deadline))
             .await
             .is_err()
     );
@@ -206,9 +211,9 @@ async fn native_shutdown_waiter_drop_retains_all_owners_until_confirmed_generati
 #[tokio::test]
 #[ignore = "requires real Ethernet capture permissions and an isolated interface"]
 async fn native_initialization_waiter_drop_keeps_the_original_deadline_and_never_fakes_readiness(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
-    let host = Arc::new(fixture::Host::default());
+    let host = Arc::new(Host::default());
     let budget = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))
@@ -219,7 +224,7 @@ async fn native_initialization_waiter_drop_keeps_the_original_deadline_and_never
     assert!(runtime.run(&CancellationToken::new()).await.is_err());
     let original = Instant::now() + Duration::from_millis(100);
     let cancelled = CancellationToken::new();
-    assert!(tokio::time::timeout(
+    assert!(time::timeout(
         Duration::from_millis(20),
         runtime.initialize(&cancelled, original)
     )
@@ -252,9 +257,9 @@ async fn native_initialization_waiter_drop_keeps_the_original_deadline_and_never
 #[tokio::test]
 #[ignore = "requires real Ethernet capture permissions and an isolated interface"]
 async fn native_shutdown_deadline_is_absolute_and_unconfirmed_owners_remain_retained(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let registry = EthernetCaptureRegistry::new(1, 4 * 1024 * 1024)?;
-    let host = Arc::new(fixture::Host::default());
+    let host = Arc::new(Host::default());
     let budget = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(root.checked_add(128 * 1024).expect("test quota total"))

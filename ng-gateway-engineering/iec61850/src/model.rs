@@ -9,6 +9,7 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
 };
 use ng_proto_iec61850::{engineering::Model, nsd};
+use nsd::Error as NsdError;
 use std::{sync::Arc, time::Instant};
 
 /// Submit one exact original to the host worker and retain its typed graph with the host lease.
@@ -68,7 +69,7 @@ impl Compilation for Job {
             ModelBounds::Nsd(_) => {
                 let document = nsd_input::compile(&self.input, &mut || {
                     if context.is_cancelled() || Instant::now() >= context.deadline {
-                        Err(nsd::Error::Cancelled)
+                        Err(NsdError::Cancelled)
                     } else {
                         Ok(())
                     }

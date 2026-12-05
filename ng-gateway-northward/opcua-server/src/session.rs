@@ -17,7 +17,9 @@ use super::{
     queue::{UpdateBatch, UpdateQueueRx},
     server::OpcuaServerRuntime,
 };
+use crate::node_cache::NodeBinding;
 use async_trait::async_trait;
+use mpsc::Receiver;
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryError},
     error::NorthwardError,
@@ -28,9 +30,15 @@ use ng_gateway_sdk::{
     },
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
-use opcua_types::StatusCode;
+use opcua_types::{
+    admission::{shared::SharedDecoded, DecodeScope},
+    StatusCode,
+};
 use std::{collections::HashSet, sync::Arc, time::Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::{
+    sync::{mpsc, Mutex},
+    task::{self, JoinSet},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, Instrument};
 
@@ -43,14 +51,14 @@ pub struct OpcuaServerSession {
     app_id: i32,
     handle: Arc<OpcuaServerHandle>,
     server: OpcuaServerRuntime,
-    node_build_rx: Option<mpsc::Receiver<i32>>,
+    node_build_rx: Option<Receiver<i32>>,
     update_rx: Arc<Mutex<UpdateQueueRx>>,
     /// Held until the session ends, then `Drop` clears the runtime publication.
     publication_guard: Option<RuntimePublicationGuard>,
     /// Captured at construction and used during `init()` after server metadata
     /// has been finalized.
     publisher: RuntimePublisher,
-    tasks: tokio::task::JoinSet<()>,
+    tasks: JoinSet<()>,
     cancellation: CancellationToken,
     shutdown_error: Option<String>,
 }
@@ -60,7 +68,7 @@ impl OpcuaServerSession {
         app_id: i32,
         handle: Arc<OpcuaServerHandle>,
         server: OpcuaServerRuntime,
-        node_build_rx: mpsc::Receiver<i32>,
+        node_build_rx: Receiver<i32>,
         update_rx: UpdateQueueRx,
         publisher: RuntimePublisher,
     ) -> Self {
@@ -72,7 +80,7 @@ impl OpcuaServerSession {
             update_rx: Arc::new(Mutex::new(update_rx)),
             publication_guard: None,
             publisher,
-            tasks: tokio::task::JoinSet::new(),
+            tasks: JoinSet::new(),
             cancellation: CancellationToken::new(),
             shutdown_error: None,
         }
@@ -90,10 +98,7 @@ impl OpcuaServerSession {
         namespace_index: u16,
         meta: &PointMeta,
         refresh: bool,
-    ) -> Result<
-        opcua_types::admission::shared::SharedDecoded<super::node_cache::NodeBinding>,
-        StatusCode,
-    > {
+    ) -> Result<SharedDecoded<NodeBinding>, StatusCode> {
         if !refresh {
             if let Some(binding) = node_cache.binding(server.incarnation(), meta.point_id) {
                 if &binding.meta == meta {
@@ -104,7 +109,7 @@ impl OpcuaServerSession {
         let node_id = make_node_id(
             namespace_index,
             meta,
-            opcua_types::admission::DecodeScope::new(node_cache.allocation_budget()),
+            DecodeScope::new(node_cache.allocation_budget()),
         )
         .map_err(StatusCode::from)?;
         node_cache
@@ -139,7 +144,7 @@ impl OpcuaServerSession {
                 tracing::warn!(point_id = meta.point_id, %error, "OPC UA scoped point materialization failed");
             }
             if index % 128 == 127 {
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         }
         node_cache.retain(
@@ -191,7 +196,7 @@ impl OpcuaServerSession {
         node_cache: Arc<NodeCache>,
         shutdown: CancellationToken,
         server: OpcuaServerRuntime,
-        mut rx: mpsc::Receiver<i32>,
+        mut rx: Receiver<i32>,
         namespace_index: u16,
     ) {
         while let Some(point_id) = tokio::select! {
@@ -281,7 +286,7 @@ impl OpcuaServerSession {
     async fn run_applier(
         runtime: Arc<dyn NorthwardRuntimeApi>,
         node_cache: Arc<NodeCache>,
-        update_rx: Arc<tokio::sync::Mutex<UpdateQueueRx>>,
+        update_rx: Arc<Mutex<UpdateQueueRx>>,
         shutdown: CancellationToken,
         server: OpcuaServerRuntime,
         namespace_index: u16,
@@ -294,7 +299,7 @@ impl OpcuaServerSession {
                     rx.recv().await
                 } => {
                     let Some(batch) = batch else { break };
-                    let result = if std::time::Instant::now() >= batch.deadline {
+                    let result = if Instant::now() >= batch.deadline {
                         Err(DeliveryError::TimedOut)
                     } else {
                         apply_batch(&runtime, &node_cache, &server, namespace_index, &batch).await
@@ -315,7 +320,7 @@ async fn apply_batch(
     batch: &UpdateBatch,
 ) -> Result<(), DeliveryError> {
     for pv in batch.samples() {
-        if std::time::Instant::now() >= batch.deadline {
+        if Instant::now() >= batch.deadline {
             return Err(DeliveryError::TimedOut);
         }
         let Some(meta) = runtime

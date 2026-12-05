@@ -1,7 +1,7 @@
 //! Real Cargo compilations for the authored module-layout classification.
 
 use super::inspect;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -20,7 +20,7 @@ edition = "2021"
 "#;
 
 /// Materialize an independent package without copying any live workspace sources.
-fn fixture(targets: &str, files: &[(&str, &str)]) -> Result<TempDir> {
+fn fixture(targets: &str, files: &[(&str, &str)]) -> AnyhowResult<TempDir> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::write(root.join("Cargo.toml"), format!("{MANIFEST}\n{targets}"))?;
@@ -33,7 +33,7 @@ fn fixture(targets: &str, files: &[(&str, &str)]) -> Result<TempDir> {
 }
 
 /// Execute the real toolchain with an artifact directory owned by the fixture.
-fn cargo(root: &Path, args: &[&str]) -> Result<Output> {
+fn cargo(root: &Path, args: &[&str]) -> AnyhowResult<Output> {
     let executable = env::var_os("CARGO")
         .or_else(|| option_env!("CARGO").map(Into::into))
         .unwrap_or_else(|| "cargo".into());
@@ -50,7 +50,7 @@ fn cargo(root: &Path, args: &[&str]) -> Result<Output> {
 }
 
 /// Compile both ordinary and test configurations against the generated lockfile.
-fn check_fixture(root: &Path) -> Result<Output> {
+fn check_fixture(root: &Path) -> AnyhowResult<Output> {
     let lock = cargo(root, &["generate-lockfile", "--offline"])?;
     ensure!(
         lock.status.success() && root.join("Cargo.lock").is_file(),
@@ -61,7 +61,7 @@ fn check_fixture(root: &Path) -> Result<Output> {
 }
 
 /// Require compiler acceptance independently of the project layout result.
-fn check_accepted(root: &Path) -> Result<()> {
+fn check_accepted(root: &Path) -> AnyhowResult<()> {
     let output = check_fixture(root)?;
     ensure!(
         output.status.success(),
@@ -92,7 +92,7 @@ fn assert_layout(root: &Path, entries: &[&str], expected: &[(&str, &str)]) {
 }
 
 #[test]
-fn canonical_layout_compiles() -> Result<()> {
+fn canonical_layout_compiles() -> AnyhowResult<()> {
     let directory = fixture(
         "",
         &[
@@ -128,7 +128,7 @@ mod literal_test;
 }
 
 #[test]
-fn rust_accepts_layout_violations() -> Result<()> {
+fn rust_accepts_layout_violations() -> AnyhowResult<()> {
     let directory = fixture(
         "",
         &[
@@ -155,7 +155,7 @@ fn rust_accepts_layout_violations() -> Result<()> {
 }
 
 #[test]
-fn cargo_root_is_exempt() -> Result<()> {
+fn cargo_root_is_exempt() -> AnyhowResult<()> {
     let directory = fixture(
         r#"[lib]
 path = "entries/bootstrap.rs"
@@ -172,7 +172,7 @@ path = "entries/bootstrap.rs"
 }
 
 #[test]
-fn shared_source_preserves_roles() -> Result<()> {
+fn shared_source_preserves_roles() -> AnyhowResult<()> {
     let directory = fixture(
         r#"[lib]
 path = "src/host.rs"
@@ -203,7 +203,7 @@ path = "src/shared.rs"
 }
 
 #[test]
-fn duplicate_module_files_fail() -> Result<()> {
+fn duplicate_module_files_fail() -> AnyhowResult<()> {
     let directory = fixture(
         "",
         &[
@@ -231,7 +231,7 @@ fn duplicate_module_files_fail() -> Result<()> {
 }
 
 #[test]
-fn literal_includes_resolve() -> Result<()> {
+fn literal_includes_resolve() -> AnyhowResult<()> {
     let directory = fixture(
         "",
         &[
@@ -252,7 +252,7 @@ fn literal_includes_resolve() -> Result<()> {
 }
 
 #[test]
-fn conditional_paths_are_checked() -> Result<()> {
+fn conditional_paths_are_checked() -> AnyhowResult<()> {
     let directory = fixture(
         "[features]\nalternate = []\n",
         &[

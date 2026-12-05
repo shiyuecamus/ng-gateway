@@ -6,18 +6,21 @@ use ng_gateway_runtime::{
     allocation::{Buffer, PreparedShared, Shared},
 };
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    marker::{self, PhantomPinned},
     panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    thread,
 };
 
 #[test]
-fn insufficient_original_quota_never_invokes_large_value_factory() -> io::Result<()> {
+fn insufficient_original_quota_never_invokes_large_value_factory() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root.checked_add(65536).ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(65536).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let mut makes = 0;
     let result = Shared::try_new(&original, || {
@@ -26,7 +29,7 @@ fn insufficient_original_quota_never_invokes_large_value_factory() -> io::Result
     });
     assert_eq!(
         result.err().map(|error| error.kind()),
-        Some(io::ErrorKind::OutOfMemory)
+        Some(StdErrorKind::OutOfMemory)
     );
     assert_eq!(makes, 0);
     assert_eq!(original.used_bytes(), root);
@@ -34,11 +37,9 @@ fn insufficient_original_quota_never_invokes_large_value_factory() -> io::Result
 }
 
 #[test]
-fn abandoned_prepared_storage_returns_the_original_credit() -> io::Result<()> {
+fn abandoned_prepared_storage_returns_the_original_credit() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let prepared = PreparedShared::<[u8; 131072]>::try_new(&original)?;
     assert!(original.used_bytes() >= root + 131072);
@@ -69,11 +70,9 @@ impl Drop for Tracked {
 }
 
 #[test]
-fn nonclone_value_and_last_slice_keep_original_storage_and_address() -> io::Result<()> {
+fn nonclone_value_and_last_slice_keep_original_storage_and_address() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let published = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
@@ -101,11 +100,9 @@ fn nonclone_value_and_last_slice_keep_original_storage_and_address() -> io::Resu
 }
 
 #[test]
-fn last_rejected_projection_returns_credit_without_a_payload_copy() -> io::Result<()> {
+fn last_rejected_projection_returns_credit_without_a_payload_copy() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let value = Shared::try_new(&original, || [3u8; 128])?;
     let result: Result<Shared<[u8]>, &'static str> = value.try_map(|_| Err("view refused"));
@@ -115,11 +112,9 @@ fn last_rejected_projection_returns_credit_without_a_payload_copy() -> io::Resul
 }
 
 #[test]
-fn unwinding_factory_and_last_projection_retire_the_original_storage() -> io::Result<()> {
+fn unwinding_factory_and_last_projection_retire_the_original_storage() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let factory = catch_unwind(AssertUnwindSafe(|| {
         Shared::<[u8; 128]>::try_new(&original, || panic!("controlled factory panic"))
@@ -136,11 +131,9 @@ fn unwinding_factory_and_last_projection_retire_the_original_storage() -> io::Re
 }
 
 #[test]
-fn panicking_payload_is_destroyed_at_its_published_address_and_recovers() -> io::Result<()> {
+fn panicking_payload_is_destroyed_at_its_published_address_and_recovers() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let published = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
@@ -164,29 +157,25 @@ fn panicking_payload_is_destroyed_at_its_published_address_and_recovers() -> io:
 }
 
 #[test]
-fn concurrent_last_aliases_return_credit_once() -> io::Result<()> {
+fn concurrent_last_aliases_return_credit_once() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let value = Shared::try_new(&original, || [7usize; 128])?;
     let alias = value.clone();
-    let worker = std::thread::spawn(move || drop(alias));
+    let worker = thread::spawn(move || drop(alias));
     drop(value);
     worker
         .join()
-        .map_err(|_| io::Error::other("alias worker panicked"))?;
+        .map_err(|_| IoError::other("alias worker panicked"))?;
     assert_eq!(original.used_bytes(), root);
     Ok(())
 }
 
 #[test]
-fn exhausted_iterator_still_owns_backing_until_it_is_destroyed() -> io::Result<()> {
+fn exhausted_iterator_still_owns_backing_until_it_is_destroyed() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let mut values = Buffer::try_with_capacity(&original, 3)?;
     for index in 0..3 {
@@ -199,7 +188,7 @@ fn exhausted_iterator_still_owns_backing_until_it_is_destroyed() -> io::Result<(
     });
     assert_eq!(
         refusal.err().map(|error| error.kind()),
-        Some(io::ErrorKind::WouldBlock)
+        Some(StdErrorKind::WouldBlock)
     );
     assert_eq!(makes, 0);
     values[0] = 17;
@@ -215,17 +204,15 @@ fn exhausted_iterator_still_owns_backing_until_it_is_destroyed() -> io::Result<(
     let mut empty = Buffer::<()>::try_with_capacity(&original, 0)?;
     assert_eq!(
         empty.try_push_with(|| ()).err().map(|error| error.kind()),
-        Some(io::ErrorKind::WouldBlock)
+        Some(StdErrorKind::WouldBlock)
     );
     Ok(())
 }
 
 #[test]
-fn buffer_factory_unwind_releases_completed_backing_and_can_retry() -> io::Result<()> {
+fn buffer_factory_unwind_releases_completed_backing_and_can_retry() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         Buffer::try_new(&original, 3, |index| {
@@ -243,11 +230,9 @@ fn buffer_factory_unwind_releases_completed_backing_and_can_retry() -> io::Resul
 }
 
 #[test]
-fn copied_backing_stays_fully_charged_through_a_small_suffix() -> io::Result<()> {
+fn copied_backing_stays_fully_charged_through_a_small_suffix() -> StdResult<()> {
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let value = Shared::try_from_slice(&original, &[7u8; 4096])?;
     let charge = original.used_bytes();
@@ -261,26 +246,24 @@ fn copied_backing_stays_fully_charged_through_a_small_suffix() -> io::Result<()>
 }
 
 #[test]
-fn moving_an_unpin_handle_does_not_move_a_non_unpin_payload() -> io::Result<()> {
+fn moving_an_unpin_handle_does_not_move_a_non_unpin_payload() -> StdResult<()> {
     struct PinnedValue {
         value: usize,
-        _pinned: std::marker::PhantomPinned,
+        _pinned: PhantomPinned,
     }
     fn require_unpin<T: Unpin>(_: &T) {}
 
     let root = ByteBudget::control_bytes()?;
-    let total = root
-        .checked_add(1048576)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let total = root.checked_add(1048576).ok_or(StdErrorKind::OutOfMemory)?;
     let original = ByteBudget::try_new(total)?;
     let value = Shared::try_new(&original, || PinnedValue {
         value: 31,
-        _pinned: std::marker::PhantomPinned,
+        _pinned: marker::PhantomPinned,
     })?;
     require_unpin(&value);
-    let address = std::ptr::from_ref::<PinnedValue>(&value);
+    let address = ptr::from_ref::<PinnedValue>(&value);
     let moved = Box::new(value);
-    assert_eq!(std::ptr::from_ref::<PinnedValue>(&moved), address);
+    assert_eq!(ptr::from_ref::<PinnedValue>(&moved), address);
     assert_eq!((**moved).value, 31);
     drop(moved);
     assert_eq!(original.used_bytes(), root);

@@ -1,7 +1,10 @@
 //! Exact native BCD, whole-field unavailable/error markers, calendar and unit facts.
 
 use crate::{error::Error, identity::Profile};
-use std::{fmt, str::FromStr};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+};
 
 /// A complete original field can be present, unsupported or erroneous without invalidating siblings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,8 +315,8 @@ impl Calendar {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status(pub u16);
 
-impl fmt::Display for Decimal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Decimal {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         let magnitude = self.mantissa.unsigned_abs();
         let scale = 10u64.pow(u32::from(self.decimals));
         if self.mantissa < 0 {

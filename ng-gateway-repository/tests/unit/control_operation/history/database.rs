@@ -9,11 +9,14 @@ use sea_orm::{
     },
     DatabaseConnection, SqlxSqliteConnector,
 };
-use std::io;
+use std::{
+    error::Error as StdError,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 
 const OPERATION_COLUMNS: &[&str] = &[
     "operation_id",
@@ -214,8 +217,8 @@ impl Fixture {
 /// Compose only trusted test projections, rejecting misspelled columns before SQL execution.
 fn projected_columns(columns: &[&str], overrides: &[(&str, &str)]) -> TestResult<String> {
     if overrides.iter().any(|(name, _)| !columns.contains(name)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return Err(IoError::new(
+            StdErrorKind::InvalidInput,
             "unknown history projection column",
         )
         .into());
@@ -236,7 +239,7 @@ fn projected_columns(columns: &[&str], overrides: &[(&str, &str)]) -> TestResult
 /// Build only a checked, explicit subset of the known test projection columns.
 fn remaining_columns(columns: &[&str], omitted: &[&str]) -> TestResult<String> {
     if omitted.iter().any(|column| !columns.contains(column)) {
-        return Err(io::Error::other("unknown omitted history projection column").into());
+        return Err(IoError::other("unknown omitted history projection column").into());
     }
     Ok(columns
         .iter()

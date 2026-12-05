@@ -7,6 +7,7 @@ use ng_gateway_domain::{
         ControlCapacity, ControlOperation, ControlRegistration, ControlRouteProposal,
         ControlTransition, ControlVerification,
     },
+    lifecycle::installation::DatabaseOpen,
     settings::{RuntimeSettings, Sqlite},
 };
 use ng_gateway_models::control::{
@@ -17,7 +18,9 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
+use ng_gateway_sdk::sdk;
 use ng_gateway_storage::SqliteStorage;
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -89,6 +92,7 @@ pub(super) struct DatabaseFixture {
     pub(super) installed: SqliteRepository,
     pub(super) receiving: Shared<DataLease>,
     db: DatabaseConnection,
+    pub(super) writer_for_faults: DatabaseConnection,
     directory: TempDir,
 }
 
@@ -100,6 +104,16 @@ impl DatabaseFixture {
     pub(super) fn directory(&self) -> &TempDir {
         &self.directory
     }
+
+    /// Verify that the writer's real pool retires even with a fixture observer still attached.
+    pub(super) async fn close(&self) -> Result<(), Box<dyn Error>> {
+        self.installed.close().await?;
+        assert!(self
+            .writer_for_faults
+            .get_sqlite_connection_pool()
+            .is_closed());
+        Ok(())
+    }
 }
 
 pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
@@ -110,13 +124,28 @@ pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
             .to_str()
             .ok_or("the fixture path must be UTF-8")?
             .into(),
-        max_connections: 1,
+        max_read_connections: 1,
         ..Sqlite::default()
     };
     let storage_budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
-    let storage = SqliteStorage::connect(&configuration, storage_budget).await?;
-    let db = storage.connection().clone();
-    let installed = SqliteRepository::install(storage, [0x41; 32].into()).await?;
+    let storage = SqliteStorage::connect(
+        &configuration,
+        storage_budget.into(),
+        DatabaseOpen::InitializeEmpty([0x41; 32].into()),
+    )
+    .await?;
+    // Capture the single physical boot connection before the real dispatcher takes ownership.
+    // Connection-local SQLite fault controls must affect this connection, never the seed reader.
+    let mut writer_for_faults = None;
+    let storage = storage
+        .initialize(async |connection| {
+            writer_for_faults = Some(connection.clone());
+            Ok(())
+        })
+        .await?;
+    let writer_for_faults = writer_for_faults.ok_or("fixture writer missing")?;
+    let installed = SqliteRepository::install(storage).await?;
+    let db = InstalledSqlite::fixture_connection(&configuration).await?;
     execute(&db, "PRAGMA foreign_keys=ON").await?;
     execute(&db, "PRAGMA busy_timeout=5000").await?;
     let authorities = installed.control_authority();
@@ -130,7 +159,7 @@ pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
         let checksum = hex::encode(Sha256::digest(bytes.as_bytes()));
         db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(?,?,?,0,'0.0.0-boot',?, ?,2,1,?, ?,?,'{}')",
-            vec![id.into(),format!("fixture-{id}").into(),format!("fixture-protocol-{id}").into(),ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),ng_gateway_sdk::sdk::SDK_VERSION.into(),
+            vec![id.into(),format!("fixture-{id}").into(),format!("fixture-protocol-{id}").into(),sdk::SDK_BOOT_CONTRACT.into(),sdk::SDK_VERSION.into(),
                 (bytes.len() as i64).into(),format!("/fixture/driver-{id}").into(),checksum.into()],
         )).await?;
     }
@@ -172,6 +201,7 @@ pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
         installed,
         receiving,
         db,
+        writer_for_faults,
         directory,
     })
 }

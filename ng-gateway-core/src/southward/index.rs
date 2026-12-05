@@ -4,6 +4,7 @@ use super::{
     },
     ChannelInstance, DeviceInstance,
 };
+use broadcast::Sender;
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
 use ng_gateway_sdk::{
     northward::model::PointMeta,
@@ -84,7 +85,7 @@ pub struct RuntimeIndex {
     /// Broadcast channel for runtime topology deltas.
     ///
     /// Northward plugins can subscribe to keep local caches in sync.
-    pub runtime_delta_tx: broadcast::Sender<RuntimeDelta>,
+    pub runtime_delta_tx: Sender<RuntimeDelta>,
 }
 
 impl Default for RuntimeIndex {

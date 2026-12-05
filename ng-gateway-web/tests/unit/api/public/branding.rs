@@ -12,6 +12,7 @@ use actix_web::{
     dev::Decompress,
     error::PayloadError,
     http::{header, StatusCode},
+    rt::{System, SystemRunner},
     test, web, App, HttpResponse,
 };
 use bytes::Bytes;
@@ -37,9 +38,19 @@ use sea_orm::{
     },
     DatabaseConnection,
 };
-use std::{io, time::Instant};
+use serde_json::Value;
+use sqlx::Error as SqlxError;
+use std::{
+    error::Error as StdError,
+    future::Future,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    time::Instant,
+};
+use test::TestRequest;
+use tokio::runtime::{Builder, Runtime};
+use web::Data;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 
 tokio::task_local! {
     static TEST_EXECUTION: RuntimeContext;
@@ -47,36 +58,34 @@ tokio::task_local! {
 
 /// The supported Actix hook owns the exact runtime that mints the test context.
 struct OwnedSystem {
-    runtime: actix_web::rt::SystemRunner,
+    runtime: SystemRunner,
     execution: RuntimeContext,
 }
 
 impl OwnedSystem {
     fn new() -> Self {
         let original = ByteBudget::try_new(64 * 1024 * 1024).expect("branding test process domain");
-        let (runtime, execution): (tokio::runtime::Runtime, RuntimeContext) = RuntimeOwner::build(
-            tokio::runtime::Builder::new_current_thread().enable_all(),
-            original,
-        )
-        .expect("branding test runtime owner")
-        .into();
+        let (runtime, execution): (Runtime, RuntimeContext) =
+            RuntimeOwner::build(Builder::new_current_thread().enable_all(), original)
+                .expect("branding test runtime owner")
+                .into();
         Self {
-            runtime: actix_web::rt::System::with_tokio_rt(move || runtime),
+            runtime: System::with_tokio_rt(move || runtime),
             execution,
         }
     }
 
-    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+    fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.runtime
             .block_on(TEST_EXECUTION.scope(self.execution.clone(), future))
     }
 }
 
 /// The normal Web owner supplies real request/output/native-work ownership.
-fn web_owner() -> io::Result<Shared<Owner>> {
+fn web_owner() -> StdResult<Shared<Owner>> {
     TEST_EXECUTION.with(|execution| {
         let process =
-            Authority::new(execution.allocation_budget().clone()).map_err(io::Error::other)?;
+            Authority::new(execution.allocation_budget().clone()).map_err(IoError::other)?;
         Owner::new(execution.clone(), process.into(), 8, 2)
     })
 }
@@ -87,14 +96,14 @@ struct ResponseOwner {
 }
 
 impl ResponseOwner {
-    fn new() -> io::Result<Self> {
+    fn new() -> StdResult<Self> {
         let owner = web_owner()?;
         let origin = Owner::arrive(&owner, Instant::now())?;
         let output = Origin::output(&origin, Direction::Output)?;
         Ok(Self { owner, output })
     }
 
-    async fn shutdown(self) -> io::Result<()> {
+    async fn shutdown(self) -> StdResult<()> {
         let Self { owner, output } = self;
         drop(output);
         owner.stop().await
@@ -107,6 +116,7 @@ const ROW_BUDGET_BYTES: usize = 1024 * 1024;
 struct DatabaseFixture {
     repository: SqliteRepository,
     db: DatabaseConnection,
+    seed_db: DatabaseConnection,
     probe_bytes: i64,
     _installed: InstalledSqlite,
 }
@@ -120,8 +130,7 @@ impl DatabaseFixture {
             .ok_or("SQLite test path is not UTF-8")?;
         let config = Sqlite {
             path: path.into(),
-            auto_create: false,
-            max_connections: 1,
+            max_read_connections: 1,
             max_value_bytes: u32::try_from(ROW_BUDGET_BYTES)?,
             max_result_bytes: ROW_BUDGET_BYTES,
             result_storage_bytes: ROW_BUDGET_BYTES,
@@ -129,7 +138,8 @@ impl DatabaseFixture {
         };
         let original = TEST_EXECUTION.with(|execution| execution.allocation_budget().clone());
         let (repository, db) =
-            InstalledSqlite::open_with_pool(&config, original, [0x41; 32].into()).await?;
+            InstalledSqlite::open_with_reader_pool(&config, original, [0x41; 32].into()).await?;
+        let seed_db = InstalledSqlite::fixture_connection(&config).await?;
         let updated = sqlx::query(
             "UPDATE branding SET app_title='fixture',logo_mime='image/png',logo_bytes=?,\
              favicon_mime='image/x-icon',favicon_bytes=?,updated_at=? WHERE id=1",
@@ -137,7 +147,7 @@ impl DatabaseFixture {
         .bind(logo)
         .bind(favicon)
         .bind(updated_at)
-        .execute(db.get_sqlite_connection_pool())
+        .execute(seed_db.get_sqlite_connection_pool())
         .await?;
         assert_eq!(updated.rows_affected(), 1);
         let probe_bytes = Self::find_row_boundary(&db).await?;
@@ -145,6 +155,7 @@ impl DatabaseFixture {
         Ok(Self {
             repository,
             db,
+            seed_db,
             probe_bytes,
             _installed: installed,
         })
@@ -161,7 +172,7 @@ impl DatabaseFixture {
                     drop(row);
                     admitted = probe;
                 }
-                Err(sqlx::Error::Decode(cause))
+                Err(SqlxError::Decode(cause))
                     if matches!(
                         cause.downcast_ref::<SqliteResultLimitError>(),
                         Some(SqliteResultLimitError::RetainedData {
@@ -177,7 +188,7 @@ impl DatabaseFixture {
         Ok(admitted)
     }
 
-    async fn probe_row(db: &DatabaseConnection, bytes: i64) -> Result<SqliteRow, sqlx::Error> {
+    async fn probe_row(db: &DatabaseConnection, bytes: i64) -> Result<SqliteRow, SqlxError> {
         sqlx::query("SELECT zeroblob(?)")
             .bind(bytes)
             .fetch_one(db.get_sqlite_connection_pool())
@@ -206,7 +217,7 @@ impl DatabaseFixture {
                 .bind(mime)
                 .bind(bytes)
                 .bind(updated_at)
-                .execute(self.db.get_sqlite_connection_pool())
+                .execute(self.seed_db.get_sqlite_connection_pool())
                 .await?;
         assert_eq!(updated.rows_affected(), 1);
         Ok(())
@@ -233,25 +244,25 @@ async fn receive_asset<R>(
             result = Some(receive(view));
         })
         .await?;
-    result.ok_or_else(|| io::Error::other("branding asset missing"))?
+    result.ok_or_else(|| IoError::other("branding asset missing"))?
 }
 
 /// Pressure is real retained data, not an assumed private allocator cell size.
-fn occupy_except(original: &ByteBudget, remaining: usize) -> io::Result<OwnedBuffer<u8>> {
+fn occupy_except(original: &ByteBudget, remaining: usize) -> StdResult<OwnedBuffer<u8>> {
     let bytes = original
         .limit()
         .checked_sub(original.used_bytes())
         .and_then(|available| available.checked_sub(remaining))
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     OwnedBuffer::try_new(original, bytes, |_| 0)
 }
 
 /// Extract the actual Bytes body, preserving its backing owner rather than copying it.
-fn response_bytes(response: HttpResponse) -> io::Result<Bytes> {
+fn response_bytes(response: HttpResponse) -> StdResult<Bytes> {
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("branding helper did not return its native Bytes body"))
+        .map_err(|_| IoError::other("branding helper did not return its native Bytes body"))
 }
 
 /// Row refusal and output growth refusal recover in their own original domains.
@@ -288,7 +299,7 @@ async fn branding_row_and_output_budgets_refuse_recover_and_follow_last_alias() 
     let response_owner = ResponseOwner::new()?;
     let output = &response_owner.output;
     let original = response_owner.owner.allocation_budget().clone();
-    let request = test::TestRequest::with_uri("/branding/logo").to_http_request();
+    let request = TestRequest::with_uri("/branding/logo").to_http_request();
     let output_baseline = original.used_bytes();
     // Reuse the verified fixture to measure the output boundary without concurrent SQLite work.
     let view = || BrandingAssetView {
@@ -359,7 +370,7 @@ async fn branding_snapshot_cache_null_timestamp_and_empty_body_keep_wire_semanti
     let output = &response_owner.output;
     let original = response_owner.owner.allocation_budget().clone();
     let output_baseline = original.used_bytes();
-    let request = test::TestRequest::with_uri("/branding/logo").to_http_request();
+    let request = TestRequest::with_uri("/branding/logo").to_http_request();
     let response = receive_asset(reader.as_ref(), BrandingAssetKind::Logo, |view| {
         output
             .clone()
@@ -393,7 +404,7 @@ async fn branding_snapshot_cache_null_timestamp_and_empty_body_keep_wire_semanti
     DatabaseFixture::worker_fence(&database.db).await?;
     assert_eq!(original.used_bytes(), output_baseline);
 
-    let conditional = test::TestRequest::with_uri("/branding/logo")
+    let conditional = TestRequest::with_uri("/branding/logo")
         .insert_header((header::IF_NONE_MATCH, "W/\"1000-8\""))
         .to_http_request();
     let verify_not_modified = |view: BrandingAssetView<'_>| -> TestResult {
@@ -459,9 +470,9 @@ async fn branding_snapshot_cache_null_timestamp_and_empty_body_keep_wire_semanti
     assert_eq!(&response_bytes(response)?[..], b"new-logo-body");
 
     sqlx::query("UPDATE branding SET updated_at=NULL WHERE id=1")
-        .execute(database.db.get_sqlite_connection_pool())
+        .execute(database.seed_db.get_sqlite_connection_pool())
         .await?;
-    let request = test::TestRequest::with_uri("/branding/favicon.ico").to_http_request();
+    let request = TestRequest::with_uri("/branding/favicon.ico").to_http_request();
     let verify_empty_favicon = |view: BrandingAssetView<'_>| -> TestResult {
         let response = output
             .clone()
@@ -530,7 +541,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
     let database = DatabaseFixture::new(&source, b"icon", None).await?;
     let updated = sqlx::query("UPDATE branding SET app_title=? WHERE id=1")
         .bind("界".repeat(128))
-        .execute(database.db.get_sqlite_connection_pool())
+        .execute(database.seed_db.get_sqlite_connection_pool())
         .await?;
     assert_eq!(updated.rows_affected(), 1);
     let owner = web_owner()?;
@@ -539,7 +550,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
     let app = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .app_data(web::Data::new(BrandingReads {
+            .app_data(Data::new(BrandingReads {
                 repository: database.repository.branding_reader(),
                 readiness,
             }))
@@ -549,7 +560,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
 
     let response = test::call_service(
         &app,
-        test::TestRequest::get()
+        TestRequest::get()
             .uri(BRANDING_LOGO_URL)
             .insert_header((header::ACCEPT_ENCODING, "gzip"))
             .to_request(),
@@ -561,8 +572,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
     drop(database.retain_row().await?);
 
     for path in [BRANDING_FAVICON_URL, "/favicon.ico"] {
-        let response =
-            test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+        let response = test::call_service(&app, TestRequest::get().uri(path).to_request()).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert_eq!(
             response
@@ -584,7 +594,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
 
     let response = test::call_service(
         &app,
-        test::TestRequest::get()
+        TestRequest::get()
             .uri("/branding.json")
             .insert_header((header::ACCEPT_ENCODING, "gzip"))
             .to_request(),
@@ -632,7 +642,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
         decoded
     };
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&decoded)?,
+        serde_json::from_slice::<Value>(&decoded)?,
         serde_json::json!({
             "title": "界".repeat(128),
             "logoUrl": BRANDING_LOGO_URL,

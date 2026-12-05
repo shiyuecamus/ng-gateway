@@ -15,6 +15,20 @@ runtime_dir = "."
 
 # Southward communication configuration
 # Offline IEC engineering has separate job/model/output and durable-source budgets.
+[general.runtime]
+# Thread caps apply at construction of the actual host and HTTP executors.
+worker_threads = 4
+max_blocking_threads = 8
+cpu_threads = 2
+plugin_worker_threads = 1
+plugin_max_blocking_threads = 2
+max_plugin_runtimes = 16
+max_executor_threads = 68
+# Aggregate managed allocations and the execution sub-budget, in bytes.
+managed_bytes = 536870912
+storage_bytes = 67108864
+supervised_task_limit = 32
+
 [general.capabilities]
 max_pending = 8
 max_pending_bytes = 16777216
@@ -211,10 +225,9 @@ router_prefix = "/api"
 host = "0.0.0.0"
 # port
 port = 5678
-# gt 0 use exact number
-# 0 use CPU count
-# lt 0 use CPU count / abs(workers)
-workers = 0
+# Each HTTP worker owns a separate blocking pool.
+workers = 2
+worker_max_blocking_threads = 2
 
 # Web UI (single-container, served by the gateway process)
 [web.ui]
@@ -298,15 +311,6 @@ max_ws_frame_bytes = 65536
 max_ws_batch_bytes = 1048576
 ws_ack_timeout_ms = 5000
 
-[cache]
-# type
-# only moka is supported
-type = "moka"
-# prefix
-prefix = "ng-gateway"
-# delimiter
-delimiter = ":"
-
 # Database
 [db.sqlite]
 # SQLite database file path (resolved under `./data` by default).
@@ -318,7 +322,17 @@ idle_timeout = 5000
 # Maximum connection lifetime in milliseconds
 max_lifetime = 5000
 # Maximum number of connections
-max_connections = 100
+# Maximum physical readers. The installed Gateway owns one additional writer.
+max_read_connections = 4
 # Auto create database file if not exists.
 # Note: SQLite cannot create parent directories; the gateway will create the data directory at startup.
-auto_create = true
+
+# All queued and executing SQLite mutations share these limits.
+[db.sqlite.writer]
+max_commands = 128
+max_bytes = 33554432
+max_work = 262144
+completion_commands = 16
+completion_bytes = 4194304
+completion_work = 32768
+recovery_batch = 32

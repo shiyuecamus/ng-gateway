@@ -1,11 +1,16 @@
 //! Real supervisor and dual-stack endpoints expose accidental mixed-controller pools.
 use super::*;
 use crate::{
-    test_support::wire,
+    test_support::{fixture, wire},
     types::{
         EthernetIpAction, EthernetIpDevice, EthernetIpParameter, EthernetIpPoint, TagAddressKind,
+        TagTarget,
     },
 };
+use ::anyhow::{Error as AnyhowError, Result as AnyhowResult};
+use ::tracing::Span;
+use ::uuid::Uuid;
+use control_context::{Input, JournalProbe};
 use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -14,7 +19,11 @@ use ng_gateway_sdk::{
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlTarget,
     },
-    ingress::IngressGeneration,
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
+        TimedIngressReceipt,
+    },
+    northward::NorthwardData,
     retry::RetryPolicy,
     southward::{
         model::ConnectionPolicy,
@@ -24,26 +33,30 @@ use ng_gateway_sdk::{
         Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::{
+        observer::Observer,
         r#loop::{SupervisorLoop, SupervisorParams},
-        state::Phase,
+        state::{ConnectionState, FailureReport, Phase, RetryBudgetSnapshot},
     },
     transform::Transform,
 };
 
 use ng_gateway_test_support::control_context;
 use std::{
-    io,
+    io::{Error as IoError, Result as StdResult},
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    time::Instant as TimeInstant,
 };
 use tokio::{
     io::AsyncReadExt,
-    net::{TcpListener, TcpStream},
+    net::{self, TcpListener, TcpStream},
+    sync::{oneshot, watch::Receiver},
+    time,
 };
 use tokio_util::sync::CancellationToken;
 
-async fn registered_until_closed(mut stream: TcpStream) -> io::Result<()> {
-    crate::test_support::wire::handshake(&mut stream).await?;
+async fn registered_until_closed(mut stream: TcpStream) -> StdResult<()> {
+    wire::handshake(&mut stream).await?;
     let mut byte = [0];
     assert_eq!(
         stream.read(&mut byte).await?,
@@ -54,10 +67,10 @@ async fn registered_until_closed(mut stream: TcpStream) -> io::Result<()> {
 }
 
 #[tokio::test]
-async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
-) -> anyhow::Result<()> {
+async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session() -> AnyhowResult<()>
+{
     let mut ips: Vec<IpAddr> = Vec::new();
-    for endpoint in tokio::net::lookup_host(("localhost", 0)).await? {
+    for endpoint in net::lookup_host(("localhost", 0)).await? {
         if !ips.contains(&endpoint.ip()) {
             ips.push(endpoint.ip());
         }
@@ -84,7 +97,7 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
         )?,
     });
     let connector = EthernetIpConnector {
-        prepared: crate::test_support::fixture::prepared(channel.as_ref())?,
+        prepared: fixture::prepared(channel.as_ref())?,
         channel: Arc::clone(&channel),
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         handle: Arc::new(EthernetIpHandle::new(channel, {
@@ -100,26 +113,26 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
             shutdown_timeout: Duration::from_secs(2),
             ..Default::default()
         },
-        tracing::Span::none(),
+        Span::none(),
         None,
     );
     let driver = SupervisedDriver::new(supervisor);
     let mut state = driver.subscribe_connection_state();
     let other_count = AtomicUsize::new(0);
     let stop = CancellationToken::new();
-    let (first_closed, closed) = tokio::sync::oneshot::channel();
+    let (first_closed, closed) = oneshot::channel();
     let first_peer = async {
         let (stream, _) = first.accept().await?;
         drop(first);
         registered_until_closed(stream).await?;
         first_closed
             .send(())
-            .map_err(|_| io::Error::other("closed observer retired"))?;
-        Ok::<_, io::Error>(())
+            .map_err(|_| IoError::other("closed observer retired"))?;
+        Ok::<_, IoError>(())
     };
     let other_peer = async {
         loop {
-            let (stream, _) = tokio::select! {biased;_=stop.cancelled()=>return Ok::<_,io::Error>(()),accepted=other.accept()=>accepted?};
+            let (stream, _) = tokio::select! {biased;_=stop.cancelled()=>return Ok::<_,IoError>(()),accepted=other.accept()=>accepted?};
             other_count.fetch_add(1, Ordering::AcqRel);
             registered_until_closed(stream).await?;
         }
@@ -127,11 +140,11 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
     let operation = async {
         let mut closed = Some(closed);
         driver.start().await?;
-        let phase = tokio::time::timeout(Duration::from_secs(3), async {
+        let phase = time::timeout(Duration::from_secs(3), async {
             loop {
                 let phase = state.borrow_and_update().phase;
                 if matches!(phase, Phase::Connected | Phase::Failed) {
-                    return Ok::<_, anyhow::Error>(phase);
+                    return Ok::<_, AnyhowError>(phase);
                 }
                 state.changed().await?;
             }
@@ -141,14 +154,14 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
             let observed = closed
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("missing warm-client observer"))?;
-            tokio::time::timeout(Duration::from_secs(1), observed).await??;
+            time::timeout(Duration::from_secs(1), observed).await??;
         }
         driver.stop().await?;
         if let Some(observed) = closed {
-            tokio::time::timeout(Duration::from_secs(1), observed).await??;
+            time::timeout(Duration::from_secs(1), observed).await??;
         }
         stop.cancel();
-        Ok::<_, anyhow::Error>(phase)
+        Ok::<_, AnyhowError>(phase)
     };
     let (phase, left, right) = tokio::join!(operation, first_peer, other_peer);
     left?;
@@ -169,26 +182,20 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
 /// Test host source changes generation at actual supervisor attempt boundaries.
 #[derive(Debug, Default)]
 struct EpochSource {
-    epoch: std::sync::atomic::AtomicU64,
+    epoch: AtomicU64,
 }
-impl ng_gateway_sdk::ingress::SampleIngress for EpochSource {
-    fn generation(
-        &self,
-    ) -> Result<ng_gateway_sdk::ingress::IngressGeneration, ng_gateway_sdk::ingress::IngressError>
-    {
+impl SampleIngress for EpochSource {
+    fn generation(&self) -> Result<IngressGeneration, IngressError> {
         let epoch = self.epoch.load(Ordering::Acquire);
         if epoch == 0 {
-            return Err(ng_gateway_sdk::ingress::IngressError::ObsoleteGeneration);
+            return Err(IngressError::ObsoleteGeneration);
         }
-        Ok(ng_gateway_sdk::ingress::IngressGeneration {
+        Ok(IngressGeneration {
             config_epoch: 1,
             session_epoch: epoch,
         })
     }
-    fn retire_generation(
-        &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-    ) -> Result<(), ng_gateway_sdk::ingress::IngressError> {
+    fn retire_generation(&self, generation: IngressGeneration) -> Result<(), IngressError> {
         self.epoch
             .compare_exchange(
                 generation.session_epoch,
@@ -197,70 +204,65 @@ impl ng_gateway_sdk::ingress::SampleIngress for EpochSource {
                 Ordering::Acquire,
             )
             .map(|_| ())
-            .map_err(|_| ng_gateway_sdk::ingress::IngressError::ObsoleteGeneration)
+            .map_err(|_| IngressError::ObsoleteGeneration)
     }
     fn accept(
         &self,
-        _: ng_gateway_sdk::ingress::IngressGeneration,
-        _: &[ng_gateway_sdk::northward::NorthwardData],
-    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+        _: IngressGeneration,
+        _: &[NorthwardData],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
     fn accept_before(
         &self,
-        _: ng_gateway_sdk::ingress::IngressGeneration,
-        _: &[ng_gateway_sdk::northward::NorthwardData],
+        _: IngressGeneration,
+        _: &[NorthwardData],
         _: Instant,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+    ) -> Result<TimedIngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<TimeInstant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: TimeInstant::now(),
+                }),
         }
     }
 
     fn accept_patches(
         &self,
-        _: ng_gateway_sdk::ingress::IngressGeneration,
-        _: &[ng_gateway_sdk::ingress::PointPatch],
-    ) -> Result<ng_gateway_sdk::ingress::IngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        Err(ng_gateway_sdk::ingress::IngressError::UnsupportedEnvelope)
+        _: IngressGeneration,
+        _: &[PointPatch],
+    ) -> Result<IngressReceipt, IngressError> {
+        Err(IngressError::UnsupportedEnvelope)
     }
 }
-impl ng_gateway_sdk::supervision::observer::Observer for EpochSource {
-    fn on_state(&self, state: &ng_gateway_sdk::supervision::state::ConnectionState) {
+impl Observer for EpochSource {
+    fn on_state(&self, state: &ConnectionState) {
         match state.phase {
             Phase::Connecting => self.epoch.store(state.attempt, Ordering::Release),
             Phase::Disconnected | Phase::Failed => self.epoch.store(0, Ordering::Release),
             _ => {}
         }
     }
-    fn on_failure(&self, _: &ng_gateway_sdk::supervision::state::FailureReport) {}
-    fn on_backoff(&self, _: Duration, _: &ng_gateway_sdk::supervision::state::RetryBudgetSnapshot) {
-    }
+    fn on_failure(&self, _: &FailureReport) {}
+    fn on_backoff(&self, _: Duration, _: &RetryBudgetSnapshot) {}
 }
 
 #[tokio::test]
 async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_and_closes(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let channel = Arc::new(EthernetIpChannel {
@@ -277,7 +279,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         )?,
     });
     let connector = EthernetIpConnector {
-        prepared: crate::test_support::fixture::prepared(channel.as_ref())?,
+        prepared: fixture::prepared(channel.as_ref())?,
         channel: Arc::clone(&channel),
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         handle: Arc::new(EthernetIpHandle::new(channel, {
@@ -294,8 +296,8 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
     let (supervisor, _) = SupervisorLoop::new(
         connector,
         SupervisorParams::default(),
-        Arc::clone(&source) as Arc<dyn ng_gateway_sdk::supervision::observer::Observer>,
-        Some(Arc::clone(&source) as Arc<dyn ng_gateway_sdk::ingress::SampleIngress>),
+        Arc::clone(&source) as Arc<dyn Observer>,
+        Some(Arc::clone(&source) as Arc<dyn SampleIngress>),
     );
     let driver = SupervisedDriver::new(supervisor);
     let mut state = driver.subscribe_connection_state();
@@ -318,7 +320,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         min_value: None,
         max_value: None,
         transform: Transform::default(),
-        target: crate::types::TagTarget::try_from((
+        target: TagTarget::try_from((
             serde_json::json!({"tagName":"Counter","addressKind":TagAddressKind::Scalar}),
             DataType::Int32,
         ))?,
@@ -343,7 +345,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
             CancellationToken::new(),
         )
     };
-    let (started, observed) = tokio::sync::oneshot::channel();
+    let (started, observed) = oneshot::channel();
     let frames = AtomicUsize::new(0);
     let target = async {
         let (mut first, _) = listener.accept().await?;
@@ -357,10 +359,10 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         frames.fetch_add(1, Ordering::AcqRel);
         started
             .send(())
-            .map_err(|_| io::Error::other("dropped observation"))?;
+            .map_err(|_| IoError::other("dropped observation"))?;
         let mut byte = [0];
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), first.read(&mut byte)).await??,
+            time::timeout(Duration::from_secs(2), first.read(&mut byte)).await??,
             0
         );
         let (mut next, _) = listener.accept().await?;
@@ -383,10 +385,10 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         }
         assert_eq!(value, 99);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), next.read(&mut byte)).await??,
+            time::timeout(Duration::from_secs(2), next.read(&mut byte)).await??,
             0
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let operation = async {
         driver.start().await?;
@@ -405,15 +407,13 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 Arc::clone(&device),
                 Arc::clone(&point),
                 &initial,
-                control_context::Input::new()
+                Input::new()
                     .expect("standalone original control input")
                     .context(
                         device.as_ref(),
                         initial_binding,
                         Duration::from_secs(2),
-                        Some(Arc::new(control_context::JournalProbe::new(Some(
-                            16 * 1024,
-                        )))),
+                        Some(Arc::new(JournalProbe::new(Some(16 * 1024)))),
                     ),
             )
             .await?;
@@ -434,7 +434,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                         value: &value,
                     },
                 )?;
-                let id = uuid::Uuid::new_v4();
+                let id = Uuid::new_v4();
                 let context = ControlContext::new(
                     ControlIdentity {
                         operation_id: id,
@@ -455,7 +455,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                     },
                     Instant::now() + Duration::from_secs(2),
                     CancellationToken::new(),
-                    Arc::new(control_context::JournalProbe::new(Some(16 * 1024))),
+                    Arc::new(JournalProbe::new(Some(16 * 1024))),
                     receiving.clone(),
                 );
                 let outcome = if expected == 73 {
@@ -472,7 +472,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                         min_value: None,
                         max_value: None,
                         transform: Transform::default(),
-                        target: crate::types::TagTarget::try_from((
+                        target: TagTarget::try_from((
                             serde_json::json!({"tagName":"Counter","addressKind":TagAddressKind::Scalar}),
                             DataType::Int32,
                         ))?,
@@ -498,7 +498,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 .data()
                 .iter()
                 .filter_map(|data| match data {
-                    ng_gateway_sdk::northward::NorthwardData::Telemetry(data) => {
+                    NorthwardData::Telemetry(data) => {
                         data.values.first().and_then(|sample| sample.value.as_ref())
                     }
                     _ => None,
@@ -509,7 +509,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         driver.stop().await?;
         driver.stop().await?;
         assert!(driver.collect_data(&items, collection(2)?).await.is_err());
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (operation, target) = tokio::join!(operation, target);
     operation?;
@@ -519,16 +519,14 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
 }
 
 async fn wait_attempt(
-    state: &mut tokio::sync::watch::Receiver<
-        Arc<ng_gateway_sdk::supervision::state::ConnectionState>,
-    >,
+    state: &mut Receiver<Arc<ConnectionState>>,
     attempt: u64,
-) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+) -> AnyhowResult<()> {
+    time::timeout(Duration::from_secs(3), async {
         loop {
             let state_now = state.borrow_and_update().clone();
             if state_now.phase == Phase::Connected && state_now.attempt == attempt {
-                return Ok::<_, anyhow::Error>(());
+                return Ok::<_, AnyhowError>(());
             }
             if state_now.phase == Phase::Failed {
                 return Err(anyhow::anyhow!("supervisor failed: {state_now:?}"));
@@ -541,7 +539,7 @@ async fn wait_attempt(
 
 #[tokio::test]
 async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_retains_warm_clients(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let channel = Arc::new(EthernetIpChannel {
@@ -558,7 +556,7 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
         )?,
     });
     let connector = EthernetIpConnector {
-        prepared: crate::test_support::fixture::prepared(channel.as_ref())?,
+        prepared: fixture::prepared(channel.as_ref())?,
         channel: Arc::clone(&channel),
         transport_meter: Arc::new(NoopSouthwardTransportMeter),
         handle: Arc::new(EthernetIpHandle::new(channel, {
@@ -574,7 +572,7 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
             shutdown_timeout: Duration::from_secs(2),
             ..SupervisorParams::default()
         },
-        tracing::Span::none(),
+        Span::none(),
         None,
     );
     let driver = SupervisedDriver::new(supervisor);
@@ -589,26 +587,26 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
             let mut identity = vec![0x81, 0, 0, 0, 1, 0, 14, 0, 0x34, 0x12, 32, 2, 0, 0];
             identity.extend_from_slice(&serial.to_le_bytes());
             identity.extend_from_slice(&[3, b'L', b'A', b'B']);
-            crate::test_support::wire::reply(&mut stream, &query, Some(&identity)).await?;
+            wire::reply(&mut stream, &query, Some(&identity)).await?;
             clients.push(stream);
         }
         for mut client in clients {
             let mut byte = [0];
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte)).await??,
+                time::timeout(Duration::from_secs(2), client.read(&mut byte)).await??,
                 0,
                 "failed pool must close every warm transport without symbolic traffic"
             );
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let operation = async {
         driver.start().await?;
-        let phase = tokio::time::timeout(Duration::from_secs(3), async {
+        let phase = time::timeout(Duration::from_secs(3), async {
             loop {
                 let phase = states.borrow_and_update().phase;
                 if matches!(phase, Phase::Failed | Phase::Connected) {
-                    return Ok::<_, anyhow::Error>(phase);
+                    return Ok::<_, AnyhowError>(phase);
                 }
                 states.changed().await?;
             }
@@ -616,7 +614,7 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
         .await??;
         driver.stop().await?;
         assert_eq!(phase, Phase::Failed);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let (result, peer) = tokio::join!(operation, peer);
     result?;
@@ -625,7 +623,7 @@ async fn a_different_identity_in_a_later_pool_slot_never_publishes_ready_or_reta
 }
 
 #[test]
-fn every_pool_catalog_requires_a_host_material_reservation_before_connect() -> anyhow::Result<()> {
+fn every_pool_catalog_requires_a_host_material_reservation_before_connect() -> AnyhowResult<()> {
     for pool_size in [1u8, 2, 8] {
         let config: EthernetIpChannelConfig = serde_json::from_value(serde_json::json!({
             "host":"127.0.0.1", "poolSize":pool_size,

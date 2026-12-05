@@ -1,6 +1,9 @@
 mod read;
 
-use crate::persistence::user::{Column as UserColumn, Entity as User};
+use crate::{
+    persistence::user::{Column as UserColumn, Entity as User},
+    user::read::UserSnapshot,
+};
 use async_trait::async_trait;
 use ng_gateway_domain::{
     error::{storage::StorageError, StorageResult},
@@ -60,11 +63,9 @@ impl UserProfileReader for SqliteUserProfile {
         let receiving = retention.storage_credit();
         let db = self.db.clone();
         let snapshot = match selection {
-            UserProfileRead::List => Some(read::UserSnapshot::list(db, receiving).await?),
-            UserProfileRead::Page(query) => {
-                Some(read::UserSnapshot::page(db, query, receiving).await?)
-            }
-            UserProfileRead::Detail(id) => read::UserSnapshot::detail(db, id, receiving).await?,
+            UserProfileRead::List => Some(UserSnapshot::list(db, receiving).await?),
+            UserProfileRead::Page(query) => Some(UserSnapshot::page(db, query, receiving).await?),
+            UserProfileRead::Detail(id) => UserSnapshot::detail(db, id, receiving).await?,
         };
         consume(snapshot.as_ref().map(|row| row as &dyn UserProfileRows));
         Ok(())
@@ -75,7 +76,7 @@ impl UserProfileReader for SqliteUserProfile {
         id: i32,
         retention: &InputRetention,
     ) -> Result<bool, UserProfileReadError> {
-        read::UserSnapshot::exists(self.db.clone(), id, retention.storage_credit())
+        UserSnapshot::exists(self.db.clone(), id, retention.storage_credit())
             .await
             .map_err(Into::into)
     }

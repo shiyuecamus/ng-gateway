@@ -1,7 +1,8 @@
 //! Read actual Cargo events and the terminal of the scoped native test build.
 
-use super::{bounded, decode, upstream_pin, Artifact, Envelope};
-use anyhow::{ensure, Context, Result};
+use super::{bounded, decode, Artifact, Envelope};
+use crate::architecture::authored::native_macro_test::upstream_pin::Units;
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -74,7 +75,7 @@ pub(super) struct CargoProfile {
     pub(super) debug_assertions: bool,
 }
 
-pub(super) fn host(compiler: &str) -> Result<(&str, &str)> {
+pub(super) fn host(compiler: &str) -> AnyhowResult<(&str, &str)> {
     let host = compiler
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
@@ -93,7 +94,7 @@ pub(super) fn host(compiler: &str) -> Result<(&str, &str)> {
     Ok((arch, os))
 }
 
-pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> Result<Facts> {
+pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> AnyhowResult<Facts> {
     let flags = [
         "--locked",
         "--release",
@@ -147,7 +148,7 @@ pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> Result<F
     );
     let mut collected = Vec::new();
     let mut tokio_macros = BTreeSet::new();
-    let mut upstream_pin = upstream_pin::Units::default();
+    let mut upstream_pin = Units::default();
     let mut success = false;
     for line in BufReader::new(raw_events.as_slice()).lines() {
         ensure!(!success, "Workspace test build event was not last");
@@ -193,5 +194,5 @@ pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> Result<F
 pub(super) struct Facts {
     pub(super) tests: Vec<CargoUnit>,
     pub(super) tokio_macros: BTreeSet<PathBuf>,
-    pub(super) upstream_pin: upstream_pin::Units,
+    pub(super) upstream_pin: Units,
 }

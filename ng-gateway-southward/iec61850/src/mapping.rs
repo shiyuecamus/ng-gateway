@@ -9,7 +9,7 @@ use ng_gateway_models::{
         time::SourceTimeStatus, Freshness, PointSample, QualityValidity, RawQuality, SampleOrigin,
         SourceQuality, TimeQuality,
     },
-    value::{data_type::DataType, NGValue},
+    value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -44,10 +44,10 @@ impl MemberType {
     ) -> DriverResult<Self> {
         charge(
             charged,
-            std::mem::size_of::<Self>()
+            mem::size_of::<Self>()
                 .checked_add(
                     path.len()
-                        .checked_mul(std::mem::size_of::<usize>())
+                        .checked_mul(mem::size_of::<usize>())
                         .ok_or_else(|| config_error("member type cursor byte charge overflow"))?,
                 )
                 .ok_or_else(|| config_error("member type cursor byte charge overflow"))?,
@@ -493,9 +493,7 @@ pub(crate) fn scalar(value: &Data<'_>, typ: DataType) -> DriverResult<NGValue> {
         {
             NGValue::Float64(f64::from_bits(*v))
         }
-        (Data::OctetString(v), DataType::Binary) => {
-            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(&v[..]))
-        }
+        (Data::OctetString(v), DataType::Binary) => NGValue::Binary(BinaryValue::from(&v[..])),
         (Data::BitString(v), DataType::Binary) => {
             let bits = v
                 .as_bits()
@@ -506,10 +504,10 @@ pub(crate) fn scalar(value: &Data<'_>, typ: DataType) -> DriverResult<NGValue> {
             NGValue::Binary(bytes.into())
         }
         (Data::BinaryTime(BinaryTime::TimeOnly(v)), DataType::Binary) => {
-            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(v))
+            NGValue::Binary(BinaryValue::from(v))
         }
         (Data::BinaryTime(BinaryTime::TimeAndDate(v)), DataType::Binary) => {
-            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(v))
+            NGValue::Binary(BinaryValue::from(v))
         }
         (Data::VisibleString(v) | Data::MmsString(v), DataType::String) => {
             NGValue::String(Arc::from(v.as_ref()))

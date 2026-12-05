@@ -17,16 +17,21 @@ use super::{
     },
     value_codec::Dl645ValueCodec,
 };
+use crate::control::{self, WriteProgress};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
+use chrono::Utc;
 use ng_gateway_models::{
-    control::phase::ControlSendPhase,
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+    },
     sample::PointSample,
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
-    collection::output::CollectionOutput,
-    control::{ControlContext, ControlOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
         supervised::SouthwardHandle, types::AccessMode, validation::downcast_parameters,
@@ -83,10 +88,7 @@ impl Dl645Handle {
     }
 
     /// Inject reconnect handle (best-effort, idempotent).
-    pub(crate) fn set_reconnect(
-        &self,
-        reconnect: ng_gateway_sdk::supervision::protocol::ReconnectHandle,
-    ) {
+    pub(crate) fn set_reconnect(&self, reconnect: ReconnectHandle) {
         let _ = self.reconnect.set(reconnect);
     }
 
@@ -205,7 +207,7 @@ impl Dl645Handle {
         let session = self.load_session()?;
         context.before_send(phase).await?;
         let total = requests.len();
-        let mut progress = crate::control::WriteProgress {
+        let mut progress = WriteProgress {
             total,
             ..Default::default()
         };
@@ -243,17 +245,17 @@ impl Dl645Handle {
 impl SouthwardHandle for Dl645Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
-        crate::control::resolve(self, self.inner.config.version, authority_id, request)
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        control::resolve(self, self.inner.config.version, authority_id, request)
     }
 
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let mut output = CollectionOutput::new(
             &context,
             items
@@ -353,7 +355,7 @@ impl SouthwardHandle for Dl645Handle {
                 Ok(output)
             })
             .await?;
-        output.finish(chrono::Utc::now())
+        output.finish(Utc::now())
     }
 
     async fn execute_action(
@@ -374,7 +376,7 @@ impl SouthwardHandle for Dl645Handle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Action {
+            ControlBindingRequest::Action {
                 device: device.as_ref(),
                 action: action.as_ref(),
                 parameters: &parameters,
@@ -425,7 +427,7 @@ impl SouthwardHandle for Dl645Handle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Point {
+            ControlBindingRequest::Point {
                 device: device.as_ref(),
                 point: point.as_ref(),
                 value,

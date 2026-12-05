@@ -5,19 +5,27 @@ use crate::{
         next_progress as next_co_progress, prepare_job as prepare_co_job,
         resolve_response as resolve_co_response, route_report as route_co_report, CoWork,
     },
-    config::{config_error, Limits, MmsReference, RootReference, SboClass},
-    connector, gi_owner,
-    handle::{ControlJob, Job, Live, MmsCatalog, MmsHandle, ReportFieldEngineering},
-    mapping::{Mapping, MemberType, ScalarCodec},
-    model::ControlPoint,
-    query_owner,
+    config::{self, config_error, Limits, MmsReference, RootReference, SboClass},
+    connector,
+    gi_owner::GiOwner,
+    handle::{
+        ControlJob, Job, Live, MmsCatalog, MmsHandle, ReportEngineering, ReportFieldEngineering,
+    },
+    mapping::{report_time_of_entry, stale, Mapping, MemberType, ScalarCodec},
+    model::{ControlPoint, ParameterPoint},
+    query_owner::{self, Job as QueryOwnerJob, Owner},
     report_owner::{self, ReportActivation},
     report_projection::ReportProjection,
-    report_stream::{self, ActiveSource},
+    report_stream::{self, ActiveSource, Context, Incoming, Policy},
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use mms::{
+    ObjectClass, ObjectName, ObjectScope, Pdu, Request, Response, TypeSpecification,
+    VariableAccess, WriteResult,
+};
+use mpsc::Receiver as MpscReceiver;
 use ng_gateway_models::control::phase::ControlSendPhase;
 use ng_gateway_sdk::{
     cancellation::Cancellation,
@@ -31,6 +39,9 @@ use ng_gateway_sdk::{
         state::{FailurePhase, FailureReport},
     },
 };
+use oneshot::Sender;
+use rcb::Layout;
+use watch::Receiver;
 
 use ng_proto_iec61850::{
     asn1::{DecodeBudget, Limits as SchemaLimits},
@@ -51,7 +62,8 @@ use serde_json::json;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    future::Future,
+    future::{self, Future},
+    mem,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -59,6 +71,7 @@ use std::{
 use tokio::{
     sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
+    time,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -101,7 +114,7 @@ pub struct MmsSession {
     deadline: Instant,
     cancel: Option<CancellationToken>,
     task: Option<JoinHandle<()>>,
-    ended: Option<watch::Receiver<OwnerExit>>,
+    ended: Option<Receiver<OwnerExit>>,
     shutdown_failure: Option<String>,
 }
 impl MmsSession {
@@ -228,7 +241,7 @@ impl Session for MmsSession {
             let readiness = tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(startup_deadline.into()) => Err(DriverError::Timeout(startup_budget)),
+                _ = time::sleep_until(startup_deadline.into()) => Err(DriverError::Timeout(startup_budget)),
                 result = receiver => result.map_err(|_| error("report owner ended before startup readiness"))?,
             };
             if let Err(cause) = readiness {
@@ -293,14 +306,14 @@ impl Session for MmsSession {
         Ok(())
     }
 }
-fn object(root: &RootReference) -> mms::ObjectName<'_> {
-    mms::ObjectName::Domain {
+fn object(root: &RootReference) -> ObjectName<'_> {
+    ObjectName::Domain {
         domain: Cow::Borrowed(&root.domain),
         item: Cow::Borrowed(&root.item),
     }
 }
-fn report_object(reference: &MmsReference) -> mms::ObjectName<'_> {
-    mms::ObjectName::Domain {
+fn report_object(reference: &MmsReference) -> ObjectName<'_> {
+    ObjectName::Domain {
         domain: Cow::Borrowed(&reference.domain),
         item: Cow::Borrowed(&reference.item),
     }
@@ -314,7 +327,7 @@ fn reject_unexpected_report(frame: UnconfirmedFrame<'_>) -> DriverResult<()> {
 
 async fn verify_exchange(
     link: &mut Link,
-    request: &mms::Request<'_>,
+    request: &Request<'_>,
     deadline: Instant,
     cancel: &CancellationToken,
     limits: &Limits,
@@ -323,7 +336,7 @@ async fn verify_exchange(
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-        _ = tokio::time::sleep_until(deadline.into()) => Err(error("MMS verification deadline elapsed")),
+        _ = time::sleep_until(deadline.into()) => Err(error("MMS verification deadline elapsed")),
         result = async {
             let mut events = 0usize;
             let mut bytes = 0usize;
@@ -384,13 +397,13 @@ impl NamedTypes {
     async fn with_type<T>(
         &mut self,
         link: &mut Link,
-        specification: mms::TypeSpecification<'_>,
+        specification: TypeSpecification<'_>,
         deadline: Instant,
         cancel: &CancellationToken,
         limits: &Limits,
-        visitor: impl FnOnce(&mms::TypeSpecification<'_>) -> DriverResult<T>,
+        visitor: impl FnOnce(&TypeSpecification<'_>) -> DriverResult<T>,
     ) -> DriverResult<T> {
-        let visit = |actual: &mms::TypeSpecification<'_>| {
+        let visit = |actual: &TypeSpecification<'_>| {
             if cancel.is_cancelled() || Instant::now() >= deadline {
                 return Err(error("MMS type verification cancelled or expired"));
             }
@@ -430,7 +443,7 @@ impl NamedTypes {
         {
             if !self.definitions.contains(name) && !pending.contains(name) {
                 self.budget
-                    .external_descriptors::<(mms::ObjectName<'static>, usize)>(4)
+                    .external_descriptors::<(ObjectName<'static>, usize)>(4)
                     .map_err(error)?;
                 pending.insert(name.retain(&mut self.budget).map_err(error)?);
             }
@@ -440,25 +453,23 @@ impl NamedTypes {
                 continue;
             }
             let request_name = match &name {
-                mms::ObjectName::Vmd(item) => mms::ObjectName::Vmd(Cow::Borrowed(item)),
-                mms::ObjectName::Domain { domain, item } => mms::ObjectName::Domain {
+                ObjectName::Vmd(item) => ObjectName::Vmd(Cow::Borrowed(item)),
+                ObjectName::Domain { domain, item } => ObjectName::Domain {
                     domain: Cow::Borrowed(domain),
                     item: Cow::Borrowed(item),
                 },
-                mms::ObjectName::Association(item) => {
-                    mms::ObjectName::Association(Cow::Borrowed(item))
-                }
+                ObjectName::Association(item) => ObjectName::Association(Cow::Borrowed(item)),
             };
             let bytes = verify_exchange(
                 link,
-                &mms::Request::GetNamedTypeAttributes(request_name),
+                &Request::GetNamedTypeAttributes(request_name),
                 deadline,
                 cancel,
                 limits,
             )
             .await?;
-            let mms::Pdu::Response {
-                service: mms::Response::GetNamedTypeAttributes { specification, .. },
+            let Pdu::Response {
+                service: Response::GetNamedTypeAttributes { specification, .. },
                 ..
             } = mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)?
             else {
@@ -477,7 +488,7 @@ impl NamedTypes {
                     && !pending.contains(dependency)
                 {
                     self.budget
-                        .external_descriptors::<(mms::ObjectName<'static>, usize)>(4)
+                        .external_descriptors::<(ObjectName<'static>, usize)>(4)
                         .map_err(error)?;
                     pending.insert(dependency.retain(&mut self.budget).map_err(error)?);
                 }
@@ -500,8 +511,8 @@ mod named_type_tests;
 
 async fn discover(
     link: &mut Link,
-    class: mms::ObjectClass,
-    scope: mms::ObjectScope<'_>,
+    class: ObjectClass,
+    scope: ObjectScope<'_>,
     needed: &HashSet<&str>,
     handle: &MmsHandle,
     deadline: Instant,
@@ -513,7 +524,7 @@ async fn discover(
     let mut cursors = HashSet::new();
     let mut count = 0usize;
     for _ in 0..limits.max_discovery_pages {
-        let request = mms::Request::GetNameList {
+        let request = Request::GetNameList {
             class,
             scope: scope.clone(),
             continue_after: cursor.as_deref().map(Cow::Borrowed),
@@ -521,22 +532,22 @@ async fn discover(
         let bytes = verify_exchange(link, &request, deadline, cancel, limits).await?;
         let (names, more_follows) =
             match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-                mms::Pdu::Response {
+                Pdu::Response {
                     service:
-                        mms::Response::GetNameList {
+                        Response::GetNameList {
                             names,
                             more_follows,
                         },
                     ..
                 } => (names, more_follows),
-                mms::Pdu::ConfirmedError { error: cause, .. } => {
+                Pdu::ConfirmedError { error: cause, .. } => {
                     tracing::warn!(
                         ?cause,
                         "MMS directory denied; exact variable attributes still required"
                     );
                     return Ok(());
                 }
-                mms::Pdu::Reject(cause) => {
+                Pdu::Reject(cause) => {
                     tracing::warn!(
                         ?cause,
                         "MMS directory rejected; exact variable attributes still required"
@@ -594,8 +605,8 @@ pub(crate) async fn verify(
     if link.has_directory && !domains.is_empty() {
         discover(
             link,
-            mms::ObjectClass::Domain,
-            mms::ObjectScope::Vmd,
+            ObjectClass::Domain,
+            ObjectScope::Vmd,
             &domains,
             handle,
             deadline,
@@ -618,8 +629,8 @@ pub(crate) async fn verify(
             .collect();
         discover(
             link,
-            mms::ObjectClass::NamedVariable,
-            mms::ObjectScope::Domain(Cow::Borrowed(domain)),
+            ObjectClass::NamedVariable,
+            ObjectScope::Domain(Cow::Borrowed(domain)),
             &needed,
             handle,
             deadline,
@@ -633,7 +644,7 @@ pub(crate) async fn verify(
     for root in &catalog.roots {
         let bytes = verify_exchange(
             link,
-            &mms::Request::GetVariableAccessAttributes(object(root)),
+            &Request::GetVariableAccessAttributes(object(root)),
             deadline,
             cancel,
             &handle.channel.config.limits,
@@ -641,17 +652,17 @@ pub(crate) async fn verify(
         .await?;
         let specification =
             match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-                mms::Pdu::Response {
-                    service: mms::Response::GetVariableAccessAttributes { specification, .. },
+                Pdu::Response {
+                    service: Response::GetVariableAccessAttributes { specification, .. },
                     ..
                 } => specification,
-                mms::Pdu::ConfirmedError { error: cause, .. } => {
+                Pdu::ConfirmedError { error: cause, .. } => {
                     return Err(config_error(format!(
                         "GetVariableAccessAttributes rejected {}/{}: {cause:?}",
                         root.domain, root.item
                     )))
                 }
-                mms::Pdu::Reject(cause) => {
+                Pdu::Reject(cause) => {
                     return Err(config_error(format!(
                         "GetVariableAccessAttributes rejected {}/{}: {cause:?}",
                         root.domain, root.item
@@ -694,7 +705,7 @@ pub(crate) async fn verify(
     for (id, point) in &catalog.parameters {
         let bytes = verify_exchange(
             link,
-            &mms::Request::GetVariableAccessAttributes(object(&point.root)),
+            &Request::GetVariableAccessAttributes(object(&point.root)),
             deadline,
             cancel,
             &handle.channel.config.limits,
@@ -702,8 +713,8 @@ pub(crate) async fn verify(
         .await?;
         let specification =
             match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-                mms::Pdu::Response {
-                    service: mms::Response::GetVariableAccessAttributes { specification, .. },
+                Pdu::Response {
+                    service: Response::GetVariableAccessAttributes { specification, .. },
                     ..
                 } => specification,
                 other => {
@@ -814,10 +825,10 @@ async fn read_control_attribute(
     }
     let bytes = verify_exchange(
         link,
-        &mms::Request::Read {
+        &Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed(point.object.domain()),
                     item: Cow::Borrowed(&item),
                 }]
@@ -833,8 +844,8 @@ async fn read_control_attribute(
     .await?;
     let pdu = mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)?;
     match pdu {
-        mms::Pdu::Response {
-            service: mms::Response::Read { results, .. },
+        Pdu::Response {
+            service: Response::Read { results, .. },
             ..
         } => match results.as_slice() {
             [AccessResult::Success(Data::Integer(value))] => Ok(Some(*value)),
@@ -937,7 +948,7 @@ async fn verify_control_source(
     }
     let bytes = verify_exchange(
         link,
-        &mms::Request::GetVariableAccessAttributes(mms::ObjectName::Domain {
+        &Request::GetVariableAccessAttributes(ObjectName::Domain {
             domain: Cow::Borrowed(point.object.domain()),
             item: Cow::Borrowed(point.object.item()),
         }),
@@ -948,8 +959,8 @@ async fn verify_control_source(
     .await?;
     let specification =
         match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-            mms::Pdu::Response {
-                service: mms::Response::GetVariableAccessAttributes { specification, .. },
+            Pdu::Response {
+                service: Response::GetVariableAccessAttributes { specification, .. },
                 ..
             } => specification,
             other => {
@@ -976,7 +987,7 @@ async fn verify_control_source(
             },
         )
         .await?;
-    let origin_identifier = crate::config::selector(&point.config.origin_identifier_hex, 64)?;
+    let origin_identifier = config::selector(&point.config.origin_identifier_hex, 64)?;
     if !layout
         .operate()
         .accepts_origin_identifier(origin_identifier.len())
@@ -987,7 +998,7 @@ async fn verify_control_source(
     }
     *charged = charged
         .checked_add(
-            std::mem::size_of::<ControlLayout>()
+            mem::size_of::<ControlLayout>()
                 + point.object.domain().len()
                 + point.object.item().len(),
         )
@@ -1028,7 +1039,7 @@ impl ReportTypes<'_> {
         }
         let bytes = verify_exchange(
             link,
-            &mms::Request::GetVariableAccessAttributes(report_object(reference)),
+            &Request::GetVariableAccessAttributes(report_object(reference)),
             deadline,
             cancel,
             limits,
@@ -1036,8 +1047,8 @@ impl ReportTypes<'_> {
         .await?;
         let specification =
             match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-                mms::Pdu::Response {
-                    service: mms::Response::GetVariableAccessAttributes { specification, .. },
+                Pdu::Response {
+                    service: Response::GetVariableAccessAttributes { specification, .. },
                     ..
                 } => specification,
                 other => {
@@ -1071,7 +1082,7 @@ impl ReportTypes<'_> {
             .domain
             .len()
             .checked_add(reference.item.len())
-            .and_then(|bytes| bytes.checked_add(128 + 2 * std::mem::size_of::<usize>()))
+            .and_then(|bytes| bytes.checked_add(128 + 2 * mem::size_of::<usize>()))
             .ok_or_else(|| config_error("report type cache byte charge overflow"))?;
         *self.charged = self
             .charged
@@ -1090,7 +1101,7 @@ impl ReportTypes<'_> {
 async fn verify_report_source(
     link: &mut Link,
     handle: &MmsHandle,
-    engineering: &crate::handle::ReportEngineering,
+    engineering: &ReportEngineering,
     shapes: &[Shape],
     member_types: &mut ReportTypes<'_>,
     deadline: Instant,
@@ -1100,15 +1111,15 @@ async fn verify_report_source(
     let limits = &handle.channel.config.limits;
     let bytes = verify_exchange(
         link,
-        &mms::Request::GetNamedVariableListAttributes(report_object(&source.data_set)),
+        &Request::GetNamedVariableListAttributes(report_object(&source.data_set)),
         deadline,
         cancel,
         limits,
     )
     .await?;
     let variables = match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-        mms::Pdu::Response {
-            service: mms::Response::GetNamedVariableListAttributes { variables, .. },
+        Pdu::Response {
+            service: Response::GetNamedVariableListAttributes { variables, .. },
             ..
         } => variables,
         other => {
@@ -1135,15 +1146,15 @@ async fn verify_report_source(
 
     let bytes = verify_exchange(
         link,
-        &mms::Request::GetVariableAccessAttributes(report_object(&source.rcb)),
+        &Request::GetVariableAccessAttributes(report_object(&source.rcb)),
         deadline,
         cancel,
         limits,
     )
     .await?;
     let layout = match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-        mms::Pdu::Response {
-            service: mms::Response::GetVariableAccessAttributes { specification, .. },
+        Pdu::Response {
+            service: Response::GetVariableAccessAttributes { specification, .. },
             ..
         } => member_types
             .named
@@ -1154,7 +1165,7 @@ async fn verify_report_source(
                 cancel,
                 limits,
                 |specification| {
-                    rcb::Layout::from_type(source.kind.into(), specification)
+                    Layout::from_type(source.kind.into(), specification)
                         .map_err(|cause| config_error(cause.to_string()))
                 },
             )
@@ -1174,9 +1185,9 @@ async fn verify_report_source(
     };
     let bytes = verify_exchange(
         link,
-        &mms::Request::Read {
+        &Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
+            access: VariableAccess::Explicit(
                 vec![report_object(&source.rcb)]
                     .into_iter()
                     .map(Into::into)
@@ -1190,8 +1201,8 @@ async fn verify_report_source(
     .await?;
     let activation =
         match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-            mms::Pdu::Response {
-                service: mms::Response::Read { results, .. },
+            Pdu::Response {
+                service: Response::Read { results, .. },
                 ..
             } if results.len() == 1 => {
                 let AccessResult::Success(value) = &results[0] else {
@@ -1207,7 +1218,7 @@ async fn verify_report_source(
                     ))
                 })?;
                 if let Some(time_of_entry) = state.time_of_entry {
-                    crate::mapping::report_time_of_entry(time_of_entry)?;
+                    report_time_of_entry(time_of_entry)?;
                 }
                 Activation::new(
                     Arc::clone(&engineering.binding),
@@ -1231,7 +1242,7 @@ async fn verify_report_source(
     let descriptor_bytes = source
         .members
         .len()
-        .checked_mul(std::mem::size_of::<MemberType>())
+        .checked_mul(mem::size_of::<MemberType>())
         .ok_or_else(|| config_error("report member type descriptors overflow"))?;
     *member_types.charged = member_types
         .charged
@@ -1257,13 +1268,7 @@ async fn verify_report_source(
         let point = &handle.catalog.points[binding.point_index];
         let root = &shapes[handle.catalog.point_roots[binding.point_index]];
         let (_, expected_value) = root
-            .path(
-                point
-                    .config
-                    .value_path
-                    .iter()
-                    .map(ng_proto_iec61850::mms::model::Step::from),
-            )
+            .path(point.config.value_path.iter().map(Step::from))
             .map_err(|cause| config_error(cause.to_string()))?;
         verify_report_field(
             &binding.value,
@@ -1274,13 +1279,13 @@ async fn verify_report_source(
         )?;
         if let (Some(field), Some(path)) = (&binding.quality, &point.config.quality_path) {
             let (_, expected_quality) = root
-                .path(path.iter().map(ng_proto_iec61850::mms::model::Step::from))
+                .path(path.iter().map(Step::from))
                 .map_err(|cause| config_error(cause.to_string()))?;
             verify_report_field(field, expected_quality, &member_shapes, point.id, "quality")?;
         }
         if let (Some(field), Some(path)) = (&binding.time, &point.config.time_path) {
             let (_, expected_time) = root
-                .path(path.iter().map(ng_proto_iec61850::mms::model::Step::from))
+                .path(path.iter().map(Step::from))
                 .map_err(|cause| config_error(cause.to_string()))?;
             verify_report_field(
                 field,
@@ -1361,9 +1366,9 @@ impl PollPreparation {
         let count = job.indices.len();
         let descriptor_bytes = count
             .checked_mul(
-                std::mem::size_of::<(usize, usize)>()
-                    + std::mem::size_of::<(usize, Vec<usize>)>()
-                    + std::mem::size_of::<usize>(),
+                mem::size_of::<(usize, usize)>()
+                    + mem::size_of::<(usize, Vec<usize>)>()
+                    + mem::size_of::<usize>(),
             )
             .ok_or_else(|| error("poll descriptor layout overflow"))?;
         let mut result_bytes = reserve_bytes(
@@ -1395,7 +1400,7 @@ impl PollPreparation {
         }
         drop(points);
         let temporary_bytes = count
-            .checked_mul(std::mem::size_of::<(usize, usize)>())
+            .checked_mul(mem::size_of::<(usize, usize)>())
             .ok_or_else(|| error("temporary poll route layout overflow"))?;
         drop(
             result_bytes
@@ -1437,7 +1442,7 @@ impl PollWork {
         verified: &Verified,
         link: &Link,
         max_variables: usize,
-    ) -> DriverResult<(mms::Request<'a>, usize)> {
+    ) -> DriverResult<(Request<'a>, usize)> {
         let mut end = self.cursor;
         let mut request_bytes = 64usize;
         let mut response_bytes = 64usize;
@@ -1468,9 +1473,9 @@ impl PollWork {
             return Err(error("Poll has no sendable Read roots"));
         }
         Ok((
-            mms::Request::Read {
+            Request::Read {
                 specification_with_result: false,
-                access: mms::VariableAccess::Explicit(
+                access: VariableAccess::Explicit(
                     self.roots[self.cursor..end]
                         .iter()
                         .map(|(root, _)| object(&catalog.roots[*root]).into())
@@ -1483,7 +1488,7 @@ impl PollWork {
 
     fn accept_response(
         &mut self,
-        pdu: mms::Pdu<'_>,
+        pdu: Pdu<'_>,
         received: DateTime<Utc>,
         verified: &Verified,
         catalog: &MmsCatalog,
@@ -1497,7 +1502,7 @@ impl PollWork {
         let output = &mut self.job.output;
         let result_bytes = &mut self.result_bytes;
         let mut project = |index: usize,
-                           data: Option<&ng_proto_iec61850::mms::data::Data<'_>>|
+                           data: Option<&Data<'_>>|
          -> Result<(), PollResponseError> {
             let point = &catalog.points[index];
             let mapping = &verified.mappings[index];
@@ -1512,11 +1517,11 @@ impl PollWork {
                         Ok(sample) => sample,
                         Err(cause) => {
                             tracing::warn!(point_id=point.id,%cause,"MMS scalar mapping rejected; preserving previous value");
-                            crate::mapping::stale(point, generation, Arc::clone(&expected.point_key))
+                            stale(point, generation, Arc::clone(&expected.point_key))
                         }
                     }
                 } else {
-                    crate::mapping::stale(point, generation, Arc::clone(&expected.point_key))
+                    stale(point, generation, Arc::clone(&expected.point_key))
                 };
                 Ok(Some(sample))
             }).map_err(PollResponseError::Local)?;
@@ -1535,8 +1540,8 @@ impl PollWork {
         };
 
         match pdu {
-            mms::Pdu::Response {
-                service: mms::Response::Read { results, .. },
+            Pdu::Response {
+                service: Response::Read { results, .. },
                 ..
             } => {
                 if results.len() != chunk.len() {
@@ -1570,7 +1575,7 @@ impl PollWork {
                 }
                 Ok(())
             }
-            mms::Pdu::ConfirmedError { error: cause, .. } => {
+            Pdu::ConfirmedError { error: cause, .. } => {
                 tracing::warn!(?cause, "MMS Read service rejected");
                 for (_, indices) in chunk {
                     for index in indices {
@@ -1579,7 +1584,7 @@ impl PollWork {
                 }
                 Ok(())
             }
-            mms::Pdu::Reject(cause) => Err(PollResponseError::Local(error(format!(
+            Pdu::Reject(cause) => Err(PollResponseError::Local(error(format!(
                 "MMS Read rejected: {cause:?}"
             )))),
             other => Err(PollResponseError::Protocol(error(format!(
@@ -1629,8 +1634,8 @@ pub(crate) async fn watch_work(host: Cancellation, done: CancellationToken) {
 
 async fn wait_for_deadline(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-        None => std::future::pending().await,
+        Some(deadline) => time::sleep_until(deadline.into()).await,
+        None => future::pending().await,
     }
 }
 
@@ -1653,7 +1658,7 @@ fn next_ready_work(works: &[PollWork], last_dispatched: u64) -> Option<usize> {
 fn resolve_response(
     works: &mut Vec<PollWork>,
     ticket: Ticket,
-    pdu: mms::Pdu<'_>,
+    pdu: Pdu<'_>,
     received: DateTime<Utc>,
     verified: &Verified,
     handle: &MmsHandle,
@@ -1699,7 +1704,7 @@ enum OwnerEvent {
     Timer,
     Job(Option<Job>),
     Control(Option<ControlJob>),
-    Query(Option<query_owner::Job>),
+    Query(Option<QueryOwnerJob>),
     Grant(DriverResult<()>),
     CoProgress(usize, DriverResult<()>),
     Receive(DriverResult<(Bytes, DecodeBudget)>),
@@ -1713,7 +1718,7 @@ pub(crate) enum ParameterPrepareError {
 
 pub(crate) struct ParameterWork {
     pub(crate) job: ControlJob,
-    point: Arc<crate::model::ParameterPoint>,
+    point: Arc<ParameterPoint>,
     pub(crate) grant: Option<Pin<Box<dyn Future<Output = DriverResult<()>> + Send>>>,
     pub(crate) ticket: Option<Ticket>,
     pub(crate) sent: bool,
@@ -1724,9 +1729,9 @@ impl ParameterWork {
     pub(crate) fn validate_job(
         job: &ControlJob,
         shapes: &BTreeMap<i32, Shape>,
-    ) -> DriverResult<Arc<crate::model::ParameterPoint>> {
+    ) -> DriverResult<Arc<ParameterPoint>> {
         let point = Arc::clone(&job.point)
-            .downcast_arc::<crate::model::ParameterPoint>()
+            .downcast_arc::<ParameterPoint>()
             .map_err(|_| config_error("IEC parameter job has another point purpose"))?;
         if job.value.data_type() != point.data_type {
             return Err(config_error(
@@ -1740,7 +1745,7 @@ impl ParameterWork {
         Ok(point)
     }
 
-    pub(crate) fn new(job: ControlJob, point: Arc<crate::model::ParameterPoint>) -> Self {
+    pub(crate) fn new(job: ControlJob, point: Arc<ParameterPoint>) -> Self {
         let context = job.context.clone();
         let grant =
             Box::pin(async move { context.before_send(ControlSendPhase::ParameterWrite).await });
@@ -1792,8 +1797,8 @@ impl ParameterWork {
             .map_err(ParameterPrepareError::Local)?;
         let pending = link
             .prepare_request(
-                &mms::Request::Write {
-                    access: mms::VariableAccess::Explicit(
+                &Request::Write {
+                    access: VariableAccess::Explicit(
                         vec![object(&self.point.root)]
                             .into_iter()
                             .map(Into::into)
@@ -1840,7 +1845,7 @@ impl ParameterWork {
         }
     }
 
-    pub(crate) fn response(self, pdu: mms::Pdu<'_>) -> DriverResult<()> {
+    pub(crate) fn response(self, pdu: Pdu<'_>) -> DriverResult<()> {
         if !self.sent {
             self.fail(error(
                 "IEC parameter response precedes its network submission",
@@ -1850,11 +1855,11 @@ impl ParameterWork {
             ));
         }
         let outcome = match pdu {
-            mms::Pdu::Response {
-                service: mms::Response::Write { results },
+            Pdu::Response {
+                service: Response::Write { results },
                 ..
             } => match results.as_slice() {
-                [mms::WriteResult::Success] => ControlOutcome::ServiceAccepted {
+                [WriteResult::Success] => ControlOutcome::ServiceAccepted {
                     response: Some(json!({
                         "protocol":"iec61850.mms",
                         "service":"Write",
@@ -1862,7 +1867,7 @@ impl ParameterWork {
                         "item":self.point.root.item,
                     })),
                 },
-                [mms::WriteResult::Failure(cause)] => ControlOutcome::ProtocolRejected {
+                [WriteResult::Failure(cause)] => ControlOutcome::ProtocolRejected {
                     evidence: json!({
                         "protocol":"iec61850.mms",
                         "service":"Write",
@@ -1880,10 +1885,10 @@ impl ParameterWork {
                     ));
                 }
             },
-            mms::Pdu::ConfirmedError { error: cause, .. } => ControlOutcome::ProtocolRejected {
+            Pdu::ConfirmedError { error: cause, .. } => ControlOutcome::ProtocolRejected {
                 evidence: json!({"protocol":"iec61850.mms","service":"Write","confirmedError":format!("{cause:?}")}),
             },
-            mms::Pdu::Reject(cause) => ControlOutcome::ProtocolRejected {
+            Pdu::Reject(cause) => ControlOutcome::ProtocolRejected {
                 evidence: json!({"protocol":"iec61850.mms","service":"Write","reject":format!("{cause:?}")}),
             },
             _ => {
@@ -1900,7 +1905,7 @@ impl ParameterWork {
 pub(crate) struct ReportOwnerEpoch<'a> {
     pub generation: IngressGeneration,
     pub cancel: &'a CancellationToken,
-    pub queries: &'a mut mpsc::Receiver<query_owner::Job>,
+    pub queries: &'a mut MpscReceiver<QueryOwnerJob>,
 }
 
 pub(crate) async fn run_reporting(
@@ -1908,9 +1913,9 @@ pub(crate) async fn run_reporting(
     writer: &mut Writer,
     verified: &mut Verified,
     handle: &MmsHandle,
-    controls: &mut mpsc::Receiver<ControlJob>,
+    controls: &mut MpscReceiver<ControlJob>,
     epoch: ReportOwnerEpoch<'_>,
-    readiness: &mut Option<oneshot::Sender<DriverResult<()>>>,
+    readiness: &mut Option<Sender<DriverResult<()>>>,
 ) -> DriverResult<()> {
     let generation = epoch.generation;
     let cancel = epoch.cancel;
@@ -1930,7 +1935,7 @@ pub(crate) async fn run_reporting(
         .map_err(|cause| error(format!("report source owner allocation failed: {cause}")))?;
     for source_index in 0..verified.reports.len() {
         let evidence = {
-            let mut gi = gi_owner::GiOwner {
+            let mut gi = GiOwner {
                 link,
                 writer,
                 setups: &verified.reports,
@@ -1971,7 +1976,7 @@ pub(crate) async fn run_reporting(
             .send(Ok(()))
             .map_err(|_| error("report startup readiness receiver disappeared"))?;
     }
-    let context = report_stream::Context {
+    let context = Context {
         setups: &verified.reports,
         catalog: &handle.catalog,
         ingress: handle.ingress.as_ref(),
@@ -1979,7 +1984,7 @@ pub(crate) async fn run_reporting(
         limits: &handle.channel.config.limits,
         codec_limits: link.codec_limits(),
     };
-    let policy = report_stream::Policy {
+    let policy = Policy {
         channel: &handle.channel,
         parameters: &verified.parameters,
         controls: &verified.controls,
@@ -1990,7 +1995,7 @@ pub(crate) async fn run_reporting(
         &mut active,
         &context,
         &policy,
-        report_stream::Incoming {
+        Incoming {
             controls,
             queries: epoch.queries,
         },
@@ -1999,7 +2004,7 @@ pub(crate) async fn run_reporting(
     .await
 }
 
-fn close_controls(controls: &mut mpsc::Receiver<ControlJob>) {
+fn close_controls(controls: &mut MpscReceiver<ControlJob>) {
     controls.close();
     while let Ok(job) = controls.try_recv() {
         if job
@@ -2013,9 +2018,9 @@ fn close_controls(controls: &mut mpsc::Receiver<ControlJob>) {
 }
 
 struct OwnerRequests {
-    polls: mpsc::Receiver<Job>,
-    controls: mpsc::Receiver<ControlJob>,
-    queries: mpsc::Receiver<query_owner::Job>,
+    polls: MpscReceiver<Job>,
+    controls: MpscReceiver<ControlJob>,
+    queries: MpscReceiver<QueryOwnerJob>,
 }
 
 async fn run_owner(
@@ -2024,7 +2029,7 @@ async fn run_owner(
     requests: OwnerRequests,
     handle: &MmsHandle,
     live: &Live,
-    mut readiness: Option<oneshot::Sender<DriverResult<()>>>,
+    mut readiness: Option<Sender<DriverResult<()>>>,
 ) -> OwnerExit {
     let OwnerRequests {
         polls: mut jobs,
@@ -2093,7 +2098,7 @@ async fn run_owner(
     let mut works = Vec::<PollWork>::new();
     let mut parameter = None::<ParameterWork>;
     let mut co = Vec::<CoWork>::new();
-    let mut query = query_owner::Owner::new();
+    let mut query = Owner::new();
     let mut watchers = FuturesUnordered::new();
     let mut next_id = 0u64;
     let mut next_control_number = 1u8;
@@ -2441,7 +2446,7 @@ async fn run_owner(
             _ = async {
                 match control_cancel {
                     Some(cancel) => cancel.cancelled().await,
-                    None => std::future::pending().await,
+                    None => future::pending().await,
                 }
             } => OwnerEvent::Wake,
             Some(_) = watchers.next(), if !watchers.is_empty() => OwnerEvent::Wake,
@@ -2454,7 +2459,7 @@ async fn run_owner(
                     grant = async {
                         match parameter.as_mut().and_then(|work| work.grant.as_mut()) {
                             Some(grant) => grant.await,
-                            None => std::future::pending().await,
+                            None => future::pending().await,
                         }
                     } => OwnerEvent::Grant(grant),
                     progress = next_co_progress(&mut co) => OwnerEvent::CoProgress(progress.0, progress.1),
@@ -2462,7 +2467,7 @@ async fn run_owner(
                     progress = async {
                         match sending.as_mut() {
                             Some(pending) => writer.advance(pending).await,
-                            None => std::future::pending::<DriverResult<WriteStep>>().await,
+                            None => future::pending::<DriverResult<WriteStep>>().await,
                         }
                     } => OwnerEvent::Write(progress),
                 }

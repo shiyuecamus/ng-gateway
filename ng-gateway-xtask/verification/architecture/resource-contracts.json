@@ -1,0 +1,76 @@
+{
+  "phase": "P01",
+  "schema_version": 2,
+  "sites": [
+    {
+      "file": "ng-gateway-core/src/northward/extension/mod.rs",
+      "span": {
+        "start": 3876,
+        "end": 3926
+      },
+      "callee": "sync::mpsc::bounded::channel",
+      "owner": "northward::extension::HostExtensionStoreHub",
+      "count_limit": "ExtensionStoreSettings.max_pending across accepted requests, bounded by MAX_PERMITS",
+      "byte_limit": "ExtensionStoreSettings.max_bytes, charging the serialized request limit and reserved result limit",
+      "reserve": "Admission::acquire before request construction and queue send",
+      "release": "Admission::drop after the last Message, started SQL operation or Reply owner retires",
+      "cancellation": "Both the extension mailbox and the shared SQLite writer enforce the original request deadline before execution; the actor retains every submitted future through its result and closes admission before draining",
+      "drain": "HostExtensionStoreHub::shutdown awaits the real actor and every submitted SQL result, even after the caller observed a timeout or dropped the waiter",
+      "source_sha256": {
+        "ng-gateway-core/src/northward/extension/mod.rs": "aa4a96cedd7ea3371a5fd28850a31a823a199439ca03445ed77ef3228c190f6d",
+        "ng-gateway-core/src/northward/extension/capacity.rs": "9f468e7e0ec093d1c3db4d8ff7f60e61d7dd2d1b0e68704b571840458021e234",
+        "ng-gateway-domain/src/settings.rs": "9561b8fd13df44c0bafaf09aeab766e7bb8620357282783270ffa579a14caf7d",
+        "ng-gateway-core/tests/unit/northward/extension/mod.rs": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759",
+        "Cargo.lock": "91fc41962db01b0d39cf50953f4612b095572f28861843d6be1545ecb9bd0687",
+        "ng-gateway-xtask/verification/system/system-baseline-cases.json": "df22e798acd3cc873d52a6d89afe044ca091e39fed2f64fd8052372939a69d71",
+        "ng-gateway-repository/src/app_ext.rs": "bc84142681d1a92e8c561d1f604d59609191805544b872923efef795643dbaa9",
+        "ng-gateway-repository/src/writer/mod.rs": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e",
+        "ng-gateway-repository/src/writer/queue.rs": "a8ca9b4bcda64a664987d7ea4d2774b22cb9ab315f39f680e8f456b61e4abb58",
+        "ng-gateway-repository/tests/unit/writer.rs": "6bc0ab8340e35db4cd90681f1bbdfd857a009e8440de7ab7231c099ac5f90fb6",
+        "ng-gateway-xtask/verification/system/system-current-cases.json": "3d0539216c6b6e0c75c1ff8e2b6eae0e41ffedca6c617d5d40ab0ba1f3f0f9e6"
+      },
+      "behavior_cases": [
+        "queued-and-started-sql-retirement",
+        "extension-writer-original-deadline"
+      ]
+    },
+    {
+      "file": "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+      "span": {
+        "start": 3661,
+        "end": 3684
+      },
+      "callee": "southward::snapshot_gc::queue::Mailbox::open",
+      "owner": "southward::snapshot_gc::SnapshotGcRuntime and its private Mailbox",
+      "count_limit": "16 SPSC mailboxes with 1024 i32 slots each; one scheduler and at most one synchronous prune in flight per worker",
+      "byte_limit": "65536 bytes of fixed aggregate ID slots plus actual Shared<Mailbox> control layouts and the exact charged 16-Sender Buffer; original TaskSet registry and concrete admitted task frames separately owned",
+      "reserve": "Mailbox::open admits physical Shared storage in the original host ByteBudget before constructing either endpoint; the fixed producer table and real task futures reserve against the same original domain",
+      "release": "The last real sender/receiver alias frees its original physical shared object before releasing credit; the producer table and retained task handles retire with their actual owners",
+      "cancellation": "Startup refusal cancels already-registered tasks; biased original cancellation may discard untouched IDs but cannot interrupt an already-started synchronous prune; one Notify permit wakes the sole receiver",
+      "drain": "Southward shutdown closes before waiting; SnapshotGcRuntime joins the real 17 registered tasks against its first original deadline, retaining handles on timeout or abandoned wait",
+      "behavior_cases": [
+        "snapshot-fifo-full-reuse",
+        "snapshot-fifo-original-budget",
+        "snapshot-fifo-cancelled-wait",
+        "snapshot-fifo-start-rollback",
+        "snapshot-fifo-active-prune",
+        "snapshot-fifo-original-deadline"
+      ],
+      "source_sha256": {
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs": "4ce26a0acdf963bf0b2354bcfa7697f59fc9da8a7ae301f7b19b5fed071f888e",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs": "cef76e5cd2fe921d9710bc8578db60e9c91df10e081b780ef15f12b9bfcacdf4",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs": "d11a3466fadd62c37f6cfadfb22896e0bf9c46c7e1601fce3da2828be4448755",
+        "ng-gateway-core/src/lib.rs": "d6c004a1f2cc2cfafd50a18448b9cbe00d98b926464d7eb88649342d1506fb3a",
+        "ng-gateway-core/src/southward/mod.rs": "1ea16155f0848a13b7c08ea4b2f264d301bf284aa8dc1559f8a7062f09f2d973",
+        "ng-gateway-core/src/southward/manager.rs": "cdad5c37b2800ac868f1f7d93258020f07330468f95bd2e2135446e5fdf4fc1b",
+        "ng-gateway-core/src/southward/lifecycle.rs": "f90c821e189d6c5dbe068380b7583e7e593a3c884942f6af1d7c48ce5b8bc845",
+        "ng-gateway-runtime/src/allocation/mod.rs": "7ce6f9f672cdeb670eb0756abe8e9504350c357e1b3c18fbd74de8f7726193a2",
+        "ng-gateway-runtime/src/admission/task.rs": "f11c791acf402c84ec78750c23de3f4aae94c1cde192e899e0fdf04edb60621f",
+        "ng-gateway-runtime/src/admission/future.rs": "418c7dbe1a0c1043a0206c01f91411145d1b58fba17d8065097302be6ef1c0b1",
+        "Cargo.lock": "91fc41962db01b0d39cf50953f4612b095572f28861843d6be1545ecb9bd0687",
+        "ng-gateway-core/Cargo.toml": "fd87b65ef366ce94a3df2398fbdd5d0401c240fdc38efd84714e2976038a4e88",
+        "ng-gateway-xtask/verification/system/system-current-cases.json": "3d0539216c6b6e0c75c1ff8e2b6eae0e41ffedca6c617d5d40ab0ba1f3f0f9e6"
+      }
+    }
+  ]
+}

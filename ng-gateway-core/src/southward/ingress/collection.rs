@@ -1,32 +1,29 @@
 //! Host ownership of polling attempts and cancellation-safe freshness disposition.
 
 use super::{
-    collection_fences::ConfiguredPointIds, map_rejection, preparation::PollingResult, BatchInput,
-    ChannelSampleIngress, PreparedBatches, SessionFence,
+    collection_fences::ConfiguredPointIds, preparation::PollingResult, BatchInput,
+    ChannelSampleIngress, PreparedBatches, PublicationAuthority, SessionFence,
 };
-#[cfg(feature = "phase01-observation")]
-use crate::dirty_observation::DirtyBatch;
-use crate::southward::{internal::snapshot_now_ms, SouthwardRuntime};
-#[cfg(feature = "phase01-observation")]
 use crate::{
     collector::preparation_observer::Probe,
-    performance_observer::{IngressCounts, IngressStart},
-    southward::snapshot_observation,
+    dirty_observation::DirtyBatch,
+    performance_observer::{self, IngressCounts, IngressStart},
+    southward::{snapshot_observation, SouthwardRuntime},
 };
 use chrono::Utc;
-use ng_gateway_models::sample::Freshness;
-#[cfg(feature = "phase01-observation")]
-use ng_gateway_models::value::NGValue;
-#[cfg(feature = "phase01-observation")]
-use ng_gateway_native::collection_observation;
-#[cfg(test)]
-use ng_gateway_sdk::collection::CollectionOutcome;
+use ng_gateway_models::{
+    sample::{Freshness, SampleUpdateKind},
+    value::NGValue,
+};
+use ng_gateway_native::{collection_observation, operation::NativeObject};
 use ng_gateway_sdk::{
     collection::{
         plan::{CollectionPlan, CollectionPointSpec},
-        CollectionContext, CollectionIdentity, CollectionReceipt, PointCollectionStatus,
+        CollectionContext, CollectionIdentity, CollectionOutcome, CollectionReceipt,
+        PointCollectionStatus,
     },
     error::DriverError,
+    ffi::abi,
     ingress::{IngressError, IngressGeneration},
     southward::{types::Status, CollectItem},
 };
@@ -47,7 +44,6 @@ impl CollectionAttempt {
     }
 
     /// Accept a result while its native output permits are still retained.
-    #[cfg(test)]
     pub(crate) fn finish(
         mut self,
         outcome: CollectionOutcome,
@@ -56,8 +52,7 @@ impl CollectionAttempt {
             &self.context,
             outcome.identity(),
             PollingResult::Rust(&outcome),
-            #[cfg(feature = "phase01-observation")]
-            IngressStart::now(),
+            IngressStart::observe(),
         );
         self.settle(result)
     }
@@ -65,10 +60,9 @@ impl CollectionAttempt {
     /// Accept the independent image's original result while it retains all native permits.
     pub(crate) fn finish_native(
         mut self,
-        outcome: &ng_gateway_native::operation::NativeObject,
+        outcome: &NativeObject,
     ) -> Result<CollectionReceipt, IngressError> {
-        #[cfg(feature = "phase01-observation")]
-        let ingress_started = IngressStart::now();
+        let ingress_started = IngressStart::observe();
         let result = (|| {
             let runtime = self.ingress.runtime()?;
             {
@@ -86,15 +80,11 @@ impl CollectionAttempt {
             let decoded = outcome
                 .receive_collection(&self.context, pending)
                 .map_err(|code| match code {
-                    ng_gateway_sdk::ffi::abi::NG_STATUS_RESOURCE_RETIRED => {
-                        IngressError::ObsoleteCollection
-                    }
-                    ng_gateway_sdk::ffi::abi::NG_STATUS_SAMPLE_CAPACITY => {
-                        IngressError::BudgetExceeded {
-                            scope: "native collection receiving",
-                            limit: pending.host().limit(),
-                        }
-                    }
+                    abi::NG_STATUS_RESOURCE_RETIRED => IngressError::ObsoleteCollection,
+                    abi::NG_STATUS_SAMPLE_CAPACITY => IngressError::BudgetExceeded {
+                        scope: "native collection receiving",
+                        limit: pending.host().limit(),
+                    },
                     _ => IngressError::InvalidSample {
                         point_id: 0,
                         reason: "invalid native collection result",
@@ -104,7 +94,6 @@ impl CollectionAttempt {
                 &self.context,
                 self.context.identity(),
                 PollingResult::Native(&decoded),
-                #[cfg(feature = "phase01-observation")]
                 ingress_started,
             )
         })();
@@ -152,7 +141,7 @@ impl ChannelSampleIngress {
     pub(crate) fn collection_plan(
         &self,
         items: &[CollectItem],
-        #[cfg(feature = "phase01-observation")] probe: Option<Probe>,
+        probe: Option<Probe>,
     ) -> Result<Arc<CollectionPlan>, IngressError> {
         let runtime = self.runtime()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
@@ -177,7 +166,6 @@ impl ChannelSampleIngress {
                 )?;
             }
         }
-        #[cfg(feature = "phase01-observation")]
         let plan = {
             let build = || CollectionPlan::from_items(items, runtime.pending_ingress.sdk().clone());
             match probe {
@@ -185,25 +173,22 @@ impl ChannelSampleIngress {
                 None => build(),
             }
         };
-        #[cfg(not(feature = "phase01-observation"))]
-        let plan = CollectionPlan::from_items(items, runtime.pending_ingress.sdk().clone());
         match plan {
             Ok(plan) => Ok(plan),
             Err(DriverError::ResourceExhausted { .. }) => {
-                // No queued owner exists. Invalidate older attempts while the same
-                // session lock excludes newer observations, then record failure.
-                for (_, points) in items {
-                    for point in points.iter() {
-                        session.collections.invalidate(point.id());
-                        self.stale_collection_point(
-                            &runtime,
-                            point.device_id(),
-                            point.id(),
-                            point.key(),
-                        )?;
-                    }
-                }
-                self.bus.notify();
+                self.publish_failed_coverage(
+                    &runtime,
+                    &mut session,
+                    items.iter().flat_map(|(_, points)| {
+                        points.iter().map(|point| CollectionPointSpec {
+                            device_id: point.device_id(),
+                            point_id: point.id(),
+                            point_key: point.key(),
+                            kind: point.r#type(),
+                        })
+                    }),
+                    None,
+                )?;
                 Err(IngressError::BudgetExceeded {
                     scope: "collection metadata",
                     limit: runtime.pending_ingress.host().limit(),
@@ -312,18 +297,12 @@ impl ChannelSampleIngress {
         let context = match admission {
             Ok(context) => context,
             Err(cause) => {
-                // No native owner was issued. Revoke older claims and preserve
-                // values while recording failure under the same session lock.
-                for point in expected.points() {
-                    session.collections.invalidate(point.point_id);
-                    self.stale_collection_point(
-                        &runtime,
-                        point.device_id,
-                        point.point_id,
-                        &point.point_key,
-                    )?;
-                }
-                self.bus.notify();
+                self.publish_failed_coverage(
+                    &runtime,
+                    &mut session,
+                    expected.points().iter().map(CollectionPointSpec::from),
+                    None,
+                )?;
                 return Err(cause);
             }
         };
@@ -364,7 +343,7 @@ impl ChannelSampleIngress {
         context: &CollectionContext,
         identity: CollectionIdentity,
         result: PollingResult<'_>,
-        #[cfg(feature = "phase01-observation")] ingress_started: IngressStart,
+        ingress_started: Option<IngressStart>,
     ) -> Result<CollectionReceipt, IngressError> {
         let runtime = self.runtime()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
@@ -373,20 +352,23 @@ impl ChannelSampleIngress {
             return Err(IngressError::CollectionExpired);
         }
         let coverage = result.coverage();
-        #[cfg(feature = "phase01-observation")]
-        let mut ingress_counts = IngressCounts {
-            point_key_copy_bytes: result.point_key_copy_bytes(),
-            ..IngressCounts::default()
-        };
+        let mut ingress = ingress_started.map(|start| {
+            (
+                start,
+                IngressCounts {
+                    point_key_copy_bytes: result.point_key_copy_bytes(),
+                    ..IngressCounts::default()
+                },
+            )
+        });
         if identity != context.identity()
             || coverage.len() != context.expected().len()
             || !coverage
                 .iter()
                 .zip(context.expected())
                 .all(|(actual, expected)| {
-                    #[cfg(feature = "phase01-observation")]
-                    {
-                        ingress_counts.checks += 1;
+                    if let Some((_, counts)) = &mut ingress {
+                        counts.checks += 1;
                     }
                     actual.point_id == expected.point_id
                 })
@@ -403,9 +385,8 @@ impl ChannelSampleIngress {
         let mut failed_points = 0;
         let mut observations = 0;
         for (coverage, point) in coverage.iter().zip(context.expected()) {
-            #[cfg(feature = "phase01-observation")]
-            {
-                ingress_counts.dispositions += 1;
+            if let Some((_, counts)) = &mut ingress {
+                counts.dispositions += 1;
             }
             match coverage.status {
                 PointCollectionStatus::Observed => observations += 1,
@@ -421,47 +402,46 @@ impl ChannelSampleIngress {
         if context.remaining().is_err() {
             return Err(IngressError::CollectionExpired);
         }
-        #[cfg(feature = "phase01-observation")]
-        let devices = batches.batches.len();
-        #[cfg(feature = "phase01-observation")]
-        let mut dirty = DirtyBatch::offered(self.channel_id, context.identity());
+        let devices = snapshot_observation::publication_devices(|| batches.batches.len());
+        let mut dirty = DirtyBatch::offered(self.channel_id, || context.identity());
         let _committed = self.commit_batches(
             &runtime,
             batches,
-            None,
-            #[cfg(feature = "phase01-observation")]
+            PublicationAuthority::Poll(context),
             dirty.as_mut(),
         )?;
-        #[cfg(feature = "phase01-observation")]
-        let ingress_published = ingress_started.published(ingress_counts);
+        let ingress_published = ingress.map(|(start, counts)| start.published(counts));
+        let (dirty, native_at) = {
+            let mut at = ingress_published.as_ref().map(|sample| sample.published);
+            let dirty = dirty.map(|capture| (capture, *at.get_or_insert_with(Instant::now)));
+            (dirty, collection_observation::publication_time(at))
+        };
         for point in context.expected() {
             session.collections.invalidate(point.point_id);
         }
         self.bus.notify();
-        #[cfg(feature = "phase01-observation")]
         {
-            snapshot_observation::published(context, devices, observations, |device, point| {
-                let snapshot = runtime.device_snapshots.get(&device)?;
-                let Some(NGValue::UInt16(value)) = snapshot.entry(point)?.sample.value.as_ref()
-                else {
-                    return None;
-                };
-                Some(*value)
-            });
+            if let Some(devices) = devices {
+                snapshot_observation::published(context, devices, observations, |device, point| {
+                    let snapshot = runtime.device_snapshots.get(&device)?;
+                    let Some(NGValue::UInt16(value)) = snapshot.entry(point)?.sample.value.as_ref()
+                    else {
+                        return None;
+                    };
+                    Some(*value)
+                });
+            }
             drop(session);
-            if let Some(dirty) = dirty {
+            if let Some((dirty, at)) = dirty {
                 dirty.committed(
                     observations,
                     failed_points,
                     _committed.receipt.changed_samples,
-                    ingress_published.published,
+                    at,
                 );
             }
-            collection_observation::published(
-                context.identity(),
-                ingress_published.published,
-                observations,
-                || {
+            if let Some(at) = native_at {
+                collection_observation::published(context.identity(), at, observations, || {
                     let Some(first) = context.expected().first() else {
                         return 0;
                     };
@@ -476,9 +456,11 @@ impl ChannelSampleIngress {
                         point.device_id == first.device_id
                             && matches!(sample, Some(NGValue::UInt16(value)) if Some(*value) == address)
                     }).count()
-                },
-            );
-            crate::performance_observer::record(ingress_published, observations, failed_points);
+                });
+            }
+            if let Some(published) = ingress_published {
+                performance_observer::record(published, observations, failed_points);
+            }
         }
         Ok(CollectionReceipt {
             accepted_samples: observations,
@@ -496,56 +478,76 @@ impl ChannelSampleIngress {
         {
             return Err(IngressError::ObsoleteGeneration);
         }
-        for point in context.expected() {
-            if session
-                .collections
-                .is_current(point.point_id, context.identity().attempt)
-            {
-                self.stale_collection_point(
-                    &runtime,
-                    point.device_id,
-                    point.point_id,
-                    &point.point_key,
-                )?;
-                session.collections.invalidate(point.point_id);
-            }
-        }
-        self.bus.notify();
-        Ok(())
+        self.publish_failed_coverage(
+            &runtime,
+            &mut session,
+            context.expected().iter().map(CollectionPointSpec::from),
+            Some(context.identity().attempt),
+        )
     }
 
-    fn stale_collection_point(
+    /// Borrow configured coverage even at exhausted capacity. Preflight the whole
+    /// still-owned set before publishing any revision under the same group guard.
+    fn publish_failed_coverage<'a>(
         &self,
         runtime: &SouthwardRuntime,
-        device_id: i32,
-        point_id: i32,
-        point_key: &str,
+        session: &mut SessionFence,
+        points: impl Iterator<Item = CollectionPointSpec<'a>> + Clone,
+        attempt: Option<u64>,
     ) -> Result<(), IngressError> {
-        let Some(mut snapshot) = runtime.device_snapshots.get_mut(&device_id) else {
-            return Ok(());
+        let publication = self.snapshot_group_gate.write();
+        let owns = |session: &SessionFence, id: i32| {
+            attempt.is_none_or(|attempt| session.collections.is_current(id, attempt))
         };
-        let snapshot = snapshot.value_mut();
-        let Some(current) = snapshot.entry(point_id) else {
-            return Ok(());
-        };
-        if current.sample.point_key.as_ref() != point_key {
-            return Ok(());
-        }
-        let stale = current.sample.with_freshness(Freshness::Stale, Utc::now());
-        for entries in [
-            &mut snapshot.telemetry,
-            &mut snapshot.client_attributes,
-            &mut snapshot.shared_attributes,
-            &mut snapshot.server_attributes,
-        ] {
-            if let Some(entry) = entries.get_mut(&point_id) {
-                entry
-                    .apply(&stale, snapshot_now_ms())
-                    .map_err(map_rejection)?;
+        let exhausted = points.clone().any(|point| {
+            owns(session, point.point_id)
+                && runtime
+                    .device_snapshots
+                    .get(&point.device_id)
+                    .is_some_and(|snapshot| {
+                        snapshot.entry(point.point_id).is_some_and(|entry| {
+                            entry.sample.point_key.as_ref() == point.point_key
+                                && entry.sample.freshness != Freshness::Stale
+                                && entry.revision == u64::MAX
+                        })
+                    })
+        });
+        let now = Utc::now();
+        let mut changed = false;
+        for point in points {
+            if !owns(session, point.point_id) {
+                continue;
+            }
+            // Exhausted revisions still revoke authority to accept a late result.
+            session.collections.invalidate(point.point_id);
+            if exhausted {
+                continue;
+            }
+            let Some(mut snapshot) = runtime.device_snapshots.get_mut(&point.device_id) else {
+                continue;
+            };
+            let Some(entry) = snapshot.entry_mut(point.point_id) else {
+                continue;
+            };
+            if entry.sample.point_key.as_ref() == point.point_key
+                && entry.sample.freshness != Freshness::Stale
+            {
+                entry.revision += 1;
+                entry.sample.freshness = Freshness::Stale;
+                entry.sample.update_kind = SampleUpdateKind::Freshness;
+                entry.sample.state_changed_at = now;
+                snapshot.last_update = now;
+                snapshot.wake_pending = true;
+                changed = true;
             }
         }
-        snapshot.last_update = Utc::now();
-        snapshot.wake_pending = true;
+        drop(publication);
+        if exhausted {
+            return Err(IngressError::RevisionExhausted);
+        }
+        if changed {
+            self.bus.notify();
+        }
         Ok(())
     }
 }

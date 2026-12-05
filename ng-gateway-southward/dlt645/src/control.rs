@@ -10,7 +10,7 @@ use crate::{
 };
 use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
 use ng_gateway_sdk::{
-    control::ControlBindingRequest,
+    control::{ControlBindingRequest, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{types::AccessMode, RuntimePoint},
 };
@@ -156,10 +156,7 @@ pub(crate) struct WriteProgress {
 }
 
 impl WriteProgress {
-    pub fn outcome(
-        &self,
-        reason: Option<String>,
-    ) -> DriverResult<ng_gateway_sdk::control::ControlOutcome> {
+    pub fn outcome(&self, reason: Option<String>) -> DriverResult<ControlOutcome> {
         let rejected = usize::from(self.rejection.is_some());
         let uncertain = self.attempted.saturating_sub(self.accepted + rejected);
         let evidence = serde_json::json!({"protocol":"dlt645", "acceptedRequests":self.accepted,
@@ -167,21 +164,21 @@ impl WriteProgress {
             "unconfirmedRequests":self.unconfirmed, "provenUnsentRequests":self.not_sent, "notAttemptedRequests":self.total.saturating_sub(self.attempted),
             "ordering":"encoded-request-prefix"});
         if uncertain > 0 {
-            Ok(ng_gateway_sdk::control::ControlOutcome::Indeterminate {
+            Ok(ControlOutcome::Indeterminate {
                 reason: reason
                     .unwrap_or_else(|| "DL/T645 has no complete correlated response".into()),
                 evidence: Some(evidence),
             })
         } else if self.accepted > 0 && self.accepted < self.total {
-            Ok(ng_gateway_sdk::control::ControlOutcome::PartialServiceAcceptance { evidence })
+            Ok(ControlOutcome::PartialServiceAcceptance { evidence })
         } else if rejected > 0 {
-            Ok(ng_gateway_sdk::control::ControlOutcome::ProtocolRejected { evidence })
+            Ok(ControlOutcome::ProtocolRejected { evidence })
         } else if self.accepted > 0 && self.accepted == self.total {
-            Ok(ng_gateway_sdk::control::ControlOutcome::ServiceAccepted {
+            Ok(ControlOutcome::ServiceAccepted {
                 response: Some(evidence),
             })
         } else {
-            Ok(ng_gateway_sdk::control::ControlOutcome::NotSent {
+            Ok(ControlOutcome::NotSent {
                 reason: reason.unwrap_or_else(|| "Native writer transferred zero bytes".into()),
                 evidence,
             })
@@ -193,7 +190,7 @@ impl WriteProgress {
 mod tests {
     use super::*;
     use ng_gateway_models::value::data_type::DataType;
-    use ng_gateway_sdk::transform::Transform;
+    use ng_gateway_sdk::{control::ControlOutcome, transform::Transform};
 
     fn parameter(function_code: Dl645FunctionCode, di: Option<u32>) -> Dl645Parameter {
         Dl645Parameter {
@@ -260,13 +257,13 @@ mod tests {
         let outcome =
             progress.outcome(Some("deadline reached before creating next request".into()))?;
         assert!(
-            matches!(outcome, ng_gateway_sdk::control::ControlOutcome::PartialServiceAcceptance { evidence }
+            matches!(outcome, ControlOutcome::PartialServiceAcceptance { evidence }
             if evidence["acceptedRequests"] == 1 && evidence["notAttemptedRequests"] == 2 && evidence["rejectedRequests"] == 0)
         );
         progress.attempted = 2;
         assert!(
             matches!(progress.outcome(Some("missing second response".into()))?,
-            ng_gateway_sdk::control::ControlOutcome::Indeterminate { evidence: Some(evidence), .. }
+            ControlOutcome::Indeterminate { evidence: Some(evidence), .. }
             if evidence["acceptedRequests"] == 1 && evidence["indeterminateRequests"] == 1 && evidence["notAttemptedRequests"] == 1)
         );
         Ok(())

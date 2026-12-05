@@ -1,7 +1,10 @@
 //! Independent NSD evidence and dialect/resource rejection; no runtime grants are asserted.
 
-use ng_proto_iec61850::nsd::{Document, Error, Kind, Limits, Role};
-use std::{env, error::Error as StdError, fs, path::PathBuf};
+use ng_proto_iec61850::nsd::{
+    schema::Format, set::NamespaceSet, DependencyType, Document, Error, Kind, Limits,
+    NamespaceType, Role,
+};
+use std::{env, error::Error as StdError, fs, path::PathBuf, str};
 
 const DOCUMENT: &[u8] = br#"<n:NS xmlns:n="http://www.iec.ch/61850/2016/NSD" id="Example" version="2007" revision="B" release="3">
  <n:Copyright><n:Notice>Original notice</n:Notice><n:License uri="https://example.invalid/license" kind="Standard"/></n:Copyright>
@@ -85,7 +88,7 @@ fn nsd_preserves_namespace_release_complete_fields_and_unevaluated_presence(
 /// Wrong dialect, explicit bad coordinates, duplicate positions and metadata conflicts deny.
 #[test]
 fn nsd_rejects_dialect_scope_corruption_and_coordinate_fallback() -> Result<(), Box<dyn StdError>> {
-    let original = std::str::from_utf8(DOCUMENT)?;
+    let original = str::from_utf8(DOCUMENT)?;
     for changed in [
         original.replace(
             "http://www.iec.ch/61850/2016/NSD",
@@ -147,16 +150,13 @@ fn nsd_limits_and_caller_cancellation_cover_complete_definition_work() {
 #[test]
 fn nsd_b5_preserves_independent_schema_purpose_and_dependency_facts(
 ) -> Result<(), Box<dyn StdError>> {
-    let source = std::str::from_utf8(DOCUMENT)?;
+    let source = str::from_utf8(DOCUMENT)?;
     let b5 = source.replace(
         "id=\"Example\"",
         "nsdVersion=\"2017\" nsdRevision=\"B\" nsdRelease=\"5\" id=\"Example\"",
     );
     let parsed = Document::parse(b5.as_bytes(), Role::Data, Limits::default(), &mut || Ok(()))?;
-    assert_eq!(
-        parsed.format(),
-        ng_proto_iec61850::nsd::schema::Format::V2017B5
-    );
+    assert_eq!(parsed.format(), Format::V2017B5);
     assert_eq!(
         parsed
             .identity()
@@ -171,7 +171,7 @@ fn nsd_b5_preserves_independent_schema_purpose_and_dependency_facts(
             .data()
             .ok_or("missing data namespace")?
             .purpose,
-        Some(ng_proto_iec61850::nsd::NamespaceType::Basic)
+        Some(NamespaceType::Basic)
     );
     let old = Document::parse(DOCUMENT, Role::Data, Limits::default(), &mut || Ok(()))?;
     assert_eq!(
@@ -185,14 +185,14 @@ fn nsd_b5_preserves_independent_schema_purpose_and_dependency_facts(
         (
             "domain",
             "includes",
-            ng_proto_iec61850::nsd::NamespaceType::Domain,
-            ng_proto_iec61850::nsd::DependencyType::Includes,
+            NamespaceType::Domain,
+            DependencyType::Includes,
         ),
         (
             "private",
             "extends",
-            ng_proto_iec61850::nsd::NamespaceType::Private,
-            ng_proto_iec61850::nsd::DependencyType::Extends,
+            NamespaceType::Private,
+            DependencyType::Extends,
         ),
     ] {
         let changed = b5
@@ -284,12 +284,7 @@ fn nsd_b5_service_type_facts_never_acquire_a_concrete_data_type_grant(
     );
     let parsed = Document::parse(b5.as_bytes(), Role::Data, Limits::default(), &mut || Ok(()))?;
     assert!(matches!(
-        ng_proto_iec61850::nsd::set::NamespaceSet::resolve(
-            [&parsed],
-            [],
-            Default::default(),
-            &mut || Ok(())
-        ),
+        NamespaceSet::resolve([&parsed], [], Default::default(), &mut || Ok(())),
         Err(Error::Unsupported {
             feature: "SCSM type requires an explicit service-namespace realization",
             ..
@@ -373,18 +368,10 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
         );
         pinned.push(ns);
     }
-    ng_proto_iec61850::nsd::set::NamespaceSet::resolve(
-        &pinned,
-        [],
-        Default::default(),
-        &mut || Ok(()),
-    )?;
+    NamespaceSet::resolve(&pinned, [], Default::default(), &mut || Ok(()))?;
     let newer = fs::read(root.join("IEC_61850-7-4.NSD.2007B5.Light/IEC_61850-7-4_2007B5.nsd"))?;
     let newer = Document::parse(&newer, Role::Data, Limits::default(), &mut || Ok(()))?;
-    assert_eq!(
-        newer.format(),
-        ng_proto_iec61850::nsd::schema::Format::V2017B5
-    );
+    assert_eq!(newer.format(), Format::V2017B5);
     assert_eq!(
         newer
             .identity()
@@ -399,9 +386,9 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
             .data()
             .ok_or("missing data namespace")?
             .purpose,
-        Some(ng_proto_iec61850::nsd::NamespaceType::Basic)
+        Some(NamespaceType::Basic)
     );
-    let qualified = ng_proto_iec61850::nsd::set::NamespaceSet::resolve(
+    let qualified = NamespaceSet::resolve(
         [&pinned[0], &pinned[1], &newer],
         [],
         Default::default(),
@@ -424,10 +411,7 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
             "IEC_61850-{part}.NSD.2007B5.Light/IEC_61850-{part}_2007B5.nsd"
         )))?;
         let namespace = Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(()))?;
-        assert_eq!(
-            namespace.format(),
-            ng_proto_iec61850::nsd::schema::Format::V2017B5
-        );
+        assert_eq!(namespace.format(), Format::V2017B5);
         assert_eq!(
             namespace
                 .identity()
@@ -438,12 +422,7 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
         );
         current.push(namespace);
     }
-    let qualified = ng_proto_iec61850::nsd::set::NamespaceSet::resolve(
-        &current,
-        [],
-        Default::default(),
-        &mut || Ok(()),
-    );
+    let qualified = NamespaceSet::resolve(&current, [], Default::default(), &mut || Ok(()));
     assert!(
         matches!(
             &qualified,

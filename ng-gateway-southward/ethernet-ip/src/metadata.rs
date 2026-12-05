@@ -1,5 +1,5 @@
 use ng_gateway_sdk::{
-    ui_schema::{DriverSchemas, Field, Node, RuleValue, Rules, UiDataType, UiProps},
+    ui_schema::{DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps},
     ui_text,
 };
 use serde_json::json;
@@ -21,8 +21,8 @@ fn build_channel_nodes() -> Vec<Node> {
             path: "controllerProfile".into(),
             label: ui_text!(en = "Controller service contract", zh = "控制器服务契约"),
             data_type: UiDataType::Enum { items: vec![
-                ng_gateway_sdk::ui_schema::EnumItem { key:json!("logix5000"), label:ui_text!(en = "Logix5000 symbolic services", zh = "Logix5000 符号服务") },
-                ng_gateway_sdk::ui_schema::EnumItem { key:json!("countedScalar"), label:ui_text!(en = "Counted scalar tags, single requests", zh = "计数字符串标量服务（单项请求）") },
+                EnumItem { key:json!("logix5000"), label:ui_text!(en = "Logix5000 symbolic services", zh = "Logix5000 符号服务") },
+                EnumItem { key:json!("countedScalar"), label:ui_text!(en = "Counted scalar tags, single requests", zh = "计数字符串标量服务（单项请求）") },
             ] },
             rules: Some(Rules { required:Some(RuleValue::Value(true)), ..Rules::default() }),
             default_value:None, order:Some(0), ui:None, when:None,
@@ -155,8 +155,8 @@ fn build_channel_nodes() -> Vec<Node> {
             path: "messageMode".into(),
             label: ui_text!(en = "Message mode", zh = "消息方式"),
             data_type: UiDataType::Enum { items: vec![
-                ng_gateway_sdk::ui_schema::EnumItem { key: json!("unconnectedSend"), label: ui_text!(en = "Unconnected Send", zh = "经连接管理器发送") },
-                ng_gateway_sdk::ui_schema::EnumItem { key: json!("directCip"), label: ui_text!(en = "Direct CIP", zh = "直接 CIP") },
+                EnumItem { key: json!("unconnectedSend"), label: ui_text!(en = "Unconnected Send", zh = "经连接管理器发送") },
+                EnumItem { key: json!("directCip"), label: ui_text!(en = "Direct CIP", zh = "直接 CIP") },
             ] },
             default_value: Some(json!("unconnectedSend")),
             order: Some(6),
@@ -168,9 +168,9 @@ fn build_channel_nodes() -> Vec<Node> {
     nodes.push(Node::Field(Box::new(Field {
         path: "stringEncoding".into(), label: ui_text!(en = "String encoding", zh = "字符串编码"),
         data_type: UiDataType::Enum { items: vec![
-            ng_gateway_sdk::ui_schema::EnumItem { key:json!("latin1"), label:ui_text!(en="ISO-8859-1",zh="ISO-8859-1") },
-            ng_gateway_sdk::ui_schema::EnumItem { key:json!("utf8"), label:ui_text!(en="UTF-8",zh="UTF-8") },
-            ng_gateway_sdk::ui_schema::EnumItem { key:json!("ascii"), label:ui_text!(en="ASCII",zh="ASCII") },
+            EnumItem { key:json!("latin1"), label:ui_text!(en="ISO-8859-1",zh="ISO-8859-1") },
+            EnumItem { key:json!("utf8"), label:ui_text!(en="UTF-8",zh="UTF-8") },
+            EnumItem { key:json!("ascii"), label:ui_text!(en="ASCII",zh="ASCII") },
         ] }, default_value:Some(json!("latin1")), order:Some(7),
         rules:Some(Rules { required:Some(RuleValue::Value(true)), ..Default::default() }),
         ui:Some(UiProps { help:Some(ui_text!(en="Match the PLC program's octet interpretation. UTF-8 requires an explicit engineering agreement; invalid characters are rejected without replacement.",zh="应与 PLC 程序的字节解释一致。UTF-8 需工程上明确约定；无法表示的字符会拒绝，不自动替换。")), ..Default::default() }), when:None,
@@ -339,8 +339,8 @@ fn build_tag_nodes() -> Vec<Node> {
     })),Node::Field(Box::new(Field {
         path:"addressKind".into(),label:ui_text!(en="Address interpretation",zh="地址解释"),
         data_type:UiDataType::Enum {items:vec![
-            ng_gateway_sdk::ui_schema::EnumItem {key:json!("scalar"),label:ui_text!(en="Atomic scalar or explicit integer bit",zh="原子标量或显式整数位")},
-            ng_gateway_sdk::ui_schema::EnumItem {key:json!("packedBooleanElement"),label:ui_text!(en="Logix DWORD-packed BOOL element",zh="Logix DWORD 打包 BOOL 元素")},
+            EnumItem {key:json!("scalar"),label:ui_text!(en="Atomic scalar or explicit integer bit",zh="原子标量或显式整数位")},
+            EnumItem {key:json!("packedBooleanElement"),label:ui_text!(en="Logix DWORD-packed BOOL element",zh="Logix DWORD 打包 BOOL 元素")},
         ]},default_value:None,order:Some(2),rules:None,when:None,
         ui:Some(UiProps {help:Some(ui_text!(en="Boolean array elements require an explicit choice. Packed mode maps the logical index to its DWORD and uses atomic bit writes. Whole-array writes are not exposed.",zh="布尔数组元素必须明确选择布局。打包模式将逻辑下标定位到对应 DWORD，并以原子位操作写入；不提供整数组写入。")),..Default::default()}),
     }))]

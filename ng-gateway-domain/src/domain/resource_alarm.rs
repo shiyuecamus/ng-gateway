@@ -10,6 +10,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 /// Fixed admission-domain kind for the scoped journal and notification labels.
@@ -642,7 +643,7 @@ pub struct QuotaAlarmEvent {
     /// UTC time when the action or observation was durably recorded.
     pub recorded_at_ms: QuotaAmount,
     /// Typed observer or operator facts captured by the durable journal.
-    pub event: serde_json::Value,
+    pub event: Value,
 }
 
 /// Evidence from a verified original alarm owner for one rule evaluation.

@@ -708,17 +708,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-lock"
-version = "3.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd03604047cee9b6ce9de9f70c6cd540a0520c813cbd49bae61f33ab80ed1dc"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "pin-project-lite",
-]
-
-[[package]]
 name = "async-opcua-client"
 version = "0.19.0"
 dependencies = [
@@ -1750,15 +1739,6 @@ name = "crossbeam-channel"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -3703,26 +3683,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moka"
-version = "0.12.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
-dependencies = [
- "async-lock",
- "crossbeam-channel",
- "crossbeam-epoch",
- "crossbeam-utils",
- "equivalent",
- "event-listener",
- "futures-util",
- "parking_lot",
- "portable-atomic",
- "smallvec",
- "tagptr",
- "uuid",
-]
-
-[[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4054,15 +4014,20 @@ dependencies = [
 name = "ng-gateway-app"
 version = "0.0.0-boot"
 dependencies = [
+ "chrono",
  "colored",
+ "libc",
  "ng-gateway-common",
  "ng-gateway-core",
  "ng-gateway-domain",
+ "ng-gateway-models",
  "ng-gateway-repository",
  "ng-gateway-runtime",
- "ng-gateway-storage",
  "ng-gateway-web",
+ "serde",
+ "serde_json",
  "sys-locale",
+ "tempfile",
  "terminal_size",
  "tokio",
  "tracing",
@@ -4098,6 +4063,7 @@ version = "0.0.0-boot"
 dependencies = [
  "async-opcua-client",
  "async-opcua-types",
+ "base64 0.23.1",
  "clap",
  "futures-util",
  "ng-gateway-app",
@@ -4106,6 +4072,7 @@ dependencies = [
  "ng-gateway-repository",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -4126,6 +4093,7 @@ dependencies = [
  "http 0.2.12",
  "libc",
  "ng-gateway-domain",
+ "ng-gateway-models",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-gateway-utils",
@@ -4257,7 +4225,6 @@ dependencies = [
  "serde_json",
  "serde_repr",
  "serde_with",
- "sysinfo",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4268,7 +4235,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-error"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4288,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-models"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4387,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-plugin-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4401,6 +4368,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "libc",
  "ng-gateway-domain",
  "ng-gateway-macros",
  "ng-gateway-models",
@@ -4417,6 +4385,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -4428,6 +4397,7 @@ dependencies = [
  "bytes",
  "fallible_collections",
  "maitake-sync",
+ "ng-gateway-models",
  "safer_owning_ref",
  "thiserror 2.0.21",
  "tokio",
@@ -4438,7 +4408,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-sdk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4493,10 +4463,9 @@ dependencies = [
 name = "ng-gateway-storage"
 version = "0.0.0-boot"
 dependencies = [
- "async-trait",
- "chrono",
- "moka",
+ "libc",
  "ng-gateway-domain",
+ "ng-gateway-models",
  "ng-gateway-runtime",
  "sea-orm",
  "tempfile",
@@ -7505,12 +7474,6 @@ dependencies = [
  "core-foundation-sys",
  "libc",
 ]
-
-[[package]]
-name = "tagptr"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tap"

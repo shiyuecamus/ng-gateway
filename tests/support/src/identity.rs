@@ -1,11 +1,14 @@
+use env::consts;
 use ng_gateway_sdk::{
     ffi::abi::{NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD},
     sdk::NATIVE_ABI_FINGERPRINT,
 };
 use std::{
-    env, fs,
+    env,
+    error::Error as StdError,
+    fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{self, Command},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -21,18 +24,19 @@ impl IdentityFixture {
     /// Build a distinct library for one role using the exact current ABI types.
     pub fn compile(
         kind: u32,
+        expose_logging: bool,
         contract: &str,
         sdk: &str,
         build_id: Option<&str>,
         schemas: Option<&str>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn StdError>> {
         if !matches!(kind, NG_PLUGIN_SOUTHWARD | NG_PLUGIN_NORTHWARD) {
             return Err("unknown identity fixture kind".into());
         }
         let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-        let root = env::temp_dir().join(format!("ng-plugin-identity-{}-{id}", std::process::id()));
+        let root = env::temp_dir().join(format!("ng-plugin-identity-{}-{id}", process::id()));
         fs::create_dir(&root)?;
-        let library = root.join(format!("identity.{}", env::consts::DLL_EXTENSION));
+        let library = root.join(format!("identity.{}", consts::DLL_EXTENSION));
         let fixture = Self { root, library };
         let source_path = fixture.root.join("identity.rs");
         fs::write(
@@ -55,6 +59,9 @@ impl IdentityFixture {
             .env("NG_FIXTURE_SDK", sdk)
             .env_remove("NG_FIXTURE_BUILD_ID")
             .env_remove("NG_FIXTURE_SCHEMAS");
+        if expose_logging {
+            command.args(["--cfg", "fixture_logging"]);
+        }
         if kind == NG_PLUGIN_NORTHWARD {
             command.args(["--cfg", "fixture_northward"]);
         }

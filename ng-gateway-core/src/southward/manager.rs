@@ -4,21 +4,27 @@ use super::{
 };
 use crate::southward::loader::SouthwardRegistry;
 use dashmap::DashMap;
-use ng_gateway_common::metrics::{
-    southward::SouthwardChannelMetricHandles, NGMetricsHub, SouthwardChannelSnapshotParams,
-};
+use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_domain::{
     core::metrics::{ChannelStatsSnapshot, SouthwardManagerMetricsSnapshot},
     error::{NGError, NGResult},
+    lifecycle::StartupContext,
     settings::Southward,
     SouthwardManager,
 };
 use ng_gateway_native::sample_batch::PendingIngress;
+use ng_gateway_runtime::execution::ProcessMemory;
 use ng_gateway_sdk::{
-    southward::{RuntimeAction, RuntimePoint},
+    engineering::Originals,
+    revocation::Authority,
+    southward::{transport::ethernet::EthernetCaptureRegistry, RuntimeAction, RuntimePoint},
     supervision::state::ConnectionState,
 };
-use std::sync::{atomic::AtomicUsize, Arc};
+use std::{
+    io::Result as StdResult,
+    sync::{atomic::AtomicUsize, Arc},
+};
+use tokio::runtime::Handle;
 
 impl NGSouthwardManager {
     /// Create a new data manager
@@ -26,33 +32,32 @@ impl NGSouthwardManager {
         southward_registry: SouthwardRegistry,
         metrics_hub: Arc<NGMetricsHub>,
         snapshot_gc_cfg: Arc<Southward>,
-        revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
-        originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
-        allocation_budget: ng_gateway_runtime::admission::ByteBudget,
-        host_runtime: tokio::runtime::Handle,
+        revocations: Arc<dyn Authority>,
+        originals: Arc<dyn Originals>,
+        memory: ProcessMemory,
+        host_runtime: Handle,
     ) -> NGResult<Self> {
         let index = Arc::new(RuntimeIndex::default());
         let snapshot_gc = Arc::new(SnapshotGcRuntime::new(snapshot_gc_cfg));
+        let allocation_budget = memory.runtime().clone();
         let runtime = Arc::new(SouthwardRuntime {
             originals,
             material_quota: Arc::new(MaterialQuotaOwner::new(snapshot_gc.cfg.as_ref().into())?),
 
             revocations,
-            ethernet_captures:
-                ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-                    snapshot_gc.cfg.ethernet_capture_max_interfaces(),
-                    snapshot_gc.cfg.ethernet_capture_max_bytes(),
-                )
-                .map_err(|error| NGError::ConfigurationError(error.to_string()))?,
+            ethernet_captures: EthernetCaptureRegistry::new(
+                snapshot_gc.cfg.ethernet_capture_max_interfaces(),
+                snapshot_gc.cfg.ethernet_capture_max_bytes(),
+            )
+            .map_err(|error| NGError::ConfigurationError(error.to_string()))?,
             candidates: Arc::new(DashMap::new()),
             ingress_bytes: Arc::new(AtomicUsize::new(0)),
+            retained_memory: memory.category(memory.usage().1)?,
             retained_state_quota: Arc::new(RetainedStateQuotaOwner::new(
                 snapshot_gc.cfg.as_ref().into(),
             )?),
             pending_ingress: PendingIngress::try_from(
-                ng_gateway_runtime::admission::ByteBudget::try_new(
-                    snapshot_gc.cfg.ingress_max_pending_bytes(),
-                )?,
+                memory.category(snapshot_gc.cfg.ingress_max_pending_bytes())?,
             )?,
             index,
             device_snapshots: Arc::new(DashMap::new()),
@@ -147,12 +152,13 @@ impl NGSouthwardManager {
     /// # Notes
     /// - This method is designed for **control-plane and observability** use cases (REST/WS/UI),
     ///   not for the hot-path data pipeline.
-    /// - `driver_name` is currently populated as a stable placeholder (`driver_id`) because the
-    ///   runtime layer does not guarantee a human-readable driver name without querying the DB.
+    /// - The channel retains the display name and counters for its installed driver generation.
     pub fn get_channel_snapshot(&self, channel_id: i32) -> Option<ChannelStatsSnapshot> {
         let entry = self.runtime.index.channels.get(&channel_id)?;
         let channel_name = entry.config.name().to_string();
-        let driver_name = entry.config.driver_id().to_string();
+        let driver_name = entry.registration.display_name.clone();
+        let driver_label = Arc::clone(&entry.driver_label);
+        let metrics = entry.prom.snapshot_metrics();
         let state = entry.state.clone();
         let created_at = entry.created_at;
         let last_activity = entry.last_activity;
@@ -166,25 +172,23 @@ impl NGSouthwardManager {
             .map(|e| e.value().len())
             .unwrap_or(0);
 
-        Some(
-            self.metrics_hub
-                .build_southward_channel_snapshot(SouthwardChannelSnapshotParams {
-                    channel_id,
-                    name: channel_name,
-                    driver_name,
-                    state,
-                    device_count,
-                    created_at,
-                    last_activity,
-                }),
-        )
+        Some(ChannelStatsSnapshot {
+            channel_id,
+            name: channel_name,
+            driver_name,
+            state: state.as_ref().clone(),
+            device_count,
+            metrics,
+            control_metrics: self
+                .metrics_hub
+                .snapshot_control_channel_metrics(channel_id, &driver_label),
+            created_at,
+            last_activity,
+        })
     }
 
     /// Start snapshot maintenance under the original activation witnesses.
-    pub(crate) async fn start_snapshot_gc(
-        &self,
-        startup: &ng_gateway_domain::lifecycle::StartupContext,
-    ) -> NGResult<()> {
+    pub(crate) async fn start_snapshot_gc(&self, startup: &StartupContext) -> NGResult<()> {
         self.runtime
             .snapshot_gc
             .start(
@@ -213,13 +217,13 @@ impl SouthwardManager for NGSouthwardManager {
     fn visit_channel_runtime_driver_type(
         &self,
         channel_id: i32,
-        visitor: &mut dyn FnMut(&str) -> std::io::Result<()>,
-    ) -> std::io::Result<bool> {
+        visitor: &mut dyn FnMut(&str) -> StdResult<()>,
+    ) -> StdResult<bool> {
         let Some(channel) = self.runtime.index.channels.get(&channel_id) else {
             return Ok(false);
         };
         // The original runtime guard retains the string through synchronous admission/copy.
-        visitor(&channel.driver_artifact.driver_type)?;
+        visitor(&channel.registration.identity().driver_type)?;
         Ok(true)
     }
 }

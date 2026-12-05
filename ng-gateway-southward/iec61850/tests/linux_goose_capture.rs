@@ -1,11 +1,17 @@
 #![cfg(target_os = "linux")]
 
+use anyhow::Result as AnyhowResult;
+use chrono::Utc;
 use ng_driver_iec61850::goose::{
     capture::{Opener, Owner, Policy, Stop},
-    group, receiver,
+    group::{Context as GroupContext, Input as GroupInput, Limits as GroupLimits, Sources},
+    receiver::{
+        Context as ReceiverContext, Field, Input as ReceiverInput, Limits as ReceiverLimits,
+        Outcome, PointBinding, Source,
+    },
     runtime::Runtime,
 };
-use ng_gateway_models::sample::Freshness;
+use ng_gateway_models::sample::{time::ProtocolTimeKind, Freshness};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     error::{DriverError, DriverResult},
@@ -14,37 +20,41 @@ use ng_gateway_sdk::{
         transport::{ethernet::EthernetCaptureRegistry, SouthwardTransportMeter},
         RuntimeDevice, RuntimePoint,
     },
+    transform::Transform,
 };
 use ng_proto_iec61850::{
     asn1::{
-        self,
         retention::{Limits as RetentionLimits, Pool},
-        DecodeBudget,
+        DecodeBudget, Limits as Asn1Limits,
     },
     goose::{
-        binding::{Binding, Declaration},
+        binding::{Binding, Declaration, Limits as BindingLimits},
         source::{Policy as SourcePolicy, Status},
         supervision::Policy as TimingPolicy,
-        wire::{self, EthernetHeader, Header, Vlan},
+        wire::{Envelope, EthernetHeader, Header, Limits as WireLimits, Vlan},
     },
     mms::{data::Data, model::Shape},
 };
+use pcap::Capture;
 use receiver_fixture::{Device, Host, Point};
 use std::{
     env,
+    fmt::Display,
+    fs,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 use tokio::{
     process::{Child, Command},
-    time::Instant,
+    sync::Mutex,
+    time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
-static LAB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LAB: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Default)]
 struct Meter(AtomicU64);
@@ -58,7 +68,7 @@ impl SouthwardTransportMeter for Meter {
     }
 }
 
-fn policy() -> anyhow::Result<Policy> {
+fn policy() -> AnyhowResult<Policy> {
     Ok(Policy {
         interface: env::var("NG_IEC61850_GOOSE_CAPTURE_INTERFACE")?,
         max_frame_bytes: 9216,
@@ -69,7 +79,7 @@ fn policy() -> anyhow::Result<Policy> {
     })
 }
 
-fn peer(tag: &str, count: usize) -> anyhow::Result<Child> {
+fn peer(tag: &str, count: usize) -> AnyhowResult<Child> {
     Ok(Command::new(env::var("NG_IEC61850_GOOSE_PEER_BIN")?)
         .arg(env::var("NG_IEC61850_GOOSE_PEER_INTERFACE")?)
         .arg(tag)
@@ -101,8 +111,8 @@ async fn open(
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn independent_linux_publisher_preserves_untagged_vlan_zero_and_high_tag(
-) -> anyhow::Result<()> {
+async fn independent_linux_publisher_preserves_untagged_vlan_zero_and_high_tag() -> AnyhowResult<()>
+{
     let _lab = LAB.lock().await;
     let opener = Opener::default();
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
@@ -117,7 +127,7 @@ async fn independent_linux_publisher_preserves_untagged_vlan_zero_and_high_tag(
     {
         return Err(anyhow::anyhow!("invalid lab peer interface"));
     }
-    let peer_mac = std::fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
+    let peer_mac = fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
     let peer_mac = peer_mac
         .trim()
         .split(':')
@@ -176,13 +186,13 @@ async fn independent_linux_publisher_preserves_untagged_vlan_zero_and_high_tag(
                 Instant::now() + Duration::from_secs(2),
                 |frame| {
                     let mut budget =
-                        DecodeBudget::new(asn1::Limits::default()).map_err(codec_error)?;
-                    let packet = wire::Envelope::parse(
+                        DecodeBudget::new(Asn1Limits::default()).map_err(codec_error)?;
+                    let packet = Envelope::parse(
                         frame.bytes,
                         frame.wire_len as usize,
-                        (wire::Limits::default()).max_frame_bytes,
+                        (WireLimits::default()).max_frame_bytes,
                     )
-                    .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut budget))
+                    .and_then(|envelope| envelope.decode(WireLimits::default(), &mut budget))
                     .map_err(codec_error)?;
                     binding.match_frame(&packet).map_err(|rejection| {
                         DriverError::CodecError(format!(
@@ -234,7 +244,7 @@ async fn independent_linux_publisher_preserves_untagged_vlan_zero_and_high_tag(
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn quiet_capture_schedules_deadline_and_cancellation() -> anyhow::Result<()> {
+async fn quiet_capture_schedules_deadline_and_cancellation() -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let opener = Opener::default();
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
@@ -251,7 +261,7 @@ async fn quiet_capture_schedules_deadline_and_cancellation() -> anyhow::Result<(
     assert!(started.elapsed() < Duration::from_secs(1));
     let signal = cancel.clone();
     let canceller = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        time::sleep(Duration::from_millis(10)).await;
         signal.cancel();
     });
     let started = Instant::now();
@@ -271,7 +281,7 @@ async fn quiet_capture_schedules_deadline_and_cancellation() -> anyhow::Result<(
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn truncated_native_frames_are_metered_and_never_delivered() -> anyhow::Result<()> {
+async fn truncated_native_frames_are_metered_and_never_delivered() -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let opener = Opener::default();
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
@@ -299,7 +309,7 @@ async fn truncated_native_frames_are_metered_and_never_delivered() -> anyhow::Re
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn flood_batches_preserve_work_bounds_and_runtime_timer_progress() -> anyhow::Result<()> {
+async fn flood_batches_preserve_work_bounds_and_runtime_timer_progress() -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     for bytes_dominate in [false, true] {
@@ -320,7 +330,7 @@ async fn flood_batches_preserve_work_bounds_and_runtime_timer_progress() -> anyh
         let cancel = CancellationToken::new();
         let signal = cancel.clone();
         let canceller = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            time::sleep(Duration::from_millis(50)).await;
             signal.cancel();
         });
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -359,8 +369,8 @@ async fn flood_batches_preserve_work_bounds_and_runtime_timer_progress() -> anyh
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn physical_lease_is_exclusive_until_native_close_and_loopback_is_denied(
-) -> anyhow::Result<()> {
+async fn physical_lease_is_exclusive_until_native_close_and_loopback_is_denied() -> AnyhowResult<()>
+{
     let _lab = LAB.lock().await;
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let first = Opener::default();
@@ -389,16 +399,15 @@ async fn physical_lease_is_exclusive_until_native_close_and_loopback_is_denied(
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn restored_header_rejects_other_ethertypes_provider_tags_and_double_tags(
-) -> anyhow::Result<()> {
+async fn restored_header_rejects_other_ethertypes_provider_tags_and_double_tags() -> AnyhowResult<()>
+{
     let _lab = LAB.lock().await;
     let opener = Opener::default();
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let meter = Arc::new(Meter::default());
     let mut capture = open(policy()?, &opener, &registry, &meter).await?;
     let mut sender =
-        pcap::Capture::from_device(env::var("NG_IEC61850_GOOSE_PEER_INTERFACE")?.as_str())?
-            .open()?;
+        Capture::from_device(env::var("NG_IEC61850_GOOSE_PEER_INTERFACE")?.as_str())?.open()?;
     for header in [
         &[0x88, 0xba][..],
         &[0x88, 0xa8, 0, 0, 0x88, 0xb8],
@@ -429,17 +438,17 @@ async fn restored_header_rejects_other_ethertypes_provider_tags_and_double_tags(
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
 async fn repeated_native_close_returns_file_descriptors_and_releases_the_interface(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let opener = Opener::default();
     let meter = Arc::new(Meter::default());
-    let descriptors = std::fs::read_dir("/proc/self/fd")?.count();
+    let descriptors = fs::read_dir("/proc/self/fd")?.count();
     for _ in 0..16 {
         let capture = open(policy()?, &opener, &registry, &meter).await?;
-        assert!(std::fs::read_dir("/proc/self/fd")?.count() > descriptors);
+        assert!(fs::read_dir("/proc/self/fd")?.count() > descriptors);
         capture.close()?;
-        assert_eq!(std::fs::read_dir("/proc/self/fd")?.count(), descriptors);
+        assert_eq!(fs::read_dir("/proc/self/fd")?.count(), descriptors);
     }
     opener.shutdown().await?;
     Ok(())
@@ -447,7 +456,7 @@ async fn repeated_native_close_returns_file_descriptors_and_releases_the_interfa
 
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
-async fn flood_capture_returns_for_a_tal_deadline_without_a_quiet_gap() -> anyhow::Result<()> {
+async fn flood_capture_returns_for_a_tal_deadline_without_a_quiet_gap() -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let opener = Opener::default();
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
@@ -481,7 +490,7 @@ async fn flood_capture_returns_for_a_tal_deadline_without_a_quiet_gap() -> anyho
     Ok(())
 }
 
-fn codec_error(error: impl std::fmt::Display) -> DriverError {
+fn codec_error(error: impl Display) -> DriverError {
     DriverError::CodecError(error.to_string())
 }
 
@@ -489,7 +498,7 @@ fn codec_error(error: impl std::fmt::Display) -> DriverError {
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
 async fn independent_linux_capture_projects_complete_owned_samples_and_expires_without_new_frames(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let opener = Opener::default();
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
@@ -504,7 +513,7 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
     {
         return Err(anyhow::anyhow!("invalid lab peer interface"));
     }
-    let mac = std::fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
+    let mac = fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
     let source_mac: [u8; 6] = mac
         .trim()
         .split(':')
@@ -517,28 +526,28 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
     let device: Arc<dyn RuntimeDevice> = Arc::new(Device);
     let points = [(7, 0), (8, 3)]
         .into_iter()
-        .map(|(id, member_index)| receiver::PointBinding {
+        .map(|(id, member_index)| PointBinding {
             device: Arc::clone(&device),
             point: Arc::new(Point {
                 id,
                 key: format!("point-{id}"),
-                transform: ng_gateway_sdk::transform::Transform::default(),
+                transform: Transform::default(),
             }) as Arc<dyn RuntimePoint>,
-            value: receiver::Field {
+            value: Field {
                 member_index,
                 path: Vec::new(),
             },
-            quality: Some(receiver::Field {
+            quality: Some(Field {
                 member_index: 1,
                 path: Vec::new(),
             }),
-            time: Some(receiver::Field {
+            time: Some(Field {
                 member_index: 2,
                 path: Vec::new(),
             }),
         })
         .collect();
-    let model = receiver::Input {
+    let model = ReceiverInput {
         declaration: Declaration {
             ethernet: EthernetHeader {
                 source: source_mac,
@@ -575,7 +584,7 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
             recovery_confirmations: 2,
         },
         points,
-        limits: receiver::Limits {
+        limits: ReceiverLimits {
             max_points: 2,
             max_devices: 1,
             max_model_bytes: 16 * 1024,
@@ -591,9 +600,9 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
             .expect("test budget admission")
     };
     let host = Arc::new(Host::default());
-    let mut source = receiver::Source::new(
+    let mut source = Source::new(
         model,
-        receiver::Context {
+        ReceiverContext {
             channel_id: 1,
             source_index: 0,
             source_id: Arc::from("live-driver-fixture"),
@@ -616,16 +625,16 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
     let mut frame_charge = 0;
     let batch = capture
         .read_batch(&cancel, Instant::now() + Duration::from_secs(2), |frame| {
-            let mut decode = DecodeBudget::new(asn1::Limits::default()).map_err(codec_error)?;
-            let packet = wire::Envelope::parse(
+            let mut decode = DecodeBudget::new(Asn1Limits::default()).map_err(codec_error)?;
+            let packet = Envelope::parse(
                 frame.bytes,
                 frame.wire_len as usize,
-                (wire::Limits::default()).max_frame_bytes,
+                (WireLimits::default()).max_frame_bytes,
             )
-            .and_then(|envelope| envelope.decode(wire::Limits::default(), &mut decode))
+            .and_then(|envelope| envelope.decode(WireLimits::default(), &mut decode))
             .map_err(codec_error)?;
             let outcome = source.receive(packet, frame.reception)?;
-            if matches!(outcome, receiver::Outcome::Delivered(_)) {
+            if matches!(outcome, Outcome::Delivered(_)) {
                 received += 1;
                 if received == 1 {
                     output_charge = budget.used_bytes();
@@ -666,7 +675,7 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
         );
         assert_eq!(
             sample.protocol_time.map(|time| time.kind),
-            Some(ng_gateway_models::sample::time::ProtocolTimeKind::DatasetStateChanged)
+            Some(ProtocolTimeKind::DatasetStateChanged)
         );
         let quality = sample
             .time_quality
@@ -674,14 +683,14 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
         assert_eq!(quality.leap_seconds_known, Some(true));
         assert_eq!(quality.accuracy, Some(31));
     }
-    tokio::time::sleep_until(
+    time::sleep_until(
         source
             .next_deadline()?
             .ok_or_else(|| anyhow::anyhow!("deadline missing"))?
             .into(),
     )
     .await;
-    source.advance(std::time::Instant::now(), chrono::Utc::now())?;
+    source.advance(StdInstant::now(), Utc::now())?;
     assert_eq!(source.status(), Status::Expired);
     assert!(host
         .samples()?
@@ -706,7 +715,7 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
 #[tokio::test]
 #[ignore = "requires the isolated Linux GOOSE lab and CAP_NET_RAW"]
 async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_deadlines(
-) -> anyhow::Result<()> {
+) -> AnyhowResult<()> {
     let _lab = LAB.lock().await;
     let registry = EthernetCaptureRegistry::new(1, 16 * 1024 * 1024)?;
     let opener = Opener::default();
@@ -721,7 +730,7 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
     {
         return Err(anyhow::anyhow!("invalid peer interface"));
     }
-    let mac = std::fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
+    let mac = fs::read_to_string(format!("/sys/class/net/{peer_interface}/address"))?;
     let source_mac: [u8; 6] = mac
         .trim()
         .split(':')
@@ -740,11 +749,11 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
         let point: Arc<dyn RuntimePoint> = Arc::new(Point {
             id: point_id,
             key: format!("point-{point_id}"),
-            transform: ng_gateway_sdk::transform::Transform::default(),
+            transform: Transform::default(),
         });
-        inputs.push(group::Input {
+        inputs.push(GroupInput {
             id: Arc::from(id),
-            model: receiver::Input {
+            model: ReceiverInput {
                 declaration: Declaration {
                     ethernet: EthernetHeader {
                         source: source_mac,
@@ -780,23 +789,23 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
                     },
                     recovery_confirmations: 2,
                 },
-                points: vec![receiver::PointBinding {
+                points: vec![PointBinding {
                     device: Arc::clone(&device),
                     point,
-                    value: receiver::Field {
+                    value: Field {
                         member_index: 0,
                         path: Vec::new(),
                     },
-                    quality: Some(receiver::Field {
+                    quality: Some(Field {
                         member_index: 1,
                         path: Vec::new(),
                     }),
-                    time: Some(receiver::Field {
+                    time: Some(Field {
                         member_index: 2,
                         path: Vec::new(),
                     }),
                 }],
-                limits: receiver::Limits {
+                limits: ReceiverLimits {
                     max_points: 1,
                     max_devices: 1,
                     max_model_bytes: 16 * 1024,
@@ -814,9 +823,9 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
             .expect("test budget admission")
     };
     let host = Arc::new(Host::default());
-    let sources = group::Sources::new(
+    let sources = Sources::new(
         inputs,
-        group::Context {
+        GroupContext {
             channel_id: 1,
             generation: IngressGeneration {
                 config_epoch: 1,
@@ -827,14 +836,14 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
             pending_samples: budget.clone(),
             ethernet: Arc::clone(&registry),
         },
-        group::Limits {
+        GroupLimits {
             max_sources: 2,
             max_points: 2,
             max_model_bytes: 128 * 1024,
             max_retained_frame_bytes: 128 * 1024,
             max_retained_sample_bytes: 128 * 1024,
-            decode: asn1::Limits::default(),
-            wire: wire::Limits::default(),
+            decode: Asn1Limits::default(),
+            wire: WireLimits::default(),
             freshness_retry_ms: 10,
         },
     )?;
@@ -858,30 +867,24 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
     }
     let cancel = CancellationToken::new();
     runtime
-        .initialize(&cancel, std::time::Instant::now() + Duration::from_secs(2))
+        .initialize(&cancel, StdInstant::now() + Duration::from_secs(2))
         .await?;
     assert!(runtime
         .sources()
         .ok_or_else(|| anyhow::anyhow!("initialized source owners"))?
         .inspect()
-        .all(
-            |source| source.status == ng_proto_iec61850::goose::source::Status::Active
-                && source.source_epoch > 0
-        ));
+        .all(|source| source.status == Status::Active && source.source_epoch > 0));
     let timer_cancel = cancel.clone();
     let live_host = Arc::clone(&host);
     let timer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        time::sleep(Duration::from_millis(300)).await;
         let live = live_host.samples();
         timer_cancel.cancel();
         live
     });
     runtime.run(&cancel).await?;
     let live = timer.await??;
-    for (point, freshness) in [
-        (7, ng_gateway_models::sample::Freshness::Stale),
-        (8, ng_gateway_models::sample::Freshness::Current),
-    ] {
+    for (point, freshness) in [(7, Freshness::Stale), (8, Freshness::Current)] {
         assert_eq!(
             live.iter()
                 .find(|sample| sample.point_id == point)
@@ -919,7 +922,7 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
             .find(|sample| sample.point_id == 7)
             .ok_or_else(|| anyhow::anyhow!("quiet point"))?
             .freshness,
-        ng_gateway_models::sample::Freshness::Stale
+        Freshness::Stale
     );
     assert_eq!(
         samples
@@ -927,12 +930,12 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
             .find(|sample| sample.point_id == 8)
             .ok_or_else(|| anyhow::anyhow!("busy point"))?
             .freshness,
-        ng_gateway_models::sample::Freshness::Stale
+        Freshness::Stale
     );
     assert!(meter.0.load(Ordering::Relaxed) > 0);
     assert!(registry.reserved_bytes()? > 0);
     runtime
-        .shutdown(std::time::Instant::now() + Duration::from_secs(2))
+        .shutdown(StdInstant::now() + Duration::from_secs(2))
         .await?;
     opener.shutdown().await?;
     assert_eq!(registry.reserved_bytes()?, 0);
@@ -948,8 +951,8 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
 mod receiver_fixture;
 
 /// Explicit test catalog policy, independent of frame and retention allowances.
-fn binding_limits() -> ng_proto_iec61850::goose::binding::Limits {
-    ng_proto_iec61850::goose::binding::Limits {
+fn binding_limits() -> BindingLimits {
+    BindingLimits {
         max_depth: 64,
         max_nodes: 65_536,
         max_bytes: 8 * 1024 * 1024,

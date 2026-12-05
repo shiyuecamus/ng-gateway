@@ -1,3 +1,4 @@
+use chrono::Utc;
 use ng_gateway_models::{
     sample::PointSample,
     value::{data_type::DataType, NGValue},
@@ -7,12 +8,14 @@ use ng_gateway_northward_codec::{
         AckPolicy, DownlinkKind, DownlinkMessageMeta, DownlinkPayloadConfig, DownlinkRouteTable,
         EventDownlink, FailurePolicy, MappedDownlinkFilterConfig,
     },
+    mapping::control::MappingControl,
     payload::{
         build_context, encode_uplink_payload, MappedJsonConfig, PayloadBuffer, UplinkEventKind,
         UplinkPayloadConfig,
     },
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     northward::{
         model::{PointMeta, TelemetryData},
         runtime_api::NorthwardRuntimeApi,
@@ -22,7 +25,7 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{error::Error as StdError, sync::Arc};
 
 #[path = "support/common.rs"]
 mod common;
@@ -52,13 +55,10 @@ fn test_uplink_mapped_json() {
     let data = NorthwardData::Telemetry(TelemetryData::new(
         1,
         "dev1",
-        vec![PointSample::observed(
-            101,
-            "temp".into(),
-            NGValue::Float64(23.5),
-            chrono::Utc::now(),
-        )
-        .with_source_time(None)],
+        vec![
+            PointSample::observed(101, "temp".into(), NGValue::Float64(23.5), Utc::now())
+                .with_source_time(None),
+        ],
     ));
 
     // 2. Configure MappedJson
@@ -87,7 +87,7 @@ fn test_uplink_mapped_json() {
         UplinkEventKind::Telemetry,
         &data,
         &(Arc::clone(&runtime) as Arc<dyn NorthwardRuntimeApi>),
-        ng_gateway_northward_codec::mapping::control::MappingControl::default(),
+        MappingControl::default(),
     )
     .expect("failed to build context");
 
@@ -145,15 +145,14 @@ fn test_downlink_mapped_json() {
         ack_policy: AckPolicy::OnSuccess,
         failure_policy: FailurePolicy::Drop,
     };
-    let budget =
-        ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
+    let budget = ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
         .expect("compile configured route")
         .expect("enabled configured route");
     let route = table.topic("cmd").expect("configured topic");
 
     // 2. Input Message with nested structure
-    let now_str = chrono::Utc::now().to_rfc3339();
+    let now_str = Utc::now().to_rfc3339();
     let input_json = json!({
         "header": {
             "req_id": "req-nested-123",
@@ -178,11 +177,7 @@ fn test_downlink_mapped_json() {
 
     // 3. Decode
     let event = route
-        .decode(
-            &meta,
-            &input_bytes,
-            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
-        )
+        .decode(&meta, &input_bytes, &MappingControl::default())
         .expect("decode failed")
         .expect("filter should match");
 
@@ -222,8 +217,7 @@ fn filtered_mapped_downlink() {
         ack_policy: AckPolicy::OnSuccess,
         failure_policy: FailurePolicy::Drop,
     };
-    let budget =
-        ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
+    let budget = ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
         .expect("compile configured route")
         .expect("enabled configured route");
@@ -234,7 +228,7 @@ fn filtered_mapped_downlink() {
         has_property: |_: &str, _: &str| false,
     };
 
-    let now_str = chrono::Utc::now().to_rfc3339();
+    let now_str = Utc::now().to_rfc3339();
 
     // 2. Test Match
     let match_json = json!({
@@ -249,11 +243,7 @@ fn filtered_mapped_downlink() {
     let match_bytes = serde_json::to_vec(&match_json).unwrap();
 
     let event = route
-        .decode(
-            &meta,
-            &match_bytes,
-            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
-        )
+        .decode(&meta, &match_bytes, &MappingControl::default())
         .expect("decode failed")
         .expect("should match");
 
@@ -272,18 +262,14 @@ fn filtered_mapped_downlink() {
     let mismatch_bytes = serde_json::to_vec(&mismatch_json).unwrap();
 
     let result = route
-        .decode(
-            &meta,
-            &mismatch_bytes,
-            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
-        )
+        .decode(&meta, &mismatch_bytes, &MappingControl::default())
         .expect("decode shouldn't fail");
     assert!(result.is_none(), "should be ignored due to filter");
 }
 
 #[test]
 fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn StdError>> {
     let mut mapping = MappedJsonConfig::new();
     for field in [
         "requestId",
@@ -306,8 +292,7 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
         ack_policy: AckPolicy::OnSuccess,
         failure_policy: FailurePolicy::Drop,
     };
-    let budget =
-        ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
+    let budget = ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
         .expect("compile configured route")
         .expect("enabled configured route");
@@ -322,31 +307,31 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
         NGValue::Int128(i128::MAX),
         NGValue::String(Arc::from("18446744073709551615")),
     ] {
-        let wire = json!({"requestId":"correlation-1","idempotencyKey":"intent-1","pointId":7,"valueType":value.data_type(),"value":value,"timestamp":chrono::Utc::now()});
+        let wire = json!({"requestId":"correlation-1","idempotencyKey":"intent-1","pointId":7,"valueType":value.data_type(),"value":value,"timestamp":Utc::now()});
         let Some(NorthwardEvent::WritePoint(decoded)) = route.decode(
             &meta,
             &serde_json::to_vec(&wire)?,
-            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
+            &MappingControl::default(),
         )?
         else {
             return Err("missing declared typed write event".into());
         };
         assert_eq!(decoded.value, value);
     }
-    let old_number = json!({"requestId":"correlation-2","idempotencyKey":"intent-2","pointId":7,"valueType":DataType::UInt64,"value":9007199254740993_u64,"timestamp":chrono::Utc::now()});
+    let old_number = json!({"requestId":"correlation-2","idempotencyKey":"intent-2","pointId":7,"valueType":DataType::UInt64,"value":9007199254740993_u64,"timestamp":Utc::now()});
     assert!(route
         .decode(
             &meta,
             &serde_json::to_vec(&old_number)?,
-            &ng_gateway_northward_codec::mapping::control::MappingControl::default()
+            &MappingControl::default()
         )
         .is_err());
-    let untyped = json!({"requestId":"correlation-3","idempotencyKey":"intent-3","pointId":7,"value":"18446744073709551615","timestamp":chrono::Utc::now()});
+    let untyped = json!({"requestId":"correlation-3","idempotencyKey":"intent-3","pointId":7,"value":"18446744073709551615","timestamp":Utc::now()});
     assert!(route
         .decode(
             &meta,
             &serde_json::to_vec(&untyped)?,
-            &ng_gateway_northward_codec::mapping::control::MappingControl::default()
+            &MappingControl::default()
         )
         .is_err());
     Ok(())

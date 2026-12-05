@@ -1,5 +1,6 @@
 //! Typed gateway configuration; all wire facts are owned by ng-proto-cjt188.
 
+use crate::bus::Config;
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -10,10 +11,14 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use ng_proto_cjt188::identity::{Address, MeterType, Profile};
+use ng_proto_cjt188::{
+    error::Error as ErrorError,
+    identity::{Address, MeterType, Profile},
+};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::time::Duration;
+use tokio_serial::{DataBits, Parity, StopBits};
 
 /// Explicitly qualified plaintext protocol profile; existing configurations must select one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,13 +53,13 @@ pub enum SerialDataBits {
     Eight = 8,
 }
 
-impl From<SerialDataBits> for tokio_serial::DataBits {
+impl From<SerialDataBits> for DataBits {
     fn from(bits: SerialDataBits) -> Self {
         match bits {
-            SerialDataBits::Five => tokio_serial::DataBits::Five,
-            SerialDataBits::Six => tokio_serial::DataBits::Six,
-            SerialDataBits::Seven => tokio_serial::DataBits::Seven,
-            SerialDataBits::Eight => tokio_serial::DataBits::Eight,
+            SerialDataBits::Five => DataBits::Five,
+            SerialDataBits::Six => DataBits::Six,
+            SerialDataBits::Seven => DataBits::Seven,
+            SerialDataBits::Eight => DataBits::Eight,
         }
     }
 }
@@ -67,11 +72,11 @@ pub enum SerialStopBits {
     Two = 2,
 }
 
-impl From<SerialStopBits> for tokio_serial::StopBits {
+impl From<SerialStopBits> for StopBits {
     fn from(bits: SerialStopBits) -> Self {
         match bits {
-            SerialStopBits::One => tokio_serial::StopBits::One,
-            SerialStopBits::Two => tokio_serial::StopBits::Two,
+            SerialStopBits::One => StopBits::One,
+            SerialStopBits::Two => StopBits::Two,
         }
     }
 }
@@ -84,12 +89,12 @@ pub enum SerialParity {
     Even,
 }
 
-impl From<SerialParity> for tokio_serial::Parity {
+impl From<SerialParity> for Parity {
     fn from(parity: SerialParity) -> Self {
         match parity {
-            SerialParity::None => tokio_serial::Parity::None,
-            SerialParity::Odd => tokio_serial::Parity::Odd,
-            SerialParity::Even => tokio_serial::Parity::Even,
+            SerialParity::None => Parity::None,
+            SerialParity::Odd => Parity::Odd,
+            SerialParity::Even => Parity::Even,
         }
     }
 }
@@ -155,9 +160,7 @@ impl Cjt188ChannelConfig {
     }
     /// Validate all transport/profile/time budgets without performing I/O.
     pub fn validate(&self) -> DriverResult<()> {
-        crate::bus::Config::from(self)
-            .validate()
-            .map_err(DriverError::from)?;
+        Config::from(self).validate().map_err(DriverError::from)?;
         if self.profile == Cjt188Profile::Standard2004 && self.wakeup_preamble.is_empty() {
             return Err(DriverError::ConfigurationError(
                 "CJ/T188-2004 requires two to four FEH preamble octets".into(),
@@ -192,7 +195,7 @@ impl Cjt188ChannelConfig {
         Ok(())
     }
 }
-impl From<&Cjt188ChannelConfig> for crate::bus::Config {
+impl From<&Cjt188ChannelConfig> for Config {
     fn from(config: &Cjt188ChannelConfig) -> Self {
         Self {
             wakeup_preamble: config.wakeup_preamble.clone(),
@@ -282,12 +285,10 @@ pub struct Cjt188Device {
 impl Cjt188Device {
     /// Parse and validate a native unicast BCD address before any request is sent.
     pub fn address_struct(&self) -> DriverResult<Address> {
-        let address: Address =
-            self.address
-                .parse()
-                .map_err(|error: ng_proto_cjt188::error::Error| {
-                    DriverError::ConfigurationError(error.to_string())
-                })?;
+        let address: Address = self
+            .address
+            .parse()
+            .map_err(|error: ErrorError| DriverError::ConfigurationError(error.to_string()))?;
         Ok(address)
     }
 }
@@ -409,11 +410,11 @@ impl RuntimePoint for Cjt188Point {
 /// Serde is a gateway adapter concern; it does not enter the native protocol crate.
 mod meter_type_serde {
     use ng_proto_cjt188::identity::MeterType;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(value: &MeterType, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_u8(u8::from(*value))
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MeterType, D::Error> {
-        MeterType::try_from(u8::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+        MeterType::try_from(u8::deserialize(deserializer)?).map_err(DeserializeError::custom)
     }
 }

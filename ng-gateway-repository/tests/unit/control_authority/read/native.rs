@@ -5,13 +5,15 @@ use super::{
     fixture::{Fixture, TestResult},
     ControlAuthorityRepository,
 };
+use mpsc::Sender;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
 use sea_orm::sqlx;
+use sqlx::Error as SqlxError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
@@ -23,7 +25,7 @@ use tokio::{sync::Notify, time::timeout};
 const DEADLOCK_GUARD: Duration = Duration::from_secs(10);
 
 /// Dropping the sender releases the actual native callback on every exit path.
-struct ReleaseGate(Option<mpsc::Sender<()>>);
+struct ReleaseGate(Option<Sender<()>>);
 impl ReleaseGate {
     fn open(&mut self) {
         drop(self.0.take());
@@ -112,7 +114,7 @@ async fn authority_arguments_survive_waiter_abort_until_actual_native_reset_and_
             .await?;
         let mut handle = connection.lock_handle().await?;
         handle.remove_progress_handler();
-        Ok::<(), sqlx::Error>(())
+        Ok::<(), SqlxError>(())
     })
     .await;
     let after_reset = original.used_bytes();
@@ -120,8 +122,8 @@ async fn authority_arguments_survive_waiter_abort_until_actual_native_reset_and_
     let final_bytes = original.used_bytes();
 
     reached.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "production authority read did not reach its native progress gate",
         )
     })?;
@@ -131,8 +133,8 @@ async fn authority_arguments_survive_waiter_abort_until_actual_native_reset_and_
     );
     if let Some(result) = callback_retired {
         result.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
+            IoError::new(
+                StdErrorKind::TimedOut,
                 "native authority read gate did not retire",
             )
         })?;
@@ -140,8 +142,8 @@ async fn authority_arguments_survive_waiter_abort_until_actual_native_reset_and_
     if let Some(result) = late_join {
         result
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
+                IoError::new(
+                    StdErrorKind::TimedOut,
                     "authority read waiter did not drain after native gate release",
                 )
             })?
@@ -149,14 +151,14 @@ async fn authority_arguments_survive_waiter_abort_until_actual_native_reset_and_
             .ok_or("aborted authority read waiter unexpectedly completed")?;
     }
     reset.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "authority read native reset barrier did not finish",
         )
     })??;
     closed.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
+        IoError::new(
+            StdErrorKind::TimedOut,
             "authority read pool/native scope did not close and join",
         )
     })??;

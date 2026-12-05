@@ -1,17 +1,18 @@
 //! Stable routing preserves literal identity semantics while refusing expansion before allocation.
 use super::*;
-use crate::payload::UplinkEventKind;
+use crate::{mapping::control::MappingControl, payload::UplinkEventKind};
+use ::chrono::Utc;
 use std::{error::Error, sync::Arc};
 
 /// Borrow an explicit stable identity context without host metadata or runtime services.
 fn context(name: &str) -> RenderContext<'_> {
     RenderContext {
-        control: crate::mapping::control::MappingControl::default(),
+        control: MappingControl::default(),
         app_id: -7,
         app_name: Arc::from("app&name"),
         plugin_type: Arc::from("pulsar"),
         event_kind: UplinkEventKind::Telemetry,
-        ts: chrono::Utc::now(),
+        ts: Utc::now(),
         device_id: -9,
         device_name: name,
         device_type: None,

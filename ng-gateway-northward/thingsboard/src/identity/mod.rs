@@ -14,7 +14,7 @@ use ng_gateway_sdk::{
 };
 
 use serde_json::Value;
-use std::{io::ErrorKind, sync::Arc};
+use std::{io::ErrorKind as StdErrorKind, str as std_str, sync::Arc};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -36,12 +36,12 @@ impl ClientIdentity {
         }
         let mut credit = ByteLease::new(original.clone());
         if !credit.grow(8 * value.len()) {
-            return Err(memory_error(ErrorKind::OutOfMemory));
+            return Err(memory_error(StdErrorKind::OutOfMemory));
         }
         let mut owned = String::new();
         owned
             .try_reserve_exact(value.len())
-            .map_err(|_| memory_error(ErrorKind::OutOfMemory))?;
+            .map_err(|_| memory_error(StdErrorKind::OutOfMemory))?;
         owned.push_str(value);
         Shared::try_new(original, || Self {
             value: owned,
@@ -60,7 +60,7 @@ impl ClientIdentity {
             *digit = DIGITS[(value % 62) as usize];
             value /= 62;
         }
-        let value = std::str::from_utf8(&encoded).map_err(|_| NorthwardError::RuntimeError {
+        let value = std_str::from_utf8(&encoded).map_err(|_| NorthwardError::RuntimeError {
             reason: "invalid generated MQTT identity encoding".into(),
         })?;
         Self::new(original, value)
@@ -109,7 +109,7 @@ impl ClientIdentities {
         match slot.as_ref() {
             Some(preparation) => {
                 if !preparation.is_admitted_by(original) {
-                    return Err(memory_error(ErrorKind::InvalidInput));
+                    return Err(memory_error(StdErrorKind::InvalidInput));
                 }
                 Ok(Arc::clone(preparation))
             }
@@ -160,7 +160,7 @@ impl ClientIdentities {
             let mut cached = self.cached.lock().await;
             if let Some(value) = cached.as_ref() {
                 if !value.is_admitted_by(original) {
-                    return Err(memory_error(ErrorKind::InvalidInput));
+                    return Err(memory_error(StdErrorKind::InvalidInput));
                 }
                 value.clone()
             } else {
@@ -168,7 +168,7 @@ impl ClientIdentities {
                 // representations. The host owns and bounds its actual DB work.
                 let mut work = ByteLease::new(original.clone());
                 if !work.grow(12 * (MAX_ID_BYTES + 1)) {
-                    return Err(memory_error(ErrorKind::OutOfMemory));
+                    return Err(memory_error(StdErrorKind::OutOfMemory));
                 }
                 let raw = BackingOwner::new(store.get_raw(STORAGE_KEY).await?, work);
                 let value = match raw.as_ref() {
@@ -194,7 +194,7 @@ impl ClientIdentities {
         let protocol = match protocol.as_ref() {
             Some(protocol) => {
                 if !protocol.is_admitted_by(original) {
-                    return Err(memory_error(ErrorKind::InvalidInput));
+                    return Err(memory_error(StdErrorKind::InvalidInput));
                 }
                 Arc::clone(protocol)
             }
@@ -219,7 +219,7 @@ impl ClientIdentities {
     }
 }
 
-fn memory_error(kind: ErrorKind) -> NorthwardError {
+fn memory_error(kind: StdErrorKind) -> NorthwardError {
     NorthwardError::MemoryAdmission { kind }
 }
 

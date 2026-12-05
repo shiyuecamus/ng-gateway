@@ -7,16 +7,18 @@
 //! - Uses rolling file appenders for each log file
 //! - Maintains thread-safe writer handles for each route key
 
-use super::span_ext::ChannelIdExt;
-use dashmap::{DashMap, Entry};
+use super::{
+    files::{FilePolicy, FileWorker},
+    span_ext::ChannelIdExt,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ng_gateway_domain::settings::{LoggingFileRotation, LoggingFormat, RotationMode, TimeRotation};
 use ng_gateway_sdk::log::fields as log_fields;
-use serde_json;
+use serde::Serialize;
 use std::{
-    fmt::{Debug, Display, Write as _},
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
+    fmt::{self, Debug, Display, Result as FmtResult, Write as FmtWrite},
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+    mem,
     sync::Arc,
 };
 use tracing::{
@@ -25,7 +27,6 @@ use tracing::{
     subscriber::Interest,
     Event, Level, Metadata, Subscriber,
 };
-use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
 
 /// Sanitize a log label into a safe file stem component.
@@ -106,39 +107,15 @@ impl Visit for LogRouteVisitor {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
-        // Best-effort: capture string-ish debug values. This makes the extractor resilient
-        // even if callers log `driver_type = %...` instead of `driver_type = "..."`.
-        match field.name() {
-            log_fields::DRIVER_TYPE => {
-                let mut s = format!("{value:?}");
-                if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-                    s = s[1..s.len() - 1].to_string();
-                }
-                if !s.is_empty() {
-                    self.driver_type = Some(sanitize_file_stem_label(&s));
-                }
-            }
-            log_fields::PLUGIN_TYPE => {
-                let mut s = format!("{value:?}");
-                if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-                    s = s[1..s.len() - 1].to_string();
-                }
-                if !s.is_empty() {
-                    self.plugin_type = Some(sanitize_file_stem_label(&s));
-                }
-            }
-            log_fields::SOURCE => {
-                let mut s = format!("{value:?}");
-                if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-                    s = s[1..s.len() - 1].to_string();
-                }
-                if s == log_fields::SOURCE_DRIVER {
-                    self.source = Some(LogSource::Driver);
-                } else if s == log_fields::SOURCE_PLUGIN {
-                    self.source = Some(LogSource::Plugin);
-                }
-            }
-            _ => {}
+        if !matches!(
+            field.name(),
+            log_fields::DRIVER_TYPE | log_fields::PLUGIN_TYPE | log_fields::SOURCE
+        ) {
+            return;
+        }
+        let mut text = Text::new(256);
+        if write!(text, "{value:?}").is_ok() {
+            self.record_str(field, text.value.trim_matches('"'));
         }
     }
 }
@@ -201,209 +178,7 @@ where
     }
 }
 
-/// Thread-safe registry of file writers for different log routes.
-pub struct SplitFileRegistry {
-    writers: DashMap<Arc<str>, NonBlocking>,
-    guards: DashMap<Arc<str>, WorkerGuard>,
-    log_dir: PathBuf,
-    rotation: LoggingFileRotation,
-}
-
-impl SplitFileRegistry {
-    fn new(log_dir: PathBuf, rotation: LoggingFileRotation) -> Self {
-        // Ensure log directory exists (best-effort). This avoids surprising runtime failures
-        // when the logger initializes before runtime directories are created.
-        let _ = fs::create_dir_all(&log_dir);
-        Self {
-            writers: DashMap::new(),
-            guards: DashMap::new(),
-            log_dir,
-            rotation,
-        }
-    }
-
-    fn get_or_create_writer(&self, key: Arc<str>, file_name: String) -> NonBlocking {
-        match self.writers.entry(Arc::clone(&key)) {
-            Entry::Occupied(o) => o.get().clone(),
-            Entry::Vacant(v) => {
-                // Create new writer exactly once per route.
-                let appender = RotatingFileAppender::new(
-                    self.log_dir.clone(),
-                    file_name,
-                    self.rotation.clone(),
-                );
-                let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-
-                // Keep guard alive to avoid dropping the worker thread.
-                self.guards.insert(Arc::clone(v.key()), guard);
-                v.insert(non_blocking.clone());
-                non_blocking
-            }
-        }
-    }
-
-    /// Get or create a writer for a specific driver type.
-    fn driver_writer(&self, driver_type: Arc<str>) -> NonBlocking {
-        let file = format!("driver_{}.log", &*driver_type);
-        let key: Arc<str> = Arc::<str>::from(format!("driver::{driver_type}"));
-        self.get_or_create_writer(key, file)
-    }
-
-    /// Get or create a writer for a specific plugin type.
-    fn plugin_writer(&self, plugin_type: Arc<str>) -> NonBlocking {
-        let file = format!("plugin_{}.log", &*plugin_type);
-        let key: Arc<str> = Arc::<str>::from(format!("plugin::{plugin_type}"));
-        self.get_or_create_writer(key, file)
-    }
-
-    /// Get the host log writer (host.log).
-    fn get_host_writer(&self) -> NonBlocking {
-        const HOST_KEY: &str = "__host__";
-
-        match self.writers.entry(Arc::<str>::from(HOST_KEY)) {
-            Entry::Occupied(o) => o.get().clone(),
-            Entry::Vacant(v) => {
-                let appender = RotatingFileAppender::new(
-                    self.log_dir.clone(),
-                    "host.log".to_string(),
-                    self.rotation.clone(),
-                );
-                let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-                self.guards.insert(Arc::clone(v.key()), guard);
-                v.insert(non_blocking.clone());
-                non_blocking
-            }
-        }
-    }
-
-    /// Get all active log file names (for API listing).
-    pub fn list_log_files(&self) -> Vec<String> {
-        let mut files: Vec<String> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&self.log_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
-                if !ft.is_file() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.is_empty() || name.starts_with('.') {
-                    continue;
-                }
-                // Daily naming uses "<stem>.log.<date>", so we only require ".log" to be present.
-                if !name.contains(".log") {
-                    continue;
-                }
-                files.push(name);
-            }
-        }
-        files.sort();
-        files.dedup();
-        files
-    }
-}
-
-/// A file appender that supports time/size/both rotation.
-///
-/// This is designed to be used under `tracing_appender::non_blocking`, so all writes and
-/// rotations happen on a single worker thread (no extra locking required).
-struct RotatingFileAppender {
-    dir: PathBuf,
-    stem: String,
-    rotation: LoggingFileRotation,
-    current_name: String,
-    current_size: u64,
-    file: Box<dyn Write + Send>,
-}
-
-impl RotatingFileAppender {
-    fn new(dir: PathBuf, stem: String, rotation: LoggingFileRotation) -> Self {
-        let _ = fs::create_dir_all(&dir);
-        let now = chrono::Utc::now();
-        let current_name = compute_active_name(&stem, &rotation, now);
-        let (file, size) = open_for_append(&dir, &current_name);
-        Self {
-            dir,
-            stem,
-            rotation,
-            current_name,
-            current_size: size,
-            file,
-        }
-    }
-
-    fn maybe_rotate(&mut self, now: chrono::DateTime<chrono::Utc>, incoming_len: usize) {
-        let desired = compute_active_name(&self.stem, &self.rotation, now);
-        if desired != self.current_name {
-            self.current_name = desired;
-            let (file, size) = open_for_append(&self.dir, &self.current_name);
-            self.file = file;
-            self.current_size = size;
-        }
-
-        if !rotation_has_size(&self.rotation.mode) {
-            return;
-        }
-        let size_mb = self.rotation.size_mb.max(1);
-        let limit = size_mb.saturating_mul(1024 * 1024);
-        let incoming = incoming_len as u64;
-        if self.current_size.saturating_add(incoming) <= limit {
-            return;
-        }
-
-        self.roll_by_size();
-    }
-
-    fn roll_by_size(&mut self) {
-        let keep_total = self.rotation.max_files.max(1);
-        let keep_rotated = keep_total.saturating_sub(1);
-        let base_path = self.dir.join(&self.current_name);
-
-        // If we cannot keep rotated files, just truncate the active file.
-        if keep_rotated == 0 {
-            let (file, _) = open_for_truncate(&self.dir, &self.current_name);
-            self.file = file;
-            self.current_size = 0;
-            return;
-        }
-
-        // Close the file handle before renaming.
-        let _ = self.file.flush();
-
-        // Shift rotated suffixes: `.N-1` -> `.N`
-        for i in (1..keep_rotated).rev() {
-            let src = rotated_path(&self.dir, &self.current_name, i);
-            let dst = rotated_path(&self.dir, &self.current_name, i + 1);
-            let _ = fs::remove_file(&dst);
-            let _ = fs::rename(&src, &dst);
-        }
-
-        // Move current base to `.1`
-        let first = rotated_path(&self.dir, &self.current_name, 1);
-        let _ = fs::remove_file(&first);
-        let _ = fs::rename(&base_path, &first);
-
-        // Open a new active file.
-        let (file, _) = open_for_truncate(&self.dir, &self.current_name);
-        self.file = file;
-        self.current_size = 0;
-    }
-}
-
-impl Write for RotatingFileAppender {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let now = chrono::Utc::now();
-        self.maybe_rotate(now, buf.len());
-        let n = self.file.write(buf)?;
-        self.current_size = self.current_size.saturating_add(n as u64);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-fn rotation_has_size(mode: &RotationMode) -> bool {
+pub(super) fn rotation_has_size(mode: &RotationMode) -> bool {
     matches!(mode, RotationMode::Size | RotationMode::Both)
 }
 
@@ -411,10 +186,10 @@ fn rotation_has_time(mode: &RotationMode) -> bool {
     matches!(mode, RotationMode::Time | RotationMode::Both)
 }
 
-fn compute_active_name(
+pub(super) fn compute_active_name(
     stem: &str,
     rotation: &LoggingFileRotation,
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
 ) -> String {
     if rotation_has_time(&rotation.mode) {
         let suffix = match rotation.time {
@@ -427,59 +202,86 @@ fn compute_active_name(
     }
 }
 
-fn rotated_path(dir: &Path, base_name: &str, idx: usize) -> PathBuf {
-    dir.join(format!("{base_name}.{idx}"))
+/// A refused formatter never spills to a second, unaccounted allocation.
+struct Text {
+    value: String,
+    limit: usize,
+    failed: bool,
+}
+impl Text {
+    fn new(limit: usize) -> Self {
+        Self {
+            value: String::new(),
+            limit,
+            failed: false,
+        }
+    }
+}
+impl FmtWrite for Text {
+    fn write_str(&mut self, value: &str) -> FmtResult {
+        let wanted = self.value.len().saturating_add(value.len());
+        if self.failed || wanted > self.limit {
+            self.failed = true;
+            return Err(fmt::Error);
+        }
+        if wanted > self.value.capacity() {
+            let capacity = wanted
+                .max(self.value.capacity().saturating_mul(2))
+                .min(self.limit);
+            if self
+                .value
+                .try_reserve_exact(capacity - self.value.len())
+                .is_err()
+                || self.value.capacity() > self.limit
+            {
+                self.failed = true;
+                return Err(fmt::Error);
+            }
+        }
+        self.value.push_str(value);
+        Ok(())
+    }
+}
+struct Line {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+impl Write for Line {
+    fn flush(&mut self) -> StdResult<()> {
+        Ok(())
+    }
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
+        let wanted = self
+            .bytes
+            .len()
+            .checked_add(value.len())
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        if wanted > self.limit {
+            return Err(StdErrorKind::OutOfMemory.into());
+        }
+        if wanted > self.bytes.capacity() {
+            let cap = wanted
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(cap - self.bytes.len())
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
+            if self.bytes.capacity() > self.limit {
+                return Err(StdErrorKind::OutOfMemory.into());
+            }
+        }
+        self.bytes.extend_from_slice(value);
+        Ok(value.len())
+    }
 }
 
-fn open_for_append(dir: &Path, name: &str) -> (Box<dyn Write + Send>, u64) {
-    let path = dir.join(name);
-    let file = OpenOptions::new().create(true).append(true).open(&path);
-    if let Ok(f) = file {
-        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        return (Box::new(f), size);
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path);
-    if let Ok(f) = file {
-        return (Box::new(f), 0);
-    }
-    (Box::new(io::sink()), 0)
-}
-
-fn open_for_truncate(dir: &Path, name: &str) -> (Box<dyn Write + Send>, u64) {
-    let path = dir.join(name);
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path);
-    if let Ok(f) = file {
-        return (Box::new(f), 0);
-    }
-    let file = OpenOptions::new().create(true).append(true).open(&path);
-    if let Ok(f) = file {
-        return (Box::new(f), 0);
-    }
-    (Box::new(io::sink()), 0)
-}
-
-/// Visitor that extracts `message` and formats all other fields.
-///
-/// # Why this exists
-/// Many `tracing` events (e.g. `sqlx::query`) put the important payload into event fields
-/// (like `query = "SELECT ..."`), not into the formatted `message`. The console formatter
-/// prints fields by default, but our split-file layer must do it explicitly.
-#[derive(Default)]
 struct EventFieldsFormatter {
     /// Best-effort extracted message. May be empty if the event doesn't carry a message.
-    message: String,
+    message: Text,
     /// Formatted `key=value` pairs for all non-message fields.
     ///
     /// We keep this as a single `String` to avoid per-field heap allocations.
-    fields: String,
+    fields: Text,
     /// Whether at least one non-message field was recorded.
     has_fields: bool,
 }
@@ -504,8 +306,8 @@ impl EventFieldsFormatter {
 impl Visit for EventFieldsFormatter {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == log_fields::MESSAGE {
-            self.message.clear();
-            self.message.push_str(value);
+            self.message.value.clear();
+            let _ = self.message.write_str(value);
             return;
         }
         // Quote string-ish fields for readability and to match common tracing output style.
@@ -526,7 +328,8 @@ impl Visit for EventFieldsFormatter {
 
     fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
         if field.name() == log_fields::MESSAGE {
-            self.message = format!("{value:?}");
+            self.message.value.clear();
+            let _ = write!(self.message, "{value:?}");
             return;
         }
         self.push_kv(field.name(), format_args!("{value:?}"));
@@ -534,34 +337,41 @@ impl Visit for EventFieldsFormatter {
 }
 
 /// Split file layer that routes logs to different files based on driver_type.
-pub struct SplitFileLayer {
-    registry: Arc<SplitFileRegistry>,
+pub(crate) struct SplitFileLayer {
+    writer: Arc<FileWorker>,
+    policy: Arc<FilePolicy>,
     format: LoggingFormat,
     include_span_fields: bool,
 }
 
 impl SplitFileLayer {
-    /// Create a new split file layer.
-    pub fn new(log_dir: PathBuf, rotation: LoggingFileRotation) -> Self {
+    pub(super) fn new(
+        writer: Arc<FileWorker>,
+        policy: Arc<FilePolicy>,
+        format: LoggingFormat,
+        include_span_fields: bool,
+    ) -> Self {
         Self {
-            registry: Arc::new(SplitFileRegistry::new(log_dir, rotation)),
-            format: LoggingFormat::Text,
-            include_span_fields: true,
+            writer,
+            policy,
+            format,
+            include_span_fields,
         }
     }
+}
 
-    pub fn set_format(&mut self, format: LoggingFormat) {
-        self.format = format;
-    }
-
-    pub fn set_include_span_fields(&mut self, enabled: bool) {
-        self.include_span_fields = enabled;
-    }
-
-    /// Get the registry for listing log files.
-    pub fn registry(&self) -> Arc<SplitFileRegistry> {
-        Arc::clone(&self.registry)
-    }
+#[derive(Serialize)]
+struct JsonLine<'a> {
+    ts: String,
+    level: &'a str,
+    target: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fields: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel_id: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spans: Option<&'a [&'static str]>,
 }
 
 impl<S> Layer<S> for SplitFileLayer
@@ -569,6 +379,11 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let Some(ticket) = self.writer.begin() else {
+            self.writer.refusal();
+            return;
+        };
+        let limit = self.writer.max_event_bytes();
         // Determine which file to write to.
         //
         // Hot path: routing info is cached in span extensions.
@@ -601,20 +416,24 @@ where
         }
 
         // Get appropriate writer
-        let mut writer = match (source, driver_type, plugin_type) {
-            (Some(LogSource::Driver), Some(dt), _) => self.registry.driver_writer(dt),
-            (Some(LogSource::Plugin), _, Some(pt)) => self.registry.plugin_writer(pt),
-            _ => self.registry.get_host_writer(),
+        let file = match (source, driver_type, plugin_type) {
+            (Some(LogSource::Driver), Some(name), _) => format!("driver_{name}.log"),
+            (Some(LogSource::Plugin), _, Some(name)) => format!("plugin_{name}.log"),
+            _ => "host.log".to_owned(),
         };
-
-        // Format and write the event
-        let now = chrono::Utc::now();
+        let now = Utc::now();
         let level = event.metadata().level();
         let target = event.metadata().target();
-
-        // Collect message + fields (best-effort).
-        let mut ev_visitor = EventFieldsFormatter::default();
+        let mut ev_visitor = EventFieldsFormatter {
+            message: Text::new(limit),
+            fields: Text::new(limit),
+            has_fields: false,
+        };
         event.record(&mut ev_visitor);
+        if ev_visitor.message.failed || ev_visitor.fields.failed {
+            self.writer.refusal();
+            return;
+        }
 
         // Optional span fields (best-effort): channel_id + span stack names.
         let (channel_id, spans) = if self.include_span_fields {
@@ -624,6 +443,18 @@ where
                 // Walk from current to root.
                 let mut cur = Some(span);
                 while let Some(s) = cur {
+                    let maximum = limit / mem::size_of::<&str>();
+                    if names.len() >= maximum {
+                        self.writer.refusal();
+                        return;
+                    }
+                    if names.capacity() == names.len() {
+                        let target = names.capacity().saturating_mul(2).max(4).min(maximum);
+                        if names.try_reserve_exact(target - names.len()).is_err() {
+                            self.writer.refusal();
+                            return;
+                        }
+                    }
                     names.push(s.metadata().name());
                     if chan.is_none() {
                         let exts = s.extensions();
@@ -638,101 +469,63 @@ where
             (None, None)
         };
 
-        let line = match self.format {
-            LoggingFormat::Text => {
-                // Keep close to console output:
-                // - `target` (e.g. `sqlx::query`)
-                // - `message` (if present)
-                // - event fields (if present)
-                // - optional span context
-                let span_part = if let Some(spans) = &spans {
-                    if spans.is_empty() && channel_id.is_none() {
-                        String::new()
-                    } else {
-                        format!(
-                            " [spans={}]{}",
-                            spans.join("->"),
-                            channel_id
-                                .map(|v| format!(" channel_id={v}"))
-                                .unwrap_or_default()
-                        )
-                    }
-                } else {
-                    String::new()
-                };
-
-                if ev_visitor.has_fields {
-                    format!(
-                        "{} [{}] {}: {} {{{}}}{}\n",
-                        now.format("%Y-%m-%d %H:%M:%S%.3f"),
-                        level.as_str(),
-                        target,
-                        ev_visitor.message,
-                        ev_visitor.fields,
-                        span_part
-                    )
-                } else {
-                    format!(
-                        "{} [{}] {}: {}{}\n",
-                        now.format("%Y-%m-%d %H:%M:%S%.3f"),
-                        level.as_str(),
-                        target,
-                        ev_visitor.message,
-                        span_part
-                    )
-                }
-            }
-            LoggingFormat::Json => {
-                // Low-cardinality JSON line (best-effort field encoding).
-                let mut obj = serde_json::Map::new();
-                obj.insert(
-                    "ts".to_string(),
-                    serde_json::Value::String(
-                        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    ),
-                );
-                obj.insert(
-                    "level".to_string(),
-                    serde_json::Value::String(level.as_str().to_string()),
-                );
-                obj.insert(
-                    "target".to_string(),
-                    serde_json::Value::String(target.to_string()),
-                );
-                obj.insert(
-                    "message".to_string(),
-                    serde_json::Value::String(ev_visitor.message.clone()),
-                );
-                if ev_visitor.has_fields {
-                    obj.insert(
-                        "fields".to_string(),
-                        serde_json::Value::String(ev_visitor.fields.clone()),
-                    );
-                }
-                if let Some(v) = channel_id {
-                    obj.insert(
-                        "channel_id".to_string(),
-                        serde_json::Value::Number(v.into()),
-                    );
-                }
-                if let Some(spans) = spans {
-                    obj.insert(
-                        "spans".to_string(),
-                        serde_json::Value::Array(
-                            spans
-                                .into_iter()
-                                .map(|s| serde_json::Value::String(s.to_string()))
-                                .collect(),
-                        ),
-                    );
-                }
-                serde_json::Value::Object(obj).to_string() + "\n"
-            }
+        let mut line = Line {
+            bytes: Vec::new(),
+            limit,
         };
-
-        // Write to the non-blocking writer
-        // NonBlocking implements Write and is thread-safe (uses internal channel)
-        let _ = write!(writer, "{}", line);
+        let formatted = (|| -> StdResult<()> {
+            match self.format {
+                LoggingFormat::Text => {
+                    write!(
+                        line,
+                        "{} [{}] {}: {}",
+                        now.format("%Y-%m-%d %H:%M:%S%.3f"),
+                        level.as_str(),
+                        target,
+                        ev_visitor.message.value
+                    )?;
+                    if ev_visitor.has_fields {
+                        write!(line, " {{{}}}", ev_visitor.fields.value)?;
+                    }
+                    if let Some(names) = spans
+                        .as_deref()
+                        .filter(|names| !names.is_empty() || channel_id.is_some())
+                    {
+                        write!(line, " [spans=")?;
+                        for (index, name) in names.iter().enumerate() {
+                            if index != 0 {
+                                write!(line, "->")?;
+                            }
+                            write!(line, "{name}")?;
+                        }
+                        write!(line, "]")?;
+                        if let Some(id) = channel_id {
+                            write!(line, " channel_id={id}")?;
+                        }
+                    }
+                }
+                LoggingFormat::Json => serde_json::to_writer(
+                    &mut line,
+                    &JsonLine {
+                        ts: now.to_rfc3339_opts(SecondsFormat::Millis, true),
+                        level: level.as_str(),
+                        target,
+                        message: &ev_visitor.message.value,
+                        fields: ev_visitor
+                            .has_fields
+                            .then_some(ev_visitor.fields.value.as_str()),
+                        channel_id,
+                        spans: spans.as_deref(),
+                    },
+                )?,
+            }
+            line.write_all(b"\n")
+        })();
+        if formatted.is_err() {
+            self.writer.refusal();
+            return;
+        }
+        self.writer.submit(ticket, &self.policy, file, line.bytes);
     }
 
     fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {

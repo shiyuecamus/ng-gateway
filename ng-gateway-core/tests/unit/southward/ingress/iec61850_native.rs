@@ -2,35 +2,40 @@
 
 use super::*;
 use crate::southward::loader::SouthwardLoader;
+use ng_gateway_common::log::control::LogControlRuntime;
 use ng_gateway_domain::{
     domain::{driver::DriverArtifactIdentity, native_artifact::NativeImageLimits},
     enums::common::SourceType,
+    lifecycle::installation::RuntimePaths,
+    settings::LoggingControl,
 };
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use socket2::SockRef;
 use std::{
-    io,
+    env,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    iter,
     net::SocketAddr,
     path::PathBuf,
-    process::Command,
+    process::{self, Command},
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio::{
-    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{self as tokio_io, copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{oneshot, Notify},
-    time::timeout,
+    time::{self, timeout, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
-async fn read_native_tpkt(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+async fn read_native_tpkt(reader: &mut (impl AsyncRead + Unpin)) -> StdResult<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header).await?;
     let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
     if header[0] != 3 || header[1] != 0 || length < header.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(IoError::new(
+            StdErrorKind::InvalidData,
             "invalid TPKT header",
         ));
     }
@@ -40,10 +45,10 @@ async fn read_native_tpkt(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<V
     Ok(frame)
 }
 
-fn signal_overflow_peer(pid: u32, signal: &str) -> io::Result<()> {
-    if pid == 0 || pid == std::process::id() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+fn signal_overflow_peer(pid: u32, signal: &str) -> StdResult<()> {
+    if pid == 0 || pid == process::id() {
+        return Err(IoError::new(
+            StdErrorKind::InvalidInput,
             "invalid isolated peer PID",
         ));
     }
@@ -52,7 +57,7 @@ fn signal_overflow_peer(pid: u32, signal: &str) -> io::Result<()> {
         .arg(pid.to_string())
         .status()?;
     if !status.success() {
-        return Err(io::Error::other("isolated peer signal failed"));
+        return Err(IoError::other("isolated peer signal failed"));
     }
     Ok(())
 }
@@ -61,15 +66,15 @@ fn signal_overflow_peer(pid: u32, signal: &str) -> io::Result<()> {
 #[ignore = "requires the matching native cohort and a fixed-commit external reporting peer"]
 async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_owned(
 ) -> Result<(), Box<dyn Error>> {
-    let peer: SocketAddr = std::env::var("NG_IEC61850_CORE_PEER_ADDR")?.parse()?;
+    let peer: SocketAddr = env::var("NG_IEC61850_CORE_PEER_ADDR")?.parse()?;
     if !peer.ip().is_loopback() {
         return Err("native IEC test peer must use loopback".into());
     }
-    let library = PathBuf::from(std::env::var("NG_IEC61850_NATIVE_PATH")?);
+    let library = PathBuf::from(env::var("NG_IEC61850_NATIVE_PATH")?);
     if !library.is_absolute() || !library.is_file() {
         return Err("native IEC library path must be an existing absolute file".into());
     }
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => serde_json::json!({"kind":"brImplicitNoReservationField"}),
         "ed2" | "ed21" => serde_json::json!({"kind":"brTimed","seconds":60}),
@@ -84,7 +89,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
         let mut server = TcpStream::connect(peer).await?;
         tokio::select! {
             biased;
-            _ = proxy_close.notified() => Ok::<(), std::io::Error>(()),
+            _ = proxy_close.notified() => Ok::<(), IoError>(()),
             result = copy_bidirectional(&mut client, &mut server) => result.map(|_| ()),
         }
     });
@@ -98,7 +103,8 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
             max_concurrent_loads: 1,
         },
         &fixture.manager.allocation_budget,
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let probe = images.probe_driver(&library, SourceType::BuiltIn).await?;
     if probe.driver_type != "iec61850" {
@@ -119,6 +125,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
         Arc::clone(&fixture.manager.southward_registry),
         Arc::clone(&images),
         fixture.manager.host_runtime.clone(),
+        LogControlRuntime::new(LoggingControl::default().into()),
     );
     loader
         .load_driver_library(&library, 1, SourceType::BuiltIn, &identity)
@@ -277,7 +284,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
     let proxy_result = timeout(Duration::from_secs(3), proxy).await;
     let shutdown = fixture
         .manager
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(Instant::now() + Duration::from_secs(10))
         .await;
     observed?;
     proxy_result???;
@@ -289,19 +296,19 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
 #[ignore = "requires the matching native cohort and a fixed-commit buffered overflow peer"]
 async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
 ) -> Result<(), Box<dyn Error>> {
-    let peer: SocketAddr = std::env::var("NG_IEC61850_CORE_OVERFLOW_PEER_ADDR")?.parse()?;
+    let peer: SocketAddr = env::var("NG_IEC61850_CORE_OVERFLOW_PEER_ADDR")?.parse()?;
     if !peer.ip().is_loopback() {
         return Err("native overflow peer must use loopback".into());
     }
-    let pid: u32 = std::env::var("NG_IEC61850_CORE_OVERFLOW_PEER_PID")?.parse()?;
-    if pid == 0 || pid == std::process::id() {
+    let pid: u32 = env::var("NG_IEC61850_CORE_OVERFLOW_PEER_PID")?.parse()?;
+    if pid == 0 || pid == process::id() {
         return Err("native overflow peer PID is invalid".into());
     }
-    let library = PathBuf::from(std::env::var("NG_IEC61850_NATIVE_PATH")?);
+    let library = PathBuf::from(env::var("NG_IEC61850_NATIVE_PATH")?);
     if !library.is_absolute() || !library.is_file() {
         return Err("native IEC library path must be an existing absolute file".into());
     }
-    let reservation = match std::env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
+    let reservation = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
         "ed1" => serde_json::json!({"kind":"brImplicitNoReservationField"}),
         "ed2" | "ed21" => serde_json::json!({"kind":"brTimed","seconds":60}),
         _ => return Err("unsupported native overflow peer edition".into()),
@@ -330,7 +337,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                 let (mut client_reader, mut client_writer) = client.into_split();
                 let (mut server_reader, mut server_writer) = server.into_split();
                 let upstream = tokio::spawn(async move {
-                    tokio::io::copy(&mut client_reader, &mut server_writer).await
+                    tokio_io::copy(&mut client_reader, &mut server_writer).await
                 });
                 let mut paused = false;
                 loop {
@@ -338,27 +345,27 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                         biased;
                         _ = proxy_stop.cancelled() => break,
                         result = &mut pause_receiver, if !paused => {
-                            result.map_err(|_| io::Error::other("pause request was cancelled"))?;
+                            result.map_err(|_| IoError::other("pause request was cancelled"))?;
                             paused = true;
-                            paused_sender.take().ok_or_else(|| io::Error::other("pause repeated"))?
-                                .send(()).map_err(|_| io::Error::other("pause observer vanished"))?;
+                            paused_sender.take().ok_or_else(|| IoError::other("pause repeated"))?
+                                .send(()).map_err(|_| IoError::other("pause observer vanished"))?;
                             tokio::select! {
                                 biased;
                                 _ = proxy_stop.cancelled() => break,
-                                result = &mut resume_receiver => result.map_err(|_| io::Error::other("resume request was cancelled"))?,
+                                result = &mut resume_receiver => result.map_err(|_| IoError::other("resume request was cancelled"))?,
                             }
                             continue;
                         }
                         result = read_native_tpkt(&mut server_reader) => match result {
                             Ok(frame) => frame,
-                            Err(cause) if matches!(cause.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) => break,
+                            Err(cause) if matches!(cause.kind(), StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset) => break,
                             Err(cause) => return Err(cause),
                         },
                     };
                     if let Err(cause) = client_writer.write_all(&frame).await {
                         if matches!(
                             cause.kind(),
-                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                            StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                         ) {
                             break;
                         }
@@ -377,7 +384,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                 }
             }
         }
-        Ok::<usize, io::Error>(proxy_associations.load(Ordering::Acquire))
+        Ok::<usize, IoError>(proxy_associations.load(Ordering::Acquire))
     });
 
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
@@ -389,7 +396,8 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             max_concurrent_loads: 1,
         },
         &fixture.manager.allocation_budget,
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let probe = images.probe_driver(&library, SourceType::BuiltIn).await?;
     if probe.driver_type != "iec61850" {
@@ -410,6 +418,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
         Arc::clone(&fixture.manager.southward_registry),
         Arc::clone(&images),
         fixture.manager.host_runtime.clone(),
+        LogControlRuntime::new(LoggingControl::default().into()),
     );
     loader
         .load_driver_library(&library, 1, SourceType::BuiltIn, &identity)
@@ -423,7 +432,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     backoff.max_interval_ms = 3000;
     backoff.randomization_factor = 0.0;
     let reference = |item: &str| serde_json::json!({"domain":"SampleIEDDevice1","item":item});
-    let members = std::iter::once("LLN0$ST$Mod$q".to_string())
+    let members = iter::once("LLN0$ST$Mod$q".to_string())
         .chain((0..9).map(|index| format!("LLN0$ST$SegBlob$b{index}")))
         .map(|item| serde_json::json!({"variable":reference(&item),"selection":[]}))
         .collect::<Vec<_>>();
@@ -503,9 +512,9 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             .map_err(|_| "overflow proxy did not accept pause")?;
         timeout(Duration::from_secs(2), paused_receiver)
             .await
-            .map_err(|_| io::Error::other("native overflow proxy pause deadline elapsed"))??;
+            .map_err(|_| IoError::other("native overflow proxy pause deadline elapsed"))??;
         signal_overflow_peer(pid, "-USR1")?;
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        time::sleep(Duration::from_secs(5)).await;
         resume_sender
             .send(())
             .map_err(|_| "overflow proxy did not resume")?;
@@ -529,7 +538,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                 }
                 tokio::select! {
                     _ = fixture.bus.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(20)) => {},
+                    _ = time::sleep(Duration::from_millis(20)) => {},
                 }
             }
         })
@@ -541,7 +550,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             });
             let freshness = fixture.manager.get_device_snapshot(10)
                 .map(|snapshot| format!("{:?}", snapshot.telemetry[&7].sample.freshness));
-            io::Error::other(format!("overflow Stale deadline elapsed: {state:?}, freshness={freshness:?}, associations={}", associations.load(Ordering::Acquire)))
+            IoError::other(format!("overflow Stale deadline elapsed: {state:?}, freshness={freshness:?}, associations={}", associations.load(Ordering::Acquire)))
         })?;
         if stale.telemetry[&7].sample.value.is_none() {
             return Err("overflow stale transition erased the last observed value".into());
@@ -577,7 +586,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                 }
                 tokio::select! {
                     _ = fixture.bus.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(20)) => {},
+                    _ = time::sleep(Duration::from_millis(20)) => {},
                 }
             }
         })
@@ -591,7 +600,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                 format!("{:?}, epoch={:?}", snapshot.telemetry[&7].sample.freshness,
                     snapshot.telemetry[&7].sample.origin.session_epoch)
             });
-            io::Error::other(format!("overflow recovery deadline elapsed: {state:?}, freshness={freshness:?}, associations={}", associations.load(Ordering::Acquire)))
+            IoError::other(format!("overflow recovery deadline elapsed: {state:?}, freshness={freshness:?}, associations={}", associations.load(Ordering::Acquire)))
         })?;
         if recovered.telemetry[&7].observation_revision <= stale.telemetry[&7].observation_revision
             || associations.load(Ordering::Acquire) < 2
@@ -615,7 +624,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     let _ = signal_overflow_peer(pid, "-USR2");
     let shutdown = fixture
         .manager
-        .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .shutdown(Instant::now() + Duration::from_secs(10))
         .await;
     stop_proxy.cancel();
     let proxy_result = timeout(Duration::from_secs(3), proxy).await;

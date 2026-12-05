@@ -15,7 +15,10 @@ use crate::{
     northward::NorthwardData,
 };
 
-use std::{fmt, time::Instant};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    time::Instant,
+};
 
 /// Original channel admission retained for the native driver's lifetime.
 pub struct NativeSampleIngress {
@@ -49,8 +52,8 @@ impl NativeSampleIngress {
     }
 }
 
-impl fmt::Debug for NativeSampleIngress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for NativeSampleIngress {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("NativeSampleIngress")
             .finish_non_exhaustive()

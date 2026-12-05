@@ -11,13 +11,24 @@ use super::{
     value_codec,
     write::Write,
 };
+use crate::{
+    control::{self, WriteProgress},
+    write::Data,
+};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
-use ng_gateway_models::{control::phase::ControlSendPhase, sample::PointSample, value::NGValue};
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+    },
+    sample::PointSample,
+    value::NGValue,
+};
 use ng_gateway_sdk::{
-    collection::output::CollectionOutput,
-    control::{ControlContext, ControlOutcome},
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
         codec::ValueCodec, concurrency::CollectorConcurrencyProfile, supervised::SouthwardHandle,
@@ -25,7 +36,12 @@ use ng_gateway_sdk::{
         RuntimeParameter, RuntimePoint,
     },
 };
-use std::{sync::Arc, time::Duration as StdDuration};
+use std::{
+    mem,
+    sync::Arc,
+    time::{Duration as StdDuration, Instant},
+};
+use tokio::time;
 use tokio_modbus::{
     client::Client,
     slave::{Slave, SlaveContext as _},
@@ -77,9 +93,9 @@ impl ModbusHandle {
         owner: &Connection,
         input: Input,
         slave: Slave,
-        collection: &ng_gateway_sdk::collection::CollectionContext,
+        collection: &CollectionContext,
     ) -> DriverResult<NorthwardReadResult> {
-        let local = std::time::Instant::now()
+        let local = Instant::now()
             .checked_add(StdDuration::from_millis(
                 self.inner.connection_policy.read_timeout_ms,
             ))
@@ -104,7 +120,7 @@ impl ModbusHandle {
             biased;
             _ = owner.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
             _ = collection.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(StdDuration::ZERO)),
+            _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(StdDuration::ZERO)),
             response = native.call(request) => response.map_err(|error| DriverError::ExecutionError(error.to_string()))?,
         };
         let response = match response {
@@ -168,9 +184,9 @@ impl ModbusHandle {
             plan.range()
                 .map_err(|error| DriverError::ValidationError(error.to_string()))?;
         }
-        let actual = ng_gateway_models::control::binding::ControlBinding {
+        let actual = ControlBinding {
             authority_id: context.target().binding.authority_id,
-            footprints: crate::control::footprints(slave.0, &plans)?,
+            footprints: control::footprints(slave.0, &plans)?,
             requires_termination: false,
             requires_release: false,
         };
@@ -188,16 +204,16 @@ impl ModbusHandle {
                 plans
                     .iter()
                     .map(|plan| match &plan.data {
-                        crate::write::Data::Coils(values) => values.capacity(),
-                        crate::write::Data::Registers(values) => values.capacity() * 2,
+                        Data::Coils(values) => values.capacity(),
+                        Data::Registers(values) => values.capacity() * 2,
                         _ => 0,
                     })
                     .sum::<usize>()
-                    + plans.capacity() * std::mem::size_of::<Write>()
+                    + plans.capacity() * mem::size_of::<Write>()
                     + 260,
             )
             .await?;
-        let mut progress = crate::control::WriteProgress {
+        let mut progress = WriteProgress {
             total: plans.len(),
             ..Default::default()
         };
@@ -205,7 +221,7 @@ impl ModbusHandle {
             biased;
             _ = owner.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
             _ = context.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(context.deadline().into()) => return Err(DriverError::Timeout(StdDuration::ZERO)),
+            _ = time::sleep_until(context.deadline().into()) => return Err(DriverError::Timeout(StdDuration::ZERO)),
             grant = context.before_send(phase) => grant,
         };
         grant?;
@@ -222,7 +238,7 @@ impl ModbusHandle {
                 biased;
                 _ = owner.cancellation().cancelled() => None,
                 _ = context.cancellation().cancelled() => None,
-                _ = tokio::time::sleep_until(context.deadline().into()) => None,
+                _ = time::sleep_until(context.deadline().into()) => None,
                 result = lease.native()?.call(request) => Some(result),
             };
             // A dispatch grant or buffered request is not proof of an attempted physical send.
@@ -267,7 +283,7 @@ impl ModbusHandle {
         &self,
         slave_id: u8,
         items: &[CollectItem],
-        collection: &ng_gateway_sdk::collection::CollectionContext,
+        collection: &CollectionContext,
     ) -> DriverResult<CollectionOutput> {
         let mut output = CollectionOutput::new(
             collection,
@@ -471,16 +487,16 @@ impl ModbusHandle {
 impl SouthwardHandle for ModbusHandle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
-        request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
-        if matches!(&request, ng_gateway_sdk::control::ControlBindingRequest::Action { parameters, .. } if parameters.len() > self.inner.config.max_planning_inputs)
+        authority_id: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        if matches!(&request, ControlBindingRequest::Action { parameters, .. } if parameters.len() > self.inner.config.max_planning_inputs)
         {
             return Err(DriverError::ResourceExhausted {
                 resource: "Modbus original action parameters".into(),
             });
         }
-        crate::control::resolve(
+        control::resolve(
             authority_id,
             request,
             self.inner.config.byte_order,
@@ -508,8 +524,8 @@ impl SouthwardHandle for ModbusHandle {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: ng_gateway_sdk::collection::CollectionContext,
-    ) -> DriverResult<ng_gateway_sdk::collection::CollectionOutcome> {
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
         let output = context
             .run(async {
                 let (device, _) = items.first().ok_or(DriverError::ValidationError(
@@ -545,7 +561,7 @@ impl SouthwardHandle for ModbusHandle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Action {
+            ControlBindingRequest::Action {
                 device: device.as_ref(),
                 action: action.as_ref(),
                 parameters: &parameters,
@@ -560,7 +576,7 @@ impl SouthwardHandle for ModbusHandle {
         let device = device.downcast_ref::<ModbusDevice>().ok_or_else(|| {
             DriverError::ConfigurationError("RuntimeDevice is not ModbusDevice".into())
         })?;
-        let plans = crate::control::prepare_action(
+        let plans = control::prepare_action(
             &parameters,
             self.inner.config.byte_order,
             self.inner.config.word_order,
@@ -592,7 +608,7 @@ impl SouthwardHandle for ModbusHandle {
         }
         let actual = self.resolve_control_binding(
             authorization.binding.authority_id,
-            ng_gateway_sdk::control::ControlBindingRequest::Point {
+            ControlBindingRequest::Point {
                 device: device.as_ref(),
                 point: point.as_ref(),
                 value,
@@ -610,7 +626,7 @@ impl SouthwardHandle for ModbusHandle {
         let point = point.downcast_ref::<ModbusPoint>().ok_or_else(|| {
             DriverError::ConfigurationError("RuntimePoint is not ModbusPoint".into())
         })?;
-        let plan = crate::control::prepare_point(
+        let plan = control::prepare_point(
             point,
             value,
             self.inner.config.byte_order,

@@ -1,3 +1,9 @@
+#[cfg(feature = "modbus")]
+use crate::protocol::modbus::{self, ModbusChannelRuntimeArgs};
+#[cfg(feature = "opcua")]
+use crate::protocol::opcua::{self, OpcuaChannelRuntimeArgs};
+use serde_json::Value;
+use tracing::Level;
 mod control_api;
 mod ingress;
 mod metrics;
@@ -5,7 +11,7 @@ mod protocol;
 mod scenarios;
 mod stats;
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, Context, Error as AnyhowError, Result as AnyhowResult};
 use clap::{Parser, ValueEnum};
 use control_api::ControlApi;
 use metrics::{sample_for, MetricsSummary};
@@ -21,7 +27,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::time::MissedTickBehavior;
+use tokio::{
+    sync::watch::{self, Receiver},
+    task::JoinSet,
+    time::{self, MissedTickBehavior},
+};
 
 // ───────────────────────────────────────────────────────────────────────────
 // CLI
@@ -169,10 +179,8 @@ impl ProtocolOpt {
 // ───────────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+async fn main() -> AnyhowResult<()> {
+    tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
     let cli = Cli::parse();
     let mut rows: Vec<BenchRow> = Vec::new();
@@ -255,7 +263,7 @@ async fn run_driver_scenario(
     scenario: &Scenario,
     protocol: ProtocolOpt,
     api_client: Option<&ControlApi>,
-) -> anyhow::Result<BenchRow> {
+) -> AnyhowResult<BenchRow> {
     let warmup = Duration::from_secs(cli.warmup_secs);
     let duration = Duration::from_secs(cli.duration_secs);
     let sample_interval = Duration::from_millis(cli.sample_interval_ms.max(1));
@@ -273,7 +281,7 @@ async fn run_driver_scenario(
 
         // Measurement phase.
         let (controls_done, completion) =
-            tokio::sync::watch::channel(scenario.kind != ScenarioKind::CollectAndDownlink);
+            watch::channel(scenario.kind != ScenarioKind::CollectAndDownlink);
         let collect_fut =
             run_collect_phase(&channels, scenario.period_ms, duration, Some(completion));
         let metrics_fut = sample_for(duration, sample_interval);
@@ -286,7 +294,7 @@ async fn run_driver_scenario(
             ScenarioKind::CollectAndDownlink => {
                 let downlink_fut = async {
                     // Let collectors enter steady state before measuring downlink.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    time::sleep(Duration::from_secs(1)).await;
                     let measured = run_api_downlink_phase(
                         api_client.ok_or_else(|| {
                             anyhow!("scenario 7 requires authenticated host controls")
@@ -351,7 +359,7 @@ async fn run_api_scenario(
     cli: &Cli,
     scenario: &Scenario,
     api_client: &ControlApi,
-) -> anyhow::Result<BenchRow> {
+) -> AnyhowResult<BenchRow> {
     let downlink = run_api_downlink_phase(api_client, cli).await?;
 
     Ok(BenchRow {
@@ -370,30 +378,29 @@ async fn build_channels(
     cli: &Cli,
     scenario: &Scenario,
     protocol: ProtocolOpt,
-) -> anyhow::Result<Vec<Arc<ChannelRuntime>>> {
+) -> AnyhowResult<Vec<Arc<ChannelRuntime>>> {
     let mut channels = Vec::with_capacity(scenario.channel_count);
     for ch_idx in 0..scenario.channel_count {
         let ch = match protocol {
             ProtocolOpt::Modbus => {
                 #[cfg(feature = "modbus")]
                 {
-                    protocol::modbus::build_modbus_channel_runtime(
-                        protocol::modbus::ModbusChannelRuntimeArgs {
-                            channel_idx: ch_idx,
-                            devices_per_channel: scenario.devices_per_channel,
-                            points_per_device: scenario.points_per_device,
-                            period_ms: scenario.period_ms,
-                            host: cli.modbus_host.clone().ok_or_else(|| {
-                                anyhow!("--modbus-host is required for collection")
-                            })?,
-                            port: cli.modbus_port,
-                            slave_id_base: cli.modbus_slave_id,
-                            slave_id_max: cli.modbus_slave_id_max,
-                            address_base: cli.modbus_address_base,
-                            address_step: cli.modbus_address_step,
-                            tcp_pool_size: cli.modbus_tcp_pool_size,
-                        },
-                    )
+                    modbus::build_modbus_channel_runtime(ModbusChannelRuntimeArgs {
+                        channel_idx: ch_idx,
+                        devices_per_channel: scenario.devices_per_channel,
+                        points_per_device: scenario.points_per_device,
+                        period_ms: scenario.period_ms,
+                        host: cli
+                            .modbus_host
+                            .clone()
+                            .ok_or_else(|| anyhow!("--modbus-host is required for collection"))?,
+                        port: cli.modbus_port,
+                        slave_id_base: cli.modbus_slave_id,
+                        slave_id_max: cli.modbus_slave_id_max,
+                        address_base: cli.modbus_address_base,
+                        address_step: cli.modbus_address_step,
+                        tcp_pool_size: cli.modbus_tcp_pool_size,
+                    })
                     .await
                     .map_err(|e| anyhow!(e))?
                 }
@@ -407,23 +414,21 @@ async fn build_channels(
             ProtocolOpt::Opcua => {
                 #[cfg(feature = "opcua")]
                 {
-                    protocol::opcua::build_opcua_channel_runtime(
-                        protocol::opcua::OpcuaChannelRuntimeArgs {
-                            channel_idx: ch_idx,
-                            devices_per_channel: scenario.devices_per_channel,
-                            points_per_device: scenario.points_per_device,
-                            period_ms: scenario.period_ms,
-                            endpoint_url: cli.opcua_endpoint.clone().ok_or_else(|| {
-                                anyhow!("--opcua-endpoint is required for collection")
-                            })?,
-                            application_name: cli.opcua_application_name.clone(),
-                            application_uri: cli.opcua_application_uri.clone(),
-                            node_id_start: cli.opcua_node_id_start,
-                            namespace_uri: cli.opcua_namespace_uri.clone().ok_or_else(|| {
-                                anyhow!("--opcua-namespace-uri is required for collection")
-                            })?,
-                        },
-                    )
+                    opcua::build_opcua_channel_runtime(OpcuaChannelRuntimeArgs {
+                        channel_idx: ch_idx,
+                        devices_per_channel: scenario.devices_per_channel,
+                        points_per_device: scenario.points_per_device,
+                        period_ms: scenario.period_ms,
+                        endpoint_url: cli.opcua_endpoint.clone().ok_or_else(|| {
+                            anyhow!("--opcua-endpoint is required for collection")
+                        })?,
+                        application_name: cli.opcua_application_name.clone(),
+                        application_uri: cli.opcua_application_uri.clone(),
+                        node_id_start: cli.opcua_node_id_start,
+                        namespace_uri: cli.opcua_namespace_uri.clone().ok_or_else(|| {
+                            anyhow!("--opcua-namespace-uri is required for collection")
+                        })?,
+                    })
                     .await
                     .map_err(|e| anyhow!(e))?
                 }
@@ -451,8 +456,8 @@ async fn run_collect_phase(
     channels: &[Arc<ChannelRuntime>],
     period_ms: u32,
     duration: Duration,
-    controls_done: Option<tokio::sync::watch::Receiver<bool>>,
-) -> anyhow::Result<(DurationStats, usize, u64)> {
+    controls_done: Option<Receiver<bool>>,
+) -> AnyhowResult<(DurationStats, usize, u64)> {
     let period = Duration::from_millis(period_ms.max(1) as u64);
     let end_at = Instant::now()
         .checked_add(duration)
@@ -463,7 +468,7 @@ async fn run_collect_phase(
     }
     let record_latency = controls_done.is_some();
 
-    let mut handles = tokio::task::JoinSet::new();
+    let mut handles = JoinSet::new();
     for ch in channels.iter() {
         let ch = Arc::clone(ch);
         let controls_done = controls_done.clone();
@@ -472,7 +477,7 @@ async fn run_collect_phase(
             let mut collected_points: usize = 0;
             let mut cycles: u64 = 0;
 
-            let mut ticker = tokio::time::interval(period);
+            let mut ticker = time::interval(period);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
             while Instant::now() < end_at
@@ -494,7 +499,7 @@ async fn run_collect_phase(
                 cycles = cycles.saturating_add(1);
             }
 
-            Ok::<_, anyhow::Error>((stats, collected_points, cycles))
+            Ok::<_, AnyhowError>((stats, collected_points, cycles))
         });
     }
 
@@ -525,7 +530,7 @@ fn count_point_values(list: &[NorthwardData]) -> usize {
 }
 
 /// Validate the complete caller intent before opening any driver or HTTP connection.
-fn validate_control_args(cli: &Cli) -> anyhow::Result<()> {
+fn validate_control_args(cli: &Cli) -> AnyhowResult<()> {
     if cli.control_point_ids.is_empty()
         || cli.control_point_ids.iter().any(|id| *id <= 0)
         || cli.control_point_ids.iter().collect::<BTreeSet<_>>().len()
@@ -544,7 +549,7 @@ fn validate_control_args(cli: &Cli) -> anyhow::Result<()> {
             "control value exceeds the benchmark's 64 KiB request budget"
         ));
     }
-    serde_json::from_str::<serde_json::Value>(value).context("invalid control JSON value")?;
+    serde_json::from_str::<Value>(value).context("invalid control JSON value")?;
     if cli.control_iterations == 0
         || cli.control_timeout_ms == 0
         || cli.control_poll_ms == 0
@@ -560,9 +565,9 @@ fn validate_control_args(cli: &Cli) -> anyhow::Result<()> {
 }
 
 /// Report durable states separately; API admission never increments service acceptance.
-async fn run_api_downlink_phase(api: &ControlApi, cli: &Cli) -> anyhow::Result<DownlinkStats> {
+async fn run_api_downlink_phase(api: &ControlApi, cli: &Cli) -> AnyhowResult<DownlinkStats> {
     validate_control_args(cli)?;
-    let value: serde_json::Value = serde_json::from_str(
+    let value: Value = serde_json::from_str(
         cli.control_value_json
             .as_deref()
             .ok_or_else(|| anyhow!("--control-value-json is required"))?,
@@ -659,7 +664,7 @@ struct BenchRow {
 // ───────────────────────────────────────────────────────────────────────────
 
 /// Preserve original latency samples without allocating a second JSON data tree.
-fn write_raw_latency(path: &Path, rows: &[BenchRow]) -> anyhow::Result<()> {
+fn write_raw_latency(path: &Path, rows: &[BenchRow]) -> AnyhowResult<()> {
     #[derive(serde::Serialize)]
     struct Series<'a> {
         scenario: u8,
@@ -795,10 +800,11 @@ fn print_downlink_table(rows: &[BenchRow]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::anyhow::Result as AnyhowResult;
 
     #[test]
     fn control_workloads_require_explicit_persisted_ids_and_values_without_legacy_mapping(
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         let missing = Cli::try_parse_from(["bench", "--scenario", "7"])?;
         assert!(validate_control_args(&missing).is_err());
         assert!(missing.modbus_host.is_none() && missing.opcua_endpoint.is_none());

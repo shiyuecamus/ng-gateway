@@ -1,7 +1,10 @@
 //! Allocation-only preflight for the pinned official v4 checkpoint codec version one.
 
 use rumqttc::{PersistedFilter, PersistedIncomingQos2, PersistedRequest, PersistedSession};
-use std::{io, mem::size_of};
+use std::{
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    mem::size_of,
+};
 
 /// Checked public data allocation required by canonical decode, before it can reserve vectors.
 pub(super) struct DecodeLayout {
@@ -15,7 +18,7 @@ struct Cursor<'a> {
 }
 
 impl DecodeLayout {
-    pub(super) fn inspect(bytes: &[u8]) -> io::Result<Self> {
+    pub(super) fn inspect(bytes: &[u8]) -> StdResult<Self> {
         let mut cursor = Cursor {
             bytes,
             position: 0,
@@ -69,24 +72,24 @@ impl DecodeLayout {
 }
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, count: usize) -> io::Result<&'a [u8]> {
+    fn take(&mut self, count: usize) -> StdResult<&'a [u8]> {
         let end = self.position.checked_add(count).ok_or_else(invalid)?;
         let value = self.bytes.get(self.position..end).ok_or_else(invalid)?;
         self.position = end;
         Ok(value)
     }
 
-    fn length(&mut self) -> io::Result<usize> {
+    fn length(&mut self) -> StdResult<usize> {
         let bytes = self.take(4)?;
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
     }
 
-    fn charge(&mut self, bytes: usize) -> io::Result<()> {
+    fn charge(&mut self, bytes: usize) -> StdResult<()> {
         self.allocation = self.allocation.checked_add(bytes).ok_or_else(invalid)?;
         Ok(())
     }
 
-    fn binary(&mut self) -> io::Result<()> {
+    fn binary(&mut self) -> StdResult<()> {
         let length = self.length()?;
         if length > 268_435_455 {
             return Err(invalid());
@@ -95,7 +98,7 @@ impl<'a> Cursor<'a> {
         self.charge(length)
     }
 
-    fn count(&mut self, minimum_wire: usize, item_bytes: usize) -> io::Result<usize> {
+    fn count(&mut self, minimum_wire: usize, item_bytes: usize) -> StdResult<usize> {
         let count = self.length()?;
         if count > 1_000_000 || count > (self.bytes.len() - self.position) / minimum_wire {
             return Err(invalid());
@@ -105,9 +108,9 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
+fn invalid() -> IoError {
+    IoError::new(
+        StdErrorKind::InvalidData,
         "invalid native MQTT checkpoint allocation layout",
     )
 }

@@ -1,7 +1,16 @@
-use super::{create, state::ConnectionConfig, Connection, ConnectionLifecycle, Error};
-use crate::framing::Codec;
+use super::{
+    control_tests::connect_socket, state::ConnectionConfig, Connection, ConnectionLifecycle, Error,
+};
+use crate::{connection::interrogation_tests, framing::Codec};
+use anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
+use ng_gateway_error::capability::CapabilityError;
+use ng_gateway_sdk::{
+    admission::{ByteBudget, ByteLease},
+    cancellation::Authority,
+    capability::{Context, ResponseReservation},
+};
 use ng_proto_iec104::{
     asdu::{Asdu, Cause, TypeId},
     frame::{Apdu, Function, Kind},
@@ -14,7 +23,7 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    task::JoinHandle,
+    task::{self, JoinHandle},
     time::timeout,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
@@ -29,40 +38,31 @@ struct Link {
 /// Completing the writer and GI exchange cannot revoke the SDK work used to encode its reply.
 #[tokio::test]
 async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encodes_reply(
-) -> anyhow::Result<()> {
-    struct Reservation(ng_gateway_sdk::admission::ByteBudget);
-    impl ng_gateway_sdk::capability::ResponseReservation for Reservation {
+) -> AnyhowResult<()> {
+    struct Reservation(ByteBudget);
+    impl ResponseReservation for Reservation {
         fn response_limit(&self) -> usize {
             128
         }
-        fn allocation_budget(&self) -> &ng_gateway_sdk::admission::ByteBudget {
+        fn allocation_budget(&self) -> &ByteBudget {
             &self.0
         }
-        fn reserve_response(
-            &self,
-            bytes: usize,
-        ) -> Result<
-            ng_gateway_sdk::admission::ByteLease,
-            ng_gateway_error::capability::CapabilityError,
-        > {
-            self.0.reserve(bytes).ok_or(
-                ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+        fn reserve_response(&self, bytes: usize) -> Result<ByteLease, CapabilityError> {
+            self.0
+                .reserve(bytes)
+                .ok_or(CapabilityError::ResourceExhausted {
                     resource: "GI response fixture",
-                },
-            )
+                })
         }
     }
     let mut link = Link::open(ConnectionConfig::default()).await?;
     let budget = {
-        let root =
-            ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_sdk::admission::ByteBudget::try_new(
-            root.checked_add(65536).expect("test quota total"),
-        )
-        .expect("test budget admission")
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
+            .expect("test budget admission")
     };
-    let root = ng_gateway_sdk::cancellation::Authority::new(budget.clone())?;
-    let context = ng_gateway_sdk::capability::Context::new(
+    let root = Authority::new(budget.clone())?;
+    let context = Context::new(
         Instant::now() + Duration::from_secs(2),
         root,
         Arc::new(Reservation(budget.clone())),
@@ -80,7 +80,7 @@ async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encode
             .await?;
         work.check()?;
         let reply = work.respond(&())?;
-        Ok::<_, anyhow::Error>((completion, reply))
+        Ok::<_, AnyhowError>((completion, reply))
     });
     let frame = link.information().await?;
     let asdu = frame
@@ -98,7 +98,7 @@ async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encode
     drop(context);
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::control_bytes().expect("root layout")
     );
     link.stop().await
 }
@@ -106,7 +106,7 @@ async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encode
 /// The caller is observed after its first poll enqueues a real bounded request.
 /// Drop must close both native queue gates before a later S-ACK frees the window.
 #[tokio::test]
-async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> anyhow::Result<()> {
+async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> AnyhowResult<()> {
     let mut link = Link::open(ConnectionConfig {
         k_window: 1,
         w_threshold: 1,
@@ -140,7 +140,7 @@ async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> anyhow::
             if dequeued {
                 break;
             }
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
     })
     .await?;
@@ -185,7 +185,7 @@ async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> anyhow::
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let frame = link.information().await?;
     assert!(matches!(frame.header.kind(),Kind::Information {send,..}if u16::from(send)==2));
@@ -203,7 +203,7 @@ async fn dropped_queued_read_cannot_escape_when_the_window_reopens() -> anyhow::
 
 /// Native P/N and exact echo prove rejection without a positive acceptance.
 #[tokio::test]
-async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> anyhow::Result<()> {
+async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> AnyhowResult<()> {
     let mut link = Link::open(ConnectionConfig {
         send_queue_capacity: 1,
         ..Default::default()
@@ -218,7 +218,7 @@ async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> a
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let mut request = link
         .information()
@@ -238,12 +238,12 @@ async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> a
     let next = tokio::spawn(async move {
         session
             .interrogate(
-                super::interrogation_tests::request(101, 5)?,
+                interrogation_tests::request(101, 5)?,
                 Instant::now() + Duration::from_secs(2),
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let request = link
         .information()
@@ -260,9 +260,10 @@ async fn rejected_counter_read_returns_exact_facts_and_releases_its_owner() -> a
 }
 
 impl Link {
-    async fn open(config: ConnectionConfig) -> anyhow::Result<Self> {
+    async fn open(config: ConnectionConfig) -> AnyhowResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let (session, event_loop) = create(listener.local_addr()?, config);
+        let client = connect_socket(&listener, &config).await?;
+        let (session, event_loop) = Connection::with_stream(config, client);
         let cancel = event_loop.cancel_token();
         let owner = event_loop.spawn();
         let (stream, _) = timeout(Duration::from_secs(2), listener.accept()).await??;
@@ -291,7 +292,7 @@ impl Link {
         })
     }
 
-    async fn information(&mut self) -> anyhow::Result<Apdu> {
+    async fn information(&mut self) -> AnyhowResult<Apdu> {
         timeout(Duration::from_secs(2), async {
             loop {
                 let frame = self
@@ -313,7 +314,7 @@ impl Link {
         cause: Cause,
         send: u16,
         receive: u16,
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         let mut response = request.clone();
         response.identifier.transmission.cause = cause;
         self.peer
@@ -322,14 +323,14 @@ impl Link {
         Ok(())
     }
 
-    async fn stop(self) -> anyhow::Result<()> {
+    async fn stop(self) -> AnyhowResult<()> {
         self.cancel.cancel();
         timeout(Duration::from_secs(2), self.owner).await??;
         Ok(())
     }
 }
 
-fn request(type_id: u8, qualifier: u8) -> anyhow::Result<Asdu> {
+fn request(type_id: u8, qualifier: u8) -> AnyhowResult<Asdu> {
     Ok(Asdu::try_from(Bytes::from(vec![
         type_id, 1, 6, 9, 0x34, 0x12, 0, 0, 0, qualifier,
     ]))?)
@@ -337,7 +338,7 @@ fn request(type_id: u8, qualifier: u8) -> anyhow::Result<Asdu> {
 
 /// S/I acknowledgements and unrelated service echoes do not prove acceptance.
 #[tokio::test]
-async fn read_completion_requires_original_apci_causality_and_ordered_echo() -> anyhow::Result<()> {
+async fn read_completion_requires_original_apci_causality_and_ordered_echo() -> AnyhowResult<()> {
     let mut link = Link::open(ConnectionConfig::default()).await?;
     let session = Arc::clone(&link.session);
     let mut query = tokio::spawn(async move {
@@ -348,7 +349,7 @@ async fn read_completion_requires_original_apci_causality_and_ordered_echo() -> 
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let sent = link
         .information()
@@ -386,7 +387,7 @@ async fn read_completion_requires_original_apci_causality_and_ordered_echo() -> 
 /// An expired caller leaves one original fence; counter reads and subsequent
 /// qualified late completion cannot be confused with a fresh general request.
 #[tokio::test]
-async fn deadline_retains_the_read_fence_without_blocking_another_service() -> anyhow::Result<()> {
+async fn deadline_retains_the_read_fence_without_blocking_another_service() -> AnyhowResult<()> {
     let config = ConnectionConfig {
         send_queue_capacity: 2,
         ..Default::default()
@@ -430,7 +431,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let ci = link.information().await?;
     assert!(matches!(ci.header.kind(), Kind::Information { send, .. } if u16::from(send)==1));
@@ -464,7 +465,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let new = link.information().await?;
     assert!(matches!(new.header.kind(), Kind::Information { send, .. } if u16::from(send)==2));
@@ -482,7 +483,7 @@ async fn deadline_retains_the_read_fence_without_blocking_another_service() -> a
 
 /// Application termination bypasses a completely full ordinary monitoring queue.
 #[tokio::test]
-async fn interrogation_survives_saturated_monitoring_admission() -> anyhow::Result<()> {
+async fn interrogation_survives_saturated_monitoring_admission() -> AnyhowResult<()> {
     let mut link = Link::open(ConnectionConfig::default()).await?;
     let session = Arc::clone(&link.session);
     let query = tokio::spawn(async move {
@@ -493,7 +494,7 @@ async fn interrogation_survives_saturated_monitoring_admission() -> anyhow::Resu
                 CancellationToken::new().into(),
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(AnyhowError::from)
     });
     let sent = link
         .information()
@@ -525,7 +526,7 @@ async fn interrogation_survives_saturated_monitoring_admission() -> anyhow::Resu
 /// Retention and shutdown are observable, rather than freeing an unresolved
 /// owner's reservation on an HTTP/caller timeout.
 #[tokio::test]
-async fn retained_query_capacity_and_shutdown_do_not_masquerade_as_completion() -> anyhow::Result<()>
+async fn retained_query_capacity_and_shutdown_do_not_masquerade_as_completion() -> AnyhowResult<()>
 {
     let mut link = Link::open(ConnectionConfig {
         send_queue_capacity: 1,

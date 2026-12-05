@@ -3,26 +3,30 @@ use super::{
     write_report::WriteBatchResult,
     Connection, ConnectionConfig, ConnectionLifecycle, SessionRequest,
 };
-use crate::{error::Error, framing::Codec};
+use crate::{control, error::Error, framing::Codec};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use ng_gateway_sdk::control::ControlOutcome;
-use ng_proto_s7::{address::Address, pdu::Pdu, transaction::Transactions, value::Value};
+use ng_proto_s7::{
+    address::Address, error::Error as S7Error, pdu::Pdu, transaction::Transactions, value::Value,
+};
 use std::{
     collections::HashMap,
     error::Error as StdError,
-    io,
+    io::Result as StdResult,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
+    thread,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf},
+    io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf},
     sync::{oneshot, Semaphore},
+    time,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
@@ -39,7 +43,7 @@ impl AsyncRead for PreemptedWrites {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
 }
@@ -49,20 +53,20 @@ impl AsyncWrite for PreemptedWrites {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if !self.active.load(Ordering::Relaxed) {
             return Pin::new(&mut self.inner).poll_write(cx, bytes);
         }
         let result = Pin::new(&mut self.inner).poll_write(cx, &bytes[..bytes.len().min(1)]);
         if matches!(result, Poll::Ready(Ok(count)) if count > 0) {
-            std::thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(15));
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -75,7 +79,7 @@ async fn a_blocked_second_send_cannot_block_the_first_application_response() -> 
     });
     let cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), cancel.clone());
-    let (stream, peer) = tokio::io::duplex(1);
+    let (stream, peer) = tokio_io::duplex(1);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -118,24 +122,24 @@ async fn a_blocked_second_send_cannot_block_the_first_application_response() -> 
         }
     });
     let mut first_byte = [0];
-    tokio::time::timeout(
+    time::timeout(
         Duration::from_millis(200),
         peer.get_mut().read_exact(&mut first_byte),
     )
     .await??;
     assert_eq!(first_byte, [3]);
-    let sent_response = tokio::time::timeout(
+    let sent_response = time::timeout(
         Duration::from_millis(150),
         peer.send(ack_bytes(reference, &[5, 1], &[0xff])),
     )
     .await;
     let first_result = if sent_response.is_ok() {
-        Some(tokio::time::timeout(Duration::from_millis(150), first).await??)
+        Some(time::timeout(Duration::from_millis(150), first).await??)
     } else {
         None
     };
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(1), runner).await??;
+    time::timeout(Duration::from_secs(1), runner).await??;
     second.await?;
     assert!(
         sent_response.is_ok(),
@@ -143,7 +147,7 @@ async fn a_blocked_second_send_cannot_block_the_first_application_response() -> 
     );
     let result = first_result.ok_or("first application response was lost")?;
     assert!(matches!(
-        crate::control::outcome(result)?,
+        control::outcome(result)?,
         ControlOutcome::ServiceAccepted { .. }
     ));
     Ok(())
@@ -155,7 +159,7 @@ async fn preemption_between_ready_writes_cannot_send_bytes_after_the_original_de
     let config = Arc::new(ConnectionConfig::default());
     let cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), cancel.clone());
-    let (stream, peer) = tokio::io::duplex(4096);
+    let (stream, peer) = tokio_io::duplex(4096);
     let active = Arc::new(AtomicBool::new(false));
     let stream = PreemptedWrites {
         inner: stream,
@@ -184,7 +188,7 @@ async fn preemption_between_ready_writes_cannot_send_bytes_after_the_original_de
         )
         .await;
     cancel.cancel();
-    tokio::time::timeout(Duration::from_secs(1), runner).await??;
+    time::timeout(Duration::from_secs(1), runner).await??;
     let mut actual = Vec::new();
     peer.into_inner().read_to_end(&mut actual).await?;
     assert!(matches!(
@@ -230,7 +234,7 @@ async fn a_negative_write_item_is_rejected_and_stops_remaining_prepared_frames()
     let config = Arc::new(ConnectionConfig::default());
     let cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), cancel.clone());
-    let (transport, peer) = tokio::io::duplex(2048);
+    let (transport, peer) = tokio_io::duplex(2048);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -271,10 +275,10 @@ async fn a_negative_write_item_is_rejected_and_stops_remaining_prepared_frames()
         WriteBatchResult::NotAttempted { item_count: 1 }
     ));
     assert!(matches!(
-        crate::control::outcome(report)?,
+        control::outcome(report)?,
         ControlOutcome::ProtocolRejected { .. }
     ));
-    assert!(tokio::time::timeout(Duration::from_millis(30), peer.next())
+    assert!(time::timeout(Duration::from_millis(30), peer.next())
         .await
         .is_err());
     cancel.cancel();
@@ -287,7 +291,7 @@ async fn a_partial_send_expiring_drops_the_stream_instead_of_flushing_later() ->
     let config = Arc::new(ConnectionConfig::default());
     let cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), cancel.clone());
-    let (transport, peer) = tokio::io::duplex(1);
+    let (transport, peer) = tokio_io::duplex(1);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -346,7 +350,7 @@ async fn queued_expiry_does_not_register_an_inflight_write() -> TestResult {
     .is_none());
     assert!(matches!(
         result.await?,
-        Err(Error::NotDispatched(ng_proto_s7::error::Error::Deadline {
+        Err(Error::NotDispatched(S7Error::Deadline {
             operation: "queued request admission"
         }))
     ));
@@ -369,7 +373,7 @@ async fn mixed_items_in_one_frame_preserve_both_codes_and_never_send_the_next_fr
     let config = Arc::new(ConnectionConfig::default());
     let cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), cancel.clone());
-    let (transport, peer) = tokio::io::duplex(2048);
+    let (transport, peer) = tokio_io::duplex(2048);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -401,14 +405,14 @@ async fn mixed_items_in_one_frame_preserve_both_codes_and_never_send_the_next_fr
         }
     });
     reply_write(&mut peer, &[0xff, 0x05]).await?;
-    let outcome = crate::control::outcome(operation.await?)?;
+    let outcome = control::outcome(operation.await?)?;
     let ControlOutcome::PartialServiceAcceptance { evidence } = outcome else {
         return Err("mixed item codes lost".into());
     };
     assert_eq!(evidence["acceptedItems"], 1);
     assert_eq!(evidence["rejectedItems"], 1);
     assert_eq!(evidence["notAttemptedItems"], 1);
-    assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
+    assert!(time::timeout(Duration::from_millis(20), peer.next())
         .await
         .is_err());
     cancel.cancel();
@@ -422,7 +426,7 @@ async fn later_rejection_or_missing_response_retains_earlier_acceptance() -> Tes
         let config = Arc::new(ConnectionConfig::default());
         let cancel = CancellationToken::new();
         let session = Connection::new(Arc::clone(&config), cancel.clone());
-        let (transport, peer) = tokio::io::duplex(2048);
+        let (transport, peer) = tokio_io::duplex(2048);
         let mut peer = Framed::new(peer, Codec::default());
         let mut lifecycle = session.lifecycle();
         let runner = tokio::spawn(run_connection_with_stream(
@@ -459,7 +463,7 @@ async fn later_rejection_or_missing_response_retains_earlier_acceptance() -> Tes
         } else {
             peer.next().await.ok_or("missing second write")??;
         }
-        let outcome = crate::control::outcome(operation.await?)?;
+        let outcome = control::outcome(operation.await?)?;
         let evidence = match outcome {
             ControlOutcome::PartialServiceAcceptance { evidence } if reject => evidence,
             ControlOutcome::Indeterminate {
@@ -518,7 +522,7 @@ async fn cancelling_a_sent_write_does_not_fabricate_deadline_expiry_or_replay() 
     let config = Arc::new(ConnectionConfig::default());
     let owner_cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), owner_cancel.clone());
-    let (stream, peer) = tokio::io::duplex(4096);
+    let (stream, peer) = tokio_io::duplex(4096);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -554,11 +558,11 @@ async fn cancelling_a_sent_write_does_not_fabricate_deadline_expiry_or_replay() 
         [WriteBatchResult::Indeterminate { item_count: 1, reason }] if reason == "S7 request cancelled"
     ));
     assert!(matches!(
-        crate::control::outcome(report)?,
+        control::outcome(report)?,
         ControlOutcome::Indeterminate { .. }
     ));
     assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 1);
-    assert!(tokio::time::timeout(Duration::from_millis(30), peer.next())
+    assert!(time::timeout(Duration::from_millis(30), peer.next())
         .await
         .is_err());
     owner_cancel.cancel();
@@ -574,7 +578,7 @@ async fn unsent_prepared_jobs_return_not_sent_without_consuming_wire_identity_or
     let config = Arc::new(ConnectionConfig::default());
     let owner_cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), owner_cancel.clone());
-    let (stream, peer) = tokio::io::duplex(4096);
+    let (stream, peer) = tokio_io::duplex(4096);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -604,14 +608,14 @@ async fn unsent_prepared_jobs_return_not_sent_without_consuming_wire_identity_or
         let report = session
             .send_prepared_writes(prepared, deadline, caller)
             .await;
-        let ControlOutcome::NotSent { evidence, .. } = crate::control::outcome(report)? else {
+        let ControlOutcome::NotSent { evidence, .. } = control::outcome(report)? else {
             return Err("native producer zero-send proof lost its SDK result".into());
         };
         assert_eq!(evidence["notAttemptedItems"], 2);
         assert_eq!(evidence["acceptedItems"], 0);
         assert_eq!(evidence["indeterminateItems"], 0);
         assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
-        assert!(tokio::time::timeout(Duration::from_millis(30), peer.next())
+        assert!(time::timeout(Duration::from_millis(30), peer.next())
             .await
             .is_err());
     }
@@ -641,7 +645,7 @@ async fn unsent_prepared_jobs_return_not_sent_without_consuming_wire_identity_or
     );
     replied?;
     assert!(matches!(
-        crate::control::outcome(report)?,
+        control::outcome(report)?,
         ControlOutcome::ServiceAccepted { .. }
     ));
     assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
@@ -656,7 +660,7 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
     let config = Arc::new(ConnectionConfig::default());
     let owner_cancel = CancellationToken::new();
     let session = Connection::new(Arc::clone(&config), owner_cancel.clone());
-    let (stream, peer) = tokio::io::duplex(4096);
+    let (stream, peer) = tokio_io::duplex(4096);
     let mut peer = Framed::new(peer, Codec::default());
     let mut lifecycle = session.lifecycle();
     let runner = tokio::spawn(run_connection_with_stream(
@@ -689,23 +693,20 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
             };
         let mut operation =
             Box::pin(session.send_prepared_writes(prepared, deadline, caller.clone()));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut operation)
-                .await
-                .is_err()
-        );
+        assert!(time::timeout(Duration::from_millis(20), &mut operation)
+            .await
+            .is_err());
         if !expires {
             caller.cancel();
         }
-        let ControlOutcome::NotSent { evidence, .. } = crate::control::outcome(operation.await)?
-        else {
+        let ControlOutcome::NotSent { evidence, .. } = control::outcome(operation.await)? else {
             return Err("permit wait refusal lost its zero-send proof".into());
         };
         assert_eq!(evidence["notAttemptedItems"], 1);
         assert_eq!(evidence["indeterminateItems"], 0);
         assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
         assert_eq!(semaphore.available_permits(), 0);
-        assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
+        assert!(time::timeout(Duration::from_millis(20), peer.next())
             .await
             .is_err());
     }
@@ -730,14 +731,14 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
     );
     replied?;
     assert!(matches!(
-        crate::control::outcome(report)?,
+        control::outcome(report)?,
         ControlOutcome::ServiceAccepted { .. }
     ));
     assert_eq!(semaphore.available_permits(), available);
     semaphore.close();
     let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(4))])?;
     assert!(matches!(
-        crate::control::outcome(
+        control::outcome(
             session
                 .send_prepared_writes(
                     prepared,
@@ -748,7 +749,7 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
         )?,
         ControlOutcome::NotSent { .. }
     ));
-    assert!(tokio::time::timeout(Duration::from_millis(20), peer.next())
+    assert!(time::timeout(Duration::from_millis(20), peer.next())
         .await
         .is_err());
     owner_cancel.cancel();

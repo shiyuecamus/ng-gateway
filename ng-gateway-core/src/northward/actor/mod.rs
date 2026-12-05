@@ -1,6 +1,8 @@
 //! Per-app event ordering and latest-state delivery with independently polled receipts.
 
-#[cfg(feature = "phase01-observation")]
+use bytes::Bytes;
+use fanout_trace::{Activity, Selected};
+use parking_lot::Mutex as ParkingLotMutex;
 pub mod fanout_trace;
 
 use super::{
@@ -13,6 +15,7 @@ use super::{
 };
 use crate::{
     capability::InstalledDefinitions,
+    native_operation::ComponentBackend,
     southward::snapshot_cache::{SnapshotDispatch, SnapshotScope},
 };
 use chrono::{DateTime, Utc};
@@ -32,6 +35,7 @@ use ng_gateway_domain::{
     },
     error::{NGError, NGResult},
 };
+use ng_gateway_models::lifecycle::DeliveryDrain;
 use ng_gateway_runtime::{
     admission::{ByteBudget as HostBudget, DataLease as HostDataLease},
     allocation::Shared as HostShared,
@@ -39,8 +43,9 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
+    capability::{Context, Reply},
     delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
-    error::NorthwardError,
+    error::{NorthwardError, NorthwardResult},
     northward::{
         model::{
             ClientRpcResponse, QueuePolicy, WritePointError, WritePointResponse,
@@ -56,20 +61,22 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
 use tokio::{
+    runtime::Handle,
     sync::{
         mpsc::{
-            self,
             error::{SendTimeoutError, TrySendError},
+            Receiver,
         },
-        watch, Mutex as AsyncMutex, Notify,
+        watch::Receiver as WatchReceiver,
+        Mutex as AsyncMutex, Notify,
     },
-    task::{Id, JoinSet},
-    time::{interval, timeout, timeout_at, MissedTickBehavior},
+    task::{Id, JoinError, JoinHandle, JoinSet},
+    time::{interval, timeout, timeout_at, Instant as TimeInstant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument, Span};
@@ -179,7 +186,7 @@ pub struct AppActor {
     /// Existing host allocation domain for real reply receiving and rejection ownership.
     original: HostBudget,
     reply_budget: ByteBudget,
-    host_runtime: tokio::runtime::Handle,
+    host_runtime: Handle,
     app_id: i32,
     app_name: String,
     plugin_id: i32,
@@ -196,10 +203,13 @@ pub struct AppActor {
     reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     /// Start transfers this exact receiver to the worker; shutdown drains it.
     reply_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
-    events_rx: Mutex<Option<mpsc::Receiver<NorthwardIngress>>>,
+    events_rx: Mutex<Option<Receiver<NorthwardIngress>>>,
     shutdown_token: CancellationToken,
     state: Arc<AtomicU8>,
     shutdown_failure: Mutex<Option<String>>,
+    retirement_deadline: OnceLock<TimeInstant>,
+    native_stop: AsyncMutex<Option<JoinHandle<NorthwardResult<()>>>>,
+    delivery_drain: Arc<ParkingLotMutex<DeliveryDrain>>,
     prom: Arc<NorthwardAppMetricHandles>,
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
@@ -214,7 +224,7 @@ pub(super) struct AppActorParams {
     /// The topology owner supplies its existing process domain, never a fresh quota.
     pub original: HostBudget,
     pub reply_budget: ByteBudget,
-    pub host_runtime: tokio::runtime::Handle,
+    pub host_runtime: Handle,
     pub app_id: i32,
     pub app_name: String,
     pub plugin_id: i32,
@@ -223,7 +233,7 @@ pub(super) struct AppActorParams {
     /// Immutable registry from the factory that created this exact plugin.
     pub capabilities: InstalledDefinitions,
     pub plugin: AppInstance,
-    pub events_rx: mpsc::Receiver<NorthwardIngress>,
+    pub events_rx: Receiver<NorthwardIngress>,
     pub queue_policy: QueuePolicy,
     pub shutdown_token: CancellationToken,
     pub io: AppIo,
@@ -271,6 +281,9 @@ impl AppActor {
             shutdown_token: params.shutdown_token,
             state: Arc::new(AtomicU8::new(AppActorState::Uninitialized as u8)),
             shutdown_failure: Mutex::new(None),
+            retirement_deadline: OnceLock::new(),
+            native_stop: AsyncMutex::new(None),
+            delivery_drain: Arc::default(),
             prom: params.io.prom,
             buffer_queue: params.io.buffer_queue,
             buffer_observer: params.io.buffer_observer,
@@ -448,7 +461,7 @@ impl AppActor {
     }
 
     /// Atomic latest replacement; successful admission is not destination confirmation.
-    pub(crate) async fn send_snapshot(&self, dispatch: SnapshotDispatch) -> NGResult<bool> {
+    pub(crate) fn send_snapshot(&self, dispatch: &SnapshotDispatch) -> NGResult<bool> {
         self.ensure_running()?;
         let accepted = {
             let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
@@ -744,9 +757,9 @@ impl AppActor {
     pub(crate) async fn invoke_capability(
         &self,
         capability_id: &str,
-        request: bytes::Bytes,
-        context: ng_gateway_sdk::capability::Context,
-    ) -> ng_gateway_sdk::error::NorthwardResult<ng_gateway_sdk::capability::Reply> {
+        request: Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
         self.plugin
             .invoke_capability(capability_id, request, context)
             .await
@@ -807,6 +820,7 @@ impl AppActor {
             plugin: self.plugin.clone(),
             prom: Arc::clone(&self.prom),
             policy: self.queue_policy,
+            retirement: Arc::clone(&self.delivery_drain),
             receiver,
             reply_receiver,
             data_tx: self.data_tx.clone(),
@@ -838,15 +852,13 @@ impl AppActor {
         Ok(())
     }
 
-    /// Cancel admission/receipt tasks, stop the native session, and join owned work.
-    pub async fn stop(&self) -> NGResult<()> {
+    /// Fence new work, retire every issued receipt, then stop its original native session.
+    pub async fn stop(&self, requested: Option<TimeInstant>) -> NGResult<()> {
+        let deadline = self.fence_deliveries(requested);
         let lifecycle_guard = self.lifecycle.lock().await;
         if self.state() == AppActorState::Stopped {
             return Ok(());
         }
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(self.queue_policy.delivery_timeout_ms);
-        self.shutdown_token.cancel();
         self.state
             .store(AppActorState::Stopping as u8, Ordering::Release);
         self.prom.set_state(AppActorState::Stopping as u8 as i64);
@@ -862,13 +874,8 @@ impl AppActor {
             return Err(incomplete_shutdown(reason.clone()));
         }
         let mut failures = Vec::new();
-        match timeout_at(deadline, self.plugin.stop()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failures.push(format!("plugin stop failed: {error}")),
-            Err(error) => failures.push(format!("plugin stop timed out: {error}")),
-        }
         let mut tasks = self.tasks.lock().await;
-        if timeout_at(deadline, async {
+        let joined = timeout_at(deadline, async {
             while let Some(result) = tasks.join_next().await {
                 if let Err(error) = result {
                     failures.push(format!("app task failed during stop: {error}"));
@@ -876,17 +883,30 @@ impl AppActor {
             }
         })
         .await
-        .is_err()
-        {
-            failures.push("app task shutdown deadline expired".into());
-            tasks.abort_all();
-            // Keep any not-yet-joined handle in the quarantined owner; extending
-            // a second timeout here would violate the absolute shutdown budget.
-            while let Some(result) = tasks.try_join_next() {
-                if let Err(error) = result {
-                    debug!(app_id = self.app_id, %error, "App task aborted during stop");
-                }
+        .is_ok();
+        if joined {
+            let drain = self.delivery_drain();
+            if drain.unconfirmed != 0 {
+                failures.push(format!(
+                    "{} issued deliveries ended without confirmation",
+                    drain.unconfirmed
+                ));
             }
+            let mut owned_stop = self.native_stop.lock().await;
+            let handle = owned_stop.get_or_insert_with(|| {
+                let plugin = self.plugin.clone();
+                self.host_runtime.spawn(async move { plugin.stop().await })
+            });
+            match timeout_at(deadline, handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => failures.push(format!("plugin stop failed: {error}")),
+                Ok(Err(error)) => failures.push(format!("plugin stop task failed: {error}")),
+                Err(_) => failures
+                    .push("native session did not retire before the original deadline".into()),
+            }
+        } else {
+            failures
+                .push("app task shutdown deadline expired with original owners retained".into());
         }
         if !failures.is_empty() {
             let reason = failures.join("; ").chars().take(1024).collect::<String>();
@@ -904,6 +924,21 @@ impl AppActor {
         drop(tasks);
         drop(lifecycle_guard);
         Ok(())
+    }
+
+    /// Capture the first cutoff before any wait and stop selecting further work.
+    pub(super) fn fence_deliveries(&self, requested: Option<TimeInstant>) -> TimeInstant {
+        let deadline = *self.retirement_deadline.get_or_init(|| {
+            requested.unwrap_or_else(|| {
+                TimeInstant::now() + Duration::from_millis(self.queue_policy.delivery_timeout_ms)
+            })
+        });
+        self.shutdown_token.cancel();
+        deadline
+    }
+
+    pub(crate) fn delivery_drain(&self) -> DeliveryDrain {
+        *self.delivery_drain.lock()
     }
 
     pub fn get_connection_state(&self) -> Arc<ConnectionState> {
@@ -1035,6 +1070,7 @@ struct Worker {
     plugin: AppInstance,
     prom: Arc<NorthwardAppMetricHandles>,
     policy: QueuePolicy,
+    retirement: Arc<ParkingLotMutex<DeliveryDrain>>,
     receiver: InstrumentedReceiver<Arc<NorthwardData>>,
     /// Independent bounded receiver for already admitted replies.
     reply_receiver: InstrumentedReceiver<Arc<NorthwardData>>,
@@ -1042,7 +1078,7 @@ struct Worker {
     reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     buffer: BufferQueue,
     buffer_observer: QueueObserver,
-    connection: watch::Receiver<Arc<ConnectionState>>,
+    connection: WatchReceiver<Arc<ConnectionState>>,
     token: CancellationToken,
 }
 
@@ -1054,18 +1090,22 @@ impl Worker {
         let mut session: Option<(u64, u64)> = None;
         let mut tick = interval(Duration::from_millis(self.policy.delivery_retry_ms));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
+        while !self.token.is_cancelled() {
             let state = Arc::clone(&self.connection.borrow_and_update());
             let current_session = state
                 .phase
                 .is_connected()
                 .then_some((state.attempt, state.phase_entered_at_unix_ms));
             if current_session != session {
-                tickets.abort_all();
-                while tickets.join_next().await.is_some() {}
-                owners.clear();
                 for event in &mut events {
-                    event.in_flight = None;
+                    // Lifecycle state must reach this session before its point replay. A late
+                    // receipt for the old ID still owns its ticket but cannot release this barrier.
+                    if matches!(
+                        event.data.as_ref(),
+                        NorthwardData::DeviceConnected(_) | NorthwardData::DeviceDisconnected(_)
+                    ) {
+                        event.in_flight = None;
+                    }
                     event.blocked = false;
                     event.retry_at = Instant::now();
                 }
@@ -1126,20 +1166,17 @@ impl Worker {
                         }
                     };
                     let Some(request) = request else { break };
-                    #[cfg(feature = "phase01-observation")]
-                    let observed = fanout_trace::Selected::from_request(&request);
+                    let observed = Selected::from_request(&request);
                     spawn_attempt(
                         &mut tickets,
                         &mut owners,
                         self.plugin.clone(),
                         request,
                         AttemptKind::Latest,
-                        self.token.clone(),
                     );
-                    #[cfg(feature = "phase01-observation")]
                     if let Some(observed) = observed {
                         let (limit, available) = self.data_tx.mailbox_slots();
-                        fanout_trace::Activity {
+                        Activity {
                             active: owners.len(),
                             ordinary: events.len(),
                             mailbox: limit.saturating_sub(available),
@@ -1173,35 +1210,29 @@ impl Worker {
                 },
                 completed = tickets.join_next_with_id(), if !tickets.is_empty() => {
                     if let Some(completed) = completed {
-                        let (task_id, result) = match completed {
-                            Ok((task_id, result)) => (task_id, result),
-                            Err(error) => (error.id(), Err(DeliveryError::Transient(format!("delivery task failed: {error}")).into())),
-                        };
-                        if let Some(owner) = owners.remove(&task_id) {
-                            #[cfg(feature = "phase01-observation")]
-                            if matches!(owner.kind, AttemptKind::Latest) {
-                                let (limit, available) = self.data_tx.mailbox_slots();
-                                fanout_trace::Activity {
-                                    active: owners.len(),
-                                    ordinary: events.len(),
-                                    mailbox: limit.saturating_sub(available),
-                                }
-                                .completed(self.app_id, owner.id, result.as_ref().ok());
-                            }
-                            self.complete(owner, result, &mut events);
+                        self.joined(completed, &mut owners, &mut events, false);
+                        // Retire receipts already available before selecting the next latest batch.
+                        // A session change or shutdown advances through its original owner first.
+                        while !self.token.is_cancelled()
+                            && matches!(self.connection.has_changed(), Ok(false))
+                        {
+                            let Some(completed) = tickets.try_join_next_with_id() else { break };
+                            self.joined(completed, &mut owners, &mut events, false);
                         }
                     }
                 }
             }
         }
-        tickets.abort_all();
-        while tickets.join_next().await.is_some() {}
+        self.receiver.close();
+        self.reply_receiver.close();
+        self.retirement.lock().captured = owners.len() as u64;
+        while let Some(completed) = tickets.join_next_with_id().await {
+            self.joined(completed, &mut owners, &mut events, true);
+        }
         // Admission observes cancellation before enqueueing, so draining the
         // bounded receiver also retires its queue-depth observations.
-        while let Ok(Some(_)) = timeout(Duration::from_millis(1), self.receiver.recv()).await {}
-        while let Ok(Some(_)) = timeout(Duration::from_millis(1), self.reply_receiver.recv()).await
-        {
-        }
+        while self.receiver.recv().await.is_some() {}
+        while self.reply_receiver.recv().await.is_some() {}
         match self.buffer.queue.lock() {
             Ok(mut queue) => {
                 for _ in queue.drain(..) {
@@ -1224,6 +1255,48 @@ impl Worker {
             app_id = self.app_id,
             "App delivery worker joined all attempts"
         );
+    }
+
+    fn joined(
+        &self,
+        completed: Result<(Id, Result<DeliveryReceipt, DeliveryFailure>), JoinError>,
+        owners: &mut HashMap<Id, AttemptOwner>,
+        events: &mut VecDeque<PendingEvent>,
+        draining: bool,
+    ) {
+        let (task_id, result) = match completed {
+            Ok((task_id, result)) => (task_id, result),
+            Err(error) => (
+                error.id(),
+                Err(DeliveryError::Transient(format!("delivery task failed: {error}")).into()),
+            ),
+        };
+        if let Some(owner) = owners.remove(&task_id) {
+            if fanout_trace::enabled() && matches!(owner.kind, AttemptKind::Latest) {
+                let (limit, available) = self.data_tx.mailbox_slots();
+                Activity {
+                    active: owners.len(),
+                    ordinary: events.len(),
+                    mailbox: limit.saturating_sub(available),
+                }
+                .completed(self.app_id, owner.id, result.as_ref().ok());
+            }
+            if draining {
+                let mut drain = self.retirement.lock();
+                let counter = match &result {
+                    Ok(receipt) => match receipt.confirmation {
+                        DeliveryConfirmation::BrokerAcknowledged => &mut drain.broker_acknowledged,
+                        DeliveryConfirmation::TransportFlushed => &mut drain.transport_flushed,
+                        DeliveryConfirmation::AppliedLocally => &mut drain.applied_locally,
+                        DeliveryConfirmation::NotApplicable => &mut drain.not_applicable,
+                    },
+                    Err(failure) if failure.error.is_rejected() => &mut drain.rejected,
+                    Err(_) => &mut drain.unconfirmed,
+                };
+                *counter += 1;
+            }
+            self.complete(owner, result, events);
+        }
     }
 
     fn schedule_events(
@@ -1278,14 +1351,7 @@ impl Worker {
                 } else {
                     AttemptKind::Event(event.id)
                 };
-                spawn_attempt(
-                    tickets,
-                    owners,
-                    self.plugin.clone(),
-                    request,
-                    kind,
-                    self.token.clone(),
-                );
+                spawn_attempt(tickets, owners, self.plugin.clone(), request, kind);
                 if reply {
                     replies += 1;
                 } else {
@@ -1380,43 +1446,51 @@ fn spawn_attempt(
     plugin: AppInstance,
     request: DeliveryRequest,
     kind: AttemptKind,
-    token: CancellationToken,
 ) {
     let owner = AttemptOwner {
         id: request.delivery_id,
         kind,
         started: Instant::now(),
     };
-    let task = tickets.spawn(await_delivery(plugin, request, token));
+    let task = tickets.spawn(await_delivery(plugin, request));
     owners.insert(task.id(), owner);
 }
 
 async fn await_delivery(
     plugin: AppInstance,
     request: DeliveryRequest,
-    token: CancellationToken,
 ) -> Result<DeliveryReceipt, DeliveryFailure> {
-    let deadline = tokio::time::Instant::from_std(request.deadline);
-    tokio::select! {
-        _ = token.cancelled() => Err(DeliveryError::Cancelled.into()),
-        result = timeout_at(deadline, async {
-            match plugin {
-                AppInstance::Native(instance) => instance.deliver(request).await,
-                #[cfg(test)]
-                AppInstance::Linked(instance) => {
-                    let id = request.delivery_id;
-                    let ticket = instance.submit_delivery(request).await.map_err(classify_admission)?;
-                    if ticket.delivery_id != id { return Err(DeliveryError::ConfigurationRejected("admission returned a different delivery identity".into()).into()); }
-                    let receipt = ticket.wait().await?;
-                    if receipt.delivery_id != id { return Err(DeliveryError::ConfigurationRejected("receipt returned a different delivery identity".into()).into()); }
-                    Ok(receipt)
-                }
+    // The destination owns the request deadline. An expired caller-side timer cannot
+    // retire a submitted native operation or release its slot before its actual receipt.
+    if Instant::now() >= request.deadline {
+        return Err(DeliveryError::TimedOut.into());
+    }
+    match plugin.backend() {
+        ComponentBackend::Native(instance) => instance.deliver(request).await,
+        ComponentBackend::Fixture(instance) => {
+            let id = request.delivery_id;
+            let ticket = instance
+                .submit_delivery(request)
+                .await
+                .map_err(classify_admission)?;
+            if ticket.delivery_id != id {
+                return Err(DeliveryError::ConfigurationRejected(
+                    "admission returned a different delivery identity".into(),
+                )
+                .into());
             }
-        }) => result.map_err(|_| DeliveryFailure::from(DeliveryError::TimedOut))?,
+            let receipt = ticket.wait().await?;
+            if receipt.delivery_id != id {
+                return Err(DeliveryError::ConfigurationRejected(
+                    "receipt returned a different delivery identity".into(),
+                )
+                .into());
+            }
+            Ok(receipt)
+        }
     }
 }
 
-#[cfg(test)]
 fn classify_admission(error: NorthwardError) -> DeliveryFailure {
     match error {
         NorthwardError::MemoryAdmission { kind } => {

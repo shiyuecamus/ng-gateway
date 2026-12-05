@@ -2,6 +2,8 @@
 
 use ng_proto_iec61850::{
     engineering::{
+        comparison::Status,
+        mapping::Rules,
         observation::{Fcd, Input, Limits as ObservationLimits, ObservedDataSet},
         subscription::{Limits, Plan, Selection},
         FunctionalConstraint, Model,
@@ -9,11 +11,11 @@ use ng_proto_iec61850::{
     error::ProtocolError,
     mms::{
         codec::{TypeComponent, TypeSpecification, VariableDefinition},
-        model::Limits as TypeLimits,
+        model::{Limits as TypeLimits, Shape},
     },
     scl::{Document, Limits as SclLimits},
 };
-use std::{borrow::Cow, error::Error};
+use std::{borrow::Cow, error::Error, str};
 
 fn declaration() -> Result<Model, Box<dyn Error>> {
     Ok(Document::parse(
@@ -145,7 +147,7 @@ fn limits() -> Limits {
 #[test]
 fn object_reference_members_require_the_same_mapping_as_complete_source_types(
 ) -> Result<(), Box<dyn Error>> {
-    let source = std::str::from_utf8(include_bytes!("fixtures/scl/engineering.scd"))?
+    let source = str::from_utf8(include_bytes!("fixtures/scl/engineering.scd"))?
         .replace(
             "name=\"stVal\" fc=\"ST\" bType=\"BOOLEAN\"",
             "name=\"stVal\" fc=\"ST\" bType=\"ObjRef\"",
@@ -159,14 +161,8 @@ fn object_reference_members_require_the_same_mapping_as_complete_source_types(
         TypeSpecification::VisibleString(-129),
     )?;
     for (mapping, expected) in [
-        (
-            None,
-            ng_proto_iec61850::engineering::comparison::Status::Unknown,
-        ),
-        (
-            Some(ng_proto_iec61850::engineering::mapping::Rules::Iec81Edition2),
-            ng_proto_iec61850::engineering::comparison::Status::Agreement,
-        ),
+        (None, Status::Unknown),
+        (Some(Rules::Iec81Edition2), Status::Agreement),
     ] {
         let result = Plan::compile(
             &declared.servers()[0],
@@ -179,10 +175,7 @@ fn object_reference_members_require_the_same_mapping_as_complete_source_types(
         )?;
         assert_eq!(result.relationships[1].status, expected);
         assert_eq!(result.relationships[2].status, expected);
-        assert_eq!(
-            result.relationships[0].status,
-            ng_proto_iec61850::engineering::comparison::Status::Unknown
-        );
+        assert_eq!(result.relationships[0].status, Status::Unknown);
     }
     Ok(())
 }
@@ -238,34 +231,19 @@ fn selected_source_keeps_exact_network_identity_repetitions_and_full_observed_ty
     assert_eq!(plan.address.minimum_time_ms.as_deref(), Some("4.125"));
     assert_eq!(plan.members.len(), 5);
     assert_eq!(plan.relationships.len(), 5);
-    assert_eq!(
-        plan.relationships[0].status,
-        ng_proto_iec61850::engineering::comparison::Status::Unknown
-    );
+    assert_eq!(plan.relationships[0].status, Status::Unknown);
     assert_eq!(plan.relationships[0].unknown, 1);
-    assert_eq!(
-        plan.relationships[1].status,
-        ng_proto_iec61850::engineering::comparison::Status::Agreement
-    );
+    assert_eq!(plan.relationships[1].status, Status::Agreement);
     assert_eq!(plan.relationships[2].status, plan.relationships[1].status);
-    assert_eq!(
-        plan.relationships[4].status,
-        ng_proto_iec61850::engineering::comparison::Status::Unknown
-    );
+    assert_eq!(plan.relationships[4].status, Status::Unknown);
     assert!(plan.relationships[4].checked > 1);
-    assert_eq!(
-        plan.members[0],
-        ng_proto_iec61850::mms::model::Shape::Bits(13)
-    );
+    assert_eq!(plan.members[0], Shape::Bits(13));
     assert_eq!(plan.members[1], plan.members[2]);
     assert_eq!(
         plan.declaration.members[1].variable,
         plan.declaration.members[2].variable
     );
-    assert!(matches!(
-        plan.members[4],
-        ng_proto_iec61850::mms::model::Shape::Structure(_)
-    ));
+    assert!(matches!(plan.members[4], Shape::Structure(_)));
     assert!(charge > 0);
     Ok(())
 }
@@ -273,7 +251,7 @@ fn selected_source_keeps_exact_network_identity_repetitions_and_full_observed_ty
 /// A full FCD member checks a sibling even when an earlier scalar selection agrees.
 #[test]
 fn complete_member_relationship_rejects_a_conflicting_time_sibling() -> Result<(), Box<dyn Error>> {
-    let text = std::str::from_utf8(include_bytes!("fixtures/scl/engineering.scd"))?.replace(
+    let text = str::from_utf8(include_bytes!("fixtures/scl/engineering.scd"))?.replace(
         "name=\"t\" fc=\"ST\" bType=\"Timestamp\"",
         "name=\"t\" fc=\"ST\" bType=\"BOOLEAN\"",
     );

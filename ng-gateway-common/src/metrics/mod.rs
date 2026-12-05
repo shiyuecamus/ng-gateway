@@ -8,6 +8,8 @@
 //! - **Low cardinality by default**: do not put device/point identifiers into labels.
 //! - **One registry**: all crates register metrics into the same registry.
 
+use crate::log::{driver as log_driver, plugin};
+use chrono::{Duration, Utc};
 pub mod channel;
 pub mod collector;
 pub mod control;
@@ -31,10 +33,13 @@ use self::{
 };
 use ng_gateway_domain::{
     core::metrics::{
-        AppActorState, ChannelMetricsSnapshot, ChannelStatsSnapshot, CollectorMetricsSnapshot,
-        ControlMetricsSnapshot, GatewayMetricsSnapshot, GatewayStatusSnapshot,
-        NorthwardAppMetricsSnapshot, NorthwardAppStatsSnapshot, NorthwardManagerMetricsSnapshot,
-        SouthwardManagerMetricsSnapshot,
+        AppActorState, CollectorMetricsSnapshot, ControlMetricsSnapshot, GatewayMetricsSnapshot,
+        GatewayStatusSnapshot, NorthwardAppMetricsSnapshot, NorthwardAppStatsSnapshot,
+        NorthwardManagerMetricsSnapshot, SouthwardManagerMetricsSnapshot,
+    },
+    domain::{
+        resource_alarm::{AppQuotaAlarmNotification, QuotaAlarmNotification},
+        resource_quota::{GatewayQuotaSnapshot, ProcessRssObservation},
     },
     enums::core::GatewayState,
     error::{NGError, NGResult},
@@ -42,22 +47,13 @@ use ng_gateway_domain::{
 };
 use ng_gateway_sdk::supervision::state::ConnectionState;
 use prometheus::{Encoder, Registry, TextEncoder};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Instant,
 };
-
-/// Parameters for building a southward channel snapshot.
-#[derive(Debug)]
-pub struct SouthwardChannelSnapshotParams {
-    pub channel_id: i32,
-    pub name: String,
-    pub driver_name: String,
-    pub state: Arc<ConnectionState>,
-    pub device_count: usize,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_activity: chrono::DateTime<chrono::Utc>,
-}
 
 /// Global metrics hub for the gateway process.
 ///
@@ -130,8 +126,8 @@ impl NGMetricsHub {
         at_seconds: i64,
         source_available: bool,
         history_saturated: bool,
-        sampled_at: std::time::Instant,
-        notifications: Vec<ng_gateway_domain::domain::resource_alarm::QuotaAlarmNotification>,
+        sampled_at: Instant,
+        notifications: Vec<QuotaAlarmNotification>,
     ) {
         self.quota_alarms.committed(
             at_seconds,
@@ -157,7 +153,7 @@ impl NGMetricsHub {
     pub fn record_app_quota_alarm(
         &self,
         observed_seconds: i64,
-        notifications: Vec<ng_gateway_domain::domain::resource_alarm::AppQuotaAlarmNotification>,
+        notifications: Vec<AppQuotaAlarmNotification>,
     ) {
         self.quota_alarms
             .apps_committed(observed_seconds, notifications);
@@ -185,9 +181,7 @@ impl NGMetricsHub {
     }
 
     /// Whole-process RSS from the last original operating-system probe.
-    pub fn process_rss_observation(
-        &self,
-    ) -> Option<ng_gateway_domain::domain::resource_quota::ProcessRssObservation> {
+    pub fn process_rss_observation(&self) -> Option<ProcessRssObservation> {
         self.system.process_rss_observation()
     }
 
@@ -378,37 +372,6 @@ impl NGMetricsHub {
         self.southward.snapshot_manager()
     }
 
-    /// Snapshot southward channel metrics for REST/WS consumers.
-    pub fn snapshot_southward_channel_metrics(
-        &self,
-        channel_id: i32,
-        driver: &str,
-    ) -> ChannelMetricsSnapshot {
-        self.southward.snapshot_channel_metrics(channel_id, driver)
-    }
-
-    /// Build a southward channel stats snapshot, sourcing metrics from the hub (single source of truth).
-    pub fn build_southward_channel_snapshot(
-        &self,
-        params: SouthwardChannelSnapshotParams,
-    ) -> ChannelStatsSnapshot {
-        let metrics =
-            self.snapshot_southward_channel_metrics(params.channel_id, params.driver_name.as_str());
-        let control_metrics =
-            self.snapshot_control_channel_metrics(params.channel_id, params.driver_name.as_str());
-        ChannelStatsSnapshot {
-            channel_id: params.channel_id,
-            name: params.name,
-            driver_name: params.driver_name,
-            state: params.state.as_ref().clone(),
-            device_count: params.device_count,
-            metrics,
-            control_metrics,
-            created_at: params.created_at,
-            last_activity: params.last_activity,
-        }
-    }
-
     /// Record one collector cycle (per group call).
     pub fn record_collector_cycle_success(&self, elapsed_ns: u64, elapsed_seconds: f64) {
         self.collector
@@ -451,9 +414,9 @@ impl NGMetricsHub {
         &self,
         state: GatewayState,
         version: String,
-        uptime: chrono::Duration,
+        uptime: Duration,
     ) -> GatewayStatusSnapshot {
-        let now = chrono::Utc::now();
+        let now = Utc::now();
         let now_ms = now.timestamp_millis().max(0) as u64;
         let system_info = self.system.snapshot_system_info();
         let (network_bytes_sent, network_bytes_received) = self.system.snapshot_network_bytes();
@@ -537,14 +500,14 @@ impl NGMetricsHub {
     /// Include the quota sample of the actual Gateway with its ordinary process metrics.
     pub fn gather_prometheus_with_quotas(
         &self,
-        quotas: &ng_gateway_domain::domain::resource_quota::GatewayQuotaSnapshot,
+        quotas: &GatewayQuotaSnapshot,
     ) -> NGResult<PrometheusTextPayload> {
         self.encode_prometheus_text(Some(quotas))
     }
 
     fn encode_prometheus_text(
         &self,
-        quotas: Option<&ng_gateway_domain::domain::resource_quota::GatewayQuotaSnapshot>,
+        quotas: Option<&GatewayQuotaSnapshot>,
     ) -> NGResult<PrometheusTextPayload> {
         self.refresh_for_scrape();
 
@@ -555,12 +518,12 @@ impl NGMetricsHub {
         metric_families.extend(self.quota_alarms.notification_metrics());
         metric_families.extend(self.native_log_refusals.snapshot(
             [
-                crate::log::driver::payload_refused_total(),
-                crate::log::plugin::payload_refused_total(),
+                log_driver::payload_refused_total(),
+                plugin::payload_refused_total(),
             ],
             [
-                crate::log::driver::queue_refused_total(),
-                crate::log::plugin::queue_refused_total(),
+                log_driver::queue_refused_total(),
+                plugin::queue_refused_total(),
             ],
         ));
 

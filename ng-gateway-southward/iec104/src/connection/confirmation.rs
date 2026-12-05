@@ -1,9 +1,12 @@
 //! Bounded association-owned confirmation and late durable completion.
 
 use super::{
-    application, state::ConnectionConfig, Connection, Error, OutboundI, Priority, Request,
-    TransportWritten,
+    state::ConnectionConfig, Connection, Error, OutboundI, Priority, Request, TransportWritten,
 };
+use crate::connection::application::{
+    Owners, Pending as ApplicationPending, Target as ApplicationTarget,
+};
+use bytes::Bytes;
 use ng_gateway_models::{control::phase::ControlSendPhase, value::text::BoundedText};
 use ng_gateway_sdk::{
     control::{ControlContext, ControlOutcome, ProtocolCompletion},
@@ -15,14 +18,20 @@ use ng_proto_iec104::{
     confirmation::{Confirmation, Operation, Target, Transaction},
     frame::{Apdu, Sequence, MIN_INFORMATION_BYTES},
 };
+use oneshot::Sender;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    fmt::{Display, Write},
+    fmt::{Debug, Display, Formatter, Result as FmtResult, Write},
+    mem,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
+    time,
+};
 use tokio_util::sync::CancellationToken;
+use watch::Sender as WatchSender;
 
 /// Retained requests, confirmation snapshots and worker count share one reservation.
 #[derive(Debug)]
@@ -55,10 +64,10 @@ impl Budget {
             .iter()
             .try_fold(0usize, |bytes, command| {
                 bytes.checked_add(
-                    3 * (std::mem::size_of::<application::Pending>()
-                        + std::mem::size_of::<Asdu>()
+                    3 * (mem::size_of::<ApplicationPending>()
+                        + mem::size_of::<Asdu>()
                         + 3 * Apdu::information_wire_size(command))
-                        + 4 * std::mem::size_of::<Target>(),
+                        + 4 * mem::size_of::<Target>(),
                 )
             })
             .and_then(|bytes| u32::try_from(bytes).ok())
@@ -148,14 +157,14 @@ fn capacity() -> DriverError {
 pub(super) struct Batch {
     commands: Vec<Asdu>,
     context: ControlContext,
-    reply: oneshot::Sender<DriverResult<ControlOutcome>>,
+    reply: Sender<DriverResult<ControlOutcome>>,
     request_cancel: CancellationToken,
     _reservation: Reservation,
     select_before_operate: bool,
 }
 
-impl std::fmt::Debug for Batch {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for Batch {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("Batch")
             .field("commands", &self.commands.len())
@@ -203,7 +212,7 @@ impl Snapshot {
     }
 }
 
-fn validation(error: impl std::fmt::Display) -> DriverError {
+fn validation(error: impl Display) -> DriverError {
     DriverError::ValidationError(error.to_string())
 }
 
@@ -238,15 +247,11 @@ fn diagnostic(context: &ControlContext, error: impl Display) -> DriverResult<Str
 pub(super) struct Pending {
     transaction: Transaction,
     snapshot: Snapshot,
-    updates: watch::Sender<Snapshot>,
+    updates: WatchSender<Snapshot>,
 }
 
 impl Pending {
-    fn new(
-        asdu: &Asdu,
-        snapshot: Snapshot,
-        updates: watch::Sender<Snapshot>,
-    ) -> DriverResult<Self> {
+    fn new(asdu: &Asdu, snapshot: Snapshot, updates: WatchSender<Snapshot>) -> DriverResult<Self> {
         let message =
             Message::try_from((asdu.identifier, asdu.raw.as_ref())).map_err(validation)?;
         let transaction =
@@ -273,7 +278,7 @@ impl Pending {
 
 /// Return whether the response belonged to a control, ahead of lossy telemetry admission.
 pub(super) fn receive(
-    pending: &mut application::Owners,
+    pending: &mut Owners,
     asdu: &Asdu,
     send: Sequence,
     receive: Sequence,
@@ -282,14 +287,14 @@ pub(super) fn receive(
     let Ok(message) = Message::try_from((asdu.identifier, asdu.raw.as_ref())) else {
         return false;
     };
-    let target = application::Target::Control(Target {
+    let target = ApplicationTarget::Control(Target {
         common_address: asdu.identifier.common_address,
         address: message.object().address,
     });
     let Some(command) = pending.get_mut(&target) else {
         return false;
     };
-    let application::Pending::Control(command) = command.as_mut() else {
+    let ApplicationPending::Control(command) = command.as_mut() else {
         return false;
     };
     // The already validated peer N(R) must acknowledge this specific request.
@@ -345,7 +350,7 @@ impl Connection {
             }
             select_before_operate |= operation == Operation::Select;
             Snapshot::new(&command)?;
-            command.raw = bytes::Bytes::copy_from_slice(&command.raw);
+            command.raw = Bytes::copy_from_slice(&command.raw);
             retained.push(command);
         }
         let commands = retained;
@@ -437,7 +442,7 @@ impl Connection {
         tokio::select! {
             biased;
             _ = context.cancellation().cancelled() => return Ok(not_sent("Cancelled before native admission")),
-            _ = tokio::time::sleep_until(context.deadline().into()) => return Ok(not_sent("Expired before native admission")),
+            _ = time::sleep_until(context.deadline().into()) => return Ok(not_sent("Expired before native admission")),
             result = sender.send(Request::Batch(Box::new(batch))) => {
                 if result.is_err() { return Ok(not_sent("Association closed before native admission")); }
             }
@@ -473,7 +478,7 @@ struct Runner {
     session: Arc<Connection>,
     stop: CancellationToken,
     context: ControlContext,
-    reply: Option<oneshot::Sender<DriverResult<ControlOutcome>>>,
+    reply: Option<Sender<DriverResult<ControlOutcome>>>,
     request_cancel: CancellationToken,
     results: Vec<Value>,
     selected: Vec<bool>,
@@ -600,7 +605,7 @@ impl Runner {
         let (updates, mut observed) = watch::channel(snapshot.clone());
         let pending = Pending::new(&command, snapshot, updates)?;
         let mut request = OutboundI::new(command, Priority::High).map_err(validation)?;
-        request.application = Some(Box::new(application::Pending::Control(pending)));
+        request.application = Some(Box::new(ApplicationPending::Control(pending)));
         if let Err(error) = self
             .session
             .submit_control(
@@ -679,7 +684,7 @@ impl Runner {
                     self.interrupted = true;
                     self.reply_interrupted(&snapshot, "IEC104 confirmation wait cancelled after transport write");
                 }
-                _ = tokio::time::sleep_until(self.context.deadline().into()), if !self.interrupted => {
+                _ = time::sleep_until(self.context.deadline().into()), if !self.interrupted => {
                     self.interrupted = true;
                     self.reply_interrupted(&snapshot, "IEC104 confirmation deadline reached after transport write");
                 }
@@ -879,17 +884,17 @@ fn batch_evidence(context: &ControlContext, commands: Vec<Value>) -> Value {
 mod capacity_configuration_tests {
     use super::{Budget, ConnectionConfig};
     use crate::{
-        connection::{interrogation, state::SessionState},
+        connection::{interrogation::Budget as InterrogationBudget, state::SessionState},
         types::Iec104ChannelConfig,
     };
     use ng_proto_iec104::frame::MIN_INFORMATION_BYTES;
-    use std::time::Instant;
+    use std::{error::Error as StdError, time::Instant};
 
     /// Configuration must match the complete APCI/link and control/read reservation constructors.
     /// The smallest valid wire envelope still permits a separate application quota refusal.
     #[test]
-    fn configuration_and_native_capacity_admission_are_identical(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn configuration_and_native_capacity_admission_are_identical() -> Result<(), Box<dyn StdError>>
+    {
         let maximum = ConnectionConfig::MAX_CONTROL_CAPACITY;
         for (count, bytes, expected) in [
             (0, 1024, false),
@@ -919,7 +924,7 @@ mod capacity_configuration_tests {
             );
             let accepted = SessionState::new(&native, Instant::now()).is_ok()
                 && Budget::new(&native).is_some()
-                && interrogation::Budget::new(&native).is_some();
+                && InterrogationBudget::new(&native).is_some();
             assert_eq!(accepted, expected, "complete native {count}/{bytes}");
         }
         Ok(())

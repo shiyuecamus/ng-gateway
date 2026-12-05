@@ -58,6 +58,14 @@ if [[ ! "${runtime_dir}/drivers/builtin" -ef "${opt_dir}/drivers/builtin" ||
   exit 1
 fi
 
+# Authorize first installation only when introducing the stock state and configuration.
+# Loss of a previously installed database must never authorize another initialization.
+if [[ ! -e "${active_config}" && ! -L "${active_config}" &&
+      ! -e "${config_dir}/gateway.toml" && ! -L "${config_dir}/gateway.toml" &&
+      ! -e "${config_dir}/env" && ! -e "${runtime_dir}/data/ng-gateway.db" &&
+      ! -L "${runtime_dir}/data/ng-gateway.db" ]]; then
+  install -m 0600 /dev/null "${runtime_dir}/.installation-pending"
+fi
 # The active file is written by the gateway inside its writable state directory.
 bash "${opt_dir}/scripts/initialize-config.sh" "${runtime_dir}/config" \
   "${config_dir}/gateway.toml" "${opt_dir}/gateway.toml"
@@ -94,6 +102,7 @@ ap_unit=ng-gateway-ap-bootstrap.service
 ap_pending="${runtime_dir}/.ap-bootstrap-pending"
 init_script="${opt_dir}/scripts/init-network.sh"
 if [[ "$systemd_mode" != none ]]; then
+  install -m 0644 "${opt_dir}/systemd/ng-gateway-installation.service" "${systemd_dir}/ng-gateway-installation.service"
   cp -f "${opt_dir}/systemd/$ap_unit" "${systemd_dir}/$ap_unit"
   if [[ -f "${opt_dir}/systemd/$factory_unit" ]]; then
     cp -f "${opt_dir}/systemd/$factory_unit" "${systemd_dir}/$factory_unit"
@@ -125,7 +134,7 @@ if [[ "$systemd_mode" == live ]]; then
     echo "[postinstall] Gateway service activation failed." >&2
     exit 1
   fi
-  activation="The systemd start request completed. Check /health for runtime readiness."
+  activation="The systemd start request completed. Check /health/ready for runtime readiness."
 else
   activation="Enable and start the service on the booted target."
   if [[ -f "$init_script" ]]; then
@@ -181,8 +190,8 @@ Service management (systemd):
   - enable:  systemctl enable --now ng-gateway
 
 Health checks (defaults from ${active_config}):
-  - HTTP:  curl -fsS http://127.0.0.1:8978/health   # -> OK
-  - HTTPS: curl -kfsS https://127.0.0.1:8979/health # if enabled (self-signed: -k)
+  - HTTP:  curl -fsS http://127.0.0.1:8978/health/ready   # -> OK
+  - HTTPS: curl -kfsS https://127.0.0.1:8979/health/ready # if enabled (self-signed: -k)
 
 Web access (depends on [web.ui] settings):
   - UI:  http://127.0.0.1:8978/ (if UI enabled)

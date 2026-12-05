@@ -1,5 +1,6 @@
 //! Real supervised TCP collection against an independently implemented original peer.
 
+use tracing::Span;
 #[path = "support/common.rs"]
 mod common;
 use common::{build_init_context, build_profile_topology, init_tracing};
@@ -13,7 +14,7 @@ use ng_gateway_sdk::{
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     error::{DriverError, DriverResult},
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
@@ -26,6 +27,7 @@ use ng_gateway_sdk::{
 
 use serde_json::Value;
 use std::{
+    env,
     error::Error,
     process::Stdio,
     sync::{
@@ -34,7 +36,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    time,
+};
 use tokio_util::sync::CancellationToken;
 
 /// This read-only fixture owns generation retirement; it never acknowledges Core acceptance.
@@ -80,21 +86,20 @@ impl SampleIngress for Generation {
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
@@ -129,7 +134,7 @@ fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContex
 async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_and_stop_joins_tcp(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let path = std::env::var("NG_CJT188_REFERENCE_PEER")?;
+    let path = env::var("NG_CJT188_REFERENCE_PEER")?;
     for (name, profile, fault) in [
         ("standard2004", Cjt188Profile::Standard2004, "normal"),
         ("standard2018", Cjt188Profile::Standard2018, "normal"),
@@ -141,7 +146,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
         ("standard2018", Cjt188Profile::Standard2018, "field-bcd"),
         ("standard2018", Cjt188Profile::Standard2018, "trailing"),
     ] {
-        let mut peer = tokio::process::Command::new("python3")
+        let mut peer = Command::new("python3")
             .args([&path, "--profile", name, "--fault", fault, "--stdio-stop"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -149,7 +154,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
             .kill_on_drop(true)
             .spawn()?;
         let mut lines = BufReader::new(peer.stdout.take().ok_or("no peer stdout")?).lines();
-        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        let ready = time::timeout(Duration::from_secs(5), lines.next_line())
             .await??
             .ok_or("peer did not start")?;
         let ready: Value = serde_json::from_str(&ready)?;
@@ -173,13 +178,13 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
         let (owner, _) = SupervisorLoop::new_noop_with_span(
             connector,
             SupervisorParams::default(),
-            tracing::Span::current(),
+            Span::current(),
             Some(ingress),
         );
         let driver = SupervisedDriver::new(owner);
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        time::timeout(Duration::from_secs(5), async {
             while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
@@ -224,7 +229,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
             .ok_or("no peer input")?
             .write_all(b"stop\n")
             .await?;
-        let final_line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        let final_line = time::timeout(Duration::from_secs(5), lines.next_line())
             .await??
             .ok_or("no peer final report")?;
         let report: Value = serde_json::from_str(&final_line)?;
@@ -238,7 +243,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
                 .len(),
             32
         );
-        assert!(tokio::time::timeout(Duration::from_secs(5), peer.wait())
+        assert!(time::timeout(Duration::from_secs(5), peer.wait())
             .await??
             .success());
         eprintln!("CJ/T188 independent peer {name}/{fault}: {report}");

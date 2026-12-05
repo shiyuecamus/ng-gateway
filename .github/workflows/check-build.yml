@@ -29,12 +29,12 @@ jobs:
         with:
           python-version: "3.13"
       - name: Verify the Phase-01 ledger
-        run: python3.13 -B ng-gateway-xtask/policy/phase-01/check.py --verify-bindings
+        run: python3.13 -B ng-gateway-xtask/verification/check.py --verify-bindings
       - name: Compile authored Rust and verify independent rule expectations
         run: |
           cargo test --locked -p ng-gateway-xtask 'architecture::'
           cargo build --locked -p ng-gateway-xtask
-          python3.13 -B ng-gateway-xtask/policy/phase-01/qualify_compiler_audit.py \
+          python3.13 -B ng-gateway-xtask/verification/architecture/qualify_compiler_audit.py \
             "$CARGO_TARGET_DIR/debug/ng-gateway-xtask"
       - name: Qualify the ingress observation source
         run: |
@@ -86,7 +86,7 @@ jobs:
           run_install: false
       - name: Verify Serde, JSON Schema, and TypeScript contracts
         run: |
-          python3.13 -B ng-gateway-xtask/policy/phase-01/qualify_wire_schema.py \
+          python3.13 -B ng-gateway-xtask/verification/contracts/qualify_wire_schema.py \
             "$RUNNER_TEMP/ng-gateway-wire-contract"
       - name: Install the locked UI formatting tools
         run: |
@@ -94,7 +94,7 @@ jobs:
           pnpm --dir ng-gateway-ui run postinstall
       - name: Verify generated management declarations
         run: |
-          python3.13 -B ng-gateway-xtask/policy/phase-01/page_contract_codegen.py \
+          python3.13 -B ng-gateway-xtask/verification/contracts/page_contract_codegen.py \
             all "$RUNNER_TEMP/ng-gateway-management-contracts" --check
 
   lint-build-test:
@@ -205,7 +205,7 @@ jobs:
           export NG_GATEWAY_RUSTC_AUDIT_LINTS="$scope/lint-registry.txt"
           cargo clippy --locked --workspace --exclude ng-gateway-bench --all-targets --all-features \
             --message-format=json-render-diagnostics -- -D warnings > "$scope/clippy-events.jsonl"
-          python3.13 -B ng-gateway-xtask/policy/phase-01/check_compiler_receipts.py \
+          python3.13 -B ng-gateway-xtask/verification/architecture/check_compiler_receipts.py \
             "$scope/clippy-events.jsonl" "$scope/clippy" "$scope/lint-registry.txt" clippy-driver
           {
             printf 'RUSTC_WRAPPER=%s\n' "$RUSTC_WRAPPER"
@@ -307,9 +307,9 @@ jobs:
             exit 1
           fi
           test_status=0
-          python3.13 -B ng-gateway-xtask/policy/phase-01/build_receipt.py "$release" --workspace --run-tests || test_status=$?
+          python3.13 -B ng-gateway-xtask/verification/build_receipt.py "$release" --workspace --run-tests || test_status=$?
           if [[ -f "$release/build-receipt.json" ]]; then
-            python3.13 -B ng-gateway-xtask/policy/phase-01/check_compiler_receipts.py \
+            python3.13 -B ng-gateway-xtask/verification/architecture/check_compiler_receipts.py \
               "$release/cargo-artifacts.stdout" "$scope/release" "$scope/lint-registry.txt" rustc
             printf 'NG_GATEWAY_P01_BUILD_RECEIPT=%s/build-receipt.json\n' "$release" >> "$GITHUB_ENV"
           elif [[ "$test_status" -eq 0 ]]; then
@@ -322,7 +322,7 @@ jobs:
         if: ${{ !cancelled() && env.NG_GATEWAY_P01_BUILD_RECEIPT != '' }}
         env:
           NG_GATEWAY_P01_SDK_PUBLIC_INDEX: ${{ vars.NG_GATEWAY_P01_SDK_PUBLIC_INDEX }}
-        run: python3.13 -B ng-gateway-xtask/policy/phase-01/check.py --run
+        run: python3.13 -B ng-gateway-xtask/verification/check.py --run
 
       - name: Preserve the current Phase-01 result
         if: ${{ !cancelled() }}

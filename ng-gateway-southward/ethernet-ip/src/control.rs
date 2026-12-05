@@ -13,10 +13,19 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{types::AccessMode, RuntimeDevice, RuntimeParameter, RuntimePoint},
 };
-use rust_ethernet_ip::{client::selection::TagSelection, PlcValue};
+use rust_ethernet_ip::{
+    client::{
+        selection::TagSelection,
+        write::{WriteFailure as WriteWriteFailure, WriteLimits},
+    },
+    EtherNetIpError, PlcValue,
+};
 use rust_ethernet_ip_protocol::{cip::CipResponse, values::ValueCodec};
 use serde_json::{json, Value};
-use std::fmt::{self, Write};
+use std::{
+    fmt::{self, Arguments, Result as FmtResult, Write},
+    mem,
+};
 
 const MAX_DIAGNOSTIC_CHARACTERS: usize = 256;
 
@@ -26,14 +35,14 @@ pub(crate) struct ControlDiagnostic {
     truncated: bool,
 }
 
-impl From<fmt::Arguments<'_>> for ControlDiagnostic {
-    fn from(arguments: fmt::Arguments<'_>) -> Self {
+impl From<Arguments<'_>> for ControlDiagnostic {
+    fn from(arguments: Arguments<'_>) -> Self {
         struct BoundedWriter {
             text: String,
             remaining: usize,
         }
         impl Write for BoundedWriter {
-            fn write_str(&mut self, text: &str) -> fmt::Result {
+            fn write_str(&mut self, text: &str) -> FmtResult {
                 for character in text.chars() {
                     if self.remaining == 0 {
                         return Err(fmt::Error);
@@ -69,17 +78,15 @@ pub(crate) enum WriteFailure {
     },
 }
 
-impl From<rust_ethernet_ip::client::write::WriteFailure> for WriteFailure {
-    fn from(failure: rust_ethernet_ip::client::write::WriteFailure) -> Self {
+impl From<WriteWriteFailure> for WriteFailure {
+    fn from(failure: WriteWriteFailure) -> Self {
         let diagnostic = ControlDiagnostic::from(format_args!("{}", failure.error));
         let native_status = match (failure.native_status, failure.error) {
-            (Some(status), _) | (None, rust_ethernet_ip::EtherNetIpError::RemoteReply(status)) => {
-                Some(status)
-            }
+            (Some(status), _) | (None, EtherNetIpError::RemoteReply(status)) => Some(status),
             (None, _) => None,
         }
         .map(|mut status| {
-            drop(std::mem::take(&mut status.data));
+            drop(mem::take(&mut status.data));
             status
         });
         if failure.writer_entered {
@@ -314,14 +321,11 @@ pub(crate) fn working_bytes(
     let inputs = input_bytes
         .checked_mul(2)
         .and_then(|bytes| {
-            bytes.checked_add(count.checked_mul(std::mem::size_of::<PreparedTagWrite>() + 2048)?)
+            bytes.checked_add(count.checked_mul(mem::size_of::<PreparedTagWrite>() + 2048)?)
         })
         .ok_or_else(invalid)?;
-    let native = rust_ethernet_ip::client::write::WriteLimits::required_working_bytes(
-        value_limit,
-        response_limit,
-    )
-    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+    let native = WriteLimits::required_working_bytes(value_limit, response_limit)
+        .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
     inputs.checked_add(native).ok_or_else(invalid)
 }
 
@@ -414,12 +418,20 @@ pub(crate) fn binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::TagTarget;
+    use ::anyhow::Result as AnyhowResult;
+    use ::rust_ethernet_ip::TagPath;
+    use rust_ethernet_ip::{
+        client::{selection::AddressKind, write::WriteFailure as WriteWriteFailure},
+        EtherNetIpError,
+    };
+    use rust_ethernet_ip_protocol::values::TextEncoding;
     use std::sync::Arc;
     use uuid::Uuid;
 
     #[test]
     fn diagnostic_bound_preserves_utf8_and_exact_native_status_with_json_escaping(
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         let payload = "é\0🙂".repeat(MAX_DIAGNOSTIC_CHARACTERS);
         let diagnostic = ControlDiagnostic::from(format_args!("prefix:{payload}:suffix"));
         assert!(diagnostic.truncated);
@@ -457,13 +469,13 @@ mod tests {
     }
 
     #[test]
-    fn native_remote_failure_moves_complete_status_into_exact_host_disposition(
-    ) -> anyhow::Result<()> {
+    fn native_remote_failure_moves_complete_status_into_exact_host_disposition() -> AnyhowResult<()>
+    {
         for started in [false, true] {
             let words = (0u16..255).collect::<Vec<_>>();
             let original_words = words.as_ptr();
-            let failure = rust_ethernet_ip::client::write::WriteFailure {
-                error: rust_ethernet_ip::EtherNetIpError::RemoteReply(CipResponse {
+            let failure = WriteWriteFailure {
+                error: EtherNetIpError::RemoteReply(CipResponse {
                     service: 0x83,
                     status: 5,
                     additional_status: words,
@@ -553,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn different_tag_roots_share_plc_exclusion_but_distinct_plcs_do_not() -> anyhow::Result<()> {
+    fn different_tag_roots_share_plc_exclusion_but_distinct_plcs_do_not() -> AnyhowResult<()> {
         let authority = Uuid::from_u128(1)
             .try_into()
             .expect("non-nil test authority");
@@ -561,25 +573,22 @@ mod tests {
         let first = binding(
             authority,
             &[PreparedTagWrite::new(
-                TagSelection::try_from((
-                    &rust_ethernet_ip::TagPath::parse("Motor.Speed")?,
-                    rust_ethernet_ip::client::selection::AddressKind::Atomic,
-                ))?,
+                TagSelection::try_from((&TagPath::parse("Motor.Speed")?, AddressKind::Atomic))?,
                 &NGValue::Int32(1),
                 DataType::Int32,
-                ValueCodec::new(rust_ethernet_ip_protocol::values::TextEncoding::Latin1, 255)?,
+                ValueCodec::new(TextEncoding::Latin1, 255)?,
             )?],
         );
         let alias = binding(
             authority,
             &[PreparedTagWrite::new(
                 TagSelection::try_from((
-                    &rust_ethernet_ip::TagPath::parse("UnrelatedLookingAlias")?,
-                    rust_ethernet_ip::client::selection::AddressKind::Atomic,
+                    &TagPath::parse("UnrelatedLookingAlias")?,
+                    AddressKind::Atomic,
                 ))?,
                 &NGValue::Int32(1),
                 DataType::Int32,
-                ValueCodec::new(rust_ethernet_ip_protocol::values::TextEncoding::Latin1, 255)?,
+                ValueCodec::new(TextEncoding::Latin1, 255)?,
             )?],
         );
         assert_eq!(first.footprints, vec![ControlFootprint::WholeAuthority]);
@@ -591,13 +600,10 @@ mod tests {
         let other_plc = binding(
             another,
             &[PreparedTagWrite::new(
-                TagSelection::try_from((
-                    &rust_ethernet_ip::TagPath::parse("Motor.Speed")?,
-                    rust_ethernet_ip::client::selection::AddressKind::Atomic,
-                ))?,
+                TagSelection::try_from((&TagPath::parse("Motor.Speed")?, AddressKind::Atomic))?,
                 &NGValue::Int32(1),
                 DataType::Int32,
-                ValueCodec::new(rust_ethernet_ip_protocol::values::TextEncoding::Latin1, 255)?,
+                ValueCodec::new(TextEncoding::Latin1, 255)?,
             )?],
         );
         assert_ne!(first.authority_id, other_plc.authority_id);
@@ -608,43 +614,40 @@ mod tests {
 
     #[test]
     fn nested_data_array_requires_explicit_boolean_storage_and_keeps_physical_word(
-    ) -> anyhow::Result<()> {
+    ) -> AnyhowResult<()> {
         let tag = "Rows[2].DATA[33]";
-        assert!(
-            crate::types::TagTarget::try_from((json!({"tagName":tag}), DataType::Boolean)).is_err()
-        );
-        let packed = crate::types::TagTarget::try_from((
+        assert!(TagTarget::try_from((json!({"tagName":tag}), DataType::Boolean)).is_err());
+        let packed = TagTarget::try_from((
             json!({"tagName":tag,"addressKind":"packedBooleanElement"}),
             DataType::Boolean,
         ))?;
         assert_eq!(packed.address.name(), "Rows[2].DATA[1]");
         assert_eq!(packed.address.bit(), Some(1));
         assert_eq!(packed.read_types, [0xD3]);
-        let scalar = crate::types::TagTarget::try_from((
+        let scalar = TagTarget::try_from((
             json!({"tagName":tag,"addressKind":"scalar"}),
             DataType::Boolean,
         ))?;
         assert_eq!(scalar.address.name(), tag);
         assert_eq!(scalar.address.bit(), None);
         assert_eq!(scalar.read_types, [0xC1]);
-        let byte = crate::types::TagTarget::try_from((json!({"tagName":tag}), DataType::Int8))?;
+        let byte = TagTarget::try_from((json!({"tagName":tag}), DataType::Int8))?;
         assert_eq!(byte.address.name(), tag);
         assert_eq!(byte.read_types, [0xC2]);
         Ok(())
     }
 
     #[test]
-    fn invalid_native_targets_and_lossy_scalar_encoding_fail_before_io() -> anyhow::Result<()> {
+    fn invalid_native_targets_and_lossy_scalar_encoding_fail_before_io() -> AnyhowResult<()> {
         for tag in ["1Tag", "Rows.1.Member", "Matrix[1,2,3,4]"] {
             assert!(
-                crate::types::TagTarget::try_from((json!({"tagName":tag}), DataType::Int32,))
-                    .is_err(),
+                TagTarget::try_from((json!({"tagName":tag}), DataType::Int32,)).is_err(),
                 "{tag}"
             );
         }
         for tag in ["Flags[1,2]", "Word.64", "Word.1.Member", "Tag!"] {
             assert!(
-                crate::types::TagTarget::try_from((
+                TagTarget::try_from((
                     json!({"tagName":tag,"addressKind":"packedBooleanElement"}),
                     DataType::Boolean
                 ))
@@ -653,23 +656,17 @@ mod tests {
             );
         }
         assert!(PreparedTagWrite::new(
-            TagSelection::try_from((
-                &rust_ethernet_ip::TagPath::parse("Text")?,
-                rust_ethernet_ip::client::selection::AddressKind::Atomic
-            ))?,
+            TagSelection::try_from((&TagPath::parse("Text")?, AddressKind::Atomic))?,
             &NGValue::String(Arc::from("a".repeat(256))),
             DataType::String,
-            ValueCodec::new(rust_ethernet_ip_protocol::values::TextEncoding::Latin1, 255)?,
+            ValueCodec::new(TextEncoding::Latin1, 255)?,
         )
         .is_err());
         assert!(PreparedTagWrite::new(
-            TagSelection::try_from((
-                &rust_ethernet_ip::TagPath::parse("Text")?,
-                rust_ethernet_ip::client::selection::AddressKind::Atomic
-            ))?,
+            TagSelection::try_from((&TagPath::parse("Text")?, AddressKind::Atomic))?,
             &NGValue::String(Arc::from("a".repeat(255))),
             DataType::String,
-            ValueCodec::new(rust_ethernet_ip_protocol::values::TextEncoding::Latin1, 255)?,
+            ValueCodec::new(TextEncoding::Latin1, 255)?,
         )
         .is_ok());
         Ok(())

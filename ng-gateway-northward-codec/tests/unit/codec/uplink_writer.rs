@@ -1,7 +1,10 @@
 //! Shared output ceilings, borrowed samples and exact wire-contract regression cases.
 use super::*;
-use crate::payload::{
-    build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
+use crate::{
+    mapping::control::MappingControl,
+    payload::{
+        build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
+    },
 };
 use ng_gateway_models::value::NGValue;
 use ng_gateway_sdk::{
@@ -11,10 +14,11 @@ use ng_gateway_sdk::{
         runtime_api::{PointChanges, PointList, ScopeChanges},
     },
 };
+use serde_json::Map;
 
 use std::{
     error::Error,
-    io,
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -68,7 +72,7 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
         UplinkEventKind::Telemetry,
         &data,
         &runtime,
-        crate::mapping::control::MappingControl::default(),
+        MappingControl::default(),
     )
     .ok_or("context")?;
     let modes = [
@@ -92,7 +96,7 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
         let mut bounded = PayloadBuffer::new(limit);
         let error = encode_uplink_payload(&mode, &ctx, &data, &runtime, &mut bounded);
         assert!(
-            matches!(error, Err(EncodeError::Json(ref json)) if json.io_error_kind() == Some(io::ErrorKind::InvalidData))
+            matches!(error, Err(EncodeError::Json(ref json)) if json.io_error_kind() == Some(StdErrorKind::InvalidData))
         );
         assert!(bounded.as_ref().len() <= limit);
         let mut recovered = PayloadBuffer::new(expected.len());
@@ -106,11 +110,11 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
 #[test]
 fn refused_row_receiver_stops_before_any_sample_enrichment() -> Result<(), Box<dyn Error>> {
     struct Refuse;
-    impl io::Write for Refuse {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::OutOfMemory.into())
+    impl Write for Refuse {
+        fn write(&mut self, _: &[u8]) -> StdResult<usize> {
+            Err(StdErrorKind::OutOfMemory.into())
         }
-        fn flush(&mut self) -> io::Result<()> {
+        fn flush(&mut self) -> StdResult<()> {
             Ok(())
         }
     }
@@ -135,9 +139,9 @@ fn refused_row_receiver_stops_before_any_sample_enrichment() -> Result<(), Box<d
     .ok_or("receiver accepted output")?;
     assert_eq!(runtime.calls.load(Ordering::Relaxed), 0);
     assert!(matches!(
-        ng_gateway_sdk::error::NorthwardError::from(error),
-        ng_gateway_sdk::error::NorthwardError::MemoryAdmission {
-            kind: io::ErrorKind::OutOfMemory
+        NorthwardError::from(error),
+        NorthwardError::MemoryAdmission {
+            kind: StdErrorKind::OutOfMemory
         }
     ));
     Ok(())
@@ -149,13 +153,13 @@ struct ObserveKey {
     maximum: usize,
     bytes: Vec<u8>,
 }
-impl io::Write for ObserveKey {
-    fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+impl Write for ObserveKey {
+    fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         self.maximum = self.maximum.max(Arc::strong_count(&self.key));
         self.bytes.extend_from_slice(value);
         Ok(value.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -223,10 +227,7 @@ fn duplicate_kv_keys_keep_the_last_complete_sample() -> Result<(), Box<dyn Error
         &mut bytes,
     )?;
     let value: Value = serde_json::from_slice(bytes.as_ref())?;
-    assert_eq!(
-        value["values"].as_object().map(serde_json::Map::len),
-        Some(1)
-    );
+    assert_eq!(value["values"].as_object().map(Map::len), Some(1));
     assert_eq!(value["values"]["same"]["pointId"], 9);
     assert_eq!(value["values"]["same"]["value"], i128::MAX.to_string());
     assert!(value["values"]["same"].get("sourceQuality").is_some());

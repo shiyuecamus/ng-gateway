@@ -12,10 +12,11 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::{self, File, OpenOptions, Permissions},
+    io::{ErrorKind as StdErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
+use tempfile::Builder;
 
 /// One installation owner protects quota accounting and startup orphan collection.
 pub(super) struct Assets {
@@ -34,7 +35,7 @@ impl Assets {
         fs::create_dir_all(&settings.asset_dir)
             .map_err(|error| EngineeringError::io("create asset directory", error))?;
         #[cfg(unix)]
-        fs::set_permissions(&settings.asset_dir, fs::Permissions::from_mode(0o700))
+        fs::set_permissions(&settings.asset_dir, Permissions::from_mode(0o700))
             .map_err(|error| EngineeringError::io("protect asset directory", error))?;
         let directory = settings
             .asset_dir
@@ -77,7 +78,7 @@ impl Assets {
             self.verify_checked(source.digest, source.original.len() as u64, &mut || Ok(()))?;
             return self.sync_directory();
         }
-        let mut staging = tempfile::Builder::new()
+        let mut staging = Builder::new()
             .prefix("asset-staging-")
             .tempfile_in(&self.directory)
             .map_err(|error| EngineeringError::io("create source staging file", error))?;
@@ -118,7 +119,7 @@ impl Assets {
     pub fn remove_orphan(&self, digest: AssetDigest) -> Result<(), EngineeringError> {
         match fs::remove_file(self.path(digest)) {
             Ok(()) => self.sync_directory(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == StdErrorKind::NotFound => Ok(()),
             Err(error) => Err(EngineeringError::io("remove source orphan", error)),
         }
     }

@@ -1,21 +1,35 @@
-//! Health check endpoints.
-//!
-//! # Why root health
-//! A root `/health` endpoint is convenient for load balancers and Kubernetes probes.
-//! It should not depend on API router prefix or API version headers.
+//! Public probes expose only liveness and readiness. Diagnostics use the authorized system route.
 
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
+use ng_gateway_domain::lifecycle::{ApplicationReadiness, ProcessInspectionSource};
+use ng_gateway_runtime::allocation::Shared;
+use web::ServiceConfig;
 
-/// Configure health check routes.
-pub fn configure_health_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(
-        web::resource("/health")
-            .wrap(actix_web::middleware::Compress::default())
-            .route(web::get().to(health)),
-    );
+pub(crate) fn configure(cfg: &mut ServiceConfig) {
+    cfg.route("/health/live", web::get().to(live))
+        .route("/health/ready", web::get().to(ready));
 }
 
-/// Simple health check handler.
-async fn health() -> HttpResponse {
-    HttpResponse::Ok().body("OK")
+async fn live(request: HttpRequest) -> HttpResponse {
+    response(
+        request
+            .app_data::<Shared<dyn ProcessInspectionSource>>()
+            .is_some_and(|owner| owner.is_live()),
+    )
+}
+
+async fn ready(request: HttpRequest) -> HttpResponse {
+    response(
+        request
+            .app_data::<Shared<dyn ApplicationReadiness>>()
+            .is_some_and(|owner| owner.is_ready()),
+    )
+}
+
+fn response(available: bool) -> HttpResponse {
+    if available {
+        HttpResponse::Ok().body("OK")
+    } else {
+        HttpResponse::ServiceUnavailable().finish()
+    }
 }

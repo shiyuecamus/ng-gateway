@@ -1,13 +1,18 @@
 //! Real task cancellation/join tests; result observers are deliberately abandoned.
 use super::*;
 use ng_gateway_runtime::allocation::Buffer;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+use std::{
+    error::Error as StdError,
+    future,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
 };
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, task, time};
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult = Result<(), Box<dyn StdError + Send + Sync>>;
 
 /// A reaper already inside poll can consume the owner's abort before its own abort takes effect.
 /// Only cancellation after the original admission is closed is expected retirement.
@@ -22,7 +27,7 @@ async fn reaper_distinguishes_original_shutdown_abort_from_unexpected_task_cance
         scope
             .spawn(Box::pin(async move {
                 let _ = started.send(());
-                std::future::pending::<()>().await;
+                future::pending::<()>().await;
             }))
             .map_err(|_| "fixture task admission")?;
         running.await?;
@@ -32,7 +37,7 @@ async fn reaper_distinguishes_original_shutdown_abort_from_unexpected_task_cance
             state.tasks.abort_all();
             // Keep the actual reaper alive until it has consumed this cancelled join.
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
+        time::timeout(Duration::from_secs(2), async {
             loop {
                 if scope
                     .0
@@ -42,9 +47,9 @@ async fn reaper_distinguishes_original_shutdown_abort_from_unexpected_task_cance
                     .tasks
                     .is_empty()
                 {
-                    return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+                    return Ok::<(), Box<dyn StdError + Send + Sync>>(());
                 }
-                tokio::task::yield_now().await;
+                task::yield_now().await;
             }
         })
         .await??;
@@ -58,7 +63,7 @@ async fn reaper_distinguishes_original_shutdown_abort_from_unexpected_task_cance
 }
 
 /// One explicit fixture root; production always receives its original SDK budget.
-fn budget() -> io::Result<ByteBudget> {
+fn budget() -> StdResult<ByteBudget> {
     ByteBudget::try_new(1024 * 1024)
 }
 
@@ -104,15 +109,13 @@ async fn dropped_blocking_observer_and_cancelled_shutdown_keep_the_real_job() ->
     drop(observer);
     assert!(!retired.load(Ordering::Acquire));
     assert_eq!(original.used_bytes(), running);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(30), scope.shutdown())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(30), scope.shutdown())
+        .await
+        .is_err());
     assert!(!retired.load(Ordering::Acquire));
     assert!(original.used_bytes() > root + 4096);
     release.send(())?;
-    tokio::time::timeout(Duration::from_secs(2), scope.shutdown()).await??;
+    time::timeout(Duration::from_secs(2), scope.shutdown()).await??;
     assert!(retired.load(Ordering::Acquire));
     drop(scope);
     assert_eq!(original.used_bytes(), root);
@@ -149,7 +152,7 @@ async fn full_blocking_registry_refuses_without_executing_and_recovers_next_atte
     assert!(scope.check().is_err());
     release.send(())?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), first).await?,
+        time::timeout(Duration::from_secs(2), first).await?,
         Some(17)
     );
     scope.shutdown().await?;
@@ -176,12 +179,12 @@ async fn blocking_results_have_one_stable_reaper_with_multiple_waiters() -> Test
     });
     let second = scope.spawn_blocking(|| 19usize);
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), second).await?,
+        time::timeout(Duration::from_secs(2), second).await?,
         Some(19)
     );
     release.send(())?;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), first).await?,
+        time::timeout(Duration::from_secs(2), first).await?,
         Some(17)
     );
     scope.shutdown().await?;
@@ -206,13 +209,13 @@ async fn async_count_refusal_is_visible_and_shutdown_destroys_original_input() -
         .spawn(Box::pin(async move {
             let _input = input;
             let _started = started.send(());
-            std::future::pending::<()>().await;
+            future::pending::<()>().await;
         }))
         .is_ok());
     start.await?;
     assert!(!retired.load(Ordering::Acquire));
-    assert!(scope.spawn(Box::pin(std::future::pending())).is_err());
-    tokio::time::timeout(Duration::from_secs(2), scope.failed()).await?;
+    assert!(scope.spawn(Box::pin(future::pending())).is_err());
+    time::timeout(Duration::from_secs(2), scope.failed()).await?;
     scope.shutdown().await?;
     assert!(retired.load(Ordering::Acquire));
     assert!(scope.spawn(Box::pin(async {})).is_err());
@@ -229,10 +232,7 @@ async fn actual_blocking_panic_is_not_a_successful_shutdown() -> TestResult {
     let scope = PulsarExecutor::new(&original, 8, 1)?;
     let observer =
         scope.spawn_blocking(|| -> usize { panic!("intentional blocking work panic fixture") });
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), observer).await?,
-        None
-    );
+    assert_eq!(time::timeout(Duration::from_secs(2), observer).await?, None);
     assert!(scope.shutdown().await.is_err());
     assert!(scope.shutdown().await.is_err());
     drop(scope);
@@ -250,7 +250,7 @@ async fn exhausted_original_domain_refuses_scope_before_any_native_work() -> Tes
         .reserve(remaining)
         .ok_or("fixture reservation failed")?;
     assert!(
-        matches!(PulsarExecutor::new(&original, 8, 1), Err(error) if error.kind() == io::ErrorKind::OutOfMemory)
+        matches!(PulsarExecutor::new(&original, 8, 1), Err(error) if error.kind() == StdErrorKind::OutOfMemory)
     );
     assert_eq!(original.used_bytes(), original.limit());
     drop(held);
@@ -272,7 +272,7 @@ async fn async_panic_is_observed_without_another_native_spawn() -> TestResult {
             panic!("intentional async task panic fixture");
         }))
         .is_ok());
-    tokio::time::timeout(Duration::from_secs(2), scope.failed()).await?;
+    time::timeout(Duration::from_secs(2), scope.failed()).await?;
     assert!(scope.shutdown().await.is_err());
     drop(scope);
     assert_eq!(original.used_bytes(), root);

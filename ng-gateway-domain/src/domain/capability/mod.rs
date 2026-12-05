@@ -1,5 +1,7 @@
 //! Definitions of installed observations and their public inventory.
 
+use crate::enums::common::OsType;
+use serde_json::Value;
 pub mod preview;
 
 use serde::Serialize;
@@ -24,11 +26,11 @@ pub struct CapabilityDefinition {
     /// Equivalent canonical resource grant, when the driver explicitly declares one.
     pub resource_permission: Option<CapabilityResourcePermission>,
     /// Actual supported platforms, independently of the current host filter.
-    pub platforms: Vec<crate::enums::common::OsType>,
+    pub platforms: Vec<OsType>,
     /// Exact registered request schema.
-    pub request_schema: serde_json::Value,
+    pub request_schema: Value,
     /// Exact registered response schema.
-    pub response_schema: serde_json::Value,
+    pub response_schema: Value,
     /// Serialized input boundary.
     pub max_request_bytes: usize,
     /// Encoded response boundary.

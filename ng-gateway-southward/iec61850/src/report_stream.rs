@@ -2,36 +2,46 @@
 //! A source exists here only after its requested GI passed host admission.
 
 use crate::{
-    association::{budget, error, Link, WriteStep, Writer},
+    association::{budget, error, Link, PendingWrite, WriteStep, Writer},
     co_owner::{self, prepare_job as prepare_co_job, CoWork},
     config::{config_error, Limits},
     handle::{ControlJob, MmsCatalog},
     model::{ControlPoint, MmsChannel},
-    query_owner, report_health,
+    query_owner::{self, Job, Owner},
+    report_health::{self, Owner as ReportHealthOwner},
     report_owner::{self, ReportActivation},
     report_projection::StagedFields,
-    session::{ParameterPrepareError, ParameterWork, VerifiedControl},
+    session::{self, ParameterPrepareError, ParameterWork, VerifiedControl},
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use mms::{Limits as MmsLimits, ObjectName, VariableAccess};
+use mpsc::Receiver;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
 };
-use ng_proto_iec61850::mms::{
-    codec as mms, control,
-    data::AccessResult,
-    model::Shape,
-    owner::{ReceiveOutcome, UnconfirmedFrame, WriteCompletion},
-    report::{self, order, segments},
+use ng_proto_iec61850::{
+    asn1::DecodeBudget,
+    mms::{
+        codec as mms, control,
+        data::AccessResult,
+        model::Shape,
+        owner::{ReceiveOutcome, Retirement, Ticket, UnconfirmedFrame, WriteCompletion},
+        report::{self, order, segments},
+    },
 };
+use order::{Disposition, Guard, Outcome};
+use report::{Limits as ReportLimits, Report};
+use segments::{Assembler, Outcome as SegmentsOutcome};
 use std::{
     collections::BTreeMap,
+    future, slice,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct ActiveSource {
@@ -39,8 +49,8 @@ pub(crate) struct ActiveSource {
     pub source_epoch: u64,
     pub association: u64,
     pub started: Instant,
-    pub assembler: segments::Assembler,
-    pub order: order::Guard,
+    pub assembler: Assembler,
+    pub order: Guard,
     pub scratch: StagedFields,
 }
 
@@ -51,7 +61,7 @@ pub(crate) struct Context<'a> {
     pub ingress: &'a dyn SampleIngress,
     pub generation: IngressGeneration,
     pub limits: &'a Limits,
-    pub codec_limits: mms::Limits,
+    pub codec_limits: MmsLimits,
 }
 
 /// The association's immutable report and parameter policy.
@@ -72,7 +82,7 @@ pub(crate) fn route_unconfirmed(
 ) -> DriverResult<()> {
     if matches!(
         &frame.report().access,
-        mms::VariableAccess::Named(mms::ObjectName::Vmd(name)) if name == "RPT"
+        VariableAccess::Named(ObjectName::Vmd(name)) if name == "RPT"
     ) {
         context.route(sources, frame, observed_at, received)?;
         return Ok(());
@@ -142,11 +152,11 @@ impl ActiveSource {
     }
 
     pub(crate) fn apply_complete(
-        order: &mut order::Guard,
+        order: &mut Guard,
         scratch: &mut StagedFields,
         source_index: usize,
         source_epoch: u64,
-        reports: &[report::Report<'_>],
+        reports: &[Report<'_>],
         received: DateTime<Utc>,
         context: &Context<'_>,
     ) -> DriverResult<()> {
@@ -154,7 +164,7 @@ impl ActiveSource {
             .setups
             .get(source_index)
             .ok_or_else(|| config_error("report source has no verified RCB setup"))?;
-        let order::Outcome::Plan(plan) = order.plan(reports) else {
+        let Outcome::Plan(plan) = order.plan(reports) else {
             return Err(error("report member ordering requires resynchronization"));
         };
         let mut decisions = plan.decisions().iter();
@@ -171,7 +181,7 @@ impl ActiveSource {
                         "report member access failed; source requires resynchronization",
                     ));
                 }
-                if decision.disposition == order::Disposition::Use
+                if decision.disposition == Disposition::Use
                     && member
                         .reason
                         .as_ref()
@@ -235,17 +245,17 @@ impl ActiveSource {
             .ingest(self.association, frame, self.elapsed_ms(observed_at)?)
             .map_err(error)?;
         match outcome {
-            segments::Outcome::Pending => Ok(()),
-            segments::Outcome::Single(report) => Self::apply_complete(
+            SegmentsOutcome::Pending => Ok(()),
+            SegmentsOutcome::Single(report) => Self::apply_complete(
                 &mut self.order,
                 &mut self.scratch,
                 self.source_index,
                 self.source_epoch,
-                std::slice::from_ref(&report),
+                slice::from_ref(&report),
                 received,
                 context,
             ),
-            segments::Outcome::Segments(completed) => {
+            SegmentsOutcome::Segments(completed) => {
                 let mut reports = Vec::new();
                 reports
                     .try_reserve_exact(completed.len())
@@ -263,7 +273,7 @@ impl ActiveSource {
                         report::decode(
                             frame.into_report(),
                             setup.projection.member_count(),
-                            report::Limits {
+                            ReportLimits {
                                 max_members: context.limits.max_dataset_members,
                                 max_binding_bytes: context.limits.max_schema_bytes,
                             },
@@ -281,7 +291,7 @@ impl ActiveSource {
                     context,
                 )
             }
-            segments::Outcome::ResyncRequired(cause) => Err(error(format!(
+            SegmentsOutcome::ResyncRequired(cause) => Err(error(format!(
                 "report segment source requires resynchronization: {cause:?}"
             ))),
         }
@@ -290,14 +300,14 @@ impl ActiveSource {
 
 pub(crate) async fn wait_for_deadline(deadline: Option<Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-        None => std::future::pending().await,
+        Some(deadline) => time::sleep_until(deadline.into()).await,
+        None => future::pending().await,
     }
 }
 
 enum ParameterEvent {
-    Received(ng_gateway_sdk::error::DriverResult<(Bytes, ng_proto_iec61850::asn1::DecodeBudget)>),
-    Written(ng_gateway_sdk::error::DriverResult<WriteStep>),
+    Received(DriverResult<(Bytes, DecodeBudget)>),
+    Written(DriverResult<WriteStep>),
     SegmentDeadline,
 }
 
@@ -353,17 +363,17 @@ async fn run_parameter(
         let mut interleaved_bytes = 0usize;
         loop {
             if work.expired() {
-                return Err(ng_gateway_sdk::error::DriverError::Timeout(Duration::ZERO));
+                return Err(DriverError::Timeout(Duration::ZERO));
             }
             let segment_due = next_segment_deadline(sources, Instant::now())?;
             let deadline = work.deadline();
             let event = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable),
-                _ = control_cancel.cancelled() => return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable),
-                _ = work.job.reply.closed() => return Err(ng_gateway_sdk::error::DriverError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(deadline.into()) => {
-                    return Err(ng_gateway_sdk::error::DriverError::Timeout(Duration::ZERO));
+                _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
+                _ = control_cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
+                _ = work.job.reply.closed() => return Err(DriverError::ServiceUnavailable),
+                _ = time::sleep_until(deadline.into()) => {
+                    return Err(DriverError::Timeout(Duration::ZERO));
                 },
                 _ = wait_for_deadline(segment_due) => ParameterEvent::SegmentDeadline,
                 received = link.receive_mms() => ParameterEvent::Received(received),
@@ -456,16 +466,16 @@ enum ReportEvent {
     QueryDeadline,
     Health,
     Control(Option<ControlJob>),
-    Query(Option<query_owner::Job>),
+    Query(Option<Job>),
     Grant(DriverResult<()>),
     CoProgress(usize, DriverResult<()>),
-    Received(DriverResult<(Bytes, ng_proto_iec61850::asn1::DecodeBudget)>),
+    Received(DriverResult<(Bytes, DecodeBudget)>),
     Written(DriverResult<WriteStep>),
 }
 
 pub(crate) struct Incoming<'a> {
-    pub controls: &'a mut mpsc::Receiver<ControlJob>,
-    pub queries: &'a mut mpsc::Receiver<query_owner::Job>,
+    pub controls: &'a mut Receiver<ControlJob>,
+    pub queries: &'a mut Receiver<Job>,
 }
 
 pub(crate) async fn run(
@@ -493,9 +503,9 @@ pub(crate) async fn run(
         .ok_or_else(|| config_error("report health interval overflow"))?;
     let mut parameter = None::<ParameterWork>;
     let mut co = Vec::<CoWork>::new();
-    let mut query = query_owner::Owner::new();
-    let mut sending = None::<crate::association::PendingWrite>;
-    let mut early_response = None::<(ng_proto_iec61850::mms::owner::Ticket, Bytes)>;
+    let mut query = Owner::new();
+    let mut sending = None::<PendingWrite>;
+    let mut early_response = None::<(Ticket, Bytes)>;
     let mut watchers = FuturesUnordered::new();
     let mut next_control_number = 1u8;
     let mut accepting_controls = true;
@@ -514,8 +524,8 @@ pub(crate) async fn run(
                     continue;
                 }
                 let ticket = match retirement {
-                    ng_proto_iec61850::mms::owner::Retirement::NotSent { ticket, .. }
-                    | ng_proto_iec61850::mms::owner::Retirement::Unconfirmed { ticket, .. } => ticket,
+                    Retirement::NotSent { ticket, .. }
+                    | Retirement::Unconfirmed { ticket, .. } => ticket,
                 };
                 if let Some(index) = co.iter().position(|work| work.ticket == Some(ticket)) {
                     co.remove(index).lost(DriverError::Timeout(Duration::ZERO));
@@ -616,7 +626,7 @@ pub(crate) async fn run(
                 _ = async {
                     match parameter_cancel {
                         Some(token) => token.cancelled().await,
-                        None => std::future::pending().await,
+                        None => future::pending().await,
                     }
                 } => ReportEvent::Wake,
                 Some(_) = watchers.next(), if !watchers.is_empty() => ReportEvent::Wake,
@@ -630,17 +640,17 @@ pub(crate) async fn run(
                 progress = async {
                     match sending.as_mut() {
                         Some(pending) => writer.advance(pending).await,
-                        None => std::future::pending().await,
+                        None => future::pending().await,
                     }
                 } => ReportEvent::Written(progress),
-                _ = tokio::time::sleep_until(next_health.into()), if health_allowed => ReportEvent::Health,
+                _ = time::sleep_until(next_health.into()), if health_allowed => ReportEvent::Health,
                 received = link.receive_mms() => ReportEvent::Received(received),
                 control = incoming.controls.recv(), if accept_control => ReportEvent::Control(control),
                 observation = incoming.queries.recv(), if accepting_queries && query.len() < context.limits.max_pending_queries && Instant::now() < next_health => ReportEvent::Query(observation),
                 grant = async {
                     match parameter.as_mut().and_then(|work| work.grant.as_mut()) {
                         Some(grant) => grant.await,
-                        None => std::future::pending().await,
+                        None => future::pending().await,
                     }
                 } => ReportEvent::Grant(grant),
             };
@@ -654,7 +664,7 @@ pub(crate) async fn run(
                 ReportEvent::Query(job) => match job {
                     Some(job) => {
                         if let Some((cancel, done)) = query.admit(job, context.generation) {
-                            watchers.push(crate::session::watch_work(cancel, done));
+                            watchers.push(session::watch_work(cancel, done));
                         }
                     }
                     None => accepting_queries = false,
@@ -677,7 +687,7 @@ pub(crate) async fn run(
                                     work.lost(DriverError::InvalidStateError(
                                         "IEC CO object already has an active association owner".into()));
                                 } else {
-                                    watchers.push(crate::session::watch_work(work.cancellation().into(), work.done()));
+                                    watchers.push(session::watch_work(work.cancellation().into(), work.done()));
                                     co.push(work);
                                 }
                             }
@@ -720,7 +730,7 @@ pub(crate) async fn run(
                     }
                 }
                 ReportEvent::Health => {
-                    let mut health = report_health::Owner {
+                    let mut health = ReportHealthOwner {
                         link, writer, sources, context, channel: policy.channel,
                         co: &mut co, cancel,
                     };
@@ -737,7 +747,7 @@ pub(crate) async fn run(
                             interleaved_events = 0;
                             interleaved_bytes = 0;
                             if sending.as_ref().is_some_and(|pending| pending.ticket == ticket) {
-                                if !sending.as_ref().is_some_and(crate::association::PendingWrite::started)
+                                if !sending.as_ref().is_some_and(PendingWrite::started)
                                     || early_response.is_some() {
                                     return Err(error("IEC CO response preceded its sent request or repeated"));
                                 }

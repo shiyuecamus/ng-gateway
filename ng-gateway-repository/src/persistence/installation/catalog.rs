@@ -1,4 +1,9 @@
-use super::tables::{self, menu::MenuSeed, role::RoleSeed, user::UserSeed};
+use super::tables::{menu::MenuSeed, role::RoleSeed, user::UserSeed};
+use crate::persistence::installation::tables::{
+    action::Action, app::App, app_ext::AppExt, app_sub::AppSub, branding::Branding, casbin::Casbin,
+    channel::Channel, credentials::Credentials, device::Device, driver::Driver, menu::Menu,
+    plugin::Plugin, point::Point, relation::Relation, role::Role, user::User,
+};
 use async_trait::async_trait;
 use sea_orm::{
     sea_query::{IndexCreateStatement, TableCreateStatement},
@@ -80,22 +85,22 @@ pub(super) trait SeedableInitializerTrait<T: SeedableTrait + Clone>:
 
 pub(super) fn initializers() -> [&'static dyn NGInitializer; 16] {
     let mut initializers: [&dyn NGInitializer; 16] = [
-        &tables::branding::Branding::Table,
-        &tables::driver::Driver::Table,
-        &tables::role::Role::Table,
-        &tables::user::User::Table,
-        &tables::menu::Menu::Table,
-        &tables::relation::Relation::Table,
-        &tables::casbin::Casbin::Table,
-        &tables::credentials::Credentials::Table,
-        &tables::channel::Channel::Table,
-        &tables::device::Device::Table,
-        &tables::point::Point::Table,
-        &tables::action::Action::Table,
-        &tables::plugin::Plugin::Table,
-        &tables::app::App::Table,
-        &tables::app_sub::AppSub::Table,
-        &tables::app_ext::AppExt::Table,
+        &Branding::Table,
+        &Driver::Table,
+        &Role::Table,
+        &User::Table,
+        &Menu::Table,
+        &Relation::Table,
+        &Casbin::Table,
+        &Credentials::Table,
+        &Channel::Table,
+        &Device::Table,
+        &Point::Table,
+        &Action::Table,
+        &Plugin::Table,
+        &App::Table,
+        &AppSub::Table,
+        &AppExt::Table,
     ];
 
     initializers.sort_by_key(|init| init.order());

@@ -168,7 +168,7 @@ impl SeedableTrait for NewDriver {
     type ActiveModel = ActiveModel;
     type Entity = DriverEntity;
 
-    fn get_active_model(&self) -> Result<Self::ActiveModel, sea_orm::DbErr> {
+    fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
         Ok(ActiveModel::from(self.clone()))
     }
 }

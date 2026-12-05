@@ -1,5 +1,7 @@
 //! The management representation of a current field observation.
 
+#[cfg(test)]
+use crate::management::schema;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     sample::{
@@ -9,9 +11,13 @@ use ng_gateway_models::{
     },
     value::{data_type::DataType, NGValue},
 };
+#[cfg(test)]
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{ser::Error, Serialize, Serializer};
 use serde_with::{serde_as, DisplayFromStr};
-use std::fmt::{self, Display};
+#[cfg(test)]
+use std::borrow::Cow;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
@@ -21,7 +27,7 @@ pub(super) struct ObservationView<'a> {
     #[serde(serialize_with = "serialize_value")]
     #[cfg_attr(test, schemars(with = "super::super::schema::JsonValue"))]
     value: Option<&'a NGValue>,
-    #[cfg_attr(test, schemars(with = "Option<super::super::point::DataTypeSchema>"))]
+    #[cfg_attr(test, schemars(with = "Option<super::super::schema::DataTypeCode>"))]
     value_type: Option<DataType>,
     source_quality: SourceQualityView<'a>,
     #[cfg_attr(test, schemars(with = "String"))]
@@ -178,7 +184,7 @@ enum FloatBits {
 }
 
 impl Display for FloatBits {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Float32(bits) => write!(formatter, "{bits:08x}"),
             Self::Float64(bits) => write!(formatter, "{bits:016x}"),
@@ -210,13 +216,13 @@ fn serialize_value<S: Serializer>(
 struct DecimalSchema;
 
 #[cfg(test)]
-impl schemars::JsonSchema for DecimalSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for DecimalSchema {
+    fn schema_name() -> Cow<'static, str> {
         "UnsignedDecimal".into()
     }
 
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        super::super::schema::count_schema(generator)
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        schema::count_schema(generator)
     }
 }
 
@@ -224,12 +230,12 @@ impl schemars::JsonSchema for DecimalSchema {
 struct ProtocolTimeSchema;
 
 #[cfg(test)]
-impl schemars::JsonSchema for ProtocolTimeSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for ProtocolTimeSchema {
+    fn schema_name() -> Cow<'static, str> {
         "ProtocolObservationTime".into()
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
         schemars::json_schema!({
             "type": "object", "additionalProperties": false, "required": ["kind", "time"],
             "properties": {"kind": {"type": "string"}, "time": {"type": "string"}},
@@ -241,12 +247,12 @@ impl schemars::JsonSchema for ProtocolTimeSchema {
 struct DataTimeSchema;
 
 #[cfg(test)]
-impl schemars::JsonSchema for DataTimeSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+impl JsonSchema for DataTimeSchema {
+    fn schema_name() -> Cow<'static, str> {
         "ObservationDataTime".into()
     }
 
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
         schemars::json_schema!({
             "type": "object", "additionalProperties": false,
             "required": ["time", "origin", "fallback"],

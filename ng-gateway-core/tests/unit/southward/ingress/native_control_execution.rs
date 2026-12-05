@@ -4,14 +4,19 @@ use super::{
     operation, topology_input, ChannelSampleIngress, Fixture, NativeObject, NativeOperation,
 };
 use crate::{
+    auth::tests::Fixture as TestsFixture,
     configuration::ChannelOperationGates,
     control::{tests::Fixture as ControlFixture, ControlCoordinator},
     control_runtime::{ControlPersistence, ControlRuntime},
     northward::manager::NGNorthwardManager,
-    southward::{bus::SouthwardDataBus, loader::SouthwardLoader, NGSouthwardManager},
+    request_input_fixture,
+    southward::{
+        bus::SouthwardDataBus, ingress::tests, loader::SouthwardLoader, NGSouthwardManager,
+    },
 };
+use control_request::ControlRequest as ControlRequestControlRequest;
 use dashmap::DashMap;
-use ng_gateway_common::metrics::NGMetricsHub;
+use ng_gateway_common::{log::control::LogControlRuntime, metrics::NGMetricsHub};
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::{
@@ -20,13 +25,18 @@ use ng_gateway_domain::{
         driver::{DriverArtifactIdentity, NewDriver},
         native_artifact::NativeImageLimits,
     },
-    enums::common::{AccessMode, CollectionType, DataType, SourceType},
+    enums::common::{AccessMode, CollectionType, SourceType},
+    lifecycle::installation::RuntimePaths,
     ports::channel_activation::ActivationUpdate,
-    settings::{ControlSettings, Southward},
+    settings::{ControlSettings, LoggingControl, Southward},
 };
 use ng_gateway_models::{
-    control::{binding::ControlFootprint, phase::ControlSendPhase, state::ControlOperationState},
-    value::NGValue,
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+        state::ControlOperationState,
+    },
+    value::{data_type::DataType, NGValue},
 };
 use ng_gateway_native::{
     plugin_identity::resident::NativeImageRegistry,
@@ -37,22 +47,27 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use ng_gateway_sdk::{
+    engineering,
     error::DriverError,
     ingress::{IngressGeneration, SampleIngress},
+    revocation,
     southward::types::Status,
 };
-use ng_gateway_test_support::{
-    sqlite::InstalledSqlite,
-    sqlite_rows::{statement, ConfigurationRow},
-};
+use ng_gateway_test_support::sqlite_rows::{statement, ConfigurationRow};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use serde_json::json;
-use std::{error::Error, path::Path, sync::Arc, time::Duration};
+use std::{
+    env,
+    error::Error,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Handle,
-    time::timeout,
+    time::{self, timeout, Instant as TimeInstant},
 };
 use uuid::Uuid;
 
@@ -393,26 +408,25 @@ async fn read_write(
 #[ignore = "requires the exact candidate's independently built Modbus image"]
 async fn actual_core_modbus_control_records_its_grant_before_the_write(
 ) -> Result<(), Box<dyn Error>> {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
+    let path = PathBuf::from(
+        env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
     );
     let size = path.metadata()?.len();
     let original = ByteBudget::try_new(256 * 1024 * 1024)?;
-    let auth = crate::auth::tests::Fixture::with_original_runtime(original.clone()).await?;
+    let auth = TestsFixture::with_original_runtime(original.clone()).await?;
     let principal = auth.ready().await?;
+    let repository = auth.repository();
     let coordinator = ControlCoordinator::new(
-        auth.repository().control_operations(),
+        repository.control_operations(),
         ControlSettings::default(),
         original.clone(),
     )?;
     let receiving = Shared::try_new(&original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })?;
-    let installed = InstalledSqlite::open_at(&auth.database_path()).await?;
     coordinator
-        .recover(installed.control_recovery().as_ref(), &receiving)
+        .recover(repository.control_recovery().as_ref(), &receiving)
         .await?;
-    installed.close().await?;
 
     let images = NativeImageRegistry::process(
         NativeImageLimits {
@@ -422,7 +436,8 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
             max_concurrent_loads: 1,
         },
         &original,
-        1,
+        Default::default(),
+        &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let probe = images.probe_driver(&path, SourceType::BuiltIn).await?;
     let driver = NewDriver {
@@ -458,7 +473,12 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
     };
     identity.validate()?;
     let drivers = Arc::new(DashMap::new());
-    let loader = SouthwardLoader::new(Arc::clone(&drivers), images, Handle::current());
+    let loader = SouthwardLoader::new(
+        Arc::clone(&drivers),
+        images,
+        Handle::current(),
+        LogControlRuntime::new(LoggingControl::default().into()),
+    );
     assert_eq!(
         loader
             .load_driver_library(&path, persisted.id, persisted.source, &identity)
@@ -473,21 +493,20 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         drivers,
         Arc::clone(&metrics),
         Arc::new(Southward::default()),
-        Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        Arc::new(ng_gateway_sdk::engineering::Unavailable),
-        original.clone(),
+        Arc::new(revocation::Unavailable),
+        Arc::new(engineering::Unavailable),
+        original.clone().into(),
         host.clone(),
     )?);
     let northward = NGNorthwardManager::new(
         Arc::new(DashMap::new()),
         metrics,
         Arc::clone(&manager),
-        auth.repository().app_extensions(),
+        repository.app_extensions(),
         host,
         Default::default(),
     )?;
     let gates = Arc::new(ChannelOperationGates::default());
-    let repository = auth.repository();
     let authorities = repository.control_authority();
     let control = ControlRuntime::new(
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
@@ -504,7 +523,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
     );
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let (mut channel, mut topology) = super::super::desired_topology(125, Status::Enabled);
+    let (mut channel, mut topology) = tests::desired_topology(125, Status::Enabled);
     channel.name = "native-control".into();
     channel.driver_id = driver_id;
     channel.collection_type = CollectionType::Collection.into();
@@ -514,7 +533,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         "byteOrder":0, "wordOrder":0
     });
     topology[0].0.driver_config = Some(json!({"slaveId":1}));
-    topology[0].1[0].data_type = DataType::UInt16.into();
+    topology[0].1[0].data_type = DataType::UInt16;
     topology[0].1[0].access_mode = AccessMode::ReadWrite.into();
     topology[0].1[0].driver_config = json!({"functionCode":3,"address":125,"quantity":1});
     let transaction = auth.db.begin().await?;
@@ -560,7 +579,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
     let (mut peer, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
 
     let result: Result<(Uuid, [u8; 12]), Box<dyn Error>> = async {
-        let authority = ng_gateway_models::control::binding::PhysicalAuthorityId::try_from(Uuid::new_v4())?;
+        let authority = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
         let engineer = format!("user:{}", principal.user_id);
         let limits = coordinator.capacity();
         let evidence = || ControlVerification {
@@ -579,8 +598,8 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         ).await?;
         authorities.verify_route(10, route.revision, evidence(), limits, &receiving).await?;
 
-        let request = crate::request_input_fixture::input(&original, || (
-            control_request::ControlRequest::PointWrite { point_id: 7, value: ControlValue::Json(json!(0xD00D)) },
+        let request = request_input_fixture::input(&original, || (
+            ControlRequestControlRequest::PointWrite { point_id: 7, value: ControlValue::Json(json!(0xD00D)) },
             ControlCaller {
                 user: Some(principal.clone()),
                 principal: engineer,
@@ -589,7 +608,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
                 timeout_ms: Some(8000),
                 expected_configuration_revision: Some(1),
                 expected_target: ControlTargetExpectation { channel_id:Some(1), device_id:Some(10) },
-                received_at: std::time::Instant::now(),
+                received_at: Instant::now(),
             },
         ))?;
         let operation = control.submit(request).await.into_parts().value?;
@@ -616,16 +635,18 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
                 if operation.state == ControlOperationState::ServiceAccepted {
                     return Ok::<_, Box<dyn Error>>(());
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         }).await??;
         Ok((id, packet))
     }.await;
     coordinator.shutdown().await?;
     manager
-        .shutdown(tokio::time::Instant::now() + Duration::from_secs(6))
+        .shutdown(TimeInstant::now() + Duration::from_secs(6))
         .await?;
-    northward.shutdown().await?;
+    northward
+        .shutdown(TimeInstant::now() + Duration::from_secs(2))
+        .await?;
     auth.service.stop().await?;
     assert_eq!(
         timeout(Duration::from_secs(3), peer.read(&mut [0_u8; 1])).await??,

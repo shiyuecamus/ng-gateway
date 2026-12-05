@@ -49,10 +49,10 @@ impl PointPageRequest {
     }
 }
 
-/// One complete point in the management list.
+/// One complete point configuration returned by detail, list and page.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct PointPageRecord {
+pub struct PointDetailView {
     /// Point identifier.
     pub id: i32,
     /// Owning device identifier.
@@ -64,7 +64,8 @@ pub struct PointPageRecord {
     /// Original numeric point kind.
     pub r#type: i16,
     /// Original numeric wire data type.
-    pub data_type: i16,
+    #[cfg_attr(test, schemars(with = "super::schema::DataTypeCode"))]
+    pub data_type: DataType,
     /// Original numeric access mode.
     pub access_mode: i16,
     /// Optional physical unit.
@@ -74,7 +75,8 @@ pub struct PointPageRecord {
     /// Optional upper bound.
     pub max_value: Option<f64>,
     /// Optional logical type after transformation.
-    pub transform_data_type: Option<i16>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
+    pub transform_data_type: Option<DataType>,
     /// Optional affine scale.
     pub transform_scale: Option<f64>,
     /// Optional affine offset.
@@ -86,12 +88,82 @@ pub struct PointPageRecord {
     pub driver_config: Value,
 }
 
+/// Path of a single point detail read.
+#[derive(Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PointDetailRequest {
+    /// Requested point identifier.
+    pub id: i32,
+}
+
+/// The point list accepts no JSON body.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct PointListRequest;
+
+/// Points in the repository's selected order.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(rename = "PointListView"))]
+#[serde(transparent)]
+pub struct PointListView(pub Vec<PointDetailView>);
+
+/// Create a point under the selected device.
+#[derive(Debug, Deserialize, Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PointCreateRequest {
+    /// Owning device.
+    pub device_id: i32,
+    /// Point name.
+    pub name: String,
+    /// Unique configured key on this device.
+    pub key: String,
+    /// Attribute or telemetry kind.
+    #[validate(range(min = 0, max = 1))]
+    pub r#type: i16,
+    /// Native value type.
+    #[cfg_attr(test, schemars(with = "super::schema::DataTypeCode"))]
+    pub data_type: DataType,
+    /// Read, write or read/write access.
+    #[validate(range(min = 0, max = 2))]
+    pub access_mode: i16,
+    /// Physical unit.
+    pub unit: Option<String>,
+    /// Physical lower bound.
+    pub min_value: Option<f64>,
+    /// Physical upper bound.
+    pub max_value: Option<f64>,
+    /// Value type after transformation.
+    #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
+    pub transform_data_type: Option<DataType>,
+    /// Transform scale.
+    pub transform_scale: Option<f64>,
+    /// Transform offset.
+    pub transform_offset: Option<f64>,
+    /// Negation after affine conversion.
+    pub transform_negate: bool,
+    /// Driver-owned configuration, whose keys follow that driver's schema.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub driver_config: Value,
+}
+
+/// Acknowledgment after point creation commits.
+#[derive(Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "PointCreateView")
+)]
+#[serde(transparent)]
+pub struct PointCreateView(pub bool);
+
 /// The `data` payload of a successful point page response.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct PointPageView {
     /// Complete rows in the selected window.
-    pub records: Vec<PointPageRecord>,
+    pub records: Vec<PointDetailView>,
     /// Total matching rows, encoded as an unsigned decimal string.
     #[serde(serialize_with = "query::serialize_count")]
     #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
@@ -121,7 +193,7 @@ pub struct PointUpdateRequest {
     #[validate(range(min = 0, max = 1))]
     pub r#type: i16,
     /// Logical wire data type.
-    #[cfg_attr(test, schemars(with = "DataTypeSchema"))]
+    #[cfg_attr(test, schemars(with = "super::schema::DataTypeCode"))]
     pub data_type: DataType,
     /// Numeric read, write, or read/write access code.
     #[validate(range(min = 0, max = 2))]
@@ -140,7 +212,7 @@ pub struct PointUpdateRequest {
     pub max_value: NullablePatch<f64>,
     /// Output data type change. Null clears the override.
     #[serde(default)]
-    #[cfg_attr(test, schemars(with = "Option<DataTypeSchema>"))]
+    #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
     pub transform_data_type: NullablePatch<DataType>,
     /// Affine scale change. Null clears the override.
     #[serde(default)]
@@ -168,32 +240,100 @@ pub struct PointUpdateRequest {
 pub struct PointUpdateView(pub bool);
 
 #[cfg(test)]
-pub(super) struct DataTypeSchema;
-
-#[cfg(test)]
-impl schemars::JsonSchema for DataTypeSchema {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "PointDataTypeCode".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let codes: Vec<_> = (0..=DataType::Int128 as i16)
-            .filter(|&code| DataType::try_from(code).is_ok())
-            .collect();
-        schemars::json_schema!({"type": "integer", "enum": codes})
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::{
-        DataType, NullablePatch, PointPageRecord, PointPageRequest, PointPageView,
+        DataType, NullablePatch, PointCreateRequest, PointCreateView, PointDetailRequest,
+        PointDetailView, PointListRequest, PointListView, PointPageRequest, PointPageView,
         PointUpdateRequest, PointUpdateView, SortDirection,
     };
     use crate::management::schema;
     use serde_json::json;
     use std::{env, error::Error, path::Path};
     use validator::Validate;
+
+    fn sample_point() -> PointDetailView {
+        PointDetailView {
+            id: 7,
+            device_id: 42,
+            name: "Pressure".into(),
+            key: "pressure".into(),
+            r#type: 0,
+            data_type: DataType::Int32,
+            access_mode: 2,
+            unit: Some("kPa".into()),
+            min_value: Some(-1.25),
+            max_value: Some(200.5),
+            transform_data_type: Some(DataType::Int64),
+            transform_scale: Some(0.125),
+            transform_offset: None,
+            transform_negate: true,
+            driver_config: json!({"register": [7, 8]}),
+        }
+    }
+
+    #[test]
+    fn point_create_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let mut object = serde_json::to_value(sample_point())?;
+        object
+            .as_object_mut()
+            .ok_or("expected point record")?
+            .remove("id");
+        let input: PointCreateRequest = serde_json::from_value(object.clone())?;
+        input.validate()?;
+        assert_eq!(input.min_value, sample_point().min_value);
+        object["minValue"] = json!(13);
+        assert!(serde_json::from_value::<PointCreateRequest>(object).is_err());
+        let (mut input, output) = schema::roots::<PointCreateRequest, PointCreateView>()?;
+        let fields = [
+            "device_id",
+            "name",
+            "key",
+            "type",
+            "data_type",
+            "access_mode",
+            "unit",
+            "min_value",
+            "max_value",
+            "transform_data_type",
+            "transform_scale",
+            "transform_offset",
+            "transform_negate",
+            "driver_config",
+        ];
+        schema::allow_positional(&mut input, &fields, fields.len())?;
+        if let Some(directory) = env::var_os("NG_GATEWAY_POINT_CREATE_SCHEMA_OUTPUT") {
+            schema::write(
+                Path::new(&directory),
+                &input,
+                &output,
+                &serde_json::to_value(PointCreateView(true))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn point_detail_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (input, output) = schema::roots::<PointDetailRequest, PointDetailView>()?;
+        let response = serde_json::to_value(sample_point())?;
+        assert_eq!(response["data_type"], 5);
+        assert!(response.get("driver_config").is_some());
+        if let Some(directory) = env::var_os("NG_GATEWAY_POINT_DETAIL_SCHEMA_OUTPUT") {
+            schema::write(Path::new(&directory), &input, &output, &response)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn point_list_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+        let (input, output) = schema::roots::<PointListRequest, PointListView>()?;
+        let response = serde_json::to_value(PointListView(vec![sample_point()]))?;
+        assert_eq!(response[0], serde_json::to_value(sample_point())?);
+        if let Some(directory) = env::var_os("NG_GATEWAY_POINT_LIST_SCHEMA_OUTPUT") {
+            schema::write(Path::new(&directory), &input, &output, &response)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn point_update_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
@@ -261,23 +401,7 @@ mod tests {
             assert!(serde_json::from_str::<PointPageRequest>(query).is_err());
         }
         let response = serde_json::to_value(PointPageView {
-            records: vec![PointPageRecord {
-                id: 7,
-                device_id: 42,
-                name: "Pressure".into(),
-                key: "pressure".into(),
-                r#type: 0,
-                data_type: 5,
-                access_mode: 2,
-                unit: Some("kPa".into()),
-                min_value: Some(-1.25),
-                max_value: Some(200.5),
-                transform_data_type: Some(7),
-                transform_scale: Some(0.125),
-                transform_offset: None,
-                transform_negate: true,
-                driver_config: json!({"register": [7, 8]}),
-            }],
+            records: vec![sample_point()],
             total: u64::MAX,
             pages: 1,
             page: 1,
@@ -294,7 +418,7 @@ mod tests {
         assert!(input["properties"]["sortBy"].is_null());
         assert_eq!(output["additionalProperties"], false);
         assert_eq!(
-            output["$defs"]["PointPageRecord"]["additionalProperties"],
+            output["$defs"]["PointDetailView"]["additionalProperties"],
             false
         );
         assert_eq!(output["properties"]["total"]["type"], "string");

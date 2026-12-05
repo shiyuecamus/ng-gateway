@@ -9,7 +9,8 @@ use ng_gateway_sdk::{
 };
 
 use std::{
-    fmt, io,
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -21,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore},
-    time::{interval, Interval, MissedTickBehavior},
+    time::{self, interval, Interval, MissedTickBehavior},
 };
 use tokio_modbus::client::{rtu, tcp, Context as NativeContext};
 use tokio_serial::{SerialPort, SerialStream};
@@ -39,29 +40,29 @@ struct Fence {
     maximum_response: usize,
 }
 impl Fence {
-    fn admit(&self) -> io::Result<()> {
+    fn admit(&self) -> StdResult<()> {
         if self.owner.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+            return Err(IoError::new(
+                StdErrorKind::Interrupted,
                 "Modbus attempt ended",
             ));
         }
         let authority = self.authority.load();
         let authority = authority.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            IoError::new(
+                StdErrorKind::PermissionDenied,
                 "Modbus I/O has no current authority",
             )
         })?;
         if authority.cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+            return Err(IoError::new(
+                StdErrorKind::Interrupted,
                 "Modbus operation cancelled",
             ));
         }
         if Instant::now() >= authority.deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
+            return Err(IoError::new(
+                StdErrorKind::TimedOut,
                 "Modbus original deadline expired",
             ));
         }
@@ -73,8 +74,8 @@ struct Guarded<T> {
     inner: T,
     fence: Arc<Fence>,
 }
-impl<T> fmt::Debug for Guarded<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<T> Debug for Guarded<T> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         formatter
             .debug_struct("ModbusAuthorizedTransport")
             .finish_non_exhaustive()
@@ -85,7 +86,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         if let Err(error) = self.fence.admit() {
             return Poll::Ready(Err(error));
         }
@@ -94,8 +95,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for Guarded<T> {
             .maximum_response
             .saturating_sub(self.fence.received.load(Ordering::Relaxed));
         if remaining == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Poll::Ready(Err(IoError::new(
+                StdErrorKind::InvalidData,
                 "Modbus response exceeds native ADU capacity",
             )));
         }
@@ -120,7 +121,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         if let Err(error) = self.fence.admit() {
             return Poll::Ready(Err(error));
         }
@@ -130,13 +131,13 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Guarded<T> {
         }
         result
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         if let Err(error) = self.fence.admit() {
             return Poll::Ready(Err(error));
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -160,7 +161,7 @@ impl AsyncRead for RtuTransport {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Pin::new(&mut self.stream).poll_read(cx, buffer)
     }
 }
@@ -170,11 +171,11 @@ impl AsyncWrite for RtuTransport {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<StdResult<usize>> {
         Pin::new(&mut self.stream).poll_write(cx, bytes)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         // The surrounding Guarded transport rechecks the original deadline on every poll.
         // An empty output queue is not service acceptance; the same lease still awaits the reply.
         loop {
@@ -182,7 +183,7 @@ impl AsyncWrite for RtuTransport {
                 .stream
                 .inner_mut()
                 .bytes_to_write()
-                .map_err(io::Error::from)?
+                .map_err(IoError::from)?
                 == 0
             {
                 return Poll::Ready(Ok(()));
@@ -191,7 +192,7 @@ impl AsyncWrite for RtuTransport {
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
         self.poll_flush(cx)
     }
 }
@@ -338,7 +339,7 @@ impl Connection {
             biased;
             _ = self.fence.owner.cancelled() => return Err(DriverError::ServiceUnavailable),
             _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-            _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+            _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
             slot = self.slot.lock() => slot,
         };
         admit(deadline, &cancel, &self.fence.owner)?;
@@ -389,8 +390,8 @@ impl Lease<'_> {
                 biased;
                 _ = self.connection.fence.owner.cancelled() => return Err(DriverError::ServiceUnavailable),
                 _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                _ = tokio::time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
-                _ = tokio::time::sleep_until(quiet.into()) => {},
+                _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(Duration::ZERO)),
+                _ = time::sleep_until(quiet.into()) => {},
             }
         }
         admit(deadline, &cancel, &self.connection.fence.owner)?;
@@ -464,7 +465,13 @@ fn admit(deadline: Instant, cancel: &Cancellation, owner: &CancellationToken) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as SyncMutex;
+    use std::{
+        error::Error as StdError,
+        io::{Error as IoError, Result as StdResult},
+        sync::Mutex as SyncMutex,
+        thread,
+    };
+    use tokio::io as tokio_io;
     use tokio_modbus::{client::Client, Request};
 
     struct ReadyPartial {
@@ -477,7 +484,7 @@ mod tests {
             self: Pin<&mut Self>,
             _: &mut Context<'_>,
             _: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
+        ) -> Poll<StdResult<()>> {
             Poll::Pending
         }
     }
@@ -486,33 +493,33 @@ mod tests {
             self: Pin<&mut Self>,
             _: &mut Context<'_>,
             bytes: &[u8],
-        ) -> Poll<io::Result<usize>> {
+        ) -> Poll<StdResult<usize>> {
             if bytes.is_empty() {
                 return Poll::Ready(Ok(0));
             }
             match self.bytes.lock() {
                 Ok(mut sent) => sent.push(bytes[0]),
-                Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
+                Err(error) => return Poll::Ready(Err(IoError::other(error.to_string()))),
             }
             if self.delay {
-                std::thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(40));
             }
             if let Some(revoke) = &self.revoke {
                 revoke.cancel();
             }
             Poll::Ready(Ok(1))
         }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
             Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
             Poll::Ready(Ok(()))
         }
     }
 
     #[tokio::test]
     async fn actual_native_ready_partial_send_cannot_renew_deadline_or_caller_owner_authority(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         for mode in 0..3 {
             let bytes = Arc::new(SyncMutex::new(Vec::new()));
             let owner = CancellationToken::new();
@@ -548,7 +555,7 @@ mod tests {
             assert_eq!(
                 bytes
                     .lock()
-                    .map_err(|error| io::Error::other(error.to_string()))?
+                    .map_err(|error| IoError::other(error.to_string()))?
                     .len(),
                 1
             );
@@ -559,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_queue_expiry_preserves_an_untouched_native_connection() -> DriverResult<()> {
-        let (stream, _peer) = tokio::io::duplex(32);
+        let (stream, _peer) = tokio_io::duplex(32);
         let connection = Connection::tcp(stream, CancellationToken::new(), 2, 4096, None);
         let cancel = CancellationToken::new();
         let first = connection
@@ -595,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn pending_byte_capacity_rejects_before_native_ownership_and_releases_on_drop(
     ) -> DriverResult<()> {
-        let (stream, _peer) = tokio::io::duplex(32);
+        let (stream, _peer) = tokio_io::duplex(32);
         let connection = Connection::tcp(stream, CancellationToken::new(), 4, 512, None);
         let cancel = CancellationToken::new();
         let first = connection

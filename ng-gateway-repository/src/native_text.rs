@@ -9,7 +9,9 @@ use sea_orm::{
     sqlx::{self, sqlite::SqliteRow, Row, Sqlite, Type, TypeInfo, ValueRef},
     DbErr, QueryResult, RuntimeErr,
 };
-use std::fmt;
+use serde_json::{Error as JsonError, Value};
+use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
+use std::fmt::{self, Result as FmtResult, Write};
 
 /// Original SQLite field failures or refused text backing for selected DTO reads.
 pub(crate) enum TextError {
@@ -23,7 +25,7 @@ impl TextError {
     pub(crate) fn is_column_missing(&self) -> bool {
         match self {
             Self::Database(DbErr::Query(RuntimeErr::SqlxError(error))) => {
-                matches!(error.as_ref(), sqlx::Error::ColumnNotFound(_))
+                matches!(error.as_ref(), SqlxError::ColumnNotFound(_))
             }
             _ => false,
         }
@@ -35,7 +37,7 @@ impl From<DbErr> for TextError {
         Self::Database(error)
     }
 }
-fn database(error: sqlx::Error) -> TextError {
+fn database(error: SqlxError) -> TextError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
 fn native(row: &QueryResult) -> Result<&SqliteRow, TextError> {
@@ -52,9 +54,9 @@ pub(crate) fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a 
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<String>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked(column).map_err(database)
@@ -66,20 +68,18 @@ pub(crate) fn json<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a 
     if raw.is_null() {
         return Ok(None);
     }
-    if !<sqlx::types::Json<serde_json::Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
-        return Err(database(sqlx::Error::ColumnDecode {
+    if !<Json<Value> as Type<Sqlite>>::compatible(&raw.type_info()) {
+        return Err(database(SqlxError::ColumnDecode {
             index: format!("{column:?}"),
-            source: sqlx::error::mismatched_types::<Sqlite, Option<serde_json::Value>>(
-                &raw.type_info(),
-            ),
+            source: sqlx_error::mismatched_types::<Sqlite, Option<Value>>(&raw.type_info()),
         }));
     }
     row.try_get_unchecked(column).map(Some).map_err(database)
 }
 /// Keep the native serde error attached to its original SQL column.
-pub(crate) fn json_error(column: &str, error: serde_json::Error) -> StorageError {
+pub(crate) fn json_error(column: &str, error: JsonError) -> StorageError {
     StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
-        sqlx::Error::ColumnDecode {
+        SqlxError::ColumnDecode {
             index: format!("{column:?}"),
             source: Box::new(error),
         }
@@ -138,8 +138,8 @@ pub(crate) fn time_parameter(
     owner: &Shared<DataLease>,
 ) -> Result<String, TextError> {
     struct Count(usize);
-    impl fmt::Write for Count {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
+    impl Write for Count {
+        fn write_str(&mut self, text: &str) -> FmtResult {
             self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
             Ok(())
         }

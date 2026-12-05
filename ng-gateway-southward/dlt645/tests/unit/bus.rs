@@ -14,16 +14,20 @@ use ng_proto_dlt645::{
 };
 use std::{
     error::Error as StdError,
-    io,
+    io::Result as StdResult,
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
+    thread,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    time,
+};
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
 fn config(version: Version) -> Config {
@@ -52,20 +56,20 @@ impl AsyncRead for SlowReadyWriter {
         self: Pin<&mut Self>,
         _: &mut Context<'_>,
         _: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<StdResult<()>> {
         Poll::Pending
     }
 }
 impl AsyncWrite for SlowReadyWriter {
-    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
-        std::thread::sleep(Duration::from_millis(15));
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<StdResult<usize>> {
+        thread::sleep(Duration::from_millis(15));
         self.0.fetch_add(1, Ordering::AcqRel);
         Poll::Ready(Ok(1))
     }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
         Poll::Ready(Ok(()))
     }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<StdResult<()>> {
         Poll::Ready(Ok(()))
     }
 }
@@ -100,7 +104,7 @@ async fn original_write_deadline_fences_every_ready_poll_instead_of_only_the_out
 #[tokio::test]
 async fn a_waiting_control_expires_unsent_while_the_original_reader_keeps_the_whole_bus(
 ) -> Result<(), Box<dyn StdError>> {
-    let (transport, peer) = tokio::io::duplex(1024);
+    let (transport, peer) = tokio_io::duplex(1024);
     let bus = MeterBus::with_stream(transport, config(Version::V2007))?;
     let address = "000000000001".parse()?;
     let request = Request::write(Version::V2007, address, Di(1), &[1], security())?;
@@ -124,7 +128,7 @@ async fn a_waiting_control_expires_unsent_while_the_original_reader_keeps_the_wh
             Err(Error::NotSent(_))
         ));
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), peer.next())
+            time::timeout(Duration::from_millis(30), peer.next())
                 .await
                 .is_err(),
             "queued control must emit zero bytes"
@@ -160,7 +164,7 @@ async fn logical_read_sends_the_original_version_followup_and_retains_one_value(
                 vec![0, 1, 1, 2, 0x12, 1],
             )
         };
-        let (transport, peer) = tokio::io::duplex(1024);
+        let (transport, peer) = tokio_io::duplex(1024);
         let bus = MeterBus::with_stream(transport, config(version))?;
         let server = async {
             let mut peer = Framed::new(peer, Framing::new(version, 1024));
@@ -172,7 +176,7 @@ async fn logical_read_sends_the_original_version_followup_and_retains_one_value(
                 data: Bytes::from(data),
             })
             .await?;
-            let next = tokio::time::timeout(Duration::from_millis(100), peer.next())
+            let next = time::timeout(Duration::from_millis(100), peer.next())
                 .await?
                 .ok_or("missing continuation request")??;
             assert_eq!(next.control.0, follow);
@@ -208,7 +212,7 @@ async fn logical_read_sends_the_original_version_followup_and_retains_one_value(
 #[tokio::test]
 async fn control_timeout_drops_partial_transport_and_later_reads_cannot_flush_it(
 ) -> Result<(), Box<dyn StdError>> {
-    let (transport, mut peer) = tokio::io::duplex(1);
+    let (transport, mut peer) = tokio_io::duplex(1);
     let bus = Arc::new(MeterBus::with_stream(transport, config(Version::V2007))?);
     let address = "000000000001".parse()?;
     let request = Request::write(Version::V2007, address, Di(1), &[1, 2], security())?;
@@ -221,7 +225,7 @@ async fn control_timeout_drops_partial_transport_and_later_reads_cannot_flush_it
         .await;
     assert!(matches!(result, Err(Error::Timeout(_))));
     let mut bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes)).await??;
+    time::timeout(Duration::from_secs(1), peer.read_to_end(&mut bytes)).await??;
     assert_eq!(
         bytes.len(),
         1,
@@ -243,7 +247,7 @@ async fn control_timeout_drops_partial_transport_and_later_reads_cannot_flush_it
 #[tokio::test]
 async fn a_send_only_control_returns_transport_evidence_without_service_acceptance(
 ) -> Result<(), Box<dyn StdError>> {
-    let (transport, mut peer) = tokio::io::duplex(1024);
+    let (transport, mut peer) = tokio_io::duplex(1024);
     let bus = MeterBus::with_stream(transport, config(Version::V1997))?;
     let request = Request::clear_maximum(Version::V1997, "000000000001".parse()?, security())?;
     let expected = request.wire().len();
@@ -265,7 +269,7 @@ async fn a_send_only_control_returns_transport_evidence_without_service_acceptan
 #[tokio::test]
 async fn cancelled_queued_control_proves_zero_bytes_and_does_not_poison_idle_transport(
 ) -> Result<(), Box<dyn StdError>> {
-    let (transport, mut peer) = tokio::io::duplex(1024);
+    let (transport, mut peer) = tokio_io::duplex(1024);
     let bus = MeterBus::with_stream(transport, config(Version::V1997))?;
     let request = Request::clear_maximum(Version::V1997, "000000000001".parse()?, security())?;
     let cancelled = CancellationToken::new();
@@ -279,11 +283,9 @@ async fn cancelled_queued_control_proves_zero_bytes_and_does_not_poison_idle_tra
         .await,
         Err(Error::NotSent(_))
     ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), peer.read_u8())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(20), peer.read_u8())
+        .await
+        .is_err());
     assert!(
         !bus.control(
             request,

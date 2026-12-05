@@ -3,11 +3,17 @@ use ng_driver_cjt188::types::{
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
-    ingress::{IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress},
+    admission::ByteBudget,
+    ingress::{
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
+        TimedIngressReceipt,
+    },
+    installation::InstallationRoot,
     northward::NorthwardData,
+    revocation,
     southward::{
         model::{ConnectionPolicy, SouthwardInitContext},
-        transport::noop::NoopSouthwardTransportMeter,
+        transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
@@ -17,7 +23,9 @@ use ng_gateway_sdk::{
 use ng_proto_cjt188::identity::MeterType;
 use std::{
     collections::HashMap,
+    env,
     sync::{Arc, Once},
+    time::Instant,
 };
 use tracing::Level;
 
@@ -51,27 +59,26 @@ impl SampleIngress for TestIngress {
         &self,
         _: IngressGeneration,
         _: &[NorthwardData],
-        _: std::time::Instant,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, IngressError> {
+        _: Instant,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         Err(IngressError::UnsupportedEnvelope)
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
@@ -202,40 +209,42 @@ pub fn build_init_context(
     let mut points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>> = HashMap::new();
     points_by_device.insert(device_id, runtime_points_vec);
 
-    let ctx = SouthwardInitContext {
-        allocation_budget: {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+    let ctx = {
+        let allocation_budget = {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(256 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
-        },
-        pending_ingress: {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
-                root.checked_add(64 * 1024 * 1024)
-                    .expect("test quota total"),
+        };
+        SouthwardInitContext {
+            installation_root: InstallationRoot::new(
+                &env::current_dir().expect("test launch directory"),
+                &allocation_budget,
             )
-            .expect("test budget admission")
-        },
-        prepared: None,
-        revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
-        ethernet_captures:
-            ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-                16,
-                64 * 1024 * 1024,
-            )
-            .expect("valid test Ethernet interface registry"),
-        devices: vec![Arc::clone(&device_arc)],
-        points_by_device,
-        runtime_channel,
-        ingress: Arc::new(TestIngress),
-        channel_id,
-        transport_meter: Arc::new(NoopSouthwardTransportMeter),
-        observer_factory: Arc::new(NoopObserverFactory),
+            .expect("admitted test installation root"),
+            allocation_budget,
+            pending_ingress: {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
+                    root.checked_add(64 * 1024 * 1024)
+                        .expect("test quota total"),
+                )
+                .expect("test budget admission")
+            },
+            prepared: None,
+            revocations: Arc::new(revocation::Unavailable),
+            ethernet_captures: EthernetCaptureRegistry::new(16, 64 * 1024 * 1024)
+                .expect("valid test Ethernet interface registry"),
+            devices: vec![Arc::clone(&device_arc)],
+            points_by_device,
+            runtime_channel,
+            ingress: Arc::new(TestIngress),
+            channel_id,
+            transport_meter: Arc::new(NoopSouthwardTransportMeter),
+            observer_factory: Arc::new(NoopObserverFactory),
+        }
     };
 
     (ctx, device_arc, runtime_points)

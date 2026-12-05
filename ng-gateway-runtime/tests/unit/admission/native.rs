@@ -5,10 +5,12 @@
 
 use super::NativeJoinScope;
 use crate::admission::ByteBudget;
+use mpsc::{Receiver, Sender};
+use oneshot::{error::TryRecvError, Receiver as OneshotReceiver};
 use std::{
     cell::RefCell,
     future::{poll_fn, Future},
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     pin::pin,
     sync::{mpsc, Arc},
     task::Poll,
@@ -30,7 +32,7 @@ thread_local! {
 /// The actual worker's TLS destructor cannot return until its independent gate opens.
 struct TlsTail {
     entered: Arc<Notify>,
-    release: mpsc::Receiver<()>,
+    release: Receiver<()>,
     retired: Arc<Notify>,
 }
 
@@ -46,7 +48,7 @@ impl Drop for TlsTail {
 /// Keep the blocking join callback alive until the test releases its cleanup.
 struct JoinTail {
     entered: Arc<Notify>,
-    release: mpsc::Receiver<()>,
+    release: Receiver<()>,
 }
 
 impl Drop for JoinTail {
@@ -59,25 +61,25 @@ impl Drop for JoinTail {
 /// Every error or unwind opens both gates before the test runtime is destroyed.
 #[derive(Default)]
 struct ReleaseGates {
-    work: Option<mpsc::Sender<()>>,
-    tls: Option<mpsc::Sender<()>>,
+    work: Option<Sender<()>>,
+    tls: Option<Sender<()>>,
 }
 
 impl ReleaseGates {
-    fn work(&mut self) -> io::Result<()> {
+    fn work(&mut self) -> StdResult<()> {
         self.work
             .take()
-            .ok_or_else(|| io::Error::other("work gate already released"))?
+            .ok_or_else(|| IoError::other("work gate already released"))?
             .send(())
-            .map_err(|_| io::Error::other("native work retired before its release"))
+            .map_err(|_| IoError::other("native work retired before its release"))
     }
 
-    fn tls(&mut self) -> io::Result<()> {
+    fn tls(&mut self) -> StdResult<()> {
         self.tls
             .take()
-            .ok_or_else(|| io::Error::other("TLS gate already released"))?
+            .ok_or_else(|| IoError::other("TLS gate already released"))?
             .send(())
-            .map_err(|_| io::Error::other("native TLS retired before its release"))
+            .map_err(|_| IoError::other("native TLS retired before its release"))
     }
 
     fn release_all(&mut self) {
@@ -96,21 +98,21 @@ impl Drop for ReleaseGates {
 
 #[derive(Debug)]
 enum Completion {
-    Joined(io::Result<()>),
+    Joined(StdResult<()>),
     SenderLost,
 }
 
 /// Preserve an early result instead of polling a completed oneshot a second time.
 fn still_pending(
-    receiver: &mut oneshot::Receiver<io::Result<()>>,
+    receiver: &mut OneshotReceiver<StdResult<()>>,
     early: &mut Option<Completion>,
 ) -> bool {
     if early.is_some() {
         return false;
     }
     match receiver.try_recv() {
-        Err(oneshot::error::TryRecvError::Empty) => true,
-        Err(oneshot::error::TryRecvError::Closed) => {
+        Err(TryRecvError::Empty) => true,
+        Err(TryRecvError::Closed) => {
             *early = Some(Completion::SenderLost);
             false
         }
@@ -121,16 +123,16 @@ fn still_pending(
     }
 }
 
-async fn notified(notification: &Notify, phase: &'static str) -> io::Result<()> {
+async fn notified(notification: &Notify, phase: &'static str) -> StdResult<()> {
     timeout(DEADLOCK_GUARD, notification.notified())
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, phase))
+        .map_err(|_| IoError::new(StdErrorKind::TimedOut, phase))
 }
 
 async fn completed(
-    receiver: &mut oneshot::Receiver<io::Result<()>>,
+    receiver: &mut OneshotReceiver<StdResult<()>>,
     early: Option<Completion>,
-) -> io::Result<Completion> {
+) -> StdResult<Completion> {
     if let Some(observed) = early {
         return Ok(observed);
     }
@@ -138,8 +140,8 @@ async fn completed(
         Ok(Ok(result)) => Completion::Joined(result),
         Ok(Err(_)) => Completion::SenderLost,
         Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
+            return Err(IoError::new(
+                StdErrorKind::TimedOut,
                 "native completion did not settle after gate release",
             ));
         }
@@ -147,16 +149,16 @@ async fn completed(
 }
 
 #[test]
-fn cancelled_supervisor_preserves_completion_until_actual_native_and_tls_join() -> io::Result<()> {
+fn cancelled_supervisor_preserves_completion_until_actual_native_and_tls_join() -> StdResult<()> {
     cancelled_supervisor(false)
 }
 
 #[test]
-fn cancellation_callback_panic_still_joins_before_completion() -> io::Result<()> {
+fn cancellation_callback_panic_still_joins_before_completion() -> StdResult<()> {
     cancelled_supervisor(true)
 }
 
-fn cancelled_supervisor(cancel_panics: bool) -> io::Result<()> {
+fn cancelled_supervisor(cancel_panics: bool) -> StdResult<()> {
     // One executor worker may be inside the synchronous permission-drop join;
     // a second worker keeps test notifications and deadlock guards serviceable.
     let runtime = RuntimeBuilder::new_multi_thread()
@@ -205,7 +207,7 @@ fn cancelled_supervisor(cancel_panics: bool) -> io::Result<()> {
             )
             .await?;
         let mut early = None;
-        let observations: io::Result<(bool, bool)> = async {
+        let observations: StdResult<(bool, bool)> = async {
             notified(&work_entered, "native work did not start").await?;
             scope.0.tasks.lock().await.abort_all();
             // K runs immediately before the abandoned permission's synchronous
@@ -230,16 +232,16 @@ fn cancelled_supervisor(cancel_panics: bool) -> io::Result<()> {
 
         let (pending_during_work, pending_during_tls) = observations?;
         let drained = drained
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native scope did not drain"))?;
+            .map_err(|_| IoError::new(StdErrorKind::TimedOut, "native scope did not drain"))?;
         let terminal = terminal?;
         assert!(
-            matches!(drained, Err(ref error) if error.kind() == io::ErrorKind::Other),
+            matches!(drained, Err(ref error) if error.kind() == StdErrorKind::Other),
             "cancelled supervisor must remain a visible scope failure: {drained:?}"
         );
         assert!(pending_during_work, "completion escaped before worker main retired: {terminal:?}");
         assert!(pending_during_tls, "completion escaped before native TLS retired: {terminal:?}");
         if cancel_panics {
-            assert!(matches!(terminal, Completion::Joined(Err(ref error)) if error.kind() == io::ErrorKind::Other),
+            assert!(matches!(terminal, Completion::Joined(Err(ref error)) if error.kind() == StdErrorKind::Other),
                 "cancellation panic must be reported after the actual fallback join: {terminal:?}");
         } else {
             assert!(matches!(terminal, Completion::Joined(Ok(()))),
@@ -250,7 +252,7 @@ fn cancelled_supervisor(cancel_panics: bool) -> io::Result<()> {
 }
 
 #[test]
-fn worker_panic_result_is_published_only_after_actual_tls_join() -> io::Result<()> {
+fn worker_panic_result_is_published_only_after_actual_tls_join() -> StdResult<()> {
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -285,7 +287,7 @@ fn worker_panic_result_is_published_only_after_actual_tls_join() -> io::Result<(
             )
             .await?;
         let mut early = None;
-        let observed: io::Result<bool> = async {
+        let observed: StdResult<bool> = async {
             notified(&tls_entered, "panicking worker TLS destructor did not start").await?;
             let pending_during_tls = still_pending(&mut done, &mut early);
             gates.tls()?;
@@ -300,15 +302,15 @@ fn worker_panic_result_is_published_only_after_actual_tls_join() -> io::Result<(
 
         let pending_during_tls = observed?;
         let drained = drained
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "panicked native scope did not drain"))?;
+            .map_err(|_| IoError::new(StdErrorKind::TimedOut, "panicked native scope did not drain"))?;
         let terminal = terminal?;
         assert!(pending_during_tls, "panic result escaped before TLS retirement: {terminal:?}");
         assert!(
-            matches!(terminal, Completion::Joined(Err(ref error)) if error.kind() == io::ErrorKind::Other),
+            matches!(terminal, Completion::Joined(Err(ref error)) if error.kind() == StdErrorKind::Other),
             "preserve the actual native join failure, not a lost completion sender: {terminal:?}"
         );
         assert!(
-            matches!(drained, Err(ref error) if error.kind() == io::ErrorKind::Other),
+            matches!(drained, Err(ref error) if error.kind() == StdErrorKind::Other),
             "native worker panic must remain a visible scope failure: {drained:?}"
         );
         Ok(())
@@ -316,7 +318,7 @@ fn worker_panic_result_is_published_only_after_actual_tls_join() -> io::Result<(
 }
 
 #[test]
-fn replacement_waits_for_the_supervisor_after_native_join() -> io::Result<()> {
+fn replacement_waits_for_the_supervisor_after_native_join() -> StdResult<()> {
     let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
     let handle = runtime.handle().clone();
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
@@ -347,8 +349,8 @@ fn replacement_waits_for_the_supervisor_after_native_join() -> io::Result<()> {
             scope.spawn(ThreadBuilder::new(), || {}, || {}),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "full native scope waited"))?;
-        assert!(matches!(refused, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        .map_err(|_| IoError::new(StdErrorKind::TimedOut, "full native scope waited"))?;
+        assert!(matches!(refused, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
         drop(work_tx);
         notified(
             &tail_entered,
@@ -366,10 +368,10 @@ fn replacement_waits_for_the_supervisor_after_native_join() -> io::Result<()> {
                     result?;
                     break;
                 }
-                Err(oneshot::error::TryRecvError::Empty) if Instant::now() < deadline => {
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
                     thread::yield_now();
                 }
-                Err(error) => return Err(io::Error::other(error)),
+                Err(error) => return Err(IoError::other(error)),
             }
         }
         let completion = {
@@ -380,15 +382,13 @@ fn replacement_waits_for_the_supervisor_after_native_join() -> io::Result<()> {
                 "replacement returned before handle retirement: {first_poll:?}"
             );
             timeout(DEADLOCK_GUARD, replacement).await.map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "replacement admission stalled")
+                IoError::new(StdErrorKind::TimedOut, "replacement admission stalled")
             })??
         };
         timeout(DEADLOCK_GUARD, completion)
             .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "replacement native work stalled")
-            })?
-            .map_err(io::Error::other)??;
+            .map_err(|_| IoError::new(StdErrorKind::TimedOut, "replacement native work stalled"))?
+            .map_err(IoError::other)??;
         scope.shutdown().await?;
         drop(scope);
         assert_eq!(original.used_bytes(), baseline);
@@ -397,7 +397,7 @@ fn replacement_waits_for_the_supervisor_after_native_join() -> io::Result<()> {
 }
 
 #[test]
-fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> io::Result<()> {
+fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> StdResult<()> {
     let blocking_started = Arc::new(Notify::new());
     let blocking_start = Arc::clone(&blocking_started);
     let runtime = RuntimeBuilder::new_current_thread()
@@ -441,8 +441,8 @@ fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> io::R
             tasks.abort_all();
             let cancelled = timeout(DEADLOCK_GUARD, tasks.join_next())
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "supervisor did not cancel"))?
-                .ok_or_else(|| io::Error::other("missing cancelled supervisor"))?;
+                .map_err(|_| IoError::new(StdErrorKind::TimedOut, "supervisor did not cancel"))?
+                .ok_or_else(|| IoError::other("missing cancelled supervisor"))?;
             assert!(matches!(&cancelled, Err(error) if error.is_cancelled()));
             scope.0.record_exit(cancelled);
         }
@@ -451,8 +451,8 @@ fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> io::R
             scope.spawn(ThreadBuilder::new(), || {}, || {}),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "true saturation waited"))?;
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        .map_err(|_| IoError::new(StdErrorKind::TimedOut, "true saturation waited"))?;
+        assert!(matches!(result, Err(error) if error.kind() == StdErrorKind::OutOfMemory));
         let mut early = None;
         assert!(still_pending(&mut completion, &mut early));
         {
@@ -465,8 +465,8 @@ fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> io::R
             drop(tls_tx);
             let joined = timeout(DEADLOCK_GUARD, shutdown)
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown did not retire"))?;
-            assert!(matches!(joined, Err(error) if error.kind() == io::ErrorKind::Other));
+                .map_err(|_| IoError::new(StdErrorKind::TimedOut, "shutdown did not retire"))?;
+            assert!(matches!(joined, Err(error) if error.kind() == StdErrorKind::Other));
         }
         assert!(matches!(
             completed(&mut completion, early).await?,
@@ -479,7 +479,7 @@ fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> io::R
 }
 
 #[test]
-fn nonterminal_drain_preserves_registry_for_the_next_owned_native_job() -> io::Result<()> {
+fn nonterminal_drain_preserves_registry_for_the_next_owned_native_job() -> StdResult<()> {
     let runtime = RuntimeBuilder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -489,11 +489,11 @@ fn nonterminal_drain_preserves_registry_for_the_next_owned_native_job() -> io::R
         let scope=NativeJoinScope::new(runtime.handle(),&original,1)?;
         for _ in 0..2 {
             let done=scope.spawn(ThreadBuilder::new().name("reusable-native-drain".into()),||{},||{}).await?;
-            done.await.map_err(|_|io::Error::other("native completion closed"))??;
+            done.await.map_err(|_|IoError::other("native completion closed"))??;
             scope.drain().await?;
         }
         scope.shutdown().await?;
-        assert!(matches!(scope.spawn(ThreadBuilder::new(),||{},||{}).await,Err(error) if error.kind()==io::ErrorKind::BrokenPipe));
+        assert!(matches!(scope.spawn(ThreadBuilder::new(),||{},||{}).await,Err(error) if error.kind()==StdErrorKind::BrokenPipe));
         Ok(())
     })
 }

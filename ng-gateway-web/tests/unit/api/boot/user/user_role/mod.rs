@@ -1,6 +1,7 @@
 //! Child of api::boot::user. Real SQLite/Web receivers and original macro/ORM baselines.
 //! AuthIdentity authentication and bare MenuInfo/tree receiving are not qualified here.
 
+use test::TestRequest;
 #[path = "../baseline.rs"]
 mod baseline;
 #[path = "../owned_system.rs"]
@@ -15,7 +16,7 @@ use crate::{
     ingress::{input_error, owner::Owner},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
-use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
+use actix_web::{body::MessageBody, http::StatusCode, rt, test, Responder, ResponseError};
 use bytes::Bytes;
 use fixture::{receiving, web_owner, Fixture, OwnedSystem, RoleSeed, TestResult, UserSeed};
 use ng_gateway_contracts::management::{
@@ -38,8 +39,9 @@ use ng_gateway_test_support::sqlite::{database_cause, sqlite_row_limit};
 use sea_orm::{sqlx, DbErr};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
+use sqlx::sqlite::SqliteResultLimitError;
 use std::{
-    io,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     mem::{discriminant, size_of},
     sync::{mpsc, Arc},
     time::Duration,
@@ -129,48 +131,47 @@ fn data<T>(reply: &Reply<T>) -> TestResult<&T> {
         Ok(response) => response
             .data
             .as_ref()
-            .ok_or_else(|| io::Error::other("response data absent").into()),
-        Err(error) => Err(io::Error::other(format!("unexpected receiver failure: {error}")).into()),
+            .ok_or_else(|| IoError::other("response data absent").into()),
+        Err(error) => Err(IoError::other(format!("unexpected receiver failure: {error}")).into()),
     }
 }
 fn accepted<T>(input: RequestInput<WebResult<T>>) -> TestResult<RequestInput<T>> {
     match input.transpose() {
         Ok(value) => Ok(value),
-        Err(error) => Err(io::Error::other(format!("fixture receiver failed: {}", *error)).into()),
+        Err(error) => Err(IoError::other(format!("fixture receiver failed: {}", *error)).into()),
     }
 }
 fn inner_db<T>(input: &RequestInput<WebResult<T>>) -> TestResult<&DbErr> {
     match &**input {
-        Err(WebError::StorageError(error)) => database_cause(error).ok_or_else(|| {
-            io::Error::other(format!("wrong native database cause: {error}")).into()
-        }),
+        Err(WebError::StorageError(error)) => database_cause(error)
+            .ok_or_else(|| IoError::other(format!("wrong native database cause: {error}")).into()),
         Err(other) => {
-            Err(io::Error::other(format!("wrong database error adaptation: {other}")).into())
+            Err(IoError::other(format!("wrong database error adaptation: {other}")).into())
         }
-        Ok(_) => Err(io::Error::other("invalid projection was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid projection was accepted").into()),
     }
 }
 fn outer_error<T>(result: WebResult<T>) -> TestResult<WebError> {
     match result {
         Err(error) => Ok(error),
-        Ok(_) => Err(io::Error::other("invalid request was accepted").into()),
+        Ok(_) => Err(IoError::other("invalid request was accepted").into()),
     }
 }
 fn wire<T: Serialize>(reply: Reply<T>, expected: StatusCode) -> TestResult<Bytes> {
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), expected);
     response
         .into_body()
         .try_into_bytes()
-        .map_err(|_| io::Error::other("response is not owned Bytes").into())
+        .map_err(|_| IoError::other("response is not owned Bytes").into())
 }
-fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
+fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
     let remaining = original
         .limit()
         .checked_sub(original.used_bytes())
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, remaining, |_| 0)
 }
 
@@ -762,10 +763,7 @@ async fn current_user_and_assigned_ids_decode_complete_roles_before_projection_a
             .await,
         )?;
         assert_eq!(value.must_change_password, flag);
-        let roles = value
-            .roles
-            .as_ref()
-            .ok_or("assigned role list became None")?;
+        let roles = &value.roles;
         assert_eq!(roles.len(), 1);
         assert_eq!((roles[0].id, roles[0].code.as_str()), (1001, "test-role"));
         drop(value);
@@ -780,7 +778,7 @@ async fn current_user_and_assigned_ids_decode_complete_roles_before_projection_a
         )
         .await,
     )?;
-    assert_eq!(empty.roles.as_ref().map(Vec::len), Some(0));
+    assert_eq!(empty.roles.len(), 0);
     assert!(empty.must_change_password);
     drop(empty);
     let ids = accepted(
@@ -926,7 +924,7 @@ async fn real_receiving_quota_recovers_and_composed_simple_roles_keep_last_wire_
         .err()
         .ok_or("native role rows bypassed their real data budget")?;
     assert!(matches!(&row_error, RoleReadError::Storage(error)
-            if matches!(sqlite_row_limit(error), Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. }))));
+            if matches!(sqlite_row_limit(error), Some(SqliteResultLimitError::RetainedData { .. }))));
     drop(row_error);
     drop(row_pressure);
     assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -981,7 +979,7 @@ async fn real_receiving_quota_recovers_and_composed_simple_roles_keep_last_wire_
         value["data"]["roles"][0]["code"].as_str(),
         Some(large.as_str())
     );
-    assert_eq!(value["data"]["mustChangePassword"], true);
+    assert_eq!(value["data"]["must_change_password"], true);
     drop(value);
     fixture.close().await?;
     let live = budget.used_bytes();
@@ -1036,8 +1034,7 @@ async fn abandoned_assigned_role_read_retains_the_native_identifier() -> TestRes
     }
     let request = receiving(&owner)?.map(|()| RoleSelection::Assigned(1001));
     let reads = Arc::clone(&fixture.roles);
-    let wait =
-        actix_web::rt::spawn(async move { reads.receive(request, roles::receive_records).await });
+    let wait = rt::spawn(async move { reads.receive(request, roles::receive_records).await });
     let reached = timeout(GUARD, entered.notified()).await;
     wait.abort();
     let joined = timeout(GUARD, wait).await;

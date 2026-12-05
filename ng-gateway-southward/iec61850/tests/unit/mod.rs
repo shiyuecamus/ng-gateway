@@ -1,45 +1,60 @@
 use crate::{
-    association::{Link, RequestDeadlines, WriteStep},
+    association::{self, Link, RequestDeadlines, WriteStep},
     config::{
-        config_error, ChannelConfig, Limits, MmsConfig, MmsReference, ParameterWritePointConfig,
-        PathStep, PointConfig, ReadPointConfig, ReportKind, ReportMember, ReportPoint,
-        ReportSource, ReservationPolicy,
+        config_error, ChannelConfig, ControlPointConfig, Limits, MmsConfig, MmsReference,
+        ParameterWritePointConfig, PathStep, PointConfig, ReadPointConfig, ReportKind,
+        ReportMember, ReportPoint, ReportSource, ReservationPolicy, SboClass, Transport,
     },
     connector::MmsConnector,
     converter::Iec61850Converter,
-    gi_owner,
-    handle::{ControlJob, MmsCatalog, MmsHandle},
+    gi_owner::GiOwner,
+    handle::{ControlJob, Live, MmsCatalog, MmsHandle},
     mapping::{self, Mapping, MemberType, ScalarCodec},
     metadata,
     model::{ControlPoint, Device, MmsChannel, Point},
-    report_health, report_owner,
+    report_health::Owner,
+    report_owner::{self, EarlyReports, ReportActivation},
     report_projection::{ReportProjection, StagedFields},
-    report_stream, session,
+    report_stream::{
+        self, ActiveSource, Context as ReportStreamContext, Incoming, Policy as ReportStreamPolicy,
+    },
+    session::{self, ReportOwnerEpoch},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Context, Error as AnyhowError, Result as AnyhowResult};
+use bytes::Bytes;
 use chrono::Utc;
+use data::{AccessResult, Limits as DataLimits};
+use mms::{Limits as MmsLimits, ObjectName, Pdu, Reject, Request, Response, VariableAccess};
+use mpsc::Receiver;
 use ng_gateway_models::{
     control::{binding::PhysicalAuthorityId, phase::ControlSendPhase},
     sample::{Freshness, PointSample, QualityValidity, SampleUpdateKind},
-    value::{data_type::DataType, NGValue},
+    value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
-    admission::{ByteLease, DataLease},
+    admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
-        ControlTarget,
+        ControlTarget, ProtocolCompletion,
     },
     error::{DriverError, DriverResult},
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         SourceTimeUpdate, TimedIngressReceipt,
     },
+    installation::InstallationRoot,
     northward::NorthwardData,
+    retry::RetryPolicy,
+    revocation,
     southward::{
-        model::{ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext},
+        model::{ChannelModel, ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext},
         supervised::SouthwardHandle,
-        transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
+        transport::{
+            ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter,
+            stream::MeteredStream,
+        },
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         CollectItem, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
@@ -47,23 +62,37 @@ use ng_gateway_sdk::{
         converter::SouthwardModelConverter,
         observer::NoopObserverFactory,
         protocol::Connector,
-        r#loop::{SupervisorLoop, SupervisorParams},
-        state::Phase,
+        r#loop::{SupervisorHandle, SupervisorLoop, SupervisorParams},
+        state::{ConnectionState, FailureKind, Phase},
     },
     transform::Transform,
+    ui_schema::{Node, UiDataType},
 };
+use presentation_wire::{Limits as PresentationWireLimits, Ppdu, Service, UserData};
+use report::{
+    activation::{Action, Activation, Policy},
+    binding::{Binding, Issue},
+    order::{Decision, Disposition},
+    rcb::{Kind, Layout},
+    Limits as ReportLimits, Reason,
+};
+use serde_json::Value;
+use session_wire::{DecodeBudget as SessionWireDecodeBudget, Limits as SessionWireLimits, Spdu};
 
 use ng_proto_iec61850::{
     asn1::{BitStringValue, DecodeBudget, EmbeddedValue},
     ber::{BitString, Class, EncodeLimits, LengthForm, Tag, Writer},
     error::ProtocolError,
     mms::{
-        codec::{self as mms, TypeComponent, TypeSpecification},
+        codec::{
+            self as mms, Limits as CodecLimits, Pdu as CodecPdu, Response as CodecResponse,
+            TypeComponent, TypeSpecification, VariableDefinition, WriteResult,
+        },
         control::{self, ControlReport},
-        data::{self, Data},
+        data::{self, AccessError, Data},
         model::{Shape, Step},
         owner::{ReceiveOutcome, UnconfirmedFrame},
-        report,
+        report::{self, activation::Phase as ActivationPhase, baseline::State},
     },
     presentation::codec as presentation_wire,
     session::codec as session_wire,
@@ -73,7 +102,14 @@ use socket2::SockRef;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque},
+    env, future,
+    io::{Error as IoError, ErrorKind as StdErrorKind},
+    mem,
     net::SocketAddr,
+    process::{self, Command},
+    ptr,
+    result::Result as GenericResult,
+    slice, str as std_str,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -81,10 +117,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{mpsc, Notify},
-    time::timeout,
+    sync::{mpsc, oneshot, Notify, Semaphore},
+    task::{JoinHandle, JoinSet},
+    time::{self, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -101,7 +138,7 @@ mod query_tests;
 #[path = "report_material.rs"]
 mod report_material_tests;
 
-fn closed_control_queue() -> mpsc::Receiver<ControlJob> {
+fn closed_control_queue() -> Receiver<ControlJob> {
     let (sender, receiver) = mpsc::channel(1);
     drop(sender);
     receiver
@@ -137,7 +174,7 @@ struct CoProgress {
 
 #[async_trait::async_trait]
 impl ControlProgress for CoProgress {
-    async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ValidationError(
             "unexpected audit-budget preflight".into(),
         ))
@@ -162,7 +199,7 @@ impl ControlProgress for CoProgress {
         Ok(())
     }
 
-    async fn record_selected(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selected(&self, evidence: Value) -> DriverResult<()> {
         if evidence.is_null() {
             return Err(DriverError::ValidationError(
                 "selection has no protocol evidence".into(),
@@ -172,7 +209,7 @@ impl ControlProgress for CoProgress {
         Ok(())
     }
 
-    async fn record_awaiting_termination(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_awaiting_termination(&self, evidence: Value) -> DriverResult<()> {
         if evidence.is_null() {
             return Err(DriverError::ValidationError(
                 "service acceptance has no protocol evidence".into(),
@@ -180,7 +217,7 @@ impl ControlProgress for CoProgress {
         }
         let delay = self.acceptance_delay_ms.load(Ordering::Acquire);
         if delay != 0 {
-            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            time::sleep(Duration::from_millis(delay as u64)).await;
         }
         self.accepted.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -188,8 +225,8 @@ impl ControlProgress for CoProgress {
 
     async fn record_termination(
         &self,
-        succeeded: ng_gateway_sdk::control::ProtocolCompletion,
-        evidence: serde_json::Value,
+        succeeded: ProtocolCompletion,
+        evidence: Value,
     ) -> DriverResult<()> {
         if evidence.is_null() {
             return Err(DriverError::ValidationError(
@@ -199,7 +236,7 @@ impl ControlProgress for CoProgress {
         self.terminated
             .lock()
             .map_err(|_| DriverError::InvalidStateError("termination audit poisoned".into()))?
-            .push(succeeded == ng_gateway_sdk::control::ProtocolCompletion::Succeeded);
+            .push(succeeded == ProtocolCompletion::Succeeded);
         Ok(())
     }
 
@@ -211,7 +248,7 @@ impl ControlProgress for CoProgress {
         Ok(())
     }
 
-    async fn record_selection_released(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_released(&self, evidence: Value) -> DriverResult<()> {
         if evidence.is_null() {
             return Err(DriverError::ValidationError(
                 "release has no correlated Cancel response".into(),
@@ -219,13 +256,13 @@ impl ControlProgress for CoProgress {
         }
         let delay = self.release_delay_ms.load(Ordering::Acquire);
         if delay != 0 {
-            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            time::sleep(Duration::from_millis(delay as u64)).await;
         }
         self.released.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
-    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         if evidence.is_null() {
             return Err(DriverError::ValidationError(
                 "Cancel has no correlated response".into(),
@@ -238,7 +275,7 @@ impl ControlProgress for CoProgress {
 
 #[async_trait::async_trait]
 impl ControlProgress for ParameterProgress {
-    async fn validate_completion_evidence(&self, _: serde_json::Value) -> DriverResult<()> {
+    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
         Err(DriverError::ValidationError(
             "unexpected audit-budget preflight".into(),
         ))
@@ -253,14 +290,14 @@ impl ControlProgress for ParameterProgress {
         Ok(())
     }
 
-    async fn record_selected(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selected(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::InvalidStateError(
             "parameter Write cannot select a control object".into(),
         ))
     }
 
-    async fn record_awaiting_termination(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_awaiting_termination(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::InvalidStateError(
             "parameter Write has no CommandTermination".into(),
@@ -269,8 +306,8 @@ impl ControlProgress for ParameterProgress {
 
     async fn record_termination(
         &self,
-        succeeded: ng_gateway_sdk::control::ProtocolCompletion,
-        evidence: serde_json::Value,
+        succeeded: ProtocolCompletion,
+        evidence: Value,
     ) -> DriverResult<()> {
         drop((succeeded, evidence));
         Err(DriverError::InvalidStateError(
@@ -285,14 +322,14 @@ impl ControlProgress for ParameterProgress {
         ))
     }
 
-    async fn record_selection_released(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_released(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::InvalidStateError(
             "parameter Write has no Cancel response".into(),
         ))
     }
 
-    async fn record_selection_cancelled(&self, evidence: serde_json::Value) -> DriverResult<()> {
+    async fn record_selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         drop(evidence);
         Err(DriverError::InvalidStateError(
             "parameter Write cannot cancel a selection".into(),
@@ -300,19 +337,19 @@ impl ControlProgress for ParameterProgress {
     }
 }
 impl SampleIngress for Ingress {
-    fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
+    fn retire_generation(&self, _: IngressGeneration) -> AnyhowResult<(), IngressError> {
         // This observation-only fixture has no authoritative withdrawal owner.
         Err(IngressError::RetirementUnconfirmed)
     }
 
-    fn generation(&self) -> std::result::Result<IngressGeneration, IngressError> {
+    fn generation(&self) -> GenericResult<IngressGeneration, IngressError> {
         Ok(GENERATION)
     }
     fn accept(
         &self,
         generation: IngressGeneration,
         data: &[NorthwardData],
-    ) -> std::result::Result<IngressReceipt, IngressError> {
+    ) -> GenericResult<IngressReceipt, IngressError> {
         if generation != GENERATION {
             return Err(IngressError::ObsoleteGeneration);
         }
@@ -333,7 +370,7 @@ impl SampleIngress for Ingress {
                 }
                 _ => Err(IngressError::UnsupportedEnvelope),
             })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<GenericResult<Vec<_>, _>>()?;
         accepted.extend(received);
         drop(accepted);
         self.changed.notify_one();
@@ -347,7 +384,7 @@ impl SampleIngress for Ingress {
         generation: IngressGeneration,
         data: &[NorthwardData],
         deadline: Instant,
-    ) -> std::result::Result<TimedIngressReceipt, IngressError> {
+    ) -> GenericResult<TimedIngressReceipt, IngressError> {
         if generation != GENERATION {
             return Err(IngressError::ObsoleteGeneration);
         }
@@ -375,7 +412,7 @@ impl SampleIngress for Ingress {
                 }
                 _ => Err(IngressError::UnsupportedEnvelope),
             })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<GenericResult<Vec<_>, _>>()?;
         accepted.extend(received);
         drop(accepted);
         self.changed.notify_one();
@@ -389,21 +426,20 @@ impl SampleIngress for Ingress {
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
+        generation: IngressGeneration,
+        data: &[NorthwardData],
+        deadline: Option<Instant>,
+        _work: &mut IngressWork,
+    ) -> AnyhowResult<TimedIngressReceipt, IngressError> {
         // This observation double has no authoritative Core preparation workspace.
         match deadline {
             Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
+            None => self
+                .accept(generation, data)
+                .map(|receipt| TimedIngressReceipt {
                     receipt,
-                    admitted_no_later_than: std::time::Instant::now(),
-                }
-            }),
+                    admitted_no_later_than: Instant::now(),
+                }),
         }
     }
 
@@ -411,7 +447,7 @@ impl SampleIngress for Ingress {
         &self,
         generation: IngressGeneration,
         patches: &[PointPatch],
-    ) -> std::result::Result<IngressReceipt, IngressError> {
+    ) -> GenericResult<IngressReceipt, IngressError> {
         if generation != GENERATION {
             return Err(IngressError::ObsoleteGeneration);
         }
@@ -433,7 +469,7 @@ fn samples(data: &NorthwardData) -> &[PointSample] {
         _ => &[],
     }
 }
-fn configuration(port: u16) -> Result<MmsConfig> {
+fn configuration(port: u16) -> AnyhowResult<MmsConfig> {
     Ok(serde_json::from_value(
         serde_json::json!({"transport":{"kind":"tcp","host":"127.0.0.1","port":port},"association":{"callingTransport":"0001","calledTransport":"0001","callingSession":"0001","calledSession":"0001","callingPresentation":"00000001","calledPresentation":"00000001"}}),
     )?)
@@ -441,12 +477,12 @@ fn configuration(port: u16) -> Result<MmsConfig> {
 
 /// The channel's protocol is explicit; a TCP shape never supplies a missing discriminant.
 #[test]
-fn channel_protocol_is_required_and_unknown_protocols_are_rejected() -> Result<()> {
+fn channel_protocol_is_required_and_unknown_protocols_are_rejected() -> AnyhowResult<()> {
     let (context, _, _) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&context.runtime_channel)
         .downcast_arc::<MmsChannel>()
         .map_err(|_| anyhow!("MMS channel"))?;
-    let mut model = ng_gateway_sdk::southward::model::ChannelModel {
+    let mut model = ChannelModel {
         id: channel.id,
         name: channel.name.clone(),
         driver_id: channel.driver_id,
@@ -478,7 +514,8 @@ fn channel_protocol_is_required_and_unknown_protocols_are_rejected() -> Result<(
 
 /// TLS has an explicit independent client identity, trust, revocation and version policy.
 #[test]
-fn tls_configuration_requires_complete_mutual_identity_and_revocation_material() -> Result<()> {
+fn tls_configuration_requires_complete_mutual_identity_and_revocation_material() -> AnyhowResult<()>
+{
     let (context, _, _) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&context.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -488,7 +525,7 @@ fn tls_configuration_requires_complete_mutual_identity_and_revocation_material()
             "path":path,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         })
     };
-    let mut model = ng_gateway_sdk::southward::model::ChannelModel {
+    let mut model = ChannelModel {
         id: channel.id,
         name: channel.name.clone(),
         driver_id: channel.driver_id,
@@ -553,7 +590,8 @@ fn tls_configuration_requires_complete_mutual_identity_and_revocation_material()
 
 /// Acquisition comes only from the channel; delivery policy does not select MMS services.
 #[test]
-fn collection_type_is_the_only_acquisition_source_and_report_type_is_independent() -> Result<()> {
+fn collection_type_is_the_only_acquisition_source_and_report_type_is_independent(
+) -> AnyhowResult<()> {
     let (poll, _, _) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let (report, _) = report_context(
         102,
@@ -568,7 +606,7 @@ fn collection_type_is_the_only_acquisition_source_and_report_type_is_independent
             .downcast_arc::<MmsChannel>()
             .map_err(|_| anyhow!("channel"))?;
         for report_type in [ReportType::Change, ReportType::Always] {
-            let model = ng_gateway_sdk::southward::model::ChannelModel {
+            let model = ChannelModel {
                 id: original.id,
                 name: original.name.clone(),
                 driver_id: original.driver_id,
@@ -605,7 +643,7 @@ fn collection_type_is_the_only_acquisition_source_and_report_type_is_independent
     }
     Ok(())
 }
-fn point(id: i32, typ: DataType, quality: bool) -> Result<Arc<Point>> {
+fn point(id: i32, typ: DataType, quality: bool) -> AnyhowResult<Arc<Point>> {
     let config = ReadPointConfig {
         object_reference: "SampleIEDDevice1/LLN0.Mod".into(),
         functional_constraint: "ST".into(),
@@ -632,7 +670,7 @@ fn point(id: i32, typ: DataType, quality: bool) -> Result<Arc<Point>> {
     }))
 }
 
-fn parameter_read_point() -> Result<Arc<Point>> {
+fn parameter_read_point() -> AnyhowResult<Arc<Point>> {
     let config = ReadPointConfig {
         object_reference: "SampleIEDDevice1/LLN0.Setpoint.setVal".into(),
         functional_constraint: "SP".into(),
@@ -659,7 +697,7 @@ fn parameter_read_point() -> Result<Arc<Point>> {
     }))
 }
 
-fn parameter_write_point() -> Result<Arc<dyn RuntimePoint>> {
+fn parameter_write_point() -> AnyhowResult<Arc<dyn RuntimePoint>> {
     let config = PointConfig::ParameterWrite(ParameterWritePointConfig {
         object_reference: "SampleIEDDevice1/LLN0.Setpoint.setVal".into(),
         functional_constraint: "SP".into(),
@@ -680,10 +718,10 @@ fn parameter_write_point() -> Result<Arc<dyn RuntimePoint>> {
     })?)
 }
 
-fn control_point(id: i32, object_reference: String, model: u8) -> Result<Arc<ControlPoint>> {
+fn control_point(id: i32, object_reference: String, model: u8) -> AnyhowResult<Arc<ControlPoint>> {
     let selected = matches!(model, 2 | 4);
     let enhanced = matches!(model, 3 | 4);
-    let config = crate::config::ControlPointConfig {
+    let config = ControlPointConfig {
         object_reference,
         expected_control_model: model,
         origin_category: 3,
@@ -691,7 +729,7 @@ fn control_point(id: i32, object_reference: String, model: u8) -> Result<Arc<Con
         synchronism_check: false,
         interlocking_check: false,
         test: false,
-        sbo_class: selected.then_some(crate::config::SboClass::OperateOnce),
+        sbo_class: selected.then_some(SboClass::OperateOnce),
         selection_timeout_ms: selected.then_some(2000),
         termination_timeout_ms: enhanced.then_some(5000),
     };
@@ -713,7 +751,7 @@ fn control_point(id: i32, object_reference: String, model: u8) -> Result<Arc<Con
 }
 
 #[test]
-fn control_catalog_binds_four_models_without_polling_or_aliasing_co_objects() -> Result<()> {
+fn control_catalog_binds_four_models_without_polling_or_aliasing_co_objects() -> AnyhowResult<()> {
     let (mut context, _, _) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&context.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -760,8 +798,8 @@ fn control_catalog_binds_four_models_without_polling_or_aliasing_co_objects() ->
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 control server"]
-async fn reference_peer_product_control_catalog_verifies_each_online_model() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
+async fn reference_peer_product_control_catalog_verifies_each_online_model() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("control peer must be loopback"));
     }
@@ -784,7 +822,7 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
             )
             .map(|point| point as Arc<dyn RuntimePoint>)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     context.points_by_device = HashMap::from([(2, controls.clone())]);
     let channel = Arc::clone(&context.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -794,20 +832,20 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
     let (mut link, deadline) = report_link(address.port(), &handle).await?;
     let verified = session::verify(&mut link, &handle, deadline, &CancellationToken::new()).await?;
     assert_eq!(verified.controls.len(), 4);
-    handle.live.store(Some(Arc::new(crate::handle::Live {
+    handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        query_bytes: Arc::new(tokio::sync::Semaphore::new(65536)),
+        query_count: Arc::new(Semaphore::new(1)),
+        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::clone(&verified.controls),
-        control_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
-        control_count: Arc::new(tokio::sync::Semaphore::new(1)),
+        control_bytes: Arc::new(Semaphore::new(1024)),
+        control_count: Arc::new(Semaphore::new(1)),
         cancel: CancellationToken::new(),
-        quota: Arc::new(tokio::sync::Semaphore::new(1)),
-        result_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
+        quota: Arc::new(Semaphore::new(1)),
+        result_bytes: Arc::new(Semaphore::new(1024)),
     })));
     let authority_id = PhysicalAuthorityId::try_from(Uuid::from_u128(7))?;
     for (index, point) in controls.iter().enumerate() {
@@ -851,8 +889,9 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 control server"]
-async fn reference_peer_product_co_owner_executes_four_models_with_durable_phases() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
+async fn reference_peer_product_co_owner_executes_four_models_with_durable_phases(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("control peer must be loopback"));
     }
@@ -875,7 +914,7 @@ async fn reference_peer_product_co_owner_executes_four_models_with_durable_phase
             )
             .map(|point| point as Arc<dyn RuntimePoint>)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     context.points_by_device = HashMap::from([(2, points.clone())]);
     let (_, task, handle) = ready(context).await?;
     let result = async {
@@ -1024,7 +1063,7 @@ async fn reference_peer_product_co_owner_executes_four_models_with_durable_phase
             .lock()
             .map_err(|_| anyhow!("phases poisoned"))?
             .is_empty());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -1034,8 +1073,8 @@ async fn reference_peer_product_co_owner_executes_four_models_with_durable_phase
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many control peer"]
 async fn reference_peer_product_operate_many_retains_result_until_cancel_releases_selection(
-) -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("operate-many peer must be loopback"));
     }
@@ -1051,7 +1090,7 @@ async fn reference_peer_product_operate_many_retains_result_until_cancel_release
     context.devices = vec![Arc::clone(&device)];
     let points = [2u8, 4u8]
         .into_iter()
-        .map(|model| -> Result<Arc<dyn RuntimePoint>> {
+        .map(|model| -> AnyhowResult<Arc<dyn RuntimePoint>> {
             let mut point = control_point(
                 40 + i32::from(model),
                 format!("simpleIOGenericIO/GGIO1.SPCSO{model}"),
@@ -1060,10 +1099,10 @@ async fn reference_peer_product_operate_many_retains_result_until_cancel_release
             Arc::get_mut(&mut point)
                 .context("unique operate-many fixture point")?
                 .config
-                .sbo_class = Some(crate::config::SboClass::OperateMany);
+                .sbo_class = Some(SboClass::OperateMany);
             Ok(point)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     context.points_by_device = HashMap::from([(2, points.clone())]);
     let (_, task, handle) = ready(context).await?;
     let result = async {
@@ -1145,7 +1184,7 @@ async fn reference_peer_product_operate_many_retains_result_until_cancel_release
                 );
             }
         }
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -1158,7 +1197,7 @@ struct OperateManyFixture {
     point: Arc<dyn RuntimePoint>,
 }
 
-fn operate_many_context(port: u16, evidence_grace_ms: u64) -> Result<OperateManyFixture> {
+fn operate_many_context(port: u16, evidence_grace_ms: u64) -> AnyhowResult<OperateManyFixture> {
     let (mut context, _, _) = fixture(port, Vec::new())?;
     let previous = Arc::clone(&context.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -1189,7 +1228,7 @@ fn operate_many_context(port: u16, evidence_grace_ms: u64) -> Result<OperateMany
     Arc::get_mut(&mut point)
         .context("unique late Cancel control point")?
         .config
-        .sbo_class = Some(crate::config::SboClass::OperateMany);
+        .sbo_class = Some(SboClass::OperateMany);
     let point: Arc<dyn RuntimePoint> = point;
     context.points_by_device = HashMap::from([(2, vec![Arc::clone(&point)])]);
     Ok(OperateManyFixture {
@@ -1206,7 +1245,10 @@ struct OperateManyPairFixture {
     enhanced: Arc<dyn RuntimePoint>,
 }
 
-fn operate_many_pair_context(port: u16, evidence_grace_ms: u64) -> Result<OperateManyPairFixture> {
+fn operate_many_pair_context(
+    port: u16,
+    evidence_grace_ms: u64,
+) -> AnyhowResult<OperateManyPairFixture> {
     let OperateManyFixture {
         mut context,
         device,
@@ -1216,7 +1258,7 @@ fn operate_many_pair_context(port: u16, evidence_grace_ms: u64) -> Result<Operat
     Arc::get_mut(&mut enhanced)
         .context("unique concurrent control point")?
         .config
-        .sbo_class = Some(crate::config::SboClass::OperateMany);
+        .sbo_class = Some(SboClass::OperateMany);
     let enhanced: Arc<dyn RuntimePoint> = enhanced;
     context
         .points_by_device
@@ -1239,7 +1281,7 @@ struct DelayedResponseProxy {
     select_with_value_after_request: Arc<AtomicUsize>,
     health_reads_after_request: Arc<AtomicUsize>,
     delayed: Arc<AtomicUsize>,
-    owner: tokio::task::JoinHandle<Result<()>>,
+    owner: JoinHandle<AnyhowResult<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1265,8 +1307,8 @@ enum ProxyFault {
 fn control_wire_event_in_tpkt(
     packet: &[u8],
     reassembly: &mut Reassembler,
-) -> Result<Option<ControlWireEvent>> {
-    let tpdu = Tpdu::decode(bytes::Bytes::copy_from_slice(
+) -> AnyhowResult<Option<ControlWireEvent>> {
+    let tpdu = Tpdu::decode(Bytes::copy_from_slice(
         packet.get(4..).ok_or_else(|| anyhow!("short TPKT"))?,
     ))?;
     let Tpdu::Data {
@@ -1279,21 +1321,20 @@ fn control_wire_event_in_tpkt(
     let Some(tsdu) = reassembly.push(end_of_tsdu, payload)? else {
         return Ok(None);
     };
-    let session_wire::Spdu::Data(data) = session_wire::decode_tsdu(
+    let Spdu::Data(data) = session_wire::decode_tsdu(
         &tsdu,
-        &mut session_wire::DecodeBudget::new(session_wire::Limits::default())?,
+        &mut SessionWireDecodeBudget::new(SessionWireLimits::default())?,
     )?
     else {
         return Ok(None);
     };
-    let mut decode = crate::association::budget()?;
-    let presentation_wire::Ppdu::Data(presentation_wire::UserData::Fully(mut values)) =
-        presentation_wire::decode(
-            data,
-            presentation_wire::Service::Data { simple: false },
-            presentation_wire::Limits::default(),
-            &mut decode,
-        )?
+    let mut decode = association::budget()?;
+    let Ppdu::Data(UserData::Fully(mut values)) = presentation_wire::decode(
+        data,
+        Service::Data { simple: false },
+        PresentationWireLimits::default(),
+        &mut decode,
+    )?
     else {
         return Err(anyhow!("unexpected Presentation data in control proxy"));
     };
@@ -1310,58 +1351,58 @@ fn control_wire_event_in_tpkt(
     let raw = data
         .get(value.offset..end)
         .ok_or_else(|| anyhow!("control proxy source bounds invalid"))?;
-    let event = match mms::decode(raw, mms::Limits::default(), &mut decode)? {
-        mms::Pdu::Request {
+    let event = match mms::decode(raw, MmsLimits::default(), &mut decode)? {
+        Pdu::Request {
             invoke_id,
             service:
-                mms::Request::Write {
-                    access: mms::VariableAccess::Explicit(names),
+                Request::Write {
+                    access: VariableAccess::Explicit(names),
                     ..
                 },
         } if names.iter().any(|name| {
-            matches!(&name.name, mms::ObjectName::Domain { item, .. } if item.ends_with("$Cancel"))
+            matches!(&name.name, ObjectName::Domain { item, .. } if item.ends_with("$Cancel"))
         }) => ControlWireEvent::CancelRequest(invoke_id),
-        mms::Pdu::Request {
+        Pdu::Request {
             service:
-                mms::Request::Write {
-                    access: mms::VariableAccess::Explicit(names),
+                Request::Write {
+                    access: VariableAccess::Explicit(names),
                     ..
                 },
             ..
         } if names.iter().any(|name| {
-            matches!(&name.name, mms::ObjectName::Domain { item, .. } if item.ends_with("$SBOw"))
+            matches!(&name.name, ObjectName::Domain { item, .. } if item.ends_with("$SBOw"))
         }) => ControlWireEvent::SelectWithValueRequest,
-        mms::Pdu::Request {
+        Pdu::Request {
             invoke_id,
             service:
-                mms::Request::Read {
-                    access: mms::VariableAccess::Explicit(names),
+                Request::Read {
+                    access: VariableAccess::Explicit(names),
                     ..
                 },
         } if names.iter().any(|name| {
-            matches!(&name.name, mms::ObjectName::Domain { item, .. } if item.ends_with("$SBO"))
+            matches!(&name.name, ObjectName::Domain { item, .. } if item.ends_with("$SBO"))
         }) => ControlWireEvent::SelectRequest(invoke_id),
-        mms::Pdu::Request {
+        Pdu::Request {
             service:
-                mms::Request::Read {
-                    access: mms::VariableAccess::Explicit(names),
+                Request::Read {
+                    access: VariableAccess::Explicit(names),
                     ..
                 },
             ..
         } if names.iter().any(|name| {
-            matches!(&name.name, mms::ObjectName::Domain { item, .. } if item == "LLN0$RP$ControlEventsRCB01")
+            matches!(&name.name, ObjectName::Domain { item, .. } if item == "LLN0$RP$ControlEventsRCB01")
         }) => ControlWireEvent::RcbReadRequest,
-        mms::Pdu::Request { invoke_id, service: mms::Request::GetNameList { .. }
-            | mms::Request::GetVariableAccessAttributes(_)
-            | mms::Request::GetNamedVariableListAttributes(_) } => ControlWireEvent::QueryRequest(invoke_id),
-        mms::Pdu::Response { invoke_id, .. } | mms::Pdu::ConfirmedError { invoke_id, .. } => {
+        Pdu::Request { invoke_id, service: Request::GetNameList { .. }
+            | Request::GetVariableAccessAttributes(_)
+            | Request::GetNamedVariableListAttributes(_) } => ControlWireEvent::QueryRequest(invoke_id),
+        Pdu::Response { invoke_id, .. } | Pdu::ConfirmedError { invoke_id, .. } => {
             ControlWireEvent::ConfirmedResponse(invoke_id)
         }
-        mms::Pdu::Reject(mms::Reject {
+        Pdu::Reject(Reject {
             invoke_id: Some(invoke_id),
             ..
         }) => ControlWireEvent::ConfirmedResponse(invoke_id),
-        mms::Pdu::Unconfirmed(report) => match control::classify(report)? {
+        Pdu::Unconfirmed(report) => match control::classify(report)? {
             Some(ControlReport::ApplicationError(error))
                 if error.object_reference.ends_with("$Cancel") =>
             {
@@ -1375,7 +1416,7 @@ fn control_wire_event_in_tpkt(
 }
 
 impl DelayedResponseProxy {
-    async fn start(upstream: SocketAddr, fault: ProxyFault) -> Result<Self> {
+    async fn start(upstream: SocketAddr, fault: ProxyFault) -> AnyhowResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let armed = Arc::new(AtomicBool::new(false));
@@ -1403,7 +1444,7 @@ impl DelayedResponseProxy {
                 loop {
                     let frame = match read_tpkt(&mut cr).await {
                         Ok(frame) => frame,
-                        Err(cause) => return Err::<(), anyhow::Error>(cause),
+                        Err(cause) => return Err::<(), AnyhowError>(cause),
                     };
                     let event = control_wire_event_in_tpkt(&frame, &mut reassembly)?;
                     if proxy_armed.load(Ordering::Acquire) {
@@ -1457,7 +1498,7 @@ impl DelayedResponseProxy {
                         break;
                     }
                 }
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), AnyhowError>(())
             };
             let downstream_writer = async {
                 let mut reassembly = Reassembler::new(TransportLimits::default())?;
@@ -1469,15 +1510,15 @@ impl DelayedResponseProxy {
                         if pending_diagnostic.is_some() {
                             return Err(anyhow!("Cancel diagnostic lost its negative response"));
                         }
-                        return Ok::<(), anyhow::Error>(());
+                        return Ok::<(), AnyhowError>(());
                     }
                     let due = delayed_frames.front().map(|(due, _)| *due);
                     tokio::select! {
                         biased;
                         _ = async {
                             match due {
-                                Some(due) => tokio::time::sleep_until(due.into()).await,
-                                None => std::future::pending().await,
+                                Some(due) => time::sleep_until(due.into()).await,
+                                None => future::pending().await,
                             }
                         } => {
                             let (_, frame) = delayed_frames.pop_front()
@@ -1539,7 +1580,7 @@ impl DelayedResponseProxy {
             };
             let downstream = async {
                 tokio::try_join!(downstream_reader, downstream_writer)?;
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), AnyhowError>(())
             };
             tokio::select! { result = upstream => result, result = downstream => result }
         });
@@ -1567,13 +1608,13 @@ async fn verify_distinct_late_cancels(
     normal: Arc<dyn RuntimePoint>,
     enhanced: Arc<dyn RuntimePoint>,
     proxy: &DelayedResponseProxy,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     assert_eq!(
         handle.live.load().as_ref().map(|live| live.calling_window),
         Some(4)
     );
     proxy.armed.store(true, Ordering::Release);
-    let mut calls = tokio::task::JoinSet::new();
+    let mut calls = JoinSet::new();
     let result = async {
         let normal_progress = Arc::new(CoProgress::default());
         let enhanced_progress = Arc::new(CoProgress::default());
@@ -1596,7 +1637,7 @@ async fn verify_distinct_late_cancels(
         }
         timeout(Duration::from_secs(2), async {
             while proxy.seen_count.load(Ordering::Acquire) < 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
@@ -1614,7 +1655,7 @@ async fn verify_distinct_late_cancels(
             while normal_progress.released.load(Ordering::Acquire) == 0
                 || enhanced_progress.released.load(Ordering::Acquire) == 0
             {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
@@ -1623,7 +1664,7 @@ async fn verify_distinct_late_cancels(
         assert_eq!(normal_progress.released.load(Ordering::Acquire), 1);
         assert_eq!(enhanced_progress.released.load(Ordering::Acquire), 1);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     calls.shutdown().await;
@@ -1632,8 +1673,8 @@ async fn verify_distinct_late_cancels(
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external libIEC61850 operate-many control peer"]
-async fn reference_peer_late_cancel_response_releases_the_original_selection() -> Result<()> {
-    let upstream: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_late_cancel_response_releases_the_original_selection() -> AnyhowResult<()> {
+    let upstream: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !upstream.ip().is_loopback() {
         return Err(anyhow!("late Cancel peer must be loopback"));
     }
@@ -1680,7 +1721,7 @@ async fn reference_peer_late_cancel_response_releases_the_original_selection() -
         timeout(Duration::from_secs(2), proxy.seen.notified()).await?;
         timeout(Duration::from_secs(5), async {
             while progress.released.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
@@ -1734,7 +1775,7 @@ async fn reference_peer_late_cancel_response_releases_the_original_selection() -
         ));
         timeout(Duration::from_secs(5), async {
             while selected_only.cancelled.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
@@ -1761,7 +1802,7 @@ async fn reference_peer_late_cancel_response_releases_the_original_selection() -
                 .await?,
             ControlOutcome::ServiceAccepted { .. }
         ));
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -1771,8 +1812,9 @@ async fn reference_peer_late_cancel_response_releases_the_original_selection() -
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external libIEC61850 operate-many control peer"]
-async fn reference_peer_cancel_response_beyond_evidence_grace_never_claims_release() -> Result<()> {
-    let upstream: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_cancel_response_beyond_evidence_grace_never_claims_release(
+) -> AnyhowResult<()> {
+    let upstream: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !upstream.ip().is_loopback() {
         return Err(anyhow!("expired Cancel peer must be loopback"));
     }
@@ -1807,7 +1849,7 @@ async fn reference_peer_cancel_response_beyond_evidence_grace_never_claims_relea
             Err(DriverError::Timeout(_)) | Ok(ControlOutcome::SentWithoutConfirmation { .. })
         ));
         timeout(Duration::from_secs(2), proxy.seen.notified()).await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        time::sleep(Duration::from_secs(3)).await;
         assert_eq!(progress.released.load(Ordering::Acquire), 0);
         assert_eq!(progress.cancelled.load(Ordering::Acquire), 0);
         assert_eq!(
@@ -1821,7 +1863,7 @@ async fn reference_peer_cancel_response_beyond_evidence_grace_never_claims_relea
                 ControlSendPhase::Cancel,
             ]
         );
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -1831,8 +1873,9 @@ async fn reference_peer_cancel_response_beyond_evidence_grace_never_claims_relea
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many peer rejecting Cancel during Operate"]
-async fn reference_peer_negative_cancel_keeps_the_original_operate_unresolved() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CANCEL_REJECT_PEER_ADDR")?.parse()?;
+async fn reference_peer_negative_cancel_keeps_the_original_operate_unresolved() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_CANCEL_REJECT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("negative Cancel peer must be loopback"));
     }
@@ -1883,10 +1926,10 @@ async fn reference_peer_negative_cancel_keeps_the_original_operate_unresolved() 
                 ControlSendPhase::Cancel,
             ]
         );
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        time::sleep(Duration::from_secs(3)).await;
         assert_eq!(progress.released.load(Ordering::Acquire), 0);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -1895,9 +1938,9 @@ async fn reference_peer_negative_cancel_keeps_the_original_operate_unresolved() 
 
 #[tokio::test]
 #[ignore = "requires fixed-commit negative-Cancel peer and a protocol-order fault proxy"]
-async fn reference_peer_reversed_cancel_diagnostic_closes_without_releasing_selection() -> Result<()>
-{
-    let address: SocketAddr = std::env::var("NG_IEC61850_CANCEL_REORDER_POLL_ADDR")?.parse()?;
+async fn reference_peer_reversed_cancel_diagnostic_closes_without_releasing_selection(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CANCEL_REORDER_POLL_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("reordered Cancel peer must be loopback"));
     }
@@ -1931,7 +1974,7 @@ async fn reference_peer_reversed_cancel_diagnostic_closes_without_releasing_sele
         assert_eq!(proxy.delayed.load(Ordering::Acquire), 1);
         timeout(Duration::from_secs(2), async {
             while handle.live.load().is_some() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -1945,7 +1988,7 @@ async fn reference_peer_reversed_cancel_diagnostic_closes_without_releasing_sele
                 .len(),
             1
         );
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -1953,8 +1996,8 @@ async fn reference_peer_reversed_cancel_diagnostic_closes_without_releasing_sele
     result
 }
 
-fn window_matrix_size() -> Result<u16> {
-    let window = std::env::var("NG_IEC61850_WINDOW_MATRIX_SIZE")?.parse()?;
+fn window_matrix_size() -> AnyhowResult<u16> {
+    let window = env::var("NG_IEC61850_WINDOW_MATRIX_SIZE")?.parse()?;
     if !matches!(window, 1 | 2) {
         return Err(anyhow!(
             "window matrix requires a negotiated size of 1 or 2"
@@ -1965,8 +2008,8 @@ fn window_matrix_size() -> Result<u16> {
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many peer"]
-async fn reference_peer_operate_many_negotiates_four_calling_slots() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_operate_many_negotiates_four_calling_slots() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("control window peer must be loopback"));
     }
@@ -1985,9 +2028,10 @@ async fn reference_peer_operate_many_negotiates_four_calling_slots() -> Result<(
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit libIEC61850 peer built with a 1- or 2-call MMS window"]
-async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_window() -> Result<()> {
+async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_window(
+) -> AnyhowResult<()> {
     let expected = window_matrix_size()?;
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("window matrix control peer must be loopback"));
     }
@@ -2008,7 +2052,7 @@ async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_windo
         Some(expected)
     );
     proxy.armed.store(true, Ordering::Release);
-    let mut calls = tokio::task::JoinSet::new();
+    let mut calls = JoinSet::new();
     let result = async {
         let first_value = NGValue::Boolean(true);
         let first_progress = Arc::new(CoProgress::default());
@@ -2052,7 +2096,7 @@ async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_windo
             )
         });
         if expected == 1 {
-            tokio::time::sleep(Duration::from_millis(1_800)).await;
+            time::sleep(Duration::from_millis(1_800)).await;
             assert_eq!(
                 proxy
                     .select_with_value_after_request
@@ -2067,7 +2111,7 @@ async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_windo
                     .load(Ordering::Acquire)
                     == 0
                 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -2100,7 +2144,7 @@ async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_windo
         ));
         timeout(Duration::from_secs(5), async {
             while first_progress.released.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
@@ -2112,7 +2156,7 @@ async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_windo
             1
         );
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2124,8 +2168,8 @@ async fn reference_peer_window_matrix_poll_never_sends_past_the_negotiated_windo
 #[tokio::test]
 #[ignore = "requires fixed-commit external operate-many peer and concurrent control owner"]
 async fn reference_peer_distinct_controls_progress_while_another_cancel_response_is_late(
-) -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("concurrent control peer must be loopback"));
     }
@@ -2149,7 +2193,7 @@ async fn reference_peer_distinct_controls_progress_while_another_cancel_response
         .context("concurrent peer has no active association")?;
     assert_eq!(window, 4);
     proxy.armed.store(true, Ordering::Release);
-    let mut calls = tokio::task::JoinSet::new();
+    let mut calls = JoinSet::new();
     let result = async {
         let first_value = NGValue::Boolean(true);
         let first_progress = Arc::new(CoProgress::default());
@@ -2202,9 +2246,9 @@ async fn reference_peer_distinct_controls_progress_while_another_cancel_response
                     .map_err(|_| anyhow!("second phase audit poisoned"))?
                     .is_empty()
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2268,13 +2312,13 @@ async fn reference_peer_distinct_controls_progress_while_another_cancel_response
         assert_eq!(first_progress.released.load(Ordering::Acquire), 0);
         timeout(Duration::from_secs(5), async {
             while first_progress.released.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
         assert_eq!(first_progress.released.load(Ordering::Acquire), 1);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2285,8 +2329,8 @@ async fn reference_peer_distinct_controls_progress_while_another_cancel_response
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external operate-many peer with two delayed Cancel responses"]
-async fn reference_peer_distinct_late_cancels_retain_their_own_invoke_ids() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_distinct_late_cancels_retain_their_own_invoke_ids() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("multi-Cancel peer must be loopback"));
     }
@@ -2310,8 +2354,9 @@ async fn reference_peer_distinct_late_cancels_retain_their_own_invoke_ids() -> R
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many control peer with URCB"]
-async fn reference_peer_report_mode_operate_many_releases_and_health_recovers() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_operate_many_releases_and_health_recovers() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("operate-many report peer must be loopback"));
     }
@@ -2360,9 +2405,9 @@ async fn reference_peer_report_mode_operate_many_releases_and_health_recovers() 
                 assert!(handle.live.load().is_some());
             }
         }
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        time::sleep(Duration::from_millis(1_200)).await;
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2371,9 +2416,9 @@ async fn reference_peer_report_mode_operate_many_releases_and_health_recovers() 
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many peer with URCB"]
-async fn reference_peer_report_mode_keeps_cancel_correlation_after_the_caller_expires() -> Result<()>
-{
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_keeps_cancel_correlation_after_the_caller_expires(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("late report Cancel peer must be loopback"));
     }
@@ -2408,7 +2453,7 @@ async fn reference_peer_report_mode_keeps_cancel_correlation_after_the_caller_ex
         timeout(Duration::from_secs(2), proxy.seen.notified()).await?;
         timeout(Duration::from_secs(5), async {
             while progress.released.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2436,9 +2481,9 @@ async fn reference_peer_report_mode_keeps_cancel_correlation_after_the_caller_ex
             ]
         );
         assert!(handle.live.load().is_some());
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        time::sleep(Duration::from_millis(1_200)).await;
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2448,8 +2493,9 @@ async fn reference_peer_report_mode_keeps_cancel_correlation_after_the_caller_ex
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external operate-many peer with URCB and delayed Cancel response"]
-async fn reference_peer_report_mode_advances_distinct_control_during_late_cancel() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_advances_distinct_control_during_late_cancel(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("concurrent report control peer must be loopback"));
     }
@@ -2471,7 +2517,7 @@ async fn reference_peer_report_mode_advances_distinct_control_during_late_cancel
         .context("report peer has no active association")?;
     assert_eq!(window, 4);
     proxy.armed.store(true, Ordering::Release);
-    let mut calls = tokio::task::JoinSet::new();
+    let mut calls = JoinSet::new();
     let result = async {
         let first_value = NGValue::Boolean(true);
         let first_progress = Arc::new(CoProgress::default());
@@ -2523,7 +2569,7 @@ async fn reference_peer_report_mode_advances_distinct_control_during_late_cancel
         );
         timeout(Duration::from_millis(1_500), async {
             while proxy.health_reads_after_request.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2540,12 +2586,12 @@ async fn reference_peer_report_mode_advances_distinct_control_during_late_cancel
         assert_eq!(second_progress.released.load(Ordering::Acquire), 1);
         timeout(Duration::from_secs(5), async {
             while first_progress.released.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2556,9 +2602,10 @@ async fn reference_peer_report_mode_advances_distinct_control_during_late_cancel
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit libIEC61850 URCB peer built with a 1- or 2-call MMS window"]
-async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot() -> Result<()> {
+async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot() -> AnyhowResult<()>
+{
     let expected = window_matrix_size()?;
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("window matrix report peer must be loopback"));
     }
@@ -2576,7 +2623,7 @@ async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot(
         Some(expected)
     );
     proxy.armed.store(true, Ordering::Release);
-    let mut calls = tokio::task::JoinSet::new();
+    let mut calls = JoinSet::new();
     let result = async {
         let value = NGValue::Boolean(true);
         let progress = Arc::new(CoProgress::default());
@@ -2592,12 +2639,12 @@ async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot(
         calls.spawn(async move { owner.write_point(device, normal, &value, authority).await });
         timeout(Duration::from_secs(2), proxy.seen.notified()).await?;
         if expected == 1 {
-            tokio::time::sleep(Duration::from_millis(1_400)).await;
+            time::sleep(Duration::from_millis(1_400)).await;
             assert_eq!(proxy.health_reads_after_request.load(Ordering::Acquire), 0);
         } else {
             timeout(Duration::from_millis(1_800), async {
                 while proxy.health_reads_after_request.load(Ordering::Acquire) == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -2613,14 +2660,14 @@ async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot(
         ));
         timeout(Duration::from_secs(5), async {
             while progress.released.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await?;
         if expected == 1 {
             timeout(Duration::from_secs(2), async {
                 while proxy.health_reads_after_request.load(Ordering::Acquire) == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -2628,7 +2675,7 @@ async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot(
         }
         assert_eq!(proxy.delayed.load(Ordering::Acquire), 1);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2639,8 +2686,9 @@ async fn reference_peer_window_matrix_rcb_health_respects_the_last_control_slot(
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external operate-many peer with URCB and delayed Select response"]
-async fn reference_peer_report_mode_reserves_the_next_control_phase_during_select() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_reserves_the_next_control_phase_during_select(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("delayed Select report peer must be loopback"));
     }
@@ -2670,7 +2718,7 @@ async fn reference_peer_report_mode_reserves_the_next_control_phase_during_selec
     let normal = Arc::clone(&fixture.points[1]);
     let (_, task, handle) = ready(fixture.context).await?;
     proxy.armed.store(true, Ordering::Release);
-    let mut calls = tokio::task::JoinSet::new();
+    let mut calls = JoinSet::new();
     let result = async {
         let value = NGValue::Boolean(true);
         let progress = Arc::new(CoProgress::default());
@@ -2685,7 +2733,7 @@ async fn reference_peer_report_mode_reserves_the_next_control_phase_during_selec
         let owner = Arc::clone(&handle);
         calls.spawn(async move { owner.write_point(device, normal, &value, authority).await });
         timeout(Duration::from_secs(2), proxy.seen.notified()).await?;
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        time::sleep(Duration::from_millis(1_200)).await;
         assert_eq!(proxy.delayed.load(Ordering::Acquire), 1);
         assert_eq!(proxy.health_reads_after_request.load(Ordering::Acquire), 0);
         assert_eq!(progress.released.load(Ordering::Acquire), 0);
@@ -2714,13 +2762,13 @@ async fn reference_peer_report_mode_reserves_the_next_control_phase_during_selec
         assert_eq!(progress.released.load(Ordering::Acquire), 1);
         timeout(Duration::from_secs(2), async {
             while proxy.health_reads_after_request.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .context("RCB health Read did not resume after the control completed")?;
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2731,8 +2779,8 @@ async fn reference_peer_report_mode_reserves_the_next_control_phase_during_selec
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external operate-many peer with URCB and two delayed Cancel responses"]
-async fn reference_peer_report_mode_keeps_two_late_cancel_owners_distinct() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_keeps_two_late_cancel_owners_distinct() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("multi-Cancel report peer must be loopback"));
     }
@@ -2754,8 +2802,8 @@ async fn reference_peer_report_mode_keeps_two_late_cancel_owners_distinct() -> R
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many peer with URCB"]
-async fn reference_peer_report_mode_closes_after_cancel_evidence_window() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_closes_after_cancel_evidence_window() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_OPERATE_MANY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("expired report Cancel peer must be loopback"));
     }
@@ -2790,7 +2838,7 @@ async fn reference_peer_report_mode_closes_after_cancel_evidence_window() -> Res
             Err(DriverError::Timeout(_)) | Ok(ControlOutcome::SentWithoutConfirmation { .. })
         ));
         timeout(Duration::from_secs(2), proxy.seen.notified()).await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        time::sleep(Duration::from_secs(3)).await;
         assert_eq!(proxy.delayed.load(Ordering::Acquire), 1);
         assert_eq!(progress.released.load(Ordering::Acquire), 0);
         assert_eq!(progress.cancelled.load(Ordering::Acquire), 0);
@@ -2806,7 +2854,7 @@ async fn reference_peer_report_mode_closes_after_cancel_evidence_window() -> Res
             ]
         );
         assert!(handle.live.load().is_none());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2816,8 +2864,8 @@ async fn reference_peer_report_mode_closes_after_cancel_evidence_window() -> Res
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 operate-many peer rejecting Cancel during Operate with URCB"]
-async fn reference_peer_report_mode_negative_cancel_keeps_occupancy() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CANCEL_REJECT_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_mode_negative_cancel_keeps_occupancy() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CANCEL_REJECT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("negative report Cancel peer must be loopback"));
     }
@@ -2863,10 +2911,10 @@ async fn reference_peer_report_mode_negative_cancel_keeps_occupancy() -> Result<
                 ControlSendPhase::Cancel,
             ]
         );
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        time::sleep(Duration::from_secs(3)).await;
         assert_eq!(progress.released.load(Ordering::Acquire), 0);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2875,8 +2923,9 @@ async fn reference_peer_report_mode_negative_cancel_keeps_occupancy() -> Result<
 
 #[tokio::test]
 #[ignore = "requires fixed-commit negative-Cancel URCB peer and a protocol-order fault proxy"]
-async fn reference_peer_report_mode_reversed_cancel_diagnostic_keeps_occupancy() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CANCEL_REORDER_REPORT_ADDR")?.parse()?;
+async fn reference_peer_report_mode_reversed_cancel_diagnostic_keeps_occupancy() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_CANCEL_REORDER_REPORT_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("reordered report Cancel peer must be loopback"));
     }
@@ -2908,7 +2957,7 @@ async fn reference_peer_report_mode_reversed_cancel_diagnostic_keeps_occupancy()
         assert_eq!(proxy.delayed.load(Ordering::Acquire), 1);
         timeout(Duration::from_secs(2), async {
             while handle.live.load().is_some() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -2922,7 +2971,7 @@ async fn reference_peer_report_mode_reversed_cancel_diagnostic_keeps_occupancy()
                 .len(),
             1
         );
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -2943,7 +2992,7 @@ fn control_health_limits() -> Limits {
     }
 }
 
-fn operate_many_report_context(port: u16, limits: Limits) -> Result<ControlReportFixture> {
+fn operate_many_report_context(port: u16, limits: Limits) -> AnyhowResult<ControlReportFixture> {
     let mut fixture = control_report_context(port, limits)?;
     for (index, model) in [(1, 2u8), (3, 4u8)] {
         let mut point = control_point(
@@ -2954,7 +3003,7 @@ fn operate_many_report_context(port: u16, limits: Limits) -> Result<ControlRepor
         Arc::get_mut(&mut point)
             .context("unique operate-many report point")?
             .config
-            .sbo_class = Some(crate::config::SboClass::OperateMany);
+            .sbo_class = Some(SboClass::OperateMany);
         let point: Arc<dyn RuntimePoint> = point;
         fixture.points[index] = Arc::clone(&point);
         fixture
@@ -2966,7 +3015,7 @@ fn operate_many_report_context(port: u16, limits: Limits) -> Result<ControlRepor
     Ok(fixture)
 }
 
-fn control_report_context(port: u16, limits: Limits) -> Result<ControlReportFixture> {
+fn control_report_context(port: u16, limits: Limits) -> AnyhowResult<ControlReportFixture> {
     let (mut context, _, ingress) = fixture(port, Vec::new())?;
     let device: Arc<dyn RuntimeDevice> = Arc::new(Device {
         id: 2,
@@ -3010,7 +3059,7 @@ fn control_report_context(port: u16, limits: Limits) -> Result<ControlReportFixt
             )
             .map(|point| point as Arc<dyn RuntimePoint>)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     let mut configured = vec![observation];
     configured.extend(controls.iter().cloned());
     context.points_by_device = HashMap::from([(2, configured)]);
@@ -3079,9 +3128,8 @@ fn control_report_context(port: u16, limits: Limits) -> Result<ControlReportFixt
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 control server with URCB"]
 async fn reference_peer_selection_rejection_preserves_diagnosis_and_the_live_report_association(
-) -> Result<()> {
-    let address: SocketAddr =
-        std::env::var("NG_IEC61850_CONTROL_SELECT_REJECTED_PEER_ADDR")?.parse()?;
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_SELECT_REJECTED_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("selection rejection peer must be loopback"));
     }
@@ -3186,13 +3234,13 @@ async fn reference_peer_selection_rejection_preserves_diagnosis_and_the_live_rep
                     .skip(baseline_patches)
                     .any(|patch| patch.point_id == 3 && patch.value == Some(NGValue::Boolean(true)))
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
                 ingress.changed.notified().await;
             }
         })
         .await??;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -3201,8 +3249,8 @@ async fn reference_peer_selection_rejection_preserves_diagnosis_and_the_live_rep
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 control server with URCB"]
-async fn reference_peer_product_co_interleaves_with_its_live_rcb() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
+async fn reference_peer_product_co_interleaves_with_its_live_rcb() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("control report peer must be loopback"));
     }
@@ -3248,13 +3296,13 @@ async fn reference_peer_product_co_interleaves_with_its_live_rcb() -> Result<()>
                     .iter()
                     .any(|patch| patch.point_id == 3 && patch.value == Some(NGValue::Boolean(true)))
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
                 ingress.changed.notified().await;
             }
         })
         .await??;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -3263,8 +3311,9 @@ async fn reference_peer_product_co_interleaves_with_its_live_rcb() -> Result<()>
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external control peer with delayed termination"]
-async fn reference_peer_product_co_health_continues_during_durable_acceptance() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
+async fn reference_peer_product_co_health_continues_during_durable_acceptance() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("delayed control report peer must be loopback"));
     }
@@ -3299,7 +3348,7 @@ async fn reference_peer_product_co_health_continues_during_durable_acceptance() 
             [true]
         );
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -3308,8 +3357,9 @@ async fn reference_peer_product_co_health_continues_during_durable_acceptance() 
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external control peer with delayed termination"]
-async fn reference_peer_product_co_keeps_rcb_health_during_delayed_termination() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
+async fn reference_peer_product_co_keeps_rcb_health_during_delayed_termination() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("delayed control report peer must be loopback"));
     }
@@ -3343,7 +3393,7 @@ async fn reference_peer_product_co_keeps_rcb_health_during_delayed_termination()
             [true]
         );
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -3352,8 +3402,9 @@ async fn reference_peer_product_co_keeps_rcb_health_during_delayed_termination()
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external control peer with delayed termination"]
-async fn reference_peer_product_co_retains_late_termination_after_caller_deadline() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
+async fn reference_peer_product_co_retains_late_termination_after_caller_deadline(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("delayed control report peer must be loopback"));
     }
@@ -3392,15 +3443,15 @@ async fn reference_peer_product_co_retains_late_termination_after_caller_deadlin
                     .map_err(|_| anyhow!("termination poisoned"))?
                     .clone();
                 if terminations == [true] {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await??;
         assert_eq!(progress.accepted.load(Ordering::Acquire), 1);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -3410,8 +3461,8 @@ async fn reference_peer_product_co_retains_late_termination_after_caller_deadlin
 #[tokio::test]
 #[ignore = "requires fixed-commit external control peer with delayed negative termination"]
 async fn reference_peer_product_co_retains_negative_late_termination_after_caller_deadline(
-) -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_CONTROL_DELAYED_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("delayed control report peer must be loopback"));
     }
@@ -3455,16 +3506,16 @@ async fn reference_peer_product_co_retains_negative_late_termination_after_calle
                     .map_err(|_| anyhow!("termination poisoned"))?
                     .clone();
                 if terminations == [false] {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await??;
         assert_eq!(progress.selected.load(Ordering::Acquire), 1);
         assert_eq!(progress.accepted.load(Ordering::Acquire), 1);
         assert!(handle.live.load().is_some());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -3477,7 +3528,7 @@ fn parameter_context(
     point: &Arc<dyn RuntimePoint>,
     value: &NGValue,
     progress: Arc<ParameterProgress>,
-) -> Result<ControlContext> {
+) -> AnyhowResult<ControlContext> {
     let authority_id = PhysicalAuthorityId::try_from(Uuid::from_u128(1))?;
     let binding = handle.resolve_control_binding(
         authority_id,
@@ -3520,7 +3571,7 @@ fn co_context(
     value: &NGValue,
     progress: Arc<CoProgress>,
     timeout: Duration,
-) -> Result<ControlContext> {
+) -> AnyhowResult<ControlContext> {
     let authority_id = PhysicalAuthorityId::try_from(Uuid::from_u128(1))?;
     let binding = handle.resolve_control_binding(
         authority_id,
@@ -3557,7 +3608,7 @@ fn co_context(
 }
 
 #[tokio::test]
-async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> Result<()> {
+async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> AnyhowResult<()> {
     let (mut context, _, ingress) = fixture(102, vec![parameter_read_point()?])?;
     let device = Arc::clone(context.devices.first().context("IEC parameter device")?);
     let writable = parameter_write_point()?;
@@ -3571,20 +3622,20 @@ async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> Result
         .map_err(|_| anyhow!("IEC parameter channel"))?;
     let catalog = Arc::new(MmsCatalog::new(&context, &channel)?);
     let handle = MmsHandle::new(channel, catalog, ingress, context.pending_ingress.clone());
-    handle.live.store(Some(Arc::new(crate::handle::Live {
+    handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        query_bytes: Arc::new(tokio::sync::Semaphore::new(65536)),
+        query_count: Arc::new(Semaphore::new(1)),
+        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
-        control_bytes: Arc::new(tokio::sync::Semaphore::new(0)),
-        control_count: Arc::new(tokio::sync::Semaphore::new(1)),
+        control_bytes: Arc::new(Semaphore::new(0)),
+        control_count: Arc::new(Semaphore::new(1)),
         cancel: CancellationToken::new(),
-        quota: Arc::new(tokio::sync::Semaphore::new(1)),
-        result_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
+        quota: Arc::new(Semaphore::new(1)),
+        result_bytes: Arc::new(Semaphore::new(1024)),
     })));
     let value = NGValue::Int32(1);
     let progress = Arc::new(ParameterProgress::default());
@@ -3600,7 +3651,8 @@ async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> Result
 }
 
 #[tokio::test]
-async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_drained() -> Result<()> {
+async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_drained(
+) -> AnyhowResult<()> {
     let (mut context, _, ingress) = fixture(102, vec![parameter_read_point()?])?;
     let device = Arc::clone(context.devices.first().context("bounded control device")?);
     let writable = parameter_write_point()?;
@@ -3620,21 +3672,21 @@ async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_draine
         context.pending_ingress.clone(),
     ));
     let (control_tx, mut controls) = mpsc::channel(1);
-    let count = Arc::new(tokio::sync::Semaphore::new(1));
-    handle.live.store(Some(Arc::new(crate::handle::Live {
+    let count = Arc::new(Semaphore::new(1));
+    handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
         tx: mpsc::channel(1).0,
         control_tx,
         query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        query_bytes: Arc::new(tokio::sync::Semaphore::new(65536)),
+        query_count: Arc::new(Semaphore::new(1)),
+        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
-        control_bytes: Arc::new(tokio::sync::Semaphore::new(4096)),
+        control_bytes: Arc::new(Semaphore::new(4096)),
         control_count: Arc::clone(&count),
         cancel: CancellationToken::new(),
-        quota: Arc::new(tokio::sync::Semaphore::new(1)),
-        result_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
+        quota: Arc::new(Semaphore::new(1)),
+        result_bytes: Arc::new(Semaphore::new(1024)),
     })));
     let value = NGValue::Int32(1);
     let first_progress = Arc::new(ParameterProgress::default());
@@ -3692,7 +3744,7 @@ async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_draine
 fn fixture(
     port: u16,
     points: Vec<Arc<Point>>,
-) -> Result<(SouthwardInitContext, Vec<CollectItem>, Arc<Ingress>)> {
+) -> AnyhowResult<(SouthwardInitContext, Vec<CollectItem>, Arc<Ingress>)> {
     let channel = Arc::new(MmsChannel {
         id: 1,
         name: "peer".into(),
@@ -3723,40 +3775,42 @@ fn fixture(
     let items = vec![(Arc::clone(&device), Arc::from(points.clone()))];
     let ingress = Arc::new(Ingress::default());
     Ok((
-        SouthwardInitContext {
-            allocation_budget: {
-                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_sdk::admission::ByteBudget::try_new(
+        {
+            let allocation_budget = {
+                let root = ByteBudget::control_bytes().expect("test root layout");
+                ByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
-            },
-            pending_ingress: {
-                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
-                    .expect("test root layout");
-                ng_gateway_sdk::admission::ByteBudget::try_new(
-                    root.checked_add(64 * 1024 * 1024)
-                        .expect("test quota total"),
+            };
+            SouthwardInitContext {
+                installation_root: InstallationRoot::new(
+                    &env::current_dir().expect("test launch directory"),
+                    &allocation_budget,
                 )
-                .expect("test budget admission")
-            },
-            prepared: None,
-            revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
-            ethernet_captures:
-                ng_gateway_sdk::southward::transport::ethernet::EthernetCaptureRegistry::new(
-                    16,
-                    64 * 1024 * 1024,
-                )
-                .expect("valid test Ethernet interface registry"),
-            devices: vec![device],
-            points_by_device: HashMap::from([(2, points)]),
-            runtime_channel: channel,
-            ingress: Arc::clone(&ingress) as Arc<dyn SampleIngress>,
-            channel_id: 1,
-            transport_meter: Arc::new(NoopSouthwardTransportMeter),
-            observer_factory: Arc::new(NoopObserverFactory),
+                .expect("admitted test installation root"),
+                allocation_budget,
+                pending_ingress: {
+                    let root = ByteBudget::control_bytes().expect("test root layout");
+                    ByteBudget::try_new(
+                        root.checked_add(64 * 1024 * 1024)
+                            .expect("test quota total"),
+                    )
+                    .expect("test budget admission")
+                },
+                prepared: None,
+                revocations: Arc::new(revocation::Unavailable),
+                ethernet_captures: EthernetCaptureRegistry::new(16, 64 * 1024 * 1024)
+                    .expect("valid test Ethernet interface registry"),
+                devices: vec![device],
+                points_by_device: HashMap::from([(2, points)]),
+                runtime_channel: channel,
+                ingress: Arc::clone(&ingress) as Arc<dyn SampleIngress>,
+                channel_id: 1,
+                transport_meter: Arc::new(NoopSouthwardTransportMeter),
+                observer_factory: Arc::new(NoopObserverFactory),
+            }
         },
         items,
         ingress,
@@ -3765,7 +3819,7 @@ fn fixture(
 
 #[tokio::test]
 async fn logical_devices_are_independent_collector_groups_and_unready_profile_is_serial(
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let (ctx, items, ingress) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&ctx.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -3785,9 +3839,9 @@ async fn logical_devices_are_independent_collector_groups_and_unready_profile_is
 }
 
 #[test]
-fn unsupported_protocol_modes_and_control_side_effect_reads_are_rejected() -> Result<()> {
+fn unsupported_protocol_modes_and_control_side_effect_reads_are_rejected() -> AnyhowResult<()> {
     let mut dns = configuration(102)?;
-    dns.transport = crate::config::Transport::Tcp {
+    dns.transport = Transport::Tcp {
         host: "ied.example.test".into(),
         port: 102,
     };
@@ -3849,7 +3903,7 @@ fn unsupported_protocol_modes_and_control_side_effect_reads_are_rejected() -> Re
 }
 
 #[test]
-fn point_purpose_is_explicit_and_write_targets_have_separate_iec_semantics() -> Result<()> {
+fn point_purpose_is_explicit_and_write_targets_have_separate_iec_semantics() -> AnyhowResult<()> {
     let legacy_shape = serde_json::json!({
         "objectReference":"SampleIEDDevice1/LLN0.Mod",
         "functionalConstraint":"ST",
@@ -3913,7 +3967,7 @@ fn point_purpose_is_explicit_and_write_targets_have_separate_iec_semantics() -> 
     };
     control.validate()?;
     let mut retained = control.clone();
-    retained.sbo_class = Some(crate::config::SboClass::OperateMany);
+    retained.sbo_class = Some(SboClass::OperateMany);
     retained.validate()?;
     let mut invalid = control.clone();
     invalid.expected_control_model = 4;
@@ -3924,7 +3978,7 @@ fn point_purpose_is_explicit_and_write_targets_have_separate_iec_semantics() -> 
     invalid.object_reference = control.object_reference.clone();
     invalid.origin_identifier_hex = "xyz".into();
     assert!(invalid.validate().is_err());
-    let runtime = |config: PointConfig, access_mode| -> Result<PointModel> {
+    let runtime = |config: PointConfig, access_mode| -> AnyhowResult<PointModel> {
         Ok(PointModel {
             id: 3,
             device_id: 2,
@@ -3969,17 +4023,17 @@ fn point_purpose_is_explicit_and_write_targets_have_separate_iec_semantics() -> 
 }
 
 #[test]
-fn operator_schema_separates_read_parameter_and_control_engineering() -> Result<()> {
+fn operator_schema_separates_read_parameter_and_control_engineering() -> AnyhowResult<()> {
     let schemas = metadata::build_metadata();
     let purpose = schemas
         .point
         .iter()
         .find_map(|node| match node {
-            ng_gateway_sdk::ui_schema::Node::Field(field) if field.path == "kind" => Some(field),
+            Node::Field(field) if field.path == "kind" => Some(field),
             _ => None,
         })
         .context("IEC point purpose field")?;
-    let ng_gateway_sdk::ui_schema::UiDataType::Enum { items } = &purpose.data_type else {
+    let UiDataType::Enum { items } = &purpose.data_type else {
         return Err(anyhow!("IEC point purpose must be a finite choice"));
     };
     assert_eq!(
@@ -3999,9 +4053,7 @@ fn operator_schema_separates_read_parameter_and_control_engineering() -> Result<
         .point
         .iter()
         .find_map(|node| match node {
-            ng_gateway_sdk::ui_schema::Node::Union(union) if union.discriminator == "kind" => {
-                Some(union)
-            }
+            Node::Union(union) if union.discriminator == "kind" => Some(union),
             _ => None,
         })
         .context("IEC point purpose conditional fields")?;
@@ -4012,7 +4064,7 @@ fn operator_schema_separates_read_parameter_and_control_engineering() -> Result<
         .context("parameter Write schema branch")?;
     assert!(matches!(
         parameter.children.as_slice(),
-        [ng_gateway_sdk::ui_schema::Node::Field(field)] if field.path == "configuration.functionalConstraint"
+        [Node::Field(field)] if field.path == "configuration.functionalConstraint"
     ));
     let control = union
         .mapping
@@ -4023,7 +4075,7 @@ fn operator_schema_separates_read_parameter_and_control_engineering() -> Result<
         .children
         .iter()
         .filter_map(|node| match node {
-            ng_gateway_sdk::ui_schema::Node::Field(field) => Some(field.path.as_str()),
+            Node::Field(field) => Some(field.path.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -4034,7 +4086,7 @@ fn operator_schema_separates_read_parameter_and_control_engineering() -> Result<
 }
 
 #[test]
-fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
+fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> AnyhowResult<()> {
     let limits = Limits::default();
     let mut charged = 0;
     let signed = Shape::compile(
@@ -4092,14 +4144,10 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     )
     .map_err(|cause| config_error(cause.to_string()))?;
     assert!(ScalarCodec { shape: &bits }
-        .encode_write(&NGValue::Binary(
-            ng_gateway_models::value::binary::BinaryValue::from(&[3, 0x80, 0x00])
-        ))
+        .encode_write(&NGValue::Binary(BinaryValue::from(&[3, 0x80, 0x00])))
         .is_ok());
     assert!(ScalarCodec { shape: &bits }
-        .encode_write(&NGValue::Binary(
-            ng_gateway_models::value::binary::BinaryValue::from(&[3, 0x80, 0x07])
-        ))
+        .encode_write(&NGValue::Binary(BinaryValue::from(&[3, 0x80, 0x07])))
         .is_err());
 
     let time = Shape::compile(
@@ -4109,14 +4157,14 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     )
     .map_err(|cause| config_error(cause.to_string()))?;
     assert!(ScalarCodec { shape: &time }
-        .encode_write(&NGValue::Binary(
-            ng_gateway_models::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5b, 0xff])
-        ))
+        .encode_write(&NGValue::Binary(BinaryValue::from(&[
+            0x05, 0x26, 0x5b, 0xff
+        ])))
         .is_ok());
     assert!(ScalarCodec { shape: &time }
-        .encode_write(&NGValue::Binary(
-            ng_gateway_models::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5c, 0x00])
-        ))
+        .encode_write(&NGValue::Binary(BinaryValue::from(&[
+            0x05, 0x26, 0x5c, 0x00
+        ])))
         .is_err());
 
     let utc = Shape::compile(&TypeSpecification::UtcTime, (&limits).into(), &mut charged)
@@ -4124,9 +4172,7 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     assert!(ScalarCodec { shape: &utc }
         .encode_write(&NGValue::Timestamp(1_700_000_000_000))
         .is_err());
-    let raw_time = NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(&[
-        0, 0, 0, 1, 0, 0, 0, 0x20,
-    ]));
+    let raw_time = NGValue::Binary(BinaryValue::from(&[0, 0, 0, 1, 0, 0, 0, 0x20]));
     assert_eq!(
         ScalarCodec { shape: &utc }.encode_write(&raw_time)?,
         Data::UtcTime([0, 0, 0, 1, 0, 0, 0, 0x20])
@@ -4150,7 +4196,7 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     Ok(())
 }
 #[test]
-fn remote_type_paths_and_cumulative_catalog_budget_are_enforced() -> Result<()> {
+fn remote_type_paths_and_cumulative_catalog_budget_are_enforced() -> AnyhowResult<()> {
     let spec = TypeSpecification::Structure {
         packed: false,
         components: vec![TypeComponent {
@@ -4166,18 +4212,16 @@ fn remote_type_paths_and_cumulative_catalog_budget_are_enforced() -> Result<()> 
         .map_err(|cause| config_error(cause.to_string()))?;
     let path = [PathStep::Component("samples".into()), PathStep::Index(1)];
     assert!(matches!(
-        shape
-            .path(path.iter().map(ng_proto_iec61850::mms::model::Step::from))?
-            .1,
+        shape.path(path.iter().map(Step::from))?.1,
         Shape::Signed(128)
     ));
     assert!(matches!(
         shape.path([Step::Index(0)].into_iter()),
-        Err(ng_proto_iec61850::error::ProtocolError::InvalidSchema { .. })
+        Err(ProtocolError::InvalidSchema { .. })
     ));
     assert!(matches!(
         shape.path([Step::Component("samples"), Step::Index(2)].into_iter()),
-        Err(ng_proto_iec61850::error::ProtocolError::InvalidSchema { .. })
+        Err(ProtocolError::InvalidSchema { .. })
     ));
     let good = Data::Structure(vec![Data::Array(vec![
         Data::Integer(i128::MIN),
@@ -4186,7 +4230,7 @@ fn remote_type_paths_and_cumulative_catalog_budget_are_enforced() -> Result<()> 
     shape.validate(&good)?;
     assert!(matches!(
         shape.validate(&Data::Structure(vec![Data::Array(vec![Data::Integer(1)])])),
-        Err(ng_proto_iec61850::error::ProtocolError::InvalidSchema { .. })
+        Err(ProtocolError::InvalidSchema { .. })
     ));
     let limits = Limits {
         max_schema_bytes: 1,
@@ -4200,14 +4244,15 @@ fn remote_type_paths_and_cumulative_catalog_budget_are_enforced() -> Result<()> 
     Ok(())
 }
 #[test]
-fn quality_wire_bits_timestamp_fraction_and_absent_source_fields_are_independent() -> Result<()> {
+fn quality_wire_bits_timestamp_fraction_and_absent_source_fields_are_independent(
+) -> AnyhowResult<()> {
     let shape = Shape::Structure(vec![
         (Some(Arc::from("q")), Shape::Bits(-13)),
         (Some(Arc::from("t")), Shape::Utc),
     ]);
     // Public reference API Quality_toMmsValue emits 84 03 03 40 00 for INVALID.
     let mut decode = DecodeBudget::new(Default::default())?;
-    let invalid = data::decode(&[0x84, 3, 3, 0x40, 0], data::Limits::default(), &mut decode)?;
+    let invalid = data::decode(&[0x84, 3, 3, 0x40, 0], DataLimits::default(), &mut decode)?;
     let root = Data::Structure(vec![invalid, Data::UtcTime([0, 0, 0, 1, 0x80, 0, 0, 0xe7])]);
     shape.validate(&root)?;
     let explicit = point(3, DataType::Binary, true)?;
@@ -4254,7 +4299,7 @@ fn quality_wire_bits_timestamp_fraction_and_absent_source_fields_are_independent
 }
 
 #[test]
-fn report_time_of_entry_uses_the_mms_1984_epoch_and_rejects_invalid_day_time() -> Result<()> {
+fn report_time_of_entry_uses_the_mms_1984_epoch_and_rejects_invalid_day_time() -> AnyhowResult<()> {
     assert_eq!(
         mapping::report_time_of_entry([0, 0, 0, 0, 0, 0])?.timestamp_millis(),
         441_763_200_000
@@ -4274,7 +4319,7 @@ fn report_time_of_entry_uses_the_mms_1984_epoch_and_rejects_invalid_day_time() -
     Ok(())
 }
 #[test]
-fn int128_mapping_does_not_round_through_float_or_accept_a_narrow_type() -> Result<()> {
+fn int128_mapping_does_not_round_through_float_or_accept_a_narrow_type() -> AnyhowResult<()> {
     let mut point =
         Arc::try_unwrap(point(3, DataType::Int128, false)?).map_err(|_| anyhow!("point shared"))?;
     point.config.value_path.clear();
@@ -4302,7 +4347,8 @@ fn int128_mapping_does_not_round_through_float_or_accept_a_narrow_type() -> Resu
     Ok(())
 }
 #[tokio::test]
-async fn full_admission_quota_returns_failure_without_bypassing_host_admission() -> Result<()> {
+async fn full_admission_quota_returns_failure_without_bypassing_host_admission() -> AnyhowResult<()>
+{
     let (ctx, items, ingress) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&ctx.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -4314,21 +4360,21 @@ async fn full_admission_quota_returns_failure_without_bypassing_host_admission()
         Arc::clone(&ingress) as Arc<dyn SampleIngress>,
         ctx.pending_ingress.clone(),
     );
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    handle.live.store(Some(Arc::new(crate::handle::Live {
+    let (tx, mut rx) = mpsc::channel(1);
+    handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
         tx,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        query_bytes: Arc::new(tokio::sync::Semaphore::new(65536)),
+        query_count: Arc::new(Semaphore::new(1)),
+        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
-        control_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
-        control_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        cancel: tokio_util::sync::CancellationToken::new(),
-        quota: Arc::new(tokio::sync::Semaphore::new(0)),
-        result_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
+        control_bytes: Arc::new(Semaphore::new(1024)),
+        control_count: Arc::new(Semaphore::new(1)),
+        cancel: CancellationToken::new(),
+        quota: Arc::new(Semaphore::new(0)),
+        result_bytes: Arc::new(Semaphore::new(1024)),
     })));
     assert!(matches!(
         handle
@@ -4346,9 +4392,9 @@ async fn full_admission_quota_returns_failure_without_bypassing_host_admission()
 }
 async fn ready(
     ctx: SouthwardInitContext,
-) -> Result<(
+) -> AnyhowResult<(
     Arc<SupervisorLoop<MmsConnector>>,
-    ng_gateway_sdk::supervision::r#loop::SupervisorHandle,
+    SupervisorHandle,
     Arc<MmsHandle>,
 )> {
     let ingress = Arc::clone(&ctx.ingress);
@@ -4381,20 +4427,20 @@ async fn ready(
     let handle = supervisor.load_handle().context("Ready handle")?;
     Ok((supervisor, task, handle))
 }
-fn peer() -> Result<SocketAddr> {
-    let address = std::env::var("NG_IEC61850_PEER_ADDR")?.parse::<SocketAddr>()?;
+fn peer() -> AnyhowResult<SocketAddr> {
+    let address = env::var("NG_IEC61850_PEER_ADDR")?.parse::<SocketAddr>()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("test peer must be loopback"));
     }
     Ok(address)
 }
 
-fn large_read_request(name: &str) -> mms::Request<'_> {
-    mms::Request::Read {
+fn large_read_request(name: &str) -> Request<'_> {
+    Request::Read {
         specification_with_result: false,
-        access: mms::VariableAccess::Explicit(
+        access: VariableAccess::Explicit(
             (0..250)
-                .map(|_| mms::ObjectName::Domain {
+                .map(|_| ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed(name),
                 })
@@ -4406,7 +4452,7 @@ fn large_read_request(name: &str) -> mms::Request<'_> {
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_negotiated_window_holds_two_real_requests() -> Result<()> {
+async fn reference_peer_negotiated_window_holds_two_real_requests() -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -4418,8 +4464,8 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> Result<()
         let (mut client_reader, mut client_writer) = client.into_split();
         let (mut server_reader, mut server_writer) = server.into_split();
         let upstream = async {
-            tokio::io::copy(&mut client_reader, &mut server_writer).await?;
-            Ok::<(), anyhow::Error>(())
+            io::copy(&mut client_reader, &mut server_writer).await?;
+            Ok::<(), AnyhowError>(())
         };
         let downstream = async {
             loop {
@@ -4429,7 +4475,7 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> Result<()
                         timeout(Duration::from_secs(2), read_tpkt(&mut server_reader)).await??;
                     client_writer.write_all(&second).await?;
                     client_writer.write_all(&first).await?;
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
                 client_writer.write_all(&first).await?;
             }
@@ -4454,14 +4500,14 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> Result<()
         .await?;
     assert_eq!(link.calling_window()?, 2);
     reverse_next_pair.store(true, Ordering::SeqCst);
-    let attributes = mms::Request::GetVariableAccessAttributes(mms::ObjectName::Domain {
+    let attributes = Request::GetVariableAccessAttributes(ObjectName::Domain {
         domain: Cow::Borrowed("SampleIEDDevice1"),
         item: Cow::Borrowed("LLN0$ST$Mod"),
     });
-    let read = mms::Request::Read {
+    let read = Request::Read {
         specification_with_result: false,
-        access: mms::VariableAccess::Explicit(
-            vec![mms::ObjectName::Domain {
+        access: VariableAccess::Explicit(
+            vec![ObjectName::Domain {
                 domain: Cow::Borrowed("SampleIEDDevice1"),
                 item: Cow::Borrowed("LLN0$ST$Mod"),
             }]
@@ -4481,16 +4527,16 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> Result<()
             ReceiveOutcome::Matched {
                 ticket,
                 pdu:
-                    mms::Pdu::Response {
-                        service: mms::Response::GetVariableAccessAttributes { .. },
+                    Pdu::Response {
+                        service: Response::GetVariableAccessAttributes { .. },
                         ..
                     },
             } if ticket == attributes_ticket && ticket == expected => {}
             ReceiveOutcome::Matched {
                 ticket,
                 pdu:
-                    mms::Pdu::Response {
-                        service: mms::Response::Read { .. },
+                    Pdu::Response {
+                        service: Response::Read { .. },
                         ..
                     },
             } if ticket == read_ticket && ticket == expected => {}
@@ -4505,7 +4551,7 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() -> Result<()> {
+async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -4521,9 +4567,7 @@ async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() ->
         let (mut client_reader, mut client_writer) = client.into_split();
         let (mut server_reader, mut server_writer) = server.into_split();
         let downstream =
-            tokio::spawn(
-                async move { tokio::io::copy(&mut server_reader, &mut client_writer).await },
-            );
+            tokio::spawn(async move { io::copy(&mut server_reader, &mut client_writer).await });
         loop {
             let frame = read_tpkt(&mut client_reader).await?;
             server_writer.write_all(&frame).await?;
@@ -4550,7 +4594,7 @@ async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() ->
         drop(server_writer);
         downstream.abort();
         let _ = downstream.await;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     });
     let mut config = configuration(port)?;
     config.limits.max_read_variables = 256;
@@ -4595,7 +4639,7 @@ async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() ->
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_reader_observes_close_while_writer_is_backpressured() -> Result<()> {
+async fn reference_peer_reader_observes_close_while_writer_is_backpressured() -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -4614,7 +4658,7 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
         let (mut server_reader, mut server_writer) = server.into_split();
         let downstream = tokio::spawn(async move {
             tokio::select! {
-                result = tokio::io::copy(&mut server_reader, &mut client_writer) => {
+                result = io::copy(&mut server_reader, &mut client_writer) => {
                     result?;
                 }
                 _ = proxy_close.notified() => {}
@@ -4633,7 +4677,7 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
         }
         drop(server_writer);
         downstream.await??;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     });
     let mut config = configuration(port)?;
     config.limits.max_read_variables = 256;
@@ -4694,7 +4738,8 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() -> Result<()> {
+async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() -> AnyhowResult<()>
+{
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -4706,9 +4751,9 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
         let (mut client_reader, mut client_writer) = client.into_split();
         let (mut server_reader, mut server_writer) = server.into_split();
         let upstream = tokio::spawn(async move {
-            match tokio::io::copy(&mut client_reader, &mut server_writer).await {
-                Ok(_) => Ok::<(), std::io::Error>(()),
-                Err(cause) if cause.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            match io::copy(&mut client_reader, &mut server_writer).await {
+                Ok(_) => Ok::<(), IoError>(()),
+                Err(cause) if cause.kind() == StdErrorKind::ConnectionReset => Ok(()),
                 Err(cause) => Err(cause),
             }
         });
@@ -4718,11 +4763,10 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
                 Ok(frame) => frame,
                 Err(cause)
                     if reversed
-                        && cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        && cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                 {
@@ -4741,20 +4785,19 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
             }
         }
         upstream.await??;
-        Ok::<bool, anyhow::Error>(reversed)
+        Ok::<bool, AnyhowError>(reversed)
     });
     let (ctx, items, _) = fixture(port, vec![point(3, DataType::Binary, false)?])?;
     let (_, task, handle) = ready(ctx).await?;
     let first_context = collection_context(&items)?;
-    let second_context = ng_gateway_sdk::collection::CollectionContext::new(
-        ng_gateway_sdk::collection::CollectionIdentity {
+    let second_context = CollectionContext::new(
+        CollectionIdentity {
             generation: GENERATION,
             attempt: 2,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::from_items(&items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -4785,7 +4828,8 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt() -> Result<()> {
+async fn reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt() -> AnyhowResult<()>
+{
     let mut second =
         Arc::try_unwrap(point(4, DataType::Binary, false)?).map_err(|_| anyhow!("point shared"))?;
     second.config.object_reference = "SampleIEDDevice1/LLN0.Beh".into();
@@ -4830,7 +4874,8 @@ async fn reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt() 
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket() -> Result<()> {
+async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket(
+) -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -4846,9 +4891,9 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
         let (mut client_reader, mut client_writer) = client.into_split();
         let (mut server_reader, mut server_writer) = server.into_split();
         let upstream = tokio::spawn(async move {
-            match tokio::io::copy(&mut client_reader, &mut server_writer).await {
-                Ok(_) => Ok::<(), std::io::Error>(()),
-                Err(cause) if cause.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            match io::copy(&mut client_reader, &mut server_writer).await {
+                Ok(_) => Ok::<(), IoError>(()),
+                Err(cause) if cause.kind() == StdErrorKind::ConnectionReset => Ok(()),
                 Err(cause) => Err(cause),
             }
         });
@@ -4858,11 +4903,10 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
                 Ok(frame) => frame,
                 Err(cause)
                     if paired
-                        && cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        && cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                 {
@@ -4883,20 +4927,19 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
             }
         }
         upstream.await??;
-        Ok::<bool, anyhow::Error>(paired)
+        Ok::<bool, AnyhowError>(paired)
     });
     let (ctx, items, _) = fixture(port, vec![point(3, DataType::Binary, false)?])?;
     let (_, task, handle) = ready(ctx).await?;
     let first_cancel = CancellationToken::new();
-    let first_context = ng_gateway_sdk::collection::CollectionContext::new(
-        ng_gateway_sdk::collection::CollectionIdentity {
+    let first_context = CollectionContext::new(
+        CollectionIdentity {
             generation: GENERATION,
             attempt: 1,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::from_items(&items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -4905,15 +4948,14 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
         Instant::now() + Duration::from_secs(3),
         first_cancel.clone(),
     )?;
-    let second_context = ng_gateway_sdk::collection::CollectionContext::new(
-        ng_gateway_sdk::collection::CollectionIdentity {
+    let second_context = CollectionContext::new(
+        CollectionIdentity {
             generation: GENERATION,
             attempt: 2,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::from_items(&items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -4953,7 +4995,8 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
-async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it() -> Result<()> {
+async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it() -> AnyhowResult<()>
+{
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -4977,11 +5020,10 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
                 let frame = match read_tpkt(&mut client_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -4994,16 +5036,16 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
                 }
                 server_writer.write_all(&frame).await?;
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         });
         loop {
             let frame = match read_tpkt(&mut server_reader).await {
                 Ok(frame) => frame,
                 Err(cause)
-                    if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    if cause.downcast_ref::<IoError>().is_some_and(|error| {
                         matches!(
                             error.kind(),
-                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                            StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                         )
                     }) =>
                 {
@@ -5018,7 +5060,7 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
             client_writer.write_all(&frame).await?;
         }
         upstream.await??;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     });
     let (mut ctx, items, _) = fixture(port, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&ctx.runtime_channel)
@@ -5047,15 +5089,14 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
     let first =
         tokio::spawn(async move { first_handle.collect_data(&first_items, first_context).await });
     timeout(Duration::from_secs(2), held.notified()).await?;
-    let short = ng_gateway_sdk::collection::CollectionContext::new(
-        ng_gateway_sdk::collection::CollectionIdentity {
+    let short = CollectionContext::new(
+        CollectionIdentity {
             generation: GENERATION,
             attempt: 2,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::from_items(&items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -5081,7 +5122,7 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
     Ok(())
 }
 
-async fn poll_independent_edition(port: u16) -> Result<()> {
+async fn poll_independent_edition(port: u16) -> AnyhowResult<()> {
     let (ctx, items, ingress) = fixture(port, vec![point(3, DataType::Binary, true)?])?;
     let (supervisor, task, handle) = ready(ctx).await?;
     let result = handle
@@ -5113,7 +5154,7 @@ async fn poll_independent_edition(port: u16) -> Result<()> {
 }
 
 #[test]
-fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> Result<()> {
+fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> AnyhowResult<()> {
     let mut point = Arc::try_unwrap(point(3, DataType::Boolean, false)?)
         .map_err(|_| anyhow!("point shared"))?;
     point.config.value_path = vec![PathStep::Component("stVal".into())];
@@ -5146,7 +5187,7 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
             .collect(),
         points: vec![point],
     };
-    let catalog = |report_source: ReportSource| -> Result<MmsCatalog> {
+    let catalog = |report_source: ReportSource| -> AnyhowResult<MmsCatalog> {
         let mut config = base.config.clone();
         config.report_sources = vec![report_source];
         config.validate(CollectionType::Report)?;
@@ -5205,46 +5246,38 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
     )?;
     let mut staged = StagedFields::new(&projection)?;
     let raw = captured_report_vector("information_report_urcb_ed2")?;
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut change = report::decode(frame.into_report(), 3, report::Limits::default())?;
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
+    let mut change = report::decode(frame.into_report(), 3, ReportLimits::default())?;
     change.members.truncate(1);
-    change.members[0].value = data::AccessResult::Success(Data::Boolean(false));
+    change.members[0].value = AccessResult::Success(Data::Boolean(false));
     projection.stage(
         &[change],
-        &[report::order::Decision {
+        &[Decision {
             member_index: 0,
-            disposition: report::order::Disposition::Use,
+            disposition: Disposition::Use,
         }],
         Utc::now(),
         &mut staged,
         &fcda,
     )?;
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut gi = report::decode(frame.into_report(), 3, report::Limits::default())?;
-    gi.members[0].value = data::AccessResult::Success(Data::Boolean(true));
-    gi.members[2].value = data::AccessResult::Success(Data::UtcTime([0, 0, 0, 1, 0, 0, 0, 0x80]));
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
+    let mut gi = report::decode(frame.into_report(), 3, ReportLimits::default())?;
+    gi.members[0].value = AccessResult::Success(Data::Boolean(true));
+    gi.members[2].value = AccessResult::Success(Data::UtcTime([0, 0, 0, 1, 0, 0, 0, 0x80]));
     projection.stage(
         &[gi],
         &[
-            report::order::Decision {
+            Decision {
                 member_index: 0,
-                disposition: report::order::Disposition::Older,
+                disposition: Disposition::Older,
             },
-            report::order::Decision {
+            Decision {
                 member_index: 1,
-                disposition: report::order::Disposition::Use,
+                disposition: Disposition::Use,
             },
-            report::order::Decision {
+            Decision {
                 member_index: 2,
-                disposition: report::order::Disposition::Use,
+                disposition: Disposition::Use,
             },
         ],
         Utc::now(),
@@ -5272,18 +5305,14 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
     assert_eq!(sample.origin.source_epoch, Some(5));
     assert!(sample.protocol_time.is_some());
     let mut scratch = StagedFields::new(&projection)?;
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut quality_report = report::decode(frame.into_report(), 3, report::Limits::default())?;
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
+    let mut quality_report = report::decode(frame.into_report(), 3, ReportLimits::default())?;
     quality_report.members.retain(|member| member.index == 1);
     projection.stage(
         &[quality_report],
-        &[report::order::Decision {
+        &[Decision {
             member_index: 1,
-            disposition: report::order::Disposition::Use,
+            disposition: Disposition::Use,
         }],
         Utc::now(),
         &mut scratch,
@@ -5302,20 +5331,16 @@ fn report_projection_compiles_fcd_and_split_fcda_fields_without_inference() -> R
         .take_patches(&mut scratch, &fcda, GENERATION, 5)?
         .data()
         .is_empty());
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut time_report = report::decode(frame.into_report(), 3, report::Limits::default())?;
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
+    let mut time_report = report::decode(frame.into_report(), 3, ReportLimits::default())?;
     time_report.members.retain(|member| member.index == 2);
     time_report.members[0].value =
-        data::AccessResult::Success(Data::UtcTime([0, 0, 0, 2, 0, 0, 0, 0x80]));
+        AccessResult::Success(Data::UtcTime([0, 0, 0, 2, 0, 0, 0, 0x80]));
     projection.stage(
         &[time_report],
-        &[report::order::Decision {
+        &[Decision {
             member_index: 2,
-            disposition: report::order::Disposition::Use,
+            disposition: Disposition::Use,
         }],
         Utc::now(),
         &mut scratch,
@@ -5359,7 +5384,7 @@ fn report_context(
     port: u16,
     kind: ReportKind,
     reservation: ReservationPolicy,
-) -> Result<(SouthwardInitContext, Arc<Ingress>)> {
+) -> AnyhowResult<(SouthwardInitContext, Arc<Ingress>)> {
     let (mut ctx, _, ingress) = fixture(port, vec![point(3, DataType::Binary, false)?])?;
     let previous = Arc::clone(&ctx.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -5419,7 +5444,7 @@ fn report_handle(
     port: u16,
     kind: ReportKind,
     reservation: ReservationPolicy,
-) -> Result<(MmsHandle, Arc<Ingress>)> {
+) -> AnyhowResult<(MmsHandle, Arc<Ingress>)> {
     let (ctx, ingress) = report_context(port, kind, reservation)?;
     let channel = Arc::clone(&ctx.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -5439,7 +5464,7 @@ fn segmented_report_handle(
     kind: ReportKind,
     reservation: ReservationPolicy,
     segment_timeout_ms: u64,
-) -> Result<(MmsHandle, Arc<Ingress>)> {
+) -> AnyhowResult<(MmsHandle, Arc<Ingress>)> {
     let (mut context, _, ingress) = fixture(port, vec![point(3, DataType::Binary, false)?])?;
     let previous = Arc::clone(&context.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -5519,7 +5544,7 @@ fn segmented_report_handle(
 fn two_source_report_context(
     port: u16,
     buffered_policy: ReservationPolicy,
-) -> Result<(SouthwardInitContext, Arc<Ingress>)> {
+) -> AnyhowResult<(SouthwardInitContext, Arc<Ingress>)> {
     let mut second = Arc::try_unwrap(point(4, DataType::Binary, false)?)
         .map_err(|_| anyhow!("second report point is shared"))?;
     second.config.object_reference = "SampleIEDDevice1/MMXU1.Mod".into();
@@ -5592,7 +5617,7 @@ fn two_source_report_context(
 fn two_source_report_handle(
     port: u16,
     buffered_policy: ReservationPolicy,
-) -> Result<(MmsHandle, Arc<Ingress>)> {
+) -> AnyhowResult<(MmsHandle, Arc<Ingress>)> {
     let (ctx, ingress) = two_source_report_context(port, buffered_policy)?;
     let channel = Arc::clone(&ctx.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -5609,7 +5634,7 @@ fn two_source_report_handle(
     ))
 }
 
-async fn report_link(port: u16, handle: &MmsHandle) -> Result<(Link, Instant)> {
+async fn report_link(port: u16, handle: &MmsHandle) -> AnyhowResult<(Link, Instant)> {
     let stream = TcpStream::connect(("127.0.0.1", port)).await?;
     let mut link = Link::new(
         MeteredStream::new(stream, Arc::new(NoopSouthwardTransportMeter)),
@@ -5633,7 +5658,7 @@ async fn report_source_preflight(
     port: u16,
     kind: ReportKind,
     reservation: ReservationPolicy,
-) -> Result<DriverResult<()>> {
+) -> AnyhowResult<DriverResult<()>> {
     let (handle, _) = report_handle(port, kind, reservation)?;
     let (mut link, deadline) = report_link(port, &handle).await?;
     let cancel = CancellationToken::new();
@@ -5642,7 +5667,7 @@ async fn report_source_preflight(
         .map(|_| ()))
 }
 
-fn captured_report_vector(name: &str) -> Result<Vec<u8>> {
+fn captured_report_vector(name: &str) -> AnyhowResult<Vec<u8>> {
     let capture = include_str!(
         "../../../../ng-gateway-protocols/iec61850/tests/fixtures/mms_peer_r1_vectors.txt"
     );
@@ -5659,42 +5684,38 @@ fn captured_report_vector(name: &str) -> Result<Vec<u8>> {
         .0
         .iter()
         .map(|pair| {
-            let text = std::str::from_utf8(pair)?;
+            let text = std_str::from_utf8(pair)?;
             Ok(u8::from_str_radix(text, 16)?)
         })
         .collect()
 }
 
 #[test]
-fn report_before_enable_write_bytes_is_rejected_then_retained_when_sent() -> Result<()> {
+fn report_before_enable_write_bytes_is_rejected_then_retained_when_sent() -> AnyhowResult<()> {
     let (handle, _) = report_handle(102, ReportKind::Unbuffered, ReservationPolicy::UrUnreserved)?;
     let attributes = captured_report_vector("urcb_attributes_ed2_response")?;
     let specification = match mms::decode(
         &attributes,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
+        MmsLimits::default(),
+        &mut association::budget()?,
     )? {
-        mms::Pdu::Response {
-            service: mms::Response::GetVariableAccessAttributes { specification, .. },
+        Pdu::Response {
+            service: Response::GetVariableAccessAttributes { specification, .. },
             ..
         } => specification,
         other => return Err(anyhow!("unexpected URCB type vector: {other:?}")),
     };
-    let layout = report::rcb::Layout::from_type(report::rcb::Kind::Unbuffered, &specification)?;
+    let layout = Layout::from_type(Kind::Unbuffered, &specification)?;
     let read = captured_report_vector("urcb_read_ed2_response")?;
-    let pdu = mms::decode(
-        &read,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mms::Pdu::Response {
-        service: mms::Response::Read { results, .. },
+    let pdu = mms::decode(&read, MmsLimits::default(), &mut association::budget()?)?;
+    let Pdu::Response {
+        service: Response::Read { results, .. },
         ..
     } = &pdu
     else {
         return Err(anyhow!("unexpected URCB read vector"));
     };
-    let [data::AccessResult::Success(value)] = results.as_slice() else {
+    let [AccessResult::Success(value)] = results.as_slice() else {
         return Err(anyhow!("URCB read has no value"));
     };
     let state = layout.read(value)?;
@@ -5711,73 +5732,58 @@ fn report_before_enable_write_bytes_is_rejected_then_retained_when_sent() -> Res
         &handle.channel.config.limits,
         handle.pending_ingress.clone(),
     )?;
-    let mut setup = report_owner::ReportActivation {
+    let mut setup = ReportActivation {
         source_index: 0,
         source_epoch: 1,
         layout,
-        activation: report::activation::Activation::new(
+        activation: Activation::new(
             Arc::clone(&handle.catalog.reports[0].binding),
             &state,
-            report::activation::Policy::UrUnreserved,
+            Policy::UrUnreserved,
         )?,
         projection,
     };
     assert_eq!(
         setup.activation.next_action()?,
-        Some(report::activation::Action::WriteResv(true))
+        Some(Action::WriteResv(true))
     );
     setup.activation.write_result(true)?;
-    assert_eq!(
-        setup.activation.next_action()?,
-        Some(report::activation::Action::ReadRcb)
-    );
+    assert_eq!(setup.activation.next_action()?, Some(Action::ReadRcb));
     let mut reserved = state;
     reserved.reservation = Some(true);
     setup.activation.readback(&reserved)?;
     assert_eq!(
         setup.activation.next_action()?,
-        Some(report::activation::Action::WriteRptEna(true))
+        Some(Action::WriteRptEna(true))
     );
     let raw = captured_report_vector("information_report_urcb_ed2")?;
-    let mut early = report_owner::EarlyReports::default();
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
+    let mut early = EarlyReports::default();
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
     assert!(report_owner::route_report(
         frame,
         Utc::now(),
         None,
-        std::slice::from_ref(&setup),
+        slice::from_ref(&setup),
         &handle.catalog,
         &handle.channel.config.limits,
         &mut early,
     )
     .is_err());
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
     report_owner::route_report(
         frame,
         Utc::now(),
         Some(0),
-        std::slice::from_ref(&setup),
+        slice::from_ref(&setup),
         &handle.catalog,
         &handle.channel.config.limits,
         &mut early,
     )?;
     assert_eq!(early.frames.len(), 1);
     assert_eq!(early.frames[0].raw.as_ref(), raw.as_slice());
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut wrong_type = report::decode(frame.into_report(), 3, report::Limits::default())?;
-    wrong_type.members[0].value = data::AccessResult::Success(Data::Integer(1));
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
+    let mut wrong_type = report::decode(frame.into_report(), 3, ReportLimits::default())?;
+    wrong_type.members[0].value = AccessResult::Success(Data::Integer(1));
     assert!(matches!(
         setup.projection.validate_payload(&wrong_type),
         Err(DriverError::CodecError(_))
@@ -5787,12 +5793,13 @@ fn report_before_enable_write_bytes_is_rejected_then_retained_when_sent() -> Res
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external Ed1/Ed2/Ed2.1 reporting peers"]
-async fn reference_peer_report_source_preflight_checks_actual_edition_capabilities() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_PREFLIGHT_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_source_preflight_checks_actual_edition_capabilities(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_PREFLIGHT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report preflight peer must use loopback"));
     }
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let valid = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
@@ -5818,8 +5825,8 @@ async fn reference_peer_report_source_preflight_checks_actual_edition_capabiliti
 
 #[tokio::test]
 #[ignore = "requires fresh fixed-commit external Ed1/Ed2/Ed2.1 reporting peers"]
-async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
@@ -5842,7 +5849,7 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
             ReservationPolicy::UrUnreserved,
         ),
     ] {
-        let address: SocketAddr = std::env::var(key)?.parse()?;
+        let address: SocketAddr = env::var(key)?.parse()?;
         if !address.ip().is_loopback() {
             return Err(anyhow!("RCB activation peer must use loopback"));
         }
@@ -5863,10 +5870,10 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
         .await?;
         assert_eq!(
             verified.reports[0].activation.phase(),
-            report::activation::Phase::EnabledWithoutBaseline
+            ActivationPhase::EnabledWithoutBaseline
         );
         assert!(early.frames.len() <= handle.channel.config.limits.max_interleaved_events);
-        let mut gi = gi_owner::GiOwner {
+        let mut gi = GiOwner {
             link: &mut link,
             writer: &mut writer,
             setups: &verified.reports,
@@ -5879,7 +5886,7 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
             cancel: &cancel,
         };
         let evidence = gi.request(0).await?;
-        assert_eq!(evidence.gate.state(), report::baseline::State::ReadyForHost);
+        assert_eq!(evidence.gate.state(), State::ReadyForHost);
         assert!(!evidence.candidate.is_empty());
         assert!(evidence.history.len() >= evidence.candidate.len());
         let candidate = evidence.history[evidence.candidate.start].clone();
@@ -5890,7 +5897,7 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
             GENERATION,
         )?;
         assert_eq!(active.source_index, 0);
-        let context = report_stream::Context {
+        let context = ReportStreamContext {
             setups: &verified.reports,
             catalog: &handle.catalog,
             ingress: handle.ingress.as_ref(),
@@ -5910,10 +5917,10 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
         drop(captured);
         let frame = UnconfirmedFrame::decode(
             &candidate,
-            mms::Limits::default(),
-            &mut crate::association::budget()?,
+            MmsLimits::default(),
+            &mut association::budget()?,
         )?;
-        let mut change = report::decode(frame.into_report(), 3, report::Limits::default())?;
+        let mut change = report::decode(frame.into_report(), 3, ReportLimits::default())?;
         let modulus = handle.catalog.reports[0].binding.sequence_modulus();
         let sequence = active
             .order
@@ -5922,11 +5929,12 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
         change.sequence_number = Some(u128::from((u32::from(sequence) + 1) % modulus));
         let reason_bits = [0x40];
         for member in &mut change.members {
-            member.reason = Some(report::Reason::try_from(BitStringValue::from(
-                BitString::new(2, &reason_bits)?,
-            ))?);
+            member.reason = Some(Reason::try_from(BitStringValue::from(BitString::new(
+                2,
+                &reason_bits,
+            )?))?);
         }
-        report_stream::ActiveSource::apply_complete(
+        ActiveSource::apply_complete(
             &mut active.order,
             &mut active.scratch,
             active.source_index,
@@ -5946,16 +5954,16 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
         drop(patches);
         let frame = UnconfirmedFrame::decode(
             &candidate,
-            mms::Limits::default(),
-            &mut crate::association::budget()?,
+            MmsLimits::default(),
+            &mut association::budget()?,
         )?;
-        let mut unsolicited = report::decode(frame.into_report(), 3, report::Limits::default())?;
+        let mut unsolicited = report::decode(frame.into_report(), 3, ReportLimits::default())?;
         let sequence = active
             .order
             .last_sequence(0)
             .context("live member sequence")?;
         unsolicited.sequence_number = Some(u128::from((u32::from(sequence) + 1) % modulus));
-        assert!(report_stream::ActiveSource::apply_complete(
+        assert!(ActiveSource::apply_complete(
             &mut active.order,
             &mut active.scratch,
             active.source_index,
@@ -5981,14 +5989,15 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Resul
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit external peer emitting live quality changes"]
-async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_cancel() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_cancel(
+) -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported report stream peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_STREAM_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_STREAM_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report stream peer must use loopback"));
     }
@@ -6012,7 +6021,7 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
         )
         .await?;
         let evidence = {
-            let mut gi = gi_owner::GiOwner {
+            let mut gi = GiOwner {
                 link: &mut link,
                 writer: &mut writer,
                 setups: &verified.reports,
@@ -6034,7 +6043,7 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
         )?;
         let mut sources = [active];
         let stream_cancel = CancellationToken::new();
-        let context = report_stream::Context {
+        let context = ReportStreamContext {
             setups: &verified.reports,
             catalog: &handle.catalog,
             ingress: handle.ingress.as_ref(),
@@ -6044,7 +6053,7 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
         };
         let mut controls = closed_control_queue();
         let parameter_shapes = BTreeMap::new();
-        let policy = report_stream::Policy {
+        let policy = ReportStreamPolicy {
             channel: &handle.channel,
             parameters: &parameter_shapes,
             controls: &verified.controls,
@@ -6056,7 +6065,7 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
             &mut sources,
             &context,
             &policy,
-            report_stream::Incoming {
+            Incoming {
                 controls: &mut controls,
                 queries: &mut queries,
             },
@@ -6071,7 +6080,7 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
                     .len()
                     >= 2
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
                 ingress.changed.notified().await;
             }
@@ -6101,8 +6110,9 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external Ed1/Ed2/Ed2.1 peers generating real segmented reports"]
-async fn reference_peer_segmented_gi_admits_only_after_the_final_network_fragment() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_SEGMENT_PEER_ADDR")?.parse()?;
+async fn reference_peer_segmented_gi_admits_only_after_the_final_network_fragment(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_SEGMENT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("segmented report peer must use loopback"));
     }
@@ -6127,7 +6137,7 @@ async fn reference_peer_segmented_gi_admits_only_after_the_final_network_fragmen
     )
     .await?;
     let evidence = {
-        let mut owner = gi_owner::GiOwner {
+        let mut owner = GiOwner {
             link: &mut link,
             writer: &mut writer,
             setups: &verified.reports,
@@ -6157,12 +6167,8 @@ async fn reference_peer_segmented_gi_admits_only_after_the_final_network_fragmen
     for (index, raw) in frames.iter().enumerate() {
         assert!(raw.len() <= handle.channel.config.limits.max_pdu_bytes);
         let frame =
-            UnconfirmedFrame::decode(raw, link.codec_limits(), &mut crate::association::budget()?)?;
-        let report = report::decode(
-            frame.into_report(),
-            included.len(),
-            report::Limits::default(),
-        )?;
+            UnconfirmedFrame::decode(raw, link.codec_limits(), &mut association::budget()?)?;
+        let report = report::decode(frame.into_report(), included.len(), ReportLimits::default())?;
         assert!(report.options.segmentation);
         assert_eq!(report.sub_sequence_number, Some(u16::try_from(index)?));
         assert_eq!(report.more_segments_follow, Some(index + 1 < frames.len()));
@@ -6212,13 +6218,13 @@ async fn reference_peer_segmented_gi_admits_only_after_the_final_network_fragmen
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit external peer generating buffered segmented GI reports"]
-async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragments() -> Result<()>
-{
-    let address: SocketAddr = std::env::var("NG_IEC61850_SEGMENT_BRCB_PEER_ADDR")?.parse()?;
+async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragments(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_SEGMENT_BRCB_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("segmented BRCB peer must use loopback"));
     }
-    let policy = match std::env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
+    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported segmented BRCB peer edition")),
@@ -6244,7 +6250,7 @@ async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragme
     )
     .await?;
     let evidence = {
-        let mut owner = gi_owner::GiOwner {
+        let mut owner = GiOwner {
             link: &mut link,
             writer: &mut writer,
             setups: &verified.reports,
@@ -6272,12 +6278,8 @@ async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragme
     let frames = &evidence.history[evidence.candidate.clone()];
     for (index, raw) in frames.iter().enumerate() {
         let frame =
-            UnconfirmedFrame::decode(raw, link.codec_limits(), &mut crate::association::budget()?)?;
-        let report = report::decode(
-            frame.into_report(),
-            included.len(),
-            report::Limits::default(),
-        )?;
+            UnconfirmedFrame::decode(raw, link.codec_limits(), &mut association::budget()?)?;
+        let report = report::decode(frame.into_report(), included.len(), ReportLimits::default())?;
         assert_eq!(report.id, "LLN0$RP$segBRCB");
         assert!(report.options.segmentation);
         assert!(report.options.entry_id && report.options.buffer_overflow);
@@ -6329,12 +6331,12 @@ async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragme
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit Ed2/Ed2.1 BRCB peer with two live associations"]
 async fn reference_peer_positive_timed_reservation_does_not_let_a_second_client_take_the_brcb(
-) -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_BUSY_BRCB_PEER_ADDR")?.parse()?;
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_BUSY_BRCB_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("busy BRCB peer must use loopback"));
     }
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     if !matches!(edition.as_str(), "ed2" | "ed21") {
         return Err(anyhow!("timed-reservation peer requires Ed2 or Ed2.1"));
     }
@@ -6346,9 +6348,9 @@ async fn reference_peer_positive_timed_reservation_does_not_let_a_second_client_
         Limits::default().report_segment_timeout_ms,
     )?;
     let (mut first, first_deadline) = report_link(address.port(), &first_handle).await?;
-    let reserve = mms::Request::Write {
-        access: mms::VariableAccess::Explicit(
-            vec![mms::ObjectName::Domain {
+    let reserve = Request::Write {
+        access: VariableAccess::Explicit(
+            vec![ObjectName::Domain {
                 domain: Cow::Borrowed("SampleIEDDevice1"),
                 item: Cow::Borrowed("LLN0$BR$segBRCB$ResvTms"),
             }]
@@ -6365,19 +6367,19 @@ async fn reference_peer_positive_timed_reservation_does_not_let_a_second_client_
         first_deadline,
         &cancel,
         &first_handle.channel.config.limits,
-        |_| Err(crate::association::error("report before BRCB reservation")),
+        |_| Err(association::error("report before BRCB reservation")),
     )
     .await?;
     assert!(matches!(
         mms::decode(
             &first_response,
             first.codec_limits(),
-            &mut crate::association::budget()?
+            &mut association::budget()?
         )?,
-        mms::Pdu::Response {
-            service: mms::Response::Write { results },
+        CodecPdu::Response {
+            service: CodecResponse::Write { results },
             ..
-        } if results == [mms::WriteResult::Success]
+        } if results == [WriteResult::Success]
     ));
     let (second_handle, ingress) = segmented_report_handle(
         address.port(),
@@ -6394,19 +6396,19 @@ async fn reference_peer_positive_timed_reservation_does_not_let_a_second_client_
         second_deadline,
         &cancel,
         &second_handle.channel.config.limits,
-        |_| Err(crate::association::error("report before BRCB use")),
+        |_| Err(association::error("report before BRCB use")),
     )
     .await?;
     assert!(matches!(
         mms::decode(
             &second_response,
             second.codec_limits(),
-            &mut crate::association::budget()?
+            &mut association::budget()?
         )?,
-        mms::Pdu::Response {
-            service: mms::Response::Write { results },
+        CodecPdu::Response {
+            service: CodecResponse::Write { results },
             ..
-        } if results == [mms::WriteResult::Failure(data::AccessError::TemporarilyUnavailable)]
+        } if results == [WriteResult::Failure(AccessError::TemporarilyUnavailable)]
     ));
     assert!(ingress
         .accepted
@@ -6420,14 +6422,15 @@ async fn reference_peer_positive_timed_reservation_does_not_let_a_second_client_
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer generating real segmented GI reports"]
-async fn reference_peer_missing_first_network_gi_segment_never_admits_current() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_SEGMENT_LOSS_PEER_ADDR")?.parse()?;
+async fn reference_peer_missing_first_network_gi_segment_never_admits_current() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_SEGMENT_LOSS_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("segmented-loss peer must use loopback"));
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_port = listener.local_addr()?.port();
-    let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let proxy = tokio::spawn(async move {
         let (client, _) = listener.accept().await?;
         let server = TcpStream::connect(address).await?;
@@ -6442,11 +6445,10 @@ async fn reference_peer_missing_first_network_gi_segment_never_admits_current() 
                 let frame = match read_tpkt(&mut client_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -6460,7 +6462,7 @@ async fn reference_peer_missing_first_network_gi_segment_never_admits_current() 
                 }
                 server_writer.write_all(&frame).await?;
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         });
         let mut reports = 0usize;
         let mut dropped = 0usize;
@@ -6484,7 +6486,7 @@ async fn reference_peer_missing_first_network_gi_segment_never_admits_current() 
             if let Err(cause) = client_writer.write_all(&frame).await {
                 if matches!(
                     cause.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                 ) {
                     break;
                 }
@@ -6493,7 +6495,7 @@ async fn reference_peer_missing_first_network_gi_segment_never_admits_current() 
         }
         upstream.abort();
         let _ = upstream.await;
-        Ok::<(usize, usize, usize), anyhow::Error>((
+        Ok::<(usize, usize, usize), AnyhowError>((
             requests.load(Ordering::Acquire),
             reports,
             dropped,
@@ -6521,7 +6523,7 @@ async fn reference_peer_missing_first_network_gi_segment_never_admits_current() 
     )
     .await?;
     let result = {
-        let mut owner = gi_owner::GiOwner {
+        let mut owner = GiOwner {
             link: &mut link,
             writer: &mut writer,
             setups: &verified.reports,
@@ -6568,13 +6570,13 @@ async fn buffered_gi_segment_loss(
     address: SocketAddr,
     policy: ReservationPolicy,
     omitted: OmittedBrcbSegment,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     if !address.ip().is_loopback() {
         return Err(anyhow!("buffered segment-loss peer must use loopback"));
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_port = listener.local_addr()?.port();
-    let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let proxy = tokio::spawn(async move {
         let (client, _) = listener.accept().await?;
         let server = TcpStream::connect(address).await?;
@@ -6589,11 +6591,10 @@ async fn buffered_gi_segment_loss(
                 let frame = match read_tpkt(&mut client_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -6607,7 +6608,7 @@ async fn buffered_gi_segment_loss(
                 }
                 server_writer.write_all(&frame).await?;
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         });
         let mut reassembly = Reassembler::new(TransportLimits::default())?;
         let mut segments = 0usize;
@@ -6644,7 +6645,7 @@ async fn buffered_gi_segment_loss(
             if let Err(cause) = client_writer.write_all(&frame).await {
                 if matches!(
                     cause.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                 ) {
                     break;
                 }
@@ -6653,7 +6654,7 @@ async fn buffered_gi_segment_loss(
         }
         upstream.abort();
         let _ = upstream.await;
-        Ok::<(usize, usize, usize, usize), anyhow::Error>((
+        Ok::<(usize, usize, usize, usize), AnyhowError>((
             gi_requests.load(Ordering::Acquire),
             segments,
             dropped,
@@ -6677,7 +6678,7 @@ async fn buffered_gi_segment_loss(
     )
     .await?;
     let result = {
-        let mut owner = gi_owner::GiOwner {
+        let mut owner = GiOwner {
             link: &mut link,
             writer: &mut writer,
             setups: &verified.reports,
@@ -6726,9 +6727,9 @@ async fn buffered_gi_segment_loss(
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit BRCB peer for a real missing middle segment"]
-async fn reference_peer_missing_middle_brcb_gi_segment_never_admits_current() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_BRCB_MIDDLE_LOSS_ADDR")?.parse()?;
-    let policy = match std::env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
+async fn reference_peer_missing_middle_brcb_gi_segment_never_admits_current() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_BRCB_MIDDLE_LOSS_ADDR")?.parse()?;
+    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported buffered loss peer edition")),
@@ -6738,9 +6739,10 @@ async fn reference_peer_missing_middle_brcb_gi_segment_never_admits_current() ->
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit BRCB peer for a real missing final segment"]
-async fn reference_peer_missing_final_brcb_gi_segment_expires_without_current() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_BRCB_FINAL_LOSS_ADDR")?.parse()?;
-    let policy = match std::env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
+async fn reference_peer_missing_final_brcb_gi_segment_expires_without_current() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_BRCB_FINAL_LOSS_ADDR")?.parse()?;
+    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported buffered loss peer edition")),
@@ -6750,26 +6752,26 @@ async fn reference_peer_missing_final_brcb_gi_segment_expires_without_current() 
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit BRCB peer with a deliberately bounded report buffer"]
-async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_BRCB_OVERFLOW_PEER_ADDR")?.parse()?;
+async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_BRCB_OVERFLOW_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("overflow peer must use loopback"));
     }
-    let pid: u32 = std::env::var("NG_IEC61850_BRCB_OVERFLOW_PEER_PID")?.parse()?;
-    if pid == 0 || pid == std::process::id() {
+    let pid: u32 = env::var("NG_IEC61850_BRCB_OVERFLOW_PEER_PID")?.parse()?;
+    if pid == 0 || pid == process::id() {
         return Err(anyhow!("overflow peer process identity is invalid"));
     }
-    let policy = match std::env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
+    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported overflow peer edition")),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_port = listener.local_addr()?.port();
-    let (pause_sender, mut pause_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (paused_sender, paused_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (resume_sender, mut resume_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (pause_sender, mut pause_receiver) = oneshot::channel::<()>();
+    let (paused_sender, paused_receiver) = oneshot::channel::<()>();
+    let (resume_sender, mut resume_receiver) = oneshot::channel::<()>();
+    let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let overflow_seen = Arc::new(AtomicBool::new(false));
     let overflow_changed = Arc::new(Notify::new());
     let proxy_seen = Arc::clone(&overflow_seen);
@@ -6781,9 +6783,7 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
         let (mut client_reader, mut client_writer) = client.into_split();
         let (mut server_reader, mut server_writer) = server.into_split();
         let upstream =
-            tokio::spawn(
-                async move { tokio::io::copy(&mut client_reader, &mut server_writer).await },
-            );
+            tokio::spawn(async move { io::copy(&mut client_reader, &mut server_writer).await });
         let mut reassembly = Reassembler::new(TransportLimits::default())?;
         let mut paused = false;
         let mut paused_sender = Some(paused_sender);
@@ -6820,7 +6820,7 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
             if let Err(cause) = client_writer.write_all(&packet).await {
                 if matches!(
                     cause.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                 ) {
                     break;
                 }
@@ -6829,7 +6829,7 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
         }
         upstream.abort();
         let _ = upstream.await;
-        Ok::<(usize, usize), anyhow::Error>((report_frames, overflow_frames))
+        Ok::<(usize, usize), AnyhowError>((report_frames, overflow_frames))
     });
 
     let (handle, ingress) = segmented_report_handle(
@@ -6842,7 +6842,7 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
     let cancel = CancellationToken::new();
     let mut verified = session::verify(&mut link, &handle, deadline, &cancel).await?;
     let mut writer = link.activate()?;
-    let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+    let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
     let (_query_sender, mut queries) = mpsc::channel(1);
@@ -6852,7 +6852,7 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
         &mut verified,
         &handle,
         &mut controls,
-        session::ReportOwnerEpoch {
+        ReportOwnerEpoch {
             queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
@@ -6871,14 +6871,14 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
             .send(())
             .map_err(|_| anyhow!("overflow proxy stopped before pause"))?;
         timeout(Duration::from_secs(2), paused_receiver).await??;
-        let signalled = std::process::Command::new("kill")
+        let signalled = Command::new("kill")
             .arg("-USR1")
             .arg(pid.to_string())
             .status()?;
         if !signalled.success() {
             return Err(anyhow!("failed to trigger the isolated overflow peer"));
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        time::sleep(Duration::from_secs(5)).await;
         resume_sender
             .send(())
             .map_err(|_| anyhow!("overflow proxy stopped before resume"))?;
@@ -6891,7 +6891,7 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> R
             }
         })
         .await?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     };
     let outcome = timeout(Duration::from_secs(20), async {
         tokio::join!(&mut running, control)
@@ -6927,7 +6927,7 @@ async fn segmented_change_waits_for_final_network_fragment(
     kind: ReportKind,
     policy: ReservationPolicy,
     expected_report_id: &'static str,
-) -> Result<()> {
+) -> AnyhowResult<()> {
     if !address.ip().is_loopback() {
         return Err(anyhow!("segmented stream peer must use loopback"));
     }
@@ -6935,9 +6935,9 @@ async fn segmented_change_waits_for_final_network_fragment(
     let proxy_port = listener.local_addr()?.port();
     let baseline_ready = Arc::new(AtomicBool::new(false));
     let proxy_ready = Arc::clone(&baseline_ready);
-    let (held_sender, held_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (release_sender, mut release_receiver) = tokio::sync::oneshot::channel::<()>();
-    let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (held_sender, held_receiver) = oneshot::channel::<()>();
+    let (release_sender, mut release_receiver) = oneshot::channel::<()>();
+    let (shutdown_sender, mut shutdown_receiver) = oneshot::channel::<()>();
     let buffered = matches!(kind, ReportKind::Buffered);
     let proxy = tokio::spawn(async move {
         let (client, _) = listener.accept().await?;
@@ -6945,9 +6945,7 @@ async fn segmented_change_waits_for_final_network_fragment(
         let (mut client_reader, mut client_writer) = client.into_split();
         let (mut server_reader, mut server_writer) = server.into_split();
         let upstream =
-            tokio::spawn(
-                async move { tokio::io::copy(&mut client_reader, &mut server_writer).await },
-            );
+            tokio::spawn(async move { io::copy(&mut client_reader, &mut server_writer).await });
         let mut reassembly = Reassembler::new(TransportLimits::default())?;
         let mut sequence = None;
         let mut fragments = 0usize;
@@ -7019,7 +7017,7 @@ async fn segmented_change_waits_for_final_network_fragment(
         }
         upstream.abort();
         let _ = upstream.await;
-        Ok::<usize, anyhow::Error>(fragments)
+        Ok::<usize, AnyhowError>(fragments)
     });
 
     let (handle, ingress) = segmented_report_handle(
@@ -7032,7 +7030,7 @@ async fn segmented_change_waits_for_final_network_fragment(
     let cancel = CancellationToken::new();
     let mut verified = session::verify(&mut link, &handle, deadline, &cancel).await?;
     let mut writer = link.activate()?;
-    let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+    let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
     let (_query_sender, mut queries) = mpsc::channel(1);
@@ -7042,7 +7040,7 @@ async fn segmented_change_waits_for_final_network_fragment(
         &mut verified,
         &handle,
         &mut controls,
-        session::ReportOwnerEpoch {
+        ReportOwnerEpoch {
             queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
@@ -7060,10 +7058,10 @@ async fn segmented_change_waits_for_final_network_fragment(
             assert_eq!(samples(&accepted[0])[0].freshness, Freshness::Current);
         }
         baseline_ready.store(true, Ordering::Release);
-        if peer_pid == 0 || peer_pid == std::process::id() {
+        if peer_pid == 0 || peer_pid == process::id() {
             return Err(anyhow!("invalid isolated segmented peer PID"));
         }
-        let signalled = std::process::Command::new("kill")
+        let signalled = Command::new("kill")
             .arg("-USR1")
             .arg(peer_pid.to_string())
             .status()?;
@@ -7089,7 +7087,7 @@ async fn segmented_change_waits_for_final_network_fragment(
                 patches.iter().any(|patch| patch.point_id == 3)
             };
             if changed {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), AnyhowError>(());
             }
             ingress.changed.notified().await;
         }
@@ -7110,9 +7108,10 @@ async fn segmented_change_waits_for_final_network_fragment(
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit peer generating segmented live changes"]
-async fn reference_peer_segmented_change_waits_for_the_final_network_fragment() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_SEGMENT_STREAM_PEER_ADDR")?.parse()?;
-    let peer_pid = std::env::var("NG_IEC61850_SEGMENT_STREAM_PEER_PID")?.parse()?;
+async fn reference_peer_segmented_change_waits_for_the_final_network_fragment() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_SEGMENT_STREAM_PEER_ADDR")?.parse()?;
+    let peer_pid = env::var("NG_IEC61850_SEGMENT_STREAM_PEER_PID")?.parse()?;
     segmented_change_waits_for_final_network_fragment(
         address,
         peer_pid,
@@ -7125,11 +7124,11 @@ async fn reference_peer_segmented_change_waits_for_the_final_network_fragment() 
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit peer generating buffered segmented live changes"]
-async fn reference_peer_segmented_brcb_change_waits_for_the_final_network_fragment() -> Result<()> {
-    let address: SocketAddr =
-        std::env::var("NG_IEC61850_SEGMENT_BRCB_STREAM_PEER_ADDR")?.parse()?;
-    let peer_pid = std::env::var("NG_IEC61850_SEGMENT_BRCB_STREAM_PEER_PID")?.parse()?;
-    let policy = match std::env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
+async fn reference_peer_segmented_brcb_change_waits_for_the_final_network_fragment(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_SEGMENT_BRCB_STREAM_PEER_ADDR")?.parse()?;
+    let peer_pid = env::var("NG_IEC61850_SEGMENT_BRCB_STREAM_PEER_PID")?.parse()?;
+    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported buffered stream peer edition")),
@@ -7146,14 +7145,15 @@ async fn reference_peer_segmented_brcb_change_waits_for_the_final_network_fragme
 
 #[tokio::test]
 #[ignore = "requires a fixed-commit external peer emitting two interleaved RCB streams"]
-async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi(
+) -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported two-RCB peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_TWO_RCB_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_TWO_RCB_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("two-RCB peer must use loopback"));
     }
@@ -7175,10 +7175,10 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
     let mut active = Vec::new();
     for source_index in 0..2 {
         if source_index == 1 {
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            time::sleep(Duration::from_millis(700)).await;
         }
         let evidence = {
-            let mut gi = gi_owner::GiOwner {
+            let mut gi = GiOwner {
                 link: &mut link,
                 writer: &mut writer,
                 setups: &verified.reports,
@@ -7218,7 +7218,7 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
         assert!(between.iter().all(|patch| patch.point_id == 3));
     }
     let stream_cancel = CancellationToken::new();
-    let context = report_stream::Context {
+    let context = ReportStreamContext {
         setups: &verified.reports,
         catalog: &handle.catalog,
         ingress: handle.ingress.as_ref(),
@@ -7228,7 +7228,7 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
     };
     let mut controls = closed_control_queue();
     let parameter_shapes = BTreeMap::new();
-    let policy = report_stream::Policy {
+    let policy = ReportStreamPolicy {
         channel: &handle.channel,
         parameters: &parameter_shapes,
         controls: &verified.controls,
@@ -7240,7 +7240,7 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
         &mut active,
         &context,
         &policy,
-        report_stream::Incoming {
+        Incoming {
             controls: &mut controls,
             queries: &mut queries,
         },
@@ -7255,7 +7255,7 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
                 .iter()
                 .any(|patch| patch.point_id == 4)
             {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), AnyhowError>(());
             }
             ingress.changed.notified().await;
         }
@@ -7273,14 +7273,14 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer for the complete report owner"]
-async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported report owner peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_OWNER_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_OWNER_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report owner peer must use loopback"));
     }
@@ -7289,7 +7289,7 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
     let cancel = CancellationToken::new();
     let mut verified = session::verify(&mut link, &handle, deadline, &cancel).await?;
     let mut writer = link.activate()?;
-    let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+    let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
     let (_query_sender, mut queries) = mpsc::channel(1);
@@ -7299,7 +7299,7 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
         &mut verified,
         &handle,
         &mut controls,
-        session::ReportOwnerEpoch {
+        ReportOwnerEpoch {
             queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
@@ -7331,7 +7331,7 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
                     && patches.iter().any(|patch| patch.point_id == 4)
             };
             if complete {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), AnyhowError>(());
             }
             ingress.changed.notified().await;
         }
@@ -7349,14 +7349,15 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer for live RCB health readback"]
-async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave() -> AnyhowResult<()>
+{
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported RCB health peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_HEALTH_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_HEALTH_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("RCB health peer must use loopback"));
     }
@@ -7378,7 +7379,7 @@ async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave()
     let mut active = Vec::new();
     for source_index in 0..2 {
         let evidence = {
-            let mut gi = gi_owner::GiOwner {
+            let mut gi = GiOwner {
                 link: &mut link,
                 writer: &mut writer,
                 setups: &verified.reports,
@@ -7400,8 +7401,8 @@ async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave()
         )?);
     }
     assert!(early.frames.is_empty());
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let context = report_stream::Context {
+    time::sleep(Duration::from_millis(700)).await;
+    let context = ReportStreamContext {
         setups: &verified.reports,
         catalog: &handle.catalog,
         ingress: handle.ingress.as_ref(),
@@ -7411,7 +7412,7 @@ async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave()
     };
     let mut co = Vec::new();
     {
-        let mut health = report_health::Owner {
+        let mut health = Owner {
             link: &mut link,
             writer: &mut writer,
             sources: &mut active,
@@ -7438,14 +7439,14 @@ async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave()
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer and a downstream-loss TCP proxy"]
-async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported health-loss peer edition")),
     };
-    let target: SocketAddr = std::env::var("NG_IEC61850_HEALTH_LOSS_PEER_ADDR")?.parse()?;
+    let target: SocketAddr = env::var("NG_IEC61850_HEALTH_LOSS_PEER_ADDR")?.parse()?;
     if !target.ip().is_loopback() {
         return Err(anyhow!("health-loss peer must use loopback"));
     }
@@ -7467,11 +7468,10 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
                 let frame = match read_tpkt(&mut client_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -7485,25 +7485,24 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
                 if let Err(cause) = server_writer.write_all(&frame).await {
                     if matches!(
                         cause.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                     ) {
                         break;
                     }
                     return Err(cause.into());
                 }
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         };
         let downstream = async {
             loop {
                 let frame = match read_tpkt(&mut server_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -7520,17 +7519,17 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
                 if let Err(cause) = client_writer.write_all(&frame).await {
                     if matches!(
                         cause.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                     ) {
                         break;
                     }
                     return Err(cause.into());
                 }
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         };
         tokio::try_join!(upstream, downstream)?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     });
     let (mut init, ingress) = two_source_report_context(port, buffered_policy)?;
     let previous = Arc::clone(&init.runtime_channel)
@@ -7553,7 +7552,7 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
     init.runtime_channel = Arc::clone(&channel) as Arc<dyn RuntimeChannel>;
     let connector = MmsConnector::new(init).await?;
     let params = SupervisorParams {
-        retry_policy: ng_gateway_sdk::retry::RetryPolicy::no_retry(),
+        retry_policy: RetryPolicy::no_retry(),
         ..SupervisorParams::default()
     };
     let (supervisor, mut states) = SupervisorLoop::new_noop(
@@ -7563,12 +7562,12 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
     );
     let supervisor = Arc::new(supervisor);
     let task = Arc::clone(&supervisor).start();
-    let observed: Result<Arc<ng_gateway_sdk::supervision::state::ConnectionState>> = async {
+    let observed: AnyhowResult<Arc<ConnectionState>> = async {
         let started = timeout(Duration::from_secs(8), async {
             loop {
                 let state = states.borrow().clone();
                 if matches!(state.phase, Phase::Connected | Phase::Failed) {
-                    return Ok::<_, anyhow::Error>(state);
+                    return Ok::<_, AnyhowError>(state);
                 }
                 states.changed().await?;
             }
@@ -7595,7 +7594,7 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
             loop {
                 let state = states.borrow().clone();
                 if state.phase == Phase::Failed {
-                    return Ok::<_, anyhow::Error>(state);
+                    return Ok::<_, AnyhowError>(state);
                 }
                 states.changed().await?;
             }
@@ -7611,8 +7610,7 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
     }
     let failed = observed?;
     assert!(failed.last_failure.as_ref().is_some_and(|report| {
-        report.kind == ng_gateway_sdk::supervision::state::FailureKind::Retryable
-            && report.summary.contains("RCB health Read")
+        report.kind == FailureKind::Retryable && report.summary.contains("RCB health Read")
     }));
     assert!(supervisor.load_handle().is_none());
     assert!(forwarded.load(Ordering::Acquire) >= 1);
@@ -7622,14 +7620,15 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Result
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer for report startup readiness"]
-async fn reference_peer_report_supervisor_connects_only_after_all_host_gi_receipts() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_report_supervisor_connects_only_after_all_host_gi_receipts(
+) -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported report readiness peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report readiness peer must use loopback"));
     }
@@ -7655,14 +7654,14 @@ async fn reference_peer_report_supervisor_connects_only_after_all_host_gi_receip
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer for failed report startup"]
-async fn reference_peer_rejected_second_gi_never_publishes_connected() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_rejected_second_gi_never_publishes_connected() -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported rejected-GI peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_REJECT_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_REJECT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("rejected-GI peer must use loopback"));
     }
@@ -7672,7 +7671,7 @@ async fn reference_peer_rejected_second_gi_never_publishes_connected() -> Result
         .store(true, Ordering::Release);
     let connector = MmsConnector::new(context).await?;
     let params = SupervisorParams {
-        retry_policy: ng_gateway_sdk::retry::RetryPolicy::no_retry(),
+        retry_policy: RetryPolicy::no_retry(),
         ..SupervisorParams::default()
     };
     let (supervisor, mut states) = SupervisorLoop::new_noop(
@@ -7688,7 +7687,7 @@ async fn reference_peer_rejected_second_gi_never_publishes_connected() -> Result
             let state = states.borrow().clone();
             connected |= state.phase == Phase::Connected;
             if state.phase == Phase::Failed {
-                return Ok::<bool, anyhow::Error>(connected);
+                return Ok::<bool, AnyhowError>(connected);
             }
             states.changed().await?;
         }
@@ -7712,14 +7711,14 @@ async fn reference_peer_rejected_second_gi_never_publishes_connected() -> Result
 
 #[tokio::test]
 #[ignore = "requires a separate fixed-commit peer for the aggregate startup deadline"]
-async fn reference_peer_report_startup_deadline_joins_without_connected() -> Result<()> {
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+async fn reference_peer_report_startup_deadline_joins_without_connected() -> AnyhowResult<()> {
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     let buffered_policy = match edition.as_str() {
         "ed1" => ReservationPolicy::BrImplicitNoReservationField,
         "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
         _ => return Err(anyhow!("unsupported startup-deadline peer edition")),
     };
-    let address: SocketAddr = std::env::var("NG_IEC61850_TIMEOUT_PEER_ADDR")?.parse()?;
+    let address: SocketAddr = env::var("NG_IEC61850_TIMEOUT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("startup-deadline peer must use loopback"));
     }
@@ -7737,11 +7736,10 @@ async fn reference_peer_report_startup_deadline_joins_without_connected() -> Res
                 let frame = match read_tpkt(&mut client_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -7754,30 +7752,29 @@ async fn reference_peer_report_startup_deadline_joins_without_connected() -> Res
                     .any(|part| part == b"$RptEna")
                 {
                     proxy_delayed_requests.fetch_add(1, Ordering::AcqRel);
-                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    time::sleep(Duration::from_secs(6)).await;
                 }
                 if let Err(cause) = server_writer.write_all(&frame).await {
                     if matches!(
                         cause.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                     ) {
                         break;
                     }
                     return Err(cause.into());
                 }
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         };
         let downstream = async {
             loop {
                 let frame = match read_tpkt(&mut server_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -7788,17 +7785,17 @@ async fn reference_peer_report_startup_deadline_joins_without_connected() -> Res
                 if let Err(cause) = client_writer.write_all(&frame).await {
                     if matches!(
                         cause.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
                     ) {
                         break;
                     }
                     return Err(cause.into());
                 }
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         };
         tokio::try_join!(upstream, downstream)?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     });
     let (mut context, ingress) = two_source_report_context(proxy_port, buffered_policy)?;
     let previous = Arc::clone(&context.runtime_channel)
@@ -7819,7 +7816,7 @@ async fn reference_peer_report_startup_deadline_joins_without_connected() -> Res
     });
     let connector = MmsConnector::new(context).await?;
     let params = SupervisorParams {
-        retry_policy: ng_gateway_sdk::retry::RetryPolicy::no_retry(),
+        retry_policy: RetryPolicy::no_retry(),
         ..SupervisorParams::default()
     };
     let (supervisor, mut states) = SupervisorLoop::new_noop(
@@ -7835,7 +7832,7 @@ async fn reference_peer_report_startup_deadline_joins_without_connected() -> Res
             let state = states.borrow().clone();
             connected |= state.phase == Phase::Connected;
             if state.phase == Phase::Failed {
-                return Ok::<bool, anyhow::Error>(connected);
+                return Ok::<bool, AnyhowError>(connected);
             }
             states.changed().await?;
         }
@@ -7857,21 +7854,21 @@ async fn reference_peer_report_startup_deadline_joins_without_connected() -> Res
 
 #[tokio::test]
 #[ignore = "requires concurrent fixed-commit external Ed1/Ed2/Ed2.1 reporting peers"]
-async fn reference_peer_mixed_editions_report_preflight_is_isolated() -> Result<()> {
+async fn reference_peer_mixed_editions_report_preflight_is_isolated() -> AnyhowResult<()> {
     let ports = [
         "NG_IEC61850_PREFLIGHT_PEER_ED1_ADDR",
         "NG_IEC61850_PREFLIGHT_PEER_ED2_ADDR",
         "NG_IEC61850_PREFLIGHT_PEER_ED21_ADDR",
     ]
-    .map(|key| -> Result<u16> {
-        let address: SocketAddr = std::env::var(key)?.parse()?;
+    .map(|key| -> AnyhowResult<u16> {
+        let address: SocketAddr = env::var(key)?.parse()?;
         if !address.ip().is_loopback() {
             return Err(anyhow!("mixed report preflight peer must use loopback"));
         }
         Ok(address.port())
     })
     .into_iter()
-    .collect::<Result<Vec<_>>>()?;
+    .collect::<AnyhowResult<Vec<_>>>()?;
     let (ed1, ed2, ed21) = tokio::join!(
         report_source_preflight(
             ports[0],
@@ -7917,22 +7914,22 @@ async fn reference_peer_mixed_editions_report_preflight_is_isolated() -> Result<
 
 #[tokio::test]
 #[ignore = "requires all three fixed-commit external Edition peers; run with run_mms_peer.py"]
-async fn reference_peer_mixed_editions_have_independent_live_associations() -> Result<()> {
+async fn reference_peer_mixed_editions_have_independent_live_associations() -> AnyhowResult<()> {
     let addresses = [
-        std::env::var("NG_IEC61850_PEER_ED1_ADDR")?,
-        std::env::var("NG_IEC61850_PEER_ED2_ADDR")?,
-        std::env::var("NG_IEC61850_PEER_ED21_ADDR")?,
+        env::var("NG_IEC61850_PEER_ED1_ADDR")?,
+        env::var("NG_IEC61850_PEER_ED2_ADDR")?,
+        env::var("NG_IEC61850_PEER_ED21_ADDR")?,
     ];
     let ports = addresses
         .iter()
-        .map(|address| -> Result<u16> {
+        .map(|address| -> AnyhowResult<u16> {
             let address: SocketAddr = address.parse()?;
             if !address.ip().is_loopback() {
                 return Err(anyhow!("mixed-edition test peer must use loopback"));
             }
             Ok(address.port())
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     let (first, second, third) = tokio::join!(
         poll_independent_edition(ports[0]),
         poll_independent_edition(ports[1]),
@@ -7944,13 +7941,16 @@ async fn reference_peer_mixed_editions_have_independent_live_associations() -> R
     Ok(())
 }
 
-async fn mixed_edition_report_stream(port: u16, reservation: ReservationPolicy) -> Result<()> {
+async fn mixed_edition_report_stream(
+    port: u16,
+    reservation: ReservationPolicy,
+) -> AnyhowResult<()> {
     let (handle, ingress) = report_handle(port, ReportKind::Buffered, reservation)?;
     let (mut link, deadline) = report_link(port, &handle).await?;
     let cancel = CancellationToken::new();
     let mut verified = session::verify(&mut link, &handle, deadline, &cancel).await?;
     let mut writer = link.activate()?;
-    let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+    let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
     let (_query_sender, mut queries) = mpsc::channel(1);
@@ -7960,7 +7960,7 @@ async fn mixed_edition_report_stream(port: u16, reservation: ReservationPolicy) 
         &mut verified,
         &handle,
         &mut controls,
-        session::ReportOwnerEpoch {
+        ReportOwnerEpoch {
             queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
@@ -7982,7 +7982,7 @@ async fn mixed_edition_report_stream(port: u16, reservation: ReservationPolicy) 
                 baseline.len() == 1 && patches.iter().any(|patch| patch.point_id == 3)
             };
             if complete {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), AnyhowError>(());
             }
             ingress.changed.notified().await;
         }
@@ -8000,22 +8000,22 @@ async fn mixed_edition_report_stream(port: u16, reservation: ReservationPolicy) 
 
 #[tokio::test]
 #[ignore = "requires three concurrent fixed-commit Edition peers with independent live report streams"]
-async fn reference_peer_mixed_editions_have_independent_live_report_streams() -> Result<()> {
+async fn reference_peer_mixed_editions_have_independent_live_report_streams() -> AnyhowResult<()> {
     let addresses = [
-        std::env::var("NG_IEC61850_MIXED_REPORT_PEER_ED1_ADDR")?,
-        std::env::var("NG_IEC61850_MIXED_REPORT_PEER_ED2_ADDR")?,
-        std::env::var("NG_IEC61850_MIXED_REPORT_PEER_ED21_ADDR")?,
+        env::var("NG_IEC61850_MIXED_REPORT_PEER_ED1_ADDR")?,
+        env::var("NG_IEC61850_MIXED_REPORT_PEER_ED2_ADDR")?,
+        env::var("NG_IEC61850_MIXED_REPORT_PEER_ED21_ADDR")?,
     ];
     let ports = addresses
         .iter()
-        .map(|address| -> Result<u16> {
+        .map(|address| -> AnyhowResult<u16> {
             let address: SocketAddr = address.parse()?;
             if !address.ip().is_loopback() {
                 return Err(anyhow!("mixed-edition report peer must use loopback"));
             }
             Ok(address.port())
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<AnyhowResult<Vec<_>>>()?;
     let (first, second, third) = tokio::join!(
         mixed_edition_report_stream(ports[0], ReservationPolicy::BrImplicitNoReservationField),
         mixed_edition_report_stream(ports[1], ReservationPolicy::BrTimed { seconds: 60 }),
@@ -8029,7 +8029,7 @@ async fn reference_peer_mixed_editions_have_independent_live_report_streams() ->
 
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 TCP fixture"]
-async fn reference_peer_association_discovery_types_poll_aliases_and_join() -> Result<()> {
+async fn reference_peer_association_discovery_types_poll_aliases_and_join() -> AnyhowResult<()> {
     let (ctx, items, ingress) = fixture(
         peer()?.port(),
         vec![
@@ -8073,9 +8073,9 @@ async fn reference_peer_association_discovery_types_poll_aliases_and_join() -> R
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 parameter server"]
-async fn reference_peer_parameter_write_uses_durable_grant_and_same_poll_association() -> Result<()>
-{
-    let address: SocketAddr = std::env::var("NG_IEC61850_PARAMETER_PEER_ADDR")?.parse()?;
+async fn reference_peer_parameter_write_uses_durable_grant_and_same_poll_association(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_PARAMETER_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("parameter peer must be loopback"));
     }
@@ -8129,7 +8129,7 @@ async fn reference_peer_parameter_write_uses_durable_grant_and_same_poll_associa
             .await?;
         let second_samples = samples(&observed.data()[0]);
         assert_eq!(second_samples[0].value, Some(NGValue::Int32(42)));
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -8138,8 +8138,9 @@ async fn reference_peer_parameter_write_uses_durable_grant_and_same_poll_associa
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 report and parameter server"]
-async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_PARAMETER_REPORT_PEER_ADDR")?.parse()?;
+async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_PARAMETER_REPORT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("parameter report peer must be loopback"));
     }
@@ -8179,7 +8180,7 @@ async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live
                     .map_err(|_| anyhow!("patches poisoned"))?
                     .is_empty()
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), AnyhowError>(());
                 }
                 ingress.changed.notified().await;
             }
@@ -8188,10 +8189,10 @@ async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live
         assert!(handle.live.load().is_some());
 
         let (mut observer, _) = report_link(address.port(), &handle).await?;
-        let request = mms::Request::Read {
+        let request = Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Borrowed("LLN0$SP$Setpoint$setVal"),
                 }]
@@ -8209,22 +8210,18 @@ async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live
             observer.classify(&raw, &mut decode)?,
             ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket
         ));
-        let mms::Pdu::Response {
-            service: mms::Response::Read { results, .. },
+        let Pdu::Response {
+            service: Response::Read { results, .. },
             ..
-        } = mms::decode(
-            &raw,
-            observer.codec_limits(),
-            &mut crate::association::budget()?,
-        )?
+        } = mms::decode(&raw, observer.codec_limits(), &mut association::budget()?)?
         else {
             return Err(anyhow!("parameter observer did not receive MMS Read"));
         };
         assert!(matches!(
             results.as_slice(),
-            [data::AccessResult::Success(Data::Integer(77))]
+            [AccessResult::Success(Data::Integer(77))]
         ));
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), AnyhowError>(())
     }
     .await;
     task.stop().await?;
@@ -8233,8 +8230,8 @@ async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live
 
 #[tokio::test]
 #[ignore = "requires fixed-commit external libIEC61850 parameter server"]
-async fn reference_peer_parameter_write_disconnect_after_send_is_unknown() -> Result<()> {
-    let target: SocketAddr = std::env::var("NG_IEC61850_PARAMETER_PEER_ADDR")?.parse()?;
+async fn reference_peer_parameter_write_disconnect_after_send_is_unknown() -> AnyhowResult<()> {
+    let target: SocketAddr = env::var("NG_IEC61850_PARAMETER_PEER_ADDR")?.parse()?;
     if !target.ip().is_loopback() {
         return Err(anyhow!("parameter peer must be loopback"));
     }
@@ -8254,7 +8251,7 @@ async fn reference_peer_parameter_write_disconnect_after_send_is_unknown() -> Re
             loop {
                 let count = client_read.read(&mut buffer).await?;
                 if count == 0 {
-                    return Ok::<(), std::io::Error>(());
+                    return Ok::<(), IoError>(());
                 }
                 server_write.write_all(&buffer[..count]).await?;
                 if proxy_drop.load(Ordering::Acquire) {
@@ -8264,7 +8261,7 @@ async fn reference_peer_parameter_write_disconnect_after_send_is_unknown() -> Re
             }
         };
         let backward = async {
-            tokio::io::copy(&mut server_read, &mut client_write)
+            io::copy(&mut server_read, &mut client_write)
                 .await
                 .map(|_| ())
         };
@@ -8303,7 +8300,8 @@ async fn reference_peer_parameter_write_disconnect_after_send_is_unknown() -> Re
 }
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 TCP fixture"]
-async fn reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_host() -> Result<()> {
+async fn reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_host(
+) -> AnyhowResult<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let target = peer()?;
@@ -8316,17 +8314,17 @@ async fn reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_ho
         let server = TcpStream::connect(target).await?;
         let (mut cr, mut cw) = client.into_split();
         let (mut sr, mut sw) = server.into_split();
-        let forward = async { tokio::io::copy(&mut cr, &mut sw).await.map(|_| ()) };
+        let forward = async { io::copy(&mut cr, &mut sw).await.map(|_| ()) };
         let backward = async {
             let mut buffer = [0; 8192];
             loop {
                 let count = sr.read(&mut buffer).await?;
                 if count == 0 {
-                    return Ok::<(), std::io::Error>(());
+                    return Ok::<(), IoError>(());
                 }
                 if proxy_blocked.load(Ordering::Acquire) {
                     proxy_seen.notify_one();
-                    std::future::pending::<()>().await;
+                    future::pending::<()>().await;
                 }
                 cw.write_all(&buffer[..count]).await?;
             }
@@ -8347,7 +8345,7 @@ async fn reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_ho
     assert!(poll.await.is_err());
     timeout(Duration::from_secs(2), async {
         while handle.live.load().is_some() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await?;
@@ -8363,7 +8361,7 @@ async fn reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_ho
 }
 
 #[tokio::test]
-async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> Result<()> {
+async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> AnyhowResult<()> {
     let (ctx, items, ingress) = fixture(102, vec![point(3, DataType::Binary, false)?])?;
     let channel = Arc::clone(&ctx.runtime_channel)
         .downcast_arc::<MmsChannel>()
@@ -8391,22 +8389,22 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> Result<()
         Arc::clone(&ingress) as Arc<dyn SampleIngress>,
         ctx.pending_ingress.clone(),
     );
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let quota = Arc::new(tokio::sync::Semaphore::new(1));
-    handle.live.store(Some(Arc::new(crate::handle::Live {
+    let (tx, mut rx) = mpsc::channel(1);
+    let quota = Arc::new(Semaphore::new(1));
+    handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
         tx,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        query_bytes: Arc::new(tokio::sync::Semaphore::new(65536)),
+        query_count: Arc::new(Semaphore::new(1)),
+        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
-        control_bytes: Arc::new(tokio::sync::Semaphore::new(1024)),
-        control_count: Arc::new(tokio::sync::Semaphore::new(1)),
-        cancel: tokio_util::sync::CancellationToken::new(),
+        control_bytes: Arc::new(Semaphore::new(1024)),
+        control_count: Arc::new(Semaphore::new(1)),
+        cancel: CancellationToken::new(),
         quota: Arc::clone(&quota),
-        result_bytes: Arc::new(tokio::sync::Semaphore::new(4096)),
+        result_bytes: Arc::new(Semaphore::new(4096)),
     })));
     assert!(matches!(
         handle
@@ -8424,7 +8422,7 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> Result<()
     );
     let job = rx.try_recv()?;
     assert!(job.context.cancellation().is_cancelled());
-    assert!(std::time::Instant::now() >= job.deadline);
+    assert!(Instant::now() >= job.deadline);
     assert_eq!(quota.available_permits(), 0);
     drop(job);
     assert_eq!(quota.available_permits(), 1);
@@ -8442,7 +8440,7 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> Result<()
 
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 TCP fixture"]
-async fn reference_peer_per_variable_denial_preserves_other_observations() -> Result<()> {
+async fn reference_peer_per_variable_denial_preserves_other_observations() -> AnyhowResult<()> {
     let mut denied =
         Arc::try_unwrap(point(4, DataType::Binary, false)?).map_err(|_| anyhow!("point shared"))?;
     denied.config.object_reference = "SampleIEDDevice1/MMXU1.Mod".into();
@@ -8477,7 +8475,7 @@ async fn reference_peer_per_variable_denial_preserves_other_observations() -> Re
 }
 
 #[tokio::test]
-async fn failed_initialization_owns_and_closes_its_partial_tcp_connection() -> Result<()> {
+async fn failed_initialization_owns_and_closes_its_partial_tcp_connection() -> AnyhowResult<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let peer = tokio::spawn(async move {
@@ -8485,12 +8483,12 @@ async fn failed_initialization_owns_and_closes_its_partial_tcp_connection() -> R
         let mut bytes = [0; 256];
         let count = stream.read(&mut bytes).await?;
         if count == 0 {
-            return Err(std::io::Error::other("missing COTP connection request"));
+            return Err(IoError::other("missing COTP connection request"));
         }
         let count = timeout(Duration::from_secs(2), stream.read(&mut bytes))
             .await
-            .map_err(std::io::Error::other)??;
-        Ok::<usize, std::io::Error>(count)
+            .map_err(IoError::other)??;
+        Ok::<usize, IoError>(count)
     });
     let (mut ctx, _, _) = fixture(port, vec![point(3, DataType::Binary, false)?])?;
     let old = Arc::clone(&ctx.runtime_channel)
@@ -8520,7 +8518,7 @@ async fn failed_initialization_owns_and_closes_its_partial_tcp_connection() -> R
             let state = states.borrow().clone();
             assert_ne!(state.phase, Phase::Connected);
             if state.phase == Phase::Reconnecting || state.phase == Phase::Failed {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), AnyhowError>(());
             }
             states.changed().await?;
         }
@@ -8535,7 +8533,7 @@ async fn failed_initialization_owns_and_closes_its_partial_tcp_connection() -> R
 
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 TCP fixture"]
-async fn reference_peer_mismatched_declared_type_never_publishes_ready() -> Result<()> {
+async fn reference_peer_mismatched_declared_type_never_publishes_ready() -> AnyhowResult<()> {
     let (ctx, _, ingress) = fixture(peer()?.port(), vec![point(3, DataType::Int32, false)?])?;
     let connector = MmsConnector::new(ctx).await?;
     let (supervisor, mut states) =
@@ -8547,7 +8545,7 @@ async fn reference_peer_mismatched_declared_type_never_publishes_ready() -> Resu
             let state = states.borrow().clone();
             assert_ne!(state.phase, Phase::Connected);
             if state.phase == Phase::Failed {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), AnyhowError>(());
             }
             states.changed().await?;
         }
@@ -8561,7 +8559,7 @@ async fn reference_peer_mismatched_declared_type_never_publishes_ready() -> Resu
 
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 TCP fixture"]
-async fn reference_peer_output_budget_stays_owned_until_host_disposition() -> Result<()> {
+async fn reference_peer_output_budget_stays_owned_until_host_disposition() -> AnyhowResult<()> {
     let (ctx, items, ingress) = fixture(peer()?.port(), vec![point(3, DataType::Binary, false)?])?;
     let (_, task, handle) = ready(ctx).await?;
     let live = handle.live.load_full().context("live")?;
@@ -8595,7 +8593,8 @@ async fn reference_peer_output_budget_stays_owned_until_host_disposition() -> Re
 }
 
 #[test]
-fn variable_quality_keeps_missing_validity_unknown_and_string_sizes_do_not_widen() -> Result<()> {
+fn variable_quality_keeps_missing_validity_unknown_and_string_sizes_do_not_widen(
+) -> AnyhowResult<()> {
     let shape = Shape::Structure(vec![
         (Some(Arc::from("q")), Shape::Bits(-13)),
         (Some(Arc::from("t")), Shape::Utc),
@@ -8631,21 +8630,21 @@ fn variable_quality_keeps_missing_validity_unknown_and_string_sizes_do_not_widen
     Shape::Utf8(2).validate(&Data::MmsString(Cow::Borrowed("电流")))?;
     assert!(matches!(
         Shape::Utf8(-1).validate(&Data::MmsString(Cow::Borrowed("电流"))),
-        Err(ng_proto_iec61850::error::ProtocolError::InvalidSchema { .. })
+        Err(ProtocolError::InvalidSchema { .. })
     ));
     Shape::Octets(0).validate(&Data::OctetString(Cow::Borrowed(&[])))?;
     assert!(matches!(
         Shape::Octets(0).validate(&Data::OctetString(Cow::Borrowed(&[1]))),
-        Err(ng_proto_iec61850::error::ProtocolError::InvalidSchema { .. })
+        Err(ProtocolError::InvalidSchema { .. })
     ));
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 directory-filtered TCP fixture"]
-async fn reference_peer_hidden_directory_does_not_override_exact_attribute_evidence() -> Result<()>
-{
-    let address = std::env::var("NG_IEC61850_HIDDEN_PEER_ADDR")?.parse::<SocketAddr>()?;
+async fn reference_peer_hidden_directory_does_not_override_exact_attribute_evidence(
+) -> AnyhowResult<()> {
+    let address = env::var("NG_IEC61850_HIDDEN_PEER_ADDR")?.parse::<SocketAddr>()?;
     assert!(address.ip().is_loopback());
     let (ctx, items, _) = fixture(address.port(), vec![point(3, DataType::Binary, false)?])?;
     let (_, task, handle) = ready(ctx).await?;
@@ -8676,7 +8675,7 @@ async fn reference_peer_hidden_directory_does_not_override_exact_attribute_evide
 }
 
 #[test]
-fn logical_device_configuration_is_required_without_empty_or_name_fallback() -> Result<()> {
+fn logical_device_configuration_is_required_without_empty_or_name_fallback() -> AnyhowResult<()> {
     for config in [
         None,
         Some(serde_json::json!({})),
@@ -8717,7 +8716,7 @@ fn logical_device_configuration_is_required_without_empty_or_name_fallback() -> 
 }
 
 #[tokio::test]
-async fn cross_domain_points_and_duplicate_device_bindings_fail_before_io() -> Result<()> {
+async fn cross_domain_points_and_duplicate_device_bindings_fail_before_io() -> AnyhowResult<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     for status in [Status::Enabled, Status::Disabled] {
@@ -8763,7 +8762,7 @@ async fn cross_domain_points_and_duplicate_device_bindings_fail_before_io() -> R
 
 #[tokio::test]
 #[ignore = "requires external pinned libIEC61850 TCP fixture"]
-async fn reference_peer_output_budget_includes_device_envelope_strings() -> Result<()> {
+async fn reference_peer_output_budget_includes_device_envelope_strings() -> AnyhowResult<()> {
     let (mut ctx, mut items, ingress) =
         fixture(peer()?.port(), vec![point(3, DataType::Binary, false)?])?;
     let device: Arc<dyn RuntimeDevice> = Arc::new(Device {
@@ -8799,7 +8798,7 @@ async fn reference_peer_output_budget_includes_device_envelope_strings() -> Resu
     Ok(())
 }
 
-fn nested_type(writer: &mut Writer, levels: usize) -> std::result::Result<(), ProtocolError> {
+fn nested_type(writer: &mut Writer, levels: usize) -> GenericResult<(), ProtocolError> {
     if levels == 0 {
         return writer.integer_i128(Tag::new(Class::Context, false, 5), 8);
     }
@@ -8829,7 +8828,7 @@ fn nested_type(writer: &mut Writer, levels: usize) -> std::result::Result<(), Pr
     )
 }
 #[test]
-fn declared_mms_nesting_accounts_for_attribute_schema_wrappers() -> Result<()> {
+fn declared_mms_nesting_accounts_for_attribute_schema_wrappers() -> AnyhowResult<()> {
     let mut writer = Writer::new(EncodeLimits {
         max_depth: 64,
         ..EncodeLimits::default()
@@ -8854,27 +8853,22 @@ fn declared_mms_nesting_accounts_for_attribute_schema_wrappers() -> Result<()> {
         },
     )?;
     let bytes = writer.finish()?;
-    let limits = ng_proto_iec61850::mms::codec::Limits {
-        data: data::Limits {
+    let limits = CodecLimits {
+        data: DataLimits {
             max_depth: 12,
-            ..data::Limits::default()
+            ..DataLimits::default()
         },
-        ..ng_proto_iec61850::mms::codec::Limits::default()
+        ..CodecLimits::default()
     };
     assert!(matches!(
-        ng_proto_iec61850::mms::codec::decode(
-            &bytes,
-            limits,
-            &mut DecodeBudget::new(Default::default())?
-        ),
+        mms::decode(&bytes, limits, &mut DecodeBudget::new(Default::default())?),
         Err(ProtocolError::LimitExceeded { limit: 32, .. })
     ));
-    let pdu =
-        ng_proto_iec61850::mms::codec::decode(&bytes, limits, &mut crate::association::budget()?)?;
+    let pdu = mms::decode(&bytes, limits, &mut association::budget()?)?;
     assert!(matches!(
         pdu,
-        ng_proto_iec61850::mms::codec::Pdu::Response {
-            service: ng_proto_iec61850::mms::codec::Response::GetVariableAccessAttributes {
+        CodecPdu::Response {
+            service: CodecResponse::GetVariableAccessAttributes {
                 specification: TypeSpecification::Structure { .. },
                 ..
             },
@@ -8884,29 +8878,26 @@ fn declared_mms_nesting_accounts_for_attribute_schema_wrappers() -> Result<()> {
     Ok(())
 }
 
-fn collection_context(
-    items: &[CollectItem],
-) -> ng_gateway_sdk::error::DriverResult<ng_gateway_sdk::collection::CollectionContext> {
-    ng_gateway_sdk::collection::CollectionContext::new(
-        ng_gateway_sdk::collection::CollectionIdentity {
+fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> {
+    CollectionContext::new(
+        CollectionIdentity {
             generation: GENERATION,
             attempt: 1,
         },
-        ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
-            let root =
-                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-            ng_gateway_sdk::admission::ByteBudget::try_new(
+        CollectionPlan::from_items(items, {
+            let root = ByteBudget::control_bytes().expect("test root layout");
+            ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         })?,
-        std::time::Instant::now() + Duration::from_secs(3),
-        tokio_util::sync::CancellationToken::new(),
+        Instant::now() + Duration::from_secs(3),
+        CancellationToken::new(),
     )
 }
 
-async fn read_tpkt<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+async fn read_tpkt<R: AsyncRead + Unpin>(reader: &mut R) -> AnyhowResult<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header).await?;
     if header[0] != 3 || header[1] != 0 {
@@ -8937,8 +8928,8 @@ fn report_segment_in_tpkt(
     packet: &[u8],
     reassembly: &mut Reassembler,
     expected_report_id: &str,
-) -> Result<Option<ObservedReportSegment>> {
-    let frame = Tpdu::decode(bytes::Bytes::copy_from_slice(
+) -> AnyhowResult<Option<ObservedReportSegment>> {
+    let frame = Tpdu::decode(Bytes::copy_from_slice(
         packet.get(4..).ok_or_else(|| anyhow!("short TPKT"))?,
     ))?;
     let Tpdu::Data {
@@ -8951,21 +8942,20 @@ fn report_segment_in_tpkt(
     let Some(tsdu) = reassembly.push(end_of_tsdu, payload)? else {
         return Ok(None);
     };
-    let session_wire::Spdu::Data(data) = session_wire::decode_tsdu(
+    let Spdu::Data(data) = session_wire::decode_tsdu(
         &tsdu,
-        &mut session_wire::DecodeBudget::new(session_wire::Limits::default())?,
+        &mut SessionWireDecodeBudget::new(SessionWireLimits::default())?,
     )?
     else {
         return Ok(None);
     };
-    let mut decode = crate::association::budget()?;
-    let presentation_wire::Ppdu::Data(presentation_wire::UserData::Fully(mut values)) =
-        presentation_wire::decode(
-            data,
-            presentation_wire::Service::Data { simple: false },
-            presentation_wire::Limits::default(),
-            &mut decode,
-        )?
+    let mut decode = association::budget()?;
+    let Ppdu::Data(UserData::Fully(mut values)) = presentation_wire::decode(
+        data,
+        Service::Data { simple: false },
+        PresentationWireLimits::default(),
+        &mut decode,
+    )?
     else {
         return Err(anyhow!("unexpected Presentation data in report stream"));
     };
@@ -8982,11 +8972,10 @@ fn report_segment_in_tpkt(
     let raw = data
         .get(value.offset..end)
         .ok_or_else(|| anyhow!("MMS report source bounds invalid"))?;
-    let mms::Pdu::Unconfirmed(information) = mms::decode(raw, mms::Limits::default(), &mut decode)?
-    else {
+    let Pdu::Unconfirmed(information) = mms::decode(raw, MmsLimits::default(), &mut decode)? else {
         return Ok(None);
     };
-    let report = report::decode(information, 10, report::Limits::default())?;
+    let report = report::decode(information, 10, ReportLimits::default())?;
     if report.id != expected_report_id {
         return Err(anyhow!("unexpected report identity in segmented fixture"));
     }
@@ -9012,12 +9001,12 @@ fn report_segment_in_tpkt(
 
 async fn query_for_report_test<F>(
     link: &mut Link,
-    request: &mms::Request<'_>,
+    request: &Request<'_>,
     deadline: Instant,
     cancel: &CancellationToken,
     limits: &Limits,
     mut on_report: F,
-) -> DriverResult<bytes::Bytes>
+) -> DriverResult<Bytes>
 where
     F: for<'a> FnMut(UnconfirmedFrame<'a>) -> DriverResult<()>,
 {
@@ -9025,7 +9014,7 @@ where
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-        _ = tokio::time::sleep_until(deadline.into()) => Err(crate::association::error("report test deadline elapsed")),
+        _ = time::sleep_until(deadline.into()) => Err(association::error("report test deadline elapsed")),
         result = async {
             let mut events = 0usize;
             let mut bytes = 0usize;
@@ -9037,12 +9026,12 @@ where
                         events = events.saturating_add(1);
                         bytes = bytes.saturating_add(raw.len());
                         if events > limits.max_interleaved_events || bytes > limits.max_interleaved_bytes {
-                            return Err(crate::association::error("interleaved MMS event budget exceeded"));
+                            return Err(association::error("interleaved MMS event budget exceeded"));
                         }
                         on_report(frame)?;
                     }
                     ReceiveOutcome::Late { .. } => {}
-                    other => return Err(crate::association::error(format!("unexpected report test event: {other:?}"))),
+                    other => return Err(association::error(format!("unexpected report test event: {other:?}"))),
                 }
             }
         } => result,
@@ -9055,12 +9044,12 @@ where
 
 #[tokio::test]
 #[ignore = "requires the fixed-commit external report peer; run with run_mms_peer.py"]
-async fn reference_peer_report_before_enable_response_keeps_write_correlated() -> Result<()> {
-    let target: SocketAddr = std::env::var("NG_IEC61850_REPORT_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_before_enable_response_keeps_write_correlated() -> AnyhowResult<()> {
+    let target: SocketAddr = env::var("NG_IEC61850_REPORT_PEER_ADDR")?.parse()?;
     if !target.ip().is_loopback() {
         return Err(anyhow!("report test peer must use loopback"));
     }
-    let edition = std::env::var("NG_IEC61850_PEER_EDITION")?;
+    let edition = env::var("NG_IEC61850_PEER_EDITION")?;
     if !matches!(edition.as_str(), "ed1" | "ed2" | "ed21") {
         return Err(anyhow!("unsupported report peer edition"));
     }
@@ -9082,11 +9071,10 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
                 let frame = match read_tpkt(&mut client_reader).await {
                     Ok(frame) => frame,
                     Err(cause)
-                        if cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        if cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                     {
@@ -9106,7 +9094,7 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
                 }
                 server_writer.write_all(&frame).await?;
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), AnyhowError>(())
         });
         let mut reordered_pairs = 0usize;
         let mut duplicated_reports = 0usize;
@@ -9115,11 +9103,10 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
                 Ok(frame) => frame,
                 Err(cause)
                     if reordered_pairs == 2
-                        && cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        && cause.downcast_ref::<IoError>().is_some_and(|error| {
                             matches!(
                                 error.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
+                                StdErrorKind::UnexpectedEof | StdErrorKind::ConnectionReset
                             )
                         }) =>
                 {
@@ -9144,13 +9131,13 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
             }
             client_writer.write_all(&frame).await?;
         }
-        match tokio::io::copy(&mut server_reader, &mut client_writer).await {
+        match io::copy(&mut server_reader, &mut client_writer).await {
             Ok(_) => {}
-            Err(cause) if cause.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(cause) if cause.kind() == StdErrorKind::ConnectionReset => {}
             Err(cause) => return Err(cause.into()),
         }
         upstream.await??;
-        Ok::<(usize, usize), anyhow::Error>((reordered_pairs, duplicated_reports))
+        Ok::<(usize, usize), AnyhowError>((reordered_pairs, duplicated_reports))
     });
 
     let mut config = configuration(proxy_port)?;
@@ -9167,7 +9154,7 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
     link.establish(&config, CollectionType::Collection, deadline, &cancel)
         .await?;
     let report_block = "LLN0$BR$LLN0_Events_BuffRep01";
-    let binding = report::binding::Binding::new(
+    let binding = Binding::new(
         "LLN0$RP$brcbEV1".into(),
         "SampleIEDDevice1/LLN0$dataset1".into(),
         1,
@@ -9177,12 +9164,12 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
             "SampleIEDDevice1/MMXU1$CF$Mod$ctlModel".into(),
         ],
         true,
-        report::Limits::default(),
+        ReportLimits::default(),
     )?;
     if edition != "ed1" {
-        let reserve = mms::Request::Write {
-            access: mms::VariableAccess::Explicit(
-                vec![mms::ObjectName::Domain {
+        let reserve = Request::Write {
+            access: VariableAccess::Explicit(
+                vec![ObjectName::Domain {
                     domain: Cow::Borrowed("SampleIEDDevice1"),
                     item: Cow::Owned(format!("{report_block}$ResvTms")),
                 }]
@@ -9199,7 +9186,7 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
             &cancel,
             &config.limits,
             |frame| {
-                Err(crate::association::error(format!(
+                Err(association::error(format!(
                     "report before reservation: {:?}",
                     frame.report().access
                 )))
@@ -9207,17 +9194,17 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
         )
         .await?;
         assert!(matches!(
-            mms::decode(&bytes, link.codec_limits(), &mut crate::association::budget()?)?,
-            mms::Pdu::Response {
-                service: mms::Response::Write { results },
+            mms::decode(&bytes, link.codec_limits(), &mut association::budget()?)?,
+            CodecPdu::Response {
+                service: CodecResponse::Write { results },
                 ..
-            } if results == [mms::WriteResult::Success]
+            } if results == [WriteResult::Success]
         ));
     }
 
-    let enable = mms::Request::Write {
-        access: mms::VariableAccess::Explicit(
-            vec![mms::ObjectName::Domain {
+    let enable = Request::Write {
+        access: VariableAccess::Explicit(
+            vec![ObjectName::Domain {
                 domain: Cow::Borrowed("SampleIEDDevice1"),
                 item: Cow::Owned(format!("{report_block}$RptEna")),
             }]
@@ -9235,9 +9222,9 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
         &cancel,
         &config.limits,
         |frame| {
-            let parsed = report::decode(frame.into_report(), 3, report::Limits::default())
-                .map_err(crate::association::error)?;
-            if binding.validate(&parsed) != Err(report::binding::Issue::BufferOverflow)
+            let parsed = report::decode(frame.into_report(), 3, ReportLimits::default())
+                .map_err(association::error)?;
+            if binding.validate(&parsed) != Err(Issue::BufferOverflow)
                 || parsed.members.len() != 3
                 || parsed.members.iter().any(|member| {
                     !member
@@ -9246,7 +9233,7 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
                         .is_some_and(|reason| reason.integrity && !reason.general_interrogation)
                 })
             {
-                return Err(crate::association::error(
+                return Err(association::error(
                     "report differs from the active independent-peer binding",
                 ));
             }
@@ -9257,15 +9244,15 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
     .await?;
     assert_eq!(reports, 1);
     assert!(matches!(
-        mms::decode(&bytes, link.codec_limits(), &mut crate::association::budget()?)?,
-        mms::Pdu::Response {
-            service: mms::Response::Write { results },
+        mms::decode(&bytes, link.codec_limits(), &mut association::budget()?)?,
+        CodecPdu::Response {
+            service: CodecResponse::Write { results },
             ..
-        } if results == [mms::WriteResult::Success]
+        } if results == [WriteResult::Success]
     ));
-    let gi = mms::Request::Write {
-        access: mms::VariableAccess::Explicit(
-            vec![mms::ObjectName::Domain {
+    let gi = Request::Write {
+        access: VariableAccess::Explicit(
+            vec![ObjectName::Domain {
                 domain: Cow::Borrowed("SampleIEDDevice1"),
                 item: Cow::Owned(format!("{report_block}$GI")),
             }]
@@ -9277,10 +9264,10 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
     };
     let outcome =
         query_for_report_test(&mut link, &gi, deadline, &cancel, &config.limits, |frame| {
-            let parsed = report::decode(frame.into_report(), 3, report::Limits::default())
-                .map_err(crate::association::error)?;
+            let parsed = report::decode(frame.into_report(), 3, ReportLimits::default())
+                .map_err(association::error)?;
             if let Err(issue) = binding.validate(&parsed) {
-                return Err(crate::association::error(issue));
+                return Err(association::error(issue));
             }
             if parsed.members.len() != 3
                 || parsed.members.iter().any(|member| {
@@ -9289,9 +9276,7 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
                     })
                 })
             {
-                return Err(crate::association::error(
-                    "invalid GI report reason or coverage",
-                ));
+                return Err(association::error("invalid GI report reason or coverage"));
             }
             Ok(())
         })
@@ -9311,7 +9296,10 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
 }
 
 /// Native selected read points are built through the actual product converter.
-fn engineering_report_handle(port: u16, nested_arrays: bool) -> Result<(MmsHandle, Arc<Ingress>)> {
+fn engineering_report_handle(
+    port: u16,
+    nested_arrays: bool,
+) -> AnyhowResult<(MmsHandle, Arc<Ingress>)> {
     let mut points = Vec::new();
     for (id, reference, fc, mut value_path, data_type, quality_path, time_path) in [
         (
@@ -9482,7 +9470,7 @@ fn engineering_report_handle(port: u16, nested_arrays: bool) -> Result<(MmsHandl
 
 #[test]
 fn duplicate_members_and_selected_indices_have_exact_configuration_and_projection_paths(
-) -> Result<()> {
+) -> AnyhowResult<()> {
     let (handle, _) = engineering_report_handle(15000, false)?;
     let source = &handle.channel.config.report_sources[0];
     assert_eq!(source.members.len(), 6);
@@ -9538,7 +9526,8 @@ fn duplicate_members_and_selected_indices_have_exact_configuration_and_projectio
 }
 
 #[test]
-fn selected_member_type_views_share_the_verified_tree_and_reject_out_of_range() -> Result<()> {
+fn selected_member_type_views_share_the_verified_tree_and_reject_out_of_range() -> AnyhowResult<()>
+{
     let limits = Limits::default();
     let root = Arc::new(Shape::Array {
         count: 3,
@@ -9560,7 +9549,7 @@ fn selected_member_type_views_share_the_verified_tree_and_reject_out_of_range() 
         &limits,
         &mut charged,
     )?;
-    assert!(std::ptr::eq(left.shape()?, right.shape()?));
+    assert!(ptr::eq(left.shape()?, right.shape()?));
     assert_eq!(Arc::strong_count(&root), 3);
     assert!(MemberType::new(
         Arc::clone(&root),
@@ -9580,14 +9569,14 @@ fn selected_member_type_views_share_the_verified_tree_and_reject_out_of_range() 
 
 #[tokio::test]
 #[ignore = "requires fixed independent engineering-test-peer on loopback"]
-async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_precise_gi() -> Result<()>
-{
-    let address: SocketAddr = std::env::var("NG_IEC61850_ENGINEERING_PEER_ADDR")?.parse()?;
+async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_precise_gi(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_ENGINEERING_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("engineering peer must be loopback"));
     }
     let nested_arrays =
-        std::env::var("NG_IEC61850_ENGINEERING_PEER_DIMENSIONS").is_ok_and(|value| value == "2");
+        env::var("NG_IEC61850_ENGINEERING_PEER_DIMENSIONS").is_ok_and(|value| value == "2");
     let (handle, ingress) = engineering_report_handle(address.port(), nested_arrays)?;
     let (mut link, deadline) = report_link(address.port(), &handle).await?;
     let cancel = CancellationToken::new();
@@ -9595,10 +9584,10 @@ async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_preci
     assert_eq!(verified.reports.len(), 1);
     assert_eq!(verified.reports[0].projection.member_count(), 6);
     if nested_arrays {
-        let request = mms::Request::Read {
+        let request = Request::Read {
             specification_with_result: false,
-            access: mms::VariableAccess::Explicit(vec![mms::VariableDefinition {
-                name: mms::ObjectName::Domain {
+            access: VariableAccess::Explicit(vec![VariableDefinition {
+                name: ObjectName::Domain {
                     domain: Cow::Borrowed("PlantDomain"),
                     item: Cow::Borrowed("GGIO1$MX$Vector"),
                 },
@@ -9610,18 +9599,14 @@ async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_preci
         assert!(
             matches!(link.classify(&raw,&mut decode)?,ReceiveOutcome::Matched {ticket:actual,..} if actual==ticket)
         );
-        let mms::Pdu::Response {
-            service: mms::Response::Read { results, .. },
+        let Pdu::Response {
+            service: Response::Read { results, .. },
             ..
-        } = mms::decode(
-            &raw,
-            link.codec_limits(),
-            &mut crate::association::budget()?,
-        )?
+        } = mms::decode(&raw, link.codec_limits(), &mut association::budget()?)?
         else {
             return Err(anyhow!("nested Read response absent"));
         };
-        let [data::AccessResult::Success(Data::Structure(fields))] = results.as_slice() else {
+        let [AccessResult::Success(Data::Structure(fields))] = results.as_slice() else {
             return Err(anyhow!("nested FCD value absent"));
         };
         let [Data::Array(rows)] = fields.as_slice() else {
@@ -9646,7 +9631,7 @@ async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_preci
         &cancel,
     )
     .await?;
-    let mut gi = gi_owner::GiOwner {
+    let mut gi = GiOwner {
         link: &mut link,
         writer: &mut writer,
         setups: &verified.reports,
@@ -9698,8 +9683,8 @@ async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_preci
 #[tokio::test]
 #[ignore = "requires original fixed engineering-test-peer with DataRef enabled"]
 async fn reference_peer_incomplete_array_dataref_is_rejected_before_any_current_sample(
-) -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_ENGINEERING_PEER_ADDR")?.parse()?;
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_ENGINEERING_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("engineering peer must be loopback"));
     }
@@ -9718,7 +9703,7 @@ async fn reference_peer_incomplete_array_dataref_is_rejected_before_any_current_
         &cancel,
     )
     .await?;
-    let mut gi = gi_owner::GiOwner {
+    let mut gi = GiOwner {
         link: &mut link,
         writer: &mut writer,
         setups: &verified.reports,
@@ -9754,23 +9739,21 @@ async fn reference_peer_incomplete_array_dataref_is_rejected_before_any_current_
 /// A real report source may not bypass the host's global projection budget.
 #[tokio::test]
 #[ignore = "requires a dedicated fixed-commit libIEC61850 report peer"]
-async fn reference_peer_report_pending_budget_precedes_projection_and_connected() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_pending_budget_precedes_projection_and_connected() -> AnyhowResult<()>
+{
+    let address: SocketAddr = env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
     assert!(address.ip().is_loopback());
     let (mut context, ingress) =
         two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
     let budget = {
-        let root =
-            ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_sdk::admission::ByteBudget::try_new(
-            root.checked_add(0).expect("test quota total"),
-        )
-        .expect("test budget admission")
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(0).expect("test quota total"))
+            .expect("test budget admission")
     };
     context.pending_ingress = budget.clone();
     let connector = MmsConnector::new(context).await?;
     let params = SupervisorParams {
-        retry_policy: ng_gateway_sdk::retry::RetryPolicy::no_retry(),
+        retry_policy: RetryPolicy::no_retry(),
         ..SupervisorParams::default()
     };
     let (supervisor, mut states) = SupervisorLoop::new_noop(
@@ -9784,7 +9767,7 @@ async fn reference_peer_report_pending_budget_precedes_projection_and_connected(
         loop {
             let phase = states.borrow().phase;
             if matches!(phase, Phase::Connected | Phase::Failed) {
-                return Ok::<_, anyhow::Error>(phase);
+                return Ok::<_, AnyhowError>(phase);
             }
             states.changed().await?;
         }
@@ -9811,7 +9794,7 @@ async fn reference_peer_report_pending_budget_precedes_projection_and_connected(
         .is_empty());
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::control_bytes().expect("root layout")
     );
     Ok(())
 }
@@ -9819,15 +9802,16 @@ async fn reference_peer_report_pending_budget_precedes_projection_and_connected(
 /// Live report descriptor credit belongs to the actual association owner.
 #[tokio::test]
 #[ignore = "requires a dedicated fixed-commit libIEC61850 report peer"]
-async fn reference_peer_report_global_staging_credit_lives_until_native_owner_stop() -> Result<()> {
-    let address: SocketAddr = std::env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
+async fn reference_peer_report_global_staging_credit_lives_until_native_owner_stop(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
     assert!(address.ip().is_loopback());
     let (context, ingress) =
         two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
     let budget = context.pending_ingress.clone();
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout")
+        ByteBudget::control_bytes().expect("root layout")
     );
     let (supervisor, task, handle) = ready(context).await?;
     let live_charge = budget.used_bytes();
@@ -9838,7 +9822,7 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
         .len();
     task.stop().await?;
     assert!(
-        live_charge > ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout"),
+        live_charge > ByteBudget::control_bytes().expect("root layout"),
         "live report descriptors had no actual global admission owner"
     );
     assert_eq!(baselines, 2);
@@ -9846,7 +9830,7 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
     assert!(handle.live.load().is_none());
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout"),
+        ByteBudget::control_bytes().expect("root layout"),
         "native report owner retained credit after joined shutdown"
     );
     Ok(())
@@ -9854,7 +9838,7 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
 
 /// One native member remains one immutable binary allocation across logical aliases.
 #[test]
-fn report_physical_binary_aliases_share_one_admitted_backing() -> Result<()> {
+fn report_physical_binary_aliases_share_one_admitted_backing() -> AnyhowResult<()> {
     let (mut context, _) =
         report_context(102, ReportKind::Unbuffered, ReservationPolicy::UrUnreserved)?;
     let points = context
@@ -9901,25 +9885,21 @@ fn report_physical_binary_aliases_share_one_admitted_backing() -> Result<()> {
     let mut staged = StagedFields::new(&projection)?;
     let descriptor_charge = context.pending_ingress.used_bytes();
     let raw = captured_report_vector("information_report_urcb_ed2")?;
-    let frame = UnconfirmedFrame::decode(
-        &raw,
-        mms::Limits::default(),
-        &mut crate::association::budget()?,
-    )?;
-    let mut report = report::decode(frame.into_report(), 3, report::Limits::default())?;
+    let frame = UnconfirmedFrame::decode(&raw, MmsLimits::default(), &mut association::budget()?)?;
+    let mut report = report::decode(frame.into_report(), 3, ReportLimits::default())?;
     report.members.retain(|member| member.index == 0);
     projection.stage(
         &[report],
-        &[report::order::Decision {
+        &[Decision {
             member_index: 0,
-            disposition: report::order::Disposition::Use,
+            disposition: Disposition::Use,
         }],
         Utc::now(),
         &mut staged,
         &catalog,
     )?;
     // BitString quality is two payload octets plus its unused-bit prefix.
-    let one_body = 3 + 4 * std::mem::size_of::<usize>();
+    let one_body = 3 + 4 * mem::size_of::<usize>();
     assert_eq!(
         context.pending_ingress.used_bytes(),
         descriptor_charge + one_body,

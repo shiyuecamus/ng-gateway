@@ -16,6 +16,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::{task, time};
 
 struct Probe {
     starts: AtomicUsize,
@@ -86,15 +87,13 @@ async fn cancelled_start_does_not_spawn_and_terminal_stop_prevents_revival() -> 
     );
     let plugin = SupervisedPlugin::new(supervisor);
     let guard = plugin.lifecycle.lock().await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(5), plugin.start())
-            .await
-            .is_err()
-    );
+    assert!(time::timeout(Duration::from_millis(5), plugin.start())
+        .await
+        .is_err());
     drop(guard);
     plugin.stop().await?;
     assert!(plugin.start().await.is_err());
-    tokio::task::yield_now().await;
+    task::yield_now().await;
     assert_eq!(probe.starts.load(Ordering::Acquire), 0);
     assert_eq!(probe.connector_shutdowns.load(Ordering::Acquire), 1);
     Ok(())

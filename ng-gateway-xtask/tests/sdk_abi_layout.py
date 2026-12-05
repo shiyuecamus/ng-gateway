@@ -9,12 +9,12 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "policy" / "phase-01"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
 from build_receipt import build_events
 from check import ROOT, digest, require
 
 SDK = ROOT / "ng-gateway-sdk"
-HEADER = SDK / "abi" / "ng_gateway_plugin_v1.h"
+HEADER = SDK / "abi" / "ng_gateway_plugin_v2.h"
 ABI = SDK / "src" / "ffi" / "abi.rs"
 
 
@@ -27,7 +27,7 @@ def layout_sources():
     }
     require(types and types == fields.keys(), "The exported C structures differ from the Rust ABI")
     c = [
-        '#include "ng_gateway_plugin_v1.h"',
+        '#include "ng_gateway_plugin_v2.h"',
         "#include <stddef.h>",
         "#include <stdio.h>",
         "_Static_assert(_Generic(((NgControlBindingReceiver*)0)->diagnostic,",
@@ -35,13 +35,13 @@ def layout_sources():
         "int main(void) {",
     ]
     rust = [
-        "use ng_gateway_sdk::ffi::abi::*;",
-        "use std::{ffi::c_void, mem::{align_of, offset_of, size_of}};",
+        "use ng_gateway_sdk::ffi::abi::{" + ", ".join(sorted(fields)) + "};",
+        "use std::{ffi::c_void, hint::black_box, mem::{align_of, offset_of, size_of}};",
         'fn diagnostic(receiver: &NgControlBindingReceiver) -> Option<unsafe extern "C" fn(*mut c_void, NgByteSlice) -> u32> {',
         "    receiver.diagnostic",
         "}",
         "fn main() {",
-        "    std::hint::black_box(diagnostic);",
+        "    black_box(diagnostic);",
     ]
     for name, members in sorted(fields.items()):
         c.append(f'printf("{name} %zu %zu", sizeof({name}), _Alignof({name}));')

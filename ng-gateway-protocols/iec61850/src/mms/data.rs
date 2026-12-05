@@ -6,14 +6,14 @@
 
 use crate::{
     asn1::{
-        bit_string, children, context, oid, string_octets, BitStringValue, DecodeBudget,
-        ObjectIdentifier,
+        bit_string, children, context, oid, retention::Budget, string_octets, BitStringValue,
+        DecodeBudget, ObjectIdentifier,
     },
     ber::{Class, Element, EncodeLimits, LengthForm, Writer},
     error::ProtocolError,
 };
 use bytes::Bytes;
-use std::{borrow::Cow, mem::size_of};
+use std::{borrow::Cow, mem::size_of, str as std_str};
 
 /// Local resource limits, independent of the negotiated MMS PDU/window limits.
 #[derive(Clone, Copy, Debug)]
@@ -83,19 +83,12 @@ impl Data<'_> {
     /// Transfer one complete value into bounded ownership before its capture buffer is reused.
     /// Owned scalar buffers move; borrowed scalar bytes copy. No lifetime aliases or
     /// re-decoding are used. The caller retains a runtime lease for the resulting charge.
-    pub fn retain(
-        self,
-        budget: &mut crate::asn1::retention::Budget,
-    ) -> Result<Data<'static>, ProtocolError> {
+    pub fn retain(self, budget: &mut Budget) -> Result<Data<'static>, ProtocolError> {
         budget.allocation(size_of::<Data<'static>>())?;
         self.retain_at(budget, 0)
     }
 
-    fn retain_at(
-        self,
-        budget: &mut crate::asn1::retention::Budget,
-        depth: usize,
-    ) -> Result<Data<'static>, ProtocolError> {
+    fn retain_at(self, budget: &mut Budget, depth: usize) -> Result<Data<'static>, ProtocolError> {
         budget.node(depth)?;
         Ok(match self {
             Self::Array(values) => Data::Array(Self::retain_children(values, budget, depth)?),
@@ -119,7 +112,7 @@ impl Data<'_> {
 
     fn retain_children(
         values: Vec<Data<'_>>,
-        budget: &mut crate::asn1::retention::Budget,
+        budget: &mut Budget,
         depth: usize,
     ) -> Result<Vec<Data<'static>>, ProtocolError> {
         let mut owned = budget.vector::<Data<'static>>(values.len())?;
@@ -408,7 +401,7 @@ pub(crate) fn text<'a>(
         ));
     }
     match bytes {
-        Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
+        Cow::Borrowed(bytes) => std_str::from_utf8(bytes)
             .map(Cow::Borrowed)
             .map_err(|_| ProtocolError::InvalidMms("MMSString is not valid UTF-8")),
         Cow::Owned(bytes) => String::from_utf8(bytes)

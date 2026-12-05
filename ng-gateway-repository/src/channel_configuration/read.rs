@@ -16,6 +16,8 @@ use sea_orm::{
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use sqlx::Error as SqlxError;
+use std::mem;
 
 /// Original configuration failures remain distinct from original-domain capacity refusal.
 #[derive(Debug, thiserror::Error)]
@@ -44,14 +46,14 @@ impl From<TextError> for ReadError {
     }
 }
 /// Keep SQLx query failures in the unchanged native query category.
-fn query(error: sqlx::Error) -> ReadError {
+fn query(error: SqlxError) -> ReadError {
     DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
 }
 /// Match SeaORM's original pool acquisition categories.
-fn acquire(error: sqlx::Error) -> ReadError {
+fn acquire(error: SqlxError) -> ReadError {
     match error {
-        sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
-        sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
+        SqlxError::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+        SqlxError::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
     }
     .into()
@@ -205,11 +207,11 @@ impl SqliteChannelActivationReader {
             .retain_data(&owner)
             .map_err(|_| ReadError::Capacity)?;
         owner
-            .grow(std::mem::size_of::<i32>())
+            .grow(mem::size_of::<i32>())
             .map_err(|_| ReadError::Capacity)?;
         arguments
             .add(channel_id)
-            .map_err(sqlx::Error::Encode)
+            .map_err(SqlxError::Encode)
             .map_err(query)?;
         let mut connection = db
             .get_sqlite_connection_pool()

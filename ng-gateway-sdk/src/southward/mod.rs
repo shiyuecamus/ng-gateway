@@ -1,3 +1,6 @@
+use bytes::Bytes;
+use serde_json::Value;
+use watch::Receiver;
 pub mod codec;
 pub mod concurrency;
 pub mod log;
@@ -13,9 +16,11 @@ pub mod wire;
 
 use crate::{
     allocation::Shared,
-    capability,
+    capability::{Context as CapabilityContext, Definition, Reply},
+    collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
-    error::DriverResult,
+    error::{DriverError, DriverResult},
+    southward::preparation::{Context, Resources},
     supervision::state::ConnectionState,
     transform::Transform,
 };
@@ -30,7 +35,10 @@ use ng_gateway_models::{
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::{data_type::DataType, NGValue},
 };
-use std::{fmt, fmt::Debug, sync::Arc};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    sync::Arc,
+};
 use tokio::sync::watch;
 use types::{AccessMode, CollectionType, DataPointType, ReportType, Status};
 
@@ -355,7 +363,7 @@ macro_rules! ng_driver_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v1!(
+        $crate::ng_native_artifact_entry_v2!(
             $crate::ffi::abi::NG_PLUGIN_SOUTHWARD,
             NG_DRIVER_TYPE,
             $name,
@@ -363,7 +371,8 @@ macro_rules! ng_driver_factory {
             NG_DRIVER_METADATA_JSON,
             $crate::southward::log::set_log_sink,
             $crate::southward::log::set_max_level,
-            ng_gateway_create_factory_v1,
+            $crate::southward::log::poll_log_retirement,
+            ng_gateway_create_factory_v2,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::southward::DriverFactory>,
             >,
@@ -386,7 +395,7 @@ macro_rules! ng_driver_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v1(
+        unsafe extern "C" fn ng_gateway_create_factory_v2(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -407,11 +416,12 @@ macro_rules! ng_driver_factory {
             debug: bool,
         ) -> ::std::io::Result<$crate::allocation::Shared<dyn $crate::southward::DriverFactory>> {
             let handle = binding.handle().clone();
+            let log_budget = binding.budget().clone();
             let factory = $crate::ffi::runtime_aware::RuntimeAwareDriverFactory::try_new::<$factory>(
                 binding, $cap, <$factory as ::core::default::Default>::default,
             )?;
             // Logging begins only after runtime and concrete factory admission succeed.
-            $crate::southward::log::init_driver_tracing(handle, debug);
+            $crate::southward::log::init_driver_tracing(handle, log_budget, debug)?;
             Ok(factory)
         }
 
@@ -464,7 +474,7 @@ pub enum RuntimeDelta {
 /// # Async runtime semantics
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v1`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v2`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own
@@ -481,7 +491,7 @@ pub enum RuntimeDelta {
 #[async_trait]
 pub trait DriverFactory: DowncastSync + Send + Sync {
     /// Static observational contracts, available before initializing a native connector.
-    fn capabilities(&self) -> &'static [capability::Definition] {
+    fn capabilities(&self) -> &'static [Definition] {
         &[]
     }
     /// Logical reservation for immutable material, including compilation staging and retained output.
@@ -493,16 +503,16 @@ pub trait DriverFactory: DowncastSync + Send + Sync {
     /// The host retains this future through actual IO completion, including abandoned callers.
     async fn prepare_configuration(
         &self,
-        context: preparation::Context,
-    ) -> DriverResult<Option<Arc<dyn preparation::Resources>>> {
+        context: Context,
+    ) -> DriverResult<Option<Arc<dyn Resources>>> {
         context.check()?;
         Ok(None)
     }
     /// Verify compiled resources on the same native runtime as their compiler.
     async fn verify_configuration(
         &self,
-        resources: Arc<dyn preparation::Resources>,
-        context: preparation::Context,
+        resources: Arc<dyn Resources>,
+        context: Context,
     ) -> DriverResult<()> {
         resources.verify(context).await
     }
@@ -544,10 +554,10 @@ pub trait Driver: DowncastSync + Send + Sync {
     async fn invoke_capability(
         &self,
         capability_id: &str,
-        _: bytes::Bytes,
-        _: capability::Context,
-    ) -> DriverResult<capability::Reply> {
-        Err(crate::error::DriverError::CapabilityNotSupported {
+        _: Bytes,
+        _: CapabilityContext,
+    ) -> DriverResult<Reply> {
+        Err(DriverError::CapabilityNotSupported {
             capability_id: capability_id.to_owned(),
         })
     }
@@ -595,8 +605,8 @@ pub trait Driver: DowncastSync + Send + Sync {
     async fn collect_data(
         &self,
         items: &[CollectItem],
-        context: crate::collection::CollectionContext,
-    ) -> DriverResult<crate::collection::CollectionOutcome>;
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome>;
 
     /// Collection concurrency capability profile for this driver instance.
     ///
@@ -634,7 +644,7 @@ pub trait Driver: DowncastSync + Send + Sync {
     ///
     /// Implementations must return a `watch::Receiver<Arc<ConnectionState>>` which reflects
     /// the driver's current connectivity as a **snapshot stream** (watch semantics).
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>>;
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>>;
 }
 
 pub trait DriverConfig: DowncastSync + Send + Sync + Debug {}
@@ -772,7 +782,7 @@ pub trait RuntimeParameter: DowncastSync + Send + Sync + Debug {
     fn required(&self) -> bool;
 
     /// Borrow the immutable configured default without copying its payload.
-    fn default_value(&self) -> Option<&serde_json::Value>;
+    fn default_value(&self) -> Option<&Value>;
 
     /// Get the parameter's max value
     fn max_value(&self) -> Option<f64>;
@@ -885,8 +895,8 @@ impl CollectionGroupKey {
     }
 }
 
-impl fmt::Debug for CollectionGroupKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for CollectionGroupKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(
             f,
             "CollectionGroupKey(kind=0x{:08X}, payload=0x",

@@ -1,7 +1,12 @@
 //! Management inputs for immutable engineering assets and live observations.
 
-use serde::{de::Error as _, Deserialize, Deserializer};
-use std::fmt;
+#[cfg(test)]
+use schemars::{Schema, SchemaGenerator};
+use serde::{
+    de::{Error as _, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
+use std::fmt::{Formatter, Result as FmtResult};
 
 /// Immutable asset identity supplied by a management route.
 #[derive(Deserialize)]
@@ -25,7 +30,7 @@ impl<Body> AssetUploadRequest<Body> {
 }
 
 #[cfg(test)]
-fn file_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn file_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type": "string", "format": "binary", "tsType": "File"})
 }
 
@@ -58,7 +63,7 @@ pub struct CaptureRequest<Revision> {
 }
 
 #[cfg(test)]
-pub(super) fn revision_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+pub(super) fn revision_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "type": "string",
         "pattern": "^[1-9][0-9]{0,18}$",
@@ -67,7 +72,7 @@ pub(super) fn revision_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
 }
 
 #[cfg(test)]
-pub(super) fn domains_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+pub(super) fn domains_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "type": "array",
         "minItems": 1,
@@ -81,17 +86,14 @@ pub(super) fn capture_domains<'de, D: Deserializer<'de>>(
 ) -> Result<Vec<String>, D::Error> {
     struct Domains;
 
-    impl<'de> serde::de::Visitor<'de> for Domains {
+    impl<'de> Visitor<'de> for Domains {
         type Value = Vec<String>;
 
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, formatter: &mut Formatter<'_>) -> FmtResult {
             formatter.write_str("one to 256 exact MMS domains")
         }
 
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut sequence: A,
-        ) -> Result<Self::Value, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
             let mut values = Vec::new();
             while let Some(value) = sequence.next_element::<String>()? {
                 if values.len() == 256

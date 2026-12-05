@@ -5,18 +5,26 @@ use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, IdentityMutation},
     domain::{
         auth::Claims,
-        auth_session::{AuthenticatedSession, SessionIssue, SessionLimits, SessionRegistration},
+        auth_session::{
+            AuthenticatedSession, AuthenticationWriteLimits, SessionIssue, SessionRegistration,
+        },
         role::NewRole,
     },
     enums::role::RoleType,
-    error::auth::AuthError,
+    error::{auth::AuthError, storage::WriterError},
+    settings::{RuntimeSettings, Sqlite, SqliteWriterSettings},
 };
 use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::{BackingOwner, Shared},
+};
 use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, RuntimeErr, Statement,
 };
-use std::error::Error;
+use sqlx::Error as SqlxError;
+use std::{error::Error, time::Instant};
 use uuid::Uuid;
 
 async fn fixture() -> Result<(InstalledSqlite, SqliteRepository, DatabaseConnection), Box<dyn Error>>
@@ -55,8 +63,11 @@ fn created(issue: SessionIssue) -> Result<AuthenticatedSession, Box<dyn Error>> 
     }
 }
 
-fn limits() -> SessionLimits {
-    SessionLimits {
+fn limits() -> AuthenticationWriteLimits {
+    AuthenticationWriteLimits {
+        deadline: None,
+        max_policy_entries: 1024,
+        max_policy_bytes: 1 << 20,
         max_sessions: 4,
         max_sessions_per_user: 2,
         max_lifetime_seconds: 3600,
@@ -69,8 +80,8 @@ async fn login_retry_keeps_one_session_and_logout_survives_new_readers(
     let (installed, repository, _) = fixture().await?;
     let store = repository.authentication_store();
     let request = Uuid::new_v4();
-    let first = created(store.issue(registration(request), &limits()).await?)?;
-    let SessionIssue::Replayed(repeated) = store.issue(registration(request), &limits()).await?
+    let first = created(store.issue(registration(request), limits()).await?)?;
+    let SessionIssue::Replayed(repeated) = store.issue(registration(request), limits()).await?
     else {
         return Err("expected the original durable session on retry".into());
     };
@@ -104,7 +115,7 @@ async fn password_changes_revoke_sessions_and_defeat_an_inflight_old_password_ch
 ) -> Result<(), Box<dyn Error>> {
     let (_installed, repository, db) = fixture().await?;
     let store = repository.authentication_store();
-    let first = created(store.issue(registration(Uuid::new_v4()), &limits()).await?)?;
+    let first = created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET password='new-hash' WHERE id=1",
@@ -115,12 +126,12 @@ async fn password_changes_revoke_sessions_and_defeat_an_inflight_old_password_ch
         .await?
         .is_none());
     assert!(store
-        .issue(registration(Uuid::new_v4()), &limits())
+        .issue(registration(Uuid::new_v4()), limits())
         .await
         .is_err());
     let mut next = registration(Uuid::new_v4());
     next.verified_password_hash = "new-hash".into();
-    let next = created(store.issue(next, &limits()).await?)?;
+    let next = created(store.issue(next, limits()).await?)?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET status=1 WHERE id=1",
@@ -162,16 +173,16 @@ async fn expired_sessions_free_capacity_without_accepting_their_tokens(
 ) -> Result<(), Box<dyn Error>> {
     let (_installed, repository, _) = fixture().await?;
     let store = repository.authentication_store();
-    let first = created(store.issue(registration(Uuid::new_v4()), &limits()).await?)?;
-    created(store.issue(registration(Uuid::new_v4()), &limits()).await?)?;
+    let first = created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
+    created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
     assert!(matches!(
-        store.issue(registration(Uuid::new_v4()), &limits()).await?,
+        store.issue(registration(Uuid::new_v4()), limits()).await?,
         SessionIssue::UserLimit
     ));
     let mut next = registration(Uuid::new_v4());
     next.now = 1601;
     next.expires_at = 1900;
-    created(store.issue(next, &limits()).await?)?;
+    created(store.issue(next, limits()).await?)?;
     assert!(store
         .validate(first.session_id, 1, 1600, 1601)
         .await?
@@ -186,7 +197,13 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
     let store = repository.authentication_store();
     let now = Utc::now().timestamp();
     store
-        .change_password(1, "verified-hash", "current-fixture-hash", 1)
+        .change_password(
+            1,
+            "verified-hash".into(),
+            "current-fixture-hash".into(),
+            1,
+            limits(),
+        )
         .await?;
     let session = created(
         store
@@ -197,7 +214,7 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
                     verified_password_hash: "current-fixture-hash".into(),
                     ..registration(Uuid::new_v4())
                 },
-                &limits(),
+                limits(),
             )
             .await?,
     )?;
@@ -220,14 +237,22 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
         },
     };
     let revision = store.policy_revision().await?;
+    let budget = ByteBudget::try_new(4096)?;
+    let receipt = Shared::try_new(&budget, || DataLease::from(ByteLease::new(budget.clone())))?;
+    let role_name = "Rollback fixture";
+    let role_code = "AUTH_SCOPE_FIXTURE";
+    receipt.grow(role_name.len() + role_code.len())?;
     let mutation = || {
-        IdentityMutation::CreateRole(NewRole {
-            name: "Rollback fixture".into(),
-            code: "AUTH_SCOPE_FIXTURE".into(),
-            sort: None,
-            r#type: RoleType::Custom,
-            additional_info: None,
-        })
+        BackingOwner::new(
+            IdentityMutation::CreateRole(NewRole {
+                name: role_name.into(),
+                code: role_code.into(),
+                sort: None,
+                r#type: RoleType::Custom,
+                additional_info: None,
+            }),
+            receipt.clone(),
+        )
     };
     let present = || async {
         let row = db
@@ -241,7 +266,15 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
     };
     assert!(matches!(
         store
-            .apply_identity(&principal, revision, mutation(), 1, 1 << 20)
+            .apply_identity(
+                &principal,
+                revision,
+                mutation(),
+                AuthenticationWriteLimits {
+                    max_policy_entries: 1,
+                    ..limits()
+                }
+            )
             .await,
         Err(AuthError::Capacity)
     ));
@@ -249,13 +282,13 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
     assert_eq!(store.policy_revision().await?, revision);
 
     db.execute_unprepared(
-        "CREATE TEMP TRIGGER auth_fixture_reject BEFORE INSERT ON role
+        "CREATE TRIGGER auth_fixture_reject BEFORE INSERT ON role
          WHEN NEW.code='AUTH_SCOPE_FIXTURE'
          BEGIN SELECT RAISE(ABORT,'authentication store fixture'); END",
     )
     .await?;
     let failure = store
-        .apply_identity(&principal, revision, mutation(), 1024, 1 << 20)
+        .apply_identity(&principal, revision, mutation(), limits())
         .await;
     assert!(
         matches!(
@@ -263,7 +296,7 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
             Err(AuthError::Storage(ref cause))
                 if matches!(cause.downcast_ref::<DbErr>(),
                     Some(DbErr::Exec(RuntimeErr::SqlxError(source)) | DbErr::Query(RuntimeErr::SqlxError(source)))
-                    if matches!(source.as_ref(), sqlx::Error::Database(error)
+                    if matches!(source.as_ref(), SqlxError::Database(error)
                     if error.code().as_deref() == Some("1811")
                     && error.message() == "authentication store fixture"))
         ),
@@ -275,10 +308,92 @@ async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
     db.execute_unprepared("DROP TRIGGER auth_fixture_reject")
         .await?;
     store
-        .apply_identity(&principal, revision, mutation(), 1024, 1 << 20)
+        .apply_identity(&principal, revision, mutation(), limits())
         .await?;
     assert!(present().await?);
     assert!(store.policy_revision().await? > revision);
     repository.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn key_rotation_retires_retained_sessions_after_the_configured_limit_drops(
+) -> Result<(), Box<dyn Error>> {
+    let (_installed, repository, _) = fixture().await?;
+    let store = repository.authentication_store();
+    store
+        .bind_signing_identity("1".repeat(64), limits())
+        .await?;
+    let first = created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
+    created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
+    let lower = AuthenticationWriteLimits {
+        max_sessions: 1,
+        max_sessions_per_user: 1,
+        ..limits()
+    };
+    let expired = AuthenticationWriteLimits {
+        deadline: Some(Instant::now()),
+        ..lower
+    };
+    assert!(matches!(
+        store.bind_signing_identity("2".repeat(64), expired).await,
+        Err(AuthError::Writer(WriterError::Expired))
+    ));
+    assert!(store
+        .validate(first.session_id, 1, first.expires_at, 1002)
+        .await?
+        .is_some());
+    store.bind_signing_identity("2".repeat(64), lower).await?;
+    assert_eq!(store.active_session_count(1002).await?, 0);
+    assert!(store
+        .validate(first.session_id, 1, first.expires_at, 1002)
+        .await?
+        .is_none());
+    repository.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unchanged_signing_key_reopens_when_the_writer_cannot_rotate_all_sessions(
+) -> Result<(), Box<dyn Error>> {
+    let (installed, repository, fixture_db) = fixture().await?;
+    let store = repository.authentication_store();
+    store
+        .bind_signing_identity("1".repeat(64), limits())
+        .await?;
+    let first = created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
+    created(store.issue(registration(Uuid::new_v4()), limits()).await?)?;
+    drop(store);
+    repository.close().await?;
+    fixture_db.close().await?;
+    // Only four ordinary work units are available. Rotation must scan and revoke two sessions.
+    let config = Sqlite {
+        path: installed.path().to_path_buf(),
+        writer: SqliteWriterSettings {
+            max_work: 8,
+            completion_work: 4,
+            recovery_batch: 1,
+            ..SqliteWriterSettings::default()
+        },
+        ..Sqlite::default()
+    };
+    let original = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
+    let (reopened, _) =
+        InstalledSqlite::open_with_pool(&config, original, [0x41; 32].into()).await?;
+    let store = reopened.authentication_store();
+    store
+        .bind_signing_identity("1".repeat(64), limits())
+        .await?;
+    assert!(matches!(
+        store.bind_signing_identity("2".repeat(64), limits()).await,
+        Err(AuthError::Writer(WriterError::TooLarge))
+    ));
+    assert_eq!(store.active_session_count(1002).await?, 2);
+    assert!(store
+        .validate(first.session_id, 1, first.expires_at, 1002)
+        .await?
+        .is_some());
+    drop(store);
+    reopened.close().await?;
     Ok(())
 }

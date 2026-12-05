@@ -1,17 +1,22 @@
 //! Current AP file bytes retained in the original domain before parsing.
 
 use super::{FundedPath, AP_ENV_FILE, HOSTAPD_CONF_FILE};
+use crate::network::ap_config::ApRenderContext;
 use ng_gateway_domain::{
     domain::network::{ApMode, ApStatus, ConfigureApRequest, WifiBand, WifiSecurity},
-    error::{NGError, NGResult},
+    error::{
+        network::{ApFileFault, ApFileStage},
+        NGError, NGResult,
+    },
     web::input::RequestInput,
 };
 use ng_gateway_runtime::{admission::ByteLease, allocation::BackingOwner};
+use nix::libc;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Read},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Read, Result as StdResult},
     net::IpAddr,
     path::Path,
 };
@@ -24,13 +29,13 @@ pub(in crate::network) struct CurrentApFiles {
 
 impl CurrentApFiles {
     /// Explicit modes must agree with the legacy flag; old files retain their caller's mode.
-    pub(super) fn mode(&self, fallback: ApMode) -> io::Result<ApMode> {
+    pub(super) fn mode(&self, fallback: ApMode) -> StdResult<ApMode> {
         let Some(value) = Self::value(&self.environment, "AP_MODE", true) else {
             return Ok(fallback);
         };
         let mode = value.parse::<ApMode>()?;
         if mode == ApMode::Unavailable {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(StdErrorKind::InvalidData.into());
         }
         if let Some(value) = Self::value(&self.environment, "AP_EXCLUSIVE", true) {
             let exclusive = if value.eq_ignore_ascii_case("true") {
@@ -38,10 +43,10 @@ impl CurrentApFiles {
             } else if value.eq_ignore_ascii_case("false") {
                 false
             } else {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             };
             if exclusive != (mode == ApMode::Exclusive) {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(StdErrorKind::InvalidData.into());
             }
         }
         Ok(mode)
@@ -53,13 +58,13 @@ impl CurrentApFiles {
         context: &RequestInput<()>,
         mode: ApMode,
         restore_failed: bool,
-    ) -> io::Result<RequestInput<ApStatus>> {
+    ) -> StdResult<RequestInput<ApStatus>> {
         let mode = self.mode(mode)?;
         let original = context.origin().allocation_budget();
         if !self.hostapd.retained().is_admitted_by(original)
             || !self.environment.retained().is_admitted_by(original)
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         context.derive(|| {
             let mut credit = ByteLease::new(context.origin().allocation_budget().clone());
@@ -127,16 +132,16 @@ impl CurrentApFiles {
         None
     }
 
-    fn copy(credit: &mut ByteLease, text: &str) -> io::Result<String> {
+    fn copy(credit: &mut ByteLease, text: &str) -> StdResult<String> {
         if !credit.grow(text.len()) {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         let mut value = String::new();
         value
             .try_reserve_exact(text.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
         if value.capacity() != text.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
+            return Err(StdErrorKind::OutOfMemory.into());
         }
         value.push_str(text);
         Ok(value)
@@ -147,18 +152,18 @@ impl CurrentApFiles {
         &'a self,
         context: &RequestInput<()>,
         config: &'a ConfigureApRequest,
-    ) -> io::Result<RequestInput<super::ApRenderContext<'a>>> {
+    ) -> StdResult<RequestInput<ApRenderContext<'a>>> {
         context.check()?;
         let original = context.origin().allocation_budget();
         if !self.hostapd.retained().is_admitted_by(original)
             || !self.environment.retained().is_admitted_by(original)
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(StdErrorKind::InvalidInput.into());
         }
         let conf = |key| Self::value(&self.hostapd, key, false);
         let env = |key| Self::value(&self.environment, key, true);
         let sta = env("STA_IFACE").unwrap_or("wlan0");
-        let value = super::ApRenderContext {
+        let value = ApRenderContext {
             interface: env("AP_IFACE").unwrap_or("wlan0_ap"),
             ssid: config
                 .ssid
@@ -243,19 +248,14 @@ impl CurrentApFiles {
         )
         .map_err(NGError::network_admission)?;
         match fs::symlink_metadata(&path.value) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Ok(_) => Err(ng_gateway_domain::error::network::ApFileFault::new(
-                3,
-                ng_gateway_domain::error::network::ApFileStage::Pending,
-                &io::ErrorKind::AlreadyExists.into(),
-            )
-            .into()),
-            Err(error) => Err(ng_gateway_domain::error::network::ApFileFault::new(
-                3,
-                ng_gateway_domain::error::network::ApFileStage::Prepare,
-                &error,
-            )
-            .into()),
+            Err(error) if error.kind() == StdErrorKind::NotFound => Ok(()),
+            Ok(_) => {
+                Err(
+                    ApFileFault::new(3, ApFileStage::Pending, &StdErrorKind::AlreadyExists.into())
+                        .into(),
+                )
+            }
+            Err(error) => Err(ApFileFault::new(3, ApFileStage::Prepare, &error).into()),
         }
     }
 
@@ -291,12 +291,7 @@ impl CurrentApFiles {
         let path = FundedPath::new(context.origin().allocation_budget(), directory, Some(name))
             .map_err(NGError::network_admission)?;
         Self::read_optional(context, &path.value, Some(role))?.ok_or_else(|| {
-            ng_gateway_domain::error::network::ApFileFault::new(
-                role,
-                ng_gateway_domain::error::network::ApFileStage::Prepare,
-                &io::ErrorKind::NotFound.into(),
-            )
-            .into()
+            ApFileFault::new(role, ApFileStage::Prepare, &StdErrorKind::NotFound.into()).into()
         })
     }
 
@@ -306,13 +301,8 @@ impl CurrentApFiles {
         required: Option<u8>,
     ) -> NGResult<Option<BackingOwner<String, ByteLease>>> {
         context.check().map_err(NGError::network_admission)?;
-        let unavailable = |error: io::Error| match required {
-            Some(role) => Err(ng_gateway_domain::error::network::ApFileFault::new(
-                role,
-                ng_gateway_domain::error::network::ApFileStage::Prepare,
-                &error,
-            )
-            .into()),
+        let unavailable = |error: IoError| match required {
+            Some(role) => Err(ApFileFault::new(role, ApFileStage::Prepare, &error).into()),
             None => Ok(None),
         };
         // Follow existing regular-file symlinks, preserving the original supported input.
@@ -322,7 +312,7 @@ impl CurrentApFiles {
         };
         if !inspected.is_file() {
             return if required.is_some() {
-                unavailable(io::ErrorKind::InvalidInput.into())
+                unavailable(StdErrorKind::InvalidInput.into())
             } else {
                 Err(NGError::ServiceUnavailable)
             };
@@ -330,7 +320,7 @@ impl CurrentApFiles {
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
-        options.custom_flags(nix::libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK);
         let mut file = match options.open(path) {
             Ok(file) => file,
             Err(error) => return unavailable(error),
@@ -341,7 +331,7 @@ impl CurrentApFiles {
         };
         if !metadata.is_file() {
             return if required.is_some() {
-                unavailable(io::ErrorKind::InvalidInput.into())
+                unavailable(StdErrorKind::InvalidInput.into())
             } else {
                 Err(NGError::ServiceUnavailable)
             };
@@ -366,7 +356,7 @@ impl CurrentApFiles {
             match file.read(&mut bytes[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == StdErrorKind::Interrupted => continue,
                 Err(error) => {
                     drop(bytes);
                     drop(credit);
@@ -381,7 +371,7 @@ impl CurrentApFiles {
                 match file.read(&mut extra) {
                     Ok(0) => break,
                     Ok(_) => return Err(NGError::DataAdmission),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == StdErrorKind::Interrupted => continue,
                     Err(error) => {
                         drop(bytes);
                         drop(credit);
@@ -396,7 +386,7 @@ impl CurrentApFiles {
             Err(error) => {
                 drop(error);
                 drop(credit);
-                unavailable(io::ErrorKind::InvalidData.into())
+                unavailable(StdErrorKind::InvalidData.into())
             }
         }
     }
@@ -405,18 +395,26 @@ impl CurrentApFiles {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use crate::{network::ap_config::PreparedApConfig, request_input_fixture};
     use ng_gateway_runtime::admission::ByteBudget;
+    #[cfg(unix)]
+    use std::os::unix::fs as unix_fs;
+    use std::{
+        error::Error as StdError,
+        io::{ErrorKind as StdErrorKind, Result as StdResult},
+        str,
+    };
 
-    fn context(original: &ByteBudget) -> io::Result<RequestInput<()>> {
-        crate::request_input_fixture::input(original, || ())
+    fn context(original: &ByteBudget) -> StdResult<RequestInput<()>> {
+        request_input_fixture::input(original, || ())
     }
 
     /// The persisted physical/virtual mode survives configure and status even when fallback differs.
     #[test]
     fn explicit_native_mode_survives_rendering_and_status_without_reinterpreting_false(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(256 * 1024)?;
-        let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+        let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().to_str().ok_or("UTF8 fixture")?;
         let request = no_overrides();
@@ -447,12 +445,12 @@ mod native_input_tests {
             let status = files.status(&context, fallback, false)?;
             assert_eq!(status.ap_mode, mode);
             assert_eq!(status.sta_will_disconnect, exclusive);
-            let prepared = super::super::PreparedApConfig::receive(&view, path)?;
+            let prepared = PreparedApConfig::receive(&view, path)?;
             let env = prepared.files[0]
                 .content
                 .as_ref()
                 .ok_or("environment candidate")?;
-            let text = std::str::from_utf8(env.as_ref())?;
+            let text = str::from_utf8(env.as_ref())?;
             assert!(text.contains(&format!("AP_MODE=\"{mode}\"")));
             assert!(text.contains(&format!("AP_EXCLUSIVE=\"{exclusive}\"")));
         }
@@ -462,7 +460,7 @@ mod native_input_tests {
     /// Invalid or conflicting explicit modes fail before publication and release original credit.
     #[test]
     fn invalid_explicit_mode_cannot_be_rendered_or_reported_as_success(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(256 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -486,7 +484,7 @@ mod native_input_tests {
                     .err()
                     .ok_or("mode rendered")?
                     .kind(),
-                io::ErrorKind::InvalidData
+                StdErrorKind::InvalidData
             );
             assert_eq!(
                 files
@@ -494,7 +492,7 @@ mod native_input_tests {
                     .err()
                     .ok_or("mode reported")?
                     .kind(),
-                io::ErrorKind::InvalidData
+                StdErrorKind::InvalidData
             );
             drop(files);
             assert_eq!(original.used_bytes(), before);
@@ -517,7 +515,7 @@ mod native_input_tests {
 
     #[test]
     fn native_current_file_and_first_key_quote_trim_parsing_are_preserved(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let context = context(&original)?;
@@ -550,7 +548,7 @@ mod native_input_tests {
 
     #[test]
     fn missing_invalid_utf8_and_invalid_numeric_native_defaults_are_preserved(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -586,14 +584,14 @@ mod native_input_tests {
     #[cfg(unix)]
     #[test]
     fn original_regular_file_symlink_is_accepted_and_backing_follows_its_receiver(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
         let target = directory.path().join("target");
         let alias = directory.path().join("alias");
         fs::write(&target, b"ssid=value\n")?;
-        std::os::unix::fs::symlink(&target, &alias)?;
+        unix_fs::symlink(&target, &alias)?;
         let before = original.used_bytes();
         let value = CurrentApFiles::read_file(&context, &alias)?;
         assert_eq!(&**value, "ssid=value\n");
@@ -605,7 +603,7 @@ mod native_input_tests {
 
     #[test]
     fn file_payload_quota_refusal_precedes_allocation_and_same_domain_recovers(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -630,7 +628,7 @@ mod native_input_tests {
 
     #[test]
     fn borrowed_fields_survive_zero_headroom_and_overrides_reuse_actual_input(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -669,9 +667,9 @@ mod native_input_tests {
     /// A request view borrows its override and one captured file generation until render completes.
     #[test]
     fn rendering_borrows_one_source_generation_and_actual_override_storage(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
-        let (context, _control) = crate::request_input_fixture::revocable_input(&original, || ())?;
+        let (context, _control) = request_input_fixture::revocable_input(&original, || ())?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().to_str().ok_or("UTF8 path")?;
         fs::write(
@@ -705,14 +703,14 @@ mod native_input_tests {
                 .as_ptr()
         );
         assert_eq!(original.used_bytes(), before);
-        let prepared = super::super::PreparedApConfig::receive(&render, path)?;
+        let prepared = PreparedApConfig::receive(&render, path)?;
         drop(render);
         drop(files);
         let body = prepared.files[1]
             .content
             .as_ref()
             .ok_or("candidate missing")?;
-        let text = std::str::from_utf8(body.as_ref())?;
+        let text = str::from_utf8(body.as_ref())?;
         assert!(text.contains("ssid=first\n") && text.contains("country_code=US\n"));
         // An outside writer is not this operation's lock. Capturing one input generation does
         // not grant permission to publish over that outside mutation.
@@ -723,8 +721,7 @@ mod native_input_tests {
     }
 
     #[test]
-    fn nonregular_current_input_is_refused_before_a_read() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn nonregular_current_input_is_refused_before_a_read() -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -738,7 +735,7 @@ mod native_input_tests {
     /// Native file parsing preserves all status fields and charges only the actual owned strings.
     #[test]
     fn status_projection_preserves_native_fields_and_retains_actual_receiving_backing(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
         let root = original.used_bytes();
         let context = context(&original)?;
@@ -775,7 +772,7 @@ mod native_input_tests {
     /// Security/default semantics remain native, and overflowing frequency arithmetic is unknown.
     #[test]
     fn status_security_defaults_and_numeric_overflow_do_not_allocate_intermediates(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -817,7 +814,7 @@ mod native_input_tests {
     /// Zero/partial quota and a foreign domain cannot publish a partial status or replace origin.
     #[test]
     fn status_field_receiving_refuses_pressure_then_recovers_in_the_original_domain(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn StdError>> {
         let original = ByteBudget::try_new(128 * 1024)?;
         let context = context(&original)?;
         let directory = tempfile::tempdir()?;
@@ -837,16 +834,16 @@ mod native_input_tests {
             let pressured = original.used_bytes();
             assert!(files
                 .status(&context, ApMode::Concurrent, false)
-                .is_err_and(|error| error.kind() == io::ErrorKind::OutOfMemory));
+                .is_err_and(|error| error.kind() == StdErrorKind::OutOfMemory));
             assert_eq!(original.used_bytes(), pressured);
             drop(held);
             assert_eq!(original.used_bytes(), baseline);
         }
         let foreign = ByteBudget::try_new(128 * 1024)?;
-        let other = crate::request_input_fixture::input(&foreign, || ())?;
+        let other = request_input_fixture::input(&foreign, || ())?;
         assert!(files
             .status(&other, ApMode::Concurrent, false)
-            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput));
+            .is_err_and(|error| error.kind() == StdErrorKind::InvalidInput));
         let status = files.status(&context, ApMode::Concurrent, false)?;
         assert_eq!(status.ssid.as_deref(), Some("complete status 名称"));
         Ok(())

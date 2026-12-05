@@ -10,12 +10,20 @@ use ng_gateway_models::change::{NullablePatch, Patch};
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use serde::{
     de::{
-        DeserializeOwned, DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        DeserializeOwned, DeserializeSeed, Error as DeserializeError, IgnoredAny, MapAccess,
+        SeqAccess, Visitor,
     },
     Deserialize, Deserializer,
 };
-use serde_json::{value::RawValue, Value};
-use std::{alloc::Layout, error::Error as StdError, fmt, io, marker::PhantomData};
+use serde_json::{value::RawValue, Deserializer as SerdeJsonDeserializer, Map, Value};
+use std::{
+    alloc::Layout,
+    error::Error as StdError,
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::ErrorKind as StdErrorKind,
+    marker::PhantomData,
+    str::FromStr,
+};
 
 /// Public diagnostics never retain native input text or native error objects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,8 +34,8 @@ pub(crate) enum Failure {
     Malformed,
 }
 
-impl fmt::Display for Failure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Failure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         output.write_str(match self {
             Self::Capacity => "original JSON allocation admission refused",
             Self::Malformed => "invalid JSON input",
@@ -43,8 +51,8 @@ impl From<BoundError> for Failure {
     }
 }
 
-impl serde::de::Error for Failure {
-    fn custom<T: fmt::Display>(_: T) -> Self {
+impl DeserializeError for Failure {
+    fn custom<T: Display>(_: T) -> Self {
         Self::Malformed
     }
 }
@@ -77,7 +85,7 @@ impl Scope {
     }
 
     /// Reserve before constructing or replacing actual backing.
-    pub(crate) fn reserve<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+    pub(crate) fn reserve<E: DeserializeError>(&mut self, bytes: usize) -> Result<(), E> {
         if self.credit.grow(bytes) {
             Ok(())
         } else {
@@ -87,7 +95,7 @@ impl Scope {
     }
 
     /// Return only credit whose corresponding allocation has already retired.
-    pub(crate) fn release<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
+    pub(crate) fn release<E: DeserializeError>(&mut self, bytes: usize) -> Result<(), E> {
         let remaining = self
             .credit
             .bytes()
@@ -101,7 +109,7 @@ impl Scope {
     }
 
     /// Preserve the pinned serde_json recursion limit across borrowed raw values.
-    pub(crate) fn enter<E: serde::de::Error>(&mut self) -> Result<(), E> {
+    pub(crate) fn enter<E: DeserializeError>(&mut self) -> Result<(), E> {
         let depth = self
             .depth
             .checked_add(1)
@@ -117,7 +125,7 @@ impl Scope {
     }
 
     /// Fallibly materialize exactly one admitted UTF-8 backing allocation.
-    pub(crate) fn string<E: serde::de::Error>(&mut self, text: &str) -> Result<String, E> {
+    pub(crate) fn string<E: DeserializeError>(&mut self, text: &str) -> Result<String, E> {
         self.reserve::<E>(text.len())?;
         let mut value = String::new();
         value.try_reserve_exact(text.len()).map_err(|_| {
@@ -133,7 +141,7 @@ impl Scope {
     }
 
     /// Old and replacement vector storage both remain charged during growth.
-    pub(crate) fn push<T, E: serde::de::Error>(
+    pub(crate) fn push<T, E: DeserializeError>(
         &mut self,
         values: &mut Vec<T>,
         value: T,
@@ -177,7 +185,7 @@ impl Scope {
     /// Standard fixed-identity parsers consume a temporary admitted string.
     pub(crate) fn parsed<'de, T, D>(&mut self, deserializer: D) -> Result<T, D::Error>
     where
-        T: std::str::FromStr,
+        T: FromStr,
         D: Deserializer<'de>,
     {
         let text = String::decode(self, deserializer)?;
@@ -200,7 +208,7 @@ pub(crate) fn copy_for_validation<T: Decode>(
             let mut scope = Scope::new(input.origin().allocation_budget());
             let value = input
                 .copy_value(&mut scope)
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
             Ok((value, scope.into_credit()))
         })
         .map_err(|_| WebError::TooManyRequests)
@@ -251,11 +259,11 @@ impl Decode for String {
         impl<'de> Visitor<'de> for Text<'_> {
             type Value = String;
 
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("a string")
             }
 
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            fn visit_str<E: DeserializeError>(self, value: &str) -> Result<String, E> {
                 self.0.string(value)
             }
         }
@@ -296,7 +304,7 @@ pub(crate) fn decode_vector<'de, T: Decode, D: Deserializer<'de>>(
     impl<'de, T: Decode> Visitor<'de> for Values<'_, T> {
         type Value = Vec<T>;
 
-        fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
             output.write_str("a sequence")
         }
 
@@ -332,15 +340,15 @@ impl<T: Decode> Decode for Option<T> {
         impl<'de, T: Decode> Visitor<'de> for Optional<'_, T> {
             type Value = Option<T>;
 
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("an optional value")
             }
 
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            fn visit_none<E: DeserializeError>(self) -> Result<Self::Value, E> {
                 Ok(None)
             }
 
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            fn visit_unit<E: DeserializeError>(self) -> Result<Self::Value, E> {
                 Ok(None)
             }
 
@@ -403,7 +411,7 @@ impl Decode for (String, String) {
         impl<'de> Visitor<'de> for Pair<'_> {
             type Value = (String, String);
 
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("a pair of strings")
             }
 
@@ -445,7 +453,7 @@ pub(crate) fn from_slice<T: Decode>(
         .ok_or(Failure::Capacity)?;
     let working = original.reserve(working_bytes).ok_or(Failure::Capacity)?;
     let mut scope = Scope::new(original);
-    let mut parser = serde_json::Deserializer::from_slice(input);
+    let mut parser = SerdeJsonDeserializer::from_slice(input);
     let result = Seed::<T>(&mut scope, PhantomData)
         .deserialize(&mut parser)
         .and_then(|value| parser.end().map(|()| value));
@@ -504,7 +512,7 @@ impl Decode for Value {
             Self::Object(values) => {
                 let bound = map_bound(values.len())?;
                 scope.reserve::<Failure>(bound.peak)?;
-                let mut result = serde_json::Map::new();
+                let mut result = Map::new();
                 for (key, value) in values {
                     let key = key.copy_value(scope)?;
                     let value = value.copy_value(scope)?;
@@ -539,7 +547,7 @@ impl<'de> DeserializeSeed<'de> for Domains<'_> {
         impl<'de> Visitor<'de> for DomainValues<'_> {
             type Value = Vec<String>;
 
-            fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                 output.write_str("one to 256 exact MMS domains")
             }
 
@@ -600,7 +608,7 @@ pub(crate) fn tag(
     impl<'de> Visitor<'de> for Tag<'_> {
         type Value = usize;
 
-        fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
             output.write_str("an internally tagged object")
         }
 
@@ -616,10 +624,10 @@ pub(crate) fn tag(
                     struct Name<'a>(&'a str);
                     impl<'de> Visitor<'de> for Name<'_> {
                         type Value = bool;
-                        fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                             output.write_str("a field name")
                         }
-                        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<bool, E> {
+                        fn visit_str<E: DeserializeError>(self, text: &str) -> Result<bool, E> {
                             Ok(text == self.0)
                         }
                     }
@@ -637,10 +645,10 @@ pub(crate) fn tag(
                     struct Name<'a>(&'a [(&'static str, usize)]);
                     impl<'de> Visitor<'de> for Name<'_> {
                         type Value = usize;
-                        fn expecting(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        fn expecting(&self, output: &mut Formatter<'_>) -> FmtResult {
                             output.write_str("a known variant")
                         }
-                        fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<usize, E> {
+                        fn visit_str<E: DeserializeError>(self, text: &str) -> Result<usize, E> {
                             self.0
                                 .iter()
                                 .find_map(|(name, index)| (*name == text).then_some(*index))
@@ -664,7 +672,7 @@ pub(crate) fn tag(
             selected.ok_or_else(|| A::Error::custom("missing JSON tag"))
         }
     }
-    let mut parser = serde_json::Deserializer::from_str(value.get());
+    let mut parser = SerdeJsonDeserializer::from_str(value.get());
     let result = parser
         .deserialize_map(Tag(field, variants))
         .map_err(|_| Failure::Malformed)?;

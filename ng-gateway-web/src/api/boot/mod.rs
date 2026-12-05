@@ -1,4 +1,6 @@
 //! Boot API routes
+use ng_gateway_sdk::sdk;
+use web::{Data, ServiceConfig};
 pub(crate) mod action;
 pub(crate) mod app;
 pub(crate) mod app_sub;
@@ -28,8 +30,13 @@ pub(crate) mod user;
 mod ws;
 
 use crate::{
+    api::boot::{
+        branding::BrandingWrites,
+        system::{LoggingAccess, SettingsRead},
+    },
     ingress::{self, owner::Owner, ApiJsonLimits, JsonPolicy},
     middleware::{auth::Authentication, authorization::Authorization},
+    response::handler,
 };
 use actix_web::{
     dev::HttpServiceFactory,
@@ -51,9 +58,7 @@ impl Guard for ApiBootGuard {
         ctx.head()
             .headers()
             .get("X-Gateway-Contract")
-            .is_some_and(|value| {
-                value.as_bytes() == ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.as_bytes()
-            })
+            .is_some_and(|value| value.as_bytes() == sdk::SDK_BOOT_CONTRACT.as_bytes())
     }
 }
 
@@ -62,7 +67,7 @@ pub(crate) fn quota_management_scope(
     router_prefix: &str,
     owner: Shared<Owner>,
     policy: JsonPolicy,
-    settings: web::Data<system::SettingsRead>,
+    settings: Data<SettingsRead>,
 ) -> impl HttpServiceFactory {
     web::scope(&system::quota_mount_path(router_prefix))
         .guard(ApiBootGuard)
@@ -79,11 +84,11 @@ pub(crate) fn quota_management_scope(
 
 /// Configure all boot routes
 pub(crate) fn configure_routes(
-    cfg: &mut web::ServiceConfig,
+    cfg: &mut ServiceConfig,
     limits: ApiJsonLimits,
-    settings_read: web::Data<system::SettingsRead>,
-    branding: web::Data<branding::BrandingWrites>,
-    logging: web::Data<system::LoggingAccess>,
+    settings_read: Data<SettingsRead>,
+    branding: Data<BrandingWrites>,
+    logging: Data<LoggingAccess>,
 ) {
     cfg.configure(configure_public_routes)
         .configure(move |cfg| {
@@ -92,12 +97,12 @@ pub(crate) fn configure_routes(
 }
 
 /// Configure public routes that don't require authentication
-fn configure_public_routes(cfg: &mut web::ServiceConfig) {
+fn configure_public_routes(cfg: &mut ServiceConfig) {
     cfg.route(
         format!("{}/login", auth::ROUTER_PREFIX).as_str(),
         web::post()
             .guard(ApiBootGuard)
-            .to(crate::response::handler::RetainedHandler(auth::login)),
+            .to(handler::RetainedHandler(auth::login)),
     )
     // Upgrade endpoints consume an authenticated one-time ticket before producing 101.
     .service(web::scope(ws::ROUTER_PREFIX).configure(ws::configure_routes));
@@ -105,11 +110,11 @@ fn configure_public_routes(cfg: &mut web::ServiceConfig) {
 
 /// Protected endpoints use the persistent session and shared permission authority.
 fn configure_protected_routes(
-    cfg: &mut web::ServiceConfig,
+    cfg: &mut ServiceConfig,
     limits: ApiJsonLimits,
-    settings_read: web::Data<system::SettingsRead>,
-    branding: web::Data<branding::BrandingWrites>,
-    logging: web::Data<system::LoggingAccess>,
+    settings_read: Data<SettingsRead>,
+    branding: Data<BrandingWrites>,
+    logging: Data<LoggingAccess>,
 ) {
     cfg.service(
         web::scope("")

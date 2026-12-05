@@ -102,7 +102,7 @@ echo "[stage] runtime scripts"
 mkdir -p "${opt_dir}/systemd" "${opt_dir}/scripts"
 install -m 0644 "${REPO_ROOT}/deploy/linux/systemd/ng-gateway-ap-bootstrap.service" \
   "${opt_dir}/systemd/ng-gateway-ap-bootstrap.service"
-for unit in ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dnsmasq.service ng-gateway-ap-auto.service ng-gateway-first-boot.service; do
+for unit in ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dnsmasq.service ng-gateway-ap-auto.service ng-gateway-first-boot.service ng-gateway-installation.service; do
   src="${REPO_ROOT}/deploy/linux/systemd/${unit}"
   if [[ -f "$src" ]]; then
     cp -f "$src" "${opt_dir}/systemd/${unit}"

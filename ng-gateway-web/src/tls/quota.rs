@@ -1,6 +1,7 @@
 //! Numeric observations of the original TLS worker and signer reservations.
 
 use super::{crypto::Compiled, Error, Result};
+use chrono::Utc;
 use ng_gateway_domain::domain::resource_quota::{
     web_tls::{
         WebTlsPemFootprint, WebTlsPemQuotaSnapshot, WebTlsQuotaMode, WebTlsQuotaPolicy,
@@ -214,7 +215,7 @@ impl TlsQuota {
 impl WebTlsQuotaSource for TlsQuota {
     fn sample_tls(&self) -> Option<WebTlsQuotaSnapshot> {
         let (active, peak) = (*self.active.lock().ok()?)?;
-        let sampled_at = chrono::Utc::now();
+        let sampled_at = Utc::now();
         let accepting = !self.stop.is_cancelled()
             && !self.process.is_cancelled()
             && sampled_at.timestamp() >= active.starts

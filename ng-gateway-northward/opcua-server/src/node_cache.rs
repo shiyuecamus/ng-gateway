@@ -200,10 +200,7 @@ impl NodeCache {
         install_model: impl FnOnce(&NodeBinding, Option<&NodeBinding>) -> EncodingResult<()>,
     ) -> EncodingResult<SharedDecoded<NodeBinding>> {
         let point_id = meta.point_id;
-        if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
-            node_id.allocation_budget(),
-            &self.budget,
-        ) {
+        if !ByteBudget::is_same_domain(node_id.allocation_budget(), &self.budget) {
             return Err(Error::new(
                 StatusCode::BadInvalidArgument,
                 "Point identity belongs to another allocation domain",
@@ -358,7 +355,9 @@ impl NodeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, thread};
+    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_sdk::southward::types::{AccessMode, DataPointType};
+    use std::{cell::Cell, ptr, thread};
 
     fn metadata(point_id: i32) -> PointMeta {
         PointMeta {
@@ -369,9 +368,9 @@ mod tests {
             device_name: "device".into(),
             point_name: "point".into(),
             point_key: "key".into(),
-            data_type: ng_gateway_models::value::data_type::DataType::Float64,
-            point_type: ng_gateway_sdk::southward::types::DataPointType::Telemetry,
-            access_mode: ng_gateway_sdk::southward::types::AccessMode::ReadWrite,
+            data_type: DataType::Float64,
+            point_type: DataPointType::Telemetry,
+            access_mode: AccessMode::ReadWrite,
             unit: Some("℃".into()),
             min_value: None,
             max_value: None,
@@ -403,11 +402,11 @@ mod tests {
                 Ok(())
             })?;
         assert_eq!(committed.meta, input);
-        assert!(!std::ptr::eq::<str>(
+        assert!(!ptr::eq::<str>(
             committed.meta.channel_name.as_ref(),
             input.channel_name.as_ref()
         ));
-        assert!(!std::ptr::eq::<str>(
+        assert!(!ptr::eq::<str>(
             committed.meta.point_name.as_ref(),
             input.point_name.as_ref(),
         ));

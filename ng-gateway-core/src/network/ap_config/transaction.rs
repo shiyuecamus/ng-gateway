@@ -8,12 +8,14 @@ use ng_gateway_domain::{
     },
     web::input::RequestInput,
 };
+use nix::libc;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     future::Future,
-    io::{self, Seek, SeekFrom, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    process,
 };
 use tracing::error;
 
@@ -28,7 +30,7 @@ struct FileId {
 
 impl FileId {
     /// Native metadata is borrowed; no diagnostic or variable field is allocated.
-    fn of(value: &fs::Metadata) -> Self {
+    fn of(value: &Metadata) -> Self {
         Self {
             device: value.dev(),
             inode: value.ino(),
@@ -101,14 +103,14 @@ impl<'a> Applied<'a> {
             .is_same_domain(prepared.owner.allocation_budget())
         {
             return Err(NGError::network_admission(
-                io::ErrorKind::InvalidInput.into(),
+                StdErrorKind::InvalidInput.into(),
             ));
         }
         fs::create_dir_all(&prepared.directory.value)
             .map_err(|error| fault(3, ApFileStage::Prepare, error))?;
         let parent = OpenOptions::new()
             .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY)
+            .custom_flags(libc::O_DIRECTORY)
             .open(&prepared.directory.value)
             .map_err(|error| fault(3, ApFileStage::Prepare, error))?;
         let intent = match OpenOptions::new()
@@ -116,11 +118,11 @@ impl<'a> Applied<'a> {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&prepared.intent.value)
         {
             Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(error) if error.kind() == StdErrorKind::AlreadyExists => {
                 return Err(fault(3, ApFileStage::Pending, error))
             }
             Err(error) => return Err(fault(3, ApFileStage::Intent, error)),
@@ -195,7 +197,7 @@ impl<'a> Applied<'a> {
         bytes[26] = self.preserved;
         bytes[27] = self.published;
         bytes[28] = u8::from(self.committed);
-        bytes[32..36].copy_from_slice(&std::process::id().to_le_bytes());
+        bytes[32..36].copy_from_slice(&process::id().to_le_bytes());
         self.intent
             .seek(SeekFrom::Start(0))
             .and_then(|_| self.intent.write_all(&bytes))
@@ -220,19 +222,19 @@ impl<'a> Applied<'a> {
                     return Err(fault(
                         index as u8,
                         ApFileStage::Prepare,
-                        io::ErrorKind::InvalidInput.into(),
+                        StdErrorKind::InvalidInput.into(),
                     ))
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) if error.kind() == StdErrorKind::NotFound => None,
                 Err(error) => return Err(fault(index as u8, ApFileStage::Prepare, error)),
             };
             match fs::symlink_metadata(&file.backup.value) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == StdErrorKind::NotFound => {}
                 Ok(_) => {
                     return Err(fault(
                         index as u8,
                         ApFileStage::Preserve,
-                        io::ErrorKind::AlreadyExists.into(),
+                        StdErrorKind::AlreadyExists.into(),
                     ))
                 }
                 Err(error) => return Err(fault(index as u8, ApFileStage::Preserve, error)),
@@ -241,7 +243,7 @@ impl<'a> Applied<'a> {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&file.temporary.value)
                 .map_err(|error| fault(index as u8, ApFileStage::Stage, error))?;
             self.created |= 1 << index;
@@ -291,19 +293,9 @@ impl<'a> Applied<'a> {
             self.parent
                 .sync_all()
                 .map_err(|error| fault(3, ApFileStage::Publish, error))?;
-            #[cfg(test)]
-            if let Some((after, control)) = &self.prepared.cancel_after_publish {
-                if *after == index as u8 {
-                    control.cancel();
-                }
-            }
-            #[cfg(test)]
-            if self.prepared.fail_after_publish == Some(index as u8) {
-                return Err(fault(
-                    index as u8,
-                    ApFileStage::Publish,
-                    io::ErrorKind::Other.into(),
-                ));
+            if let Some(observe) = &self.prepared.after_publish {
+                observe(index as u8)
+                    .map_err(|error| fault(index as u8, ApFileStage::Publish, error))?;
             }
         }
         self.check()
@@ -345,19 +337,19 @@ impl<'a> Applied<'a> {
                     self.published &= !(1 << index);
                 }
                 if self.created & (1 << index) != 0 && self.staged[index].is_none() {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(StdErrorKind::InvalidData.into());
                 }
                 if let Some(owned) = self.staged[index] {
                     match fs::symlink_metadata(&file.temporary.value) {
                         Ok(metadata) if FileId::of(&metadata) == owned => {
                             fs::remove_file(&file.temporary.value)?
                         }
-                        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Ok(_) => return Err(StdErrorKind::InvalidData.into()),
+                        Err(error) if error.kind() == StdErrorKind::NotFound => {}
                         Err(error) => return Err(error),
                     }
                 }
-                Ok::<_, io::Error>(())
+                Ok::<_, IoError>(())
             })();
             if let Err(error) = result {
                 report.files[index] =
@@ -471,16 +463,16 @@ impl Drop for Applied<'_> {
 }
 
 /// The three known target roles provide context without constructing an owned message.
-fn fault(file: u8, stage: ApFileStage, error: io::Error) -> NGError {
+fn fault(file: u8, stage: ApFileStage, error: IoError) -> NGError {
     ApFileFault::new(file, stage, &error).into()
 }
 
 /// An absent target or a specific inode is a different authority from a matching pathname.
-fn verify(path: &Path, expected: Option<FileId>) -> io::Result<()> {
+fn verify(path: &Path, expected: Option<FileId>) -> StdResult<()> {
     match (fs::symlink_metadata(path), expected) {
         (Ok(metadata), Some(expected)) if FileId::of(&metadata) == expected => Ok(()),
-        (Err(error), None) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        (Err(error), None) if error.kind() == StdErrorKind::NotFound => Ok(()),
         (Err(error), _) => Err(error),
-        _ => Err(io::ErrorKind::InvalidData.into()),
+        _ => Err(StdErrorKind::InvalidData.into()),
     }
 }

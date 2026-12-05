@@ -1,9 +1,13 @@
 //! Native file-transfer facts borrow bounded segments; decoding never accesses a filesystem or grants transfer permission.
 use crate::{
-    asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES},
+    asdu::{
+        Address, Elements, Error as AsduError, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES,
+    },
+    frame,
     time::Full,
 };
 use bitfield_struct::bitfield;
+use std::iter::FusedIterator;
 
 /// File layout validation preserves lengths and original fields instead of truncating or defaulting them.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -11,7 +15,7 @@ pub enum Error {
     #[error("IEC104 type {0:?} is not a file object")]
     Type(TypeId),
     #[error(transparent)]
-    Asdu(#[from] crate::asdu::Error),
+    Asdu(#[from] AsduError),
     #[error("IEC104 file length {0} exceeds the24bit field")]
     Length(u32),
     #[error("IEC104 file value does not match {0:?}")]
@@ -273,18 +277,15 @@ impl Format {
 }
 
 /// The APDU envelope leaves236 bytes for an exact single file segment under the fixed104 header.
-pub const MAX_SEGMENT_BYTES: usize = crate::frame::MAX_DATA_BYTES - 4 - IDENTIFIER_BYTES - 3 - 4;
+pub const MAX_SEGMENT_BYTES: usize = frame::MAX_DATA_BYTES - 4 - IDENTIFIER_BYTES - 3 - 4;
 
-pub(crate) fn validate_segment(
-    identifier: Identifier,
-    payload: &[u8],
-) -> Result<(), crate::asdu::Error> {
+pub(crate) fn validate_segment(identifier: Identifier, payload: &[u8]) -> Result<(), AsduError> {
     if identifier.variable.sequence() || identifier.variable.count() != 1 || payload.len() < 7 {
-        return Err(crate::asdu::Error::Payload);
+        return Err(AsduError::Payload);
     }
     let length = usize::from(payload[6]);
     if length > MAX_SEGMENT_BYTES || payload.len() != 7 + length {
-        return Err(crate::asdu::Error::Payload);
+        return Err(AsduError::Payload);
     }
     Ok(())
 }
@@ -475,7 +476,7 @@ impl<'a> Iterator for Objects<'a> {
     }
 }
 impl ExactSizeIterator for Objects<'_> {}
-impl std::iter::FusedIterator for Objects<'_> {}
+impl FusedIterator for Objects<'_> {}
 
 /// Caller-owned serialization validates every object and byte budget before changing the output.
 pub struct Encoding<'a> {
@@ -494,13 +495,13 @@ impl Encoding<'_> {
         }
         let body = if format == Format::Segment {
             if self.objects.len() != 1 || self.identifier.variable.sequence() {
-                return Err(crate::asdu::Error::Payload.into());
+                return Err(AsduError::Payload.into());
             }
             let Value::Segment { data, .. } = self.objects[0].value else {
                 return Err(Error::Object(self.identifier.type_id));
             };
             if data.len() > MAX_SEGMENT_BYTES {
-                return Err(crate::asdu::Error::Payload.into());
+                return Err(AsduError::Payload.into());
             }
             3 + 4 + data.len()
         } else {

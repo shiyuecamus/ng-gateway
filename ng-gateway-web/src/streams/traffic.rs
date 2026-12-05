@@ -1,6 +1,7 @@
 //! Measure the original connection's traffic admission and ACK lifecycle.
 
 use super::{record_peak, record_refusal};
+use chrono::Utc;
 use ng_gateway_domain::{
     domain::resource_quota::{
         websocket_traffic::WebSocketTrafficQuotaSnapshot, QuotaAmount, QuotaUsage,
@@ -95,7 +96,7 @@ impl StreamTraffic {
         WebSocketTrafficQuotaSnapshot {
             owner_id,
             policy_revision: QuotaAmount(1),
-            sampled_at: chrono::Utc::now(),
+            sampled_at: Utc::now(),
             accepting,
             active_acknowledgements: QuotaUsage {
                 limit: capacity.into(),

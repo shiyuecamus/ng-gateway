@@ -4,18 +4,22 @@
 //! This owner has no socket or task and never confuses counter progress with Current.
 
 use super::projection::{Projection, Samples};
-use crate::config::{config_error, PathStep};
+use crate::{
+    config::{config_error, PathStep},
+    goose::catalog::SourceOwner,
+};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::sample::{Freshness, SampleOrigin};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, SampleIngress},
+    ingress::{IngressGeneration, IngressWork, SampleIngress},
     southward::{
         transport::ethernet::{EthernetCaptureRegistry, EthernetRuntimeLease},
         RuntimeDevice, RuntimePoint,
     },
 };
+use supervision::Reception as SupervisionReception;
 
 use ng_proto_iec61850::{
     asn1::retention::Pool,
@@ -30,6 +34,7 @@ use ng_proto_iec61850::{
     },
 };
 use std::{
+    fmt::Display,
     mem::size_of,
     sync::Arc,
     time::{Duration, Instant},
@@ -105,7 +110,7 @@ pub struct Model {
     /// A host-compiled source retains its inseparable original/type byte admission.
     /// Direct native declarations have no host engineering catalogue; their entire
     /// model is independently admitted by the Ethernet registry in `Source::new`.
-    pub(crate) originals: Option<super::catalog::SourceOwner>,
+    pub(crate) originals: Option<SourceOwner>,
 }
 
 /// Complete source/projection validation has no ingress generation, socket or delivery authority.
@@ -114,7 +119,7 @@ pub(super) struct CompiledModel {
     pub projection: Projection,
     pub policy: Policy,
     pub memory: EthernetRuntimeLease,
-    pub originals: Option<super::catalog::SourceOwner>,
+    pub originals: Option<SourceOwner>,
 }
 impl Model {
     /// Compile the complete model before activation; acquiring a generation belongs to connect.
@@ -233,9 +238,9 @@ pub struct Source {
     /// The complete owned graph and all cursors are destroyed before returning admission.
     _model_memory: EthernetRuntimeLease,
     /// Complete originals and type graphs remain admitted through source retirement/destruction.
-    _originals: Option<super::catalog::SourceOwner>,
+    _originals: Option<SourceOwner>,
     /// Reusable Core preparation credit retires after every live sample owner.
-    work: ng_gateway_sdk::ingress::IngressWork,
+    work: IngressWork,
 }
 
 impl Source {
@@ -341,7 +346,7 @@ impl Source {
     pub fn receive(&mut self, frame: Frame<'_>, reception: Reception) -> DriverResult<Outcome> {
         let wall = reception.received_utc;
         self.advance(reception.processed_at, reception.processed_utc)?;
-        let timing = supervision::Reception {
+        let timing = SupervisionReception {
             received_at_ms: self.elapsed(reception.received_at)?,
             processed_at_ms: self.elapsed(reception.processed_at)?,
         };
@@ -508,7 +513,7 @@ fn elapsed(origin: Instant, at: Instant) -> DriverResult<u64> {
 }
 
 /// Protocol/ingress failures are translated only at this actual driver/host boundary.
-fn protocol_error(cause: impl std::fmt::Display) -> DriverError {
+fn protocol_error(cause: impl Display) -> DriverError {
     DriverError::SessionError(cause.to_string())
 }
 

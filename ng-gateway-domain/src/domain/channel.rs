@@ -1,5 +1,9 @@
 use super::common::SortParams;
 use crate::{
+    authentication::ChannelCreationGrant,
+    domain::{
+        configuration::ConfigurationView, engineering_publication::EngineeringPublicationRecord,
+    },
     enums::common::{CollectionType, ReportType, Status},
     error::PolicyError,
 };
@@ -31,11 +35,10 @@ pub struct ChannelInfo {
     pub can_activate: bool,
     /// Persisted desired/applied state, distinct from current connection health.
     #[serde(skip_deserializing)]
-    pub configuration: Option<crate::domain::configuration::ConfigurationView>,
+    pub configuration: Option<ConfigurationView>,
     /// Provenance only for the displayed desired revision; ordinary edits do not inherit it.
     #[serde(skip_deserializing)]
-    pub engineering_publication:
-        Option<crate::domain::engineering_publication::EngineeringPublicationRecord>,
+    pub engineering_publication: Option<EngineeringPublicationRecord>,
     pub id: i32,
     pub name: String,
     pub driver_id: i32,
@@ -58,6 +61,8 @@ pub struct ChannelInfo {
 #[derive(Clone, Debug, PartialEq, Deserialize, Validate, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewChannel {
+    /// Initial runtime state explicitly applied by the database writer.
+    pub status: Status,
     pub name: String,
     pub driver_id: i32,
     pub collection_type: CollectionType,
@@ -66,6 +71,17 @@ pub struct NewChannel {
     #[validate(custom(function = "validate_connection_policy"))]
     pub connection_policy: ConnectionPolicy,
     pub driver_config: Json,
+}
+
+/// User-requested configuration and server-only permission evidence for one creation.
+#[derive(Debug, Serialize)]
+pub struct ChannelCreation {
+    /// Requested fields used for topology preparation and persistence.
+    #[serde(flatten)]
+    pub channel: NewChannel,
+    /// The writer verifies this grant against the current database before inserting.
+    #[serde(skip)]
+    pub authority: ChannelCreationGrant,
 }
 
 /// Complete change to an existing channel configuration.

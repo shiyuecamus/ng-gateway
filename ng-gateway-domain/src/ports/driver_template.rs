@@ -2,6 +2,7 @@
 
 use crate::error::StorageResult;
 use async_trait::async_trait;
+use serde_json::Value;
 
 /// Template identity and unmodified schema saved with an installed registration.
 pub struct DriverTemplateSource {
@@ -12,7 +13,7 @@ pub struct DriverTemplateSource {
     /// Boot contract embedded in an exported template.
     pub boot_contract: String,
     /// Exact persisted JSON supplied to template parsing.
-    pub metadata: serde_json::Value,
+    pub metadata: Value,
 }
 
 /// Installed driver templates queried by their saved IDs.

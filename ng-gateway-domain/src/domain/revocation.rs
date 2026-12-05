@@ -1,6 +1,8 @@
 //! Startup-only budgets for irreversible host revocation knowledge.
 
+use ng_gateway_sdk::revocation::CrlGeneration;
 use serde::{Deserialize, Serialize};
+use std::mem;
 
 /// Count and bytes remain held through the real host transaction completion.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,10 +35,7 @@ impl RevocationLimits {
         if !(1..=65536).contains(&self.max_scopes)
             || !(1..=1024).contains(&self.max_pending)
             || !(1..=256).contains(&self.max_generations)
-            || self.max_pending_bytes
-                < self.max_generations
-                    * std::mem::size_of::<ng_gateway_sdk::revocation::CrlGeneration>()
-                    + 256
+            || self.max_pending_bytes < self.max_generations * mem::size_of::<CrlGeneration>() + 256
             || self.max_pending_bytes > 64 * 1024 * 1024
         {
             return Err("invalid host revocation admission budgets");

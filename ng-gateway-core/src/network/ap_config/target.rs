@@ -2,13 +2,13 @@
 
 use super::{current::CurrentApFiles, update::Interface};
 use ng_gateway_domain::{
-    domain::network::{ApMode, NetworkCapabilities},
+    domain::network::{ApMode, NetworkCapabilities, WirelessInterfaceCapability},
     error::{
         network::{ApFileFault, ApFileStage},
-        NGResult,
+        NGError, NGResult,
     },
 };
-use std::io;
+use std::io::ErrorKind as StdErrorKind;
 
 /// One selected interface and its actual phy remain borrowed from the same input snapshot.
 pub(super) struct ApTarget<'a> {
@@ -36,13 +36,12 @@ impl<'a> ApTarget<'a> {
         let configured = CurrentApFiles::value(env, "AP_IFACE", true);
         let (interface, phy) = match caps.ap_mode {
             ApMode::DedicatedCard => {
-                let suitable =
-                    |value: &&ng_gateway_domain::domain::network::WirelessInterfaceCapability| {
-                        value.name != sta.name
-                            && !value.phy.is_empty()
-                            && value.phy != sta.phy
-                            && value.supports_ap()
-                    };
+                let suitable = |value: &&WirelessInterfaceCapability| {
+                    value.name != sta.name
+                        && !value.phy.is_empty()
+                        && value.phy != sta.phy
+                        && value.supports_ap()
+                };
                 let preferred = caps
                     .wireless_interfaces
                     .iter()
@@ -92,6 +91,6 @@ impl<'a> ApTarget<'a> {
 }
 
 /// Inconsistent native identity is an operation failure, never fabricated hardware success.
-fn unusable() -> ng_gateway_domain::error::NGError {
-    ApFileFault::new(0, ApFileStage::Prepare, &io::ErrorKind::Unsupported.into()).into()
+fn unusable() -> NGError {
+    ApFileFault::new(0, ApFileStage::Prepare, &StdErrorKind::Unsupported.into()).into()
 }

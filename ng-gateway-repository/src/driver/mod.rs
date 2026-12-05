@@ -1,10 +1,14 @@
 mod mutation;
 mod read;
+mod registration;
 
 use crate::{
+    artifact_journal::{self, PublicationAuthority, Role},
     control_authority::ControlAuthorityRepository,
-    control_operation::ControlError,
+    control_operation::{native::AuditArguments, ControlError},
+    driver::registration::{Register, Remove},
     persistence::{
+        artifact_catalog,
         channel::{Column as ChannelColumn, Entity as Channel},
         device::Entity as Device,
         driver::{
@@ -13,6 +17,7 @@ use crate::{
         },
         integer_enum::{OsArch as StoredOsArch, OsType as StoredOsType},
     },
+    writer::{input as writer_input, SqliteWriter},
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
@@ -26,6 +31,7 @@ use ng_gateway_domain::{
     enums::common::{EntityType, OsArch, OsType},
     error::{storage::StorageError, NGError, NGResult, StorageResult},
     ports::{
+        artifact_publication::{ArtifactPublication, PendingPublication},
         driver_read::{DriverRead, DriverReadError, DriverReader, DriverRows},
         driver_registration::{DriverArtifactReader, DriverInstallation, DriverRegistrationStore},
         driver_template::{DriverTemplateReader, DriverTemplateSource},
@@ -40,17 +46,28 @@ use ng_gateway_runtime::{
 use read::DriverSnapshot;
 use sea_orm::{
     ActiveValue, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Value,
 };
+use std::{path::Path, sync::Arc};
 
 /// Retains the installed pool for driver records and their template metadata.
 pub(crate) struct InstalledDriverCatalog {
     db: DatabaseConnection,
+    writer: Arc<SqliteWriter>,
+    artifact_authority: PublicationAuthority,
 }
 
 impl InstalledDriverCatalog {
-    pub(crate) fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+    pub(crate) fn new(
+        db: DatabaseConnection,
+        writer: Arc<SqliteWriter>,
+        artifact_authority: PublicationAuthority,
+    ) -> Self {
+        Self {
+            db,
+            writer,
+            artifact_authority,
+        }
     }
 }
 
@@ -194,7 +211,43 @@ impl DriverArtifactReader for InstalledDriverCatalog {
 }
 
 #[async_trait]
+impl ArtifactPublication for InstalledDriverCatalog {
+    async fn prepare_publication(
+        &self,
+        temporary: &Path,
+        target: &Path,
+        digest: &str,
+    ) -> NGResult<Box<dyn PendingPublication>> {
+        artifact_journal::prepare(
+            &self.db,
+            &self.artifact_authority,
+            Role::Driver,
+            temporary,
+            target,
+            digest,
+        )
+        .await
+    }
+}
+
+#[async_trait]
 impl DriverRegistrationStore for InstalledDriverCatalog {
+    async fn registered_artifact(&self, path: &str, checksum: &str) -> StorageResult<Option<i32>> {
+        let rows = Driver::find()
+            .select_only()
+            .column(DriverColumn::Id)
+            .filter(DriverColumn::Path.eq(path))
+            .filter(DriverColumn::Checksum.eq(checksum))
+            .limit(2)
+            .into_tuple::<i32>()
+            .all(&self.db)
+            .await
+            .map_err(StorageError::database)?;
+        Ok(match rows.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        })
+    }
     async fn has_version(&self, driver_type: &str, version: &str) -> StorageResult<bool> {
         let count = Driver::find()
             .filter(DriverColumn::DriverType.eq(driver_type))
@@ -210,10 +263,20 @@ impl DriverRegistrationStore for InstalledDriverCatalog {
         driver: NewDriver,
         receiving: &Shared<DataLease>,
     ) -> NGResult<BackingOwner<DriverInfo, ByteLease>> {
-        mutation::create(DriverActiveModel::from(driver), &self.db, receiving)
+        let cost =
+            artifact_catalog::registration_cost(&driver, self.writer.application_work_limit())?;
+        self.writer
+            .submit(cost, || {
+                let input = self.writer.retain_input(cost.bytes)?;
+                let mut definition = driver;
+                writer_input::compact_numbers(&mut definition.metadata);
+                Ok(Register {
+                    _input: input,
+                    driver: definition,
+                    receiving: receiving.clone(),
+                })
+            })
             .await
-            .map(|inserted| inserted.map(DriverInfo::from))
-            .map_err(|error| error.into_received_error(receiving))
     }
 
     async fn remove(
@@ -221,20 +284,14 @@ impl DriverRegistrationStore for InstalledDriverCatalog {
         id: i32,
         receiving: &Shared<DataLease>,
     ) -> NGResult<Option<BackingOwner<String, ByteLease>>> {
-        if DriverRepository::read_by_id(&self.db, id, receiving)
-            .await?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        let transaction = self.db.begin().await.map_err(StorageError::database)?;
-        let artifact = DriverRepository::delete(id, &transaction, receiving, |record| {
-            record.map(|record| record.path)
-        })
-        .await
-        .map_err(|error| error.into_received_error(receiving))?;
-        transaction.commit().await.map_err(StorageError::database)?;
-        Ok(Some(artifact))
+        self.writer
+            .submit(Remove::admission(), || {
+                Ok(Remove {
+                    id,
+                    receiving: receiving.clone(),
+                })
+            })
+            .await
     }
 }
 
@@ -301,14 +358,14 @@ impl DriverRepository {
         id: i32,
         transaction: &DatabaseTransaction,
         receiving: &Shared<DataLease>,
-        select: impl FnOnce(BackingOwner<DriverModel, ByteLease>) -> T,
+        select: impl FnOnce(BackingOwner<DriverModel, ByteLease>) -> Result<T, DriverMutationError>,
     ) -> Result<T, DriverMutationError> {
         ControlAuthorityRepository::guard_driver_mutation(transaction, id, receiving).await?;
         let record = Self::read_transaction(transaction, id, receiving)
             .await?
             .ok_or(DriverMutationError::NotFound(id))?;
-        let result = select(record);
-        let mut args = crate::control_operation::native::AuditArguments::new(receiving)?;
+        let result = select(record)?;
+        let mut args = AuditArguments::new(receiving)?;
         args.int(id)?;
         let channel = args
             .one(
@@ -324,7 +381,7 @@ impl DriverRepository {
         {
             return Err(DriverMutationError::InUse(id));
         }
-        let mut args = crate::control_operation::native::AuditArguments::new(receiving)?;
+        let mut args = AuditArguments::new(receiving)?;
         args.int(id)?;
         let deleted = args
             .execute(transaction, "DELETE FROM driver WHERE id=?")
@@ -348,42 +405,43 @@ pub enum DriverMutationError {
     Artifact(#[from] DriverArtifactIdentityError),
     #[error("driver mutation requires an explicit persisted id")]
     MissingId,
-    /// The pooled INSERT completed; its row remains visible and must never be auto-replayed.
-    #[error("driver INSERT committed as row {0}, but receiving its complete model was refused")]
-    CommittedResultReceiving(i64),
     #[error("driver {0} does not exist")]
     NotFound(i32),
+    #[error("built-in driver {0} cannot be uninstalled")]
+    BuiltIn(i32),
     #[error("driver {0} still has configured channels")]
     InUse(i32),
 }
 
 impl DriverMutationError {
     /// Retain artifact-refresh diagnostic copies in the caller's original receiving domain.
-    pub fn into_received_error(self, receiving: &DataLease) -> ng_gateway_domain::error::NGError {
+    pub fn into_received_error(self, receiving: &DataLease) -> NGError {
         match self {
             Self::Control(error) => error.into_received_error(receiving),
             Self::Database(error) => StorageError::database(error).into(),
             error => {
-                let make: fn(String) -> ng_gateway_domain::error::NGError =
-                    if matches!(error, Self::InUse(_)) {
-                        ng_gateway_domain::error::NGError::ConfigurationConflict
+                let make: fn(String) -> NGError =
+                    if matches!(error, Self::InUse(_) | Self::BuiltIn(_)) {
+                        NGError::ConfigurationConflict
                     } else {
-                        ng_gateway_domain::error::NGError::ConfigurationError
+                        NGError::ConfigurationError
                     };
                 match receiving.format(format_args!("{error}")) {
                     Ok(message) => make(message),
-                    Err(_) => ng_gateway_domain::error::NGError::DataAdmission,
+                    Err(_) => NGError::DataAdmission,
                 }
             }
         }
     }
 }
 
-impl From<DriverMutationError> for ng_gateway_domain::error::NGError {
+impl From<DriverMutationError> for NGError {
     fn from(error: DriverMutationError) -> Self {
         match error {
             DriverMutationError::Control(error) => error.into(),
-            DriverMutationError::InUse(_) => Self::ConfigurationConflict(error.to_string()),
+            DriverMutationError::InUse(_) | DriverMutationError::BuiltIn(_) => {
+                Self::ConfigurationConflict(error.to_string())
+            }
             DriverMutationError::Database(error) => StorageError::database(error).into(),
             error => Self::ConfigurationError(error.to_string()),
         }
@@ -393,7 +451,7 @@ impl From<DriverMutationError> for ng_gateway_domain::error::NGError {
 /// Only Set fields participate in SeaORM UPDATE; Unchanged and NotSet keep stored identity.
 fn changed_value<'a, T>(proposed: &'a ActiveValue<T>, stored: &'a T) -> &'a T
 where
-    T: Into<sea_orm::Value>,
+    T: Into<Value>,
 {
     match proposed {
         ActiveValue::Set(value) => value,

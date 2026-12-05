@@ -1,5 +1,6 @@
 //! Host-local views of the opaque models that a native driver actually converted.
 
+use crate::native_operation::ComponentBackend;
 use ng_gateway_domain::error::{NGError, NGResult};
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_native::{
@@ -11,19 +12,24 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{Buffer, Shared},
 };
-#[cfg(test)]
-use ng_gateway_sdk::southward::RuntimeChannel;
 use ng_gateway_sdk::{
     ffi::abi::{NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED},
     ffi::driver_properties::{self as properties, ParameterDefault},
     southward::{
         model::ConnectionPolicy,
         types::{AccessMode, DataPointType, ReportType, Status},
-        RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
 };
-use std::{alloc::Layout, io, sync::Arc};
+use properties::{Action, Channel, Device, Parameter, Point};
+use serde_json::Value;
+use std::{
+    alloc::Layout,
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    str as std_str,
+    sync::Arc,
+};
 
 #[derive(Debug)]
 pub(super) struct NativeModel<T: 'static> {
@@ -46,15 +52,8 @@ impl<T: 'static> NativeModel<T> {
 
 /// Channel metadata used by Core. Protocol configuration stays in the issuing image.
 #[derive(Debug)]
-enum ChannelOwner {
-    Native(NativeModel<properties::Channel>),
-    #[cfg(test)]
-    Linked(Arc<dyn RuntimeChannel>),
-}
-
-#[derive(Debug)]
 pub(crate) struct RuntimeChannelView {
-    owner: ChannelOwner,
+    owner: ComponentBackend<NativeModel<Channel>, Arc<dyn RuntimeChannel>>,
     _arc: Option<ByteLease>,
 }
 
@@ -70,103 +69,92 @@ impl RuntimeChannelView {
             _ => None,
         })?;
         Ok(Arc::new(Self {
-            owner: ChannelOwner::Native(model),
+            owner: ComponentBackend::Native(model),
             _arc: Some(credit),
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_linked(channel: Arc<dyn RuntimeChannel>) -> Arc<Self> {
+    pub(super) fn from_linked(channel: Arc<dyn RuntimeChannel>) -> Arc<Self> {
         Arc::new(Self {
-            owner: ChannelOwner::Linked(channel),
+            owner: ComponentBackend::Fixture(channel),
             _arc: None,
         })
     }
 
     pub(super) fn raw(&self) -> NGResult<&Shared<NativeObject>> {
         match &self.owner {
-            ChannelOwner::Native(native) => Ok(&native.raw),
-            #[cfg(test)]
-            ChannelOwner::Linked(_) => Err(wrong_role()),
+            ComponentBackend::Native(native) => Ok(&native.raw),
+            ComponentBackend::Fixture(_) => Err(wrong_role()),
         }
     }
 
-    #[cfg(test)]
     pub(super) fn linked(&self) -> NGResult<&Arc<dyn RuntimeChannel>> {
         match &self.owner {
-            ChannelOwner::Linked(linked) => Ok(linked),
-            ChannelOwner::Native(_) => Err(wrong_role()),
+            ComponentBackend::Fixture(linked) => Ok(linked),
+            ComponentBackend::Native(_) => Err(wrong_role()),
         }
     }
 
     pub fn id(&self) -> i32 {
         match &self.owner {
-            ChannelOwner::Native(model) => model.fields.id,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.id(),
+            ComponentBackend::Native(model) => model.fields.id,
+            ComponentBackend::Fixture(model) => model.id(),
         }
     }
 
     pub fn name(&self) -> &str {
         match &self.owner {
-            ChannelOwner::Native(model) => &model.fields.name,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.name(),
+            ComponentBackend::Native(model) => &model.fields.name,
+            ComponentBackend::Fixture(model) => model.name(),
         }
     }
 
     pub fn driver_id(&self) -> i32 {
         match &self.owner {
-            ChannelOwner::Native(model) => model.fields.driver_id,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.driver_id(),
+            ComponentBackend::Native(model) => model.fields.driver_id,
+            ComponentBackend::Fixture(model) => model.driver_id(),
         }
     }
 
     pub fn report_type(&self) -> ReportType {
         match &self.owner {
-            ChannelOwner::Native(model) => model.fields.report_type,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.report_type(),
+            ComponentBackend::Native(model) => model.fields.report_type,
+            ComponentBackend::Fixture(model) => model.report_type(),
         }
     }
 
     pub fn period(&self) -> Option<u32> {
         match &self.owner {
-            ChannelOwner::Native(model) => model.fields.period,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.period(),
+            ComponentBackend::Native(model) => model.fields.period,
+            ComponentBackend::Fixture(model) => model.period(),
         }
     }
 
     pub fn status(&self) -> Status {
         match &self.owner {
-            ChannelOwner::Native(model) => model.fields.status,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.status(),
+            ComponentBackend::Native(model) => model.fields.status,
+            ComponentBackend::Fixture(model) => model.status(),
         }
     }
 
     pub fn connection_policy(&self) -> &ConnectionPolicy {
         match &self.owner {
-            ChannelOwner::Native(model) => &model.fields.connection_policy,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.connection_policy(),
+            ComponentBackend::Native(model) => &model.fields.connection_policy,
+            ComponentBackend::Fixture(model) => model.connection_policy(),
         }
     }
 
     pub fn collectable(&self) -> bool {
         match &self.owner {
-            ChannelOwner::Native(model) => model.fields.collectable,
-            #[cfg(test)]
-            ChannelOwner::Linked(model) => model.collectable(),
+            ComponentBackend::Native(model) => model.fields.collectable,
+            ComponentBackend::Fixture(model) => model.collectable(),
         }
     }
 }
 
 #[derive(Debug)]
 pub(super) struct NativeDevice {
-    pub(super) model: NativeModel<properties::Device>,
+    pub(super) model: NativeModel<Device>,
     _arc: ByteLease,
 }
 
@@ -205,7 +193,7 @@ impl RuntimeDevice for NativeDevice {
 
 #[derive(Debug)]
 pub(super) struct NativePoint {
-    pub(super) model: NativeModel<properties::Point>,
+    pub(super) model: NativeModel<Point>,
     transform: Transform,
     _arc: ByteLease,
 }
@@ -280,7 +268,7 @@ impl RuntimePoint for NativePoint {
 
 #[derive(Debug)]
 pub(super) struct NativeAction {
-    pub(super) model: NativeModel<properties::Action>,
+    pub(super) model: NativeModel<Action>,
     inputs: Buffer<Arc<dyn RuntimeParameter>>,
     _arc: ByteLease,
 }
@@ -341,7 +329,7 @@ impl RuntimeAction for NativeAction {
 
 #[derive(Debug)]
 struct NativeParameter {
-    fields: Shared<properties::Parameter>,
+    fields: Shared<Parameter>,
     transform: Transform,
     _arc: ByteLease,
 }
@@ -359,7 +347,7 @@ impl RuntimeParameter for NativeParameter {
     fn required(&self) -> bool {
         self.fields.required
     }
-    fn default_value(&self) -> Option<&serde_json::Value> {
+    fn default_value(&self) -> Option<&Value> {
         match &self.fields.default_value {
             ParameterDefault::Absent => None,
             ParameterDefault::Present(value) => Some(value),
@@ -382,13 +370,13 @@ impl RuntimeParameter for NativeParameter {
     }
 }
 
-fn reserve_arc<T>(original: &ByteBudget) -> io::Result<ByteLease> {
+fn reserve_arc<T>(original: &ByteBudget) -> StdResult<ByteLease> {
     let (layout, _) = Layout::new::<[usize; 2]>()
         .extend(Layout::new::<T>())
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
+        .map_err(|_| StdErrorKind::InvalidInput)?;
     original
         .reserve(layout.pad_to_align().size())
-        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+        .ok_or_else(|| StdErrorKind::OutOfMemory.into())
 }
 
 fn wrong_role() -> NGError {
@@ -402,18 +390,17 @@ pub(super) fn convert(
     model: DriverConfiguration<'_>,
 ) -> NGResult<(Shared<NativeObject>, DriverProperties)> {
     let receipt = factory.convert_driver_model(model).map_err(|error| {
-        #[cfg(feature = "phase01-observation")]
         observe_conversion_refusal("native conversion", original, &error);
         factory_error(error)
     })?;
     if receipt.detail_admission_failed {
-        return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+        return Err(IoError::from(StdErrorKind::OutOfMemory).into());
     }
     if receipt.status != NG_STATUS_OK {
         if let Some(detail) = receipt
             .detail
             .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|bytes| std_str::from_utf8(bytes).ok())
         {
             return Err(NGError::DriverError(detail.into()));
         }
@@ -424,17 +411,15 @@ pub(super) fn convert(
     let properties = factory
         .driver_properties(&raw, identity, original.limit())
         .map_err(|error| {
-            #[cfg(feature = "phase01-observation")]
             observe_conversion_refusal("property receive", original, &error);
             factory_error(error)
         })?;
     Ok((raw, properties))
 }
 
-#[cfg(feature = "phase01-observation")]
 fn observe_conversion_refusal(stage: &'static str, original: &ByteBudget, error: &FactoryError) {
     if matches!(error, FactoryError::Status(NG_STATUS_RESOURCE_LIMIT))
-        || matches!(error, FactoryError::Io(error) if error.kind() == io::ErrorKind::OutOfMemory)
+        || matches!(error, FactoryError::Io(error) if error.kind() == StdErrorKind::OutOfMemory)
     {
         tracing::warn!(
             stage,
@@ -449,7 +434,7 @@ pub(super) fn factory_error(error: FactoryError) -> NGError {
     match error {
         FactoryError::Io(error) => error.into(),
         FactoryError::Status(NG_STATUS_RESOURCE_LIMIT) => {
-            io::Error::from(io::ErrorKind::OutOfMemory).into()
+            IoError::from(StdErrorKind::OutOfMemory).into()
         }
         FactoryError::Status(NG_STATUS_RESOURCE_RETIRED) => NGError::ServiceUnavailable,
         error => NGError::DriverError(error.to_string()),

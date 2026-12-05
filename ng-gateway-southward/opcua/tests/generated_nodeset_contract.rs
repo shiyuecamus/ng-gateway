@@ -8,8 +8,8 @@ use opcua_types::{
     admission::{buffer::StagedVec, DecodeScope},
     namespaces::{mapper::NodeSetNamespaceMapper, NamespaceMap},
     numeric_range::NumericRange,
-    AttributeId, DataEncoding, NodeClass, NodeId, QualifiedName, StatusCode, TimestampsToReturn,
-    Variant,
+    AttributeId, DataEncoding, Error as OpcuaTypesError, NodeClass, NodeId, QualifiedName,
+    StatusCode, TimestampsToReturn, Variant,
 };
 use std::error::Error;
 
@@ -30,7 +30,7 @@ fn current_generated_all_node_classes_use_original_namespace_bindings() -> Resul
     for _ in 0..8 {
         nodes.push_with(|| {
             loaded.next().ok_or_else(|| {
-                opcua_types::Error::new(
+                OpcuaTypesError::new(
                     StatusCode::BadInternalError,
                     "Generated NodeSet ended before all eight classes",
                 )

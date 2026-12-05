@@ -24,7 +24,8 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use serde_json::{json, Value};
-use std::{io, mem::size_of, time::Duration};
+use std::{io::Error as IoError, iter, mem::size_of, time::Duration};
+use test::TestRequest;
 use uuid::Uuid;
 
 type Reply = RequestInput<WebResult<WebResponse<ControlOperationResponse>>>;
@@ -33,7 +34,7 @@ type Reply = RequestInput<WebResult<WebResponse<ControlOperationResponse>>>;
 fn received_json_error(receiving: &Shared<DataLease>, input: &[u8]) -> TestResult<NGError> {
     match json_copy::parse_slice(receiving, input) {
         Err(CopyError::Json(error)) => Ok(NGError::Json(error)),
-        _ => Err(io::Error::other("expected an admitted native JSON error").into()),
+        _ => Err(IoError::other("expected an admitted native JSON error").into()),
     }
 }
 
@@ -45,7 +46,7 @@ fn assert_error_wire(
     baseline: usize,
 ) -> TestResult {
     let expected_wire = serde_json::to_vec(&expected)?;
-    let request = test::TestRequest::get().to_http_request();
+    let request = TestRequest::get().to_http_request();
     let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), expected.status_code());
     assert!(response
@@ -74,7 +75,7 @@ async fn submit_json_and_timeout_keep_native_wire_and_last_alias() -> TestResult
     let baseline = original.used_bytes();
     let mut deep = vec![b'['; 129];
     deep.extend_from_slice(b"null");
-    deep.extend(std::iter::repeat_n(b']', 129));
+    deep.extend(iter::repeat_n(b']', 129));
     for source in [
         b"{\"broken\":[true,".as_slice(),
         b"[1,]".as_slice(),
@@ -85,10 +86,10 @@ async fn submit_json_and_timeout_keep_native_wire_and_last_alias() -> TestResult
         let expected = WebError::from(NGError::Json(
             serde_json::from_slice::<Value>(source)
                 .err()
-                .ok_or_else(|| io::Error::other("native oracle succeeded"))?,
+                .ok_or_else(|| IoError::other("native oracle succeeded"))?,
         ));
         let WebError::InternalError(message) = &expected else {
-            return Err(io::Error::other("native JSON mapping changed").into());
+            return Err(IoError::other("native JSON mapping changed").into());
         };
         let input = receiving(&owner)?;
         let error = received_json_error(input.storage_credit(), source)?;
@@ -107,7 +108,7 @@ async fn submit_json_and_timeout_keep_native_wire_and_last_alias() -> TestResult
     ] {
         let expected = WebError::from(NGError::Timeout(duration));
         let WebError::BadRequest(message) = &expected else {
-            return Err(io::Error::other("native Timeout mapping changed").into());
+            return Err(IoError::other("native Timeout mapping changed").into());
         };
         let input = receiving(&owner)?;
         let reply = submit_response(input.map(|()| Err(NGError::Timeout(duration))));
@@ -121,12 +122,12 @@ async fn submit_json_and_timeout_keep_native_wire_and_last_alias() -> TestResult
 /// Plain received DTO for the success adapter; this is not a registered operation.
 fn operation(receiving: &Shared<DataLease>) -> TestResult<ControlOperation> {
     let timestamp = DateTime::<Utc>::from_timestamp(1_800_000_000, 0)
-        .ok_or_else(|| io::Error::other("submit response timestamp"))?;
+        .ok_or_else(|| IoError::other("submit response timestamp"))?;
     receiving.grow(size_of::<ControlFootprint>())?;
     let mut footprints = Vec::new();
     footprints.try_reserve_exact(1)?;
     if footprints.capacity() != 1 {
-        return Err(io::Error::other("submit response footprint capacity").into());
+        return Err(IoError::other("submit response footprint capacity").into());
     }
     footprints.push(ControlFootprint::WholeAuthority);
     Ok(ControlOperation {
@@ -226,15 +227,15 @@ async fn submit_preserves_other_mappings_and_complete_operation_wire() -> TestRe
     let reply = submit_response(input.map(|()| Ok(value)));
     let data = reply
         .as_ref()
-        .map_err(|_| io::Error::other("operation projection failed"))?
+        .map_err(|_| IoError::other("operation projection failed"))?
         .data
         .as_ref()
-        .ok_or_else(|| io::Error::other("operation absent"))?;
+        .ok_or_else(|| IoError::other("operation absent"))?;
     assert_eq!(data.0.principal.as_ptr(), principal);
     assert_eq!(reply.storage_credit().bytes(), before);
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
     assert_eq!(serde_json::from_slice::<Value>(&body)?, expected);
@@ -271,7 +272,7 @@ async fn submit_error_receiving_and_output_refuse_then_recover() -> TestResult {
         drop(pressure);
         let response = reply
             .retain_response()
-            .respond_to(&test::TestRequest::get().to_http_request());
+            .respond_to(&TestRequest::get().to_http_request());
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             response.headers().get("Retry-After").map(|v| v.as_bytes()),
@@ -289,7 +290,7 @@ async fn submit_error_receiving_and_output_refuse_then_recover() -> TestResult {
     let pressure = occupy(&original)?;
     let response = reply
         .retain_response()
-        .respond_to(&test::TestRequest::get().to_http_request());
+        .respond_to(&TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(response);
     drop(pressure);
@@ -300,7 +301,7 @@ async fn submit_error_receiving_and_output_refuse_then_recover() -> TestResult {
     let expected = WebError::from(NGError::Json(
         serde_json::from_slice::<Value>(source)
             .err()
-            .ok_or_else(|| io::Error::other("recovery oracle succeeded"))?,
+            .ok_or_else(|| IoError::other("recovery oracle succeeded"))?,
     ));
     assert_error_wire(
         submit_response(input.map(|()| Err(error))),

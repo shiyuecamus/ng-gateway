@@ -26,6 +26,9 @@ impl ControlError {
 
     /// Preserve the existing gateway error categories while admitting the new text copy.
     pub fn into_received_error(self, receiving: &DataLease) -> NGError {
+        if let Self::Writer(error) = self {
+            return StorageError::Writer(error).into();
+        }
         if matches!(self, Self::ReceivingCapacity) {
             return NGError::DataAdmission;
         }
@@ -54,6 +57,9 @@ impl ControlError {
 
     /// Keep configuration's original native DB error and narrower conflict classification.
     pub fn into_received_configuration_error(self, receiving: &DataLease) -> NGError {
+        if let Self::Writer(error) = self {
+            return StorageError::Writer(error).into();
+        }
         if matches!(self, Self::ReceivingCapacity) {
             return NGError::DataAdmission;
         }

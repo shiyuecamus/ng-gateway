@@ -13,9 +13,13 @@ use actix_web::{
     Error, HttpResponse, ResponseError,
 };
 use bytes::Bytes;
+use header::HeaderValue;
 use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_runtime::admission::output::Buffer as OutputBuffer;
-use std::{fmt, io, io::Write as _};
+use std::{
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
+    io::{Result as StdResult, Write as _},
+};
 
 /// Retain the original decoder/validation text receipt with the actual error.
 /// RequestInput destroys its native error before releasing its shared credit.
@@ -30,7 +34,7 @@ impl NativeTextFailure {
         Self(input)
     }
 
-    fn render(&self) -> io::Result<HttpResponse> {
+    fn render(&self) -> StdResult<HttpResponse> {
         // capture_arrival established this origin before extraction. Its public
         // output adapter retains the original process domain and HTTP deadline.
         let output = self.0.origin().output_owner()?;
@@ -49,15 +53,15 @@ impl NativeTextFailure {
         let mut response = HttpResponse::with_body(self.status_code(), body);
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/plain; charset=utf-8"),
+            HeaderValue::from_static("text/plain; charset=utf-8"),
         );
         response.head_mut().output_owner = Some(output);
         Ok(response)
     }
 }
 
-impl fmt::Debug for NativeTextFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for NativeTextFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
         // Avoid adding a second diagnostic channel containing native input text.
         output
             .debug_struct("NativeTextFailure")
@@ -65,9 +69,9 @@ impl fmt::Debug for NativeTextFailure {
     }
 }
 
-impl fmt::Display for NativeTextFailure {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&*self.0, output)
+impl Display for NativeTextFailure {
+    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
+        Display::fmt(&*self.0, output)
     }
 }
 
