@@ -41,7 +41,7 @@ from architecture.native_test_cases import selected_images
 from performance.ingress import (ALLOCATING_INGRESS_HEADER, IDENTIFIED_INGRESS_HEADER, INGRESS_HEADER,
                                  SCANNED_INGRESS_HEADER, ingress_samples)
 from performance.delivery import delivery_rows
-from performance.dirty import consume_acknowledgements, parse_trace
+from performance.dirty import broker_receipts, consume_acknowledgements, matched_observations, parse_trace
 from performance.mapped_json import mapped_round
 from performance.native_abi import actual_boundaries
 from performance.observe_dirty import BASELINE_INPUT_LOSS_RESAMPLES, make_observations
@@ -319,6 +319,117 @@ class CommandReceipt(unittest.TestCase):
         self.assertEqual(consume_acknowledgements(acknowledgements, {1: 25, 2: 30, 3: 36}),
                          [(0, 18, 100), (0, 19, 175)])
         self.assertEqual(consume_acknowledgements(acknowledgements, {1: 25, 2: 30, 3: 36}), [])
+
+    @staticmethod
+    def dirty_ack(packet, samples):
+        payload = {"meter": [{"ts": 1234, "values": {
+            name: {"value": value, "updateKind": kind, "freshness": freshness}
+            for name, (value, kind, freshness) in samples.items()
+        }}]}
+        return json.dumps({"connection": 1, "packet": packet, "lane": 0, "sent_ns": packet * 3,
+                           "broker_ack_ns": packet * 3 + 1, "ack_ns": packet * 3 + 2,
+                           "payload": json.dumps(payload)}) + "\n"
+
+    def test_dirty_observation_requires_the_right_ack_within_the_drain_boundary(self):
+        measured = "aaaaaaaa-0000-0000-0000-000000000001"
+        retirement = "aaaaaaaa-0000-0000-0000-000000000002"
+        observation = (65534, "observation", "current")
+        freshness = (65534, "freshness", "recovering")
+        delivered = self.dirty_ack(1, {"value": observation})
+        shutdown = self.dirty_ack(2, {"value": freshness})
+        other = self.dirty_ack(3, {"other": (65530, "observation", "current")})
+        dirty = {(8, 65534): 4}
+        with tempfile.TemporaryDirectory() as directory:
+            trace, broker = (Path(directory) / file for file in ("dirty-delivery.tsv", "broker.jsonl"))
+            trace.write_text(f"submit\t5\t{measured}\t1\t8=65534:observation:current\n"
+                             f"complete\t6\t{measured}\t1\n"
+                             f"submit\t25\t{retirement}\t1\t8=65534:freshness:recovering\n"
+                             f"complete\t26\t{retirement}\t1\n")
+            _, _, _, _, _, submissions, completions, _ = parse_trace(trace, typed_submissions=True)
+            broker.write_text(delivered + shutdown)
+            receipts, prefix, tail = broker_receipts(broker, "meter", {"value": 8, "other": 9}, len(delivered),
+                                                    typed_submissions=True)
+            observed, proved, _ = matched_observations(dirty, submissions, completions, receipts, typed_submissions=True)
+            self.assertEqual(observed, {(8, 65534): measured})
+            self.assertEqual([str(identity) for identity in proved], [measured])
+            self.assertEqual((prefix, tail), (1, 1))
+            for before_drain, after_drain in ((other, ""), (other + shutdown, ""), (other, delivered)):
+                with self.subTest(before_drain=before_drain, after_drain=after_drain):
+                    broker.write_text(before_drain + after_drain)
+                    receipts, _, _ = broker_receipts(broker, "meter", {"value": 8, "other": 9}, len(before_drain),
+                                                     typed_submissions=True)
+                    with self.assertRaisesRegex(ValueError, "lacks an independent retained broker ACK"):
+                        matched_observations(dirty, submissions, completions, receipts, typed_submissions=True)
+
+    def test_dirty_mixed_packet_scores_only_current_observations(self):
+        attempt = "bbbbbbbb-0000-0000-0000-000000000001"
+        values = {"value": (65534, "observation", "current"), "retiring": (65530, "freshness", "recovering")}
+        with tempfile.TemporaryDirectory() as directory:
+            trace, broker = (Path(directory) / file for file in ("dirty-delivery.tsv", "broker.jsonl"))
+            trace.write_text(f"submit\t5\t{attempt}\t2\t8=65534:observation:current\t9=65530:freshness:recovering\n"
+                             f"complete\t6\t{attempt}\t1\n")
+            _, _, _, _, _, submissions, completions, _ = parse_trace(trace, typed_submissions=True)
+            packet = self.dirty_ack(1, values)
+            broker.write_text(packet)
+            receipts, _, _ = broker_receipts(broker, "meter", {"value": 8, "retiring": 9}, len(packet),
+                                             typed_submissions=True)
+            delivered, _, _ = matched_observations({(8, 65534): 4, (9, 65530): 3}, submissions, completions, receipts,
+                                                typed_submissions=True)
+            self.assertEqual(delivered, {(8, 65534): attempt})
+            wrong = self.dirty_ack(1, {**values, "retiring": (65530, "observation", "current")})
+            broker.write_text(wrong)
+            receipts, _, _ = broker_receipts(broker, "meter", {"value": 8, "retiring": 9}, len(wrong),
+                                             typed_submissions=True)
+            with self.assertRaisesRegex(ValueError, "lacks an independent retained broker ACK"):
+                matched_observations({(8, 65534): 4}, submissions, completions, receipts, typed_submissions=True)
+            trace.write_text(f"submit\t5\t{attempt}\t2\t8=65534\t9=65530\n")
+            with self.assertRaisesRegex(ValueError, "original sample classification"):
+                parse_trace(trace, typed_submissions=True)
+
+    def test_dirty_mixed_submission_requires_each_pure_fragment_once(self):
+        mixed = "cccccccc-0000-0000-0000-000000000001"
+        pure_state = "cccccccc-0000-0000-0000-000000000002"
+        source_ack = self.dirty_ack(1, {"value": (65000, "observation", "current")})
+        state_ack = self.dirty_ack(2, {"state": (300, "freshness", "recovering")})
+        points = {"value": 8, "state": 9}
+        dirty = {(8, 65000): 4}
+        mixed_trace = (f"submit\t8\t{mixed}\t2\t8=65000:observation:current\t9=300:freshness:recovering\n"
+                       f"complete\t9\t{mixed}\t1\n")
+        with tempfile.TemporaryDirectory() as directory:
+            trace, broker = (Path(directory) / file for file in ("dirty-delivery.tsv", "broker.jsonl"))
+            trace.write_text(mixed_trace)
+            broker.write_text(source_ack + state_ack)
+            _, _, _, _, _, submitted, completed, _ = parse_trace(trace, typed_submissions=True)
+            receipts, _, _ = broker_receipts(broker, "meter", points, len(source_ack + state_ack), typed_submissions=True)
+            delivered, _, fragmented = matched_observations(dirty, submitted, completed, receipts, typed_submissions=True)
+            self.assertEqual((delivered, fragmented), ({(8, 65000): mixed}, 1))
+            self.assertFalse(any(receipts.values()))
+            for raw, cutoff in ((source_ack, len(source_ack)), (source_ack + state_ack, len(source_ack))):
+                with self.subTest(captured_bytes=len(raw)):
+                    broker.write_text(raw)
+                    receipts, _, _ = broker_receipts(broker, "meter", points, cutoff, typed_submissions=True)
+                    with self.assertRaisesRegex(ValueError, "lacks an independent retained broker ACK"):
+                        matched_observations(dirty, submitted, completed, receipts, typed_submissions=True)
+            trace.write_text(f"submit\t5\t{pure_state}\t1\t9=300:freshness:recovering\n"
+                             f"complete\t6\t{pure_state}\t1\n" + mixed_trace)
+            _, _, _, _, _, submitted, completed, _ = parse_trace(trace, typed_submissions=True)
+            broker.write_text(state_ack + source_ack)
+            receipts, _, _ = broker_receipts(broker, "meter", points, len(state_ack + source_ack), typed_submissions=True)
+            with self.assertRaisesRegex(ValueError, f"{mixed} lacks an independent retained broker ACK"):
+                matched_observations(dirty, submitted, completed, receipts, typed_submissions=True)
+
+    def test_legacy_dirty_ack_ignores_absent_values_on_freshness(self):
+        source_ack = self.dirty_ack(1, {"value": (65000, "observation", "current")})
+        state = json.loads(self.dirty_ack(2, {"other": (300, "freshness", "recovering")}))
+        payload = json.loads(state["payload"])
+        del payload["meter"][0]["values"]["other"]["value"]
+        state["payload"] = json.dumps(payload)
+        with tempfile.TemporaryDirectory() as directory:
+            broker = Path(directory) / "broker.jsonl"
+            broker.write_text(source_ack + json.dumps(state) + "\n")
+            receipts, prefix, tail = broker_receipts(broker, "meter", {"value": 8, "other": 9}, len(source_ack))
+            self.assertEqual((prefix, tail), (1, 1))
+            self.assertEqual(set(receipts), {((8, 65000),)})
 
     def test_semantic_site_survives_byte_shifts_and_rejects_ambiguity(self):
         query = {"kind": "expand_macro", "site": {"text": "impl_downcast", "after": "!(sync Driver);"}}

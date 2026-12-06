@@ -248,7 +248,8 @@ def read_round(work, index, role, shape, recipe, *, measured=None, frozen_tools=
     require(len(apps) == 1, "The dirty workload needs one original application owner")
     physical = work / "broker/lane-0.jsonl"
     facts = verify_dirty(output, physical, report, shape, recipe["observation"], measured["ingress"],
-                         read_receipt(output / "dirty-points.json"), drained_ack_bytes=drained_ack_bytes)
+                         read_receipt(output / "dirty-points.json"), drained_ack_bytes=drained_ack_bytes,
+                         typed_submissions=role == "candidate" and frozen_tools is None)
     formal = queue_windows(queue, apps, [facts["acknowledged_deliveries"]])
     return {
         "state": "PASSED", "exit_code": 0, "resources": measured["process"],

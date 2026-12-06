@@ -1,5 +1,9 @@
 //! Observe the registered change-only collection and delivery workload.
 
+use ng_gateway_models::{
+    sample::{Freshness, PointSample, SampleUpdateKind},
+    value::NGValue,
+};
 use ng_gateway_sdk::collection::CollectionIdentity;
 use std::{
     env,
@@ -39,6 +43,12 @@ pub(crate) struct Point {
     pub(crate) value: Option<u16>,
 }
 
+struct SubmittedPoint {
+    point: Point,
+    update_kind: SampleUpdateKind,
+    freshness: Freshness,
+}
+
 pub(crate) struct DirtyBatch {
     batch: Batch,
     changed: usize,
@@ -72,7 +82,7 @@ enum Event {
     Submit {
         id: Uuid,
         points: usize,
-        observed: Vec<Point>,
+        observed: Vec<SubmittedPoint>,
     },
     Complete {
         id: Uuid,
@@ -203,18 +213,28 @@ pub(crate) fn scheduled_retry(point_id: i32, now: Instant) {
     record(Event::Retry { point_id }, now);
 }
 
-pub(crate) fn submitted(
-    id: Uuid,
-    points: usize,
-    samples: impl FnOnce() -> Vec<Point>,
-    now: Instant,
-) {
+pub(crate) fn submitted(id: Uuid, samples: &[PointSample], now: Instant) {
     if capture().is_some() {
+        let observed = samples
+            .iter()
+            .take(MAX_CHANGED_POINTS)
+            .map(|sample| SubmittedPoint {
+                point: Point {
+                    id: sample.point_id,
+                    value: match sample.value.as_ref() {
+                        Some(NGValue::UInt16(value)) => Some(*value),
+                        _ => None,
+                    },
+                },
+                update_kind: sample.update_kind,
+                freshness: sample.freshness,
+            })
+            .collect();
         record(
             Event::Submit {
                 id,
-                points,
-                observed: samples(),
+                points: samples.len(),
+                observed,
             },
             now,
         );
@@ -245,14 +265,36 @@ pub(crate) fn superseded(
     }
 }
 
+fn write_point(output: &mut impl Write, point: &Point) -> StdResult<()> {
+    write!(output, "\t{}=", point.id)?;
+    if let Some(value) = point.value {
+        write!(output, "{value}")
+    } else {
+        write!(output, "-")
+    }
+}
+
 fn write_points(output: &mut impl Write, points: &[Point]) -> StdResult<()> {
     for point in points {
-        write!(output, "\t{}=", point.id)?;
-        if let Some(value) = point.value {
-            write!(output, "{value}")?;
-        } else {
-            write!(output, "-")?;
-        }
+        write_point(output, point)?;
+    }
+    writeln!(output)
+}
+
+fn write_submitted_points(output: &mut impl Write, points: &[SubmittedPoint]) -> StdResult<()> {
+    for entry in points {
+        let kind = match entry.update_kind {
+            SampleUpdateKind::Observation => "observation",
+            SampleUpdateKind::Freshness => "freshness",
+        };
+        let freshness = match entry.freshness {
+            Freshness::Unknown => "unknown",
+            Freshness::Current => "current",
+            Freshness::Recovering => "recovering",
+            Freshness::Stale => "stale",
+        };
+        write_point(output, &entry.point)?;
+        write!(output, ":{kind}:{freshness}")?;
     }
     writeln!(output)
 }
@@ -326,7 +368,7 @@ pub fn write() -> StdResult<()> {
                 observed,
             } => {
                 write!(output, "submit\t{at}\t{id}\t{points}")?;
-                write_points(&mut output, observed)?;
+                write_submitted_points(&mut output, observed)?;
             }
             Event::Complete { id, acknowledged } => {
                 writeln!(output, "complete\t{at}\t{id}\t{}", u8::from(*acknowledged))?

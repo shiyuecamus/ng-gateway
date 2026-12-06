@@ -1,7 +1,7 @@
 //! Per-destination latest-state delivery ledger, separate from event ordering.
 
 use crate::{
-    dirty_observation::{self, Point, MAX_CHANGED_POINTS},
+    dirty_observation,
     native_operation::ComponentBackend,
     southward::snapshot_cache::{SnapshotDispatch, SnapshotRevision, SnapshotScope},
 };
@@ -733,27 +733,7 @@ impl LatestDelivery {
             revisions.push((key, token));
             samples.push(sample);
         }
-        dirty_observation::submitted(
-            id,
-            samples.len(),
-            || {
-                samples
-                    .iter()
-                    .take(MAX_CHANGED_POINTS)
-                    .map(|sample| {
-                        let value = match sample.value.as_ref() {
-                            Some(NGValue::UInt16(value)) => Some(*value),
-                            _ => None,
-                        };
-                        Point {
-                            id: sample.point_id,
-                            value,
-                        }
-                    })
-                    .collect()
-            },
-            now,
-        );
+        dirty_observation::submitted(id, &samples, now);
         let data = point_envelope(&first, samples);
         self.attempts.insert(id, revisions);
         Some(DeliveryRequest {

@@ -10,6 +10,8 @@ from performance.ingress import NANOSECONDS_PER_SECOND
 from performance.paired_receipt import read_receipt
 
 MAX_ROWS = 200_000
+UPDATE_KINDS = {"observation", "freshness"}
+FRESHNESS_STATES = {"unknown", "current", "recovering", "stale"}
 
 
 def lines(path):
@@ -36,7 +38,28 @@ def values(fields):
     return observed
 
 
-def parse_trace(path):
+def submitted_points(fields, typed_submissions):
+    """Read the original sample kind, or the registered legacy scalar format."""
+    if not typed_submissions:
+        return values(fields)
+    scalars, classes = [], []
+    for field in fields:
+        tokens = field.split(":")
+        require(len(tokens) == 3 and tokens[1] in UPDATE_KINDS and tokens[2] in FRESHNESS_STATES,
+                "The candidate submission omitted its original sample classification")
+        scalar, kind, freshness = tokens
+        scalars.append(scalar)
+        classes.append((kind, freshness))
+    return {point: (value, kind, freshness) for (point, value), (kind, freshness)
+            in zip(values(scalars).items(), classes, strict=True)}
+
+
+def current_observations(points):
+    return {point: value for point, (value, kind, freshness) in points.items()
+            if kind == "observation" and freshness == "current"}
+
+
+def parse_trace(path, *, typed_submissions=False):
     """Read collection and latest-state transitions recorded at original ownership boundaries."""
     offers, commits, attempts, completions = {}, {}, {}, {}
     builds, scans, retries, replacements = [], [], [], defaultdict(list)
@@ -72,7 +95,7 @@ def parse_trace(path):
             identity, count, *points = fields
             identifier = UUID(identity)
             count, = nonnegative((count,))
-            points = values(points)
+            points = submitted_points(points, typed_submissions)
             require(identifier not in attempts and count > 0 and len(points) == min(100, count),
                     "Actual latest-state work has repeated or incomplete submission identities")
             attempts[identifier] = at, count, points
@@ -135,13 +158,14 @@ def physical_generations(path, count, hold, observation):
     return generations
 
 
-def broker_receipts(path, device_name, point_ids, drained_bytes):
+def broker_receipts(path, device_name, point_ids, drained_bytes, *, typed_submissions=False):
     """Verify QoS1 frames throughout retirement and select the ACK prefix at queue drain."""
     require(type(drained_bytes) is int and 0 < drained_bytes <= path.stat().st_size,
             "The original queue drain does not name a bounded MQTT acknowledgement prefix")
     acknowledged, receipts = set(), defaultdict(deque)
     byte_count = prefix_packets = 0
     drain_boundary = False
+    observation_prefix = False
     for line in lines(path):
         byte_count += len(line.encode()) + 1
         before_drain = byte_count <= drained_bytes
@@ -163,14 +187,28 @@ def broker_receipts(path, device_name, point_ids, drained_bytes):
                     "An original MQTT publish repeated a selected point across timestamps")
             samples.update(values_at_timestamp)
         require(samples and set(samples) <= point_ids.keys(), "Actual broker received an unrelated point")
-        observation = [(point_ids[key], sample["value"]) for key, sample in samples.items()
-                       if sample["updateKind"] == "observation" and sample["freshness"] == "current"]
-        if len(observation) == len(samples):
-            require(all(type(value) is int and 0 <= value <= 65535 for _, value in observation),
+        if typed_submissions:
+            points = {point_ids[key]: (sample["value"], sample["updateKind"], sample["freshness"])
+                      for key, sample in samples.items()}
+            require(all(kind in UPDATE_KINDS and freshness in FRESHNESS_STATES
+                        and (value is None or type(value) is int and 0 <= value <= 65535)
+                        for value, kind, freshness in points.values()),
+                    "Actual broker payload lost its original sample classification or UInt16 value")
+            observation = current_observations(points)
+            signature = points
+        else:
+            observation = {point_ids[key]: sample["value"] for key, sample in samples.items()
+                           if sample["updateKind"] == "observation" and sample["freshness"] == "current"}
+            signature = observation
+        scored = bool(observation) and (typed_submissions or len(observation) == len(samples))
+        if scored:
+            require(all(type(value) is int and 0 <= value <= 65535 for value in observation.values()),
                     "Actual dirty delivery lost a real UInt16 observation")
-            if before_drain:
-                receipts[tuple(sorted(observation))].append(packet)
-    require(drain_boundary and receipts, "Queue drain omitted a complete independent MQTT acknowledgement prefix")
+        if before_drain and (typed_submissions or scored):
+            # A typed lifecycle-only packet may be one fragment of a mixed submission.
+            receipts[tuple(sorted(signature.items()))].append(packet)
+            observation_prefix |= scored
+    require(drain_boundary and observation_prefix, "Queue drain omitted a complete independent MQTT acknowledgement prefix")
     return receipts, prefix_packets, len(acknowledged) - prefix_packets
 
 
@@ -189,7 +227,31 @@ def consume_acknowledgements(receipts, observed):
     return []
 
 
-def verify_dirty(output, relay, report, shape, observation, ingress, points, *, drained_ack_bytes):
+def matched_observations(dirty, attempts, completions, receipts, *, typed_submissions):
+    """Match only source observations to the independently retained drain prefix."""
+    delivered, proved, fragmented = {}, {}, 0
+    for identity, (instant, count, points) in attempts.items():
+        observed = current_observations(points) if typed_submissions else points
+        actual = dirty.keys() & observed.items()
+        completion = completions.get(identity)
+        packets = consume_acknowledgements(receipts, points) if (
+            count == len(points) and completion is not None and completion[1]
+        ) else []
+        if not packets:
+            require(not actual, f"Original measured dirty delivery {identity} lacks an independent retained broker ACK")
+            continue
+        if not observed:
+            continue
+        require(all(dirty[pair] <= instant for pair in actual), "Measured delivery precedes its original commit")
+        fragmented += len(packets) > 1 and bool(actual)
+        proved[identity] = instant, completion[0], observed
+        for pair in actual:
+            require(pair not in delivered, "An original measured dirty point was delivered twice")
+            delivered[pair] = str(identity)
+    return delivered, proved, fragmented
+
+
+def verify_dirty(output, relay, report, shape, observation, ingress, points, *, drained_ack_bytes, typed_submissions):
     """Verify the real dirty identities, ready visits and independently delivered changes."""
     target, *other = report["channels"]
     device, = [row["id"] for row in target["roster"] if row["name"] == "Modbus reference 1/1"]
@@ -206,7 +268,8 @@ def verify_dirty(output, relay, report, shape, observation, ingress, points, *, 
     require(int(resources["end"]["monotonic_ns"]) <= int(hold["requested_ns"]),
             "The fixture changed physical input before its original measured endpoint")
     generations = physical_generations(output / "channel-1-peer.jsonl", changed_count, hold, observation)
-    offers, commits, builds, scans, retries, attempts, completions, replacements = parse_trace(output / "dirty-delivery.tsv")
+    offers, commits, builds, scans, retries, attempts, completions, replacements = parse_trace(
+        output / "dirty-delivery.tsv", typed_submissions=typed_submissions)
     require(commits, "No dirty workload input reached original publication")
     first = min(row[0] for row in commits.values() if row[1] > 0 and row[2] == 0)
     start = first + observation["warmup_seconds"] * NANOSECONDS_PER_SECOND
@@ -234,25 +297,12 @@ def verify_dirty(output, relay, report, shape, observation, ingress, points, *, 
             dirty[point, value] = instant
     require(dirty, "No actual offered dirty values committed")
     cutoff = relay.stat().st_size if drained_ack_bytes is None else drained_ack_bytes
-    receipts, received, after_drain = broker_receipts(relay, "Modbus reference 1/1", point_ids, cutoff)
-    delivered, proved, fragmented = {}, {}, 0
+    receipts, received, after_drain = broker_receipts(
+        relay, "Modbus reference 1/1", point_ids, cutoff, typed_submissions=typed_submissions)
     published = {(point, value): at for identity, (at, _, _, _, entries) in commits.items()
                  if identity[0] == target["id"] for point, value in entries.items() if value is not None}
-    for identity, (instant, count, observed) in attempts.items():
-        actual = dirty.keys() & observed.items()
-        completion = completions.get(identity)
-        packets = consume_acknowledgements(receipts, observed) if (
-            count == len(observed) and completion is not None and completion[1]
-        ) else []
-        if not packets:
-            require(not actual, f"Original measured dirty delivery {identity} lacks an independent retained broker ACK")
-            continue
-        require(all(dirty[pair] <= instant for pair in actual), "Measured delivery precedes its original commit")
-        fragmented += len(packets) > 1 and bool(actual)
-        proved[identity] = instant, completion[0], observed
-        for pair in actual:
-            require(pair not in delivered, "An original measured dirty point was delivered twice")
-            delivered[pair] = str(identity)
+    delivered, proved, fragmented = matched_observations(
+        dirty, attempts, completions, receipts, typed_submissions=typed_submissions)
     omitted = []
     for point, value in sorted(dirty.keys() - delivered.keys()):
         matched = []
