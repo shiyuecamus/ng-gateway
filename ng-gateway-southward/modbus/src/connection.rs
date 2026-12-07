@@ -425,7 +425,13 @@ impl Lease<'_> {
         }
         self.connection.fence.authority.store(None);
         self.started = false;
-        self.slot.quiet_until = Instant::now().checked_add(self.connection.gap);
+        // Only serial RTU needs a silent interval. A ready/expired Tokio timer
+        // can still suspend until the next tick, so TCP must not arm one.
+        self.slot.quiet_until = if self.connection.rtu {
+            Instant::now().checked_add(self.connection.gap)
+        } else {
+            None
+        };
         Ok(())
     }
     /// Return the fully qualified context to the same attempt; owner cancellation never renews it.
@@ -561,6 +567,67 @@ mod tests {
             );
             assert!(!connection.available().await);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_tcp_adu_does_not_arm_serial_quiet_time() -> Result<(), Box<dyn StdError>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_modbus::Response;
+
+        let (stream, mut peer) = tokio_io::duplex(64);
+        let connection = Connection::tcp(stream, CancellationToken::new(), 2, 4096, None);
+        let peer_task = tokio::spawn(async move {
+            for address in [0u16, 1] {
+                let mut request = [0u8; 12];
+                peer.read_exact(&mut request).await?;
+                assert_eq!(&request[7..], &[3, 0, address as u8, 0, 1]);
+                let reply = [request[0], request[1], 0, 0, 0, 5, request[6], 3, 2, 0, 42];
+                peer.write_all(&reply).await?;
+            }
+            StdResult::Ok(())
+        });
+
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for address in [0u16, 1] {
+            let mut lease = connection.acquire(deadline, &cancel, 260).await?;
+            lease.authorize(deadline, &cancel).await?;
+            let reply = lease
+                .native()?
+                .call(Request::ReadHoldingRegisters(address, 1))
+                .await??;
+            assert_eq!(reply, Response::ReadHoldingRegisters(vec![42]));
+            lease.response_completed(4)?;
+            assert!(
+                lease.slot.quiet_until.is_none(),
+                "TCP has no RTU inter-frame quiet time"
+            );
+            lease.complete();
+        }
+        peer_task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_rtu_adu_preserves_a_full_serial_quiet_time() -> DriverResult<()> {
+        let (stream, _peer) = tokio_io::duplex(32);
+        let gap = Duration::from_millis(15);
+        let conn = Connection::new(stream, CancellationToken::new(), 2, 4096, None, gap, true);
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut lease = conn.acquire(deadline, &cancel, 260).await?;
+        lease.authorize(deadline, &cancel).await?;
+        conn.fence
+            .received
+            .store(conn.response_length(4), Ordering::Relaxed);
+        let before = Instant::now();
+        lease.response_completed(4)?;
+        assert!(lease
+            .slot
+            .quiet_until
+            .is_some_and(|until| until >= before + gap));
+        lease.complete();
         Ok(())
     }
 
