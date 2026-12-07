@@ -21,31 +21,51 @@ use ng_gateway_domain::{
     },
 };
 use sea_orm::{
-    DatabaseConnection, EntityTrait, PaginatorTrait, QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
 };
 use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
+// One indexed key, one revision row, and one conditional update per channel.
+// Keep each transaction short and its revision query below SQLite's parameter limit.
+const RESTORE_WORK_PER_CHANNEL: usize = 3;
+const MAX_RESTORE_CHANNELS: usize = 256;
+
 #[async_trait]
 impl ChannelRestoration for SqliteChannelConfiguration {
     async fn prepare_startup(&self) -> NGResult<Vec<PendingRevision>> {
-        let count = Channel::find()
-            .count(&self.db)
-            .await
-            .map_err(StorageError::database)?;
-        let maximum = usize::try_from(count).map_err(|_| WriterError::TooLarge)?;
-        let work = maximum.checked_mul(3).ok_or(WriterError::TooLarge)?.max(1);
-        self.writer
-            .submit(
-                WriteAdmission {
-                    class: WriteClass::Control,
-                    bytes: 0,
-                    work,
-                    deadline: None,
-                },
-                || Ok(Restore { maximum }),
-            )
-            .await
+        let maximum = (self.writer.application_work_limit() / RESTORE_WORK_PER_CHANNEL)
+            .min(MAX_RESTORE_CHANNELS);
+        let mut revisions = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .writer
+                .submit(
+                    WriteAdmission {
+                        class: WriteClass::Control,
+                        bytes: 0,
+                        work: (maximum * RESTORE_WORK_PER_CHANNEL).max(1),
+                        deadline: None,
+                    },
+                    || Ok(Restore { after, maximum }),
+                )
+                .await?;
+            let length = page.len();
+            // The coordinator keeps configuration commits fenced during preparation and
+            // only receives revisions for activation after every page has succeeded.
+            // If a later page fails, restart re-fences from the beginning; applying
+            // Pending again preserves the previous process's applied revision.
+            after = page.last().map(|revision| revision.channel_id);
+            revisions
+                .try_reserve(length)
+                .map_err(|_| WriterError::Capacity)?;
+            revisions.extend(page);
+            if length == 0 || length < maximum {
+                return Ok(revisions);
+            }
+        }
     }
 
     async fn material_input(&self, channel_id: i32) -> NGResult<ChannelInput> {
@@ -113,8 +133,9 @@ impl ChannelRestoration for SqliteChannelConfiguration {
     }
 }
 
-/// Startup recovery owns its transaction and bounds each restored revision's read/update work.
+/// Stage one ascending primary-key page in its own writer transaction.
 struct Restore {
+    after: Option<i32>,
     maximum: usize,
 }
 
@@ -126,19 +147,23 @@ impl WriteCommand for Restore {
     async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
         let transaction = begin_writer(db).await?;
         let result: NGResult<Vec<PendingRevision>> = async {
-            let ids = Channel::find()
+            let mut query = Channel::find()
                 .select_only()
                 .column(ChannelColumn::Id)
                 .order_by_asc(ChannelColumn::Id)
-                .limit(self.maximum.saturating_add(1) as u64)
+                .limit(self.maximum.max(1) as u64);
+            if let Some(after) = self.after {
+                query = query.filter(ChannelColumn::Id.gt(after));
+            }
+            let ids = query
                 .into_tuple::<i32>()
                 .all(&transaction)
                 .await
                 .map_err(StorageError::database)?;
+            // Very small writer quotas can still prove an empty catalogue.
+            // When even one complete revision does not fit, mutate nothing.
             if ids.len() > self.maximum {
-                return Err(NGError::ConfigurationConflict(
-                    "channel count changed after startup restoration admission".into(),
-                ));
+                return Err(WriterError::TooLarge.into());
             }
             let rows = ChannelConfigurationRepository::list(&transaction, &ids).await?;
             if rows.len() != ids.len() {
