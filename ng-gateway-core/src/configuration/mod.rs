@@ -1239,8 +1239,13 @@ impl ConfigurationCoordinator {
         let _prior_unknown = self.unconfirmed.set(candidate);
     }
 
-    pub(crate) async fn shutdown(&self) -> NGResult<()> {
+    /// Fence new tasks without interrupting an already admitted configuration owner.
+    pub(crate) fn close_admission(&self) {
         self.stopping.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn shutdown(&self) -> NGResult<()> {
+        self.close_admission();
         self.before_commit_stop.cancel();
         let mut tasks = self.tasks.lock().await;
         let mut errors = Vec::new();

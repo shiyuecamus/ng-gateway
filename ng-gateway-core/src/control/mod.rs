@@ -134,6 +134,8 @@ pub(crate) struct ControlCoordinator {
     tasks: Mutex<ControlTasks>,
     cancel: CancellationToken,
     ready: Arc<AtomicBool>,
+    /// Prevent new registrations without revoking an accepted physical owner.
+    admission_closed: AtomicBool,
     fault: Arc<ControlFault>,
     runtime: Handle,
     changed: Arc<Notify>,
@@ -166,6 +168,7 @@ impl ControlCoordinator {
             tasks: Mutex::new(tasks),
             cancel: CancellationToken::new(),
             ready: Arc::new(AtomicBool::new(false)),
+            admission_closed: AtomicBool::new(false),
             fault,
             active: Arc::new(LiveControlRegistry::new(task_capacity)),
         }))
@@ -304,6 +307,15 @@ impl ControlCoordinator {
         Ok(())
     }
 
+    /// Refuse future execution registrations without affecting pending completions.
+    pub(crate) fn close_admission(&self) {
+        self.admission_closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn new_execution_available(&self) -> bool {
+        !self.admission_closed.load(Ordering::Acquire) && self.execution_available()
+    }
+
     /// A short-lived lookup budget remains independent from unfinished physical executions.
     pub(crate) fn admit_preflight(&self, receiving: &DataLease) -> NGResult<ControlAdmission> {
         self.admission.reserve(Stage::Preflight).map_err(|reason| {
@@ -320,6 +332,9 @@ impl ControlCoordinator {
 
     /// Bound accepted resolution/execution; release only after native completion is recorded.
     pub(crate) fn admit(&self) -> NGResult<ControlAdmission> {
+        if self.admission_closed.load(Ordering::Acquire) {
+            return Err(NGError::ServiceUnavailable);
+        }
         self.live_registry_ready()?;
         self.admission.reserve(Stage::Execution).map_err(|reason| {
             NGError::ResourceExhausted(
@@ -334,7 +349,11 @@ impl ControlCoordinator {
 
     pub(crate) fn quota_snapshot(&self) -> ControlAdmissionQuotaSnapshot {
         self.admission
-            .snapshot(self.live_registry_ready().is_ok() && !self.cancel.is_cancelled())
+            .snapshot(
+                !self.admission_closed.load(Ordering::Acquire)
+                    && self.live_registry_ready().is_ok()
+                    && !self.cancel.is_cancelled(),
+            )
     }
 
     /// Refuse an expansion whose simultaneous old and new backing cannot be admitted.
@@ -457,7 +476,7 @@ impl ControlCoordinator {
     pub(crate) fn status(&self, receiving: &DataLease) -> NGResult<ControlServiceStatus> {
         let (active_operations, maximum_active_operations) = self.admission.execution_counts();
         Ok(ControlServiceStatus {
-            available: self.execution_available(),
+            available: self.new_execution_available(),
             fault: self.fault.snapshot(receiving)?,
             active_operations,
             maximum_active_operations,
@@ -737,7 +756,7 @@ impl ControlCoordinator {
             if !input_credit.is_admitted_by(&self.original) {
                 return Err(NGError::ServiceUnavailable);
             }
-            if !self.execution_available() {
+            if !self.new_execution_available() {
                 return Err(NGError::ServiceUnavailable);
             }
             if launch.registration.channel_id != launch.target.channel_id
@@ -759,7 +778,7 @@ impl ControlCoordinator {
                 .await
                 .map_err(|_| NGError::Timeout(Duration::ZERO))?;
             self.prepare_task_slot(&mut tasks, deadline).await?;
-            if !self.execution_available() {
+            if !self.new_execution_available() {
                 return Err(NGError::ServiceUnavailable);
             }
             let retained = RetainedControlInvocation {
@@ -1078,6 +1097,7 @@ impl ControlCoordinator {
     }
 
     pub(crate) async fn shutdown(&self) -> NGResult<()> {
+        self.close_admission();
         self.ready.store(false, Ordering::Release);
         self.cancel.cancel();
         self.active.close();

@@ -121,6 +121,7 @@ pub(crate) struct AppConfigurationOwner {
     /// Original shared runtime atomics remain live across HTTP requests and patches.
     settings: Northward,
     stopping: Arc<AtomicBool>,
+    admission_closed: AtomicBool,
 }
 
 impl AppConfigurationOwner {
@@ -155,13 +156,17 @@ impl AppConfigurationOwner {
             capacity: Arc::new(AppConfigurationCapacity::new(limits)),
             settings,
             stopping: Arc::new(AtomicBool::new(false)),
+            admission_closed: AtomicBool::new(false),
         }))
     }
 
     /// Observe the owner that actually admits app configuration work.
     pub(crate) fn quota_snapshot(&self) -> AppConfigurationQuotaSnapshot {
-        self.capacity
-            .snapshot(!self.shutdown_token.is_cancelled() && !self.stopping.load(Ordering::Acquire))
+        self.capacity.snapshot(
+            !self.admission_closed.load(Ordering::Acquire)
+                && !self.shutdown_token.is_cancelled()
+                && !self.stopping.load(Ordering::Acquire),
+        )
     }
 
     /// Restore installed app revisions and subscriptions in the original startup order.
@@ -301,6 +306,7 @@ impl AppConfigurationOwner {
     ) -> RequestInput<NGResult<()>> {
         let failed = operation.context();
         let prepare = (|| {
+            self.check_admission()?;
             self.check(&failed)?;
             let origin = operation.origin();
             let admitted = match &*operation {
@@ -343,7 +349,7 @@ impl AppConfigurationOwner {
         };
         let (reply, receive) = oneshot::channel();
         let mut tasks = self.tasks.lock().await;
-        if let Err(error) = self.check(&failed) {
+        if let Err(error) = self.check_admission().and_then(|()| self.check(&failed)) {
             return operation.map(|_| Err(error));
         }
         while let Some(result) = tasks.tasks.try_join_next() {
@@ -751,9 +757,22 @@ impl AppConfigurationOwner {
         outcome
     }
 
+    /// Fence admission without revoking the publication authority held by accepted work.
+    pub(crate) fn close_admission(&self) {
+        self.admission_closed.store(true, Ordering::Release);
+    }
+
+    fn check_admission(&self) -> NGResult<()> {
+        if self.admission_closed.load(Ordering::Acquire) {
+            return Err(NGError::ServiceUnavailable);
+        }
+        Ok(())
+    }
+
     /// Stop admitting work, then join every already admitted update.
     /// Caller cancellation keeps every actual registered handle for a later retry.
     pub(crate) async fn shutdown(&self) -> NGResult<()> {
+        self.close_admission();
         self.stopping.store(true, Ordering::Release);
         let mut tasks = self.tasks.lock().await;
         while let Some(result) = tasks.tasks.join_next().await {

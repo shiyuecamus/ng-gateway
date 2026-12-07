@@ -767,6 +767,62 @@ async fn accepted_service_is_persisted_and_duplicate_never_dispatches() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn stop_admission_rejects_prepared_control_but_accepts_owned_completion(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    // Request parsing and execution admission happened before stop; this is
+    // not a physical control owner until launch registers its task.
+    let late = fixture.launch("stop-unregistered", false, Duration::from_secs(5));
+    let late_id = late.registration.operation_id;
+    let sends = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&sends);
+    let (release, wait) = oneshot::channel();
+    let owned = fixture
+        .coordinator
+        .launch(
+            fixture.launch("stop-owned", false, Duration::from_secs(5)),
+            move |context| async move {
+                wait.await.map_err(|_| DriverError::ServiceUnavailable)?;
+                context.before_send(ControlSendPhase::ParameterWrite).await?;
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(ControlOutcome::ServiceAccepted { response: None })
+            },
+        )
+        .await?;
+    let lock = fixture.coordinator.tasks.lock().await;
+    let observed = Arc::clone(&sends);
+    let mut late = std::pin::pin!(fixture.coordinator.launch(late, move |_| async move {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Err(DriverError::ServiceUnavailable)
+    }));
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(late.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    fixture.coordinator.close_admission();
+    assert!(!fixture.coordinator.new_execution_available());
+    drop(lock);
+    assert!(matches!(late.await, Err(NGError::ServiceUnavailable)));
+    assert!(
+        fixture
+            .coordinator
+            .store
+            .read_operation(late_id, &fixture.receiving()?)
+            .await?
+            .is_none()
+    );
+    release.send(()).map_err(|_| "owned control lost its waiter")?;
+    assert_eq!(
+        fixture.finished(owned.operation_id).await?.state,
+        ControlOperationState::ServiceAccepted
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    fixture.coordinator.shutdown().await?;
+    Ok(())
+}
+
 #[test]
 fn admitted_control_outlives_the_http_workers_runtime() -> Result<(), Box<dyn Error>> {
     let host = Builder::new_multi_thread()

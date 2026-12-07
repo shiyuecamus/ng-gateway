@@ -307,10 +307,18 @@ impl AppProcess {
     }
 
     pub(crate) fn install_gateway(&self, gateway: &Arc<NGGateway>) -> NGResult<()> {
+        let _transition = self
+            .publication
+            .lock()
+            .map_err(|_| NGError::ServiceUnavailable)?;
         self.admission
             .gateway
             .set(Arc::downgrade(gateway))
-            .map_err(|_| NGError::InvalidStateError("gateway already installed".into()))
+            .map_err(|_| NGError::InvalidStateError("gateway already installed".into()))?;
+        if self.stop_deadline.get().is_some() {
+            gateway.close_mutation_admission();
+        }
+        Ok(())
     }
 
     pub(crate) fn memory(&self) -> &ProcessMemory {
@@ -492,6 +500,9 @@ impl AppProcess {
             let requested = now.checked_add(self.shutdown_budget).unwrap_or(now);
             Instant::from_std(self.boundary.stopping(requested.into_std()))
         });
+        if let Some(gateway) = self.admission.gateway.get().and_then(Weak::upgrade) {
+            gateway.close_mutation_admission();
+        }
         let mut phase = self.admission.phase.load(Ordering::Acquire);
         while phase == STARTING || phase == READY {
             match self.admission.phase.compare_exchange(

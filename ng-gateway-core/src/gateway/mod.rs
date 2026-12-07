@@ -1572,7 +1572,7 @@ impl NGGateway {
     pub fn business_readiness(&self) -> BusinessReadiness {
         let field = self.metrics_hub.snapshot_southward_manager();
         BusinessReadiness {
-            control: self.control.coordinator.execution_available()
+            control: self.control.coordinator.new_execution_available()
                 && self.authentication.control_ready(),
             configuration: self
                 .configuration
@@ -1602,9 +1602,18 @@ impl NGGateway {
         self.forwarding.watermark().await
     }
 
+    /// Close new control and configuration work before reporting the process as stopping.
+    /// Already accepted operations continue under their existing owners and cancellation policy.
+    pub fn close_mutation_admission(&self) {
+        self.control.coordinator.close_admission();
+        self.configuration.close_admission();
+        self.app_configuration.close_admission();
+    }
+
     /// Drain under the original process shutdown deadline; never renew it.
     #[instrument(name = "gateway-stop", skip_all)]
     pub async fn stop(&self, requested: TimeInstant) -> NGResult<()> {
+        self.close_mutation_admission();
         let mut retirement = self.retirement.lock().await;
         if *self.state.read().await == GatewayState::Stopped {
             return Ok(());

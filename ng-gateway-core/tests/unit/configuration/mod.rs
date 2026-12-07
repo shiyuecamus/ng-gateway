@@ -925,6 +925,39 @@ async fn complete_channel_update_clears_polling_period_when_switching_to_reports
 }
 
 #[tokio::test]
+async fn configuration_admission_fence_refuses_a_prepared_input_before_any_persistence(
+) -> Result<(), Box<dyn StdError>> {
+    let fixture = Fixture::new(Southward::default()).await?;
+    fixture.controls.engineering.store(true, Ordering::Release);
+    let make = |name: &str| ConfigurationChange::CreateDevices(vec![NewDevice {
+        channel_id: 1,
+        device_name: name.into(),
+        device_type: "fixture".into(),
+        driver_config: Some(serde_json::json!({"address": 7})),
+    }]);
+    fixture.coordinator.apply_fixture(make("before-stop")).await?;
+    let count = DeviceRow::all(&fixture.db).await?.len();
+    let late = request_input_fixture::input(&fixture.coordinator.original, || make("after-stop"))?;
+    assert!(fixture.coordinator.quota_snapshot()?.accepting);
+    let lock = fixture.coordinator.tasks.lock().await;
+    let mut late = std::pin::pin!(fixture.coordinator.apply(late));
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(late.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    fixture.coordinator.close_admission();
+    assert!(!fixture.coordinator.before_commit_stop.is_cancelled());
+    assert!(!fixture.coordinator.quota_snapshot()?.accepting);
+    drop(lock);
+    let result = late.await.into_parts().value;
+    assert!(matches!(result, Err(NGError::InvalidStateError(_))));
+    assert_eq!(DeviceRow::all(&fixture.db).await?.len(), count);
+    fixture.coordinator.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn topology_updates_commit_nullable_changes_and_keep_device_status(
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
