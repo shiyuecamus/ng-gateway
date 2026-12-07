@@ -138,8 +138,11 @@ def replay_other_workloads(origin, report, registry):
     def preparation(receipt, policy, sources):
         return collection_prepare.verify_preparation_pairs(receipt, policy, sources=sources, full=True)
 
+    def zero_rules(receipt, policy, sources):
+        return verify_zero_rules(receipt, policy, sources, phase="P03")
+
     replays = (
-        ("live_zero_rules", (ZERO_SCOPE,), ZERO_RECEIPT, verify_zero_rules),
+        ("live_zero_rules", (ZERO_SCOPE,), ZERO_RECEIPT, zero_rules),
         (collection_prepare.SCOPE, (collection_prepare.SCOPE,), collection_prepare.LOCAL_RECEIPT, preparation),
         (MAPPING_SCOPE, (MAPPING_SCOPE,), MAPPING_RECEIPT, verify_mapping),
         ("delivery", DELIVERY_SCOPES, DELIVERY_RECEIPT, verify_delivery),

@@ -34,6 +34,7 @@ RELATIONS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CONTENT = "http://schemas.openxmlformats.org/package/2006/content-types"
 BENCHMARK = Path(__file__).resolve().with_name("admit-workbooks.mjs")
 REGISTRY = BENCHMARK.with_name("workloads.json")
+P03_CANCELLATION_POLICY = BENCHMARK.with_name("p03-zero-rule-cancellation.json")
 SCOPE = "zero_rules"
 DIRECTORY = "zero-rules"
 RECEIPT = "zero-rules-receipt.json"
@@ -529,9 +530,9 @@ def release_profile(checkout):
     return profile
 
 
-def observer_inputs(policy):
+def observer_inputs(policy, *, phase="P01"):
     """Bind the aligned physical observer, compiler and fixture used by all registered scales."""
-    return input_paths() | {
+    return input_paths() | ({P03_CANCELLATION_POLICY} if phase == "P03" else set()) | {
         Path(__file__).resolve(), BENCHMARK, REGISTRY, BENCHMARK.with_name("ingress.py"),
         BENCHMARK.with_name("stage_observer.py"), PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
         ROOT / policy["baseline_reference"]["observer_sources"][SCOPE],
@@ -561,10 +562,57 @@ def selected_scales(policy, points):
     return selected
 
 
-def baseline_role(policy, points):
-    """Use the cancellation repair only for the registered affected scale."""
+def p03_cancellation_policy(policy, phase):
+    """Select the separately versioned Phase-03-only 10,000-point exception."""
+    require(phase in {"P01", "P03"}, "Unknown zero-rule performance phase")
+    if phase == "P01":
+        return None
+    recipe = read_receipt(P03_CANCELLATION_POLICY)
+    require(isinstance(recipe, dict), "Missing Phase-03-only zero-rule cancellation policy")
+    reference = recipe.get("strongest_observed_original_points_per_second")
+    stamp = recipe.get("original_diagnostic_receipt_sha256", "")
+    require(recipe.keys() == {"id", "points", "strongest_observed_original_points_per_second",
+                             "original_diagnostic_receipt_sha256"}
+            and recipe["id"] == "p03-zero-rules-10000-cancellation-v1"
+            and type(recipe["points"]) is int and recipe["points"] == 10_000
+            and type(reference) is int and reference > 0
+            and type(stamp) is str and len(stamp) == 64 and all(c in "0123456789abcdef" for c in stamp),
+            "Invalid Phase-03-only zero-rule cancellation policy")
+    return {**recipe, "patch_sha256": policy["baseline_reference"]["zero_rules_cancellation_repair"]["sha256"]}
+
+
+def check_zero_method(index, policy, phase, *, archived=False):
+    """Reject a downgraded or substituted method at the reader's phase boundary."""
+    method = p03_cancellation_policy(policy, phase)
+    expected_schema = 2 if archived else (4 if method else 3)
+    require(index.get("schema_version") == expected_schema
+            and (not archived or method is None)
+            and (index.get("baseline_method") == method if method else "baseline_method" not in index),
+            "Zero-rule receipt used an unregistered baseline method")
+
+
+def baseline_role(policy, points, *, phase="P01"):
+    """Select the existing repair only at the phase's registered coordinates."""
+    method = p03_cancellation_policy(policy, phase)
     repair = policy["baseline_reference"]["zero_rules_cancellation_repair"]
-    return "baseline-repaired" if points in repair["points"] else "baseline"
+    return "baseline-repaired" if points in repair["points"] or (method and points == method["points"]) else "baseline"
+
+
+def p03_original_rate_guard(scale, policy, method):
+    """Never qualify only because the repaired denominator is slower."""
+    limits = policy["comparison"]
+    matched = [row for row in scale["pairs"] if row.get("matching_thermal_observations") is True]
+    floor = Fraction(method["strongest_observed_original_points_per_second"]
+                     * limits["throughput_retained_percent_minimum"], 100)
+    result = {"minimum_candidate_points_per_second": float(floor), "meets_minimum": None}
+    if len(matched) >= limits["minimum_pairs"]:
+        samples = [row["measured"]["candidate"]["ingress"] for row in matched]
+        candidate = median(Fraction(r["accepted"] * 10**9, r["duration_ns"]) for r in samples)
+        result["meets_minimum"] = candidate >= floor
+        scale["comparison"]["meets_minimum_throughput"] = (
+            scale["comparison"]["meets_minimum_throughput"] is True and result["meets_minimum"]
+        )
+    scale["original_rate_guard"] = result
 
 
 def summary(index, policy, scales):
@@ -572,11 +620,12 @@ def summary(index, policy, scales):
     limits = policy["comparison"]
     acceptable = [scale for scale in scales if scale["comparison"].get("meets_minimum_throughput") is True]
     return {
+        **({"baseline_method": index["baseline_method"]} if "baseline_method" in index else {}),
         "scope": SCOPE, "baseline_commit": index["baseline_commit"],
         "baseline_source_sha256": index["baseline_git_source_sha256"],
         "candidate_source_sha256": index["source_sha256"]["candidate"],
         "compiler": index["compiler"], "machine": index["machine"], "profile": policy["host_profile"],
-        "features": [] if index["schema_version"] == 3 else [FROZEN_OBSERVATION_FEATURE], "scales": scales,
+        "features": [] if index["schema_version"] >= 3 else [FROZEN_OBSERVATION_FEATURE], "scales": scales,
         "peer_sha256": index["peer"]["sha256"], "validator_sha256": index["validator"]["sha256"],
         "cargo_events_sha256": index["cargo_events_sha256"],
         "roles": {name: {"source_sha256": index["source_sha256"][name],
@@ -589,21 +638,24 @@ def summary(index, policy, scales):
     }
 
 
-def compare_scales(work, policy, index, *, replay, benchmark=BENCHMARK):
+def compare_scales(work, policy, index, *, replay, benchmark=BENCHMARK, phase="P01"):
+    method = p03_cancellation_policy(policy, phase)
     scales = []
     for points in index["scales"]:
-        baseline = baseline_role(policy, points)
+        baseline = baseline_role(policy, points, phase=phase)
         actual = {"baseline": baseline, "candidate": "candidate"}
         roles = {
             role: {
                 **index["products"][name],
                 "source_sha256": index["source_sha256"][name],
-                **(installed_role(name) if index["schema_version"] == 3 else {}),
+                **(installed_role(name) if index["schema_version"] >= 3 else {}),
             }
             for role, name in actual.items()
         }
         scale = measure_scale(work / f"points-{points}", points, index["pairs"], policy, roles,
                               index["peer"], index["validator"], replay=replay, benchmark=benchmark)
+        if method and points == method["points"]:
+            p03_original_rate_guard(scale, policy, method)
         scales.append({**scale, "baseline_role": baseline, "baseline_observed_source_sha256": roles["baseline"]["source_sha256"]})
     traces = [run["ingress_sha256"] for scope in scales for pair in scope["pairs"]
               for run in pair["measured"].values() if run["state"] == "OBSERVED"]
@@ -623,24 +675,26 @@ def check_profiles(baseline, candidate, policy, *, ordinary_release):
             "Zero-rule roles used a different Release profile or unexpected Cargo feature selection")
 
 
-def read_zero_index(receipt, policy, points, *, archived=False):
+def read_zero_index(receipt, policy, points, *, archived=False, phase="P01"):
     """Read the exact requested observation roster and its original environment."""
     work = inside(receipt.parent / DIRECTORY)
     index = read_receipt(receipt)
     expected = list(selected_scales(policy, points))
-    require(index["schema_version"] == (2 if archived else 3) and index["scales"] == expected
+    check_zero_method(index, policy, phase, archived=archived)
+    require(index["scales"] == expected
             and type(index["pairs"]) is int and index["pairs"] >= policy["comparison"]["minimum_pairs"]
             and index["machine"] == platform.machine() and index["compiler"] == toolchain(),
             "Zero-rule comparison lacks all registered scales, pairs, machine or toolchain")
     return work, index
 
 
-def replay_zero_index(work, index, policy, *, benchmark=BENCHMARK):
+def replay_zero_index(work, index, policy, *, benchmark=BENCHMARK, phase="P01"):
     """Replay the actual builds and physical observations in the original roster."""
     local = index["inputs_sha256"]
-    ordinary_release = index["schema_version"] == 3
+    ordinary_release = index["schema_version"] >= 3
+    check_zero_method(index, policy, phase, archived=not ordinary_release)
     require(source_identity(local) == index["source_sha256"]["candidate"], "The recorded zero-rule source changed")
-    baselines = {baseline_role(policy, points) for points in index["scales"]}
+    baselines = {baseline_role(policy, points, phase=phase) for points in index["scales"]}
     roles = baselines | {"candidate"}
     require(index["products"].keys() == index["source_sha256"].keys() == roles,
             "The zero-rule comparison omitted a registered Release role")
@@ -669,21 +723,22 @@ def replay_zero_index(work, index, policy, *, benchmark=BENCHMARK):
     require(index["cargo_events_sha256"] == {
         role: digest(work / f"{role}-build" / "cargo.jsonl") for role in configs
     }, "The actual zero-rule Cargo events changed")
-    return summary(index, policy, compare_scales(work, policy, index, replay=True, benchmark=benchmark))
+    return summary(index, policy, compare_scales(work, policy, index, replay=True, benchmark=benchmark, phase=phase))
 
 
-def verify_zero_rules(receipt, policy, sources, *, points=None):
+def verify_zero_rules(receipt, policy, sources, *, points=None, phase="P01"):
     """Independently replay current scales and an eligible retained 100,000-point scope."""
     retained = read_receipt(receipt).get("retained_100000")
-    require(not retained or points is None, "A retained zero-rule scope may only supplement the complete roster")
+    require(not retained or (points is None and phase == "P01"),
+            "A retained zero-rule scope can only supplement the complete historical P01 roster")
     if retained:
         verify_frozen_product(policy["fixed_dirty_baseline_limits"]["frozen_candidate_commit"])
-    work, index = read_zero_index(receipt, policy, (1000, 10_000) if retained else points)
+    work, index = read_zero_index(receipt, policy, (1000, 10_000) if retained else points, phase=phase)
     local = index["inputs_sha256"]
-    require({path.relative_to(ROOT).as_posix() for path in observer_inputs(policy)} <= local.keys()
+    require({path.relative_to(ROOT).as_posix() for path in observer_inputs(policy, phase=phase)} <= local.keys()
             and set(local) <= sources.keys() and all(sources[path] == value for path, value in local.items()),
             "The measured source differs from the current zero-rule workload")
-    result = replay_zero_index(work, index, policy)
+    result = replay_zero_index(work, index, policy, phase=phase)
     if not retained:
         return result
     from performance.frozen_observations import replay_large_zero_scale
@@ -704,14 +759,15 @@ def verify_zero_rules(receipt, policy, sources, *, points=None):
     return result
 
 
-def paired_observations(work, policy, modbus_peer, validator, points, pair_count):
+def paired_observations(work, policy, modbus_peer, validator, points, pair_count, *, phase="P01"):
     """Build and measure using the current workspace and the approved Git baseline."""
     selected = selected_scales(policy, points)
+    method = p03_cancellation_policy(policy, phase)
     require(pair_count > 0, "Invalid zero-rule comparison selection")
     require(all(path.is_file() and os.access(path, os.X_OK) for path in (modbus_peer, validator)),
             "Zero-rule comparison needs the independent Modbus peer and XML validator")
     work.mkdir(exist_ok=True)
-    required = observer_inputs(policy)
+    required = observer_inputs(policy, phase=phase)
     sources = workspace_inputs(work / "source-before", required)
     profile = release_profile(ROOT)
     require(policy["host_profile"]["cargo_profile"] == "release"
@@ -725,7 +781,7 @@ def paired_observations(work, policy, modbus_peer, validator, points, pair_count
     environment.setdefault("CARGO_BUILD_JOBS", "2")
     products, source_digests, baseline_configs = {}, {}, {}
     baseline_environment = baseline_build_environment(work, environment)
-    for role in sorted({baseline_role(policy, count) for count in selected}):
+    for role in sorted({baseline_role(policy, count, phase=phase) for count in selected}):
         checkout = work / role
         reference, frozen, staged, _, _ = stage_baseline(
             checkout, policy, SCOPE, cancellation_repair=role == "baseline-repaired",
@@ -742,14 +798,15 @@ def paired_observations(work, policy, modbus_peer, validator, points, pair_count
     products["candidate"] = candidate
     source_digests["candidate"] = source_identity(sources)
     index = {
-        "schema_version": 3, **reference, "scales": list(selected), "pairs": pair_count,
+        "schema_version": 4 if method else 3, **reference, "scales": list(selected), "pairs": pair_count,
+        **({"baseline_method": method} if method else {}),
         "baseline_git_source_sha256": source_identity(frozen), "inputs_sha256": sources, "source_sha256": source_digests,
         "compiler": toolchain(), "machine": platform.machine(),
         "peer": artifact(modbus_peer), "validator": artifact(validator),
         "products": products,
         "cargo_events_sha256": {role: digest(work / f"{role}-build" / "cargo.jsonl") for role in products},
     }
-    scales = compare_scales(work, policy, index, replay=False)
+    scales = compare_scales(work, policy, index, replay=False, phase=phase)
     require(sources == workspace_inputs(work / "source-after", required),
             "The main source or registered zero-rule fixture changed during measurement")
     save(work / RECEIPT, index)

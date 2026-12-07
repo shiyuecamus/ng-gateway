@@ -47,7 +47,8 @@ from performance.observe_snapshot import (
 )
 from performance.observe_zero_rules import (
     BUILD_TIMEOUT_SECONDS, DIRECTORY as ZERO_DIRECTORY, PEER_ENV, RECEIPT as ZERO_RECEIPT,
-    ROUND_TIMEOUT_SECONDS, SCALES, SCOPE as ZERO_SCOPE, VALIDATOR_ENV, paired_observations, verify_zero_rules,
+    P03_CANCELLATION_POLICY, ROUND_TIMEOUT_SECONDS, SCALES, SCOPE as ZERO_SCOPE, VALIDATOR_ENV,
+    paired_observations, verify_zero_rules,
     ZERO_REUSE_ENV,
 )
 from performance.paired_receipt import RECEIPT_ENV, inside, verify_pairs
@@ -154,7 +155,8 @@ def live_zero_rules(directory, registry, sources, *, phase="P01"):
         retained = os.environ.get(ZERO_REUSE_ENV)
         require(not retained or phase == "P01", "Phase-03 requires current zero-rule windows at every scale")
         selected = (1000, 10_000) if retained else None
-        result = paired_observations(directory / ZERO_DIRECTORY, registry, Path(peer), Path(validator), selected, required)
+        result = paired_observations(directory / ZERO_DIRECTORY, registry, Path(peer), Path(validator),
+                                     selected, required, phase=phase)
         ready = retained and len(result["scales"]) == len(selected) and all(
             row["thermally_matched_pairs"] >= required and row["comparison"]["meets_minimum_throughput"] is True
             for row in result["scales"]
@@ -166,12 +168,12 @@ def live_zero_rules(directory, registry, sources, *, phase="P01"):
                 index = read_json(receipt)
                 index["retained_100000"] = str(inside(retained))
                 receipt.write_text(json.dumps(index))
-                combined = verify_zero_rules(receipt, registry, sources)
+                combined = verify_zero_rules(receipt, registry, sources, phase=phase)
                 require(combined["scales"][:len(selected)] == result["scales"],
                         "Current zero-rule scopes differ from their independently replayed observations")
                 result = combined
             else:
-                require(result == verify_zero_rules(receipt, registry, sources),
+                require(result == verify_zero_rules(receipt, registry, sources, phase=phase),
                         "Zero-rule report differs from independently replayed observations")
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         return None, [f"zero_rules capture failed: {error}"]
@@ -188,7 +190,14 @@ def live_zero_rules(directory, registry, sources, *, phase="P01"):
         elif scope["comparison"]["meets_minimum_throughput"] is not True:
             limit = registry["comparison"]["throughput_retained_percent_minimum"]
             ratio = scope["comparison"]["throughput_ratio"]
-            remaining.append(f"zero_rules/{points} points: throughput retention {ratio:.2%} below {limit}%")
+            original_guard_failed = scope.get("original_rate_guard", {}).get("meets_minimum") is False
+            if original_guard_failed:
+                floor = scope["original_rate_guard"]["minimum_candidate_points_per_second"]
+                actual = scope["pair_medians"]["candidate"]["median_points_per_second"]
+                remaining.append(f"zero_rules/{points} points: candidate {actual:.2f} points/s below "
+                                 f"the original-observed safeguard {floor:.2f} points/s")
+            if not original_guard_failed or ratio < limit / 100:
+                remaining.append(f"zero_rules/{points} points: throughput retention {ratio:.2%} below {limit}%")
     return result, remaining
 
 
@@ -400,7 +409,7 @@ def worker(directory, *, phase="P01"):
         required = set(required) | {
             ROOT / "ng-gateway-xtask/verification/system/verify_lifecycle.py",
             ROOT / "docs/architecture-refactor/phases/phase-03-application-and-lifecycle.md",
-            RESUME_SCRIPT,
+            P03_CANCELLATION_POLICY, RESUME_SCRIPT,
         }
     sources = workspace_inputs(directory / "source-tree-before", required)
     bindings = source_bindings_identity()
