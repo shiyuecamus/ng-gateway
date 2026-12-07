@@ -16,7 +16,10 @@ use ng_gateway_domain::{
     },
 };
 use ng_gateway_models::sample::{Freshness, PointSample, SampleOrigin, SampleUpdateKind};
-use ng_gateway_runtime::admission::DataLease;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, DataLease},
+    allocation::Buffer,
+};
 use ng_gateway_sdk::{
     northward::{
         model::{AttributeData, TelemetryData},
@@ -309,6 +312,44 @@ impl NGSouthwardManager {
         drop(publication_guard);
         keys
     }
+    /// Capture sorted, original-budget point keys without retaining snapshot guards.
+    pub(crate) fn admitted_snapshot_keys(
+        &self,
+        device_id: i32,
+        budget: &ByteBudget,
+    ) -> std::io::Result<Buffer<(SnapshotScope, i32)>> {
+        let mut keys = {
+            let Some(ingress) = self.snapshot_ingress(device_id) else {
+                return Buffer::try_with_capacity(budget, 0);
+            };
+            let _publication = ingress.snapshot_group_gate.read();
+            let Some(snapshot) = self.runtime.device_snapshots.get(&device_id) else {
+                return Buffer::try_with_capacity(budget, 0);
+            };
+            let scopes = [
+                (SnapshotScope::Telemetry, &snapshot.telemetry),
+                (SnapshotScope::ClientAttribute, &snapshot.client_attributes),
+                (SnapshotScope::SharedAttribute, &snapshot.shared_attributes),
+                (SnapshotScope::ServerAttribute, &snapshot.server_attributes),
+            ];
+            let count = scopes
+                .iter()
+                .try_fold(0usize, |count, (_, entries)| {
+                    count.checked_add(entries.len())
+                })
+                .ok_or(std::io::ErrorKind::OutOfMemory)?;
+            let mut keys = Buffer::try_with_capacity(budget, count)?;
+            for (scope, entries) in scopes {
+                for point_id in entries.keys() {
+                    keys.try_push_with(|| (scope, *point_id))?;
+                }
+            }
+            keys
+        };
+        keys.sort_unstable();
+        Ok(keys)
+    }
+
     /// Consume wake flags while capturing samples and revisions under one guard.
     pub(crate) fn take_pending_snapshot_dispatches(&self) -> Vec<SnapshotDispatch> {
         let mut dispatches = Vec::new();

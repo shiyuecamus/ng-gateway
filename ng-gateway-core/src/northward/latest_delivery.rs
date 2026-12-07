@@ -20,7 +20,10 @@ use ng_gateway_models::{
     sample::{PointSample, SampleOrigin},
     value::NGValue,
 };
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use ng_gateway_runtime::{
+    admission::DataLease,
+    allocation::{Buffer, Shared},
+};
 use ng_gateway_sdk::{
     admission::DataLease as SdkDataLease,
     allocation::Shared as SdkShared,
@@ -48,6 +51,9 @@ struct PointKey {
     scope: SnapshotScope,
     point_id: i32,
 }
+
+/// Sorted by device ID; each device's point buffer is sorted by (scope, point ID).
+pub(super) type SnapshotRoster = Buffer<(i32, Buffer<(SnapshotScope, i32)>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RevisionToken {
@@ -90,7 +96,6 @@ struct LatestPoint {
 
 struct PointSlot {
     latest: Option<LatestPoint>,
-    confirmed: Option<(RevisionToken, DeliveryConfirmation)>,
     in_flight: Option<Uuid>,
     dirty: bool,
     queued: bool,
@@ -220,6 +225,8 @@ pub(crate) struct LatestDelivery {
     /// Start of the current uninterrupted period with delivery work under reservation.
     pending_since: Option<Instant>,
     latest_bytes: usize,
+    // Capturing point keys outside this ledger must never retire a point admitted in between.
+    snapshot_admissions: u64,
     event_count: usize,
     event_bytes: usize,
     /// Reply reservations never consume ordinary latest/event capacity.
@@ -231,6 +238,8 @@ pub(crate) struct LatestDelivery {
     lifecycle_bytes: usize,
     replay_needed: HashSet<i32>,
     observations: DeliveryObservations,
+    #[cfg(test)]
+    retain_visits: (usize, usize),
 }
 
 impl LatestDelivery {
@@ -243,6 +252,7 @@ impl LatestDelivery {
             pending_latest: 0,
             pending_since: None,
             latest_bytes: 0,
+            snapshot_admissions: 0,
             event_count: 0,
             event_bytes: 0,
             reply_count: 0,
@@ -252,6 +262,8 @@ impl LatestDelivery {
             lifecycle_bytes: 0,
             replay_needed: HashSet::new(),
             observations: DeliveryObservations::default(),
+            #[cfg(test)]
+            retain_visits: (0, 0),
         }
     }
 
@@ -438,11 +450,11 @@ impl LatestDelivery {
             *refusals = refusals.saturating_add(1);
             return Ok(false);
         }
+        self.snapshot_admissions = self.snapshot_admissions.saturating_add(1);
         for candidate in candidates {
             let key = candidate.key;
             let slot = self.points.entry(key).or_insert_with(|| PointSlot {
                 latest: None,
-                confirmed: None,
                 in_flight: None,
                 dirty: false,
                 queued: false,
@@ -800,8 +812,7 @@ impl LatestDelivery {
                 continue;
             };
             match result {
-                Ok(receipt) => {
-                    slot.confirmed = Some((token.clone(), receipt.confirmation));
+                Ok(_) => {
                     slot.dirty = latest.token != token;
                 }
                 Err(DeliveryFailure {
@@ -856,7 +867,6 @@ impl LatestDelivery {
         self.points.retain(|_, slot| slot.latest.is_some());
         for (key, slot) in &mut self.points {
             slot.in_flight = None;
-            slot.confirmed = None;
             slot.blocked = None;
             slot.dirty = true;
             slot.queued = true;
@@ -870,22 +880,49 @@ impl LatestDelivery {
     pub(crate) fn clear(&mut self) {
         *self = Self {
             observations: mem::take(&mut self.observations),
+            snapshot_admissions: self.snapshot_admissions.saturating_add(1),
             ..Self::new(self.policy)
         };
     }
 
     pub(crate) fn retain_devices(&mut self, live: &HashSet<i32>) {
         self.retain(|key| live.contains(&key.device_id));
+        self.retain_lifecycle_devices(|device_id| live.contains(&device_id));
+        self.refresh_pending_period(Instant::now);
+    }
+
+    pub(super) fn snapshot_admissions(&self) -> u64 {
+        self.snapshot_admissions
+    }
+
+    /// Do not retire a point using a roster captured across a newer admission.
+    pub(super) fn retain_snapshots(&mut self, live: &SnapshotRoster, admissions: u64) -> bool {
+        if admissions == u64::MAX || admissions != self.snapshot_admissions {
+            return false;
+        }
+        let find_device = |device_id| live.binary_search_by_key(&device_id, |(id, _)| *id);
+        self.retain(|key| {
+            find_device(key.device_id).is_ok_and(|device| {
+                live[device]
+                    .1
+                    .binary_search(&(key.scope, key.point_id))
+                    .is_ok()
+            })
+        });
+        self.retain_lifecycle_devices(|device_id| find_device(device_id).is_ok());
+        self.refresh_pending_period(Instant::now);
+        true
+    }
+
+    fn retain_lifecycle_devices(&mut self, keep: impl Fn(i32) -> bool) {
         self.connected_devices.retain(|device_id, device| {
-            if live.contains(device_id) {
+            if keep(*device_id) {
                 return true;
             }
             self.lifecycle_bytes = self.lifecycle_bytes.saturating_sub(device.bytes);
             false
         });
-        self.replay_needed
-            .retain(|device_id| live.contains(device_id));
-        self.refresh_pending_period(Instant::now);
+        self.replay_needed.retain(|device_id| keep(*device_id));
     }
 
     pub(crate) fn retain_points(&mut self, device_id: i32, live: &HashSet<(SnapshotScope, i32)>) {
@@ -895,6 +932,10 @@ impl LatestDelivery {
 
     fn retain(&mut self, keep: impl Fn(&PointKey) -> bool) {
         self.points.retain(|key, slot| {
+            #[cfg(test)]
+            {
+                self.retain_visits.0 += 1;
+            }
             if keep(key) {
                 return true;
             }
@@ -906,8 +947,13 @@ impl LatestDelivery {
             slot.queued = false;
             slot.in_flight.is_some()
         });
-        self.ready
-            .retain(|key| self.points.get(key).is_some_and(|slot| slot.queued));
+        self.ready.retain(|key| {
+            #[cfg(test)]
+            {
+                self.retain_visits.1 += 1;
+            }
+            self.points.get(key).is_some_and(|slot| slot.queued)
+        });
     }
 }
 
@@ -1464,16 +1510,102 @@ mod tests {
     }
 
     #[test]
-    fn removing_then_readding_point_keeps_old_attempt_fenced() -> NGResult<()> {
+    fn batch_pruning_visits_each_slot_once_and_retains_exact_namespaces() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        ledger.admit(&dispatch(1, &[(1, 10)]), now)?;
+        let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+        let mut roster = SnapshotRoster::try_with_capacity(&budget, 24)?;
+        for id in 1..=24 {
+            let mut telemetry = dispatch(1, &[(1, 10), (2, 20)]);
+            let Some(NorthwardData::Telemetry(device)) = Arc::get_mut(&mut telemetry.data) else {
+                panic!("expected unique telemetry fixture");
+            };
+            device.device_id = id;
+            let sample = device.values[0].clone();
+            let attributes = SnapshotDispatch {
+                data: Arc::new(NorthwardData::Attributes(
+                    AttributeData::new_client_attributes(id, "test-device", vec![sample]),
+                )),
+                revisions: vec![SnapshotRevision {
+                    scope: SnapshotScope::ClientAttribute,
+                    point_id: 1,
+                    revision: 1,
+                    observation_revision: 0,
+                }],
+            };
+            assert!(ledger.admit(&telemetry, now)?);
+            assert!(ledger.admit(&attributes, now)?);
+            let mut keys = Buffer::try_with_capacity(&budget, 1)?;
+            keys.try_push_with(|| (SnapshotScope::Telemetry, 1))?;
+            roster.try_push_with(|| (id, keys))?;
+        }
+        let slots = ledger.points.len();
+        let ready = ledger.ready.len();
+        assert_eq!((slots, ready), (72, 72));
+        let previous_bytes = ledger.latest_bytes;
+
+        assert!(ledger.retain_snapshots(&roster, ledger.snapshot_admissions()));
+
+        assert_eq!(ledger.retain_visits, (slots, ready));
+        assert_eq!(ledger.points.len(), 24);
+        assert_eq!(ledger.pending_latest, 24);
+        assert_eq!(ledger.ready.len(), 24);
+        assert!(ledger
+            .points
+            .keys()
+            .all(|key| key.scope == SnapshotScope::Telemetry && key.point_id == 1));
+        assert!(ledger.latest_bytes < previous_bytes);
+        assert_eq!(
+            ledger.latest_bytes,
+            ledger
+                .points
+                .values()
+                .filter_map(|slot| slot.latest.as_ref())
+                .map(|point| point.bytes)
+                .sum::<usize>(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_pruning_then_readding_point_keeps_old_attempt_fenced() -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy::default());
+        let now = Instant::now();
+        let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+        let mut empty_device = SnapshotRoster::try_with_capacity(&budget, 1)?;
+        let no_points = Buffer::try_with_capacity(&budget, 0)?;
+        empty_device.try_push_with(|| (7, no_points))?;
+
+        assert!(ledger.admit(&dispatch(1, &[(1, 10)]), now)?);
         let first = ledger.next_attempt(now).expect("initial attempt");
-        ledger.retain_points(7, &HashSet::new());
-        ledger.admit(&dispatch(2, &[(1, 20)]), now)?;
+        let witness = ledger.snapshot_admissions();
+        assert!(ledger.retain_snapshots(&empty_device, witness));
+        assert_eq!(ledger.latest_bytes, 0);
+        assert_eq!(
+            ledger.pending_latest, 1,
+            "the removal retained one in-flight owner"
+        );
+        assert!(ledger.admit(&dispatch(2, &[(1, 20)]), now)?);
+        assert!(!ledger.retain_snapshots(&empty_device, witness));
         assert!(ledger.next_attempt(now).is_none());
-        ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now);
-        assert!(ledger.next_attempt(now).is_some());
+        assert_eq!(
+            ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now),
+            CompletionOutcome::Confirmed,
+        );
+        let second = ledger.next_attempt(now).expect("replacement stays dirty");
+        assert_ne!(second.delivery_id, first.delivery_id);
+        let NorthwardData::Telemetry(data) = second.data.as_ref() else {
+            panic!("expected telemetry");
+        };
+        assert_eq!(data.values[0].value, Some(NGValue::Int64(20)));
+        assert_eq!(
+            ledger.complete(first.delivery_id, &acknowledged(first.delivery_id), now),
+            CompletionOutcome::Obsolete,
+        );
+        assert_eq!(ledger.pending_latest, 1);
+        ledger.complete(second.delivery_id, &acknowledged(second.delivery_id), now);
+        assert_eq!(ledger.pending_latest, 0);
+        assert!(ledger.next_attempt(now).is_none());
         Ok(())
     }
 

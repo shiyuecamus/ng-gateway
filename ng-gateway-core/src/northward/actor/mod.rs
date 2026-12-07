@@ -9,6 +9,7 @@ use super::{
     bus::{NorthwardEventSubmission, NorthwardEventsBus},
     latest_delivery::{
         is_lifecycle, CompletionOutcome, DeliveryFailure, EventQueueRefusal, LatestDelivery,
+        SnapshotRoster,
     },
     native::AppInstance,
     observer::ConnectionStateCell,
@@ -482,6 +483,33 @@ impl AppActor {
             .retain_devices(devices);
         self.buffer_queue.notify.notify_one();
         Ok(())
+    }
+
+    pub(super) fn snapshot_admissions(&self) -> NGResult<u64> {
+        Ok(self
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .snapshot_admissions())
+    }
+
+    /// Prune against one captured roster, without acquiring southward locks inside the ledger.
+    pub(super) fn retain_snapshots(
+        &self,
+        live: &SnapshotRoster,
+        admissions: u64,
+    ) -> NGResult<bool> {
+        let applied = self
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .retain_snapshots(live, admissions);
+        if applied {
+            self.buffer_queue.notify.notify_one();
+        }
+        Ok(applied)
     }
 
     pub(crate) fn retain_snapshot_points(

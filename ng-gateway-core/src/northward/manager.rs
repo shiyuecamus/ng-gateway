@@ -11,6 +11,7 @@ use super::{
     actor::AppActor,
     alarm_monitor::QuotaAlarmMonitor,
     extension::HostExtensionStoreHub,
+    latest_delivery::SnapshotRoster,
     native::{configuration_outcome, configuration_start_error},
     router::{SubscriptionInfo, SubscriptionRouter},
     subscription_sync::{compute_sync_plan, DeviceSyncStatus, SubscriptionSyncTracker, SyncPlan},
@@ -314,14 +315,38 @@ impl NGNorthwardManager {
                     })
                     .collect()
             };
-            if let Err(error) = actor.retain_snapshot_devices(&allowed) {
-                warn!(app_id, %error, "Unable to prune latest delivery devices");
-                continue;
-            }
-            for device_id in &allowed {
-                let live = self.southward_manager.snapshot_keys(*device_id);
-                if let Err(error) = actor.retain_snapshot_points(*device_id, &live) {
-                    warn!(app_id, device_id, %error, "Unable to prune latest delivery points");
+            let admissions = match actor.snapshot_admissions() {
+                Ok(admissions) => admissions,
+                Err(error) => {
+                    warn!(app_id, %error, "Unable to read latest delivery admission fence");
+                    continue;
+                }
+            };
+            let pruned = match self.snapshot_roster(&allowed) {
+                Ok(live) => match actor.retain_snapshots(&live, admissions) {
+                    Ok(pruned) => pruned,
+                    Err(error) => {
+                        warn!(app_id, %error, "Unable to prune latest delivery roster");
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    debug!(app_id, %error, "Latest delivery roster could not be admitted");
+                    false
+                }
+            };
+            if !pruned {
+                // Preserve exact pruning under staging pressure or concurrent admissions
+                // using the established one-device-at-a-time path.
+                if let Err(error) = actor.retain_snapshot_devices(&allowed) {
+                    warn!(app_id, %error, "Unable to prune latest delivery devices");
+                    continue;
+                }
+                for device_id in &allowed {
+                    let live = self.southward_manager.snapshot_keys(*device_id);
+                    if let Err(error) = actor.retain_snapshot_points(*device_id, &live) {
+                        warn!(app_id, device_id, %error, "Unable to prune latest delivery points");
+                    }
                 }
             }
             let ids = match SyncPlan::ids(
@@ -393,6 +418,18 @@ impl NGNorthwardManager {
                 debug!(app_id, %error, "Lifecycle connection admission will be retried");
             }
         }
+    }
+
+    fn snapshot_roster(&self, allowed: &HashSet<i32>) -> std::io::Result<SnapshotRoster> {
+        let mut live = SnapshotRoster::try_with_capacity(&self.allocation_budget, allowed.len())?;
+        for &id in allowed {
+            let keys = self
+                .southward_manager
+                .admitted_snapshot_keys(id, &self.allocation_budget)?;
+            live.try_push_with(|| (id, keys))?;
+        }
+        live.sort_unstable_by_key(|(id, _)| *id);
+        Ok(live)
     }
 
     /// Send data to a specific app (for RPC responses)
