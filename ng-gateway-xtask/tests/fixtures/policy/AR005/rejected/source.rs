@@ -12,5 +12,9 @@ mod parent {
         pub(super) use crate::owner::Token as ParentToken;
         pub(self) use crate::owner::Token as SelfToken;
         pub(in crate::parent) use crate::owner::Token as ScopedToken;
+
+        const _: Option<(ParentToken, SelfToken, ScopedToken)> = None;
     }
+
+    const _: Option<CrateToken> = None;
 }
