@@ -569,22 +569,35 @@ def p03_cancellation_policy(policy, phase):
         return None
     recipe = read_receipt(P03_CANCELLATION_POLICY)
     require(isinstance(recipe, dict), "Missing Phase-03-only zero-rule cancellation policy")
-    reference = recipe.get("strongest_observed_original_points_per_second")
-    stamp = recipe.get("original_diagnostic_receipt_sha256", "")
-    require(recipe.keys() == {"id", "points", "strongest_observed_original_points_per_second",
-                             "original_diagnostic_receipt_sha256"}
-            and recipe["id"] == "p03-zero-rules-10000-cancellation-v1"
+    cohorts = recipe.get("original_cohorts")
+    counts = {"p01-cancellation-evaluation": (5, 5), "p03-registered-preflight": (4, 1)}
+    require(recipe.keys() == {"id", "points", "reference_statistic", "original_cohorts"}
+            and recipe["id"] == "p03-zero-rules-10000-cancellation-v2"
             and type(recipe["points"]) is int and recipe["points"] == 10_000
-            and type(reference) is int and reference > 0
-            and type(stamp) is str and len(stamp) == 64 and all(c in "0123456789abcdef" for c in stamp),
+            and recipe["reference_statistic"] == "maximum_of_original_cohort_medians"
+            and isinstance(cohorts, dict) and cohorts.keys() == counts.keys(),
             "Invalid Phase-03-only zero-rule cancellation policy")
+    for name, (rate_count, hash_count) in counts.items():
+        row = cohorts[name]
+        require(isinstance(row, dict)
+                and row.keys() == {"scheduled_pairs", "original_points_per_second", "receipt_sha256"}
+                and type(row["scheduled_pairs"]) is int and row["scheduled_pairs"] == 5,
+                "Invalid Phase-03 original reference cohort")
+        rates, digests = row["original_points_per_second"], row["receipt_sha256"]
+        require(isinstance(rates, list) and len(rates) == rate_count
+                and all(type(rate) is int and rate > 0 for rate in rates)
+                and isinstance(digests, list) and len(digests) == hash_count
+                and all(isinstance(stamp, str) and len(stamp) == 64
+                        and all(c in "0123456789abcdef" for c in stamp) for stamp in digests)
+                and len(set(digests)) == len(digests),
+                "Invalid Phase-03 original reference windows or source hashes")
     return {**recipe, "patch_sha256": policy["baseline_reference"]["zero_rules_cancellation_repair"]["sha256"]}
 
 
 def check_zero_method(index, policy, phase, *, archived=False):
     """Reject a downgraded or substituted method at the reader's phase boundary."""
     method = p03_cancellation_policy(policy, phase)
-    expected_schema = 2 if archived else (4 if method else 3)
+    expected_schema = 2 if archived else (5 if method else 3)
     require(index.get("schema_version") == expected_schema
             and (not archived or method is None)
             and (index.get("baseline_method") == method if method else "baseline_method" not in index),
@@ -602,9 +615,13 @@ def p03_original_rate_guard(scale, policy, method):
     """Never qualify only because the repaired denominator is slower."""
     limits = policy["comparison"]
     matched = [row for row in scale["pairs"] if row.get("matching_thermal_observations") is True]
-    floor = Fraction(method["strongest_observed_original_points_per_second"]
-                     * limits["throughput_retained_percent_minimum"], 100)
-    result = {"minimum_candidate_points_per_second": float(floor), "meets_minimum": None}
+    centers = {name: median(Fraction(rate) for rate in cohort["original_points_per_second"])
+               for name, cohort in method["original_cohorts"].items()}
+    reference = max(centers.values())
+    floor = reference * Fraction(limits["throughput_retained_percent_minimum"], 100)
+    result = {"original_cohort_medians_points_per_second": {k: float(v) for k, v in centers.items()},
+              "reference_points_per_second": float(reference),
+              "minimum_candidate_points_per_second": float(floor), "meets_minimum": None}
     if len(matched) >= limits["minimum_pairs"]:
         samples = [row["measured"]["candidate"]["ingress"] for row in matched]
         candidate = median(Fraction(r["accepted"] * 10**9, r["duration_ns"]) for r in samples)
@@ -798,7 +815,7 @@ def paired_observations(work, policy, modbus_peer, validator, points, pair_count
     products["candidate"] = candidate
     source_digests["candidate"] = source_identity(sources)
     index = {
-        "schema_version": 4 if method else 3, **reference, "scales": list(selected), "pairs": pair_count,
+        "schema_version": 5 if method else 3, **reference, "scales": list(selected), "pairs": pair_count,
         **({"baseline_method": method} if method else {}),
         "baseline_git_source_sha256": source_identity(frozen), "inputs_sha256": sources, "source_sha256": source_digests,
         "compiler": toolchain(), "machine": platform.machine(),

@@ -1,6 +1,23 @@
 {
-  "id": "p03-zero-rules-10000-cancellation-v1",
+  "id": "p03-zero-rules-10000-cancellation-v2",
   "points": 10000,
-  "strongest_observed_original_points_per_second": 82100,
-  "original_diagnostic_receipt_sha256": "9a29f766cb7c2a2ddb7f2627baf759319ada0b4eb4240caceddcca7b41a6d5c9"
+  "reference_statistic": "maximum_of_original_cohort_medians",
+  "original_cohorts": {
+    "p01-cancellation-evaluation": {
+      "scheduled_pairs": 5,
+      "original_points_per_second": [74650, 74800, 74100, 74250, 75250],
+      "receipt_sha256": [
+        "3ba8d57b0a9537d8a77d4627286bae2179dd3ab6fad7bd880fbe423caf00062e",
+        "854279189a192979837000d16d80ffb7a13bd1bc5b68f3a38c6362d8e5f81d58",
+        "d1122ec63f70deb561fe80ddf0674c72167a3d8404276f1e6b6273309c8c090b",
+        "aadd5548aa9a7aaa461f7924fbe097f838563ec721e53c3f4488367269dc8be0",
+        "d42b72fa692ddf17c46a631cd62319be0b1ced7d4c5f960861c14507dc9f40a5"
+      ]
+    },
+    "p03-registered-preflight": {
+      "scheduled_pairs": 5,
+      "original_points_per_second": [78000, 76200, 81700, 82100],
+      "receipt_sha256": ["9a29f766cb7c2a2ddb7f2627baf759319ada0b4eb4240caceddcca7b41a6d5c9"]
+    }
+  }
 }

@@ -27,23 +27,48 @@ class ZeroRuleCancellationTests(unittest.TestCase):
         )
 
     def test_version_and_receipt_are_bound_to_callers_phase(self):
-        current = {"schema_version": 4, "baseline_method": self.method}
+        current = {"schema_version": 5, "baseline_method": self.method}
         zero.check_zero_method(current, self.registry, "P03")
         zero.check_zero_method({"schema_version": 2}, self.registry, "P01", archived=True)
         zero.check_zero_method({"schema_version": 3}, self.registry, "P01")
         for index, phase, archived in (
             (current, "P01", False), (current, "P03", True),
-            ({"schema_version": 3}, "P03", False), ({"schema_version": 4}, "P03", False),
-            ({"schema_version": 4, "baseline_method": {**self.method, "patch_sha256": "0" * 64}}, "P03", False),
-            ({"schema_version": 4, "baseline_method": {**self.method, "points": 1000}}, "P03", False),
+            ({"schema_version": 3}, "P03", False), ({"schema_version": 5}, "P03", False),
+            ({"schema_version": 4, "baseline_method": self.method}, "P03", False),
+            ({"schema_version": 5, "baseline_method": {**self.method, "patch_sha256": "0" * 64}}, "P03", False),
+            ({"schema_version": 5, "baseline_method": {**self.method, "points": 1000}}, "P03", False),
         ):
             with self.subTest(index=index, phase=phase, archived=archived), self.assertRaises(ValueError):
                 zero.check_zero_method(index, self.registry, phase, archived=archived)
 
     def test_policy_cannot_claim_a_different_coordinate(self):
         recipe = json.loads(zero.P03_CANCELLATION_POLICY.read_bytes())
-        for corruption in ({"points": 1000}, {"id": "different"}, {"original_diagnostic_receipt_sha256": "undefined"}):
+        for corruption in ({"points": 1000}, {"id": "different"}, {"original_cohorts": {}}, {"reference_statistic": "maximum"}):
             with self.subTest(corruption=corruption), patch.object(zero, "read_receipt", return_value={**recipe, **corruption}):
+                with self.assertRaises(ValueError):
+                    zero.p03_cancellation_policy(self.registry, "P03")
+
+    def test_historical_centers_are_not_pooled_or_replaced_by_peak(self):
+        scale = {"pairs": [], "comparison": {}}
+        zero.p03_original_rate_guard(scale, self.registry, self.method)
+        self.assertEqual(scale["original_rate_guard"], {
+            "original_cohort_medians_points_per_second": {
+                "p01-cancellation-evaluation": 74_650.0, "p03-registered-preflight": 79_850.0,
+            },
+            "reference_points_per_second": 79_850.0,
+            "minimum_candidate_points_per_second": 75_857.5,
+            "meets_minimum": None,
+        })
+
+    def test_policy_rejects_missing_historical_window_and_duplicate_digest(self):
+        recipe = json.loads(zero.P03_CANCELLATION_POLICY.read_bytes())
+        cohorts = recipe["original_cohorts"]
+        row = cohorts["p01-cancellation-evaluation"]
+        for field, bad in (("original_points_per_second", [74_650] * 4),
+                           ("receipt_sha256", [row["receipt_sha256"][0]] * 5)):
+            wrong = {**cohorts, "p01-cancellation-evaluation": {**row, field: bad}}
+            with self.subTest(field=field), patch.object(zero, "read_receipt",
+                                                        return_value={**recipe, "original_cohorts": wrong}):
                 with self.assertRaises(ValueError):
                     zero.p03_cancellation_policy(self.registry, "P03")
 
@@ -56,7 +81,7 @@ class ZeroRuleCancellationTests(unittest.TestCase):
 
     def test_measure_and_replay_select_identical_verified_roles(self):
         index = {
-            "schema_version": 4,
+            "schema_version": 5,
             "scales": [1000, 10_000, 100_000],
             "pairs": 5,
             "source_sha256": {"baseline": "original-source", "baseline-repaired": "patched-source",
@@ -97,9 +122,10 @@ class ZeroRuleCancellationTests(unittest.TestCase):
             return (scale["comparison"]["meets_minimum_throughput"],
                     scale["original_rate_guard"]["meets_minimum"])
 
-        self.assertEqual(check([77_994] * 5, True), (False, False))
-        self.assertEqual(check([77_995] * 5, True), (True, True))
-        self.assertEqual(check([77_995] * 5, False), (False, True))
+        self.assertEqual(check([74_750] * 5, True), (False, False))  # v1 result is still below the v2 guard
+        self.assertEqual(check([75_857] * 5, True), (False, False))
+        self.assertEqual(check([75_858] * 5, True), (True, True))
+        self.assertEqual(check([75_858] * 5, False), (False, True))
         self.assertEqual(check([80_000] * 4, None), (None, None))
         self.assertEqual(check([80_000] * 5, None, thermal=False), (None, None))
 
