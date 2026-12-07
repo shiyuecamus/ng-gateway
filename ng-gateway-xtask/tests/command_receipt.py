@@ -36,6 +36,7 @@ from contracts.contracts_check import CONTRACT_CASE_OBLIGATIONS
 from current_results import capture, capture_storage, require_complete_commands, source_claims, verify_structure
 from execution import RECEIPT_ENV, WORKER_ROOT_ENV, execute, ordered_measurement_end, run_verifier
 from release.frozen_product import LOCAL_CONFIGURATION, verify_input_changes
+from release import publish_sdk
 from legal_cargo import PROFILES
 from architecture.native_test_cases import selected_images
 from performance.ingress import (ALLOCATING_INGRESS_HEADER, IDENTIFIED_INGRESS_HEADER, INGRESS_HEADER,
@@ -48,7 +49,7 @@ from performance.observe_dirty import BASELINE_INPUT_LOSS_RESAMPLES, make_observ
 from performance.observe_mapped_json import physical_coverage
 from performance.observe_zero_rules import MODBUS_IMAGE, build, collector_window, observed_build_command
 from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy_summary, zero_rule_summary
-from release.public_release import PACKAGES, REVISION_LABEL, TAG, VERSION, public_manifests, verify_publication
+from release.public_release import PACKAGES, REVISION_LABEL, TAG, UI_GITLINK_LABEL, VERSION, public_manifests, verify_publication
 from public_sdk_journey import package_checksums
 from release.sdk_staging import VERSION as STAGED_SDK_VERSION, verify_workspace_graph
 from rust_cases import verify_case
@@ -1018,6 +1019,65 @@ class CommandReceipt(unittest.TestCase):
 
 
 class PublicSdkRelease(unittest.TestCase):
+    def test_publication_resumes_at_the_first_missing_archive_and_rejects_collisions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            archive = checkout / "sdk.oci.tar"
+            archive.write_bytes(b"reviewed OCI graph")
+            args = SimpleNamespace(checkout=checkout, oci_archive=archive, staged_receipt=archive, oras="oras", verify_only=False)
+            checksums = {name: sha256(name.encode()).hexdigest() for name in PACKAGES}
+            staged = {"commit": "a" * 40, "ui_commit": "b" * 40, "local_archive_sha256": digest(archive)}
+            index = "sha256:" + digest(archive)
+            children = {"linux/amd64": "sha256:" + "c" * 64, "linux/arm64": "sha256:" + "d" * 64}
+            registry = {PACKAGES[0]: checksums[PACKAGES[0]]}
+            oci = set()
+            uploaded = []
+
+            def indexed(name, _version):
+                return {"cksum": registry[name], "yanked": False} if name in registry else None
+
+            def command(_out, _name, _cwd, argv, **_options):
+                if argv[0] == "oras":
+                    oci.add(index)
+                    uploaded.append("OCI")
+                elif argv[1] == "package":
+                    package = Path(argv[argv.index("--target-dir") + 1]) / "package"
+                    package.mkdir(parents=True)
+                    (package / f"{argv[-1]}-{publish_sdk.VERSION}.crate").write_bytes(argv[-1].encode())
+                elif argv[1] == "publish" and "--dry-run" not in argv:
+                    registry[argv[-1]] = checksums[argv[-1]]
+                    uploaded.append(argv[-1])
+
+            def attempt(name):
+                out = checkout / name
+                out.mkdir()
+                publish_sdk.publish(args, out)
+
+            with (patch.object(publish_sdk, "staged_inputs", return_value=(staged, checksums, index, children)),
+                  patch.object(publish_sdk, "check_remote", return_value=staged["commit"]),
+                  patch.object(publish_sdk, "indexed_version", side_effect=indexed),
+                  patch.object(publish_sdk, "tag_published", side_effect=lambda tag, expected: expected in oci),
+                  patch.object(publish_sdk, "frozen_commit", return_value=staged["commit"]),
+                  patch.object(publish_sdk, "public_manifests", return_value=(children, {}, "", "")),
+                  patch.object(publish_sdk, "recorded", side_effect=command)):
+                attempt("interrupted-after-first-crate")
+                self.assertEqual(uploaded, [*PACKAGES[1:], "OCI"])
+                uploaded.clear()
+                attempt("already-complete")
+                self.assertEqual(uploaded, [])
+                args.verify_only = True
+                attempt("read-only-complete")
+                self.assertEqual(uploaded, [])
+                del registry[PACKAGES[-1]]
+                with self.assertRaisesRegex(ValueError, "Public verification requires"):
+                    attempt("read-only-missing")
+                self.assertEqual(uploaded, [])
+                args.verify_only = False
+                registry[PACKAGES[-1]] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "another checksum"):
+                    attempt("conflicting-version")
+                self.assertEqual(uploaded, [])
+
     def test_current_staging_refuses_duplicate_public_packages_and_old_renamed_dev_edges(self):
         entries = [{"name": name, "id": f"workspace-{name}", "version": STAGED_SDK_VERSION,
                     "source": None, "manifest_path": str(ROOT / name / "Cargo.toml"), "dependencies": []}
@@ -1125,7 +1185,7 @@ class PublicSdkRelease(unittest.TestCase):
     def test_each_public_linux_config_is_bound_to_the_frozen_checkout(self):
         commit = "a" * 40
 
-        def check_index(arm_revision, damage_config=False):
+        def check_index(arm_revision, damage_config=False, expected_ui=None, arm_ui=None):
             responses = {}
 
             def record(kind, data):
@@ -1138,6 +1198,8 @@ class PublicSdkRelease(unittest.TestCase):
             for arch, revision in (("amd64", commit), ("arm64", arm_revision)):
                 platform = {"os": "linux", "architecture": arch}
                 labels = {} if revision is None else {REVISION_LABEL: revision}
+                if expected_ui is not None:
+                    labels[UI_GITLINK_LABEL] = expected_ui if arch == "amd64" else arm_ui
                 config = record("blobs", {**platform, "config": {"Labels": labels}})
                 if arch == "arm64" and damage_config:
                     headers, raw = responses["blobs", config["digest"]]
@@ -1155,7 +1217,7 @@ class PublicSdkRelease(unittest.TestCase):
                 return responses[kind, value]
 
             with patch("release.public_release.request", side_effect=read):
-                return public_manifests(index, commit)[0]
+                return public_manifests(index, commit, ui_commit=expected_ui)[0]
 
         self.assertEqual(set(check_index(commit)), {"linux/amd64", "linux/arm64"})
         for revision in (None, "b" * 40):
@@ -1163,6 +1225,10 @@ class PublicSdkRelease(unittest.TestCase):
                 check_index(revision)
         with self.assertRaisesRegex(ValueError, "linux/arm64.*configuration bytes"):
             check_index(commit, damage_config=True)
+        ui = "c" * 40
+        self.assertEqual(set(check_index(commit, expected_ui=ui, arm_ui=ui)), {"linux/amd64", "linux/arm64"})
+        with self.assertRaisesRegex(ValueError, "linux/arm64.*UI gitlink"):
+            check_index(commit, expected_ui=ui, arm_ui="d" * 40)
 
     def test_cargo_vcs_marker_also_requires_matching_source_bytes(self):
         commit = "a" * 40

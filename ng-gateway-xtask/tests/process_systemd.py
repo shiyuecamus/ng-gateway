@@ -47,14 +47,14 @@ def unit_policy(unit_file):
     return properties
 
 
-def install(host, validator, work):
+def install(host, validator, work, *, env=None):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     config = work / "gateway.toml"
     config.write_text(f'[general]\nruntime_dir={json.dumps(str(work))}\n[general.engineering]\n'
                       f'validator_path={json.dumps(str(validator))}\n[web]\nhost="127.0.0.1"\nport={port}\n[web.ui]\nenabled=false\n')
-    run(str(host), "--init-empty", "--config", str(config), cwd=work)
+    run(str(host), "--init-empty", "--config", str(config), cwd=work, env=env)
     return port, config, work / "data/ng-gateway.db"
 
 

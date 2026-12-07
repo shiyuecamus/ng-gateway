@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import re
 import subprocess
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -22,6 +23,7 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 MANIFEST_TYPES = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 REVISION_LABEL = "org.opencontainers.image.revision"
+UI_GITLINK_LABEL = "com.ng-gateway.ui.gitlink"
 
 
 def request(url, headers=None):
@@ -59,14 +61,14 @@ def check_consumers(rows, index, children):
                     f"The {platform} {role} {name} case lacks a successful current result")
 
 
-def frozen_commit():
+def frozen_commit(checkout=ROOT):
     """Resolve the actual release checkout, including the recorded UI gitlink."""
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=15).strip()
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True, timeout=15).strip()
     require(not subprocess.check_output(["git", "status", "--porcelain", "--ignore-submodules=none"],
-                                        cwd=ROOT, timeout=15),
+                                        cwd=checkout, timeout=15),
             "The source or UI checkout is not the clean frozen release commit")
-    ui = subprocess.check_output(["git", "rev-parse", "HEAD:ng-gateway-ui"], cwd=ROOT, text=True, timeout=15)
-    require(ui == subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT / "ng-gateway-ui",
+    ui = subprocess.check_output(["git", "rev-parse", "HEAD:ng-gateway-ui"], cwd=checkout, text=True, timeout=15)
+    require(ui == subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout / "ng-gateway-ui",
                                            text=True, timeout=15),
             "The installed UI checkout differs from the frozen gitlink")
     return commit
@@ -89,6 +91,21 @@ def download_packages(directory):
             output.write(contents)
 
 
+def indexed_version(name, version):
+    """Distinguish an available Cargo version from a registry error or ambiguous response."""
+    try:
+        _, data = request(f"https://index.crates.io/ng/-g/{name}")
+    except HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    entries = [json.loads(line) for line in data.splitlines()]
+    matches = [entry for entry in entries if entry["vers"] == version]
+    require(len(matches) <= 1 and all(entry["name"] == name for entry in matches),
+            f"Ambiguous registry identity for {name} {version}")
+    return matches[0] if matches else None
+
+
 def check_public_crates(crates, *, version=VERSION):
     """Compare every actual approved archive to the public sparse Cargo index."""
     require(tuple(row["name"] for row in crates) == PACKAGES, "Missing or out-of-order public crate results")
@@ -98,24 +115,27 @@ def check_public_crates(crates, *, version=VERSION):
         require(row["version"] == version and SHA256.fullmatch(row["sha256"]),
                 f"Missing current {name} {version} crate checksum")
         try:
-            _, data = request(f"https://index.crates.io/ng/-g/{name}")
+            entry = indexed_version(name, version)
         except OSError as error:
             remaining.append(f"{name} {version}: {error}")
             continue
-        entries = [json.loads(line) for line in data.splitlines()]
-        matches = [entry for entry in entries if entry["vers"] == version]
-        if len(matches) != 1 or matches[0]["cksum"] != row["sha256"] or matches[0]["yanked"] is not False:
+        if entry is None or entry["cksum"] != row["sha256"] or entry["yanked"] is not False:
             remaining.append(f"{name} {version}: missing exact non-yanked checksum {row['sha256']}")
     require(not remaining, "Public crates.io archive checks are incomplete: " + ", ".join(remaining))
 
 
-def public_manifests(index, commit, *, tag=TAG):
-    """Bind each immutable public Linux image configuration to the frozen commit."""
-    require(DIGEST.fullmatch(index), "Missing immutable public SDK OCI index")
+def public_registry():
+    """Request anonymous pull access for the reference host repository."""
     query = urlencode({"service": "registry.docker.io", "scope": f"repository:{REPOSITORY}:pull"})
     _, grant = request(f"https://auth.docker.io/token?{query}")
     authorization = "Bearer " + json.loads(grant)["token"]
-    registry = f"https://registry-1.docker.io/v2/{REPOSITORY}"
+    return f"https://registry-1.docker.io/v2/{REPOSITORY}", authorization
+
+
+def public_manifests(index, commit, *, tag=TAG, ui_commit=None):
+    """Bind each immutable public Linux image configuration to the frozen source."""
+    require(DIGEST.fullmatch(index), "Missing immutable public SDK OCI index")
+    registry, authorization = public_registry()
     blob_url = f"{registry}/blobs"
 
     def manifest(reference, media, expected):
@@ -149,6 +169,8 @@ def public_manifests(index, commit, *, tag=TAG):
         labels = runtime.get("Labels") if isinstance(runtime, dict) else None
         require(isinstance(labels, dict) and labels.get(REVISION_LABEL) == commit,
                 f"Public {platform} SDK image lacks revision {commit}")
+        if ui_commit is not None:
+            require(labels.get(UI_GITLINK_LABEL) == ui_commit, f"Public {platform} SDK image differs from its UI gitlink")
     return children, manifests, blob_url, authorization
 
 

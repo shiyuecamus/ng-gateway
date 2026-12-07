@@ -83,13 +83,19 @@ done
 
 ```bash
 source_commit=$(cat "$out/source.commit")
+ui_commit=$(cat "$out/ui.commit")
 test "$(git rev-parse HEAD)" = "$source_commit"
 test -z "$(git status --porcelain --ignore-submodules=none)"
 oci_archive="$out/sdk-reference.oci.tar"
+context="$out/sdk-context"
+mkdir -p "$context/ng-gateway-ui"
+git archive "$source_commit" | tar -xf - -C "$context"
+git -C ng-gateway-ui archive "$ui_commit" | tar -xf - -C "$context/ng-gateway-ui"
 docker buildx build --platform linux/amd64,linux/arm64 --target sdk-reference \
-  --file deploy/docker/gateway.Dockerfile --tag "sdk-reference:$source_commit" \
+  --file "$context/deploy/docker/gateway.Dockerfile" --tag "sdk-reference:$source_commit" \
   --label "org.opencontainers.image.revision=$source_commit" \
-  --metadata-file "$out/image-build.json" --output "type=oci,dest=$oci_archive" .
+  --label "com.ng-gateway.ui.gitlink=$ui_commit" \
+  --metadata-file "$out/image-build.json" --output "type=oci,dest=$oci_archive" "$context"
 test "$(git rev-parse HEAD)" = "$source_commit"
 test -z "$(git status --porcelain --ignore-submodules=none)"
 index_digest=$(jq -er '.["containerimage.digest"]' "$out/image-build.json")
@@ -108,6 +114,16 @@ printf '%s\n' "$index_digest" "$amd64_digest" "$arm64_digest" > "$out/oci-digest
 从两份子清单的镜像配置回读 `org.opencontainers.image.revision`。完成下节的 Modbus 对端准备后，给同一验装命令加上 `--local-archive "$oci_archive"`，将 `--output` 设置为 `$out/staged-consumption`。验证器从本机归档加载镜像，为两种 Linux 架构分别用独立空缓存和本机暂存索引构建南、北向消费者。公开写入前，请发布人确认冻结的主仓和 UI SHA、四包 checksum、OCI index 以及两个 Linux 子清单摘要。[OCI 镜像配置](https://specs.opencontainers.org/image-spec/config/)
 
 ### 3. 正式发布与匿名验装
+
+维护者可用经本机仓外验装的收据执行下列第 1 至 3 步。脚本在每个包上传前比对重新打包的字节，使用 ORAS 原摘要复制 OCI，并逐件回读。中断后使用同一收据重跑，已公开且摘要相符的制品可直接复用。每次调用的原始输出保存在独立目录中。[发行入口](../ng-gateway-xtask/verification/release/publish_sdk.py)
+
+```bash
+python3.13 -B ng-gateway-xtask/verification/release/publish_sdk.py \
+  --checkout "$PWD" --staged-receipt "$out/staged-consumption/staged-consumption.json" \
+  --packages "$out/packages/package" --oci-archive "$oci_archive" --output "$out/publication"
+```
+
+已发布时，给上述命令加 `--verify-only`，只回读四个 crate、OCI 索引和两份 Linux 清单，不上传或覆盖远端制品。验装仍按下面步骤独立执行。
 
 1. 按 `ng-gateway-error → ng-gateway-models → ng-gateway-plugin-wire → ng-gateway-sdk` 顺序执行，每次处理一个包。先查 `https://index.crates.io/ng/-g/<包名>` 中 `vers == "0.3.0"` 的记录。已存在时核对未撤回状态和冻结归档 checksum。404 或索引中无该版本可进入发布步骤。
 2. 对待发包，为 `publish_pkg` 设置本轮选定的一个包名，例如首轮 `publish_pkg=ng-gateway-error`。从同一冻结 checkout 做官方 registry 的 dry-run，用 `cargo package` 输出可独立比对的单包归档。与第 1 节冻结归档逐字节一致后，再执行正式发布。每次等待公共索引出现该包的目标版本及对应 `cksum`，再处理依赖它的下一包。公共版本一旦发布不能替换。[crates.io 发布与 yank](https://doc.rust-lang.org/cargo/reference/publishing.html)

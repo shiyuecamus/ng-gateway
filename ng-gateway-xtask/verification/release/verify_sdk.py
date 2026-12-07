@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 import tarfile
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS, source_identity, workspace_inputs
 from check import ROOT, digest, require
-from release.public_release import (DIGEST, PACKAGES, REPOSITORY, REVISION_LABEL, check_consumers,
+from release.public_release import (DIGEST, PACKAGES, REPOSITORY, REVISION_LABEL, UI_GITLINK_LABEL, check_consumers,
                                     check_public_crates, frozen_commit, public_manifests)
 from release.sdk_staging import ABI_HEADER, VERSION
 
@@ -22,7 +23,7 @@ from public_sdk_journey import exercise, package_checksums
 from sdk_reference_oci import descriptor
 
 
-def staged_manifests(archive, index, commit):
+def staged_manifests(archive, index, commit, *, ui_commit=None):
     """Bind the actual local OCI members and image labels before running them."""
     with tarfile.open(archive) as source:
         raw = descriptor(source, index)
@@ -36,6 +37,9 @@ def staged_manifests(archive, index, commit):
             require(config.get("architecture") == arch and config.get("os") == "linux"
                     and config["config"]["Labels"][REVISION_LABEL] == commit,
                     f"The staged linux/{arch} image differs from the frozen release")
+            if ui_commit is not None:
+                require(config["config"]["Labels"].get(UI_GITLINK_LABEL) == ui_commit,
+                        f"The staged linux/{arch} SDK image differs from its UI gitlink")
     return {f"linux/{arch}": value for arch, value in linux}
 
 
@@ -63,11 +67,11 @@ def verify(args):
     local = args.local_archive.resolve(strict=True) if args.local_archive else None
     archive_sha = digest(local) if local else None
     if local:
-        children = staged_manifests(local, args.index, commit)
+        children = staged_manifests(local, args.index, commit, ui_commit=ui)
         manifests, url, authorization = None, None, None
     else:
         check_public_crates(crates, version=VERSION)
-        children, manifests, url, authorization = public_manifests(args.index, commit, tag=f"sdk-{VERSION}")
+        children, manifests, url, authorization = public_manifests(args.index, commit, tag=f"sdk-{VERSION}", ui_commit=ui)
     require(children == {"linux/amd64": args.amd64, "linux/arm64": args.arm64},
             "The OCI child manifests differ from the selected release")
     peer = args.modbus_peer.resolve(strict=True)
@@ -90,7 +94,8 @@ def verify(args):
             and (local is None or digest(local) == archive_sha)
             and package_checksums(args.packages, commit, sources, version=VERSION, header=ABI_HEADER) == sums,
             "Public qualification inputs changed while the consumers were running")
-    raw_result = workspace / "journey-results.json"
+    raw_result = directory / "journey-results.json"
+    copyfile(workspace / "journey-results.json", raw_result)
     return {"sdk": VERSION, "abi": 2, "commit": commit, "ui_commit": ui, "scope": scope,
             "source_sha256": source_identity(sources), "local_archive_sha256": archive_sha,
             "crates": crates, "image": {"repository": REPOSITORY, "index_digest": args.index, "manifests": children},
