@@ -55,6 +55,138 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
+#[tokio::test]
+async fn the_same_app_cannot_commit_two_subscriptions() -> Result<(), Box<dyn Error>> {
+    let installed = InstalledSqlite::new().await?;
+    let repository = installed.open_repository().await?;
+    let apps = repository.app_configuration_store();
+    let app = apps
+        .create(NewApp {
+            plugin_id: 1,
+            name: "one subscription".into(),
+            description: None,
+            config: json!({}),
+            retry_policy: RetryPolicy::default(),
+            queue_policy: QueuePolicy::default(),
+        })
+        .await?;
+    let subscriptions = repository.app_subscriptions();
+    let expected = subscriptions.owner(app.id).await?;
+    let budget = ByteBudget::try_new(64 * 1024)?;
+    let receiving = Shared::try_new(&budget, || DataLease::from(ByteLease::new(budget.clone())))?;
+    let create = |priority| SubscriptionChange::Create {
+        input: NewAppSub {
+            app_id: app.id,
+            all_devices: true,
+            device_ids: None,
+            priority,
+        },
+        expected,
+    };
+    let (first, second) = tokio::join!(
+        subscriptions.commit(create(3), receiving.clone(), None),
+        subscriptions.commit(create(7), receiving.clone(), None),
+    );
+    let expected_priority = match (first, second) {
+        (Ok(id), Err(NGError::ConfigurationConflict(_))) if id == app.id => 3,
+        (Err(NGError::ConfigurationConflict(_)), Ok(id)) if id == app.id => 7,
+        other => {
+            return Err(
+                format!("expected one successful write and one conflict, got {other:?}").into(),
+            )
+        }
+    };
+    drop(subscriptions);
+    drop(apps);
+    repository.close().await?;
+    let reopened = installed.open_repository().await?;
+    let stored = reopened
+        .app_subscriptions()
+        .find_by_app_id(app.id)
+        .await?
+        .ok_or("missing winning subscription")?;
+    assert_eq!(stored.priority, expected_priority);
+    let configuration = reopened.app_configuration_store();
+    assert!(configuration.next_startup_app(None).await?.is_some());
+    assert!(configuration
+        .next_startup_app(Some(app.id))
+        .await?
+        .is_none());
+    reopened.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_fences_ambiguous_legacy_subscriptions_without_discarding_them(
+) -> Result<(), Box<dyn Error>> {
+    let installed = InstalledSqlite::new().await?;
+    let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+    let configuration = repository.app_configuration_store();
+    let app = configuration
+        .create(NewApp {
+            plugin_id: 1,
+            name: "ambiguous subscription".into(),
+            description: None,
+            config: json!({}),
+            retry_policy: RetryPolicy::default(),
+            queue_policy: QueuePolicy::default(),
+        })
+        .await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "INSERT INTO app_sub(id,app_id,all_devices,priority) VALUES(91,?,1,3),(92,?,0,7)",
+        [app.id.into(), app.id.into()],
+    ))
+    .await?;
+    drop(configuration);
+    db.close().await?;
+    repository.close().await?;
+
+    let reopened = installed.open_repository().await?;
+    let configuration = reopened.app_configuration_store();
+    let row = configuration
+        .next_startup_app(None)
+        .await?
+        .ok_or("missing original app")?;
+    assert!(matches!(
+        row.subscription,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    assert!(configuration
+        .next_startup_app(Some(app.id))
+        .await?
+        .is_none());
+    let subscriptions = reopened.app_subscriptions();
+    assert!(matches!(
+        subscriptions.find_by_app_id(app.id).await,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    let original = ByteBudget::try_new(64 * 1024)?;
+    let receiving = Shared::try_new(&original, || {
+        DataLease::from(ByteLease::new(original.clone()))
+    })?;
+    assert!(matches!(
+        subscriptions.preimage(91, &receiving).await,
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    assert_eq!(
+        subscriptions
+            .commit(SubscriptionChange::Delete { id: 91 }, receiving, None)
+            .await?,
+        app.id
+    );
+    let survivor = subscriptions
+        .find_by_app_id(app.id)
+        .await?
+        .ok_or("explicit delete removed the surviving subscription")?;
+    assert_eq!(
+        (survivor.id, survivor.all_devices, survivor.priority),
+        (92, false, 7)
+    );
+    reopened.close().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscription_preparation_releases_the_reader_and_fences_changed_app_revisions(
 ) -> Result<(), Box<dyn Error>> {

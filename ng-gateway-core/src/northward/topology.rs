@@ -71,7 +71,6 @@ impl NGNorthwardManager {
     /// Start actors from installed topology and record each original revision.
     pub(super) async fn initialize_topology(
         &self,
-        topology: Vec<AppStartupRow>,
         northward_events_bus: &Arc<NorthwardEventsBus>,
         configuration: &dyn AppConfigurationStore,
         alarms: Arc<SqliteQuotaAlarms>,
@@ -90,17 +89,22 @@ impl NGNorthwardManager {
                 Arc::clone(&self.metrics_hub),
             )
             .await?;
-        info!(
-            "Initializing northward topology with {} apps",
-            topology.len()
-        );
-
         let mut started = 0;
         let mut failed = 0;
-
-        for row in topology {
+        let mut after = None;
+        loop {
             context.check()?;
-            let app = row.activation?;
+            let Some(row) = configuration.next_startup_app(after).await? else {
+                break;
+            };
+            let AppStartupRow {
+                activation,
+                subscription,
+                storage: _storage,
+            } = row;
+            let app = activation?;
+            after = Some(app.id);
+            context.check()?;
             let revision = app.revision;
             configuration
                 .record_activation(app.id, revision, AppActivationUpdate::Activating)
@@ -115,16 +119,18 @@ impl NGNorthwardManager {
                     })?;
                 continue;
             }
-            match self
-                .create_app_with_policy(
+            let activation = async {
+                self.create_app_with_policy(
                     &app,
-                    row.subscription,
+                    subscription?,
                     Arc::clone(northward_events_bus),
                     CancellationToken::new(),
                     StartPolicy::BackgroundConnection,
                 )
                 .await
-            {
+            }
+            .await;
+            match activation {
                 Ok(()) => {
                     if let Err(error) = configuration
                         .record_activation(
@@ -158,7 +164,7 @@ impl NGNorthwardManager {
                             ))
                         })?;
                     failed += 1;
-                    error!(app_id = app.id, %error, "Northward actor initialization failed; incomplete cleanup remains quarantined");
+                    error!(app_id = app.id, %error, "Northward application activation failed");
                 }
             }
         }

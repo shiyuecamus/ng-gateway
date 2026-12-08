@@ -2,7 +2,7 @@
 
 use super::{ChannelConfigurationRepository, SqliteChannelConfiguration};
 use crate::{
-    configuration_change::{self, load_channels, ChannelTopology},
+    configuration_change::{self, ChannelTopology},
     persistence::{
         begin_writer,
         channel::{Column as ChannelColumn, Entity as Channel},
@@ -15,16 +15,17 @@ use ng_gateway_domain::{
         storage::{StorageError, WriterError},
         NGError, NGResult,
     },
+    lifecycle::StartupContext,
     ports::{
         channel_restoration::{ChannelRestoration, PendingRevision, ReactivationRuntime},
         topology::ChannelInput,
     },
 };
+use ng_gateway_runtime::allocation::Buffer;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
 };
-use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 
 // One indexed key, one revision row, and one conditional update per channel.
@@ -34,34 +35,66 @@ const MAX_RESTORE_CHANNELS: usize = 256;
 
 #[async_trait]
 impl ChannelRestoration for SqliteChannelConfiguration {
-    async fn prepare_startup(&self) -> NGResult<Vec<PendingRevision>> {
+    async fn prepare_startup(&self, context: &StartupContext) -> NGResult<Buffer<PendingRevision>> {
+        let budget = self.writer.budget()?;
         let maximum = (self.writer.application_work_limit() / RESTORE_WORK_PER_CHANNEL)
+            .min(
+                self.writer
+                    .application_byte_limit()
+                    .saturating_sub(size_of::<Restore>())
+                    / size_of::<PendingRevision>(),
+            )
             .min(MAX_RESTORE_CHANNELS);
-        let mut revisions = Vec::new();
+        let mut revisions = Buffer::<PendingRevision>::default();
         let mut after = None;
         loop {
+            context.check()?;
             let page = self
                 .writer
                 .submit(
                     WriteAdmission {
                         class: WriteClass::Control,
-                        bytes: 0,
+                        bytes: size_of::<Restore>() + maximum * size_of::<PendingRevision>(),
                         work: (maximum * RESTORE_WORK_PER_CHANNEL).max(1),
-                        deadline: None,
+                        deadline: Some(context.deadline),
                     },
-                    || Ok(Restore { after, maximum }),
+                    || {
+                        Ok(Restore {
+                            after,
+                            maximum,
+                            context: context.clone(),
+                            revisions: Buffer::try_with_capacity(budget, maximum)
+                                .map_err(|_| WriterError::Capacity)?,
+                        })
+                    },
                 )
                 .await?;
+            context.check()?;
             let length = page.len();
             // The coordinator keeps configuration commits fenced during preparation and
             // only receives revisions for activation after every page has succeeded.
             // If a later page fails, restart re-fences from the beginning; applying
             // Pending again preserves the previous process's applied revision.
             after = page.last().map(|revision| revision.channel_id);
-            revisions
-                .try_reserve(length)
-                .map_err(|_| WriterError::Capacity)?;
-            revisions.extend(page);
+            if revisions.is_empty() {
+                revisions = page;
+            } else if length > 0 {
+                let needed = revisions
+                    .len()
+                    .checked_add(length)
+                    .ok_or(WriterError::TooLarge)?;
+                if needed > revisions.capacity() {
+                    let capacity = needed
+                        .checked_next_power_of_two()
+                        .ok_or(WriterError::TooLarge)?;
+                    revisions
+                        .try_grow_capacity(budget, capacity)
+                        .map_err(|_| WriterError::Capacity)?;
+                }
+                for revision in page {
+                    revisions.try_push_with(|| revision)?;
+                }
+            }
             if length == 0 || length < maximum {
                 return Ok(revisions);
             }
@@ -93,15 +126,20 @@ impl ChannelRestoration for SqliteChannelConfiguration {
                 "desired revision changed before recovery".into(),
             ));
         }
-        let topology = load_channels(&read, &BTreeSet::from([channel_id]))
-            .await?
-            .pop()
-            .ok_or_else(|| NGError::Error("recovery channel is absent".into()))?;
+        let maximum_work = self.writer.application_work_limit();
+        let staged = ChannelTopology::stage_restoration(
+            &read,
+            channel_id,
+            self.writer.budget()?,
+            maximum_work,
+            runtime,
+        )
+        .await?;
         read.commit().await.map_err(StorageError::database)?;
-        let bytes = self.writer.application_work_limit().saturating_mul(1024);
-        let (fingerprint, retained, work) = topology.fingerprint(bytes)?;
         runtime.check_stopping()?;
-        runtime.validate(topology.into())?;
+        runtime.validate(staged.topology.into())?;
+        drop(staged.storage);
+        let bytes = maximum_work.saturating_mul(1024);
         let stopping = runtime.stop_signal();
         let result = self
             .writer
@@ -109,14 +147,14 @@ impl ChannelRestoration for SqliteChannelConfiguration {
                 WriteAdmission {
                     class: WriteClass::Control,
                     bytes: size_of::<Reactivate>(),
-                    work: work.max(retained.div_ceil(1024)),
+                    work: staged.work,
                     deadline: None,
                 },
                 || {
                     Ok(Reactivate {
                         channel_id,
                         desired: expected,
-                        fingerprint,
+                        fingerprint: staged.fingerprint,
                         bytes,
                         stopping,
                     })
@@ -137,16 +175,23 @@ impl ChannelRestoration for SqliteChannelConfiguration {
 struct Restore {
     after: Option<i32>,
     maximum: usize,
+    context: StartupContext,
+    revisions: Buffer<PendingRevision>,
 }
 
 #[async_trait]
 impl WriteCommand for Restore {
-    type Output = Vec<PendingRevision>;
+    type Output = Buffer<PendingRevision>;
     type Error = NGError;
 
-    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Self::Output> {
+    async fn execute(
+        mut self,
+        db: &DatabaseConnection,
+        commit: WriteCommit,
+    ) -> NGResult<Self::Output> {
+        self.context.check()?;
         let transaction = begin_writer(db).await?;
-        let result: NGResult<Vec<PendingRevision>> = async {
+        let result: NGResult<Buffer<PendingRevision>> = async {
             let mut query = Channel::find()
                 .select_only()
                 .column(ChannelColumn::Id)
@@ -171,8 +216,8 @@ impl WriteCommand for Restore {
                     "configuration state is missing for a persisted channel".into(),
                 ));
             }
-            let mut revisions = Vec::with_capacity(rows.len());
             for row in rows {
+                self.context.check()?;
                 let revision = row
                     .desired_revision_value()
                     .map_err(StorageError::database)?;
@@ -182,12 +227,13 @@ impl WriteCommand for Restore {
                     revision,
                 )
                 .await?;
-                revisions.push(PendingRevision {
+                self.revisions.try_push_with(|| PendingRevision {
                     channel_id: row.channel_id,
                     revision,
-                });
+                })?;
             }
-            Ok(revisions)
+            self.context.check()?;
+            Ok(self.revisions)
         }
         .await;
         commit.conclude(transaction, result).await

@@ -23,6 +23,14 @@ pub struct ProcessTasks {
 }
 
 impl ProcessTasks {
+    /// Simultaneously running registry residents installed by the Gateway composition root.
+    pub(crate) const REQUIRED_RESIDENTS: [TaskRole; 4] = [
+        TaskRole::LogOverrideExpiry,
+        TaskRole::TelemetryForwarder,
+        TaskRole::NorthwardIngress,
+        TaskRole::HttpServer,
+    ];
+
     /// Allocate root owner slots before any component receives its execution capability.
     pub fn new(
         budget: &ByteBudget,

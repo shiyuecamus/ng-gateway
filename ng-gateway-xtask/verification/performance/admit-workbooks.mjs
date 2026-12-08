@@ -756,7 +756,7 @@ try {
   const dirtyDevice = dirty ? admitted[0].roster.find(row => row.name === 'Modbus reference 1/1') : null;
   if (dirty && !dirtyDevice) throw new Error('The actual change-only device is absent from the registered topology');
   const destinations = sinks
-    ? await installDestinations(api, token, sinks, dirtyDevice ? [dirtyDevice.id] : admitted[0].actual_devices, upload, waitFor, subscribeDevices)
+    ? await installDestinations(api, token, sinks, dirtyDevice ? [dirtyDevice.id] : admitted[0].actual_devices, upload, waitFor, subscribeDevices, contractRole)
     : null;
   const readers = monitor ? await subscribeMonitor(api, token, origin, admitted[0].id,
     admitted[0].actual_devices[0], monitor.subscribers, contractRole) : [];
@@ -834,7 +834,7 @@ try {
   }
   if (mapping) {
     const observed = await observeMapping(api, token, mapping, app, admitted[0].id, allocatorTrace, waitFor,
-      () => processResources(child.pid), command);
+      () => processResources(child.pid), command, contractRole);
     await writeJson('mapping-revisions.json', { pid: child.pid, app: app.id, revisions: observed.revisions });
     await writeJson('process-resources.json', observed.resources);
     await writeJson('resident-owners.json', { start: initialResidency, end: await residentOwners() });

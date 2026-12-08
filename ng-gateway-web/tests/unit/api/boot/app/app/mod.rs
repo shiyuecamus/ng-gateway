@@ -17,15 +17,16 @@ use super::{
     receiver, AppReads,
 };
 use crate::{
-    api::boot::app::{receiver::Received, receiving_tests::baseline::OriginalAppPage},
+    api::boot::app::receiver::Received,
     ingress::{input_error, owner::Owner},
     response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
 use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
+use baseline::{OriginalAppInfo, OriginalAppPage};
 use bytes::Bytes;
 use fixture::{arrival, receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult};
 use ng_gateway_contracts::management::{
-    app::{AppPageRequest, AppPageView},
+    app::{AppPageRecord, AppPageRequest, AppPageView},
     connection::DecimalU64,
 };
 use ng_gateway_domain::{
@@ -152,7 +153,7 @@ async fn list(
     fixture: &Fixture,
     owner: &Shared<Owner>,
     states: &States,
-) -> WebResult<Reply<Vec<AppInfo>>> {
+) -> WebResult<Reply<Vec<AppPageRecord>>> {
     let input = receiving(owner).map_err(input_error)?;
     let received = fixture
         .read_rows(AppRead::List, &input, |rows| {
@@ -168,7 +169,7 @@ async fn detail(
     id: i32,
     owner: &Shared<Owner>,
     states: &States,
-) -> WebResult<Reply<AppInfo>> {
+) -> WebResult<Reply<AppPageRecord>> {
     let input = receiving(owner).map_err(input_error)?;
     let received = fixture
         .read_rows(AppRead::Detail(id), &input, |rows| {
@@ -240,7 +241,7 @@ fn occupy(original: &ByteBudget) -> StdResult<Buffer<u8>> {
         .ok_or(StdErrorKind::InvalidInput)?;
     Buffer::try_new(original, bytes, |_| 0)
 }
-fn ids(rows: &[AppInfo]) -> Vec<i32> {
+fn ids(rows: &[AppPageRecord]) -> Vec<i32> {
     rows.iter().map(|row| row.id).collect()
 }
 
@@ -258,8 +259,16 @@ fn assert_page_matches(page: &AppPageView, original: OriginalAppPage) -> TestRes
             original.page_size
         )
     );
-    assert_eq!(page.records.len(), original.records.len());
-    for (row, before) in page.records.iter().zip(original.records) {
+    assert!(page
+        .records
+        .iter()
+        .all(|row| row.connection_state.is_none()));
+    assert_rows_match(&page.records, original.records)
+}
+
+fn assert_rows_match(actual: &[AppPageRecord], original: Vec<OriginalAppInfo>) -> TestResult {
+    assert_eq!(actual.len(), original.len());
+    for (row, before) in actual.iter().zip(original) {
         assert_eq!(
             (row.id, row.plugin_id, row.status),
             (before.id, before.plugin_id, before.status as i16)
@@ -305,7 +314,6 @@ fn assert_page_matches(page: &AppPageView, original: OriginalAppPage) -> TestRes
             row.queue_policy.delivery_max_payload_bytes.0,
             before.queue_policy.delivery_max_payload_bytes
         );
-        assert!(row.connection_state.is_none());
     }
     Ok(())
 }
@@ -349,18 +357,7 @@ async fn complete_fields_decode_before_enrichment_and_keep_original_failure_arc_
     };
     let reply = list(&fixture, &owner, &states).await?;
     let actual = data(&reply)?;
-    let mut expected = baseline::list(&fixture.db).await?;
-    for row in &mut expected {
-        row.connection_state = states
-            .values
-            .iter()
-            .find(|(id, _)| *id == row.id)
-            .map(|(_, state)| state.as_ref().clone());
-    }
-    assert_eq!(
-        serde_json::to_value(actual)?,
-        serde_json::to_value(expected)?
-    );
+    assert_rows_match(actual, baseline::list(&fixture.db).await?)?;
     assert_eq!(states.take_calls(), ids(actual));
     let observed = actual
         .iter()
@@ -368,7 +365,6 @@ async fn complete_fields_decode_before_enrichment_and_keep_original_failure_arc_
         .and_then(|row| row.connection_state.as_ref())
         .and_then(|state| state.last_failure.as_ref())
         .ok_or("state failure missing")?;
-    assert!(Arc::ptr_eq(observed, &failure));
     assert!(Arc::ptr_eq(&observed.summary, &failure.summary));
     assert!(actual
         .iter()
@@ -382,14 +378,25 @@ async fn complete_fields_decode_before_enrichment_and_keep_original_failure_arc_
     }
     let reply = detail(&fixture, 1, &owner, &states).await?;
     assert_eq!(states.take_calls(), vec![1]);
+    let detail = data(&reply)?;
+    let detail_state = detail
+        .connection_state
+        .as_ref()
+        .ok_or("detail state missing")?;
+    assert_eq!(detail_state.attempt, DecimalU64(u64::MAX));
     assert!(Arc::ptr_eq(
-        data(&reply)?
-            .connection_state
+        &detail_state
+            .last_failure
             .as_ref()
-            .and_then(|state| state.last_failure.as_ref())
-            .ok_or("detail failure missing")?,
-        &failure
+            .ok_or("detail failure missing")?
+            .summary,
+        &failure.summary,
     ));
+    let list_wire = body["data"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == 1))
+        .ok_or("app list omitted the detailed app")?;
+    assert_eq!(&serde_json::to_value(detail)?, list_wire);
     drop(reply);
     let reply = page(&fixture, params(1, 20, &[])?, &owner, &states).await?;
     assert_eq!(states.take_calls(), vec![1, 2]);
@@ -513,11 +520,11 @@ async fn immediate_null_left_join_count_and_sql_cast_keep_original_unvalidated_c
             ("config", "'null'"),
         ])
         .await?;
-    let expected = serde_json::to_value(baseline::one(&fixture.db).await??)?;
+    let expected = baseline::one(&fixture.db).await??;
     let reply = metadata(&fixture, 1, &owner)
         .await?
         .map(|result| result.map(WebResponse::ok));
-    assert_eq!(serde_json::to_value(data(&reply)?)?, expected);
+    baseline::assert_metadata(data(&reply)?, &expected)?;
     assert_eq!(data(&reply)?.desired_revision, "0007");
     assert_eq!(data(&reply)?.applied_revision.as_deref(), Some("0006"));
     assert!(data(&reply)?.config.is_null());
@@ -533,10 +540,7 @@ async fn immediate_null_left_join_count_and_sql_cast_keep_original_unvalidated_c
     let reply = metadata(&fixture, 1, &owner)
         .await?
         .map(|result| result.map(WebResponse::ok));
-    assert_eq!(
-        serde_json::to_value(data(&reply)?)?,
-        serde_json::to_value(baseline::one(&fixture.db).await??)?
-    );
+    baseline::assert_metadata(data(&reply)?, &baseline::one(&fixture.db).await??)?;
     assert_eq!(data(&reply)?.desired_revision, "0");
     drop(reply);
     fixture.close().await?;
@@ -709,10 +713,7 @@ async fn filters_native_inclusive_time_fraction_order_and_bounds_match_original_
         drop(states.take_calls());
     }
     let reply = list(&fixture, &owner, &states).await?;
-    assert_eq!(
-        serde_json::to_value(data(&reply)?)?,
-        serde_json::to_value(baseline::list(&fixture.db).await?)?
-    );
+    assert_rows_match(data(&reply)?, baseline::list(&fixture.db).await?)?;
     drop(reply);
     drop(states.take_calls());
     for (number, expected_ids) in [(1, vec![10, 20]), (2, vec![30, 40]), (3, vec![])] {
@@ -797,7 +798,6 @@ async fn metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joi
         })
         .await?;
     let app = accepted(metadata(&fixture, 1, &owner).await?)?;
-    assert!(app.connection_state.is_none());
     let guarded = CertificateLoad::check_app(app);
     assert!(
         matches!(&*guarded,Err(WebError::BadRequest(message)) if message=="App is not an OPC UA Server")
@@ -840,7 +840,6 @@ async fn metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joi
         .ok_or("app fixture missing")?;
     drop(input);
     let app = accepted(receiver::receive_metadata(selected))?;
-    assert!(app.connection_state.is_none());
     let pointer = app.name.as_ptr();
     let app_name = accepted(ExportMetadata::check_app(app))?;
     assert_eq!(app_name.as_ptr(), pointer);
@@ -1031,7 +1030,7 @@ async fn three_normal_shapes_refuse_row_receiving_and_output_then_keep_final_ali
             Shape::Detail => &body["data"],
         };
         assert_eq!(row["config"]["payload"].as_str(), Some(payload.as_str()));
-        assert!(row["connectionState"].is_null());
+        assert!(row["connection_state"].is_null());
         drop(body);
         fixture.close().await?;
         let held = original.used_bytes();

@@ -275,9 +275,9 @@ async fn exercise_enabled_queue(reopen: bool) -> TestResult {
         .iter()
         .find(|entry| entry["id"] == app_id)
         .ok_or("missing enabled app")?;
-    assert_eq!(app["pluginType"], PLUGIN);
+    assert_eq!(app["plugin_type"], PLUGIN);
     assert_eq!(app["status"], 0);
-    assert_eq!(app["configurationState"], "active");
+    assert_eq!(app["configuration_state"], "active");
 
     let scope = format!("/system/resource-quotas/apps/{app_id}/delivery-queue");
     let catalog = format!("{scope}/catalog");

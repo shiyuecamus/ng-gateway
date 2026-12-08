@@ -7,20 +7,14 @@ use ng_gateway_app::{
 use ng_gateway_domain::{
     error::{lifecycle::StartupInterrupted, NGError, NGResult},
     lifecycle::host_build::HostBuildFingerprint,
-    settings::{Settings, DEFAULT_CONFIG_FILE_NAME},
+    settings::Settings,
 };
 use ng_gateway_runtime::execution::{ProcessMemory, RuntimeOwner};
 use ng_gateway_sdk::{ffi::allocation_observation::ObservedAllocator, sdk::SDK_BUILD_ID};
 #[cfg(not(target_os = "linux"))]
 use std::alloc::System;
 use std::{
-    env::current_dir,
-    fs,
-    io::Error as IoError,
-    path::{Path, PathBuf},
-    process,
-    sync::Arc,
-    thread::Builder as ThreadBuilder,
+    io::Error as IoError, path::PathBuf, process, sync::Arc, thread::Builder as ThreadBuilder,
 };
 #[cfg(target_os = "linux")]
 use tikv_jemallocator::Jemalloc;
@@ -88,21 +82,14 @@ struct Cli {
 fn main() -> NGResult<()> {
     let cli = Cli::parse();
 
-    // Determine the configuration file path
-    // If not provided via CLI or environment variable, use default path
-    let config_path = match cli.config {
-        Some(p) => p,
-        None => {
-            let dir = current_dir()
-                .map_err(|e| NGError::from(format!("Failed to get current directory: {e}")))?;
-            dir.join(DEFAULT_CONFIG_FILE_NAME)
-        }
+    let settings = match cli.config {
+        Some(path) => Settings::new(path)?,
+        None => Settings::from_default_file()?,
     };
-
     if cli.check_config {
-        return check_configuration(&config_path);
+        println!("Configuration is valid");
+        return Ok(());
     }
-    let settings = Settings::new(config_path.to_string_lossy().into_owned())?;
     let host_build = SDK_BUILD_ID
         .parse::<HostBuildFingerprint>()
         .map_err(|cause| NGError::StdError(Box::new(cause)))?;
@@ -195,20 +182,6 @@ fn serve(
     outcome
 }
 
-/// Validate one concrete configuration file through the startup settings loader.
-fn check_configuration(path: &Path) -> NGResult<()> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(NGError::ConfigurationError(format!(
-            "Configuration input must be a regular file: {}",
-            path.display()
-        )));
-    }
-    let contents = fs::read_to_string(path)?;
-    Settings::from_toml(path.to_path_buf(), &contents)?;
-    println!("Configuration is valid");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -249,7 +222,7 @@ mod tests {
     #[test]
     fn process_startup_rejects_ordinary_and_foreign_runtime_contexts() -> NGResult<()> {
         let path = env::temp_dir().join(format!("ng-process-domain-{}.toml", Uuid::new_v4()));
-        let settings = Settings::new(path.to_string_lossy().into_owned())?;
+        let settings = Settings::from_toml(path, "")?;
         let original = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
         let owner = RuntimeOwner::build(&mut Builder::new_current_thread(), original.clone())?;
         let ordinary = Builder::new_current_thread().build()?;

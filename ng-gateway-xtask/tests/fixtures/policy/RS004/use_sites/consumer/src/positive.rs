@@ -36,6 +36,13 @@ where
     pub fn load(&self) -> T::Item {
         T::value()
     }
+
+    pub fn initial(&self) -> T::Item
+    where
+        T::Item: Default,
+    {
+        T::Item::default()
+    }
 }
 
 #[async_trait]
@@ -109,6 +116,7 @@ mod tests {
     #[test]
     fn projections_keep_their_owning_trait_and_impl_bindings() {
         assert_eq!(Factory(Number).load(), 42);
+        assert_eq!(Factory(Number).initial(), 0);
         assert_eq!(Factory::<Number>::first(vec![7, 11]), Some(7));
     }
 

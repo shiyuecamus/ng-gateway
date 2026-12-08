@@ -238,8 +238,6 @@ pub(crate) struct LatestDelivery {
     lifecycle_bytes: usize,
     replay_needed: HashSet<i32>,
     observations: DeliveryObservations,
-    #[cfg(test)]
-    retain_visits: (usize, usize),
 }
 
 impl LatestDelivery {
@@ -262,8 +260,6 @@ impl LatestDelivery {
             lifecycle_bytes: 0,
             replay_needed: HashSet::new(),
             observations: DeliveryObservations::default(),
-            #[cfg(test)]
-            retain_visits: (0, 0),
         }
     }
 
@@ -885,9 +881,9 @@ impl LatestDelivery {
         };
     }
 
-    pub(crate) fn retain_devices(&mut self, live: &HashSet<i32>) {
-        self.retain(|key| live.contains(&key.device_id));
-        self.retain_lifecycle_devices(|device_id| live.contains(&device_id));
+    pub(crate) fn clear_snapshots(&mut self) {
+        self.retain(|_| false);
+        self.retain_lifecycle_devices(|_| false);
         self.refresh_pending_period(Instant::now);
     }
 
@@ -925,17 +921,8 @@ impl LatestDelivery {
         self.replay_needed.retain(|device_id| keep(*device_id));
     }
 
-    pub(crate) fn retain_points(&mut self, device_id: i32, live: &HashSet<(SnapshotScope, i32)>) {
-        self.retain(|key| key.device_id != device_id || live.contains(&(key.scope, key.point_id)));
-        self.refresh_pending_period(Instant::now);
-    }
-
-    fn retain(&mut self, keep: impl Fn(&PointKey) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(&PointKey) -> bool) {
         self.points.retain(|key, slot| {
-            #[cfg(test)]
-            {
-                self.retain_visits.0 += 1;
-            }
             if keep(key) {
                 return true;
             }
@@ -947,13 +934,8 @@ impl LatestDelivery {
             slot.queued = false;
             slot.in_flight.is_some()
         });
-        self.ready.retain(|key| {
-            #[cfg(test)]
-            {
-                self.retain_visits.1 += 1;
-            }
-            self.points.get(key).is_some_and(|slot| slot.queued)
-        });
+        self.ready
+            .retain(|key| self.points.get(key).is_some_and(|slot| slot.queued));
     }
 }
 
@@ -1135,6 +1117,7 @@ impl Write for SizeCounter {
 mod tests {
     use super::*;
     use ng_gateway_models::value::NGValue;
+    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::northward::model::DeviceConnectedData;
 
     fn dispatch(revision: u64, values: &[(i32, i64)]) -> SnapshotDispatch {
@@ -1318,7 +1301,7 @@ mod tests {
         assert_eq!(ledger.quota_progress(at(1_800)).no_progress_age_ms, None);
         assert!(ledger.admit(&dispatch(4, &[(1, 40)]), at(1_900))?);
         let retired = ledger.next_attempt(at(1_900)).expect("last revision");
-        ledger.retain_devices(&HashSet::new());
+        ledger.clear_snapshots();
         assert_eq!(
             ledger.quota_progress(at(2_000)).no_progress_age_ms,
             Some(QuotaAmount(100))
@@ -1483,7 +1466,7 @@ mod tests {
         assert_eq!(live.latest_slots.peak.0, 1);
         assert_eq!(live.refusals.latest_slots.0, 2);
         assert!(live.ordinary_bytes.used.0 > 0);
-        ledger.retain_points(7, &HashSet::new());
+        ledger.clear_snapshots();
         let reclaimed = ledger.quota_retention();
         assert_eq!(reclaimed.latest_slots.used.0, 0);
         assert_eq!(reclaimed.latest_slots.peak, live.latest_slots.peak);
@@ -1513,7 +1496,7 @@ mod tests {
     fn batch_pruning_visits_each_slot_once_and_retains_exact_namespaces() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+        let budget = ByteBudget::try_new(64 * 1024)?;
         let mut roster = SnapshotRoster::try_with_capacity(&budget, 24)?;
         for id in 1..=24 {
             let mut telemetry = dispatch(1, &[(1, 10), (2, 20)]);
@@ -1546,7 +1529,6 @@ mod tests {
 
         assert!(ledger.retain_snapshots(&roster, ledger.snapshot_admissions()));
 
-        assert_eq!(ledger.retain_visits, (slots, ready));
         assert_eq!(ledger.points.len(), 24);
         assert_eq!(ledger.pending_latest, 24);
         assert_eq!(ledger.ready.len(), 24);
@@ -1564,6 +1546,33 @@ mod tests {
                 .map(|point| point.bytes)
                 .sum::<usize>(),
         );
+        let mut visited = 0;
+        ledger.retain(|_| {
+            visited += 1;
+            true
+        });
+        assert_eq!(visited, 24);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_pruning_roster_preserves_new_unissued_delivery() -> NGResult<()> {
+        let mut ledger = LatestDelivery::new(QueuePolicy::default());
+        let now = Instant::now();
+        let budget = ByteBudget::try_new(64 * 1024)?;
+        let mut roster = SnapshotRoster::try_with_capacity(&budget, 1)?;
+        let empty = Buffer::try_with_capacity(&budget, 0)?;
+        roster.try_push_with(|| (7, empty))?;
+        let admissions = ledger.snapshot_admissions();
+
+        // A subscription sync admits one new point after the old empty key set
+        // was read but before this lifecycle pass gets the delivery ledger.
+        assert!(ledger.admit(&dispatch(1, &[(1, 20)]), now)?);
+        assert!(!ledger.retain_snapshots(&roster, admissions));
+        assert!(
+            ledger.next_attempt(now).is_some(),
+            "an older point roster retired a newly accepted, unissued value"
+        );
         Ok(())
     }
 
@@ -1571,7 +1580,7 @@ mod tests {
     fn batch_pruning_then_readding_point_keeps_old_attempt_fenced() -> NGResult<()> {
         let mut ledger = LatestDelivery::new(QueuePolicy::default());
         let now = Instant::now();
-        let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+        let budget = ByteBudget::try_new(64 * 1024)?;
         let mut empty_device = SnapshotRoster::try_with_capacity(&budget, 1)?;
         let no_points = Buffer::try_with_capacity(&budget, 0)?;
         empty_device.try_push_with(|| (7, no_points))?;

@@ -195,12 +195,7 @@ async fn policy_value_roundtrip_keeps_duplicates_unknown_fields_arrays_and_error
                         return Err(IoError::other(format!("{}: {error}", case.label)).into());
                     }
                 };
-                assert_eq!(
-                    serde_json::to_value(actual)?,
-                    serde_json::to_value(expected)?,
-                    "{}",
-                    case.label
-                );
+                baseline::assert_metadata(actual, &expected)?;
             }
             Err(expected) => {
                 match case.expected {
@@ -316,7 +311,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
         let retained = received.context();
         let held = original.used_bytes();
         assert!(held > owner_baseline);
-        let reply = received.map(|value| value.map(WebResponse::ok));
+        let reply = received.map(|value| value.map(|_| WebResponse::ok(())));
         assert_eq!(original.used_bytes(), held);
         let request = TestRequest::get()
             .uri("/api/northward-app/detail/1")

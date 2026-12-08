@@ -15,7 +15,7 @@ use crate::{
     web::input::RequestOrigin,
 };
 use async_trait::async_trait;
-use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_runtime::{admission::ByteLease, allocation::Shared};
 use ng_gateway_sdk::northward::model::QueuePolicy;
 use serde_json::Value;
 use std::sync::{
@@ -28,8 +28,10 @@ use uuid::Uuid;
 pub struct AppStartupRow {
     /// Validation outcome consumed when the startup owner reaches this row.
     pub activation: NGResult<AppActivation>,
-    /// Subscription belonging to the same stored app.
-    pub subscription: Option<AppSubInfo>,
+    /// Unique selection or an ambiguity that prevents this app from starting.
+    pub subscription: NGResult<Option<AppSubInfo>>,
+    /// Retain the decoded row and device selection until actor activation returns.
+    pub storage: ByteLease,
 }
 
 /// Stored values used to validate an app edit before attempting its revision update.
@@ -57,8 +59,8 @@ pub enum AppActivationUpdate<'a> {
 /// Persist app edits and their activation state within the installed repository.
 #[async_trait]
 pub trait AppConfigurationStore: Send + Sync {
-    /// Read the installed apps and their subscriptions for startup.
-    async fn startup_topology(&self) -> NGResult<Vec<AppStartupRow>>;
+    /// Read one installed application and its unique selection in primary-key order.
+    async fn next_startup_app(&self, after: Option<i32>) -> NGResult<Option<AppStartupRow>>;
 
     /// Read the current inputs for a guarded configuration change.
     async fn preimage(&self, app_id: i32) -> NGResult<Option<AppConfigurationPreimage>>;

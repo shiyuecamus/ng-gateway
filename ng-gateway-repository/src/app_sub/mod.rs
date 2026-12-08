@@ -15,7 +15,7 @@ use ng_gateway_domain::{
     domain::app_sub::{
         AppSubInfo, DeviceDirectoryQuery, SubscriptionApp, SubscriptionChange, SubscriptionPreimage,
     },
-    error::{storage::StorageError, NGResult, StorageResult},
+    error::{storage::StorageError, NGError, NGResult},
     ports::app_sub::{AppSubRead, AppSubReadError, AppSubReader, AppSubRows, AppSubStore},
 };
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
@@ -52,6 +52,66 @@ impl AppSubRepository {
             disabled: status == Status::Disabled,
         })
     }
+
+    /// Read at most two rows to prove that the routing selection is unique.
+    pub(crate) async fn single(
+        db: &impl ConnectionTrait,
+        app_id: i32,
+    ) -> NGResult<Option<AppSubInfo>> {
+        let Some(id) = Self::selection_id(db, app_id).await? else {
+            return Ok(None);
+        };
+        Ok(Entity::find_by_id(id)
+            .one(db)
+            .await
+            .map_err(StorageError::database)?
+            .map(AppSubInfo::from))
+    }
+
+    /// Validate route uniqueness without decoding a variable selection.
+    pub(crate) async fn selection_id(
+        db: &impl ConnectionTrait,
+        app_id: i32,
+    ) -> NGResult<Option<i32>> {
+        let ids = Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::AppId.eq(app_id))
+            .order_by_asc(Column::Id)
+            .limit(2)
+            .into_tuple::<i32>()
+            .all(db)
+            .await
+            .map_err(StorageError::database)?;
+        match ids.as_slice() {
+            [] => Ok(None),
+            [id] => Ok(Some(*id)),
+            _ => Err(ambiguity(app_id)),
+        }
+    }
+
+    /// Refuse patches on historical data until the operator retains at most one selection.
+    async fn require_unique(db: &impl ConnectionTrait, app_id: i32, id: i32) -> NGResult<()> {
+        let competing = Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::AppId.eq(app_id))
+            .filter(Column::Id.ne(id))
+            .into_tuple::<i32>()
+            .one(db)
+            .await
+            .map_err(StorageError::database)?;
+        if competing.is_some() {
+            return Err(ambiguity(app_id));
+        }
+        Ok(())
+    }
+}
+
+fn ambiguity(app_id: i32) -> NGError {
+    NGError::ConfigurationConflict(format!(
+        "northward app {app_id} has multiple saved subscriptions"
+    ))
 }
 
 #[async_trait(?Send)]
@@ -93,6 +153,7 @@ impl AppSubStore for AppSubRepository {
     ) -> NGResult<SubscriptionPreimage> {
         let tx = self.db.begin().await.map_err(StorageError::database)?;
         let (row, mut credit) = write::selection(&tx, id, receiving).await?;
+        Self::require_unique(&tx, row.app_id, id).await?;
         receiving.merge(&mut credit)?;
         let app = Self::app_state(&tx, row.app_id).await?;
         tx.commit().await.map_err(StorageError::database)?;
@@ -108,13 +169,10 @@ impl AppSubStore for AppSubRepository {
         Change::submit(&self.writer, change, receiving, deadline).await
     }
 
-    async fn find_by_app_id(&self, app_id: i32) -> StorageResult<Option<AppSubInfo>> {
-        Ok(Entity::find()
-            .filter(Column::AppId.eq(app_id))
-            .order_by_asc(Column::Id)
-            .one(&self.db)
-            .await
-            .map_err(StorageError::database)?
-            .map(AppSubInfo::from))
+    async fn find_by_app_id(&self, app_id: i32) -> NGResult<Option<AppSubInfo>> {
+        let read = self.db.begin().await.map_err(StorageError::database)?;
+        let selection = Self::single(&read, app_id).await?;
+        read.commit().await.map_err(StorageError::database)?;
+        Ok(selection)
     }
 }

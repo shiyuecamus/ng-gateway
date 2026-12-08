@@ -19,14 +19,17 @@ use crate::{
 };
 use actix_multipart::Multipart;
 use actix_web::{http::Method, web};
-use ng_gateway_contracts::management::device::{
-    DeviceCreateRequest, DeviceCreateView, DeviceDetailRequest, DeviceDetailView,
-    DevicePageRequest, DevicePageView, DeviceUpdateRequest, DeviceUpdateView,
+use ng_gateway_contracts::management::{
+    device::{
+        DeviceCreateRequest, DeviceCreateView, DeviceDetailRequest, DeviceDetailView,
+        DevicePageRequest, DevicePageView, DeviceUpdateRequest, DeviceUpdateView,
+    },
+    topology::{BatchDeleteRequest, ClearByChannelRequest},
 };
 use ng_gateway_domain::{
     domain::{
         action::NewAction,
-        common::{BatchDeletePayload, ClearByChannelPayload, PathId},
+        common::PathId,
         device::{ChangeDeviceStatus, DevicePageQuery, NewDevice, UpdateDevice},
         import::{CommitResult, ImportPreview, PreparedActionCommit, PreparedPointCommit},
         point::NewPoint,
@@ -363,7 +366,7 @@ pub async fn delete(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
-    payload: ValidatedJson<BatchDeletePayload>,
+    payload: ValidatedJson<BatchDeleteRequest>,
     state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
@@ -413,7 +416,7 @@ pub async fn change_status(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
-    payload: ValidatedJson<ClearByChannelPayload>,
+    payload: ValidatedJson<ClearByChannelRequest>,
     state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload.into_inner();

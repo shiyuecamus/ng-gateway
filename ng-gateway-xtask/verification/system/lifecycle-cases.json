@@ -39,6 +39,18 @@
   ],
   "management": [
     {
+      "package": "ng-gateway-repository",
+      "target": "app_configuration",
+      "source": "ng-gateway-repository/tests/app_configuration.rs",
+      "name": "the_same_app_cannot_commit_two_subscriptions"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "app_configuration",
+      "source": "ng-gateway-repository/tests/app_configuration.rs",
+      "name": "recovery_fences_ambiguous_legacy_subscriptions_without_discarding_them"
+    },
+    {
       "package": "ng-gateway-bin",
       "target": "authentication_streams",
       "source": "ng-gateway-bin/tests/authentication_streams.rs",
@@ -166,6 +178,12 @@
       "package": "ng-gateway-core",
       "target": "lib",
       "source": "ng-gateway-core/src/northward/latest_delivery.rs",
+      "name": "northward::latest_delivery::tests::expired_pruning_roster_preserves_new_unissued_delivery"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "source": "ng-gateway-core/src/northward/latest_delivery.rs",
       "name": "northward::latest_delivery::tests::retired_session_ack_and_permanent_failure_leave_the_replayed_revision_in_flight"
     },
     {
@@ -236,6 +254,18 @@
       "package": "ng-gateway-runtime",
       "target": "task_supervision",
       "source": "ng-gateway-runtime/tests/task_supervision.rs",
+      "name": "reaping_cannot_use_stop_requested_after_a_resident_returned"
+    },
+    {
+      "package": "ng-gateway-runtime",
+      "target": "task_supervision",
+      "source": "ng-gateway-runtime/tests/task_supervision.rs",
+      "name": "resident_can_confirm_a_stop_requested_before_it_returns"
+    },
+    {
+      "package": "ng-gateway-runtime",
+      "target": "task_supervision",
+      "source": "ng-gateway-runtime/tests/task_supervision.rs",
       "name": "unexpected_resident_return_and_typed_errors_remain_inspectable"
     },
     {
@@ -268,6 +298,18 @@
     }
   ],
   "writer-recovery": [
+    {
+      "package": "ng-gateway-repository",
+      "target": "channel_restoration",
+      "source": "ng-gateway-repository/tests/channel_restoration.rs",
+      "name": "pending_startup_revisions_retain_the_installed_budget"
+    },
+    {
+      "package": "ng-gateway-repository",
+      "target": "channel_restoration",
+      "source": "ng-gateway-repository/tests/channel_restoration.rs",
+      "name": "large_channel_restore_checks_work_before_native_validation"
+    },
     {
       "package": "ng-gateway-core",
       "target": "lib",

@@ -542,12 +542,8 @@ mod tests {
 
     /// Test input disables real file deletion while keeping the actual loop owner.
     fn worker_settings() -> NGResult<Settings> {
-        let settings = Settings::new(
-            env::temp_dir()
-                .join(format!("ng-cleanup-worker-{}.toml", Uuid::new_v4()))
-                .to_string_lossy()
-                .into_owned(),
-        )?;
+        let path = env::temp_dir().join(format!("ng-cleanup-worker-{}.toml", Uuid::new_v4()));
+        let settings = Settings::from_toml(path, "")?;
         let mut policy = settings.logging.cleanup.get();
         policy.enabled = false;
         settings.logging.cleanup.set(policy);

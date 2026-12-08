@@ -1,9 +1,7 @@
 use crate::{domain::configuration::ConfigurationState, enums::common::Status, error::PolicyError};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::query::PageWindow;
-use ng_gateway_sdk::{
-    northward::model::QueuePolicy, retry::RetryPolicy, supervision::state::ConnectionState,
-};
+use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use validator::{Validate, ValidationError};
@@ -25,9 +23,8 @@ pub struct AppPageQuery {
     pub end_time: Option<DateTime<Utc>>,
 }
 
-/// Northward app information used for read-only responses
-#[derive(Debug, Serialize, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Decoded persisted app metadata before transport projection.
+#[derive(Debug)]
 pub struct AppInfo {
     /// App id
     pub id: i32,
@@ -57,9 +54,6 @@ pub struct AppInfo {
     pub configuration_state: ConfigurationState,
     pub activation_error: Option<String>,
     pub configuration_updated_at: DateTime<Utc>,
-    /// Connection state from runtime manager (optional, not from database)
-    #[serde(skip_deserializing, default)]
-    pub connection_state: Option<ConnectionState>,
 }
 
 /// Activation fields moved from the app revision returned by the committed write.

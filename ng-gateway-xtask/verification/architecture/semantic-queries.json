@@ -2154,13 +2154,7 @@
             {
               "kind": "resolve_method",
               "site": {
-                "text": "self.configuration.startup_topology()"
-              }
-            },
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "self.manager\n            .initialize_topology(\n                topology,\n                &self.events,\n                self.configuration.as_ref(),\n                alarms,\n                settings,\n                context,\n            )"
+                "text": "self.manager\n            .initialize_topology(\n                &self.events,\n                self.configuration.as_ref(),\n                alarms,\n                settings,\n                context,\n            )"
               }
             }
           ]
@@ -2168,6 +2162,16 @@
         {
           "file": "ng-gateway-core/src/northward/topology.rs",
           "queries": [
+            {
+              "kind": "resolve_method",
+              "site": {
+                "text": "configuration.next_startup_app(after)"
+              },
+              "expect_callee": {
+                "crate_root": "ng-gateway-domain/src/lib.rs",
+                "definition": "ports::app::AppConfigurationStore::next_startup_app"
+              }
+            },
             {
               "kind": "resolve_method",
               "site": {
@@ -2374,7 +2378,8 @@
               "kind": "resolve_method",
               "site": {
                 "text": "context.drain(deadline)",
-                "before": "let drain = "
+                "before": "drain: ",
+                "after": ".await,"
               }
             }
           ]
@@ -2958,7 +2963,7 @@
             {
               "kind": "resolve_method",
               "site": {
-                "text": "self.restoration.prepare_startup()"
+                "text": "self.restoration.prepare_startup(&startup)"
               }
             },
             {
@@ -3088,7 +3093,7 @@
             {
               "kind": "resolve_method",
               "site": {
-                "text": "runtime.validate(topology.into())"
+                "text": "runtime.validate(staged.topology.into())"
               },
               "expect_callee": {
                 "crate_root": "ng-gateway-domain/src/lib.rs",
@@ -3428,7 +3433,7 @@
               "kind": "expand_macro",
               "site": {
                 "text": "decode_json_object",
-                "after": "!(BatchDeletePayload, false, {"
+                "after": "!(BatchDeleteRequest, true, {"
               }
             },
             {

@@ -31,6 +31,58 @@ fn owner(generation: u64, lifetime: TaskLifetime) -> TaskSpec {
 }
 
 #[tokio::test]
+async fn reaping_cannot_use_stop_requested_after_a_resident_returned() -> Result<(), Box<dyn Error>>
+{
+    let original = ByteBudget::try_new(128 * 1024)?;
+    let failure = Cancellation::scope(None, original.clone())?;
+    let registry = TaskRegistry::<IoError>::new(&original, Handle::current(), 1, failure.clone())?;
+    let (finished, observed) = oneshot::channel();
+    let ticket = registry.register(owner(1, TaskLifetime::Resident), || async {
+        finished
+            .send(())
+            .map_err(|()| IoError::from(StdErrorKind::BrokenPipe))
+    })?;
+
+    // With one worker, the spawned task returns before this waiter resumes.
+    // Keep the join unreaped until after requesting the stop.
+    observed.await?;
+    ticket.expect_stop();
+    registry.close();
+    registry.drive().await?;
+
+    let exit = ticket.wait().await;
+    assert!(
+        matches!(exit, Err(ref fault) if fault.exit() == Some(TaskExit::UnexpectedReturn)),
+        "{exit:?}"
+    );
+    assert!(failure.is_cancelled());
+    assert_eq!(registry.totals(), (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resident_can_confirm_a_stop_requested_before_it_returns() -> Result<(), Box<dyn Error>> {
+    let original = ByteBudget::try_new(128 * 1024)?;
+    let failure = Cancellation::scope(None, original.clone())?;
+    let registry = TaskRegistry::<IoError>::new(&original, Handle::current(), 1, failure.clone())?;
+    let (stop, stopping) = oneshot::channel();
+    let ticket = registry.register(owner(1, TaskLifetime::Resident), || async {
+        stopping.await.map_err(IoError::other)
+    })?;
+
+    ticket.expect_stop();
+    stop.send(())
+        .map_err(|()| IoError::from(StdErrorKind::BrokenPipe))?;
+    registry.close();
+    registry.drive().await?;
+
+    assert_eq!(ticket.wait().await?, TaskExit::Stopped);
+    assert!(!failure.is_cancelled());
+    assert_eq!(registry.totals(), (1, 0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unexpected_resident_return_and_typed_errors_remain_inspectable(
 ) -> Result<(), Box<dyn Error>> {
     let original = ByteBudget::try_new(128 * 1024)?;

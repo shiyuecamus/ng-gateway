@@ -2833,6 +2833,8 @@
       "later_evidence": "P02/P08",
       "p01_state": "verified",
       "evidence": [
+        "ng-gateway-domain/src/ports/alarm_commit.rs",
+        "ng-gateway-xtask/verification/contracts/contract-cases.json",
         "ng-gateway-xtask/verification/system/system-current-cases.json",
         "ng-gateway-xtask/verification/system/baseline.py"
       ]
@@ -2987,6 +2989,177 @@
     }
   ],
   "decisions": [
+    {
+      "name": "Phase-01 与 Phase-03 整改回归名称",
+      "rule": "FD001",
+      "selected": "保留可辨认的回归行为。",
+      "reason": "逐一核对触发顺序、结果与用例边界。",
+      "items": [
+        {
+          "package": "ng-gateway-bin",
+          "file": "ng-gateway-bin/tests/authentication_streams.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "topology_clear_routes_require_parent_fields",
+          "source_sha256": "33e203f08c53f419ae7e68392b651df7873c97ac0a53eeb585233619e0ad02ff",
+          "reason": "真实宿主逐一比较点位、动作及设备的清空入口，拒绝旧拼法并接受按资源定义的父 ID。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "batch_pruning_visits_each_slot_once_and_retains_exact_namespaces",
+          "source_sha256": "76d0864b29cb971681c01c46e098a87f874741e3a4fc6cbfcfa9e1046f318e66",
+          "reason": "用多设备与多作用域队列核对剩余 ready 项、占用以及实际保留后的扫描。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "expired_pruning_roster_preserves_new_unissued_delivery",
+          "source_sha256": "bf24a58ce863853d437af2fe99512f07f168858421073be8be5b41dacb471246",
+          "reason": "旧空快照清单与新接纳交错，拒绝旧清单后仍能签发新值。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/configuration/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "configuration_admission_fence_refuses_a_prepared_input_before_any_persistence",
+          "source_sha256": "cc5692db8b855036690c38a21806e44ea3d3f8b33de5c0618ce36bc5bb47d5d8",
+          "reason": "在停机围栏前后比较已准备的配置，核对持久化和接纳结果。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/control/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "stop_admission_rejects_prepared_control_but_accepts_owned_completion",
+          "source_sha256": "f96316e0e128daddea27a161e0b8f307f6cba04489007373a85d3ead8e53ec6a",
+          "reason": "区别未登记控制和已接受的原物理所有权，验证停机期间仍可回收终态。"
+        },
+        {
+          "package": "ng-gateway-domain",
+          "file": "ng-gateway-domain/src/ports/alarm_commit.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "unknown_alarm_commit_retains_identity_and_fences_partial_facts",
+          "source_sha256": "b302c3481b13bb040b940a4e8b66c89d33023eb9a153541884b5ad37f666007f",
+          "reason": "核对相同身份的持久化、回滚及未知结果，隔离错误事件、内容和不完整投递。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/app_configuration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "the_same_app_cannot_commit_two_subscriptions",
+          "source_sha256": "d536063d0da71250688f1b1ffab9496b4f09f3c577034d1f15425553e189bbb2",
+          "reason": "SQLite 写者并发创建后只保存一行，独立同库读回。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/app_configuration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "recovery_fences_ambiguous_legacy_subscriptions_without_discarding_them",
+          "source_sha256": "3c3c988d66a324b78df83ab3e8d158b0eb6206f70bb1d7528fab88f28887ff5c",
+          "reason": "旧库重复记录导致恢复及修改冲突，显式删除仍保留其他记录。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/channel_restoration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "startup_restores_more_than_one_ordinary_writer_quantum",
+          "source_sha256": "4e8dd88bb4c15161d9f8b0708d74f4a4b99ea225cfe18003596746b9ff543c67",
+          "reason": "超过一个 SQLite writer 量程时分批准备，并保留已应用历史。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/channel_restoration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "pending_startup_revisions_retain_the_installed_budget",
+          "source_sha256": "e92260abe85a2c2773391617355d7cb233d4c0641eb23890b5752ea0b0fcae29",
+          "reason": "销毁 300 条恢复修订后，原预算归还有实际退役的内存。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/channel_restoration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "large_channel_restore_checks_work_before_native_validation",
+          "source_sha256": "dd5c0852cf66dbba23c584c3f5dc9821432351f4a303296712ea3e1ea593d8bc",
+          "reason": "超额拓扑拒绝在原生校验之前，并通过 SQLite 读回待恢复证据。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/channel_restoration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "later_page_failure_returns_no_activation_roster_and_restart_refences_every_channel",
+          "source_sha256": "4a0d8814e2efdfd4af66047db788092043960af13ae62fa015985020ec6cb417",
+          "reason": "后页故障拒绝交付半截列表，同库重启恢复所有定义。"
+        },
+        {
+          "package": "ng-gateway-repository",
+          "file": "ng-gateway-repository/tests/channel_restoration.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "writer_below_one_revision_proves_empty_or_fails_before_mutation",
+          "source_sha256": "e170780eaaf672de00899af51655de45dd109966d829364f0e1161f168af5853",
+          "reason": "不足一个修订的工作预算仍能验证空库，非空库在写入前拒绝。"
+        },
+        {
+          "package": "ng-gateway-runtime",
+          "file": "ng-gateway-runtime/tests/task_supervision.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "reaping_cannot_use_stop_requested_after_a_resident_returned",
+          "source_sha256": "0c694a54a33b7489240aa6393e7e48d8171811786a980bcf3a5dbf6bbdd67b1e",
+          "reason": "固定返回、请求停机、监督回收顺序，验证提前返回仍触发关键故障。"
+        },
+        {
+          "package": "ng-gateway-runtime",
+          "file": "ng-gateway-runtime/tests/task_supervision.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "resident_can_confirm_a_stop_requested_before_it_returns",
+          "source_sha256": "2cbdee1bc729301274770e6a527878a2a2d8caf0d31aceb374add563d05d07d5",
+          "reason": "固定停机先于常驻任务返回，核对正常分类及零故障。"
+        },
+        {
+          "package": "ng-driver-modbus",
+          "file": "ng-gateway-southward/modbus/src/connection.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "completed_tcp_adu_does_not_arm_serial_quiet_time",
+          "source_sha256": "17fa973efcd02e1547bd009110917e09f9748432a20b43a702dd5b1d153b4e5d",
+          "reason": "TCP 交易或租约复用不启动串口静默间隔。"
+        },
+        {
+          "package": "ng-driver-modbus",
+          "file": "ng-gateway-southward/modbus/src/connection.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "completed_rtu_adu_preserves_a_full_serial_quiet_time",
+          "source_sha256": "de94d5ad41765bba89a04bf72e147d6722f5d37f0f0e572c6d1adfc8c3c87e66",
+          "reason": "RTU ADU 完成后保留原串口静默间隔。"
+        }
+      ]
+    },
     {
       "name": "主仓写入",
       "selected": "后续代码通过主仓实际入口实现与验证",
@@ -3190,8 +3363,8 @@
           "module": [],
           "kind": "free_function",
           "item": "complete_fields_decode_before_enrichment_and_keep_original_failure_arc_alias",
-          "source_sha256": "55765d9b8d8f47b5d723d3f0d75f5cd1d9851f860949f17bca18a9d44fd80528",
-          "reason": "名称对应完整行解码先于运行态补全，且运行态故障对象使用原 Arc。"
+          "source_sha256": "b712161c934666858430b969c96ce80b84056f7fc53b293065b7863c14b539e0",
+          "reason": "完整 SQLite 行先于运行态投影，确认统一的宽整数契约和原故障摘要引用。"
         },
         {
           "package": "ng-gateway-web",
@@ -3199,7 +3372,7 @@
           "module": [],
           "kind": "free_function",
           "item": "immediate_null_left_join_count_and_sql_cast_keep_original_unvalidated_configuration",
-          "source_sha256": "7ecc7783a2442d5c93f2d1fca8f5ad0809b1c974c74a0ca883b93bfbc7604721",
+          "source_sha256": "3923c4085dea1c776814a46f800c66788d0f93e39082c9239b0e779fcc082262",
           "reason": "名称说明 LEFT JOIN 的即时 NULL、查询计数和 SQL CAST 行为，以及历史配置的读回要求。"
         },
         {
@@ -3217,7 +3390,7 @@
           "module": [],
           "kind": "free_function",
           "item": "filters_native_inclusive_time_fraction_order_and_bounds_match_original_orm",
-          "source_sha256": "526b4d4640eaca9285a552a9ae8f7e144099de77c501597b6fd060432406925d",
+          "source_sha256": "15b8948b4e8108d26ffad586bd0ceb40f58e222d0fc20be2e3581066f8efd620",
           "reason": "名称标出与原 ORM 对照的时间边界、时间小数、排序和分页参数。"
         },
         {
@@ -3226,7 +3399,7 @@
           "module": [],
           "kind": "free_function",
           "item": "metadata_guards_keep_full_decode_and_app_name_moves_into_the_actual_joined_worker",
-          "source_sha256": "649d577b3e2e8c87c4e977d250c22047eac002952d56561c4d5d98db90bdcc37",
+          "source_sha256": "b275b618271c5aab9442c4d5bea469bbb376492b85e5725cec0b98f7b86a803c",
           "reason": "名称标出证书和导出检查前的完整解码，及真实导出工作器持有原名称。"
         },
         {
@@ -3235,7 +3408,7 @@
           "module": [],
           "kind": "free_function",
           "item": "three_normal_shapes_refuse_row_receiving_and_output_then_keep_final_alias",
-          "source_sha256": "4001c14162740d982f36fbaf88af9b4fe236b4564caace0ff5704a5c4d84e6bb",
+          "source_sha256": "169bc7c07abc59a68c57695d24f6716821a21fa8c1bc64c9109e7230099ad5e5",
           "reason": "名称区分分页、列表和详情的行、接收、输出三层拒绝，包含最终 body 别名释放。"
         },
         {
@@ -3244,7 +3417,7 @@
           "module": [],
           "kind": "free_function",
           "item": "policy_value_roundtrip_keeps_duplicates_unknown_fields_arrays_and_error_order",
-          "source_sha256": "209bc30729f312d0dc3fb53615392633a4fea246c178ffd98be66d1506fa831c",
+          "source_sha256": "aacd0fb3c33d20ade3830fc32f6c103299e5572b02c5d86c5140d341ef121b81",
           "reason": "名称具体说明原存储 Value 的重复键、未知字段、数组与错误优先级。"
         },
         {
@@ -3253,7 +3426,7 @@
           "module": [],
           "kind": "free_function",
           "item": "long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_body_alias",
-          "source_sha256": "2db8a9e6566ab575065a8bc0478f2ea14eaa3fa11d3a6a0800aa78e93631a899",
+          "source_sha256": "073bf72eb8df163376ef1de036df9f589dcc074bda9b4075eea5fc72461aeee4",
           "reason": "名称说明原策略诊断的容量拒绝、恢复及最后一个 HTTP body 别名。"
         },
         {
@@ -3386,7 +3559,7 @@
           ],
           "kind": "free_function",
           "item": "process_startup_rejects_ordinary_and_foreign_runtime_contexts",
-          "source_sha256": "d295d49f3e431c022f70ff2b4a1744f75da9db79c026d2ee93b2fac9e73a65b9",
+          "source_sha256": "132573e25f53bed996f05f16eb217c96c98a075050a60bcc76fe8c2735ec2daf",
           "reason": "分别从普通 Tokio 与另一个 RuntimeOwner 运行真实 Application::start，均返回 AdmissionOwnerMismatch。原预算在两个 runtime 退役后回到固定开销。"
         },
         {
@@ -3557,7 +3730,7 @@
           "module": [],
           "kind": "free_function",
           "item": "rejects_missing_malformed_and_unknown_configuration",
-          "source_sha256": "631af0f4127c4e6a8ddb62cd642c9903680b9b3454afaccdcfbf411ecfd08450",
+          "source_sha256": "1b3da554beece448453e45ae9c0ad981116deffecaacf7393571821d82664a4f",
           "reason": "真实 CLI 分别拒绝缺文件、畸形 TOML 和无效配置键。具体受管执行池边界及诊断随用例记录。"
         },
         {
@@ -3934,7 +4107,7 @@
           "module": [],
           "kind": "free_function",
           "item": "selected_toml_is_updated_without_clobbering_unrelated_values",
-          "source_sha256": "9934fdd5147a51a2c74c84486f95ca5da77d88ab31199761a84b96d48f1a13d5",
+          "source_sha256": "98b737fafece943ba1a7e555df8a2cc8524dee2de535cdb7140746e54676b7e3",
           "reason": "选定配置文件 source hash 绑定预览，实际编辑保留未触及值，防止错误覆盖并非普通 writer。"
         },
         {
@@ -3952,7 +4125,7 @@
           "module": [],
           "kind": "free_function",
           "item": "cross_field_validation_rejects_too_small_aggregate_before_writing",
-          "source_sha256": "de5f0f94e0af3d8fa6629b2d24ce420adc0b96f2b0c31038163f09bfdc2e9848",
+          "source_sha256": "e18fe1f7d31ad6c4c1f8120296f00802a76ac73f856d43c95850f0444af93670",
           "reason": "aggregate 太小在任何创建原文件之前拒绝，组合 cross-field 是实际条件而非普通每字段范围。"
         },
         {
@@ -5728,7 +5901,7 @@
           ],
           "kind": "free_function",
           "item": "cancelled_http_waiter_does_not_detach_app_activation",
-          "source_sha256": "52ba02a3ccb9ea81065f0d303b676d6f2649d42ab21ba86aa2cec641c6fc08cc",
+          "source_sha256": "307ce247d3f8329a84051481cd870f356f998e8ec7ef979c18a372f79f56b7d7",
           "reason": "Contracts 选择此用例验证请求等待者退出后，AppConfigurationOwner 仍持有激活任务；真实 SQLite 与插件回调决定配置提交和失败后的重试。"
         },
         {
@@ -5761,7 +5934,7 @@
           ],
           "kind": "free_function",
           "item": "pending_delivery_age_uses_admission_and_exact_progress_across_revisions",
-          "source_sha256": "2ec97b7d418cdd2c793c58003df113dc874a7ab6bcc4e3f57bed8714b9c738c9",
+          "source_sha256": "271dd68e65d3ba895dfec62f7cdff8e183ed24219814b739b4081ad4a571653a",
           "reason": "以最早仍待处理的接纳时间和实际进度计算年龄。跨后续 revision、暂时无进度和最终清空均检查原时间基准。"
         },
         {
@@ -5816,7 +5989,7 @@
           ],
           "kind": "free_function",
           "item": "bounds_reject_entire_snapshot_without_partial_admission",
-          "source_sha256": "6631120d9f620d0f392c35f590e8cd2ac7ef677ee757fda7d64a839035fd5920",
+          "source_sha256": "ec694f3d1ffe8b307804f917250e455b5ca15b8a50574a979f295ce41ccdf593",
           "reason": "容量不足和畸形快照均整批拒绝，原点位与额度无部分变化。再核对已接准入后的使用、峰值、拒绝计数及退回。"
         },
         {
@@ -5837,8 +6010,8 @@
             "tests"
           ],
           "kind": "free_function",
-          "item": "removing_then_readding_point_keeps_old_attempt_fenced",
-          "source_sha256": "0659bd8fdc2f38e9f902a7d0df46c0994e029d612a581e309acb645e409c9f6e",
+          "item": "batch_pruning_then_readding_point_keeps_old_attempt_fenced",
+          "source_sha256": "906adebec59c5e27bb47adb648a9b711513aae84fc7a98d902ff607a250a862b",
           "reason": "删除并重加点改变了可确认 scope，去掉的原 attempt 不能提前确认新点或清除原修订的屏障。"
         },
         {
@@ -6265,7 +6438,7 @@
           "module": [],
           "kind": "free_function",
           "item": "startup_returns_after_pending_is_durable_and_one_failed_ied_does_not_block_others",
-          "source_sha256": "1ca584b319a786f3bb33c7ee8421dff1030f82781fed986c1177f72e498e586c",
+          "source_sha256": "296b81b8cab0ed4da948564a3a4f4fcbfe9ee6a2db807ff8d3b397aea497af0d",
           "reason": "恢复把 Pending 写入 SQLite 才返回；一个 IED 激活失败时，另一个渠道仍须能进入激活。两者共用这条启动回归。"
         },
         {
@@ -6283,7 +6456,7 @@
           "module": [],
           "kind": "free_function",
           "item": "admission_is_bounded_by_count_and_serialized_bytes_without_spawning_waiters",
-          "source_sha256": "f96e7c1ec7006bdde816a5a880097e0fd03386e629611bbe9121def7db7a1683",
+          "source_sha256": "7665a7553d10c6209e4867df9a05b48cb0916f9f9a6c4fc308c31ebc7a2c6db7",
           "reason": "Activation registry 同时限 pending count 与 serialized bytes，busy 峰值1且不堆 waiters。"
         },
         {
@@ -6373,7 +6546,7 @@
           "module": [],
           "kind": "free_function",
           "item": "startup_material_failure_is_durable_without_advancing_the_desired_revision",
-          "source_sha256": "86d009623d29a5deffee8582df6662d8570c8c8a3aa3ba59dca07ea139cd0596",
+          "source_sha256": "fdc7d3ea59cba4eaaa417e4573d5dc35a4152bbf145a3bd2e86aa3f9afc1e330",
           "reason": "启动 material error 持久化仍保 desired revision1/apply None，不人为进版本以记失败。"
         },
         {
@@ -6409,7 +6582,7 @@
           "module": [],
           "kind": "free_function",
           "item": "startup_and_manual_recovery_wait_for_existing_sqlite_writer_before_reading_snapshot",
-          "source_sha256": "3d2029ab550f4f54f63e8ac28039d8445d28d353904a9d58f18b18f7d5b1d13f",
+          "source_sha256": "91f0eec4f1ee217e1977bc0494e1c67c015443f0e90be18f157df3aee3530246",
           "reason": "实际 SQLite writer 尚未提交时，启动恢复及手工恢复都等待同一 writer，不能读到过时安装快照。"
         },
         {
@@ -7372,7 +7545,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_goose_preparation_requires_actual_whole_namespace_and_exact_parts",
-          "source_sha256": "aac9f13de638af5be0a9312b24c5b86cc1c8d9afbe480d97d46f4220366479b7",
+          "source_sha256": "abb7603f5f2d7c499a43190ed748be53c4513c2c64304acf4425309ef45918f8",
           "reason": "GOOSE 直接 native prepare 需要完整 namespace 与精确 part 来源，拒绝后 output permits 不少。"
         },
         {

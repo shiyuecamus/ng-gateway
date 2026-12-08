@@ -5,7 +5,7 @@ use crate::{
         AppSubInfo, AppSubPageQuery, DeviceDirectoryQuery, SubscriptionApp, SubscriptionChange,
         SubscriptionPreimage,
     },
-    error::{storage::StorageError, NGResult, StorageResult},
+    error::{storage::StorageError, NGResult},
 };
 use async_trait::async_trait;
 use ng_gateway_models::query::PageWindowError;
@@ -118,5 +118,5 @@ pub trait AppSubStore: Send + Sync {
     ) -> NGResult<i32>;
 
     /// Read the first stored subscription for the application being activated.
-    async fn find_by_app_id(&self, app_id: i32) -> StorageResult<Option<AppSubInfo>>;
+    async fn find_by_app_id(&self, app_id: i32) -> NGResult<Option<AppSubInfo>>;
 }

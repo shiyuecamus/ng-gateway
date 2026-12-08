@@ -118,8 +118,13 @@ async function waitForDrain(command, recipe, trace, appId, routes, waitFor) {
   }
 }
 
-export async function observeMapping(api, token, recipe, app, channelId, allocatorTrace, waitFor, sampleResources, command) {
-  const state = () => api('GET', '/api/northward-app/detail/' + app.id, undefined, token);
+export async function observeMapping(api, token, recipe, app, channelId, allocatorTrace, waitFor, sampleResources, command, contractRole) {
+  const state = async () => {
+    const row = await api('GET', '/api/northward-app/detail/' + app.id, undefined, token);
+    if (contractRole === 'baseline') return row;
+    return {desiredRevision: row.desired_revision, appliedRevision: row.applied_revision,
+      configurationState: row.configuration_state};
+  };
   const emitted = async route => (await traceCounts(allocatorTrace, app.id))[route] > 0;
   await waitFor(() => emitted('a'), 25_000, 'the original mapped Kafka encoding');
   await sleep(recipe.warmup_seconds * 1000);

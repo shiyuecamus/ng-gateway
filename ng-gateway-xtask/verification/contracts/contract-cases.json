@@ -4,6 +4,13 @@
   "scope": "current_wire_contracts",
   "cases": [
     {
+      "id": "alarm-commit-original-identity",
+      "package": "ng-gateway-domain",
+      "target": "lib",
+      "source": "ng-gateway-domain/src/ports/alarm_commit.rs",
+      "name": "ports::alarm_commit::tests::unknown_alarm_commit_retains_identity_and_fences_partial_facts"
+    },
+    {
       "id": "lifecycle-directional-roots",
       "package": "ng-gateway-contracts",
       "target": "lib",

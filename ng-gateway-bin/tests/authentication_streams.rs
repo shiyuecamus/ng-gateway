@@ -942,6 +942,40 @@ async fn missing_subscription_resources_are_rejected_before_commit() -> TestResu
     Ok(())
 }
 
+#[tokio::test]
+async fn topology_clear_routes_require_parent_fields() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let token = gateway.bootstrap().await?;
+    let missing = 987_654;
+    for (route, key, legacy) in [
+        ("/point/clear", "device_id", "deviceId"),
+        ("/action/clear", "device_id", "deviceId"),
+        ("/device/clear", "channel_id", "channelId"),
+    ] {
+        assert_eq!(
+            gateway
+                .request(
+                    Method::POST,
+                    route,
+                    Some(&token),
+                    Some(json!({(legacy):missing}))
+                )
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(
+            gateway
+                .ok(Method::POST, route, &token, Some(json!({(key):missing})))
+                .await?,
+            true,
+        );
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters() -> TestResult {
     let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;

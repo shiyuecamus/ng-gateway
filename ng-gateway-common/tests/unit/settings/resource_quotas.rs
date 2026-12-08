@@ -748,12 +748,11 @@ fn event_policy_edits_the_same_source_without_touching_extension_storage() -> Te
 #[test]
 fn selected_toml_is_updated_without_clobbering_unrelated_values() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let base = dir.path().join("gateway");
-    let path = base.with_extension("toml");
+    let path = dir.path().join("gateway.toml");
     let original = "\u{feff}# Retained comment\n[general.northward]\nstart_timeout_ms = 1200\n\
                     [general.northward.extension_store]\nmax_pending = 7 # Keep this annotation\n";
     fs::write(&path, original)?;
-    let settings = Settings::new(base.to_string_lossy().into_owned())?;
+    let settings = Settings::new(&path)?;
     assert_eq!(settings.config_path(), &path);
     let before = configuration::<ExtensionStoreQuotaPatch>(&settings)?;
     assert_eq!(before.source_hash, Some(sha256_hex(original.as_bytes())));
@@ -786,7 +785,7 @@ fn selected_toml_is_updated_without_clobbering_unrelated_values() -> TestResult 
         fs::read_to_string(&path)?,
         original.replace("max_pending = 7", "max_pending = 12")
     );
-    let reboot = Settings::new(base.to_string_lossy().into_owned())?;
+    let reboot = Settings::new(&path)?;
     assert_eq!(reboot.general.northward.extension_store.max_pending, 12);
     assert_eq!(reboot.general.northward.start_timeout_ms(), 1200);
     assert_eq!(
@@ -829,7 +828,7 @@ fn changed_source_conflicts_before_rename_and_keeps_external_content() -> TestRe
 fn cross_field_validation_rejects_too_small_aggregate_before_writing() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("gateway.toml");
-    let settings = Settings::new(path.to_string_lossy().into_owned())?;
+    let settings = Settings::from_toml(path.clone(), "")?;
     let before = configuration::<ExtensionStoreQuotaPatch>(&settings)?;
     assert_eq!(before.source_hash, None);
     assert!(before.fields.iter().all(|field| field.persisted.is_none()));

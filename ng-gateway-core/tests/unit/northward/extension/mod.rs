@@ -1513,12 +1513,12 @@ async fn configuration_alarm_windows_follow_real_file_and_runtime_resolution() -
 }
 
 fn alarm_source(directory: &Path) -> TestResult<ExtensionStoreSourceProbe> {
-    let settings = Settings::new(
-        directory
-            .join("gateway.toml")
-            .to_string_lossy()
-            .into_owned(),
-    )?;
+    let path = directory.join("gateway.toml");
+    let settings = if path.try_exists()? {
+        Settings::new(&path)?
+    } else {
+        Settings::from_toml(path, "")?
+    };
     let budget = ByteBudget::try_new(32 * 1024 * 1024)?;
     Ok(ExtensionStoreSourceProbe::new(settings, budget))
 }

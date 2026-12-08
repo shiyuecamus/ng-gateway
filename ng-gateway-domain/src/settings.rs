@@ -13,7 +13,7 @@ use crate::{
         },
     },
     error::{auth::AuthError, NGError, NGResult},
-    lifecycle::installation::RuntimePaths,
+    lifecycle::{installation::RuntimePaths, tasks::ProcessTasks},
 };
 use arc_swap::ArcSwapAny;
 use config::{builder::DefaultState, Config, ConfigBuilder, Environment, File, FileFormat};
@@ -25,7 +25,9 @@ use ng_gateway_ui_manifest::UiManifestLimits;
 use rustls_pki_types::DnsName;
 use serde::{self, de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
 use std::{
-    env, mem,
+    env, fs,
+    io::ErrorKind as StdErrorKind,
+    mem,
     net::IpAddr,
     ops::{Deref, RangeInclusive},
     path::{Path, PathBuf},
@@ -87,31 +89,40 @@ impl Deref for Settings {
 }
 
 impl Settings {
-    pub fn new(config_path: String) -> NGResult<Self> {
-        let mut path = PathBuf::from(&config_path);
-        if path.is_relative() {
-            path = env::current_dir()
-                .map_err(|error| {
-                    NGError::ConfigurationError(format!(
-                        "Cannot resolve configuration path: {error}"
-                    ))
-                })?
-                .join(path);
-        }
-        // The enabled config file format can discover an appended TOML extension.
-        // Retain the same selected path for later reads and writes.
-        if !path.is_file() {
-            let mut candidate = path.as_os_str().to_owned();
-            candidate.push(".toml");
-            let candidate = PathBuf::from(candidate);
-            if candidate.is_file() {
-                path = candidate;
+    /// Load the exact operator-selected TOML file, even when its name has no extension.
+    pub fn new(config_path: impl AsRef<Path>) -> NGResult<Self> {
+        let config_path = config_path.as_ref();
+        let path = if config_path.is_absolute() {
+            config_path.to_path_buf()
+        } else {
+            env::current_dir()?.join(config_path)
+        };
+        Self::read_file(path, false)
+    }
+
+    /// Load the default TOML if present, allowing a deployment driven only by environment.
+    pub fn from_default_file() -> NGResult<Self> {
+        Self::read_file(env::current_dir()?.join(DEFAULT_CONFIG_FILE_NAME), true)
+    }
+
+    fn read_file(path: PathBuf, optional: bool) -> NGResult<Self> {
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let contents = fs::read_to_string(&path)?;
+                Self::from_toml(path, &contents)
             }
+            Ok(_) => Err(NGError::ConfigurationError(format!(
+                "Configuration input must be a regular file: {}",
+                path.display()
+            ))),
+            Err(error) if optional && error.kind() == StdErrorKind::NotFound => {
+                Self::load(path, Config::builder())
+            }
+            Err(error) => Err(NGError::ConfigurationError(format!(
+                "Cannot open configuration file {}: {error}",
+                path.display()
+            ))),
         }
-        Self::load(
-            path,
-            Config::builder().add_source(File::with_name(&config_path).required(false)),
-        )
     }
 
     /// Validate captured TOML with the same environment and constraints as process startup.
@@ -530,10 +541,12 @@ impl RuntimeSettings {
                 "general.runtime.storage_bytes must be in 1..=isize::MAX".into(),
             ));
         }
-        if !(1..=1024).contains(&self.supervised_task_limit) {
-            return Err(NGError::ConfigurationError(
-                "general.runtime.supervised_task_limit must be in 1..=1024".into(),
-            ));
+        let required_tasks = ProcessTasks::REQUIRED_RESIDENTS.len();
+        if !(required_tasks..=1024).contains(&self.supervised_task_limit) {
+            return Err(NGError::ConfigurationError(format!(
+                "general.runtime.supervised_task_limit is {}; requires {required_tasks}..=1024",
+                self.supervised_task_limit
+            )));
         }
         if self.cpu_threads == 0
             || self.worker_threads == 0

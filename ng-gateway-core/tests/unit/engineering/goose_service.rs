@@ -112,7 +112,7 @@ use ng_gateway_sdk::{
     },
     supervision::{converter::SouthwardModelConverter, protocol::Connector},
 };
-use ng_gateway_test_support::sqlite_rows::ConfigurationRow;
+use ng_gateway_test_support::{sqlite::startup_context, sqlite_rows::ConfigurationRow};
 use ng_proto_iec61850::{
     engineering::{
         comparison::Status as ProtocolComparisonStatus,
@@ -2696,7 +2696,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 let peer = env::var("NG_IEC61850_PREPARED_PEER")?;
                 let interface = env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
                 let (restored, observed) = tokio::join!(
-                    fresh.coordinator.restore(),
+                    fresh
+                        .coordinator
+                        .restore(startup_context(&auth.original_runtime)?),
                     fresh.observe_publisher(published_channel, &peer, &interface)
                 );
                 restored?;

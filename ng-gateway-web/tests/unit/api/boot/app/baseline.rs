@@ -2,7 +2,10 @@
 use super::fixture::TestResult;
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
-    domain::{app::AppPageQuery, configuration::ConfigurationState},
+    domain::{
+        app::{AppInfo, AppPageQuery},
+        configuration::ConfigurationState,
+    },
     enums::common::Status,
 };
 use ng_gateway_sdk::{
@@ -101,6 +104,53 @@ pub(super) async fn list(db: &DatabaseConnection) -> TestResult<Vec<OriginalAppI
         .iter()
         .map(|row| OriginalAppInfo::from_query_result(row, ""))
         .collect::<Result<_, _>>()?)
+}
+
+/// Compare decoded metadata while the fixture retains its independent database projection.
+pub(super) fn assert_metadata(actual: &AppInfo, expected: &OriginalAppInfo) -> TestResult {
+    assert_eq!(
+        (actual.id, actual.plugin_id, actual.status),
+        (expected.id, expected.plugin_id, expected.status)
+    );
+    assert_eq!(
+        (&actual.plugin_type, &actual.name, &actual.description),
+        (&expected.plugin_type, &expected.name, &expected.description)
+    );
+    assert_eq!(actual.config, expected.config);
+    assert_eq!(
+        serde_json::to_value(actual.retry_policy)?,
+        serde_json::to_value(expected.retry_policy)?
+    );
+    assert_eq!(
+        serde_json::to_value(actual.queue_policy)?,
+        serde_json::to_value(expected.queue_policy)?
+    );
+    assert_eq!(
+        (
+            actual.created_at,
+            actual.updated_at,
+            actual.configuration_updated_at
+        ),
+        (
+            expected.created_at,
+            expected.updated_at,
+            expected.configuration_updated_at
+        )
+    );
+    assert_eq!(
+        (
+            &actual.desired_revision,
+            &actual.applied_revision,
+            &actual.activation_error
+        ),
+        (
+            &expected.desired_revision,
+            &expected.applied_revision,
+            &expected.activation_error
+        )
+    );
+    assert_eq!(actual.configuration_state, expected.configuration_state);
+    Ok(())
 }
 
 /// Count and row identities from the previous SeaORM pagination path.

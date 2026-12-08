@@ -43,7 +43,13 @@ use ng_gateway_test_support::sqlite::{self, InstalledSqlite};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use serde_json::json;
 use std::{
-    error::Error, io::Result as StdResult, num::NonZeroU64, sync::atomic::AtomicUsize,
+    error::Error,
+    future::{poll_fn, Future},
+    io::Result as StdResult,
+    num::NonZeroU64,
+    pin::pin,
+    sync::atomic::AtomicUsize,
+    task::Poll,
     time::Instant as TimeInstant,
 };
 use tempfile::TempDir;
@@ -784,7 +790,9 @@ async fn stop_admission_rejects_prepared_control_but_accepts_owned_completion(
             fixture.launch("stop-owned", false, Duration::from_secs(5)),
             move |context| async move {
                 wait.await.map_err(|_| DriverError::ServiceUnavailable)?;
-                context.before_send(ControlSendPhase::ParameterWrite).await?;
+                context
+                    .before_send(ControlSendPhase::ParameterWrite)
+                    .await?;
                 observed.fetch_add(1, Ordering::SeqCst);
                 Ok(ControlOutcome::ServiceAccepted { response: None })
             },
@@ -792,28 +800,28 @@ async fn stop_admission_rejects_prepared_control_but_accepts_owned_completion(
         .await?;
     let lock = fixture.coordinator.tasks.lock().await;
     let observed = Arc::clone(&sends);
-    let mut late = std::pin::pin!(fixture.coordinator.launch(late, move |_| async move {
+    let mut late = pin!(fixture.coordinator.launch(late, move |_| async move {
         observed.fetch_add(1, Ordering::SeqCst);
         Err(DriverError::ServiceUnavailable)
     }));
-    std::future::poll_fn(|cx| {
-        assert!(std::future::Future::poll(late.as_mut(), cx).is_pending());
-        std::task::Poll::Ready(())
+    poll_fn(|cx| {
+        assert!(late.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
     })
     .await;
     fixture.coordinator.close_admission();
     assert!(!fixture.coordinator.new_execution_available());
     drop(lock);
     assert!(matches!(late.await, Err(NGError::ServiceUnavailable)));
-    assert!(
-        fixture
-            .coordinator
-            .store
-            .read_operation(late_id, &fixture.receiving()?)
-            .await?
-            .is_none()
-    );
-    release.send(()).map_err(|_| "owned control lost its waiter")?;
+    assert!(fixture
+        .coordinator
+        .store
+        .read_operation(late_id, &fixture.receiving()?)
+        .await?
+        .is_none());
+    release
+        .send(())
+        .map_err(|_| "owned control lost its waiter")?;
     assert_eq!(
         fixture.finished(owned.operation_id).await?.state,
         ControlOperationState::ServiceAccepted

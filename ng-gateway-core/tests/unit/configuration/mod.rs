@@ -78,7 +78,7 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 use ng_gateway_test_support::{
-    sqlite::{self, InstalledSqlite},
+    sqlite::{self, startup_context, InstalledSqlite},
     sqlite_rows::{statement, ChannelRow, ConfigurationRow, DeviceRow, PointRow},
 };
 use sea_orm::{
@@ -87,8 +87,10 @@ use sea_orm::{
 use serde_json::{Error as JsonError, Value};
 use std::{
     error::Error as StdError,
-    future::pending,
+    future::{pending, poll_fn, Future},
+    pin::pin,
     sync::{atomic::AtomicUsize, Mutex, Weak},
+    task::Poll,
     time::{Duration as TimeDuration, Instant},
 };
 use tokio::{
@@ -929,21 +931,26 @@ async fn configuration_admission_fence_refuses_a_prepared_input_before_any_persi
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.controls.engineering.store(true, Ordering::Release);
-    let make = |name: &str| ConfigurationChange::CreateDevices(vec![NewDevice {
-        channel_id: 1,
-        device_name: name.into(),
-        device_type: "fixture".into(),
-        driver_config: Some(serde_json::json!({"address": 7})),
-    }]);
-    fixture.coordinator.apply_fixture(make("before-stop")).await?;
+    let make = |name: &str| {
+        ConfigurationChange::CreateDevices(vec![NewDevice {
+            channel_id: 1,
+            device_name: name.into(),
+            device_type: "fixture".into(),
+            driver_config: Some(serde_json::json!({"address": 7})),
+        }])
+    };
+    fixture
+        .coordinator
+        .apply_fixture(make("before-stop"))
+        .await?;
     let count = DeviceRow::all(&fixture.db).await?.len();
     let late = request_input_fixture::input(&fixture.coordinator.original, || make("after-stop"))?;
     assert!(fixture.coordinator.quota_snapshot()?.accepting);
     let lock = fixture.coordinator.tasks.lock().await;
-    let mut late = std::pin::pin!(fixture.coordinator.apply(late));
-    std::future::poll_fn(|cx| {
-        assert!(std::future::Future::poll(late.as_mut(), cx).is_pending());
-        std::task::Poll::Ready(())
+    let mut late = pin!(fixture.coordinator.apply(late));
+    poll_fn(|cx| {
+        assert!(late.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
     })
     .await;
     fixture.coordinator.close_admission();
@@ -1339,7 +1346,8 @@ async fn startup_returns_after_pending_is_durable_and_one_failed_ied_does_not_bl
     .await?;
     let other = insert_fixture_channel(db, new_channel("healthy", serde_json::json!({}))).await?;
     ConfigurationRow::seed(&fixture.db, other).await?;
-    timeout(Duration::from_secs(1), fixture.coordinator.restore()).await??;
+    let startup = startup_context(fixture.receiving.budget())?;
+    timeout(Duration::from_secs(1), fixture.coordinator.restore(startup)).await??;
     timeout(
         Duration::from_secs(1),
         fixture.controls.entering_factory.notified(),
@@ -1608,9 +1616,10 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
         "configuration_max_pending": 2, "configuration_max_pending_bytes": 12,
     }))?;
     let byte_owner = Fixture::new(settings).await?;
-    let permit = byte_owner.coordinator.reserve(&Operation::Restore)?;
+    let startup = Operation::Restore(startup_context(byte_owner.receiving.budget())?);
+    let permit = byte_owner.coordinator.reserve(&startup)?;
     assert!(matches!(
-        byte_owner.coordinator.reserve(&Operation::Restore),
+        byte_owner.coordinator.reserve(&startup),
         Err(NGError::ServiceUnavailable)
     ));
     let held = byte_owner.coordinator.quota_snapshot()?;
@@ -1619,7 +1628,7 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
     assert_eq!(held.refused_bytes.0, 1);
     drop(permit);
     assert_eq!(byte_owner.coordinator.quota_snapshot()?.bytes.used.0, 0);
-    drop(byte_owner.coordinator.reserve(&Operation::Restore)?);
+    drop(byte_owner.coordinator.reserve(&startup)?);
     Ok(())
 }
 
@@ -2248,7 +2257,10 @@ async fn startup_material_failure_is_durable_without_advancing_the_desired_revis
         ))
         .await?;
     assert_eq!(changed.rows_affected(), 1);
-    fixture.coordinator.restore().await?;
+    fixture
+        .coordinator
+        .restore(startup_context(fixture.receiving.budget())?)
+        .await?;
     time::timeout(Duration::from_secs(3), async {
         loop {
             let state = fixture.state(1).await?;
@@ -2560,9 +2572,10 @@ async fn startup_and_manual_recovery_wait_for_existing_sqlite_writer_before_read
             ))
             .await?;
         let coordinator = Arc::clone(&fixture.coordinator);
+        let startup_context = startup_context(fixture.receiving.budget())?;
         let mut recovery = tokio::spawn(async move {
             if startup {
-                coordinator.restore().await
+                coordinator.restore(startup_context).await
             } else {
                 coordinator.reactivate(1, 1).await
             }

@@ -105,7 +105,17 @@ fn homebrew_checks_the_formula_rendered_configuration() -> TestResult {
 fn rejects_missing_malformed_and_unknown_configuration() -> TestResult {
     let runtime = tempdir()?;
     let path = runtime.path().join("gateway.toml");
-    assert!(!checker(&path, runtime.path()).output()?.status.success());
+    let missing = checker(&path, runtime.path()).output()?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot open configuration file"));
+    let launch = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"))
+        .current_dir(runtime.path())
+        .env_clear()
+        .env("NG_CONFIG", &path)
+        .output()?;
+    assert!(!launch.status.success());
+    assert_eq!(launch.stderr, missing.stderr);
+    assert!(fs::read_dir(runtime.path())?.next().is_none());
     assert!(!checker(runtime.path(), runtime.path())
         .output()?
         .status
@@ -117,6 +127,10 @@ fn rejects_missing_malformed_and_unknown_configuration() -> TestResult {
         (
             "[general.runtime]\nmax_blocking_threads = 0\n",
             "pool sizes must be positive",
+        ),
+        (
+            "[general.runtime]\nsupervised_task_limit = 3\n",
+            "supervised_task_limit is 3; requires 4..=1024",
         ),
         (
             "[general.runtime]\nmax_executor_threads = 17\n",
@@ -153,6 +167,13 @@ fn rejects_missing_malformed_and_unknown_configuration() -> TestResult {
             failure.contains(expected),
             "Unexpected rejection: {failure}"
         );
+    }
+    for slots in [4, 5] {
+        fs::write(
+            &path,
+            format!("[general.runtime]\nsupervised_task_limit = {slots}\n"),
+        )?;
+        assert!(checker(&path, runtime.path()).output()?.status.success());
     }
     assert_eq!(fs::read_dir(runtime.path())?.count(), 1);
     Ok(())

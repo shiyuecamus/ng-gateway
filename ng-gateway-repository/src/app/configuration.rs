@@ -2,8 +2,9 @@
 
 use super::AppRepository;
 use crate::{
+    app_sub::AppSubRepository,
     persistence::{
-        app::{ActiveModel, Entity, Model},
+        app::{ActiveModel, Column, Entity, Model},
         app_configuration::AppConfigurationRepository,
         configuration_state::ConfigurationState,
     },
@@ -13,25 +14,62 @@ use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::app::{AppActivation, NewApp, UpdateApp},
     enums::common::Status,
-    error::{storage::StorageError, NGError, NGResult},
+    error::{
+        storage::{StorageError, WriterError},
+        NGError, NGResult,
+    },
     ports::app::{
         AppActivationUpdate, AppConfigurationPreimage, AppConfigurationStore, AppStartupRow,
     },
 };
 use ng_gateway_runtime::admission::ByteLease;
-use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait, TransactionTrait};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
+};
 
 #[async_trait]
 impl AppConfigurationStore for AppRepository {
-    async fn startup_topology(&self) -> NGResult<Vec<AppStartupRow>> {
-        Ok(Self::find_with_sub(&self.db)
-            .await?
-            .into_iter()
-            .map(|(row, subscription)| AppStartupRow {
-                activation: Self::validated_activation(row),
-                subscription,
-            })
-            .collect())
+    async fn next_startup_app(&self, after: Option<i32>) -> NGResult<Option<AppStartupRow>> {
+        let read = self.db.begin().await.map_err(StorageError::database)?;
+        let mut query = Entity::find().order_by_asc(Column::Id);
+        if let Some(after) = after {
+            query = query.filter(Column::Id.gt(after));
+        }
+        let Some(row) = query.one(&read).await.map_err(StorageError::database)? else {
+            read.commit().await.map_err(StorageError::database)?;
+            return Ok(None);
+        };
+        let subscription = match AppSubRepository::single(&read, row.id).await {
+            conflict @ Err(NGError::ConfigurationConflict(_)) => conflict,
+            result => Ok(result?),
+        };
+        let mut footprint = WriteAdmission {
+            class: WriteClass::Control,
+            bytes: row.name.capacity(),
+            work: 1,
+            deadline: None,
+        };
+        footprint.charge_json(&row.config, self.writer.application_work_limit())?;
+        if let Some(ids) = subscription
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .and_then(|sub| sub.device_ids.as_ref())
+        {
+            footprint.charge_bytes(
+                ids.capacity()
+                    .checked_mul(size_of::<i32>())
+                    .ok_or(WriterError::TooLarge)?,
+            )?;
+        }
+        let storage = self.writer.retain_input(footprint.bytes)?;
+        read.commit().await.map_err(StorageError::database)?;
+        Ok(Some(AppStartupRow {
+            activation: Self::validated_activation(row),
+            subscription,
+            storage,
+        }))
     }
 
     async fn preimage(&self, app_id: i32) -> NGResult<Option<AppConfigurationPreimage>> {
@@ -207,6 +245,9 @@ impl WriteCommand for Change {
                     .await?
                 }
                 AppChange::Status(id, status, expected) => {
+                    if status == Status::Enabled {
+                        AppSubRepository::selection_id(&tx, id).await?;
+                    }
                     AppConfigurationRepository::advance(
                         &tx,
                         ActiveModel {

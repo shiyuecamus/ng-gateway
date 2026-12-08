@@ -19,7 +19,6 @@ use crate::{
 use async_trait::async_trait;
 use chrono::Utc;
 use ng_gateway_domain::{
-    domain::app_sub::AppSubInfo,
     error::{storage::StorageError, NGError, NGResult, StorageResult},
     ports::{
         app::{AppDeletionStore, AppReferenceReader},
@@ -55,21 +54,6 @@ impl AppRepository {
         app.activation_error = Set(None);
         app.configuration_updated_at = Set(Some(Utc::now()));
         app.insert(db).await.map_err(StorageError::database)
-    }
-
-    /// Read startup topology with the subscription reduced to its domain projection.
-    async fn find_with_sub<C>(db: &C) -> StorageResult<Vec<(AppModel, Option<AppSubInfo>)>>
-    where
-        C: ConnectionTrait,
-    {
-        Ok(App::find()
-            .find_also_related(AppSub)
-            .all(db)
-            .await
-            .map_err(StorageError::database)?
-            .into_iter()
-            .map(|(app, subscription)| (app, subscription.map(AppSubInfo::from)))
-            .collect())
     }
 }
 

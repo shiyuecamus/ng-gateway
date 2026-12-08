@@ -66,6 +66,7 @@ use ng_gateway_contracts::management::{
     },
     point::{PointCreateRequest, PointUpdateRequest},
     system_logs::{SystemLogCleanupRequest, SystemLogDownloadRequest},
+    topology::{BatchDeleteRequest, ClearByChannelRequest, ClearByDeviceRequest},
 };
 use ng_gateway_domain::{
     authentication::RolePermission,
@@ -73,7 +74,6 @@ use ng_gateway_domain::{
         app::{ChangeAppStatus, NewApp, UpdateApp},
         branding::UpdateBrandingTitle,
         channel::ChangeChannelStatus,
-        common::{BatchDeletePayload, ClearByChannelPayload, ClearByDevicePayload},
         configuration::{ActivateRequest, ConfigurationRevision},
         control_request::{CreateControlAuthority, ProposeControlRoute, VerifyControlAuthority},
         device::ChangeDeviceStatus,
@@ -195,9 +195,9 @@ impl Fixed for DateTime<Utc> {}
 
 impl Fixed for ChangeChannelStatus {}
 
-impl Fixed for ClearByChannelPayload {}
+impl Fixed for ClearByChannelRequest {}
 
-impl Fixed for ClearByDevicePayload {}
+impl Fixed for ClearByDeviceRequest {}
 
 impl Fixed for ChangeDeviceStatus {}
 
@@ -607,7 +607,7 @@ decode_json_object!(ChannelUpdateRequest, true, {
     F7 / driver_config: Value => "driver_config", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
-decode_json_object!(BatchDeletePayload, false, {
+decode_json_object!(BatchDeleteRequest, true, {
     F0 / ids: Vec<i32> => "ids", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 

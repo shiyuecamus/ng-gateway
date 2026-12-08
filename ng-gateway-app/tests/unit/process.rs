@@ -20,7 +20,7 @@ use tokio::{runtime::Builder, sync::oneshot, task, time};
 
 fn process(execution: RuntimeContext) -> NGResult<AppProcess> {
     let path = env::temp_dir().join(format!("ng-startup-absent-{}.toml", Uuid::new_v4()));
-    let settings = Settings::new(path.to_string_lossy().into_owned())?;
+    let settings = Settings::from_toml(path, "")?;
     let deadline = Arc::new(ProcessDeadline::new(&settings.general)?);
     let context = ServiceState::new(settings, execution.allocation_budget().clone().into())?;
     let ownership = Arc::new(Semaphore::new(1));

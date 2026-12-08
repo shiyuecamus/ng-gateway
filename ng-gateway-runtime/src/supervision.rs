@@ -116,8 +116,9 @@ enum Slot<E: 'static> {
     Vacant,
     Running {
         ticket: TaskTicket<E>,
-        handle: JoinHandle<Result<(), E>>,
+        handle: JoinHandle<Terminal<E>>,
         superseded: bool,
+        abort_requested: bool,
     },
     Fault {
         ticket: TaskTicket<E>,
@@ -217,7 +218,24 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
             terminal: OnceLock::new(),
             changed: Notify::new(),
         })?);
-        let future = AdmittedFuture::new(&self.original, make).ok_or(StdErrorKind::OutOfMemory)?;
+        let completion = ticket.0.clone();
+        let future = AdmittedFuture::new(&self.original, || {
+            let work = make();
+            async move {
+                let (exit, cause) = match work.await {
+                    Ok(()) if completion.stopping.load(Ordering::Acquire) => {
+                        (TaskExit::Stopped, None)
+                    }
+                    Ok(()) if spec.lifetime == TaskLifetime::Once => (TaskExit::Completed, None),
+                    Ok(()) => (TaskExit::UnexpectedReturn, None),
+                    Err(error) => (TaskExit::Failed, Some(Cause::Work(error))),
+                };
+                // Lock in the exit at the task boundary. Reaping may be delayed until
+                // after the process has asked the already finished component to stop.
+                Terminal { exit, cause }
+            }
+        })
+        .ok_or(StdErrorKind::OutOfMemory)?;
         for slot in state.slots.iter_mut() {
             if let Slot::Running {
                 ticket, superseded, ..
@@ -233,6 +251,7 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
             ticket: ticket.clone(),
             handle: self.host.spawn(future),
             superseded: false,
+            abort_requested: false,
         };
         drop(state);
         self.changed.notify_one();
@@ -261,6 +280,7 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
                 ticket,
                 handle,
                 superseded,
+                abort_requested,
             } = &mut state.slots[index]
             else {
                 continue;
@@ -269,22 +289,20 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
             let Poll::Ready(outcome) = Pin::new(handle).poll(cx) else {
                 continue;
             };
-            let stopping = ticket.0.stopping.load(Ordering::Acquire);
-            let (exit, cause) = match outcome {
-                Ok(Ok(())) if stopping => (TaskExit::Stopped, None),
-                Ok(Ok(())) if ticket.0.spec.lifetime == TaskLifetime::Once => {
-                    (TaskExit::Completed, None)
-                }
-                Ok(Ok(())) => (TaskExit::UnexpectedReturn, None),
-                Ok(Err(error)) => (TaskExit::Failed, Some(Cause::Work(error))),
-                Err(error) if error.is_panic() => (TaskExit::Panicked, Some(Cause::Join(error))),
-                Err(error)
-                    if stopping && ticket.0.spec.cancellation == TaskCancellation::AtStop =>
-                {
-                    (TaskExit::CancelledAtStop, Some(Cause::Join(error)))
-                }
-                Err(error) => (TaskExit::Cancelled, Some(Cause::Join(error))),
+            let terminal = match outcome {
+                Ok(terminal) => terminal,
+                Err(error) => Terminal {
+                    exit: if error.is_panic() {
+                        TaskExit::Panicked
+                    } else if *abort_requested {
+                        TaskExit::CancelledAtStop
+                    } else {
+                        TaskExit::Cancelled
+                    },
+                    cause: Some(Cause::Join(error)),
+                },
             };
+            let exit = terminal.exit;
             let fault = !matches!(
                 exit,
                 TaskExit::Stopped | TaskExit::Completed | TaskExit::CancelledAtStop
@@ -292,7 +310,7 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
             let critical =
                 fault && !*superseded && ticket.0.spec.fault_scope == FaultScope::Process;
             let spec = ticket.0.spec;
-            let _ = ticket.0.terminal.set(Terminal { exit, cause });
+            let _ = ticket.0.terminal.set(terminal);
             ticket.0.changed.notify_waiters();
             state.slots[index] = if fault {
                 Slot::Fault {
@@ -360,12 +378,18 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
     /// Request cancellation only for a task explicitly permitted to abort in its stop phase.
     /// The registry retains the real join until Tokio reports the outcome.
     pub fn cancel_stopping(&self, key: TaskInstanceKey) -> StdResult<()> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| IoError::other("task registry poisoned"))?;
-        for slot in state.slots.iter() {
-            if let Slot::Running { ticket, handle, .. } = slot {
+        for slot in state.slots.iter_mut() {
+            if let Slot::Running {
+                ticket,
+                handle,
+                abort_requested,
+                ..
+            } = slot
+            {
                 if ticket.key() != key {
                     continue;
                 }
@@ -374,7 +398,10 @@ impl<E: Send + Sync + 'static> TaskRegistry<E> {
                 {
                     return Err(StdErrorKind::PermissionDenied.into());
                 }
-                handle.abort();
+                if !handle.is_finished() {
+                    *abort_requested = true;
+                    handle.abort();
+                }
                 return Ok(());
             }
         }

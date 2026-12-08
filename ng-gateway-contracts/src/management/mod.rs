@@ -50,5 +50,7 @@ pub mod role;
 mod schema;
 /// System log directory and cleanup wire contracts.
 pub mod system_logs;
+/// Shared topology deletion request contracts.
+pub mod topology;
 /// User management wire contracts.
 pub mod user;

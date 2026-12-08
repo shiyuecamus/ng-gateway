@@ -2,7 +2,7 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-export async function installDestinations(api, token, fixture, devices, upload, waitFor, subscribeDevices) {
+export async function installDestinations(api, token, fixture, devices, upload, waitFor, subscribeDevices, contractRole) {
   if (!await api('POST', '/api/plugin/install', await upload(fixture.image.path), token)) {
     throw new Error('The actual ThingsBoard image failed installation');
   }
@@ -33,7 +33,8 @@ export async function installDestinations(api, token, fixture, devices, upload, 
   await waitFor(async () => {
     const current = (await api('GET', '/api/northward-app/list', undefined, token))
       .filter(row => names.includes(row.name));
-    return current.length === names.length && current.every(row => row.connectionState?.phase === 'Connected');
+    return current.length === names.length && current.every(row =>
+      (contractRole === 'baseline' ? row.connectionState : row.connection_state)?.phase === 'Connected');
   }, 15000, 'all actual independent destinations to be connected');
   return names.map(name => {
     const app = apps.find(row => row.name === name);

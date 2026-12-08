@@ -29,7 +29,8 @@ use ng_gateway_sdk::{
 };
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::Arc,
 };
 
@@ -289,35 +290,12 @@ impl NGSouthwardManager {
             .map(|channel| Arc::clone(&channel.ingress))
     }
 
-    /// Read registration keys without cloning point payloads for pruning.
-    pub(crate) fn snapshot_keys(&self, device_id: i32) -> HashSet<(SnapshotScope, i32)> {
-        let Some(ingress) = self.snapshot_ingress(device_id) else {
-            return HashSet::new();
-        };
-        let publication_guard = ingress.snapshot_group_gate.read();
-        let Some(snapshot) = self.runtime.device_snapshots.get(&device_id) else {
-            drop(publication_guard);
-            return HashSet::new();
-        };
-        let keys = [
-            (SnapshotScope::Telemetry, &snapshot.telemetry),
-            (SnapshotScope::ClientAttribute, &snapshot.client_attributes),
-            (SnapshotScope::SharedAttribute, &snapshot.shared_attributes),
-            (SnapshotScope::ServerAttribute, &snapshot.server_attributes),
-        ]
-        .into_iter()
-        .flat_map(|(scope, entries)| entries.keys().map(move |point_id| (scope, *point_id)))
-        .collect();
-        drop(snapshot);
-        drop(publication_guard);
-        keys
-    }
     /// Capture sorted, original-budget point keys without retaining snapshot guards.
     pub(crate) fn admitted_snapshot_keys(
         &self,
         device_id: i32,
         budget: &ByteBudget,
-    ) -> std::io::Result<Buffer<(SnapshotScope, i32)>> {
+    ) -> StdResult<Buffer<(SnapshotScope, i32)>> {
         let mut keys = {
             let Some(ingress) = self.snapshot_ingress(device_id) else {
                 return Buffer::try_with_capacity(budget, 0);
@@ -337,7 +315,7 @@ impl NGSouthwardManager {
                 .try_fold(0usize, |count, (_, entries)| {
                     count.checked_add(entries.len())
                 })
-                .ok_or(std::io::ErrorKind::OutOfMemory)?;
+                .ok_or(StdErrorKind::OutOfMemory)?;
             let mut keys = Buffer::try_with_capacity(budget, count)?;
             for (scope, entries) in scopes {
                 for point_id in entries.keys() {

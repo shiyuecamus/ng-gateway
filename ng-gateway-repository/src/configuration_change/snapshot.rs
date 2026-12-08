@@ -8,13 +8,25 @@ use crate::{
         device::Model,
         point::Model as PointModel,
     },
-    writer::fingerprint::Transcript,
+    writer::{fingerprint::Transcript, WriteAdmission, WriteClass},
 };
-use ng_gateway_domain::error::{storage::StorageError, NGError, NGResult};
+use ng_gateway_domain::{
+    domain::action::Parameter as StoredParameter,
+    error::{
+        storage::{StorageError, WriterError},
+        NGError, NGResult,
+    },
+    ports::{channel_restoration::ReactivationRuntime, topology::ChannelDeviceInput},
+};
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use ng_gateway_sdk::southward::model::{
+    ActionModel as RuntimeActionModel, Parameter, PointModel as RuntimePointModel,
+};
 use sea_orm::{
     sqlx::{self, sqlite::SqliteResultLimitError},
     ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, FromQueryResult, RuntimeErr, Statement,
 };
+use serde_json::Value;
 use sqlx::Error as SqlxError;
 
 const PAGE_ROWS: i64 = 64;
@@ -130,6 +142,15 @@ async fn visit_members(
 impl ChannelTopology {
     pub(super) async fn load(db: &impl ConnectionTrait, id: i32) -> NGResult<Self> {
         let channel = Self::channel(db, id).await?;
+        Self::collect(db, channel, |_| Ok(())).await
+    }
+
+    async fn collect(
+        db: &impl ConnectionTrait,
+        channel: ChannelModel,
+        mut admit: impl FnMut(&Member) -> NGResult<()>,
+    ) -> NGResult<Self> {
+        let id = channel.id;
         let mut snapshot = Self {
             channel,
             devices: Vec::new(),
@@ -137,6 +158,7 @@ impl ChannelTopology {
         let mut point_parent = 0;
         let mut action_parent = 0;
         visit_members(db, id, |row| {
+            admit(&row)?;
             match row {
                 Member::Device(row) => snapshot.devices.push((row, Vec::new(), Vec::new())),
                 Member::Point(row) => {
@@ -178,6 +200,48 @@ impl ChannelTopology {
         })
         .await?;
         Ok(snapshot)
+    }
+
+    /// Retain each decoded row against the original budget before staging it for native conversion.
+    pub(crate) async fn stage_restoration(
+        db: &impl ConnectionTrait,
+        id: i32,
+        original: &ByteBudget,
+        maximum_work: usize,
+        runtime: &mut dyn ReactivationRuntime,
+    ) -> NGResult<PreparedRestoration> {
+        runtime.check_stopping()?;
+        let channel = Self::channel(db, id).await?;
+        let mut meter = RestorationMeter {
+            storage: ByteLease::new(original.clone()),
+            proof: Transcript::new(maximum_work.saturating_mul(1024)),
+            footprint: WriteAdmission {
+                class: WriteClass::Control,
+                bytes: 0,
+                work: 1,
+                deadline: None,
+            },
+            maximum_work,
+        };
+        meter.proof.row(0, &channel)?;
+        meter.charge(
+            size_of::<ChannelModel>(),
+            &[&channel.name],
+            [&channel.connection_policy, &channel.driver_config],
+        )?;
+        let stage = &mut meter;
+        let topology = Self::collect(db, channel, move |member| {
+            runtime.check_stopping()?;
+            stage.member(member)
+        })
+        .await?;
+        let (fingerprint, bytes, rows) = meter.proof.finish();
+        Ok(PreparedRestoration {
+            topology,
+            storage: meter.storage,
+            fingerprint,
+            work: rows.max(meter.footprint.work).max(bytes.div_ceil(1024)),
+        })
     }
 
     pub(crate) async fn channel(db: &impl ConnectionTrait, id: i32) -> NGResult<ChannelModel> {
@@ -222,5 +286,99 @@ impl ChannelTopology {
             }
         }
         Ok(proof.finish())
+    }
+}
+
+/// Staged topology and exact SQLite proof retained through conversion.
+pub(crate) struct PreparedRestoration {
+    pub(crate) topology: ChannelTopology,
+    pub(crate) fingerprint: [u8; 32],
+    pub(crate) work: usize,
+    pub(crate) storage: ByteLease,
+}
+
+/// Charges the immutable row graph, owned array headroom and its conversion overlap.
+struct RestorationMeter {
+    storage: ByteLease,
+    proof: Transcript,
+    footprint: WriteAdmission,
+    maximum_work: usize,
+}
+
+impl RestorationMeter {
+    fn charge<'a>(
+        &mut self,
+        arrays: usize,
+        strings: &[&String],
+        json: impl IntoIterator<Item = &'a Value>,
+    ) -> NGResult<()> {
+        let previous = self.footprint.bytes;
+        self.footprint.work = self
+            .footprint
+            .work
+            .checked_add(1)
+            .filter(|work| *work <= self.maximum_work)
+            .ok_or(WriterError::TooLarge)?;
+        self.footprint.charge_bytes(arrays)?;
+        for text in strings {
+            self.footprint.charge_bytes(text.capacity())?;
+        }
+        for value in json {
+            self.footprint.charge_json(value, self.maximum_work)?;
+        }
+        if !self.storage.grow(self.footprint.bytes - previous) {
+            return Err(WriterError::Capacity.into());
+        }
+        Ok(())
+    }
+
+    fn member(&mut self, member: &Member) -> NGResult<()> {
+        // The catalogue Vec starts with up to four slots per leaf. The converted SDK
+        // arrays are separately allocated while the original arrays are still live.
+        match member {
+            Member::Device(row) => {
+                self.proof.row(1, row)?;
+                self.charge(
+                    5 * size_of::<ChannelDeviceInput>(),
+                    &[&row.device_name, &row.device_type],
+                    &row.driver_config,
+                )
+            }
+            Member::Point(row) => {
+                self.proof.row(2, row)?;
+                let arrays = 4 * size_of::<PointModel>()
+                    + size_of::<RuntimePointModel>()
+                    + row.unit.as_ref().map_or(0, String::capacity);
+                self.charge(arrays, &[&row.name, &row.key], [&row.driver_config])
+            }
+            Member::Action(row) => {
+                self.proof.row(3, row)?;
+                let parameters = &row.inputs.0;
+                let bytes = parameters
+                    .capacity()
+                    .checked_mul(size_of::<StoredParameter>())
+                    .and_then(|old| {
+                        parameters
+                            .len()
+                            .checked_mul(size_of::<Parameter>())
+                            .and_then(|converted| old.checked_add(converted))
+                    })
+                    .and_then(|bytes| {
+                        bytes.checked_add(
+                            4 * size_of::<ActionModel>() + size_of::<RuntimeActionModel>(),
+                        )
+                    })
+                    .ok_or(WriterError::TooLarge)?;
+                self.charge(bytes, &[&row.name, &row.command], [])?;
+                for parameter in parameters {
+                    self.charge(
+                        0,
+                        &[&parameter.name, &parameter.key],
+                        &parameter.default_value,
+                    )?;
+                }
+                Ok(())
+            }
+        }
     }
 }

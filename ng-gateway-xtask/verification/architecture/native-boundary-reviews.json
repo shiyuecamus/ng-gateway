@@ -500,20 +500,20 @@
     {
       "package": "ng-gateway-core",
       "file": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-      "source_sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb",
+      "source_sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd",
       "item": {
-        "start": 57918,
-        "end": 75416
+        "start": 57945,
+        "end": 75443
       },
       "item_sha256": "4263fe9372df94689f5c03e53e8321f14784d431c8484f29d0b78c6ce0ac6f1f",
       "sites": [
         {
-          "start": 64040,
-          "end": 64046
+          "start": 64067,
+          "end": 64073
         },
         {
-          "start": 64223,
-          "end": 64229
+          "start": 64250,
+          "end": 64256
         }
       ],
       "protocol": "ABI v2 native_source_retains_complete_captured_declarations_and_reverifies_originals",
@@ -1100,7 +1100,7 @@
     {
       "package": "ng-gateway-core",
       "file": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-      "source_sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759",
+      "source_sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d",
       "item": {
         "start": 23000,
         "end": 27565
@@ -1204,7 +1204,7 @@
     {
       "package": "ng-gateway-core",
       "file": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-      "source_sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759",
+      "source_sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d",
       "item": {
         "start": 27567,
         "end": 29694
@@ -1296,7 +1296,7 @@
     {
       "package": "ng-gateway-core",
       "file": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-      "source_sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759",
+      "source_sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d",
       "item": {
         "start": 29862,
         "end": 32146
@@ -2539,7 +2539,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -3143,7 +3143,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -3263,7 +3263,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -3407,7 +3407,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -3535,7 +3535,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -3651,7 +3651,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -5613,7 +5613,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -5743,7 +5743,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-native/src/budget/mod.rs",
@@ -5867,7 +5867,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-native/src/budget/mod.rs",
@@ -5987,7 +5987,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -6117,7 +6117,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/budget/mod.rs",
@@ -6217,7 +6217,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/budget/mod.rs",
@@ -7735,7 +7735,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -7871,7 +7871,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -8011,7 +8011,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -8167,7 +8167,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -8307,7 +8307,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-native/src/budget/mod.rs",
@@ -8431,7 +8431,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -9183,7 +9183,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -11399,7 +11399,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -11519,7 +11519,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -11635,7 +11635,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -11763,7 +11763,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -11883,7 +11883,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -12003,7 +12003,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -13203,7 +13203,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -13325,7 +13325,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -13443,7 +13443,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -13561,7 +13561,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -13667,7 +13667,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -13789,7 +13789,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -13915,7 +13915,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -14041,7 +14041,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -14171,7 +14171,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -14301,7 +14301,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -14427,7 +14427,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -16283,7 +16283,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-sdk/abi/ng_gateway_plugin_v2.h",
@@ -16623,7 +16623,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/extension.rs",
@@ -17843,7 +17843,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/operation.rs",
@@ -17911,7 +17911,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/operation.rs",
@@ -17985,7 +17985,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -18063,7 +18063,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -18149,7 +18149,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -18157,7 +18157,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/operation.rs",
@@ -18247,7 +18247,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/goose_service.rs",
-          "sha256": "195730bc084c711114170c5c13c59c4d8e1e9af609075219cea1547b095c0ddb"
+          "sha256": "1541841cec29dbbe4c319f950da1aa8335840f00417dd69471c94b72ee78edcd"
         },
         {
           "path": "ng-gateway-core/tests/unit/engineering/native_original.rs",
@@ -18255,7 +18255,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/operation.rs",
@@ -18345,7 +18345,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/operation.rs",
@@ -18485,7 +18485,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/extension.rs",
@@ -18561,7 +18561,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/extension.rs",
@@ -18633,7 +18633,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/extension.rs",
@@ -18709,7 +18709,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/endpoint.rs",
@@ -18791,7 +18791,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/endpoint.rs",
@@ -18873,7 +18873,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/endpoint.rs",
@@ -18963,7 +18963,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -19045,7 +19045,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -19429,7 +19429,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/control_progress.rs",
@@ -19539,7 +19539,7 @@
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/extension/mod.rs",
-          "sha256": "48654e9deb2c4b9a364e1805b80078f05da0bd301f1a0b701944ef2838b8b759"
+          "sha256": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d"
         },
         {
           "path": "ng-gateway-native/src/operation.rs",
@@ -19623,7 +19623,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -19703,7 +19703,7 @@
         },
         {
           "path": "ng-gateway-repository/src/writer/mod.rs",
-          "sha256": "b9c466c8e49f7c01a2da629bcc84986b0be73c30b90569b2283601855eb5f05e"
+          "sha256": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b"
         },
         {
           "path": "ng-gateway-repository/src/writer/queue.rs",
@@ -19767,7 +19767,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -19857,7 +19857,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -21442,16 +21442,16 @@
     {
       "package": "ng-gateway-core",
       "file": "ng-gateway-core/tests/unit/control/mod.rs",
-      "source_sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1",
+      "source_sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323",
       "item": {
-        "start": 2047,
-        "end": 5208
+        "start": 2120,
+        "end": 5281
       },
       "item_sha256": "3d36d2878589eff6736a30c339c7ba9d61c43b963bc2ac8f8ccd757c8b26e253",
       "sites": [
         {
-          "start": 2769,
-          "end": 2775
+          "start": 2842,
+          "end": 2848
         }
       ],
       "protocol": "ABI v2 app-queue / native_receipt_requires_a_committed_control_operation",
@@ -21471,7 +21471,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-native/src/ingress.rs",
@@ -21551,7 +21551,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-native/src/ingress.rs",
@@ -21631,7 +21631,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-native/src/ingress.rs",
@@ -22531,11 +22531,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -22639,11 +22639,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -22741,7 +22741,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -22833,7 +22833,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -23555,11 +23555,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -23651,11 +23651,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -23747,11 +23747,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -23837,7 +23837,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -23917,7 +23917,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -24001,11 +24001,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -24097,7 +24097,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -24177,11 +24177,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -24267,11 +24267,11 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/control/mod.rs",
-          "sha256": "a24cc743f4706781b6b0be60c0159086e495669edfc0dd829edfda6815413fc1"
+          "sha256": "ffe207ddd43b02a0331a1d19403498af0f195eab4d6f793ca564bd82996b1323"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -24363,7 +24363,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -24447,7 +24447,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/bus.rs",
@@ -38611,7 +38611,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-core/src/northward/actor/mod.rs",
-          "sha256": "1d3f443dfb23db8e5cdfa30b87d8cb7ae1ba67fee88e69f77d187f92ecaabb67"
+          "sha256": "4dd7464d0aac81629859f09ef4a5b6134007d038b041d302949737d213589ea3"
         },
         {
           "path": "ng-gateway-core/src/northward/native.rs",
@@ -38765,7 +38765,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-core/src/northward/actor/mod.rs",
-          "sha256": "1d3f443dfb23db8e5cdfa30b87d8cb7ae1ba67fee88e69f77d187f92ecaabb67"
+          "sha256": "4dd7464d0aac81629859f09ef4a5b6134007d038b041d302949737d213589ea3"
         },
         {
           "path": "ng-gateway-core/src/northward/native.rs",
@@ -38931,7 +38931,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-core/src/northward/actor/mod.rs",
-          "sha256": "1d3f443dfb23db8e5cdfa30b87d8cb7ae1ba67fee88e69f77d187f92ecaabb67"
+          "sha256": "4dd7464d0aac81629859f09ef4a5b6134007d038b041d302949737d213589ea3"
         },
         {
           "path": "ng-gateway-core/src/northward/native.rs",
@@ -39335,7 +39335,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_capability.rs",
@@ -44889,7 +44889,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45009,7 +45009,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45135,7 +45135,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45241,7 +45241,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45347,7 +45347,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45443,7 +45443,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45575,7 +45575,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45677,7 +45677,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45791,7 +45791,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45867,7 +45867,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -45953,7 +45953,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/tests/authentication_streams.rs",
-          "sha256": "2a3e2b344b542ca628452e13fc31fe5ecb10f82b9c6f9028e0a82084f65aed51"
+          "sha256": "8228fa89f5c37bc1b3cf679c70dd782414d5ab35aede60c7d33515844a46125b"
         },
         {
           "path": "ng-gateway-core/Cargo.toml",
@@ -46043,7 +46043,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -46135,7 +46135,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -46231,7 +46231,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -46323,7 +46323,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -46415,7 +46415,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -46507,7 +46507,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -46603,7 +46603,7 @@
         },
         {
           "path": "ng-gateway-core/src/gateway/mod.rs",
-          "sha256": "57a6809a9186b0f9ffc16a54851959880293f201722ffda5dd8c26a9d781dba3"
+          "sha256": "3f26e7da483145bbdf8e564bf858a24229839df6e6e317d0b779bc7363f6fe02"
         },
         {
           "path": "ng-gateway-core/src/lib.rs",
@@ -49185,7 +49185,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-native/src/runtime_changes.rs",
@@ -49561,7 +49561,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -49639,7 +49639,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -49717,7 +49717,7 @@
         },
         {
           "path": "ng-gateway-core/src/northward/topology.rs",
-          "sha256": "f8a523aa88b0aa1f108ff6ec396ebd22153b6f832e6e3072267f78415986cd97"
+          "sha256": "c216d1c2ac73adec98abd792b2a8acd0a8df21421b13a23154e9df9d03e0e242"
         },
         {
           "path": "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs",
@@ -50727,7 +50727,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-core/src/performance_observer.rs",
@@ -50807,7 +50807,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-core/src/performance_observer.rs",
@@ -50887,7 +50887,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-core/src/performance_observer.rs",
@@ -50953,7 +50953,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-core/src/performance_observer.rs",
@@ -51019,7 +51019,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-core/src/performance_observer.rs",
@@ -51095,7 +51095,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-northward/kafka/src/handle/mapping_observer.rs",
@@ -51151,7 +51151,7 @@
       "abi_inputs": [
         {
           "path": "ng-gateway-bin/src/main.rs",
-          "sha256": "d667e305144c689c4b56f0b04329e04a6f6134a350c2465de8bade93187888f1"
+          "sha256": "f242d4d8366e633cde8143c3622399e703eb54d25ffcadd6fee53ad8f116dbd2"
         },
         {
           "path": "ng-gateway-northward/kafka/src/handle/mapping_observer.rs",

@@ -27,6 +27,7 @@ use ng_gateway_domain::{
         },
     },
     error::{NGError, NGResult},
+    lifecycle::StartupContext,
     ports::{
         channel_activation::{ActivationUpdate, ChannelActivationStore},
         channel_restoration::{ChannelRestoration, PendingRevision, ReactivationRuntime},
@@ -96,7 +97,7 @@ enum Operation {
         channel_id: i32,
         expected_desired: u64,
     },
-    Restore,
+    Restore(#[serde(skip)] StartupContext),
 }
 
 enum OperationReply {
@@ -485,8 +486,9 @@ impl ConfigurationCoordinator {
     }
 
     /// Return after old process statuses are durably Pending; owned recovery continues.
-    pub(crate) async fn restore(self: &Arc<Self>) -> NGResult<()> {
-        self.submit(Operation::Restore).await.map(|_| ())
+    pub(crate) async fn restore(self: &Arc<Self>, startup: StartupContext) -> NGResult<()> {
+        startup.check()?;
+        self.submit(Operation::Restore(startup)).await.map(|_| ())
     }
 
     fn reserve(&self, operation: &Operation) -> NGResult<AdmissionPermit> {
@@ -629,8 +631,8 @@ impl ConfigurationCoordinator {
         reply: Sender<NGResult<OperationReply>>,
         permit: AdmissionPermit,
     ) {
-        if matches!(operation, Operation::Restore) {
-            self.restore_owned(reply).await;
+        if let Operation::Restore(startup) = operation {
+            self.restore_owned(startup, reply).await;
             drop(permit);
         } else {
             let result = self.execute(operation, permit, None).await;
@@ -725,7 +727,7 @@ impl ConfigurationCoordinator {
                     Err(error)
                 }
             },
-            Operation::Restore => Err(NGError::InvalidStateError(
+            Operation::Restore(_) => Err(NGError::InvalidStateError(
                 "startup recovery requires its original acknowledgement owner".into(),
             )),
         };
@@ -1190,10 +1192,14 @@ impl ConfigurationCoordinator {
         self.bus.notify_lifecycle();
     }
 
-    async fn restore_owned(self: &Arc<Self>, reply: Sender<NGResult<OperationReply>>) {
+    async fn restore_owned(
+        self: &Arc<Self>,
+        startup: StartupContext,
+        reply: Sender<NGResult<OperationReply>>,
+    ) {
         let initialization = async {
             let _commit = self.commit.lock().await;
-            self.restoration.prepare_startup().await
+            self.restoration.prepare_startup(&startup).await
         }
         .await;
         let revisions = match initialization {

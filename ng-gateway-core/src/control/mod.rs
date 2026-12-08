@@ -348,12 +348,11 @@ impl ControlCoordinator {
     }
 
     pub(crate) fn quota_snapshot(&self) -> ControlAdmissionQuotaSnapshot {
-        self.admission
-            .snapshot(
-                !self.admission_closed.load(Ordering::Acquire)
-                    && self.live_registry_ready().is_ok()
-                    && !self.cancel.is_cancelled(),
-            )
+        self.admission.snapshot(
+            !self.admission_closed.load(Ordering::Acquire)
+                && self.live_registry_ready().is_ok()
+                && !self.cancel.is_cancelled(),
+        )
     }
 
     /// Refuse an expansion whose simultaneous old and new backing cannot be admitted.

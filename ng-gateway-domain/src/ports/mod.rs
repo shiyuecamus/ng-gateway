@@ -3,6 +3,9 @@
 /// Complete Action reads from the installed repository.
 pub mod action;
 
+/// Alarm transaction intent and original-event recovery.
+pub mod alarm_commit;
+
 /// Durable application deletion.
 pub mod app;
 

@@ -26,6 +26,7 @@ OPCUA_CASES = {
 }
 OPCUA_OPTIONAL_LIMIT = "OPC UA Binary structures support at most 32 optional fields"
 REQUIRED = {
+    "alarm-commit-original-identity",
     "lifecycle-directional-roots",
     "channel-update-directional-roots", "device-update-directional-roots", "point-update-directional-roots",
     "channel-update-explicit-period-sqlite", "topology-update-nullable-sqlite",

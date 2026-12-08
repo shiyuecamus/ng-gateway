@@ -1,8 +1,9 @@
 //! Durable configuration revisions staged for channel recovery.
 
 use super::topology::{ChannelInput, ChannelTopologyInput};
-use crate::error::NGResult;
+use crate::{error::NGResult, lifecycle::StartupContext};
 use async_trait::async_trait;
+use ng_gateway_runtime::allocation::Buffer;
 use tokio_util::sync::CancellationToken;
 
 /// A persisted desired revision whose applied history is retained.
@@ -17,7 +18,7 @@ pub struct PendingRevision {
 #[async_trait]
 pub trait ChannelRestoration: Send + Sync {
     /// Commit pending activation before returning the ordered restart work.
-    async fn prepare_startup(&self) -> NGResult<Vec<PendingRevision>>;
+    async fn prepare_startup(&self, context: &StartupContext) -> NGResult<Buffer<PendingRevision>>;
 
     /// Read the channel needed for material preparation before entering the recovery writer.
     async fn material_input(&self, channel_id: i32) -> NGResult<ChannelInput>;

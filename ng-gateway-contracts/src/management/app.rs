@@ -103,7 +103,7 @@ pub struct AppQueuePolicyView {
     pub reply_max_in_flight: u32,
 }
 
-/// Complete persisted application and its observed connection in one page row.
+/// Complete persisted application and its observed connection in list, page and detail responses.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct AppPageRecord {

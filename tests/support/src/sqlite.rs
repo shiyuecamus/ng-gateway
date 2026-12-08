@@ -6,13 +6,14 @@ use ng_gateway_domain::{
         storage::{StorageError, WriterError},
         NGResult,
     },
-    lifecycle::{host_build::HostBuildFingerprint, installation::DatabaseOpen},
+    lifecycle::{host_build::HostBuildFingerprint, installation::DatabaseOpen, StartupContext},
     settings::{RuntimeSettings, Sqlite},
 };
 use ng_gateway_repository::{control_operation::ControlError, installation::SqliteRepository};
 use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::Shared,
+    cancellation::{Cancellation, CancellationError},
 };
 use ng_gateway_storage::SqliteStorage;
 use sea_orm::{
@@ -26,9 +27,17 @@ use sqlx::{
 use std::{
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
+
+/// Give an isolated configuration recovery test a real, cancellable startup window.
+pub fn startup_context(original: &ByteBudget) -> Result<StartupContext, CancellationError> {
+    Ok(StartupContext {
+        deadline: Instant::now() + Duration::from_secs(10),
+        cancellation: Cancellation::scope(None, original.clone())?,
+    })
+}
 
 /// Recover the concrete SQLite failure from the installed port's error.
 pub fn database_cause(error: &StorageError) -> Option<&DbErr> {

@@ -15,9 +15,8 @@ use super::{
     observer::ConnectionStateCell,
 };
 use crate::{
-    capability::InstalledDefinitions,
-    native_operation::ComponentBackend,
-    southward::snapshot_cache::{SnapshotDispatch, SnapshotScope},
+    capability::InstalledDefinitions, native_operation::ComponentBackend,
+    southward::snapshot_cache::SnapshotDispatch,
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_common::metrics::{
@@ -475,12 +474,13 @@ impl AppActor {
         Ok(accepted)
     }
 
-    pub(crate) fn retain_snapshot_devices(&self, devices: &HashSet<i32>) -> NGResult<()> {
+    /// Remove the revoked application's pending snapshots, retaining issued work.
+    pub(crate) fn clear_snapshots(&self) -> NGResult<()> {
         self.buffer_queue
             .ledger
             .lock()
             .map_err(|_| poisoned())?
-            .retain_devices(devices);
+            .clear_snapshots();
         self.buffer_queue.notify.notify_one();
         Ok(())
     }
@@ -510,20 +510,6 @@ impl AppActor {
             self.buffer_queue.notify.notify_one();
         }
         Ok(applied)
-    }
-
-    pub(crate) fn retain_snapshot_points(
-        &self,
-        device_id: i32,
-        points: &HashSet<(SnapshotScope, i32)>,
-    ) -> NGResult<()> {
-        self.buffer_queue
-            .ledger
-            .lock()
-            .map_err(|_| poisoned())?
-            .retain_points(device_id, points);
-        self.buffer_queue.notify.notify_one();
-        Ok(())
     }
 
     fn ensure_running(&self) -> NGResult<()> {

@@ -18,7 +18,7 @@ use tokio::{
 mod reply_capacity_tests;
 #[path = "reply_receiving.rs"]
 mod reply_receiving_tests;
-use crate::southward::snapshot_cache::SnapshotRevision;
+use crate::southward::snapshot_cache::{SnapshotRevision, SnapshotScope};
 use async_trait::async_trait;
 use ng_gateway_error::control::WritePointErrorKind;
 use ng_gateway_models::{sample::PointSample, value::NGValue};

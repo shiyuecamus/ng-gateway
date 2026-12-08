@@ -103,14 +103,17 @@ impl SqliteWriter {
             .as_ref()
             .map_or(0, |owner| owner.dispatch.application_byte_limit())
     }
-    /// Retain the actual owned command input through execution, independent of the HTTP waiter.
-    pub(crate) fn retain_input(&self, bytes: usize) -> Result<ByteLease, WriterError> {
+    /// Borrow the original domain while staging data for the installed writer.
+    pub(crate) fn budget(&self) -> Result<&ByteBudget, WriterError> {
         self.active
             .as_ref()
-            .ok_or(WriterError::Unavailable)?
-            .original
-            .reserve(bytes)
-            .ok_or(WriterError::Capacity)
+            .map(|owner| &owner.original)
+            .ok_or(WriterError::Unavailable)
+    }
+
+    /// Retain the actual owned command input through execution, independent of the HTTP waiter.
+    pub(crate) fn retain_input(&self, bytes: usize) -> Result<ByteLease, WriterError> {
+        self.budget()?.reserve(bytes).ok_or(WriterError::Capacity)
     }
 
     pub(crate) fn application_work_limit(&self) -> usize {

@@ -16,13 +16,16 @@ use crate::{
     ManagementServices,
 };
 use actix_web::{http::Method, web};
-use ng_gateway_contracts::management::point::{
-    PointCreateRequest, PointCreateView, PointDetailRequest, PointDetailView, PointListView,
-    PointPageRequest, PointPageView, PointUpdateRequest, PointUpdateView,
+use ng_gateway_contracts::management::{
+    point::{
+        PointCreateRequest, PointCreateView, PointDetailRequest, PointDetailView, PointListView,
+        PointPageRequest, PointPageView, PointUpdateRequest, PointUpdateView,
+    },
+    topology::{BatchDeleteRequest, ClearByDeviceRequest},
 };
 use ng_gateway_domain::{
     domain::{
-        common::{BatchDeletePayload, ClearByDevicePayload, PathId},
+        common::PathId,
         control_request::{ControlRequest, ControlTargetExpectation, ControlValue},
         point::{NewPoint, PointPageQuery, UpdatePoint, WritePointPayload},
     },
@@ -439,7 +442,7 @@ pub async fn delete(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
-    payload: ValidatedJson<BatchDeletePayload>,
+    payload: ValidatedJson<BatchDeleteRequest>,
     state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
@@ -464,7 +467,7 @@ pub async fn batch_delete(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
-    payload: ValidatedJson<ClearByDevicePayload>,
+    payload: ValidatedJson<ClearByDeviceRequest>,
     state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     let input = payload.into_inner();

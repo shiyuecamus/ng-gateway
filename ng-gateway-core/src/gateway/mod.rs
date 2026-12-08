@@ -953,7 +953,7 @@ impl NGGateway {
         context.check()?;
         self.start_northward_event_processor().await?;
         context.check()?;
-        self.configuration.restore().await?;
+        self.configuration.restore(context.clone()).await?;
         let mut state = self.state.write().await;
         context.check()?;
         *state = GatewayState::Running;

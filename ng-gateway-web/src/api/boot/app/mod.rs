@@ -13,12 +13,12 @@ use crate::{
 };
 use actix_web::{http::Method, web};
 use ng_gateway_contracts::management::app::{
-    AppDeleteRequest, AppDeleteView, AppPageRequest, AppPageView,
+    AppDeleteRequest, AppDeleteView, AppPageRecord, AppPageRequest, AppPageView,
 };
 use ng_gateway_domain::{
     authentication::Permission,
     domain::{
-        app::{AppInfo, AppPageQuery, ChangeAppStatus, NewApp, UpdateApp},
+        app::{AppPageQuery, ChangeAppStatus, NewApp, UpdateApp},
         common::PathId,
         system_settings::{AppLogLevelView, AppLogOverrideView, SetAppLogLevelRequest},
     },
@@ -234,7 +234,7 @@ pub(crate) async fn init_rbac_rules(
 pub async fn list(
     state: Data<ManagementServices>,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<Vec<AppInfo>>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<Vec<AppPageRecord>>>>> {
     let input = arrival.fixed(())?;
     let selected = state.app_reads.read(AppRead::List, input).await;
     let manager = &state.northward;
@@ -274,7 +274,7 @@ pub async fn get_by_id(
     req: ValidatedPath<PathId>,
     state: Data<ManagementServices>,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<AppInfo>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<AppPageRecord>>>> {
     let input = arrival.fixed(())?;
     let selected = state.app_reads.read(AppRead::Detail(req.id), input).await;
     let manager = &state.northward;

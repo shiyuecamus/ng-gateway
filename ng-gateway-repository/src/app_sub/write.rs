@@ -193,15 +193,24 @@ impl Change {
                     .as_deref()
                     .map(encode_selection)
                     .transpose()?;
+                // The installed writer uses BEGIN IMMEDIATE. The predicate and insert
+                // share one SQLite statement and preserve the existing catalogue format.
                 let result = tx.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
-                    "INSERT INTO app_sub(app_id,all_devices,device_ids,priority) VALUES(?,?,?,?)",
-                    [input.app_id.into(), input.all_devices.into(), ids.into(), input.priority.into()]))
+                    "INSERT INTO app_sub(app_id,all_devices,device_ids,priority) SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM app_sub WHERE app_id=?)",
+                    [input.app_id.into(), input.all_devices.into(), ids.into(), input.priority.into(), input.app_id.into()]))
                     .await.map_err(StorageError::database)?;
+                if result.rows_affected() == 0 {
+                    return Err(NGError::ConfigurationConflict(format!(
+                        "northward app {} already has a saved subscription",
+                        input.app_id
+                    )));
+                }
                 one(result.rows_affected())?;
                 Ok(input.app_id)
             }
             SubscriptionChange::Update { patch, expected } => {
                 let (current, _credit) = selection(tx, patch.id, receiving).await?;
+                AppSubRepository::require_unique(tx, current.app_id, patch.id).await?;
                 if current != expected.row
                     || AppSubRepository::app_state(tx, current.app_id).await? != expected.app
                 {

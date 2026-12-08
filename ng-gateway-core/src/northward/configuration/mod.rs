@@ -176,11 +176,9 @@ impl AppConfigurationOwner {
         settings: &Settings,
         context: &StartupContext,
     ) -> NGResult<()> {
-        let topology = self.configuration.startup_topology().await?;
         context.check()?;
         self.manager
             .initialize_topology(
-                topology,
                 &self.events,
                 self.configuration.as_ref(),
                 alarms,
@@ -1122,10 +1120,8 @@ mod tests {
         assert_eq!(owner.quota_snapshot().pending.used.0, 0);
         assert!(!owner.quota_snapshot().accepting);
         let app = apps
-            .startup_topology()
+            .next_startup_app(None)
             .await?
-            .into_iter()
-            .next()
             .ok_or("app missing after owned activation")?
             .activation?;
         let active = states
@@ -1274,19 +1270,11 @@ mod tests {
         assert!(!saved.all_devices);
         assert_eq!(saved.priority, 13);
         assert_eq!(saved.device_ids.as_deref(), Some(&[9, 3, 9][..]));
-        let topology = apps.startup_topology().await?;
-        let row = topology
-            .iter()
-            .find(|row| {
-                row.activation
-                    .as_ref()
-                    .is_ok_and(|candidate| candidate.id == app.id)
-            })
+        let row = apps
+            .next_startup_app(Some(app.id - 1))
+            .await?
             .ok_or("application absent from persisted topology")?;
-        let subscription = row
-            .subscription
-            .as_ref()
-            .ok_or("topology omitted subscription")?;
+        let subscription = row.subscription?.ok_or("topology omitted subscription")?;
         assert_eq!(subscription.id, saved.id);
         assert_eq!(subscription.device_ids.as_deref(), Some(&[9, 3, 9][..]));
         assert_eq!(subscription.priority, 13);
@@ -1466,10 +1454,8 @@ mod tests {
         let outcome = time::timeout(Duration::from_secs(1), live_owner.create(input, None)).await?;
         assert!(outcome.into_parts().value.is_err());
         let timed_out = apps
-            .startup_topology()
+            .next_startup_app(None)
             .await?
-            .into_iter()
-            .next()
             .ok_or("missing timed-out desired app")?
             .activation?;
         let stored = states

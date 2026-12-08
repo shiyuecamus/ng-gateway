@@ -184,6 +184,12 @@ struct InitWaiter<'a> {
     process: &'a AppProcess,
     armed: bool,
 }
+
+/// Process retirement observed before the registry has joined every component.
+struct Retirement {
+    signal_failure: Option<NGError>,
+    drain: NGResult<()>,
+}
 impl Drop for InitWaiter<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -394,8 +400,9 @@ impl AppProcess {
             let future = AdmittedFuture::new(process.execution.allocation_budget(), move || {
                 async move {
                     let serving = async {
-                        supervisor.supervise(signals, host_build).await;
+                        let retirement = supervisor.supervise(signals, host_build).await;
                         supervisor.tasks.registry.close();
+                        retirement
                     };
                     let driving = async {
                         if let Err(error) = supervisor.tasks.registry.drive().await {
@@ -403,7 +410,10 @@ impl AppProcess {
                             supervisor.request_stop();
                         }
                     };
-                    tokio::join!(serving, driving);
+                    let (retirement, ()) = tokio::join!(serving, driving);
+                    if let Some(retirement) = retirement {
+                        supervisor.complete_retirement(retirement);
+                    }
                 }
                 .in_current_span()
             })
@@ -592,7 +602,11 @@ impl AppProcess {
         }
     }
 
-    async fn supervise(&self, mut signals: Signals, host_build: HostBuildFingerprint) {
+    async fn supervise(
+        &self,
+        mut signals: Signals,
+        host_build: HostBuildFingerprint,
+    ) -> Option<Retirement> {
         let mut context = self.context.write().await;
         // Keep waiting state inside the already admitted supervisor task allocation.
         let signal = signals.wait(&self.start.cancellation);
@@ -617,7 +631,7 @@ impl AppProcess {
             let _ = self.result.set(Err(error));
             self.admission.phase.store(FAILED, Ordering::Release);
             self.changed.notify_waiters();
-            return;
+            return None;
         }
         drop(context);
         if let Err(primary) = self.publish_ready() {
@@ -634,7 +648,7 @@ impl AppProcess {
             let _ = self.result.set(Err(error));
             self.admission.phase.store(FAILED, Ordering::Release);
             self.changed.notify_waiters();
-            return;
+            return None;
         }
         if let Err(error) = banner::announce_ready() {
             tracing::warn!(%error, "Application ready announcement failed");
@@ -663,6 +677,18 @@ impl AppProcess {
         };
         let deadline = self.request_stop();
         let context = self.context.read().await;
+        Some(Retirement {
+            signal_failure,
+            drain: context.drain(deadline).await,
+        })
+    }
+
+    /// Bind the process result to the final registry state, including faults during drain.
+    fn complete_retirement(&self, retirement: Retirement) {
+        let Retirement {
+            signal_failure,
+            drain,
+        } = retirement;
         let signal_failure = signal_failure
             .or_else(|| {
                 self.tasks
@@ -681,7 +707,6 @@ impl AppProcess {
                 .and_then(|result| result.as_ref().err())
                 .map(|error| NGError::StdError(Box::new(Arc::clone(error))))
         });
-        let drain = context.drain(deadline).await;
         let result = match (signal_failure, drain) {
             (None, result) => result,
             (Some(primary), cleanup) => Err(self

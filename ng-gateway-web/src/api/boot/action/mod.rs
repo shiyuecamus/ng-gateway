@@ -17,15 +17,18 @@ use crate::{
     ManagementServices,
 };
 use actix_web::{http::Method, web};
-use ng_gateway_contracts::management::action::{
-    ActionCreateRequest, ActionCreateView, ActionDetailRequest, ActionDetailView,
-    ActionListRequest, ActionListView, ActionPageRequest, ActionPageView, ActionParameter,
-    ActionUpdateRequest, ActionUpdateView,
+use ng_gateway_contracts::management::{
+    action::{
+        ActionCreateRequest, ActionCreateView, ActionDetailRequest, ActionDetailView,
+        ActionListRequest, ActionListView, ActionPageRequest, ActionPageView, ActionParameter,
+        ActionUpdateRequest, ActionUpdateView,
+    },
+    topology::{BatchDeleteRequest, ClearByDeviceRequest},
 };
 use ng_gateway_domain::{
     domain::{
         action::{ActionPageQuery, NewAction, Parameter, Parameters, UpdateAction},
-        common::{BatchDeletePayload, ClearByDevicePayload, PathId},
+        common::PathId,
         control_request::{ControlRequest, ControlTargetExpectation},
     },
     enums::common::{EntityType, Operation},
@@ -566,7 +569,7 @@ async fn debug(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn batch_delete(
-    payload: ValidatedJson<BatchDeletePayload>,
+    payload: ValidatedJson<BatchDeleteRequest>,
     state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {
     state
@@ -591,7 +594,7 @@ pub async fn batch_delete(
 /// # Returns
 /// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
 pub async fn clear(
-    payload: ValidatedJson<ClearByDevicePayload>,
+    payload: ValidatedJson<ClearByDeviceRequest>,
     state: Data<ManagementServices>,
     reads: Data<ActionReads>,
 ) -> RequestInput<WebResult<WebResponse<bool>>> {

@@ -21,7 +21,7 @@ use ng_gateway_domain::{
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use serde_json::Value;
-use std::{io::ErrorKind as StdErrorKind, ops::ControlFlow, slice};
+use std::{io::ErrorKind as StdErrorKind, ops::ControlFlow};
 
 /// Preserve original storage categories while separating receiving and paging failures.
 pub(super) fn failure(error: AppReadError) -> WebError {
@@ -140,7 +140,6 @@ fn records(
                             .map(|value| text(&mut scope, value))
                             .transpose()?,
                         configuration_updated_at: tail.configuration_updated_at,
-                        connection_state: None,
                     };
                     scope.push(&mut records, value).map_err(capacity)
                 })();
@@ -216,38 +215,29 @@ pub(in crate::api::boot) fn receive_metadata(
             .ok_or_else(|| WebError::InternalError("app detail snapshot lost its row".into()))
     })
 }
-/// Keep original runtime values and Arc aliases; absent runtime remains None.
-fn enrich(apps: &mut [AppInfo], manager: &dyn NorthwardManager) {
-    for app in apps {
-        app.connection_state = manager
-            .get_app_connection_state(app.id)
-            .map(|state| state.as_ref().clone());
-    }
-}
 /// Publish list data after every persisted row succeeds, without adding an ORDER BY.
 pub(super) fn receive_list(
     received: Received,
     manager: &dyn NorthwardManager,
-) -> RequestInput<WebResult<WebResponse<Vec<AppInfo>>>> {
-    received.records.map(|result| {
-        let mut rows = result?;
-        enrich(&mut rows, manager);
-        Ok(WebResponse::ok(rows))
-    })
+) -> RequestInput<WebResult<WebResponse<Vec<AppPageRecord>>>> {
+    let rows = match received.records.transpose() {
+        Ok(rows) => rows,
+        Err(error) => return error.map(Err),
+    };
+    let InputParts { value, retention } = rows.into_parts();
+    let result =
+        page_projection::rows(value, &retention, |app| view(app, manager)).map(WebResponse::ok);
+    retention.wrap(result)
 }
 /// Preserve singular detail lookup and its one runtime enrichment call.
 pub(super) fn receive_detail(
     received: Received,
     manager: &dyn NorthwardManager,
-) -> RequestInput<WebResult<WebResponse<AppInfo>>> {
-    receive_metadata(received).map(|result| {
-        let mut app = result?;
-        enrich(slice::from_mut(&mut app), manager);
-        Ok(WebResponse::ok(app))
-    })
+) -> RequestInput<WebResult<WebResponse<AppPageRecord>>> {
+    receive_metadata(received).map(|result| result.map(|app| WebResponse::ok(view(app, manager))))
 }
-/// Move validated persisted and observed application fields into the numbered wire row.
-fn page_record(app: AppInfo) -> AppPageRecord {
+/// Publish one contract after complete durable validation and a single runtime observation.
+fn view(app: AppInfo, manager: &dyn NorthwardManager) -> AppPageRecord {
     let queue = app.queue_policy;
     AppPageRecord {
         id: app.id,
@@ -282,7 +272,9 @@ fn page_record(app: AppInfo) -> AppPageRecord {
         configuration_state: page_projection::configuration_state(app.configuration_state),
         activation_error: app.activation_error,
         configuration_updated_at: app.configuration_updated_at,
-        connection_state: app.connection_state.map(page_projection::connection_state),
+        connection_state: manager
+            .get_app_connection_state(app.id)
+            .map(|state| page_projection::connection_state(state.as_ref().clone())),
     }
 }
 
@@ -303,19 +295,16 @@ pub(super) fn receive_page(
             ))
         });
     };
-    let InputParts {
-        mut value,
-        retention,
-    } = rows.into_parts();
-    enrich(&mut value, manager);
-    let result = page_projection::rows(value, &retention, page_record).map(|records| {
-        WebResponse::ok(AppPageView {
-            records,
-            total: page.total,
-            pages: page.pages,
-            page_size: page.page_size,
-            page: page.page,
-        })
-    });
+    let InputParts { value, retention } = rows.into_parts();
+    let result =
+        page_projection::rows(value, &retention, |app| view(app, manager)).map(|records| {
+            WebResponse::ok(AppPageView {
+                records,
+                total: page.total,
+                pages: page.pages,
+                page_size: page.page_size,
+                page: page.page,
+            })
+        });
     retention.wrap(result)
 }

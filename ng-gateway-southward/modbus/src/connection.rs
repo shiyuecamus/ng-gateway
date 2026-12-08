@@ -477,8 +477,8 @@ mod tests {
         sync::Mutex as SyncMutex,
         thread,
     };
-    use tokio::io as tokio_io;
-    use tokio_modbus::{client::Client, Request};
+    use tokio::io::{self as tokio_io, AsyncReadExt, AsyncWriteExt};
+    use tokio_modbus::{client::Client, Request, Response};
 
     struct ReadyPartial {
         bytes: Arc<SyncMutex<Vec<u8>>>,
@@ -572,9 +572,6 @@ mod tests {
 
     #[tokio::test]
     async fn completed_tcp_adu_does_not_arm_serial_quiet_time() -> Result<(), Box<dyn StdError>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio_modbus::Response;
-
         let (stream, mut peer) = tokio_io::duplex(64);
         let connection = Connection::tcp(stream, CancellationToken::new(), 2, 4096, None);
         let peer_task = tokio::spawn(async move {

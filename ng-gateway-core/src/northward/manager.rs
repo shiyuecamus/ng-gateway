@@ -46,7 +46,10 @@ use ng_gateway_domain::{
 use ng_gateway_models::{lifecycle::DeliveryDrain, sample::Freshness};
 use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_repository::app_ext::AppExtensionStore;
-use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
+use ng_gateway_runtime::{
+    admission::ByteBudget,
+    allocation::{Buffer, Shared},
+};
 use ng_gateway_sdk::{
     admission::ByteBudget as PluginBudget,
     ingress::SampleIngress,
@@ -58,7 +61,7 @@ use ng_gateway_sdk::{
     supervision::state::ConnectionState,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    io::Result as StdResult,
     sync::{Arc, OnceLock},
     time::Instant,
 };
@@ -284,37 +287,21 @@ impl NGNorthwardManager {
     /// retry tick. A quick disconnect/reconnect is detected by its generation,
     /// even when multiple notifications coalesce into a single permit.
     pub(crate) async fn reconcile_device_lifecycle(&self) {
-        let apps: Vec<_> = self
-            .app_actors
-            .iter()
-            .map(|entry| (*entry.key(), Arc::clone(entry.value())))
-            .collect();
+        let Ok(mut apps) =
+            Buffer::try_with_capacity(&self.allocation_budget, self.app_actors.len())
+        else {
+            debug!("Lifecycle application roster admission will be retried");
+            return;
+        };
+        for entry in self.app_actors.iter() {
+            if apps
+                .try_push_with(|| (*entry.key(), Arc::clone(entry.value())))
+                .is_err()
+            {
+                return;
+            }
+        }
         for (app_id, actor) in apps {
-            let Some(subscription) = self.router.get_subscription_info(app_id) else {
-                continue;
-            };
-            let allowed: HashSet<i32> = if subscription.all_devices {
-                self.southward_manager
-                    .runtime
-                    .index
-                    .devices
-                    .iter()
-                    .map(|entry| *entry.key())
-                    .collect()
-            } else {
-                subscription
-                    .device_ids()
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        self.southward_manager
-                            .runtime
-                            .index
-                            .devices
-                            .contains_key(id)
-                    })
-                    .collect()
-            };
             let admissions = match actor.snapshot_admissions() {
                 Ok(admissions) => admissions,
                 Err(error) => {
@@ -322,44 +309,55 @@ impl NGNorthwardManager {
                     continue;
                 }
             };
-            let pruned = match self.snapshot_roster(&allowed) {
-                Ok(live) => match actor.retain_snapshots(&live, admissions) {
-                    Ok(pruned) => pruned,
-                    Err(error) => {
-                        warn!(app_id, %error, "Unable to prune latest delivery roster");
-                        continue;
-                    }
-                },
-                Err(error) => {
-                    debug!(app_id, %error, "Latest delivery roster could not be admitted");
-                    false
-                }
+            let Some(subscription) = self.router.get_subscription_info(app_id) else {
+                continue;
             };
-            if !pruned {
-                // Preserve exact pruning under staging pressure or concurrent admissions
-                // using the established one-device-at-a-time path.
-                if let Err(error) = actor.retain_snapshot_devices(&allowed) {
-                    warn!(app_id, %error, "Unable to prune latest delivery devices");
-                    continue;
-                }
-                for device_id in &allowed {
-                    let live = self.southward_manager.snapshot_keys(*device_id);
-                    if let Err(error) = actor.retain_snapshot_points(*device_id, &live) {
-                        warn!(app_id, device_id, %error, "Unable to prune latest delivery points");
-                    }
-                }
-            }
-            let ids = match SyncPlan::ids(
-                &self.allocation_budget,
-                allowed.len(),
-                allowed.iter().copied(),
-            ) {
+            let devices = &self.southward_manager.runtime.index.devices;
+            let allowed = if subscription.all_devices {
+                SyncPlan::ids(
+                    &self.allocation_budget,
+                    devices.len(),
+                    devices.iter().map(|entry| *entry.key()),
+                )
+            } else {
+                SyncPlan::ids(
+                    &self.allocation_budget,
+                    subscription.device_ids().len(),
+                    subscription
+                        .device_ids()
+                        .iter()
+                        .copied()
+                        .filter(|id| devices.contains_key(id)),
+                )
+            };
+            let ids = match allowed {
                 Ok(ids) => ids,
                 Err(error) => {
                     debug!(app_id, %error, "Lifecycle ID admission will be retried");
                     continue;
                 }
             };
+            // The periodic pass retries a refused roster. Keep admitted work when
+            // the roster is unavailable or crossed a newer snapshot admission.
+            match self.snapshot_roster(&ids) {
+                Ok(live) => {
+                    if self
+                        .router
+                        .get_subscription_info(app_id)
+                        .is_some_and(|current| Shared::ptr_eq(&current, &subscription))
+                    {
+                        if let Err(error) = actor.retain_snapshots(&live, admissions) {
+                            warn!(app_id, %error, "Unable to prune latest delivery roster");
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    debug!(app_id, %error, "Latest delivery roster admission will be retried")
+                }
+            }
             let current = match self
                 .southward_manager
                 .list_connected_devices(SubscriptionFilter::DeviceIds(ids))
@@ -370,20 +368,35 @@ impl NGNorthwardManager {
                     continue;
                 }
             };
-            let mut generations = HashMap::new();
+            let Ok(mut generations) =
+                Buffer::try_with_capacity(&self.allocation_budget, current.len())
+            else {
+                debug!(app_id, "Lifecycle generation admission will be retried");
+                continue;
+            };
             for device in current.iter() {
                 let ingress = self
                     .southward_manager
                     .get_channel(device.channel_id)
                     .map(|channel| Arc::clone(&channel.ingress));
                 if let Some(generation) = ingress.and_then(|ingress| ingress.generation().ok()) {
-                    generations.insert(device.device_id, generation);
+                    if let Err(error) = generations.try_push_with(|| (device.device_id, generation))
+                    {
+                        warn!(app_id, %error, "Lifecycle generation roster was inconsistent");
+                        return;
+                    }
                 }
             }
+            generations.sort_unstable_by_key(|(id, _)| *id);
             let disconnect_ids = match self.subscription_tracker.connected_device_ids(
                 &self.allocation_budget,
                 app_id,
-                |id, state| generations.get(&id) != Some(&state.generation),
+                |id, state| {
+                    let generation = generations.binary_search_by_key(&id, |(id, _)| *id);
+                    generation
+                        .ok()
+                        .is_none_or(|index| generations[index].1 != state.generation)
+                },
             ) {
                 Ok(ids) => ids,
                 Err(error) => {
@@ -402,7 +415,7 @@ impl NGNorthwardManager {
             let ids = match SyncPlan::ids(
                 &self.allocation_budget,
                 generations.len(),
-                generations.keys().copied(),
+                generations.iter().map(|(id, _)| *id),
             ) {
                 Ok(ids) => ids,
                 Err(error) => {
@@ -420,7 +433,7 @@ impl NGNorthwardManager {
         }
     }
 
-    fn snapshot_roster(&self, allowed: &HashSet<i32>) -> std::io::Result<SnapshotRoster> {
+    fn snapshot_roster(&self, allowed: &[i32]) -> StdResult<SnapshotRoster> {
         let mut live = SnapshotRoster::try_with_capacity(&self.allocation_budget, allowed.len())?;
         for &id in allowed {
             let keys = self
@@ -428,7 +441,6 @@ impl NGNorthwardManager {
                 .admitted_snapshot_keys(id, &self.allocation_budget)?;
             live.try_push_with(|| (id, keys))?;
         }
-        live.sort_unstable_by_key(|(id, _)| *id);
         Ok(live)
     }
 
@@ -940,7 +952,7 @@ impl NGNorthwardManager {
     pub fn remove_subscription(&self, app_id: i32) {
         self.remove_route(app_id);
         if let Some(actor) = self.app_actors.get(&app_id) {
-            if let Err(error) = actor.retain_snapshot_devices(&HashSet::new()) {
+            if let Err(error) = actor.clear_snapshots() {
                 warn!(app_id, %error, "Unable to clear removed subscription's delivery slots");
             }
         }
