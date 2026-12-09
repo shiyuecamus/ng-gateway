@@ -19,6 +19,7 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         phase::ControlSendPhase,
@@ -27,7 +28,11 @@ use ng_gateway_models::{
     value::NGValue,
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -278,30 +283,57 @@ impl ModbusHandle {
         lease.complete();
         progress.outcome(None)
     }
+}
 
-    async fn collect_group_with_slave(
+/// Immutable compiled Modbus polling plan cached across steady-state ticks.
+#[derive(Debug)]
+struct CompiledModbusPlan {
+    cache_key: CollectionPlanCacheKey,
+    slave_id: u8,
+    devices: Box<[(i32, Arc<str>)]>,
+    points: Box<[Arc<ModbusPoint>]>,
+    inputs: Box<[Input]>,
+    plan: Option<Plan>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledModbusPlan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
+impl ModbusHandle {
+    fn compile_group(
         &self,
-        slave_id: u8,
         items: &[CollectItem],
-        collection: &CollectionContext,
-    ) -> DriverResult<CollectionOutput> {
-        let mut output = CollectionOutput::new(
-            collection,
-            items
-                .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
-            0,
-        )?;
-        if items.is_empty() {
-            return Ok(output);
-        }
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<CompiledModbusPlan>> {
+        let (first_dev, _) = items.first().ok_or(DriverError::ValidationError(
+            "collect_data called with empty items".to_string(),
+        ))?;
+        let first_md =
+            first_dev
+                .downcast_ref::<ModbusDevice>()
+                .ok_or(DriverError::ConfigurationError(
+                    "RuntimeDevice is not ModbusDevice for ModbusHandle".to_string(),
+                ))?;
+        let slave_id = first_md.slave_id;
 
         if items.len() > self.inner.config.max_planning_inputs {
             return Err(DriverError::ResourceExhausted {
                 resource: "Modbus collection device groups".into(),
             });
         }
+
+        let mut devices = Vec::with_capacity(items.len());
         let mut modbus_points = Vec::new();
+        let mut device_name_bytes = 0usize;
 
         for (dev, points_any) in items.iter() {
             let md = dev
@@ -315,9 +347,12 @@ impl ModbusHandle {
                     md.slave_id, md.id, md.device_name
                 )));
             }
+            let name: Arc<str> = Arc::from(dev.device_name());
+            device_name_bytes = device_name_bytes.saturating_add(name.len());
+            devices.push((dev.id(), name));
 
             for p in points_any.iter() {
-                let mp = p.downcast_ref::<ModbusPoint>().ok_or_else(|| {
+                let mp = Arc::clone(p).downcast_arc::<ModbusPoint>().map_err(|_| {
                     DriverError::ConfigurationError("Modbus point has another runtime type".into())
                 })?;
                 mp.validate()?;
@@ -338,34 +373,73 @@ impl ModbusHandle {
             }
         }
 
-        if modbus_points.is_empty() {
-            return Ok(output);
-        }
-
-        let limits = Limits {
-            registers: self.inner.config.max_batch_registers,
-            bits: self.inner.config.max_batch_bits,
-            register_gap: self.inner.config.max_gap_registers,
-            bit_gap: self.inner.config.max_gap_bits,
-            inputs: self.inner.config.max_planning_inputs,
-            references: self.inner.config.max_planning_references,
-            value_bytes: self.inner.config.max_collection_bytes,
-        };
-        let inputs = modbus_points
-            .iter()
-            .map(|point| {
-                let function = Function::try_from(point.function_code)?;
-                Ok(Input {
-                    function,
-                    address: point.address,
-                    quantity: point.quantity,
+        let (inputs, plan, plan_bytes) = if modbus_points.is_empty() {
+            (Vec::new(), None, 0usize)
+        } else {
+            let limits = Limits {
+                registers: self.inner.config.max_batch_registers,
+                bits: self.inner.config.max_batch_bits,
+                register_gap: self.inner.config.max_gap_registers,
+                bit_gap: self.inner.config.max_gap_bits,
+                inputs: self.inner.config.max_planning_inputs,
+                references: self.inner.config.max_planning_references,
+                value_bytes: self.inner.config.max_collection_bytes,
+            };
+            let inputs = modbus_points
+                .iter()
+                .map(|point| {
+                    let function = Function::try_from(point.function_code)?;
+                    Ok(Input {
+                        function,
+                        address: point.address,
+                        quantity: point.quantity,
+                    })
                 })
-            })
-            .collect::<DriverResult<Vec<_>>>()?;
-        let plan = Plan::new(&inputs, limits)
-            .map_err(|error| DriverError::PlannerError(error.to_string()))?;
+                .collect::<DriverResult<Vec<_>>>()?;
+            let plan = Plan::new(&inputs, limits)
+                .map_err(|error| DriverError::PlannerError(error.to_string()))?;
+            let plan_bytes = plan.retained_bytes;
+            (inputs, Some(plan), plan_bytes)
+        };
+
+        let retained = mem::size_of::<CompiledModbusPlan>()
+            .saturating_add(devices.len() * mem::size_of::<(i32, Arc<str>)>())
+            .saturating_add(device_name_bytes)
+            .saturating_add(modbus_points.len() * mem::size_of::<Arc<ModbusPoint>>())
+            .saturating_add(inputs.len() * mem::size_of::<Input>())
+            .saturating_add(plan_bytes);
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+
+        Ok(Arc::new(CompiledModbusPlan {
+            cache_key: plan_key,
+            slave_id,
+            devices: devices.into_boxed_slice(),
+            points: modbus_points.into_boxed_slice(),
+            inputs: inputs.into_boxed_slice(),
+            plan,
+            lease,
+        }))
+    }
+
+    async fn execute_group(
+        &self,
+        compiled: &CompiledModbusPlan,
+        collection: &CollectionContext,
+    ) -> DriverResult<CollectionOutput> {
+        let mut output = CollectionOutput::new(
+            collection,
+            compiled
+                .devices
+                .iter()
+                .map(|(id, name)| (*id, name.as_ref())),
+            0,
+        )?;
+        let Some(plan) = compiled.plan.as_ref() else {
+            return Ok(output);
+        };
+
         let owner = self.connection()?;
-        owner.validate_unit(slave_id)?;
+        owner.validate_unit(compiled.slave_id)?;
         let mut lease = owner
             .acquire(
                 collection.deadline(),
@@ -373,7 +447,8 @@ impl ModbusHandle {
                 plan.retained_bytes + 260,
             )
             .await?;
-        let mut values = inputs
+        let mut values = compiled
+            .inputs
             .iter()
             .map(|input| match input.function {
                 Function::Coils | Function::DiscreteInputs => {
@@ -382,8 +457,8 @@ impl ModbusHandle {
                 _ => NorthwardReadResult::Registers(vec![0; usize::from(input.quantity)]),
             })
             .collect::<Vec<_>>();
-        let mut received = vec![None; inputs.len()];
-        let slave = Slave(slave_id);
+        let mut received = vec![None; compiled.inputs.len()];
+        let slave = Slave(compiled.slave_id);
         for batch in plan.batches() {
             let quantity = batch.quantity;
             let result = self
@@ -435,7 +510,7 @@ impl ModbusHandle {
         lease.complete();
         // Publish only complete admitted logical fields. Any failed PDU returns before projection,
         // so default buffer initialization cannot escape as a fabricated false/zero observation.
-        for (index, point) in modbus_points.iter().enumerate() {
+        for (index, point) in compiled.points.iter().enumerate() {
             let timestamp = received[index].ok_or_else(|| {
                 DriverError::CodecError("Modbus plan did not cover an original field".into())
             })?;
@@ -521,25 +596,41 @@ impl SouthwardHandle for ModbusHandle {
         }
     }
 
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        self.connection
+            .load()
+            .as_ref()
+            .map(|_| SessionCapabilities {
+                pdu_bytes: self
+                    .inner
+                    .config
+                    .max_collection_bytes
+                    .min(u32::MAX as usize) as u32,
+                max_items_per_request: u32::from(self.inner.config.max_batch_registers),
+                ..SessionCapabilities::static_default()
+            })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let plan = self.compile_group(items, plan_key, budget)?;
+        Ok(plan)
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
-        let output = context
-            .run(async {
-                let (device, _) = items.first().ok_or(DriverError::ValidationError(
-                    "collect_data called with empty items".to_string(),
-                ))?;
-                let device = device.downcast_ref::<ModbusDevice>().ok_or(
-                    DriverError::ConfigurationError(
-                        "RuntimeDevice is not ModbusDevice for ModbusHandle".to_string(),
-                    ),
-                )?;
-                self.collect_group_with_slave(device.slave_id, items, &context)
-                    .await
-            })
-            .await?;
+        let compiled = plan.downcast_ref::<CompiledModbusPlan>().ok_or_else(|| {
+            DriverError::ConfigurationError("Unexpected compiled Modbus plan".into())
+        })?;
+        let output = context.run(self.execute_group(compiled, &context)).await?;
         output.finish(Utc::now())
     }
 

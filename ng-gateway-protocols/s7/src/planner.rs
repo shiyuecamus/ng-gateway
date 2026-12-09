@@ -404,15 +404,15 @@ impl ReadPlan {
 
     /// Decode and project each unique scalar with its own response provenance.
     pub fn merge_typed<T>(
-        self,
+        &self,
         responses: &[ReadBatch],
         mut project: impl FnMut(ReadItemTyped, ReadSources<'_>) -> T,
     ) -> ReadResults<T> {
         let observations = self
             .merge_observations(responses)
             .into_iter()
-            .zip(self.observations)
-            .zip(self.fragments)
+            .zip(self.observations.iter())
+            .zip(self.fragments.iter())
             .map(|((raw, variable), fragments)| {
                 let mut status = raw.status;
                 let mut value = None;
@@ -424,12 +424,12 @@ impl ReadPlan {
                         status = ReadStatus::Invalid;
                     }
                 }
-                project(ReadItemTyped { status, value }, ReadSources(&fragments))
+                project(ReadItemTyped { status, value }, ReadSources(fragments))
             })
             .collect();
         ReadResults {
             observations,
-            inputs: self.inputs,
+            inputs: self.inputs.clone(),
         }
     }
 }

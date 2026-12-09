@@ -9,17 +9,24 @@ use ng_driver_dlt645::{
     connector::Dl645Connector,
     types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
 };
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     control::{ControlBindingRequest, ControlOutcome},
+    error::DriverResult,
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
-    southward::{supervised::SupervisedDriver, types::AccessMode, Driver, RuntimeParameter},
+    southward::{
+        supervised::SupervisedDriver, types::AccessMode, CollectItem, Driver, RuntimeParameter,
+    },
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
@@ -360,7 +367,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                 CancellationToken::new(),
             )
         };
-        let first = driver.collect_data(&items, collect(1)?).await?;
+        let first = collect_compiled(&driver, &items, collect(1)?).await?;
         let samples = first
             .data()
             .iter()
@@ -437,7 +444,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
-        let after = driver.collect_data(&items, collect(2)?).await?;
+        let after = collect_compiled(&driver, &items, collect(2)?).await?;
         let sample = after
             .data()
             .iter()
@@ -475,4 +482,28 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
         println!("REFERENCE_EDITION {number} reads=2 continuations=2 writes=2 alias_shared_time=true stop=joined");
     }
     Ok(())
+}
+
+async fn collect_compiled(
+    driver: &impl Driver,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let generation = context.identity().generation;
+    let caps = driver
+        .session_capabilities(generation)?
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::from_raw(generation.session_epoch)
+            .unwrap_or_else(SessionGeneration::initial),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled =
+        driver.compile_collection_plan(generation, items, context.plan(), key, &budget)?;
+    driver.execute_compiled_plan(&compiled, context).await
 }

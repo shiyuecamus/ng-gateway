@@ -20,7 +20,7 @@ ARCHIVED_INGRESS = Path(__file__).resolve().with_name("archive") / "p00-ingress.
 require(digest(ARCHIVED_INGRESS) == "3aff0c30bd3fea1ceeeaa26cdb1954399a79e766095d1c24c9bd4b907474614d",
         "Frozen ingress feature manifest changed")
 FROZEN_OBSERVATION_FEATURE, = json.loads(ARCHIVED_INGRESS.read_bytes())["cargo_features"]
-ACTIVE_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v2.h"
+ACTIVE_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h"
 FROZEN_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v1.h"
 RAW_FILES = {"ingress.tsv", "peer.jsonl", "start.prom", "end.prom", "process-resources.json", "terminal.json"}
 

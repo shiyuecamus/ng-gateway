@@ -1,5 +1,8 @@
 use super::MappingObservation;
-use ng_gateway_sdk::northward::{model::AttributeData, NorthwardData};
+use ng_gateway_sdk::{
+    delivery_view::DeliveryView,
+    northward::{model::AttributeData, NorthwardData},
+};
 use std::{
     cell::Cell,
     env,
@@ -74,7 +77,7 @@ fn measurement_is_lazy_and_preserves_the_encoder_result() -> StdResult<()> {
     let evaluated = Cell::new(false);
     let mut sample = MappingObservation::begin(|| {
         evaluated.set(true);
-        (7, &data)
+        (7, DeliveryView::from_data(&data))
     });
     assert_eq!(evaluated.get(), !matches!(case, "disabled" | "open-failed"));
     if case == "write-failed" {

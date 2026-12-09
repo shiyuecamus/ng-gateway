@@ -103,6 +103,43 @@ async fn anonymous_none_client_writes_control_only_iec_point() -> Result<(), Box
                 }
                 println!("OPC_UA_SCOPE_{}={actual:?}", mode.to_uppercase());
             }
+            "read_value" => {
+                let values = timeout(
+                    Duration::from_secs(10),
+                    session.read(&[ReadValueId::from(node)], TimestampsToReturn::Both, 0.0),
+                )
+                .await?
+                .map_err(|status| IoError::other(format!("OPC UA Read service: {status}")))?;
+                let data_value = values
+                    .first()
+                    .ok_or_else(|| IoError::other("OPC UA Read returned empty result"))?;
+                if data_value.status != Some(StatusCode::Good) {
+                    return Err(IoError::other(format!(
+                        "OPC UA Read status was not Good: {:?}",
+                        data_value.status
+                    ))
+                    .into());
+                }
+                if let Ok(expected_raw) = env::var("NG_UA_TEST_EXPECTED_I64") {
+                    let expected: i64 = expected_raw.parse()?;
+                    match data_value.value {
+                        Some(Variant::Int64(actual)) if actual == expected => {}
+                        ref other => {
+                            return Err(IoError::other(format!(
+                                "OPC UA Read value mismatch: expected Int64({expected}), got {other:?}"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+                println!(
+                    "OPC_UA_READ_VALUE={:?}\tstatus={:?}\tsource_ts={:?}\tserver_ts={:?}",
+                    data_value.value,
+                    data_value.status,
+                    data_value.source_timestamp,
+                    data_value.server_timestamp
+                );
+            }
             _ => return Err(IoError::other("unknown OPC UA peer probe mode").into()),
         }
         Ok::<(), Box<dyn Error>>(())

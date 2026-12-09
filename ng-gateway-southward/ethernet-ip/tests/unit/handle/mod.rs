@@ -18,12 +18,14 @@ use crate::{
     types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint, TagAddressKind, TagTarget},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::phase::ControlSendPhase,
+    generation::{ActivationGeneration, SessionGeneration},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     control::{ControlBindingRequest, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
@@ -32,7 +34,7 @@ use ng_gateway_sdk::{
         model::ConnectionPolicy,
         supervised::SouthwardHandle,
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
-        RuntimeDevice, RuntimePoint,
+        CollectItem, RuntimeDevice, RuntimePoint,
     },
     transform::Transform,
 };
@@ -83,6 +85,24 @@ fn staging() -> ByteBudget {
     }
 }
 
+async fn collect_compiled(
+    handle: &EthernetIpHandle,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let caps = handle
+        .session_capabilities()
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let compiled = handle.compile_collection_plan(items, context.plan(), key, &handle.staging)?;
+    handle.execute_compiled_plan(&compiled, context).await
+}
+
 async fn dropped_native_request_retires_epoch(control: bool) -> AnyhowResult<()> {
     let (client, mut peer) = connected(MessagingMode::UnconnectedSend).await?;
     let fixture = ManagedFixture::new(client)?;
@@ -124,9 +144,7 @@ async fn dropped_native_request_retires_epoch(control: bool) -> AnyhowResult<()>
                     .await
                     .map(|_| ())
             } else {
-                fixture
-                    .handle
-                    .collect_data(&items, collection)
+                collect_compiled(&fixture.handle, &items, collection)
                     .await
                     .map(|_| ())
             }
@@ -492,7 +510,7 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
         }
         Ok::<_, AnyhowError>(())
     };
-    let (result, target) = tokio::join!(fixture.handle.collect_data(&items, context), target);
+    let (result, target) = tokio::join!(collect_compiled(&fixture.handle, &items, context), target);
     target?;
     let result = result?;
     assert!(!result.fully_observed());
@@ -684,7 +702,7 @@ async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_dea
         drop(peer);
         Ok::<_, AnyhowError>(())
     };
-    let (_, evidence) = tokio::join!(handle.collect_data(&items, context), observe);
+    let (_, evidence) = tokio::join!(collect_compiled(&handle, &items, context), observe);
     evidence?;
     Ok(())
 }
@@ -1352,7 +1370,7 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
     let count = Arc::new(AtomicUsize::new(0));
     let stop = CancellationToken::new();
     let collect = async {
-        let result = fixture.handle.collect_data(&items, context).await;
+        let result = collect_compiled(&fixture.handle, &items, context).await;
         stop.cancel();
         result
     };
@@ -1447,7 +1465,7 @@ async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> Any
         CancellationToken::new(),
     )?;
     assert!(matches!(
-        fixture.handle.collect_data(&items, context).await,
+        collect_compiled(&fixture.handle, &items, context).await,
         Err(DriverError::ResourceExhausted { .. })
     ));
     assert_eq!(
@@ -1620,7 +1638,8 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
 
             Ok::<_, AnyhowError>(())
         };
-        let (result, target) = tokio::join!(fixture.handle.collect_data(&items, context), target);
+        let (result, target) =
+            tokio::join!(collect_compiled(&fixture.handle, &items, context), target);
         target?;
         let result = result?;
         assert_eq!(result.fully_observed(), !wrong_second_type);
@@ -1702,7 +1721,7 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
         .await?;
         Ok::<_, AnyhowError>(())
     };
-    let (result, target) = tokio::join!(fixture.handle.collect_data(&items, context), target);
+    let (result, target) = tokio::join!(collect_compiled(&fixture.handle, &items, context), target);
     target?;
     let outcome = result?;
     assert!(!outcome.fully_observed());
@@ -1785,7 +1804,7 @@ async fn physical_aliases_fit_a_bounded_native_work_scope() -> AnyhowResult<()> 
         }
         Ok::<usize, AnyhowError>(reads)
     });
-    let result = fixture.handle.collect_data(&items, context).await;
+    let result = collect_compiled(&fixture.handle, &items, context).await;
     done.cancel();
     let reads = server.await??;
     assert!(
@@ -1935,7 +1954,8 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
             test_support_wire::controller_guard(&mut peer).await?;
             Ok::<_, AnyhowError>((received_after, metadata_started, staged))
         };
-        let (outcome, served) = tokio::join!(fixture.handle.collect_data(&items, context), target);
+        let (outcome, served) =
+            tokio::join!(collect_compiled(&fixture.handle, &items, context), target);
         let (received_after, metadata_started, staged) = served?;
         let outcome = outcome?;
         assert_eq!(outcome.fully_observed(), valid);
@@ -2097,7 +2117,7 @@ async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_poo
     };
     let exercise = async {
         assert!(matches!(
-            fixture.handle.collect_data(&items, context).await,
+            collect_compiled(&fixture.handle, &items, context).await,
             Err(DriverError::ResourceExhausted { .. })
         ));
         assert!(fixture.pool.check().is_ok());
@@ -2174,7 +2194,7 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
                         CancellationToken::new(),
                     )?,
                 };
-                let outcome = fixture.handle.collect_data(&items, context).await?;
+                let outcome = collect_compiled(&fixture.handle, &items, context).await?;
                 assert!(outcome.fully_observed());
                 let [NorthwardData::Telemetry(data)] = outcome.data() else {
                     return Err(anyhow::anyhow!("active collection lost envelope"));
@@ -2201,7 +2221,7 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
                     },
                 cancel.clone(),
             )?;
-            let mut waiting = Box::pin(fixture.handle.collect_data(&items, waiting_context));
+            let mut waiting = Box::pin(collect_compiled(&fixture.handle, &items, waiting_context));
             let poll = Future::poll(waiting.as_mut(), &mut Context::from_waker(Waker::noop()));
             assert!(
                 poll.is_pending(),
@@ -2362,7 +2382,8 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
                 assert_eq!(seen, [1, 2]);
                 Ok::<_, AnyhowError>(())
             };
-            let (result, wire) = tokio::join!(fixture.handle.collect_data(&items, context), target);
+            let (result, wire) =
+                tokio::join!(collect_compiled(&fixture.handle, &items, context), target);
             wire?;
             let result = result?;
             assert!(result.fully_observed());

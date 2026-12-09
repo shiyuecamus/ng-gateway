@@ -5,10 +5,11 @@ use crate::{
     observer::ObserverProvider, point_metadata::PointMetadataProvider,
     runtime_changes::RuntimeChangeProvider,
 };
-use ng_gateway_domain::json_bound::value_bound_from_slice;
-use ng_gateway_models::sample::PointSample;
 use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::northward::NorthwardData;
+use ng_gateway_sdk::{
+    delivery_view::DeliveryView, ffi::northward_binary::ValidatedBinaryFrame,
+    northward::NorthwardData,
+};
 use std::mem::size_of;
 
 /// Installed capability owners retained by the host through creation and the live instance.
@@ -27,57 +28,55 @@ pub(crate) struct DeliveryQuote {
 }
 
 impl DeliveryQuote {
-    /// Bound the closed typed decoder and the payload that remains after JSON scratch drops.
+    /// Bound the ABI v3 plugin receiving working peak and final retained footprint.
+    ///
+    /// Hot-path frames (`Telemetry`, `Attributes`, `DeviceConnected`, `DeviceDisconnected`)
+    /// are validated in-place with zero allocations and copied once into one exact-sized
+    /// [`ValidatedBinaryFrame`], eliminating materialized `Vec<PointSample>` overhead (D2).
     pub(crate) fn measure(
         original: &ByteBudget,
         wire: &[u8],
-        data: &NorthwardData,
+        view: DeliveryView<'_>,
     ) -> Option<Self> {
-        // Match the original JSON receiver's Serde scratch and diagnostic envelope.
-        let scratch = wire.len().checked_mul(10)?.checked_add(4096)?;
-        let measurement = original.reserve(scratch)?;
-        let graph = value_bound_from_slice(wire, 0).ok()?;
-        drop(measurement);
-        let typed = match data {
-            NorthwardData::Telemetry(telemetry) => sample_bytes(&telemetry.values)?,
-            NorthwardData::Attributes(attributes) => [
-                &attributes.client_attributes,
-                &attributes.shared_attributes,
-                &attributes.server_attributes,
-            ]
-            .into_iter()
-            .try_fold(0usize, |bytes, samples| {
-                bytes.checked_add(sample_bytes(samples)?)
-            })?,
-            NorthwardData::WritePointResponse(response) => {
+        let (retained, peak) = match view {
+            DeliveryView::Telemetry(_)
+            | DeliveryView::Attributes(_)
+            | DeliveryView::DeviceConnected(_)
+            | DeliveryView::DeviceDisconnected(_) => {
+                let retained = size_of::<ValidatedBinaryFrame>().checked_add(wire.len())?;
+                let peak = retained.checked_add(1024)?;
+                (retained, peak)
+            }
+            DeliveryView::WritePointResponse(response) => {
                 let text = response
                     .device_name
                     .len()
                     .checked_add(response.point_key.len())?;
-                text.checked_add(6 * size_of::<usize>())?
+                let typed = text
+                    .checked_add(6 * size_of::<usize>())?
+                    .checked_add(wire.len().checked_mul(2)?)?;
+                let retained = size_of::<NorthwardData>()
+                    .checked_add(typed)?
+                    .max(wire.len());
+                let peak = retained
+                    .checked_add(wire.len().checked_add(4096)?)?
+                    .checked_add(typed)?;
+                (retained, peak)
             }
-            NorthwardData::DeviceConnected(_)
-            | NorthwardData::DeviceDisconnected(_)
-            | NorthwardData::RpcResponse(_)
-            | NorthwardData::Alarm(_) => 0,
+            DeliveryView::RpcResponse(_) | DeliveryView::Alarm(_) => {
+                let typed = wire.len().checked_mul(4)?;
+                let retained = size_of::<NorthwardData>()
+                    .checked_add(typed)?
+                    .max(wire.len());
+                let peak = retained
+                    .checked_add(wire.len().checked_add(4096)?)?
+                    .checked_add(typed)?;
+                (retained, peak)
+            }
         };
-        let retained = graph.retained.checked_add(typed)?.max(wire.len());
-        let peak = graph
-            .peak
-            .checked_add(scratch)?
-            .checked_add(typed.checked_mul(2)?)?
-            .max(retained);
+        if peak > original.limit() {
+            return None;
+        }
         Some(Self { peak, retained })
     }
-}
-
-fn sample_bytes(samples: &[PointSample]) -> Option<usize> {
-    if samples.is_empty() {
-        return Some(0);
-    }
-    let capacity = samples.len().max(4).checked_next_power_of_two()?;
-    let storage = capacity.checked_mul(size_of::<PointSample>())?;
-    samples.iter().try_fold(storage, |bytes, sample| {
-        bytes.checked_add(sample.retained_heap_bytes()?)
-    })
 }

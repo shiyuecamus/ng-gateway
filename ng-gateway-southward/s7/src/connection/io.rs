@@ -58,6 +58,7 @@ pub(super) async fn run_connection_with_stream(
         semaphore.close();
     }
     session.planner_config.store(None);
+    session.negotiated_setup.store(None);
     session.inflight_gauge.store(0, Ordering::Relaxed);
     match result {
         Ok(()) => publish_lifecycle(&session.lifecycle_tx, ConnectionLifecycle::Closed),
@@ -132,6 +133,7 @@ async fn run_transport(
     session
         .planner_config
         .store(Some(Arc::new(config.planner(negotiated.pdu_len))));
+    session.negotiated_setup.store(Some(Arc::new(negotiated)));
     session
         .request_semaphore
         .store(Some(Arc::new(Semaphore::new(maximum_inflight))));

@@ -6,7 +6,7 @@
 
 use super::log_retirement::{Callback as LogCallback, CallbackBatch, LogRetirement};
 use crate::{
-    artifact_abi::{ArtifactApi, ENTRY_V2},
+    artifact_abi::{ArtifactApi, ENTRY_V3},
     bin_inspect::{check_platform_bytes, inspect_binary},
     plugin_identity::PluginBuildIdentity,
 };
@@ -1092,9 +1092,9 @@ fn remove_stale_directory(directory: &Path) -> Result<(), NativeImageError> {
 #[cfg(unix)]
 fn validate_mapped_origin(library: &Library, snapshot: &Path) -> Result<(), NativeImageError> {
     let expected = snapshot.canonicalize()?;
-    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V2) }.map_err(|error| {
+    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V3) }.map_err(|error| {
         NativeImageError::Identity(format!(
-            "Missing native export ng_gateway_plugin_v2: {error}"
+            "Missing native export ng_gateway_plugin_v3: {error}"
         ))
     })?;
     verify_address_origin(pointer, &expected)

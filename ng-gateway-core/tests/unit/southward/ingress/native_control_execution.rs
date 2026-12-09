@@ -573,7 +573,12 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
     let validated = manager
         .validate_install_batch(vec![prepared])
         .map_err(|rejection| rejection.error)?;
-    assert_eq!(manager.install_channel_activations(validated), [1]);
+    assert_eq!(
+        manager
+            .install_channel_activations(validated)
+            .map_err(|rejection| rejection.error)?,
+        [1]
+    );
     manager.start_activated_channel(1, 6000).await?;
     activation.update(1, 1, ActivationUpdate::Active).await?;
     let (mut peer, _) = timeout(Duration::from_secs(5), listener.accept()).await??;

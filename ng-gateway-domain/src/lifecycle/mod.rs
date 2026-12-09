@@ -28,8 +28,8 @@ use crate::{
         logging::{ScopedLogTargets, ScopedLogging},
         menu::MenuReader,
         metrics::MetricsSource,
-        monitor::MonitorSnapshots,
         network::NetworkStarter,
+        observation::RuntimeObservationPort,
         plugin_read::{PluginArtifactReader, PluginReader},
         plugin_registration::PluginRegistrationStore,
         quota_alarm::{QuotaAlarmReader, QuotaAlarmWriter},
@@ -230,8 +230,8 @@ pub struct WebManagement {
     pub capabilities: Arc<dyn Capabilities>,
     /// Use the installed read-only metrics source.
     pub metrics: Arc<dyn MetricsSource>,
-    /// Observe installed monitoring subscriptions.
-    pub monitor_snapshots: Arc<dyn MonitorSnapshots>,
+    /// Observe installed latest-state and delta monitoring views.
+    pub runtime_observation: Arc<dyn RuntimeObservationPort>,
     /// Read and publish policies on the installed quota owners.
     pub runtime_quotas: Arc<dyn RuntimeQuotas>,
     /// Use the log controller already installed by the original process.

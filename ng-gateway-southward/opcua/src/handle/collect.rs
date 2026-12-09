@@ -7,38 +7,187 @@ use crate::{
 };
 use chrono::Utc;
 use futures::{stream::FuturesUnordered, StreamExt};
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::{collection::CollectionPlanCacheKey, value::NGValue};
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, CollectionContext,
+        CollectionOutcome,
+    },
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
 use opcua_client::{services::Read, UARequest};
 use opcua_types::{
-    constants::MAX_ARRAY_LENGTH, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
+    constants::MAX_ARRAY_LENGTH, Identifier, NodeId, ReadValueId, StatusCode, TimestampsToReturn,
 };
 use std::{
     collections::{HashMap, VecDeque},
-    iter,
+    iter, mem,
+    ops::Range,
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
 use tokio::time::Duration as TokioDuration;
 
 /// One native Read operation serves every configured alias before chunking.
+#[derive(Debug)]
 struct ReadGroup {
     /// The first point needs no extra allocation on the unique-node path.
     first: Arc<OpcUaPoint>,
     /// Additional logical projections sharing that exact native observation.
-    aliases: Vec<Arc<OpcUaPoint>>,
+    aliases: Box<[Arc<OpcUaPoint>]>,
+}
+
+/// Precompiled immutable OPC UA Read plan bound to one active session's namespace map
+/// and effective `MaxNodesPerRead` chunk limit.
+#[derive(Debug)]
+struct CompiledOpcUaPlan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+    groups: Box<[ReadGroup]>,
+    nodes_to_read: Box<[ReadValueId]>,
+    chunks: Box<[Range<usize>]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledOpcUaPlan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
+/// Estimate heap bytes retained by one resolved `NodeId`.
+fn node_id_heap_bytes(node: &NodeId) -> usize {
+    match &node.identifier {
+        Identifier::Numeric(_) | Identifier::Guid(_) => 0,
+        Identifier::String(text) => text.as_ref().len(),
+        Identifier::ByteString(bytes) => bytes.value.as_ref().map_or(0, Vec::len),
+    }
 }
 
 impl OpcUaHandle {
-    pub(super) async fn collect(
+    pub(super) fn compile_plan(
         &self,
         items: &[CollectItem],
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        if items.is_empty() {
+            return Err(DriverError::ValidationError(
+                "compile_collection_plan called with empty items".to_string(),
+            ));
+        }
+
+        let session = self.load_session()?;
+        let mut devices = Vec::with_capacity(items.len());
+        let mut raw_groups: Vec<(Arc<OpcUaPoint>, Vec<Arc<OpcUaPoint>>)> = Vec::new();
+        let mut nodes_to_read = Vec::new();
+        let mut node_slots: HashMap<NodeId, usize> = HashMap::new();
+        let mut retained = mem::size_of::<CompiledOpcUaPlan>();
+
+        {
+            let context = session.encoding_context().read();
+            let namespaces = context.namespaces();
+
+            for (dev_any, points_any) in items {
+                let dev = dev_any.downcast_ref::<OpcUaDevice>().ok_or(
+                    DriverError::ConfigurationError(
+                        "RuntimeDevice is not OpcUaDevice for OpcUaHandle".to_string(),
+                    ),
+                )?;
+
+                if dev.channel_id != self.inner.id {
+                    return Err(DriverError::ConfigurationError(
+                        "OPC UA collection device belongs to another channel".into(),
+                    ));
+                }
+
+                let dev_name: Arc<str> = Arc::from(dev.device_name.as_str());
+                retained = retained
+                    .saturating_add(mem::size_of::<(i32, Arc<str>)>())
+                    .saturating_add(dev_name.len());
+                devices.push((dev.id, dev_name));
+
+                for p_any in points_any.iter() {
+                    let p = Arc::clone(p_any)
+                        .downcast_arc::<OpcUaPoint>()
+                        .map_err(|_| {
+                            DriverError::ConfigurationError("RuntimePoint is not OpcUaPoint".into())
+                        })?;
+                    if !p.readable() {
+                        continue;
+                    }
+                    if p.device_id != dev.id {
+                        return Err(DriverError::ConfigurationError(
+                            "OPC UA collection point belongs to another device".into(),
+                        ));
+                    }
+                    let id = p.node_id.resolve(namespaces)?;
+                    if let Some(&slot) = node_slots.get(&id) {
+                        retained = retained.saturating_add(mem::size_of::<Arc<OpcUaPoint>>());
+                        raw_groups[slot].1.push(p);
+                    } else {
+                        retained = retained
+                            .saturating_add(mem::size_of::<ReadGroup>())
+                            .saturating_add(mem::size_of::<ReadValueId>())
+                            .saturating_add(node_id_heap_bytes(&id));
+                        node_slots.insert(id.clone(), raw_groups.len());
+                        raw_groups.push((p, Vec::new()));
+                        nodes_to_read.push(ReadValueId::new_value(id));
+                    }
+                }
+            }
+        }
+
+        let max_read_nodes_per_call = match self.read_chunk_size.load(Ordering::Acquire) {
+            0 => MAX_ARRAY_LENGTH.max(1),
+            n => (n as usize).max(1),
+        };
+        let chunks = (0..nodes_to_read.len())
+            .step_by(max_read_nodes_per_call)
+            .map(|start| {
+                start
+                    ..start
+                        .saturating_add(max_read_nodes_per_call)
+                        .min(nodes_to_read.len())
+            })
+            .collect::<Vec<_>>();
+        retained =
+            retained.saturating_add(chunks.len().saturating_mul(mem::size_of::<Range<usize>>()));
+
+        let groups = raw_groups
+            .into_iter()
+            .map(|(first, aliases)| ReadGroup {
+                first,
+                aliases: aliases.into_boxed_slice(),
+            })
+            .collect::<Vec<_>>();
+
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+
+        Ok(Arc::new(CompiledOpcUaPlan {
+            cache_key: plan_key,
+            devices: devices.into_boxed_slice(),
+            groups: groups.into_boxed_slice(),
+            nodes_to_read: nodes_to_read.into_boxed_slice(),
+            chunks: chunks.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    pub(super) async fn execute_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan.downcast_ref::<CompiledOpcUaPlan>().ok_or_else(|| {
+            DriverError::ConfigurationError("Unexpected compiled OPC UA collection plan".into())
+        })?;
         let local_deadline = Instant::now()
             .checked_add(TokioDuration::from_millis(
                 self.inner.connection_policy.read_timeout_ms.max(1),
@@ -51,69 +200,19 @@ impl OpcUaHandle {
         let context = context.with_deadline(local_deadline);
         let mut output = CollectionOutput::new(
             &context,
-            items
+            compiled
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             0,
         )?;
         let output = context
             .run(async {
-                if items.is_empty() {
-                    return Err(DriverError::ValidationError(
-                        "collect_data called with empty items".to_string(),
-                    ));
-                }
-
-                let session = self.load_session()?;
-                let mut points: Vec<ReadGroup> = Vec::new();
-                let mut nodes_to_read = Vec::new();
-                let mut node_slots: HashMap<NodeId, usize> = HashMap::new();
-
-                for (dev_any, points_any) in items.iter() {
-                    let dev = dev_any.downcast_ref::<OpcUaDevice>().ok_or(
-                        DriverError::ConfigurationError(
-                            "RuntimeDevice is not OpcUaDevice for OpcUaHandle".to_string(),
-                        ),
-                    )?;
-
-                    if dev.channel_id != self.inner.id {
-                        return Err(DriverError::ConfigurationError("OPC UA collection device belongs to another channel".into()));
-                    }
-
-                    for p_any in points_any.iter() {
-                        let p = Arc::clone(p_any)
-                            .downcast_arc::<OpcUaPoint>()
-                            .map_err(|_| {
-                                DriverError::ConfigurationError(
-                                    "RuntimePoint is not OpcUaPoint".into(),
-                                )
-                            })?;
-                        if !p.readable() {
-                            continue;
-                        }
-                        if p.device_id != dev.id {
-                            return Err(DriverError::ConfigurationError("OPC UA collection point belongs to another device".into()));
-                        }
-                        let id = p
-                            .node_id
-                            .resolve(session.encoding_context().read().namespaces())?;
-                        if let Some(&slot) = node_slots.get(&id) {
-                            points[slot].aliases.push(p);
-                        } else {
-                            node_slots.insert(id.clone(), points.len());
-                            points.push(ReadGroup {
-                                first: p,
-                                aliases: Vec::new(),
-                            });
-                            nodes_to_read.push(ReadValueId::new_value(id));
-                        }
-                    }
-                }
-
-                if nodes_to_read.is_empty() {
+                if compiled.nodes_to_read.is_empty() {
                     return Ok(output);
                 }
 
+                let session = self.load_session()?;
                 let max_read_nodes_per_call = match self.read_chunk_size.load(Ordering::Acquire) {
                     0 => MAX_ARRAY_LENGTH.max(1),
                     n => (n as usize).max(1),
@@ -121,10 +220,7 @@ impl OpcUaHandle {
 
                 let deadline = context.deadline();
 
-                let mut pending = (0..nodes_to_read.len())
-                    .step_by(max_read_nodes_per_call)
-                    .map(|start| start..start.saturating_add(max_read_nodes_per_call).min(nodes_to_read.len()))
-                    .collect::<VecDeque<_>>();
+                let mut pending: VecDeque<Range<usize>> = compiled.chunks.iter().cloned().collect();
                 let mut reads = FuturesUnordered::new();
                 let mut any_success = false;
                 let mut last_err: Option<DriverError> = None;
@@ -133,17 +229,23 @@ impl OpcUaHandle {
                     // Construct owned native requests only inside this finite window.
                     // Decode/project each reply before admitting a replacement future.
                     while reads.len() < self.inner.config.max_concurrent_reads {
-                        let Some(mut range) = pending.pop_front() else { break; };
+                        let Some(mut range) = pending.pop_front() else {
+                            break;
+                        };
                         context.remaining()?;
                         let learned = self.read_chunk_size.load(Ordering::Acquire);
-                        let limit = if learned == 0 { max_read_nodes_per_call } else { learned as usize };
+                        let limit = if learned == 0 {
+                            max_read_nodes_per_call
+                        } else {
+                            learned as usize
+                        };
                         if range.len() > limit {
                             let remainder = range.start + limit..range.end;
                             range.end = remainder.start;
                             pending.push_front(remainder);
                         }
                         let session = session.clone();
-                        let nodes = &nodes_to_read[range.clone()];
+                        let nodes = &compiled.nodes_to_read[range.clone()];
                         reads.push(async move {
                             let response = Read::new(&session)
                                 .nodes_to_read(nodes.to_vec())
@@ -155,31 +257,38 @@ impl OpcUaHandle {
                             (range, response, Utc::now())
                         });
                     }
-                    let Some((range, response, received_at)) = reads.next().await else { break; };
+                    let Some((range, response, received_at)) = reads.next().await else {
+                        break;
+                    };
                     let requested = range.len();
                     let values = match response {
                         Ok(response) => {
                             let response = response.map(|response| response.results);
                             let Some(values) = response.as_ref() else {
-                                last_err = Some(DriverError::ExecutionError("OPC UA Read omitted results".into()));
+                                last_err = Some(DriverError::ExecutionError(
+                                    "OPC UA Read omitted results".into(),
+                                ));
                                 continue;
                             };
                             if values.len() != requested {
-                                last_err = Some(DriverError::ExecutionError("OPC UA Read result count differs from request".into()));
+                                last_err = Some(DriverError::ExecutionError(
+                                    "OPC UA Read result count differs from request".into(),
+                                ));
                                 continue;
                             }
                             any_success = true;
                             self.reset_timeout_counter();
                             response.map(Option::unwrap_or_default)
                         }
-                        Err(error) if error.status() == StatusCode::BadTooManyOperations && requested > 1 => {
+                        Err(error)
+                            if error.status() == StatusCode::BadTooManyOperations
+                                && requested > 1 =>
+                        {
                             // Part 4 defines this as an unprocessed service request.
                             // Split only that rejected interval; successful reads are
                             // never replayed and every retry keeps the original deadline.
                             let reduced = requested / 2;
-                            let _ = self.read_chunk_size.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                                Some(if current == 0 { reduced as u64 } else { current.min(reduced as u64) })
-                            });
+                            self.reduce_read_chunk_size(reduced);
                             pending.push_front(range);
                             continue;
                         }
@@ -187,7 +296,8 @@ impl OpcUaHandle {
                             if error.status() == StatusCode::BadTimeout {
                                 self.record_timeout_and_maybe_reconnect();
                             }
-                            let error = DriverError::ExecutionError(format!("OPC UA Read failed: {error}"));
+                            let error =
+                                DriverError::ExecutionError(format!("OPC UA Read failed: {error}"));
                             tracing::warn!(%error, "OPC UA chunk read failed; preserving complete coverage");
                             last_err = Some(error);
                             continue;
@@ -195,41 +305,58 @@ impl OpcUaHandle {
                     };
                     let start = range.start;
                     let end = range.end;
-                    let points_chunk = &points[start..end];
+                    let points_chunk = &compiled.groups[start..end];
                     for (group, dv) in points_chunk.iter().zip(values.iter()) {
                         let native = if dv.status.is_some_and(|status| status.is_bad()) {
                             Ok(None)
                         } else {
-                            dv.value.as_ref().map(NativeValue::try_from).transpose()
-                                .and_then(|value| value.map(|value| value.prepare(
-                                    iter::once(&group.first).chain(&group.aliases)
-                                        .map(|point| point.wire_data_type())
-                                )).transpose())
+                            dv.value
+                                .as_ref()
+                                .map(NativeValue::try_from)
+                                .transpose()
+                                .and_then(|value| {
+                                    value
+                                        .map(|value| {
+                                            value.prepare(
+                                                iter::once(&group.first)
+                                                    .chain(group.aliases.iter())
+                                                    .map(|point| point.wire_data_type()),
+                                            )
+                                        })
+                                        .transpose()
+                                })
                         };
                         let invalid = native.is_err();
                         let project = |output: &mut CollectionOutput, wire: Option<&NGValue>| {
-                            for point in iter::once(&group.first).chain(&group.aliases) {
-                                output.project(point.id, OpcUaCodec::sample_heap_bytes()?, |expected| {
-                                    let value = if invalid {
-                                        Err(DriverError::ValidationError(
-                                            "OPC UA native value cannot be represented".into(),
-                                        ))
-                                    } else {
-                                        wire.map(|value| NGValue::try_from(ScalarProjection {
+                            for point in iter::once(&group.first).chain(group.aliases.iter()) {
+                                output.project(
+                                    point.id,
+                                    OpcUaCodec::sample_heap_bytes()?,
+                                    |expected| {
+                                        let value = if invalid {
+                                            Err(DriverError::ValidationError(
+                                                "OPC UA native value cannot be represented".into(),
+                                            ))
+                                        } else {
+                                            wire.map(|value| {
+                                                NGValue::try_from(ScalarProjection {
+                                                    value,
+                                                    wire: point.wire_data_type(),
+                                                    logical: point.logical_data_type(),
+                                                    transform: point.transform(),
+                                                })
+                                            })
+                                            .transpose()
+                                        };
+                                        Ok(Some(OpcUaCodec::point_sample(
+                                            point.id,
+                                            Arc::clone(&expected.point_key),
                                             value,
-                                            wire: point.wire_data_type(),
-                                            logical: point.logical_data_type(),
-                                            transform: point.transform(),
-                                        })).transpose()
-                                    };
-                                    Ok(Some(OpcUaCodec::point_sample(
-                                        point.id,
-                                        Arc::clone(&expected.point_key),
-                                        value,
-                                        dv,
-                                        received_at,
-                                    )))
-                                })?;
+                                            dv,
+                                            received_at,
+                                        )))
+                                    },
+                                )?;
                             }
                             Ok(())
                         };
@@ -241,7 +368,6 @@ impl OpcUaHandle {
                             )?,
                             Ok(None) | Err(_) => project(&mut output, None)?,
                         }
-
                     }
                 }
 

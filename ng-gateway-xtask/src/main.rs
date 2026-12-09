@@ -245,9 +245,13 @@ enum PerformanceCommand {
 #[derive(Clone, Copy, ValueEnum)]
 enum VerificationPhase {
     #[value(name = "P01")]
-    PhaseOne,
+    P01,
     #[value(name = "P03")]
-    PhaseThree,
+    P03,
+    #[value(name = "P05")]
+    P05,
+    #[value(name = "P06")]
+    P06,
 }
 
 /// Arguments for the `xtask build` command.
@@ -324,16 +328,18 @@ fn main() -> ExitCode {
         Commands::System {
             command: SystemCommand::Verify { phase },
         } => match phase {
-            VerificationPhase::PhaseOne => run_verifier("system/verify_foundation.py", &[]),
-            VerificationPhase::PhaseThree => run_verifier("system/verify_lifecycle.py", &[]),
+            VerificationPhase::P01 => run_verifier("system/verify_foundation.py", &[]),
+            VerificationPhase::P03 => run_verifier("system/verify_lifecycle.py", &[]),
+            VerificationPhase::P05 => run_verifier("system/verify_phase_five.py", &[]),
+            VerificationPhase::P06 => run_verifier("system/verify_phase_six.py", &[]),
         },
         Commands::Performance {
             command: PerformanceCommand::Run { phase },
         } => match phase {
-            VerificationPhase::PhaseOne => run_verifier("performance/verify.py", &[]),
-            VerificationPhase::PhaseThree => {
-                run_verifier("performance/verify.py", &["--phase", "P03"])
-            }
+            VerificationPhase::P01 => run_verifier("performance/verify.py", &[]),
+            VerificationPhase::P03 => run_verifier("performance/verify.py", &["--phase", "P03"]),
+            VerificationPhase::P05 => run_verifier("performance/verify_phase_five.py", &[]),
+            VerificationPhase::P06 => run_verifier("performance/verify_phase_six.py", &[]),
         },
         Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
             let input = if dist_dir.is_absolute() {

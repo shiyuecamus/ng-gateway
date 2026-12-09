@@ -185,7 +185,7 @@ mod tests {
     };
     use ng_gateway_sdk::{
         admission::ByteBudget,
-        delivery::DeliveryRequest,
+        delivery::{DeliveryFencing, DeliveryRequest},
         northward::{model::ClientRpcResponse, supervised::NorthwardHandle, NorthwardData},
     };
     use serde_json::{json, Value};
@@ -442,6 +442,7 @@ mod tests {
                 data: Arc::new(NorthwardData::RpcResponse(response)).into(),
                 deadline: Instant::now() + Duration::from_secs(1),
                 max_payload_bytes: 4096,
+                fencing: DeliveryFencing::initial(0),
             })
             .await?;
         assert_eq!(ticket.delivery_id, delivery_id);

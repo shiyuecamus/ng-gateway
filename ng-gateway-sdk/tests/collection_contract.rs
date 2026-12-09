@@ -1,5 +1,9 @@
 use chrono::Utc;
-use ng_gateway_models::{sample::PointSample, value::NGValue};
+use ng_gateway_models::{
+    key::{PointKey, SnapshotScope},
+    sample::PointSample,
+    value::NGValue,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{
@@ -15,6 +19,7 @@ use ng_gateway_sdk::{
 use std::{
     error::Error,
     iter, mem,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -38,6 +43,8 @@ fn context(deadline: Instant) -> Result<CollectionContext, DriverError> {
             ([CollectionPoint {
                 device_id: 10,
                 point_id: 7,
+                key: PointKey::new(0, NonZeroU32::MIN),
+                scope: SnapshotScope::Telemetry,
                 point_key: Arc::from("value"),
                 kind: DataPointType::Telemetry,
             }])

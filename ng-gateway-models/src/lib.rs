@@ -7,8 +7,17 @@ pub mod artifact_platform;
 /// Explicit field changes for mutation commands.
 pub mod change;
 
+/// Pure collection plan descriptors and protocol capability keys.
+pub mod collection;
+
 /// Shared control operation state and phase semantics.
 pub mod control;
+
+/// Strictly monotonic, overflow-checked runtime generations.
+pub mod generation;
+
+/// Dense generational slot keys and fixed point scopes.
+pub mod key;
 
 /// Process run identity and confirmed publication boundaries.
 pub mod lifecycle;
@@ -18,6 +27,9 @@ pub mod query;
 
 /// Source observations, freshness and clock provenance.
 pub mod sample;
+
+/// Compact state-slot revisions, provenance epochs, and quality bitflags.
+pub mod snapshot;
 
 /// Shared logical values and their backing representation.
 pub mod value;

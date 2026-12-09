@@ -1,8 +1,7 @@
 use crate::config::DropPolicy;
-use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryPayload},
-    northward::NorthwardData,
+    delivery_view::{BorrowedPointSample, DeliveryView, SampleSliceView},
 };
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 use tokio::sync::{Mutex, Notify};
@@ -18,18 +17,26 @@ pub struct UpdateBatch {
 }
 
 impl UpdateBatch {
-    /// Preserve the original queue order and retain the decoded backing through application.
-    pub fn samples(&self) -> impl Iterator<Item = &PointSample> {
-        let groups: [&[PointSample]; 3] = match self.payload.as_ref() {
-            NorthwardData::Telemetry(telemetry) => [&telemetry.values, &[], &[]],
-            NorthwardData::Attributes(attributes) => [
-                &attributes.client_attributes,
-                &attributes.shared_attributes,
-                &attributes.server_attributes,
+    /// Preserve the original queue order and borrow decoded samples directly from the payload owner.
+    pub fn samples(&self) -> impl Iterator<Item = BorrowedPointSample<'_>> {
+        let groups: [SampleSliceView<'_>; 3] = match self.payload.view() {
+            DeliveryView::Telemetry(telemetry) => [
+                telemetry.values,
+                SampleSliceView::Slice(&[]),
+                SampleSliceView::Slice(&[]),
             ],
-            _ => [&[], &[], &[]],
+            DeliveryView::Attributes(attributes) => [
+                attributes.client_attributes,
+                attributes.shared_attributes,
+                attributes.server_attributes,
+            ],
+            _ => [
+                SampleSliceView::Slice(&[]),
+                SampleSliceView::Slice(&[]),
+                SampleSliceView::Slice(&[]),
+            ],
         };
-        groups.into_iter().flatten()
+        groups.into_iter().flat_map(|slice| slice.iter())
     }
 }
 

@@ -266,54 +266,6 @@
       "target": "lib",
       "name": "log::queue::tests::growth_preserves_fifo",
       "source": "ng-gateway-common/src/log/queue.rs"
-    },
-    {
-      "id": "snapshot-fifo-full-reuse",
-      "invariant": "INV07",
-      "package": "ng-gateway-core",
-      "target": "lib",
-      "name": "southward::snapshot_gc::queue::tests::full_fifo_reuses_backing",
-      "source": "ng-gateway-core/src/southward/snapshot_gc/queue.rs"
-    },
-    {
-      "id": "snapshot-fifo-original-budget",
-      "invariant": "INV07",
-      "package": "ng-gateway-core",
-      "target": "lib",
-      "name": "southward::snapshot_gc::queue::tests::fifo_refuses_before_allocation",
-      "source": "ng-gateway-core/src/southward/snapshot_gc/queue.rs"
-    },
-    {
-      "id": "snapshot-fifo-cancelled-wait",
-      "invariant": "INV04",
-      "package": "ng-gateway-core",
-      "target": "lib",
-      "name": "southward::snapshot_gc::queue::tests::dropped_wait_preserves_wake",
-      "source": "ng-gateway-core/src/southward/snapshot_gc/queue.rs"
-    },
-    {
-      "id": "snapshot-fifo-start-rollback",
-      "invariant": "INV09",
-      "package": "ng-gateway-core",
-      "target": "lib",
-      "name": "southward::snapshot_gc::lifecycle_tests::partial_admission_retains_worker",
-      "source": "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs"
-    },
-    {
-      "id": "snapshot-fifo-active-prune",
-      "invariant": "INV09",
-      "package": "ng-gateway-core",
-      "target": "lib",
-      "name": "southward::snapshot_gc::lifecycle_tests::stop_waits_for_prune",
-      "source": "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs"
-    },
-    {
-      "id": "snapshot-fifo-original-deadline",
-      "invariant": "INV09",
-      "package": "ng-gateway-core",
-      "target": "lib",
-      "name": "southward::snapshot_gc::lifecycle_tests::expired_stop_retains_prune",
-      "source": "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs"
     }
   ],
   "baseline_source_paths": {

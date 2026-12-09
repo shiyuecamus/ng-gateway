@@ -99,6 +99,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
     loop {
         match connection.event().await? {
             Event::Closed => return Ok(()),
+            Event::Ack(_) => {}
             Event::PolicyChanged => {
                 connection.require_endpoint().await?;
                 for (scope, id) in subscriptions.keys() {

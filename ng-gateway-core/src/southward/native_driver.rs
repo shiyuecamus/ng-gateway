@@ -3,7 +3,10 @@
 use super::native_models::{NativeAction, NativeDevice, NativePoint};
 use crate::native_operation::{ComponentBackend, OperationScope};
 use bytes::Bytes;
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    value::NGValue,
+};
 use ng_gateway_native::{
     factory::FactoryError,
     operation::{
@@ -19,7 +22,9 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::{
     allocation::Shared as SdkShared,
     capability::{Context, Reply},
-    collection::{plan::CollectionPlan, CollectionContext},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::ControlBindingRequest,
     error::{DriverError, DriverResult},
     ffi::abi::{
@@ -27,6 +32,7 @@ use ng_gateway_sdk::{
         NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
         NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
+    ingress::IngressGeneration,
     southward::{
         concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey, Driver,
         RuntimeDevice,
@@ -92,6 +98,34 @@ impl RuntimeDriver {
                 .map(|(profile, _)| profile)
                 .map_err(driver_failure),
             ComponentBackend::Fixture(driver) => Ok(driver.collector_concurrency_profile()),
+        }
+    }
+
+    /// Query the active session's negotiated protocol capabilities (`None` before handshake).
+    pub(crate) fn session_capabilities(
+        &self,
+        generation: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>> {
+        match self.backend() {
+            ComponentBackend::Native(driver) => driver
+                .object
+                .southward_session_capabilities(driver.generation(), generation)
+                .map_err(driver_failure),
+            ComponentBackend::Fixture(driver) => driver.session_capabilities(generation),
+        }
+    }
+
+    /// Execute a compiled fixture protocol plan against per-tick dynamic context.
+    pub(crate) async fn execute_fixture_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
+        match self.backend() {
+            ComponentBackend::Fixture(driver) => driver.execute_compiled_plan(plan, context).await,
+            ComponentBackend::Native(_) => Err(DriverError::InvalidStateError(
+                "fixture plan executed against native driver".into(),
+            )),
         }
     }
 
@@ -251,6 +285,8 @@ impl NativeDriver {
         &self,
         items: &[CollectItem],
         expected: Arc<CollectionPlan>,
+        generation: IngressGeneration,
+        plan_key: CollectionPlanCacheKey,
         callback: &mut CollectionPrepareCall,
     ) -> DriverResult<Shared<NativeCollectionPlan>> {
         let original = &self.original;
@@ -280,6 +316,8 @@ impl NativeDriver {
         NativeCollectionPlan::prepare(
             self.object.clone(),
             self.generation(),
+            generation,
+            plan_key,
             &devices,
             expected,
             callback,

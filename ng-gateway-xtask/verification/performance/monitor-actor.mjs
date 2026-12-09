@@ -39,11 +39,13 @@ export async function subscribeMonitor(api, token, origin, channel, device, subs
               reader.batches.length >= MAX_BATCHES) {
             throw new Error('An original monitor sequence exceeded its observed coordinate');
           }
-          const [snapshot] = frame.messages;
-          if (snapshot.type !== 'snapshot' || snapshot[requestKey] !== id || snapshot.meta.id !== device) {
+          const [frameMsg] = frame.messages;
+          const isCurrentUpdate = frameMsg.type === 'snapshot' || (role !== 'baseline' && frameMsg.type === 'delta');
+          if (!isCurrentUpdate || frameMsg[requestKey] !== id || frameMsg.meta.id !== device) {
             throw new Error('Monitor received a different authorized device or lease');
           }
-          const sample = snapshot.telemetry[POINT_KEY];
+          const telemetryMap = frameMsg.type === 'delta' ? frameMsg.telemetry_upserts : frameMsg.telemetry;
+          const sample = telemetryMap[POINT_KEY];
           if (sample && (sample.freshness !== 'current' || !Number.isInteger(sample.value))) {
             throw new Error('Monitor lost the actual current register sample');
           }

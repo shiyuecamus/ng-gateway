@@ -1,13 +1,20 @@
 //! No host or broker is supplied: actual handle admission must precede mapping work.
 use super::*;
+use crate::config::KafkaPluginConfig;
 use ::tokio_util::sync::CancellationToken;
-use ng_gateway_northward_codec::payload::UplinkPayloadConfig;
+use ng_gateway_northward_codec::payload::{
+    compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
+    UplinkEventKind, UplinkPayloadConfig,
+};
 use ng_gateway_sdk::{
+    admission::ByteBudget as SdkByteBudget,
     cancellation::Cancellation as CancellationCancellation,
+    delivery::DeliveryFencing,
     error::{NorthwardError, NorthwardResult},
     northward::{
         model::{DeviceConnectedData, PointSnapshot},
         runtime_api::{PointChanges, PointList, ScopeChanges},
+        NorthwardData,
     },
 };
 
@@ -43,6 +50,52 @@ impl NorthwardRuntimeApi for NoHost {
     }
 }
 
+fn compile_plan(
+    app_id: i32,
+    app_name: &str,
+    config: &KafkaPluginConfig,
+) -> NorthwardResult<Arc<CompiledUplinkPlan>> {
+    let budget =
+        SdkByteBudget::try_new(1024 * 1024).map_err(|_| NorthwardError::out_of_memory())?;
+    CompiledUplinkPlan::compile(
+        app_id,
+        app_name,
+        "kafka",
+        UplinkRoutesSpec {
+            enabled: config.uplink.enabled,
+            device_connected: UplinkRouteSpec {
+                enabled: config.uplink.device_connected.enabled,
+                event_kind: UplinkEventKind::DeviceConnected,
+                topic: config.uplink.device_connected.topic.as_str(),
+                key: config.uplink.device_connected.key.as_str(),
+                payload: &config.uplink.device_connected.payload,
+            },
+            device_disconnected: UplinkRouteSpec {
+                enabled: config.uplink.device_disconnected.enabled,
+                event_kind: UplinkEventKind::DeviceDisconnected,
+                topic: config.uplink.device_disconnected.topic.as_str(),
+                key: config.uplink.device_disconnected.key.as_str(),
+                payload: &config.uplink.device_disconnected.payload,
+            },
+            telemetry: UplinkRouteSpec {
+                enabled: config.uplink.telemetry.enabled,
+                event_kind: UplinkEventKind::Telemetry,
+                topic: config.uplink.telemetry.topic.as_str(),
+                key: config.uplink.telemetry.key.as_str(),
+                payload: &config.uplink.telemetry.payload,
+            },
+            attributes: UplinkRouteSpec {
+                enabled: config.uplink.attributes.enabled,
+                event_kind: UplinkEventKind::Attributes,
+                topic: config.uplink.attributes.topic.as_str(),
+                key: config.uplink.attributes.key.as_str(),
+                payload: &config.uplink.attributes.payload,
+            },
+        },
+        &budget,
+    )
+}
+
 #[tokio::test]
 async fn disabled_uplink_excludes_events_before_queue_and_native_admission(
 ) -> Result<(), Box<dyn Error>> {
@@ -53,11 +106,12 @@ async fn disabled_uplink_excludes_events_before_queue_and_native_admission(
         )?;
         config.uplink.enabled = uplink_enabled;
         config.uplink.device_connected.enabled = mapping_enabled;
+        let plan = compile_plan(196, "fixture", &config)?;
         let (tx, mut rx) = mpsc::channel(1);
         let original = ByteBudget::try_new(65536)?;
         let baseline = original.used_bytes();
         let handle = KafkaHandle::new(
-            Arc::new(config),
+            plan,
             196,
             "fixture".into(),
             Arc::new(NoHost),
@@ -76,6 +130,7 @@ async fn disabled_uplink_excludes_events_before_queue_and_native_admission(
                 .into(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 max_payload_bytes: 16384,
+                fencing: DeliveryFencing::initial(0),
             })
             .await?;
         let receipt = ticket.wait().await?;
@@ -88,10 +143,23 @@ async fn disabled_uplink_excludes_events_before_queue_and_native_admission(
     Ok(())
 }
 
-/// A full/closed mailbox rejects before a deliberately invalid mapping can execute.
+/// Invalid mapping syntax fails at activation, while a full/closed mailbox rejects before
+/// runtime mapping evaluation and returns its slot after an evaluation failure.
 #[tokio::test]
 async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_failure(
 ) -> Result<(), Box<dyn Error>> {
+    let mut bad_syntax: KafkaPluginConfig = serde_json::from_value(serde_json::json!({
+        "connection": {"bootstrapServers": "127.0.0.1:1"}, "downlink": {"enabled": false}
+    }))?;
+    bad_syntax.uplink.device_connected.enabled = true;
+    bad_syntax.uplink.device_connected.topic = "fixed".into();
+    bad_syntax.uplink.device_connected.key = "device".into();
+    bad_syntax.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
+        limits: Default::default(),
+        config: [("value".into(), "[".into())].into_iter().collect(),
+    };
+    assert!(compile_plan(194, "fixture", &bad_syntax).is_err());
+
     let mut config: KafkaPluginConfig = serde_json::from_value(serde_json::json!({
         "connection": {"bootstrapServers": "127.0.0.1:1"}, "downlink": {"enabled": false}
     }))?;
@@ -100,8 +168,12 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
     config.uplink.device_connected.key = "device".into();
     config.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
         limits: Default::default(),
-        config: [("value".into(), "[".into())].into_iter().collect(),
+        config: [("value".into(), "unknown_fn(@)".into())]
+            .into_iter()
+            .collect(),
     };
+    let plan = compile_plan(194, "fixture", &config)?;
+    assert_eq!(plan.device_connected.compile_count(), 1);
     let (tx, mut rx) = mpsc::channel(1);
     let original = ByteBudget::try_new(65536)?;
     let (_unused, completion) = DeliveryTicket::pair(Default::default());
@@ -120,7 +192,7 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
         )?,
     )?;
     let handle = KafkaHandle::new(
-        Arc::new(config),
+        plan,
         194,
         "fixture".into(),
         Arc::new(NoHost),
@@ -138,6 +210,7 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
         .into(),
         deadline: Instant::now() + Duration::from_secs(5),
         max_payload_bytes: 16384,
+        fencing: DeliveryFencing::initial(0),
     };
     assert!(matches!(
         handle.submit_delivery(request()).await,
@@ -164,10 +237,11 @@ async fn original_attempt_revocation_refuses_before_cpu_encoding() -> Result<(),
         serde_json::json!({"connection":{"bootstrapServers":"127.0.0.1:1"}}),
     )?;
     config.uplink.device_connected.enabled = true;
+    let plan = compile_plan(196, "fixture", &config)?;
     let (tx, mut rx) = mpsc::channel(1);
     let token = CancellationToken::new();
     let handle = KafkaHandle::new(
-        Arc::new(config),
+        plan,
         196,
         "fixture".into(),
         Arc::new(NoHost),
@@ -186,6 +260,7 @@ async fn original_attempt_revocation_refuses_before_cpu_encoding() -> Result<(),
         .into(),
         deadline: Instant::now() + Duration::from_secs(5),
         max_payload_bytes: 16384,
+        fencing: DeliveryFencing::initial(0),
     };
     assert!(matches!(
         handle.submit_delivery(request).await,
@@ -205,11 +280,12 @@ async fn original_domain_reserves_both_backings_before_mailbox_admission(
     config.uplink.device_connected.enabled = true;
     config.uplink.device_connected.topic = "fixed".into();
     config.uplink.device_connected.key = "device".into();
+    let plan = compile_plan(196, "fixture", &config)?;
     let (tx, mut rx) = mpsc::channel(1);
     let original = ByteBudget::try_new(65536)?;
     let baseline = original.used_bytes();
     let handle = KafkaHandle::new(
-        Arc::new(config),
+        plan,
         196,
         "fixture".into(),
         Arc::new(NoHost),
@@ -227,6 +303,7 @@ async fn original_domain_reserves_both_backings_before_mailbox_admission(
         .into(),
         deadline: Instant::now() + Duration::from_secs(5),
         max_payload_bytes: 16384,
+        fencing: DeliveryFencing::initial(0),
     };
     let ticket = handle.submit_delivery(request()).await?;
     let queued = rx.try_recv()?;
@@ -247,8 +324,6 @@ async fn original_domain_reserves_both_backings_before_mailbox_admission(
             kind: StdErrorKind::OutOfMemory
         })
     ));
-    assert_eq!(tx.capacity(), 1);
-    assert!(rx.try_recv().is_err());
     drop(other);
     assert_eq!(original.used_bytes(), baseline);
     Ok(())

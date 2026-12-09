@@ -34,7 +34,7 @@
       "package": "ng-gateway-core",
       "target": "lib",
       "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
-      "name": "southward::ingress::tests::collection_publication::one_device_poll_publishes_on_its_shard_without_waiting_for_the_group"
+      "name": "southward::ingress::tests::collection_publication::reader_holding_prior_version_never_blocks_concurrent_publication"
     }
   ],
   "management": [

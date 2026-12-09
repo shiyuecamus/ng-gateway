@@ -9,12 +9,13 @@ use ng_gateway_sdk::{
     admission::DataLease,
     allocation::{BackingOwner, Shared},
     delivery::DeliveryPayload,
+    delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::{
         event_ingress::NorthwardEventSender,
         model::{PointMeta, WritePoint, WritePointResult},
         runtime_api::NorthwardRuntimeApi,
-        NorthwardData, NorthwardEvent,
+        NorthwardEvent,
     },
 };
 use oneshot::Sender;
@@ -383,7 +384,7 @@ impl WriteDispatcher {
             _ = cancel.cancelled() => return Err(NorthwardError::NotConnected.into()),
             _ = sleep_until(deadline) => return Err(self.timeout_error().into()),
         };
-        let NorthwardData::WritePointResponse(response) = response.as_ref() else {
+        let DeliveryView::WritePointResponse(response) = response.view() else {
             return Err(NorthwardError::MemoryAdmission {
                 kind: StdErrorKind::InvalidInput,
             }
@@ -447,7 +448,7 @@ impl WriteDispatcher {
 
     /// Late responses release the exact retained request, including after client cancellation.
     pub fn on_write_point_response(&self, data: DeliveryPayload) -> NorthwardResult<()> {
-        let NorthwardData::WritePointResponse(response) = data.as_ref() else {
+        let DeliveryView::WritePointResponse(response) = data.view() else {
             return Err(NorthwardError::MemoryAdmission {
                 kind: StdErrorKind::InvalidInput,
             });

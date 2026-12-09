@@ -1,17 +1,19 @@
-#ifndef NG_GATEWAY_PLUGIN_V2_H
-#define NG_GATEWAY_PLUGIN_V2_H
+#ifndef NG_GATEWAY_PLUGIN_V3_H
+#define NG_GATEWAY_PLUGIN_V3_H
 
 #include <stdint.h>
 
-#define NG_ABI_MAJOR 2
+#define NG_ABI_MAJOR 3
 
 #define NG_ABI_MINOR 0
 
 #define NG_SDK_CONTRACT_MAJOR 0
 
-#define NG_SDK_CONTRACT_MINOR 3
+#define NG_SDK_CONTRACT_MINOR 4
 
 #define NG_SDK_CONTRACT_PATCH 0
+
+#define NG_NORTHWARD_ENCODING_CANONICAL_BINARY 1
 
 #define NG_PLUGIN_SOUTHWARD 1
 
@@ -476,14 +478,14 @@ typedef struct {
   NgByteSlice boot_contract;
   NgByteSlice sdk_version;
   NgByteSlice build_id;
-} NgPluginIdentityV2;
+} NgPluginIdentityV3;
 
 /**
  * Host callback consuming the identity before the synchronous call returns.
  */
 typedef struct {
   void *context;
-  uint32_t (*receive)(void*, const NgPluginIdentityV2*);
+  uint32_t (*receive)(void*, const NgPluginIdentityV3*);
 } NgIdentityReceiver;
 
 /**
@@ -495,14 +497,14 @@ typedef struct {
   NgByteSlice name;
   NgByteSlice description;
   NgByteSlice schemas_json;
-} NgPluginMetadataV2;
+} NgPluginMetadataV3;
 
 /**
  * Host callback consuming metadata before the library retires its borrow.
  */
 typedef struct {
   void *context;
-  uint32_t (*receive)(void*, const NgPluginMetadataV2*);
+  uint32_t (*receive)(void*, const NgPluginMetadataV3*);
 } NgMetadataReceiver;
 
 /**
@@ -802,15 +804,28 @@ typedef struct {
 } NgNorthwardInstanceRequest;
 
 /**
- * A northward operation. Delivery admission alone uses the fixed-length attempt
- * identity, limits and the original owner's remaining monotonic deadline callback.
+ * Complete host fencing identity attached to one northward delivery attempt.
+ */
+typedef struct {
+  uint64_t app_instance_id;
+  uint64_t sink_session_generation;
+  uint64_t route_generation;
+  uint64_t repair_generation;
+} NgDeliveryFencing;
+
+/**
+ * A northward operation. Delivery admission carries fixed-length fencing, compact binary encoding
+ * discriminant, limits, and the original owner's remaining monotonic deadline callback.
  */
 typedef struct {
   NgOperationRequest request;
   uint8_t delivery_id[16];
+  NgDeliveryFencing fencing;
   uint64_t max_payload_bytes;
   uint64_t receiving_bytes;
   uint64_t retained_bytes;
+  uint32_t payload_encoding;
+  uint32_t reserved;
   uint32_t (*remaining_ns)(void*, uint64_t*);
 } NgNorthwardOperationRequest;
 
@@ -1181,21 +1196,57 @@ typedef struct {
 } NgSouthwardSchedule;
 
 /**
- * The exact host-configured point in a reusable group.
+ * Dense generational point handle across ABI v3 boundaries.
+ */
+typedef struct {
+  uint32_t slot;
+  uint32_t generation;
+} NgPointKey;
+
+/**
+ * Protocol-negotiated session capabilities published by a connected driver session.
+ */
+typedef struct {
+  uint64_t version;
+  uint64_t namespace_version;
+  uint32_t pdu_bytes;
+  uint32_t max_items_per_request;
+  uint16_t max_in_flight_requests;
+  uint8_t known;
+  uint8_t reserved[5];
+} NgSessionCapabilities;
+
+/**
+ * Complete invalidation key binding a compiled native collection plan to one generation.
+ */
+typedef struct {
+  uint64_t activation_generation;
+  uint64_t session_generation;
+  NgSessionCapabilities capabilities;
+  uint16_t concurrency_profile;
+  uint8_t reserved[6];
+} NgCollectionPlanCacheKey;
+
+/**
+ * The exact host-configured point in a reusable compiled group.
  */
 typedef struct {
   int32_t device_id;
   int32_t point_id;
+  NgPointKey point_key_id;
   uint32_t kind;
-  uint32_t reserved;
+  uint8_t scope;
+  uint8_t reserved[3];
   NgByteSlice key;
 } NgCollectionPointSpec;
 
 /**
- * The host lends its original model objects and expected coverage during preparation.
+ * The host lends its original model objects, cache key, and expected coverage during compilation.
  */
 typedef struct {
   uint64_t generation;
+  NgSampleGeneration ingress_generation;
+  NgCollectionPlanCacheKey cache_key;
   const NgSouthwardDevice *devices;
   uint64_t device_count;
   const NgCollectionPointSpec *expected;
@@ -1678,6 +1729,10 @@ typedef struct {
                                         NgOperationHandle*);
   uint32_t (*start_southward_operation)(NgNativeObject, NgOperationRequest, NgOperationHandle*);
   uint32_t (*southward_schedule)(NgNativeObject, uint64_t, NgNativeObject, NgSouthwardSchedule*);
+  uint32_t (*southward_session_capabilities)(NgNativeObject,
+                                             uint64_t,
+                                             NgSampleGeneration,
+                                             NgSessionCapabilities*);
   uint32_t (*prepare_southward_collection)(NgNativeObject,
                                            NgSouthwardCollectionPlan,
                                            NgNativeObject*);
@@ -1704,12 +1759,12 @@ typedef struct {
                                    NgDriverConversionRequest,
                                    NgDriverConversionReceiver);
   uint32_t (*poll_log_retirement)(void);
-} NgPluginApiV2;
+} NgPluginApiV3;
 
 /**
- * Signature of the exported native symbol ng_gateway_plugin_v2.
+ * Signature of the exported native symbol ng_gateway_plugin_v3.
  */
-typedef const NgPluginApiV2 *(*NgPluginEntryV2)(uint16_t, uint32_t);
+typedef const NgPluginApiV3 *(*NgPluginEntryV3)(uint16_t, uint32_t);
 
 /**
  * Successful wait result in NgOperationOutcome.bytes. Admission instead
@@ -1723,9 +1778,9 @@ typedef struct {
 #ifdef __cplusplus
 extern "C" {
 #endif
-const NgPluginApiV2 *ng_gateway_plugin_v2(uint16_t requested_major, uint32_t minimum_table_size);
+const NgPluginApiV3 *ng_gateway_plugin_v3(uint16_t requested_major, uint32_t minimum_table_size);
 #ifdef __cplusplus
 }
 #endif
 
-#endif  /* NG_GATEWAY_PLUGIN_V2_H */
+#endif  /* NG_GATEWAY_PLUGIN_V3_H */

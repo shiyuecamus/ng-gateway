@@ -11,6 +11,7 @@ use ng_gateway_northward_codec::{
     payload::{build_context, PayloadBuffer, UplinkEventKind},
 };
 use ng_gateway_sdk::{
+    delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::{
         model::{PointSnapshot, TelemetryData},
@@ -83,10 +84,10 @@ fn kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock(
         let mut bytes = PayloadBuffer::new(16384);
         encode_uplink(
             format,
-            &Arc::from("kafka"),
+            "kafka",
             1,
-            &Arc::from("app"),
-            &data,
+            "app",
+            DeliveryView::from_data(&data),
             &Runtime,
             &mut bytes,
         )?;
@@ -123,7 +124,7 @@ fn kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock(
         &Arc::from("app"),
         &Arc::from("pulsar"),
         UplinkEventKind::Telemetry,
-        &data,
+        DeliveryView::from_data(&data),
         &runtime,
         MappingControl::default(),
     )

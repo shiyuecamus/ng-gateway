@@ -10,6 +10,7 @@ use super::{
     super::{lifecycle::StartPolicy, southward::NGSouthwardManager},
     actor::AppActor,
     alarm_monitor::QuotaAlarmMonitor,
+    canonical_batch::CanonicalSampleBatch,
     extension::HostExtensionStoreHub,
     latest_delivery::SnapshotRoster,
     native::{configuration_outcome, configuration_start_error},
@@ -19,11 +20,11 @@ use super::{
 use crate::{
     native_operation::{ComponentBackend, OperationScope},
     northward::{bus::NorthwardEventsBus, loader::NorthwardRegistry},
-    southward::{snapshot_cache::SnapshotDispatch, SubscriptionFilter},
+    southward::SubscriptionFilter,
 };
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::{runtime::Handle, sync::Mutex as SyncMutex, task, time::Instant as TimeInstant};
+use tokio::{runtime::Handle, sync::Mutex as SyncMutex, time::Instant as TimeInstant};
 use uuid::Uuid;
 
 use dashmap::DashMap;
@@ -43,7 +44,7 @@ use ng_gateway_domain::{
     settings::ExtensionStoreSettings,
     NorthwardManager,
 };
-use ng_gateway_models::{lifecycle::DeliveryDrain, sample::Freshness};
+use ng_gateway_models::lifecycle::DeliveryDrain;
 use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_repository::app_ext::AppExtensionStore;
 use ng_gateway_runtime::{
@@ -179,10 +180,7 @@ impl NGNorthwardManager {
             && self
                 .get_app(source.app_id())
                 .is_some_and(|current| Arc::ptr_eq(&current, source))
-            && self
-                .router
-                .resolve_iter(device_id)
-                .any(|app_id| app_id == source.app_id())
+            && self.router.permits(source.app_id(), device_id)
     }
 
     /// Create a new NorthwardManager
@@ -223,11 +221,13 @@ impl NGNorthwardManager {
 
     // === Data routing ===
 
-    /// Admit an exact current-state dispatch to every subscribed actor.
-    /// True means local admission only; each actor independently retries until
-    /// its real delivery ticket confirms or an explicit terminal error blocks it.
-    pub(crate) async fn route_snapshot(&self, dispatch: SnapshotDispatch) -> bool {
-        let device_id = dispatch.data.device_id();
+    /// Synchronously admit one shared [`CanonicalSampleBatch`] to every subscribed actor
+    /// using the pre-compiled `ArcSwap` route table without awaiting or re-dirtying southward state.
+    ///
+    /// A slow, full, or unannounced sink records only its own local `repair_devices` marker,
+    /// leaving healthy sinks completely isolated from backpressure or network stalls (P06.1–P06.3).
+    pub(crate) fn route_canonical_batch(&self, batch: &Arc<CanonicalSampleBatch>) -> bool {
+        let device_id = batch.device_id;
         let ready_generation = self
             .southward_manager
             .get_device_channel_id(device_id)
@@ -238,24 +238,13 @@ impl NGNorthwardManager {
                     .map(|channel| Arc::clone(&channel.ingress))
             })
             .and_then(|ingress| ingress.generation().ok());
-        let has_current = match dispatch.data.as_ref() {
-            NorthwardData::Telemetry(data) => data
-                .values
-                .iter()
-                .any(|sample| sample.freshness == Freshness::Current),
-            NorthwardData::Attributes(data) => data
-                .client_attributes
-                .iter()
-                .chain(&data.shared_attributes)
-                .chain(&data.server_attributes)
-                .any(|sample| sample.freshness == Freshness::Current),
-            _ => false,
-        };
-        if has_current && ready_generation.is_none() {
+        if batch.has_current && ready_generation.is_none() {
             return false;
         }
-        let mut accepted = true;
-        for app_id in self.router.resolve_iter(device_id) {
+        let table = self.router.load_table();
+        let mut all_admitted = true;
+        for target in table.targets_for_device(device_id) {
+            let app_id = target.app_id;
             let announced = self
                 .subscription_tracker
                 .get_state(app_id, device_id)
@@ -266,21 +255,29 @@ impl NGNorthwardManager {
                     }
                     None => state.status == DeviceSyncStatus::Disconnected,
                 });
-            let actor = self.get_app(app_id);
-            if let Some(actor) = actor.filter(|_| announced) {
-                match actor.send_snapshot(&dispatch) {
-                    Ok(admitted) => accepted &= admitted,
-                    Err(error) => {
-                        accepted = false;
-                        warn!(app_id, %error, "Latest-state admission will be retried");
-                    }
-                }
-            } else {
-                accepted = false;
+            let Some(actor) = self.get_app(app_id) else {
+                all_admitted = false;
+                continue;
+            };
+            if !announced {
+                let _ = actor.mark_repair_device(device_id);
+                all_admitted = false;
+                continue;
             }
-            task::consume_budget().await;
+            match actor.send_snapshot(batch) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = actor.mark_repair_device(device_id);
+                    all_admitted = false;
+                }
+                Err(error) => {
+                    let _ = actor.mark_repair_device(device_id);
+                    all_admitted = false;
+                    warn!(app_id, %error, "Latest-state admission deferred to local sink repair");
+                }
+            }
         }
-        accepted
+        all_admitted
     }
 
     /// Derive lifecycle changes from authoritative topology on every wake and
@@ -667,14 +664,14 @@ impl NGNorthwardManager {
                     continue;
                 }
 
-                // 1. Send DeviceConnected event
+                // 1. Non-blocking DeviceConnected admission so slow sinks never block the forwarder.
                 let payload = Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
                     device_id: snapshot.device_id,
                     device_name: snapshot.device_name.to_string(),
                     device_type: snapshot.device_type.to_string(),
                 }));
 
-                match actor.send_data(payload).await {
+                match actor.try_send_data_immediate(payload) {
                     Ok(true) => {
                         debug!(
                             app_id,
@@ -688,27 +685,26 @@ impl NGNorthwardManager {
                             app_id,
                             device_id = snapshot.device_id,
                             channel_id = snapshot.channel_id,
-                            "Subscription sync could not admit DeviceConnected"
+                            "Subscription sync deferred DeviceConnected without blocking other sinks"
                         );
                         continue;
                     }
                     Err(e) => return Err(e),
                 }
 
-                // Snapshot evidence is captured together with its exact revisions.
-                for dispatch in self
+                // Snapshot evidence is captured once as a shared canonical batch.
+                if let Some(batch) = self
                     .southward_manager
-                    .snapshot_dispatches(snapshot.device_id)
+                    .snapshot_canonical_batch(snapshot.device_id)
                 {
-                    match actor.send_snapshot(&dispatch) {
+                    match actor.send_snapshot(&batch) {
                         Ok(true) => {}
-                        Ok(false) => self
-                            .southward_manager
-                            .retry_snapshot_dispatch(snapshot.device_id),
+                        Ok(false) => {
+                            let _ = actor.mark_repair_device(snapshot.device_id);
+                        }
                         Err(error) => {
-                            self.southward_manager
-                                .retry_snapshot_dispatch(snapshot.device_id);
-                            warn!(app_id, device_id = snapshot.device_id, %error, "Initial latest-state admission will be retried");
+                            let _ = actor.mark_repair_device(snapshot.device_id);
+                            warn!(app_id, device_id = snapshot.device_id, %error, "Initial latest-state admission deferred to local sink repair");
                         }
                     }
                 }
@@ -737,7 +733,7 @@ impl NGNorthwardManager {
                 device_type: state.device_type.to_string(),
             }));
 
-            match actor.send_data(payload).await {
+            match actor.try_send_data_immediate(payload) {
                 Ok(true) => {
                     self.subscription_tracker
                         .mark_disconnected(app_id, device_id);
@@ -753,7 +749,7 @@ impl NGNorthwardManager {
                         app_id,
                         device_id,
                         channel_id = state.channel_id,
-                        "Subscription sync dropped DeviceDisconnected due to queue policy"
+                        "Subscription sync deferred DeviceDisconnected without blocking other sinks"
                     );
                 }
                 Err(e) => return Err(e),
@@ -928,6 +924,12 @@ impl NGNorthwardManager {
         let app_id = sub.app_id;
         let previous = self.router.get_subscription_info(app_id);
         self.router.update(sub)?;
+        if let Some(actor) = self.get_app(app_id) {
+            let table = self.router.load_table();
+            actor.revoke_scope(table.app_route_generation(app_id), |device_id| {
+                table.permits(app_id, device_id)
+            })?;
+        }
 
         if let Some(current) = self.router.get_subscription_info(app_id) {
             if let Some(plan) = compute_sync_plan(
@@ -961,6 +963,13 @@ impl NGNorthwardManager {
 
     fn remove_route(&self, app_id: i32) {
         self.router.remove(app_id);
+        if let Some(actor) = self.get_app(app_id) {
+            if let Err(error) =
+                actor.sync_route_generation(self.router.app_route_generation(app_id))
+            {
+                warn!(app_id, %error, "Unable to sync revoked route generation to app actor");
+            }
+        }
         self.subscription_tracker.clear_app(app_id);
         self.subscription_sync_locks.remove(&app_id);
     }

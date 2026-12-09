@@ -27,7 +27,7 @@ pub(crate) mod role;
 pub(crate) mod system;
 pub(crate) mod topology;
 pub(crate) mod user;
-mod ws;
+pub(crate) mod ws;
 
 use crate::{
     api::boot::{

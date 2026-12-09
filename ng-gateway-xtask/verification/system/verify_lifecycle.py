@@ -128,7 +128,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target/phase-03/cargo"))
+    # Reuse the single workspace target. See verification/build-artifacts.md.
+    os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     try:
         if args.worker:
             return system(args.worker)

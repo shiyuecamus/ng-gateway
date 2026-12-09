@@ -10,12 +10,15 @@ use crate::{
 };
 use ::chrono::Utc;
 use ::tokio_util::sync::CancellationToken as SyncCancellationToken;
-use ng_gateway_northward_codec::payload::UplinkPayloadConfig;
+use ng_gateway_northward_codec::payload::{
+    compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
+    UplinkEventKind, UplinkPayloadConfig,
+};
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     admission::ByteBudget as SdkBudget,
     cancellation::Cancellation,
-    delivery::{DeliveryRequest, DeliveryTicket},
+    delivery::{DeliveryFencing, DeliveryRequest, DeliveryTicket},
     error::NorthwardError,
     installation::InstallationRoot,
     northward::{
@@ -130,6 +133,7 @@ async fn connector_stop_preserves_original_association_after_session_exit() -> T
                 })).into(),
                 deadline: Instant::now() + Duration::from_secs(5),
                 max_payload_bytes: 16384,
+                fencing: DeliveryFencing::initial(0),
             })
             .await?;
         delivery.wait().await?;
@@ -254,6 +258,7 @@ async fn start_and_publish(
             .into(),
             deadline: Instant::now() + Duration::from_secs(5),
             max_payload_bytes: 16384,
+            fencing: DeliveryFencing::initial(0),
         })
         .await?
         .wait()
@@ -402,8 +407,48 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
     config.uplink.device_connected.key = "device".into();
     config.uplink.device_connected.payload = UplinkPayloadConfig::MappedJson {
         limits: Default::default(),
-        config: [("value".into(), "[".into())].into_iter().collect(),
+        config: [("value".into(), "unknown_fn(@)".into())]
+            .into_iter()
+            .collect(),
     };
+    let sdk_budget = SdkBudget::try_new(1024 * 1024)?;
+    let plan = CompiledUplinkPlan::compile(
+        194,
+        "fixture",
+        "pulsar",
+        UplinkRoutesSpec {
+            enabled: config.uplink.enabled,
+            device_connected: UplinkRouteSpec {
+                enabled: config.uplink.device_connected.enabled,
+                event_kind: UplinkEventKind::DeviceConnected,
+                topic: config.uplink.device_connected.topic.as_str(),
+                key: config.uplink.device_connected.key.as_str(),
+                payload: &config.uplink.device_connected.payload,
+            },
+            device_disconnected: UplinkRouteSpec {
+                enabled: config.uplink.device_disconnected.enabled,
+                event_kind: UplinkEventKind::DeviceDisconnected,
+                topic: config.uplink.device_disconnected.topic.as_str(),
+                key: config.uplink.device_disconnected.key.as_str(),
+                payload: &config.uplink.device_disconnected.payload,
+            },
+            telemetry: UplinkRouteSpec {
+                enabled: config.uplink.telemetry.enabled,
+                event_kind: UplinkEventKind::Telemetry,
+                topic: config.uplink.telemetry.topic.as_str(),
+                key: config.uplink.telemetry.key.as_str(),
+                payload: &config.uplink.telemetry.payload,
+            },
+            attributes: UplinkRouteSpec {
+                enabled: config.uplink.attributes.enabled,
+                event_kind: UplinkEventKind::Attributes,
+                topic: config.uplink.attributes.topic.as_str(),
+                key: config.uplink.attributes.key.as_str(),
+                payload: &config.uplink.attributes.payload,
+            },
+        },
+        &sdk_budget,
+    )?;
     let (tx, mut rx) = mpsc::channel(1);
     let (_unused, completion) = DeliveryTicket::pair(Default::default());
     tx.try_send(OutboundPublish {
@@ -419,7 +464,7 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
         deadline: Instant::now() + Duration::from_secs(5),
     })?;
     let handle = PulsarHandle::new(
-        Arc::new(config),
+        plan,
         194,
         "fixture".into(),
         Arc::new(NoMetadataRuntime),
@@ -437,6 +482,7 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
         .into(),
         deadline: Instant::now() + Duration::from_secs(5),
         max_payload_bytes: 16384,
+        fencing: DeliveryFencing::initial(0),
     };
     assert!(
         matches!(
@@ -510,6 +556,7 @@ async fn cancelled_attempt_rejects_cpu_submission_before_native_work() -> TestRe
                     .into(),
                     deadline: Instant::now() + Duration::from_secs(5),
                     max_payload_bytes: 16384,
+                    fencing: DeliveryFencing::initial(0),
                 })
                 .await;
             assert!(matches!(submitted,Err(NorthwardError::NotConnected)),
@@ -565,6 +612,7 @@ async fn original_domain_refuses_encoded_backing_before_queue_and_recovers() -> 
             .into(),
             deadline: Instant::now() + Duration::from_secs(5),
             max_payload_bytes: 16384,
+            fencing: DeliveryFencing::initial(0),
         };
         let pressure = original
             .reserve(original.limit() - original.used_bytes())

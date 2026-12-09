@@ -5,11 +5,14 @@ use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     sample::{
         time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus},
-        Freshness, PointSample, SampleOrigin, SampleUpdateKind, SourceQuality, TimeQuality,
+        Freshness, SampleUpdateKind,
     },
     value::data_type::DataType,
 };
 use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::delivery_view::{
+    BorrowedPointSample, BorrowedSampleOrigin, BorrowedSourceQuality, BorrowedTimeQuality,
+};
 use opcua_nodes::{
     address_space::AddressSpace, import::ImportedItem, AccessLevel, Base, NodeType,
     ReferenceDirection, VariableBuilder,
@@ -28,16 +31,16 @@ use std::io::Write;
 #[serde(rename_all = "camelCase")]
 struct SampleMetadata<'a> {
     value_type: Option<DataType>,
-    source_quality: &'a SourceQuality,
+    source_quality: BorrowedSourceQuality<'a>,
     freshness: Freshness,
     source_time: Option<DateTime<Utc>>,
     source_time_status: SourceTimeStatus,
     data_time: Option<DataTimestamp>,
-    time_quality: &'a Option<TimeQuality>,
+    time_quality: Option<BorrowedTimeQuality<'a>>,
     protocol_time: Option<ProtocolTimestamp>,
     received_time: Option<DateTime<Utc>>,
     state_changed_at: DateTime<Utc>,
-    origin: &'a SampleOrigin,
+    origin: BorrowedSampleOrigin<'a>,
     update_kind: SampleUpdateKind,
 }
 
@@ -129,7 +132,7 @@ pub(crate) fn metadata_node(
 pub(crate) fn apply_sample(
     space: &mut AddressSpace,
     point: &NodeId,
-    sample: &PointSample,
+    sample: &BorrowedPointSample<'_>,
 ) -> EncodingResult<AppliedSample> {
     let budget = space.allocation_budget().clone();
     let metadata_id = metadata_node_id(point, &budget)?;
@@ -143,16 +146,16 @@ pub(crate) fn apply_sample(
     }
     let metadata = SampleMetadata {
         value_type: sample.value_type,
-        source_quality: &sample.source_quality,
+        source_quality: sample.source_quality,
         freshness: sample.freshness,
         source_time: sample.source_time,
         source_time_status: sample.source_time_status,
         data_time: sample.data_time(),
-        time_quality: &sample.time_quality,
+        time_quality: sample.time_quality,
         protocol_time: sample.protocol_time,
         received_time: sample.received_time,
         state_changed_at: sample.state_changed_at,
-        origin: &sample.origin,
+        origin: sample.origin,
         update_kind: sample.update_kind,
     };
     let scope = DecodeScope::new(&budget);
@@ -204,6 +207,7 @@ mod tests {
         value::NGValue,
     };
     use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::delivery_view::BorrowedPointSample;
     use opcua_nodes::{address_space::AddressSpace, NodeInsertTarget, NodeType, VariableBuilder};
     use opcua_types::{
         admission::{DecodeScope, Decoded},
@@ -281,7 +285,7 @@ mod tests {
                 accuracy: Some(10),
                 raw: None,
             });
-            apply_sample(&mut space, &id, &sample)?;
+            apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample))?;
             let metadata = read(&space, metadata_node_id(&id, &budget)?.as_ref())?;
             let Some(Variant::String(json)) = metadata.value.as_ref() else {
                 return Err("metadata must be JSON string".into());
@@ -334,7 +338,7 @@ mod tests {
         let sample =
             PointSample::observed(1, Arc::from("value"), NGValue::Boolean(true), Utc::now());
         assert!(matches!(
-            apply_sample(&mut space, &id, &sample),
+            apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample)),
             Err(error) if error.status() == StatusCode::BadNodeIdUnknown
         ));
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
@@ -366,7 +370,7 @@ mod tests {
             .reserve(budget.limit() - budget.used_bytes() - 128)
             .ok_or("quota fill failed")?;
         assert!(
-            matches!(apply_sample(&mut space, &id, &sample), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+            matches!(apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample)), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
         );
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
         assert_eq!(
@@ -379,14 +383,14 @@ mod tests {
         };
         variable.set_value_rank(1)?;
         assert!(
-            matches!(apply_sample(&mut space, &id, &sample), Err(error) if error.status() == StatusCode::BadTypeMismatch)
+            matches!(apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample)), Err(error) if error.status() == StatusCode::BadTypeMismatch)
         );
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
         let Some(NodeType::Variable(variable)) = space.find_node_mut(metadata_id.as_ref()) else {
             return Err("metadata variable missing".into());
         };
         variable.set_value_rank(-1)?;
-        let applied = apply_sample(&mut space, &id, &sample)?;
+        let applied = apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample))?;
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(true)));
         assert!(
             matches!(space.variables_mut(&id, &id), Err(error) if error.status() == StatusCode::BadInvalidArgument)

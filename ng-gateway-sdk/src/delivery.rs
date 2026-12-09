@@ -3,33 +3,53 @@
 use crate::{
     admission::DataLease,
     allocation::{BackingOwner, Shared},
-    error::{NorthwardError, NorthwardResult},
+    delivery_view::DeliveryView,
+    ffi::northward_binary::ValidatedBinaryFrame,
     northward::NorthwardData,
 };
+use ng_gateway_models::generation::{RepairGeneration, RouteGeneration, SessionGeneration};
 use oneshot::{Receiver, Sender};
 
-use std::{
-    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
-    sync::Arc,
-    time::Instant,
-};
+use std::{io::ErrorKind as StdErrorKind, sync::Arc, time::Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
 /// An immutable delivery payload and any receiving responsibility it carries.
-/// Native consumers retain this owner while using samples or response fields.
+/// Native consumers retain this owner while borrowing [`DeliveryView`] slices.
 #[derive(Clone, Debug)]
 pub struct DeliveryPayload(PayloadOwner);
 
 #[derive(Clone, Debug)]
 enum PayloadOwner {
+    /// In-process host/test payload borrowing directly from `Arc<NorthwardData>`.
     Original(Arc<NorthwardData>),
-    Received(Shared<BackingOwner<NorthwardData, Shared<DataLease>>>),
+    /// Cross-FFI zero-materialization validated binary frame (`Telemetry`/`Attributes`/`Device*`).
+    CanonicalFrame(Shared<BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>>),
+    /// Cross-FFI owned control/alarm payload (`WritePointResponse`/`RpcResponse`/`Alarm`).
+    ReceivedOwned(Shared<BackingOwner<NorthwardData, Shared<DataLease>>>),
 }
 
 impl DeliveryPayload {
-    pub(crate) fn received(value: Shared<BackingOwner<NorthwardData, Shared<DataLease>>>) -> Self {
-        Self(PayloadOwner::Received(value))
+    pub(crate) fn received_frame(
+        value: Shared<BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>>,
+    ) -> Self {
+        Self(PayloadOwner::CanonicalFrame(value))
+    }
+
+    pub(crate) fn received_owned(
+        value: Shared<BackingOwner<NorthwardData, Shared<DataLease>>>,
+    ) -> Self {
+        Self(PayloadOwner::ReceivedOwned(value))
+    }
+
+    /// Borrow a zero-allocation [`DeliveryView`] regardless of whether this payload
+    /// originated in-process or crossed the ABI v3 native boundary.
+    pub fn view(&self) -> DeliveryView<'_> {
+        match &self.0 {
+            PayloadOwner::Original(data) => DeliveryView::from_data(data),
+            PayloadOwner::CanonicalFrame(frame) => frame.view(),
+            PayloadOwner::ReceivedOwned(data) => DeliveryView::from_data(data),
+        }
     }
 }
 
@@ -39,11 +59,27 @@ impl From<Arc<NorthwardData>> for DeliveryPayload {
     }
 }
 
-impl AsRef<NorthwardData> for DeliveryPayload {
-    fn as_ref(&self) -> &NorthwardData {
-        match &self.0 {
-            PayloadOwner::Original(data) => data,
-            PayloadOwner::Received(data) => data,
+/// Complete host fencing identity attached to every northward delivery attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeliveryFencing {
+    /// Unique host-assigned incarnation of the northward app actor instance.
+    pub app_instance_id: u64,
+    /// Active sink transport session generation.
+    pub sink_session_generation: SessionGeneration,
+    /// Active compiled route generation authorizing this delivery.
+    pub route_generation: RouteGeneration,
+    /// Active per-sink repair generation.
+    pub repair_generation: RepairGeneration,
+}
+
+impl DeliveryFencing {
+    /// Construct an initial valid fencing identity (`1` across all generations).
+    pub const fn initial(app_instance_id: u64) -> Self {
+        Self {
+            app_instance_id,
+            sink_session_generation: SessionGeneration::initial(),
+            route_generation: RouteGeneration::initial(),
+            repair_generation: RepairGeneration::initial(),
         }
     }
 }
@@ -53,50 +89,14 @@ impl AsRef<NorthwardData> for DeliveryPayload {
 pub struct DeliveryRequest {
     /// Host-generated identity correlating the attempt with pending revisions.
     pub delivery_id: Uuid,
+    /// Host-enforced instance, session, route, and repair fencing generations.
+    pub fencing: DeliveryFencing,
     /// Immutable data selected for this attempt.
     pub data: DeliveryPayload,
     /// Absolute deadline including admission and transport confirmation.
     pub deadline: Instant,
     /// Host-reserved upper bound for all encoded messages in this attempt.
     pub max_payload_bytes: usize,
-}
-
-impl DeliveryRequest {
-    /// Check the canonical encoded size without allocating an encoded copy.
-    pub fn validate_json_budget(&self) -> NorthwardResult<usize> {
-        let mut counter = BudgetCounter {
-            written: 0,
-            limit: self.max_payload_bytes,
-        };
-        serde_json::to_writer(&mut counter, self.data.as_ref()).map_err(|error| {
-            NorthwardError::SerializationError {
-                reason: format!(
-                    "delivery exceeds its reserved JSON budget or cannot encode: {error}"
-                ),
-            }
-        })?;
-        Ok(counter.written)
-    }
-}
-
-struct BudgetCounter {
-    written: usize,
-    limit: usize,
-}
-
-impl Write for BudgetCounter {
-    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
-        let remaining = self.limit.saturating_sub(self.written);
-        if bytes.len() > remaining {
-            return Err(IoError::other("delivery byte budget exhausted"));
-        }
-        self.written += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> StdResult<()> {
-        Ok(())
-    }
 }
 
 /// The actual boundary reached by a delivery.
@@ -213,6 +213,8 @@ mod tests {
     use crate::{
         admission::{ByteBudget, DataLease},
         allocation::{BackingOwner, Shared},
+        delivery_view::DeliveryView,
+        ffi::northward_binary::{encode_into, ValidatedBinaryFrame},
         northward::{model::DeviceConnectedData, NorthwardData},
     };
 
@@ -237,23 +239,24 @@ mod tests {
         let initial = original.used_bytes();
         let credit = original.reserve(1024).ok_or(StdErrorKind::OutOfMemory)?;
         let receiving = Shared::try_new(&original, || DataLease::from(credit))?;
-        let owned = Shared::try_new(&original, || {
-            BackingOwner::new(
-                NorthwardData::DeviceConnected(DeviceConnectedData {
-                    device_id: 41,
-                    device_name: "leased-device".into(),
-                    device_type: "fixture".into(),
-                }),
-                receiving,
-            )
-        })?;
-        let payload = DeliveryPayload::received(owned);
+        let data = NorthwardData::DeviceConnected(DeviceConnectedData {
+            device_id: 41,
+            device_name: "leased-device".into(),
+            device_type: "fixture".into(),
+        });
+        let mut wire = Vec::new();
+        encode_into(DeliveryView::from_data(&data), 4096, &mut wire)
+            .map_err(|_| StdErrorKind::InvalidData)?;
+        let frame = ValidatedBinaryFrame::parse(wire.into_boxed_slice())
+            .map_err(|_| StdErrorKind::InvalidData)?;
+        let owned = Shared::try_new(&original, || BackingOwner::new(frame, receiving))?;
+        let payload = DeliveryPayload::received_frame(owned);
         let alias = payload.clone();
         let published = original.used_bytes();
         assert!(published >= initial + 1024);
         drop(payload);
         assert_eq!(original.used_bytes(), published);
-        assert_eq!(alias.as_ref().device_id(), 41);
+        assert_eq!(alias.view().device_id(), 41);
         drop(alias);
         assert_eq!(original.used_bytes(), initial);
         Ok(())

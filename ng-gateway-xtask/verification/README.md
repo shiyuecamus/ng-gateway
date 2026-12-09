@@ -1,6 +1,6 @@
 # Phase-01 执行与验收
 
-[完成条件](exit-criteria.md)规定必须同时满足的六项要求。[阶段技术计划](../../docs/architecture-refactor/phases/phase-01-engineering-foundation.md)和[平台与发行范围](release/platform-and-release-scope.md)继续适用。改动、回归和修复直接在主仓及其 UI 子模块进行，构建复用标准 Cargo `target`。
+[完成条件](exit-criteria.md)规定必须同时满足的六项要求。[阶段技术计划](../../docs/architecture-refactor/phases/phase-01-engineering-foundation.md)和[平台与发行范围](release/platform-and-release-scope.md)继续适用。改动、回归和修复直接在主仓及其 UI 子模块进行。构建目录和证据留存见 [构建目录与证据](build-artifacts.md)，编译复用仓库根 `target/`。
 
 [ledger.json](ledger.json)登记工作包、来源定义和调用方、规则、不变量及当前未决项。最终检查只要求批准的 P01 工作包及已签收的产品版本设计。记录性的工作行供追踪。四平台整机矩阵和专项 CI 按发行手册移交，四个公开 crate、双 Linux 参考宿主和匿名安装仍在本阶段。
 

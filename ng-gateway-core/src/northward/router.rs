@@ -1,68 +1,69 @@
-//! Subscription router for efficient device-to-app mapping
+//! Compiled, immutable device-to-app routing table published atomically via `ArcSwap`.
 //!
-//! Resolves which apps should receive data from specific devices based on subscriptions.
-//! Uses DashMap indexes and original-domain immutable subscription data.
+//! All device-to-sink target slices (`all-devices` + specific device subscriptions)
+//! are pre-merged, deduplicated, and sorted by `(priority DESC, app_id ASC)` during
+//! configuration activation/mutation. Hot-path fan-out borrows a contiguous
+//! `&[CompiledRouteTarget]` slice with zero per-message allocations, zero map merges,
+//! and zero torn update windows.
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use broadcast::{Receiver, Sender};
-use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
+use ng_gateway_models::generation::RouteGeneration;
 use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, PreparedShared, Shared},
 };
 use ng_gateway_sdk::northward::runtime_api::ScopeChange;
+use parking_lot::Mutex;
 use std::{
     cmp::Ordering,
+    collections::HashMap,
     io::{ErrorKind as StdErrorKind, Result as StdResult},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 use tokio::sync::broadcast;
 use tracing::{debug, info};
 
-type AppId = i32;
-type Priority = i16;
-type AppPriority = (AppId, Priority);
-type AppPriorityList = Arc<Vec<AppPriority>>;
-type DeviceSubscriptions = DashMap<AppId, AppPriorityList>;
-
-static EMPTY_SUBSCRIPTIONS: LazyLock<AppPriorityList> = LazyLock::new(|| Arc::new(Vec::new()));
-
-fn cmp_app_priority(a: &AppPriority, b: &AppPriority) -> Ordering {
-    // Higher priority first; tie-break by app_id to keep ordering deterministic.
-    b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+/// One pre-compiled destination entry in a device's sorted target slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompiledRouteTarget {
+    /// Subscribed northward application identifier.
+    pub app_id: i32,
+    /// Routing priority (higher processed first).
+    pub priority: i16,
+    /// Authoritative route generation authorizing this application's current scope.
+    pub route_generation: RouteGeneration,
 }
 
-fn sort_by_priority(entries: &mut [AppPriority]) {
-    if entries.len() <= 1 {
-        return;
-    }
-    // We do not require stable ordering, only deterministic ordering.
-    entries.sort_unstable_by(cmp_app_priority);
+/// Authoritative per-application subscription entry retained inside [`CompiledRouteTable`].
+#[derive(Clone, Debug)]
+pub struct CompiledAppRoute {
+    /// Admitted primary subscription storage.
+    pub subscription: Shared<SubscriptionInfo>,
+    /// Authoritative route generation for this application.
+    pub route_generation: RouteGeneration,
 }
 
-fn insert_sorted(entries: &mut Vec<AppPriority>, value: AppPriority) {
-    // Keep the vector sorted by (priority desc, app_id asc).
-    // Binary search gives O(log n) lookup; insert is O(n) due to shifting.
-    // This is still typically cheaper than full sort O(n log n) for incremental updates.
-    match entries.binary_search_by(|probe| cmp_app_priority(probe, &value)) {
-        Ok(pos) | Err(pos) => entries.insert(pos, value),
-    }
+fn cmp_target(a: &CompiledRouteTarget, b: &CompiledRouteTarget) -> Ordering {
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| a.app_id.cmp(&b.app_id))
 }
 
-/// Subscription information for an app
+/// Subscription information for an app.
 #[derive(Debug)]
 pub struct SubscriptionInfo {
-    /// App ID
+    /// App ID.
     pub app_id: i32,
     /// Subscribe to all devices?
     pub all_devices: bool,
-    /// Specific device IDs (if not all_devices)
+    /// Specific device IDs (if not `all_devices`).
     device_ids: Buffer<i32>,
     /// Logical unique view; the complete physical array remains admitted.
     device_count: usize,
-    /// Priority for routing (higher = processed first)
+    /// Priority for routing (higher = processed first).
     pub priority: i16,
-    /// None and an explicitly empty list preserve different legacy route states.
+    /// `None` and an explicitly empty list preserve different route states.
     specific: bool,
     /// Identity witness for the existing process domain, never a new quota.
     original: ByteBudget,
@@ -109,115 +110,211 @@ impl SubscriptionInfo {
     }
 }
 
-/// Subscription router with concurrent indexes and admitted primary snapshots.
+/// Immutable whole-gateway compiled routing snapshot published atomically via `ArcSwap`.
+#[derive(Debug)]
+pub struct CompiledRouteTable {
+    /// Strictly monotonic global compiled route generation.
+    pub route_generation: RouteGeneration,
+    /// Floor generation established by the latest full router clear.
+    pub clear_generation: RouteGeneration,
+    /// Pre-sorted slice of apps subscribed to all devices.
+    all_devices_targets: Box<[CompiledRouteTarget]>,
+    /// Pre-merged `(specific + all_devices)` deduplicated sorted target slices per device ID.
+    device_targets: HashMap<i32, Box<[CompiledRouteTarget]>>,
+    /// Per-app authoritative compiled scope and route generation.
+    by_app: HashMap<i32, CompiledAppRoute>,
+    /// Per-app latest route generation preserved across removals until a full clear.
+    app_generations: HashMap<i32, RouteGeneration>,
+}
+
+impl CompiledRouteTable {
+    /// Build an empty initial routing table at `RouteGeneration::initial()`.
+    fn empty() -> Self {
+        let initial = RouteGeneration::initial();
+        Self {
+            route_generation: initial,
+            clear_generation: initial,
+            all_devices_targets: Box::new([]),
+            device_targets: HashMap::new(),
+            by_app: HashMap::new(),
+            app_generations: HashMap::new(),
+        }
+    }
+
+    /// Compile a complete immutable routing table from active app subscriptions.
+    fn compile(
+        route_generation: RouteGeneration,
+        clear_generation: RouteGeneration,
+        by_app: HashMap<i32, CompiledAppRoute>,
+        app_generations: HashMap<i32, RouteGeneration>,
+    ) -> Self {
+        let mut all_targets: Vec<CompiledRouteTarget> = Vec::new();
+        let mut specific_by_device: HashMap<i32, Vec<CompiledRouteTarget>> = HashMap::new();
+
+        for route in by_app.values() {
+            let sub = &route.subscription;
+            let target = CompiledRouteTarget {
+                app_id: sub.app_id,
+                priority: sub.priority,
+                route_generation: route.route_generation,
+            };
+            if sub.all_devices {
+                all_targets.push(target);
+            } else if sub.specific {
+                for &device_id in sub.device_ids() {
+                    specific_by_device
+                        .entry(device_id)
+                        .or_default()
+                        .push(target);
+                }
+            }
+        }
+        all_targets.sort_unstable_by(cmp_target);
+
+        let mut device_targets = HashMap::with_capacity(specific_by_device.len());
+        for (device_id, mut targets) in specific_by_device {
+            if !all_targets.is_empty() {
+                targets.reserve(all_targets.len());
+                for &global in &all_targets {
+                    if !targets
+                        .iter()
+                        .any(|existing| existing.app_id == global.app_id)
+                    {
+                        targets.push(global);
+                    }
+                }
+            }
+            targets.sort_unstable_by(cmp_target);
+            device_targets.insert(device_id, targets.into_boxed_slice());
+        }
+
+        Self {
+            route_generation,
+            clear_generation,
+            all_devices_targets: all_targets.into_boxed_slice(),
+            device_targets,
+            by_app,
+            app_generations,
+        }
+    }
+
+    /// Borrow the pre-merged, priority-sorted target slice for `device_id` without allocating.
+    pub fn targets_for_device(&self, device_id: i32) -> &[CompiledRouteTarget] {
+        self.device_targets
+            .get(&device_id)
+            .map(Box::as_ref)
+            .unwrap_or(self.all_devices_targets.as_ref())
+    }
+
+    /// Return the authoritative route generation currently authorizing `app_id`.
+    pub fn app_route_generation(&self, app_id: i32) -> RouteGeneration {
+        self.app_generations
+            .get(&app_id)
+            .copied()
+            .map(|gen| gen.max(self.clear_generation))
+            .unwrap_or(self.clear_generation)
+    }
+
+    /// Check in O(1) whether `app_id` currently permits access to `device_id`.
+    pub fn permits(&self, app_id: i32, device_id: i32) -> bool {
+        self.by_app.get(&app_id).is_some_and(|route| {
+            route.subscription.all_devices
+                || route
+                    .subscription
+                    .device_ids()
+                    .binary_search(&device_id)
+                    .is_ok()
+        })
+    }
+
+    /// Retrieve the admitted subscription storage for `app_id`, if present.
+    pub fn get_subscription_info(&self, app_id: i32) -> Option<Shared<SubscriptionInfo>> {
+        self.by_app
+            .get(&app_id)
+            .map(|route| route.subscription.clone())
+    }
+}
+
+struct RouterWriteState {
+    route_generation: RouteGeneration,
+    clear_generation: RouteGeneration,
+    by_app: HashMap<i32, CompiledAppRoute>,
+    app_generations: HashMap<i32, RouteGeneration>,
+}
+
+impl RouterWriteState {
+    fn new() -> Self {
+        let initial = RouteGeneration::initial();
+        Self {
+            route_generation: initial,
+            clear_generation: initial,
+            by_app: HashMap::new(),
+            app_generations: HashMap::new(),
+        }
+    }
+
+    fn advance_generation(&mut self) -> StdResult<RouteGeneration> {
+        let next = self
+            .route_generation
+            .checked_next()
+            .ok_or(StdErrorKind::Other)?;
+        self.route_generation = next;
+        Ok(next)
+    }
+
+    fn compile_snapshot(&self) -> Arc<CompiledRouteTable> {
+        Arc::new(CompiledRouteTable::compile(
+            self.route_generation,
+            self.clear_generation,
+            self.by_app.clone(),
+            self.app_generations.clone(),
+        ))
+    }
+}
+
+/// Subscription router publishing atomic immutable [`CompiledRouteTable`] snapshots.
 #[derive(Clone)]
 pub struct SubscriptionRouter {
-    /// The actual manager's existing original process domain.
+    /// Existing process memory domain governing admitted primary subscription storage.
     original: ByteBudget,
-    /// Device ID -> List of (app_id, priority)
-    /// For fast lookup: "which apps subscribe to this device?"
-    ///
-    /// Stored as a sorted `Arc<Vec<_>>` so the hot-path can merge without allocating or sorting.
-    device_subscriptions: Arc<DeviceSubscriptions>,
-
-    /// Apps that subscribe to ALL devices -> priority
-    /// Used as the source-of-truth for rebuilds of the sorted cache.
-    all_devices_apps: Arc<DashMap<i32, i16>>,
-
-    /// Cached, globally sorted list of all-devices apps (app_id, priority).
-    ///
-    /// This avoids scanning `all_devices_apps` on every routed message.
-    all_devices_sorted: Arc<ArcSwap<Vec<AppPriority>>>,
-
-    /// App ID -> Subscription info
-    /// For management operations (update, remove)
-    app_subscriptions: Arc<DashMap<i32, Shared<SubscriptionInfo>>>,
-
+    /// Lock-free compiled route table read on every hot-path fan-out and permission check.
+    compiled: Arc<ArcSwap<CompiledRouteTable>>,
+    /// Serializes control-plane route mutations so publications never tear.
+    write_state: Arc<Mutex<RouterWriteState>>,
     /// Bounded control-plane hint; lagged plugins rescan their scoped metadata.
     scope_changes: Sender<ScopeChange>,
 }
 
-/// Iterator merging per-device and all-devices subscriptions without allocating.
-pub struct MergedApps {
-    device: AppPriorityList,
-    all: AppPriorityList,
-    i: usize,
-    j: usize,
-}
-
-impl MergedApps {
-    fn new(device: AppPriorityList, all: AppPriorityList) -> Self {
-        Self {
-            device,
-            all,
-            i: 0,
-            j: 0,
-        }
-    }
-}
-
-impl Iterator for MergedApps {
-    type Item = AppId;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let dlen = self.device.len();
-        let alen = self.all.len();
-        if self.i >= dlen && self.j >= alen {
-            return None;
-        }
-
-        if self.i >= dlen {
-            let (app_id, _) = self.all[self.j];
-            self.j += 1;
-            return Some(app_id);
-        }
-
-        if self.j >= alen {
-            let (app_id, _) = self.device[self.i];
-            self.i += 1;
-            return Some(app_id);
-        }
-
-        let (did, dpri) = self.device[self.i];
-        let (aid, apri) = self.all[self.j];
-
-        // Defensive de-dup in case an app accidentally appears in both sources.
-        if did == aid {
-            self.i += 1;
-            self.j += 1;
-            return Some(did);
-        }
-
-        // Merge by priority desc, tie-break by app_id asc for determinism.
-        if dpri > apri || (dpri == apri && did < aid) {
-            self.i += 1;
-            Some(did)
-        } else {
-            self.j += 1;
-            Some(aid)
-        }
-    }
-}
-
 impl SubscriptionRouter {
-    /// Create a new empty router
+    /// Create a new empty compiled subscription router.
     pub fn new(original: ByteBudget) -> Self {
         let (scope_changes, _) = broadcast::channel(256);
         Self {
             original,
-            device_subscriptions: Arc::new(DashMap::new()),
-            all_devices_apps: Arc::new(DashMap::new()),
-            all_devices_sorted: Arc::new(ArcSwap::from_pointee(Vec::new())),
-            app_subscriptions: Arc::new(DashMap::new()),
+            compiled: Arc::new(ArcSwap::from_pointee(CompiledRouteTable::empty())),
+            write_state: Arc::new(Mutex::new(RouterWriteState::new())),
             scope_changes,
         }
     }
 
+    /// Pin the currently published compiled route table without locking or allocating.
+    pub fn load_table(&self) -> Guard<Arc<CompiledRouteTable>> {
+        self.compiled.load()
+    }
+
+    /// Return the current global monotonic route generation.
+    pub fn route_generation(&self) -> RouteGeneration {
+        self.compiled.load().route_generation
+    }
+
+    /// Return the authoritative route generation currently authorizing `app_id`.
+    pub fn app_route_generation(&self, app_id: i32) -> RouteGeneration {
+        self.compiled.load().app_route_generation(app_id)
+    }
+
     /// Exact application/device scope without merging every application's route.
     pub fn permits(&self, app_id: i32, device_id: i32) -> bool {
-        self.app_subscriptions.get(&app_id).is_some_and(|entry| {
-            entry.all_devices || entry.device_ids().binary_search(&device_id).is_ok()
-        })
+        self.compiled.load().permits(app_id, device_id)
     }
 
     /// Subscribe before reading the initial scope; a lagged consumer rescans.
@@ -225,164 +322,109 @@ impl SubscriptionRouter {
         self.scope_changes.subscribe()
     }
 
-    /// Resolve which apps should receive data from a device
-    ///
-    /// Returns app IDs sorted by priority (highest first)
+    /// Resolve which apps should receive data from a device (priority desc, app_id asc).
     pub fn resolve(&self, device_id: i32) -> Vec<i32> {
-        self.resolve_iter(device_id).collect()
+        let table = self.compiled.load();
+        table
+            .targets_for_device(device_id)
+            .iter()
+            .map(|target| target.app_id)
+            .collect()
     }
 
-    /// Return a merged iterator over subscribed apps for this device (priority desc).
-    ///
-    /// This avoids per-message allocations and avoids scanning the all-devices map.
-    pub fn resolve_iter(&self, device_id: i32) -> MergedApps {
-        let device = self
-            .device_subscriptions
-            .get(&device_id)
-            .map(|entry| Arc::clone(entry.value()))
-            .unwrap_or(Arc::clone(&EMPTY_SUBSCRIPTIONS));
-        let all = self.all_devices_sorted.load_full();
-        MergedApps::new(device, all)
-    }
-
-    /// Update subscription in the router
-    ///
-    /// This replaces the previous subscription for this app in the router.
-    /// The subscription should already be persisted in the database.
+    /// Atomically update or remove an application's compiled subscription and advance its route generation.
     pub fn update(&self, sub: Shared<SubscriptionInfo>) -> StdResult<()> {
         if !sub.original.is_same_domain(&self.original) {
             return Err(StdErrorKind::InvalidInput.into());
         }
         let app_id = sub.app_id;
-        // Remove old subscriptions first
-        self.remove_without_notice(app_id);
-
-        if sub.all_devices {
-            // Subscribe to all devices
-            self.all_devices_apps.insert(app_id, sub.priority);
-            self.refresh_all_devices_sorted();
-            info!(
-                "App {} subscribed to ALL devices (priority {})",
-                app_id, sub.priority
-            );
-        } else if sub.specific {
-            for device_id in sub.device_ids() {
-                self.upsert_device_subscription(*device_id, app_id, sub.priority);
+        let all_devices = sub.all_devices;
+        let priority = sub.priority;
+        {
+            let mut state = self.write_state.lock();
+            let next_generation = state.advance_generation()?;
+            if sub.all_devices || sub.specific {
+                state.by_app.insert(
+                    app_id,
+                    CompiledAppRoute {
+                        subscription: sub,
+                        route_generation: next_generation,
+                    },
+                );
+            } else {
+                state.by_app.remove(&app_id);
             }
+            state.app_generations.insert(app_id, next_generation);
+            let next_table = state.compile_snapshot();
+            self.compiled.store(next_table);
         }
-        if sub.all_devices || sub.specific {
-            self.app_subscriptions.insert(app_id, sub);
+        if all_devices {
+            info!("App {app_id} subscribed to ALL devices (priority {priority})");
         }
         let _ = self.scope_changes.send(ScopeChange::App(app_id));
         Ok(())
     }
 
-    /// Remove all subscriptions for an app
+    /// Atomically remove all subscriptions for `app_id` and advance its route generation.
     pub fn remove(&self, app_id: i32) {
-        if self.remove_without_notice(app_id) {
-            let _ = self.scope_changes.send(ScopeChange::App(app_id));
-        }
-    }
-
-    fn remove_without_notice(&self, app_id: i32) -> bool {
-        // Get subscription info
-        let sub_info = match self.app_subscriptions.remove(&app_id) {
-            Some((_, info)) => info,
-            None => {
-                debug!("App {} has no subscriptions to remove", app_id);
-                return false;
+        let removed = {
+            let mut state = self.write_state.lock();
+            let Some(previous) = state.by_app.remove(&app_id) else {
+                debug!("App {app_id} has no subscriptions to remove");
+                return;
+            };
+            if let Ok(next_generation) = state.advance_generation() {
+                state.app_generations.insert(app_id, next_generation);
             }
+            let next_table = state.compile_snapshot();
+            self.compiled.store(next_table);
+            previous
         };
-
-        // Remove from all_devices if applicable
-        if sub_info.all_devices {
-            self.all_devices_apps.remove(&app_id);
-            self.refresh_all_devices_sorted();
-            info!("Removed app {} from all-devices subscriptions", app_id);
+        if removed.subscription.all_devices {
+            info!("Removed app {app_id} from all-devices subscriptions");
         } else {
-            // Remove from specific device subscriptions
-            for device_id in sub_info.device_ids() {
-                self.remove_device_subscription(*device_id, app_id);
-            }
             debug!(
-                "Removed app {} from {} device subscriptions",
-                app_id,
-                sub_info.device_ids().len()
+                "Removed app {app_id} from {} device subscriptions",
+                removed.subscription.device_ids().len()
             );
         }
-        true
+        let _ = self.scope_changes.send(ScopeChange::App(app_id));
     }
 
-    /// Check if an app has any subscriptions
+    /// Check if an app currently has an active subscription entry.
     pub fn has_subscriptions(&self, app_id: i32) -> bool {
-        self.app_subscriptions.contains_key(&app_id)
+        self.compiled.load().by_app.contains_key(&app_id)
     }
 
-    /// Get subscription info for an app
+    /// Get subscription info for an app.
     pub fn get_subscription_info(&self, app_id: i32) -> Option<Shared<SubscriptionInfo>> {
-        self.app_subscriptions
-            .get(&app_id)
-            .map(|entry| entry.value().clone())
+        self.compiled.load().get_subscription_info(app_id)
     }
 
-    /// Get total number of apps with subscriptions
+    /// Get total number of apps with subscriptions.
     pub fn total_apps(&self) -> usize {
-        self.app_subscriptions.len()
+        self.compiled.load().by_app.len()
     }
 
-    /// Get total number of devices with subscriptions
+    /// Get total number of explicitly indexed device routes.
     pub fn total_devices(&self) -> usize {
-        self.device_subscriptions.len()
+        self.compiled.load().device_targets.len()
     }
 
-    /// Clear all subscriptions (useful for testing or shutdown)
+    /// Atomically clear all subscriptions and advance the global route generation floor.
     pub fn clear(&self) {
-        self.device_subscriptions.clear();
-        self.all_devices_apps.clear();
-        self.all_devices_sorted.store(Arc::new(Vec::new()));
-        self.app_subscriptions.clear();
+        {
+            let mut state = self.write_state.lock();
+            state.by_app.clear();
+            if let Ok(next_generation) = state.advance_generation() {
+                state.clear_generation = next_generation;
+                state.app_generations.clear();
+            }
+            let next_table = state.compile_snapshot();
+            self.compiled.store(next_table);
+        }
         let _ = self.scope_changes.send(ScopeChange::All);
         info!("Cleared all subscriptions");
-    }
-
-    fn refresh_all_devices_sorted(&self) {
-        let mut entries: Vec<AppPriority> = self
-            .all_devices_apps
-            .iter()
-            .map(|e| (*e.key(), *e.value()))
-            .collect();
-        sort_by_priority(&mut entries);
-        self.all_devices_sorted.store(Arc::new(entries));
-    }
-
-    fn upsert_device_subscription(&self, device_id: i32, app_id: i32, priority: i16) {
-        match self.device_subscriptions.entry(device_id) {
-            DashEntry::Vacant(v) => {
-                v.insert(Arc::new(vec![(app_id, priority)]));
-            }
-            DashEntry::Occupied(mut o) => {
-                let mut vec = (**o.get()).clone();
-                insert_sorted(&mut vec, (app_id, priority));
-                o.insert(Arc::new(vec));
-            }
-        }
-    }
-
-    fn remove_device_subscription(&self, device_id: i32, app_id: i32) {
-        let Some(mut entry) = self.device_subscriptions.get_mut(&device_id) else {
-            return;
-        };
-        let mut vec = (**entry).clone();
-        vec.retain(|(id, _)| *id != app_id);
-
-        if vec.is_empty() {
-            drop(entry);
-            self.device_subscriptions.remove(&device_id);
-            return;
-        }
-
-        // Order is preserved, no need to re-sort.
-        *entry = Arc::new(vec);
     }
 }
 
@@ -481,6 +523,72 @@ mod tests {
         router.clear();
         assert_eq!(original.used_bytes(), 24);
         assert_eq!(foreign.used_bytes(), 24);
+        Ok(())
+    }
+
+    #[test]
+    fn route_generations_advance_monotonically_across_update_remove_and_clear() -> StdResult<()> {
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let router = SubscriptionRouter::new(original.clone());
+        let g0 = router.route_generation();
+        assert_eq!(g0, RouteGeneration::initial());
+        assert_eq!(router.app_route_generation(7), g0);
+
+        router.update(SubscriptionInfo::new(
+            &original,
+            7,
+            false,
+            Some(&[1, 2]),
+            0,
+        )?)?;
+        let g1 = router.route_generation();
+        assert!(g1 > g0);
+        assert_eq!(router.app_route_generation(7), g1);
+        assert_eq!(router.app_route_generation(8), g0);
+
+        router.update(SubscriptionInfo::new(&original, 8, true, None, 0)?)?;
+        let g2 = router.route_generation();
+        assert!(g2 > g1);
+        assert_eq!(router.app_route_generation(7), g1);
+        assert_eq!(router.app_route_generation(8), g2);
+
+        router.remove(7);
+        let g3 = router.route_generation();
+        assert!(g3 > g2);
+        assert_eq!(router.app_route_generation(7), g3);
+        assert_eq!(router.app_route_generation(8), g2);
+
+        router.clear();
+        let g4 = router.route_generation();
+        assert!(g4 > g3);
+        assert_eq!(router.app_route_generation(7), g4);
+        assert_eq!(router.app_route_generation(8), g4);
+        Ok(())
+    }
+
+    #[test]
+    fn compiled_table_pre_merges_priorities_and_exposes_borrowed_target_slices() -> StdResult<()> {
+        let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+        let router = SubscriptionRouter::new(original.clone());
+        router.update(SubscriptionInfo::new(&original, 10, true, None, 5)?)?;
+        router.update(SubscriptionInfo::new(&original, 20, false, Some(&[1]), 10)?)?;
+        router.update(SubscriptionInfo::new(&original, 5, false, Some(&[1]), 5)?)?;
+
+        let table = router.load_table();
+        let dev1: Vec<i32> = table
+            .targets_for_device(1)
+            .iter()
+            .map(|target| target.app_id)
+            .collect();
+        // Priority DESC (20: 10), then priority 5 tie-broken by app_id ASC (5 before 10).
+        assert_eq!(dev1, vec![20, 5, 10]);
+
+        let dev2: Vec<i32> = table
+            .targets_for_device(2)
+            .iter()
+            .map(|target| target.app_id)
+            .collect();
+        assert_eq!(dev2, vec![10]);
         Ok(())
     }
 }

@@ -17,7 +17,7 @@ workspace = true
 [dependencies.ng-gateway-repository]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.3.0"
+version = "=0.4.0"
 
 [dependencies.ng-engineering-iec61850]
 path = "../ng-gateway-engineering/iec61850"

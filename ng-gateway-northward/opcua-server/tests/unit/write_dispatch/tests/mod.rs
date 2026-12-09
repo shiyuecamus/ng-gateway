@@ -10,7 +10,7 @@ use ng_gateway_sdk::{
     northward::{
         model::{PointSnapshot, WritePointError, WritePointResponse, WritePointResponseTarget},
         runtime_api::{PointChanges, PointList, ScopeChanges},
-        NorthwardIngress,
+        NorthwardData, NorthwardIngress,
     },
     southward::types::{AccessMode, DataPointType},
     transform::Transform,

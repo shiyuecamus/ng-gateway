@@ -6,9 +6,13 @@ mod common;
 
 use common::{build_init_context, build_versioned_topology, init_tracing};
 use ng_driver_dlt645::{connector::Dl645Connector, types::Dl645Version};
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     error::DriverResult,
     ingress::IngressGeneration,
     southward::{supervised::SupervisedDriver, CollectItem, Driver},
@@ -87,13 +91,9 @@ async fn reconnect_and_collect() {
 
     while start.elapsed() < duration {
         iteration = iteration.saturating_add(1);
-        let res = driver
-            .collect_data(
-                &[(Arc::clone(&device_arc), runtime_points.clone())],
-                collection_context(&[(Arc::clone(&device_arc), runtime_points.clone())])
-                    .expect("valid collection fixture context"),
-            )
-            .await;
+        let items = [(Arc::clone(&device_arc), runtime_points.clone())];
+        let ctx = collection_context(&items).expect("valid collection fixture context");
+        let res = collect_compiled(&driver, &items, ctx).await;
         match res {
             Ok(outcome) => {
                 let values = outcome.data();
@@ -149,4 +149,27 @@ fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> 
         Instant::now() + Duration::from_secs(30),
         CancellationToken::new(),
     )
+}
+
+async fn collect_compiled(
+    driver: &impl Driver,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let generation = context.identity().generation;
+    let caps = driver
+        .session_capabilities(generation)?
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled =
+        driver.compile_collection_plan(generation, items, context.plan(), key, &budget)?;
+    driver.execute_compiled_plan(&compiled, context).await
 }

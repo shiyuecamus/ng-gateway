@@ -22,6 +22,7 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         phase::ControlSendPhase,
@@ -30,7 +31,11 @@ use ng_gateway_models::{
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -46,6 +51,7 @@ use ng_proto_dlt645::{
     request::{Request, Security},
 };
 use std::{
+    mem,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -241,6 +247,32 @@ impl Dl645Handle {
     }
 }
 
+#[derive(Debug)]
+struct CompiledDl645Group {
+    di: u32,
+    points: Box<[Arc<Dl645Point>]>,
+}
+
+#[derive(Debug)]
+struct CompiledDl645Plan {
+    cache_key: CollectionPlanCacheKey,
+    device_id: i32,
+    device_name: Arc<str>,
+    address: Address,
+    groups: Box<[CompiledDl645Group]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledDl645Plan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
 #[async_trait]
 impl SouthwardHandle for Dl645Handle {
     fn resolve_control_binding(
@@ -251,59 +283,95 @@ impl SouthwardHandle for Dl645Handle {
         control::resolve(self, self.inner.config.version, authority_id, request)
     }
 
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        self.session.load().as_ref().map(|_| SessionCapabilities {
+            pdu_bytes: 256,
+            max_items_per_request: 1,
+            ..SessionCapabilities::static_default()
+        })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let (device, data_points) = items.first().ok_or(DriverError::ValidationError(
+            "collect_data called with empty items".to_string(),
+        ))?;
+        if items.len() != 1 {
+            return Err(DriverError::ConfigurationError(
+                "DL/T 645 driver does not support grouped collection".to_string(),
+            ));
+        }
+        let d = device
+            .downcast_ref::<Dl645Device>()
+            .ok_or(DriverError::InvalidEntity(
+                "Device is not a DL/T 645 device in this driver".to_string(),
+            ))?;
+        let mut concrete_points = data_points
+            .iter()
+            .map(|point| {
+                Arc::clone(point).downcast_arc::<Dl645Point>().map_err(|_| {
+                    DriverError::InvalidEntity("Collection contains a non-DL/T645 point".into())
+                })
+            })
+            .collect::<DriverResult<Vec<_>>>()?;
+        concrete_points.sort_by_key(|point| point.di);
+
+        let mut groups = Vec::new();
+        for chunk in concrete_points.chunk_by(|left, right| left.di == right.di) {
+            groups.push(CompiledDl645Group {
+                di: chunk[0].di,
+                points: chunk.to_vec().into_boxed_slice(),
+            });
+        }
+
+        let device_name: Arc<str> = Arc::from(device.device_name());
+        let retained = mem::size_of::<CompiledDl645Plan>()
+            .saturating_add(device_name.len())
+            .saturating_add(groups.len() * mem::size_of::<CompiledDl645Group>())
+            .saturating_add(concrete_points.len() * mem::size_of::<Arc<Dl645Point>>());
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+
+        Ok(Arc::new(CompiledDl645Plan {
+            cache_key: plan_key,
+            device_id: d.id,
+            device_name,
+            address: d.address,
+            groups: groups.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan.downcast_ref::<CompiledDl645Plan>().ok_or_else(|| {
+            DriverError::ConfigurationError("Unexpected compiled DL/T 645 plan".into())
+        })?;
         let mut output = CollectionOutput::new(
             &context,
-            items
-                .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+            [(compiled.device_id, compiled.device_name.as_ref())].into_iter(),
             0,
         )?;
         let output = context
             .run(async {
-                let (device, data_points) = items.first().ok_or(DriverError::ValidationError(
-                    "collect_data called with empty items".to_string(),
-                ))?;
-                if items.len() != 1 {
-                    return Err(DriverError::ConfigurationError(
-                        "DL/T 645 driver does not support grouped collection".to_string(),
-                    ));
-                }
-
-                let d = device
-                    .downcast_ref::<Dl645Device>()
-                    .ok_or(DriverError::InvalidEntity(
-                        "Device is not a DL/T 645 device in this driver".to_string(),
-                    ))?;
-
-                let session = self.load_session()?;
-                let device_id = d.id;
-
-                let mut concrete_points = data_points
-                    .iter()
-                    .map(|point| {
-                        Arc::clone(point).downcast_arc::<Dl645Point>().map_err(|_| {
-                            DriverError::InvalidEntity(
-                                "Collection contains a non-DL/T645 point".into(),
-                            )
-                        })
-                    })
-                    .collect::<DriverResult<Vec<_>>>()?;
-                if concrete_points.is_empty() {
+                if compiled.groups.is_empty() {
                     return Ok(output);
                 }
+                let session = self.load_session()?;
+                let device_id = compiled.device_id;
 
-                concrete_points.sort_by_key(|point| point.di);
-
-                for points in concrete_points.chunk_by(|left, right| left.di == right.di) {
+                for group in compiled.groups.iter() {
                     let timeout_ms = self.inner.connection_policy.read_timeout_ms;
                     let timeout = context.timeout(Duration::from_millis(timeout_ms.max(1)))?;
-                    let di = points[0].di;
-                    let address = d.address;
+                    let di = group.di;
+                    let address = compiled.address;
 
                     let deadline = (Instant::now() + timeout).min(context.deadline());
                     let op_res = session
@@ -312,7 +380,7 @@ impl SouthwardHandle for Dl645Handle {
 
                     match op_res {
                         Ok(resp) => {
-                            for point in points {
+                            for point in group.points.iter() {
                                 let heap_bytes =
                                     Dl645ValueCodec::projection_heap_bytes(point, resp.data.len())?;
                                 output.project(point.id, heap_bytes, |expected| {

@@ -22,7 +22,11 @@ use bytes::Bytes;
 use json_copy::CopyError;
 use maitake_sync::{blocking::Mutex, spin::Spinlock, WaitQueue};
 use ng_gateway_domain::{domain::control::ControlCapacity, json_copy};
-use ng_gateway_models::control::binding::ControlBinding;
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    control::binding::ControlBinding,
+    generation::CapabilityVersion,
+};
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -32,35 +36,38 @@ use ng_gateway_sdk::{
     capability::{Context as CapabilityContext, Reply as CapabilityReply},
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::ControlOutcome,
-    delivery::{DeliveryConfirmation, DeliveryReceipt, DeliveryRequest},
+    delivery::{DeliveryConfirmation, DeliveryFencing, DeliveryReceipt, DeliveryRequest},
     error::{DriverError, DriverResult},
     ffi::{
         abi::{
-            NgByteSlice, NgCapabilityInvokeRequest, NgCollectionIdentity, NgCollectionPointSpec,
-            NgControlBindingView, NgControlOrigin, NgDeadline, NgDeliveryReceipt,
-            NgDriverModelIdentity, NgFactoryHandle, NgNativeObject, NgNorthwardInstanceRequest,
-            NgNorthwardOperationRequest, NgOperationHandle, NgOperationInput, NgOperationKey,
-            NgOperationOutcome, NgOperationReceiver, NgOperationRequest, NgRetainedContext,
-            NgSouthwardCollectionPlan, NgSouthwardCollectionRequest, NgSouthwardControlRequest,
-            NgSouthwardInstanceRequest, NgSouthwardMaterialRequest, NgSouthwardSchedule,
-            NG_CAPABILITY_INVOKE, NG_DELIVERY_APPLIED_LOCALLY, NG_DELIVERY_BROKER_ACKNOWLEDGED,
+            NgByteSlice, NgCapabilityInvokeRequest, NgCollectionIdentity, NgCollectionPlanCacheKey,
+            NgCollectionPointSpec, NgControlBindingView, NgControlOrigin, NgDeadline,
+            NgDeliveryFencing, NgDeliveryReceipt, NgDriverModelIdentity, NgFactoryHandle,
+            NgNativeObject, NgNorthwardInstanceRequest, NgNorthwardOperationRequest,
+            NgOperationHandle, NgOperationInput, NgOperationKey, NgOperationOutcome,
+            NgOperationReceiver, NgOperationRequest, NgPointKey, NgRetainedContext,
+            NgSampleGeneration, NgSessionCapabilities, NgSouthwardCollectionPlan,
+            NgSouthwardCollectionRequest, NgSouthwardControlRequest, NgSouthwardInstanceRequest,
+            NgSouthwardMaterialRequest, NgSouthwardSchedule, NG_CAPABILITY_INVOKE,
+            NG_DELIVERY_APPLIED_LOCALLY, NG_DELIVERY_BROKER_ACKNOWLEDGED,
             NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_RECEIPT_SIZE, NG_DELIVERY_TRANSPORT_FLUSHED,
             NG_FACTORY_CONVERT_CONFIG, NG_FACTORY_CREATE_NORTHWARD, NG_FACTORY_CREATE_SOUTHWARD,
             NG_FACTORY_PREPARE_MATERIAL, NG_FACTORY_VALIDATE_TRANSITION,
-            NG_FACTORY_VERIFY_MATERIAL, NG_NORTHWARD_START, NG_NORTHWARD_STOP,
-            NG_NORTHWARD_SUBMIT_DELIVERY, NG_NORTHWARD_WAIT_DELIVERY, NG_OBJECT_CAPABILITY_REPLY,
-            NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN, NG_OBJECT_DELIVERY_TICKET,
-            NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_NONE, NG_OBJECT_NORTHWARD_INSTANCE,
-            NG_OBJECT_PLUGIN_CONFIG, NG_OBJECT_PREPARED_MATERIAL, NG_OBJECT_SOUTHWARD_INSTANCE,
-            NG_SAMPLE_ATTRIBUTE_BATCH, NG_SAMPLE_TELEMETRY_BATCH, NG_SOUTHWARD_COLLECT,
-            NG_SOUTHWARD_EXECUTE_CONTROL, NG_SOUTHWARD_START, NG_SOUTHWARD_STOP,
-            NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION, NG_STATUS_CONTROL_AUTHORITY_REVOKED,
-            NG_STATUS_CONTROL_STATE, NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_EXPIRED,
-            NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
-            NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
+            NG_FACTORY_VERIFY_MATERIAL, NG_NORTHWARD_ENCODING_CANONICAL_BINARY, NG_NORTHWARD_START,
+            NG_NORTHWARD_STOP, NG_NORTHWARD_SUBMIT_DELIVERY, NG_NORTHWARD_WAIT_DELIVERY,
+            NG_OBJECT_CAPABILITY_REPLY, NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN,
+            NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_NONE,
+            NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG, NG_OBJECT_PREPARED_MATERIAL,
+            NG_OBJECT_SOUTHWARD_INSTANCE, NG_SAMPLE_ATTRIBUTE_BATCH, NG_SAMPLE_TELEMETRY_BATCH,
+            NG_SOUTHWARD_COLLECT, NG_SOUTHWARD_EXECUTE_CONTROL, NG_SOUTHWARD_START,
+            NG_SOUTHWARD_STOP, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
+            NG_STATUS_CONTROL_AUTHORITY_REVOKED, NG_STATUS_CONTROL_STATE,
+            NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK,
+            NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
         },
         capability_invoke::capability_status,
     },
+    ingress::IngressGeneration,
     southward::{
         concurrency::CollectorConcurrencyProfile, types::DataPointType, CollectionGroupKey,
     },
@@ -110,6 +117,14 @@ pub(crate) struct OperationCallbacks {
     >,
     pub(crate) southward_schedule: Option<
         unsafe extern "C" fn(NgNativeObject, u64, NgNativeObject, *mut NgSouthwardSchedule) -> u32,
+    >,
+    pub(crate) southward_session_capabilities: Option<
+        unsafe extern "C" fn(
+            NgNativeObject,
+            u64,
+            NgSampleGeneration,
+            *mut NgSessionCapabilities,
+        ) -> u32,
     >,
     pub(crate) collection: Option<CollectionCallbacks>,
     pub(crate) control_binding: Option<ResolveBinding>,
@@ -273,6 +288,53 @@ impl NativeObject {
         Ok((CollectorConcurrencyProfile { max_concurrency }, group))
     }
 
+    /// Query the active session's negotiated protocol capabilities fenced at `expected_generation`.
+    pub fn southward_session_capabilities(
+        &self,
+        generation: u64,
+        expected_generation: IngressGeneration,
+    ) -> Result<Option<SessionCapabilities>, FactoryError> {
+        let native = self
+            .southward_lifecycle
+            .as_ref()
+            .ok_or(FactoryError::InvalidOutput)?;
+        let read = native
+            .callbacks
+            .southward_session_capabilities
+            .ok_or(FactoryError::InvalidOutput)?;
+        let mut raw = NgSessionCapabilities::default();
+        // SAFETY: The verified image, driver instance, and exclusive output stay live through the call.
+        let status = unsafe {
+            read(
+                self.borrow(),
+                generation,
+                expected_generation.into(),
+                &mut raw,
+            )
+        };
+        if status != NG_STATUS_OK {
+            return Err(FactoryError::Status(status));
+        }
+        if raw.reserved != [0; 5] {
+            return Err(FactoryError::InvalidOutput);
+        }
+        match raw.known {
+            0 => Ok(None),
+            1 => {
+                let version =
+                    CapabilityVersion::from_raw(raw.version).ok_or(FactoryError::InvalidOutput)?;
+                Ok(Some(SessionCapabilities {
+                    version,
+                    pdu_bytes: raw.pdu_bytes,
+                    namespace_version: raw.namespace_version,
+                    max_items_per_request: raw.max_items_per_request,
+                    max_in_flight_requests: raw.max_in_flight_requests,
+                }))
+            }
+            _ => Err(FactoryError::InvalidOutput),
+        }
+    }
+
     /// Borrow, validate and meter an outcome while the issuing image retains its original result.
     pub fn receive_collection(
         &self,
@@ -346,10 +408,12 @@ impl CollectionPrepareCall {
 }
 
 impl NativeCollectionPlan {
-    /// Admit the original host view and verify it against the image's exact typed models.
+    /// Compile and admit one reusable native protocol collection plan bound to `cache_key`.
     pub fn prepare(
         instance: Shared<NativeObject>,
         generation: u64,
+        ingress_generation: IngressGeneration,
+        cache_key: CollectionPlanCacheKey,
         devices: &[SouthwardDeviceObjects],
         expected: Arc<CollectionPlan>,
         callback: &mut CollectionPrepareCall,
@@ -376,11 +440,16 @@ impl NativeCollectionPlan {
             NgCollectionPointSpec {
                 device_id: point.device_id,
                 point_id: point.point_id,
+                point_key_id: NgPointKey {
+                    slot: point.key.slot,
+                    generation: point.key.generation,
+                },
                 kind: match point.kind {
                     DataPointType::Attribute => NG_SAMPLE_ATTRIBUTE_BATCH,
                     DataPointType::Telemetry => NG_SAMPLE_TELEMETRY_BATCH,
                 },
-                reserved: 0,
+                scope: point.scope as u8,
+                reserved: [0; 3],
                 key: NgByteSlice {
                     data: point.point_key.as_ptr(),
                     len: point.point_key.len() as u64,
@@ -388,6 +457,21 @@ impl NativeCollectionPlan {
             }
         })
         .map_err(FactoryError::Io)?;
+        let raw_cache_key = NgCollectionPlanCacheKey {
+            activation_generation: cache_key.activation_generation.get(),
+            session_generation: cache_key.session_generation.get(),
+            capabilities: NgSessionCapabilities {
+                version: cache_key.capabilities.version.get(),
+                namespace_version: cache_key.capabilities.namespace_version,
+                pdu_bytes: cache_key.capabilities.pdu_bytes,
+                max_items_per_request: cache_key.capabilities.max_items_per_request,
+                max_in_flight_requests: cache_key.capabilities.max_in_flight_requests,
+                known: 1,
+                reserved: [0; 5],
+            },
+            concurrency_profile: cache_key.concurrency_profile,
+            reserved: [0; 6],
+        };
         let mut raw = NgNativeObject::absent();
         let status = SouthwardDeviceObjects::with_table(devices, original, |devices| {
             {
@@ -399,6 +483,8 @@ impl NativeCollectionPlan {
                     instance.borrow(),
                     NgSouthwardCollectionPlan {
                         generation,
+                        ingress_generation: ingress_generation.into(),
+                        cache_key: raw_cache_key,
                         devices: devices.as_ptr(),
                         device_count: devices.len() as u64,
                         expected: specs.as_ptr(),
@@ -524,6 +610,7 @@ pub(crate) enum OperationInput {
         instance: Shared<NativeObject>,
         bytes: Bytes,
         id: Uuid,
+        fencing: DeliveryFencing,
         deadline: Instant,
         max_payload_bytes: usize,
         receiving: DeliveryQuote,
@@ -1014,17 +1101,15 @@ impl NativeOperation {
         if Instant::now() >= request.deadline {
             return Err(FactoryError::Status(NG_STATUS_EXPIRED));
         }
-        let bytes = wire::bounded_json(
-            &lifecycle.original,
-            request.max_payload_bytes,
-            request.data.as_ref(),
-        )
-        .map_err(|error| match error.kind() {
-            StdErrorKind::InvalidData => FactoryError::Status(NG_STATUS_DELIVERY_PAYLOAD),
-            StdErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
-            _ => FactoryError::Io(error),
-        })?;
-        let receiving = DeliveryQuote::measure(&lifecycle.original, &bytes, request.data.as_ref())
+        let view = request.data.view();
+        let bytes =
+            wire::bounded_northward_binary(&lifecycle.original, request.max_payload_bytes, view)
+                .map_err(|error| match error.kind() {
+                    StdErrorKind::InvalidData => FactoryError::Status(NG_STATUS_DELIVERY_PAYLOAD),
+                    StdErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
+                    _ => FactoryError::Io(error),
+                })?;
+        let receiving = DeliveryQuote::measure(&lifecycle.original, &bytes, view)
             .filter(|quote| quote.peak <= maximum_receiving_bytes.min(lifecycle.original.limit()))
             .ok_or(FactoryError::Status(NG_STATUS_RESOURCE_LIMIT))?;
         let original = lifecycle.original.clone();
@@ -1038,6 +1123,7 @@ impl NativeOperation {
                 instance,
                 bytes,
                 id: request.delivery_id,
+                fencing: request.fencing,
                 deadline: request.deadline,
                 max_payload_bytes: request.max_payload_bytes,
                 receiving,
@@ -1250,9 +1336,12 @@ impl NativeOperation {
                                         NgNorthwardOperationRequest {
                                             request,
                                             delivery_id: [0; 16],
+                                            fencing: NgDeliveryFencing::default(),
                                             max_payload_bytes: 0,
                                             receiving_bytes: 0,
                                             retained_bytes: 0,
+                                            payload_encoding: 0,
+                                            reserved: 0,
                                             remaining_ns: None,
                                         },
                                         output,
@@ -1266,6 +1355,7 @@ impl NativeOperation {
                         OperationInput::Deliver {
                             instance,
                             id,
+                            fencing,
                             max_payload_bytes,
                             receiving,
                             ..
@@ -1281,9 +1371,20 @@ impl NativeOperation {
                                         NgNorthwardOperationRequest {
                                             request,
                                             delivery_id: *id.as_bytes(),
+                                            fencing: NgDeliveryFencing {
+                                                app_instance_id: fencing.app_instance_id,
+                                                sink_session_generation: fencing
+                                                    .sink_session_generation
+                                                    .get(),
+                                                route_generation: fencing.route_generation.get(),
+                                                repair_generation: fencing.repair_generation.get(),
+                                            },
                                             max_payload_bytes: *max_payload_bytes as u64,
                                             receiving_bytes: receiving.peak as u64,
                                             retained_bytes: receiving.retained as u64,
+                                            payload_encoding:
+                                                NG_NORTHWARD_ENCODING_CANONICAL_BINARY,
+                                            reserved: 0,
                                             remaining_ns: Some(delivery_remaining_ns),
                                         },
                                         output,
@@ -1867,6 +1968,7 @@ mod reception_cases {
             create_southward: None,
             run_southward: None,
             southward_schedule: None,
+            southward_session_capabilities: None,
             collection: None,
             control_binding: None,
             start_control: None,

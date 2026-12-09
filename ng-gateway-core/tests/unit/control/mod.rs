@@ -95,7 +95,9 @@ async fn native_receipt_requires_a_committed_control_operation() -> Result<(), B
     let (event, local) = NorthwardIngress::awaiting_durable_control(event);
     let mut local = local.ok_or("missing native-side receipt waiter")?;
     let mut forward = Box::pin(native.forward(event));
-    assert!(futures::poll!(forward.as_mut()).is_pending());
+    if let Poll::Ready(result) = futures::poll!(forward.as_mut()) {
+        return Err(format!("expected native.forward to remain pending, got {result:?}").into());
+    }
     let envelope = time::timeout(Duration::from_secs(2), events.recv())
         .await?
         .ok_or("the original host never received a native write")?;
@@ -104,7 +106,9 @@ async fn native_receipt_requires_a_committed_control_operation() -> Result<(), B
         return Err("the original host received the wrong native event".into());
     };
     assert!(transport.is_some());
-    assert!(futures::poll!(forward.as_mut()).is_pending());
+    if let Poll::Ready(result) = futures::poll!(forward.as_mut()) {
+        return Err(format!("expected native.forward to remain pending, got {result:?}").into());
+    }
     assert!(matches!(local.try_recv(), Err(TryRecvError::Empty)));
 
     let receiving = Shared::try_new(&original, || {

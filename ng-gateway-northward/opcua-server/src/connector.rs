@@ -176,7 +176,8 @@ impl OpcuaServerConnector {
                 message: "Failed to downcast to OpcuaServerPluginConfig".to_string(),
             })?;
         config.validate_resource_limits()?;
-        let allocation_budget = ByteBudget::try_new(config.native_allocation_bytes)
+        // Delegate plugin memory accounting to the host's original ByteBudget rather than a detached root (P06.14).
+        let allocation_budget = native_budget(&ctx.allocation_budget)
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
         // Validate the advertised-endpoint list and derive the certificate
@@ -449,13 +450,128 @@ impl Connector for OpcuaServerConnector {
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorCompletion, MonitorLifecycle};
-    use std::{error::Error as StdError, sync::Arc};
+    use super::{MonitorCompletion, MonitorLifecycle, OpcuaServerConnector};
+    use crate::config::OpcuaServerPluginConfig;
+    use ng_gateway_sdk::{
+        admission::ByteBudget as SdkByteBudget,
+        error::{NorthwardError, NorthwardResult},
+        installation::InstallationRoot,
+        northward::{
+            event_ingress::NorthwardEventSender,
+            extension::ExtensionStore,
+            model::PointSnapshot,
+            runtime_api::{NorthwardRuntimeApi, PointChanges, PointList, ScopeChanges},
+            NorthwardInitContext,
+        },
+        retry::RetryPolicy,
+        supervision::observer::NoopObserverFactory,
+    };
+    use serde_json::Value;
+    use std::{collections::HashMap, error::Error as StdError, sync::Arc};
+    use tempfile::TempDir;
     use tokio::{
-        sync::{oneshot, Mutex, Semaphore},
+        sync::{mpsc, oneshot, Mutex, Semaphore},
         time::{timeout, Duration},
     };
     use tokio_util::sync::CancellationToken;
+
+    struct StubRuntime;
+
+    #[async_trait::async_trait]
+    impl ExtensionStore for StubRuntime {
+        async fn delete(&self, _: &str) -> NorthwardResult<bool> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn delete_many(&self, _: &[&str]) -> NorthwardResult<u64> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn exists(&self, _: &str) -> NorthwardResult<bool> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn keys(&self) -> NorthwardResult<Vec<String>> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn clear(&self) -> NorthwardResult<u64> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn len(&self) -> NorthwardResult<usize> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn get_raw(&self, _: &str) -> NorthwardResult<Option<Value>> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn set_raw(&self, _: &str, _: Value) -> NorthwardResult<()> {
+            Err(NorthwardError::NotConnected)
+        }
+        async fn get_many_raw(&self, _: &[&str]) -> NorthwardResult<HashMap<String, Value>> {
+            Err(NorthwardError::NotConnected)
+        }
+    }
+
+    impl NorthwardRuntimeApi for StubRuntime {
+        fn get_point_meta(&self, _: i32) -> NorthwardResult<Option<PointSnapshot>> {
+            Ok(None)
+        }
+        fn get_point_meta_by_path(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> NorthwardResult<Option<PointSnapshot>> {
+            Ok(None)
+        }
+        fn subscribe_point_changes(&self) -> NorthwardResult<PointChanges> {
+            Err(NorthwardError::NotConnected)
+        }
+        fn list_point_meta(&self) -> NorthwardResult<PointList> {
+            Ok(PointList::Local(Vec::new()))
+        }
+        fn subscribe_scope_changes(&self) -> NorthwardResult<ScopeChanges> {
+            Err(NorthwardError::NotConnected)
+        }
+    }
+
+    /// `OpcuaServerConnector::from_init` must delegate native runtime storage directly into
+    /// the caller's original host `ByteBudget` rather than creating a detached root (P06.14).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn from_init_delegates_allocation_budget_to_original_host_domain(
+    ) -> Result<(), Box<dyn StdError>> {
+        let root_dir = TempDir::new()?;
+        let host_budget = SdkByteBudget::try_new(8 * 1024 * 1024)?;
+        let installation_root = InstallationRoot::new(root_dir.path(), &host_budget)?;
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let config = OpcuaServerPluginConfig {
+            advertised_endpoints: vec!["opc.tcp://127.0.0.1:4840/".to_string()],
+            ..OpcuaServerPluginConfig::default()
+        };
+        let stub = Arc::new(StubRuntime);
+        let ctx = NorthwardInitContext {
+            installation_root,
+            allocation_budget: host_budget.clone(),
+            extension_store: stub.clone(),
+            app_id: 901,
+            app_name: "opcua-budget-test".to_string(),
+            config: Arc::new(config),
+            events_tx: NorthwardEventSender::from(events_tx),
+            runtime: stub,
+            retry_policy: RetryPolicy::default(),
+            observer_factory: Arc::new(NoopObserverFactory),
+        };
+        let connector = OpcuaServerConnector::from_init(ctx).await?;
+        let used_before = host_budget.used_bytes();
+        let lease = connector
+            .allocation_budget
+            .reserve(4096)
+            .ok_or("delegated reserve must succeed within host budget")?;
+        assert!(
+            host_budget.used_bytes() >= used_before + 4096,
+            "connector allocations must charge the original host ByteBudget"
+        );
+        drop(lease);
+        assert_eq!(host_budget.used_bytes(), used_before);
+        connector.monitor_lifecycle.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn monitor_shutdown_retains_join_after_caller_cancellation(

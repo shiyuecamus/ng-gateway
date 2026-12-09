@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ng-gateway-models.workspace = true
-ng-gateway-sdk = "=0.3.0"
+ng-gateway-sdk = "=0.4.0"
 ng-proto-iec61850 = { path = "../../ng-gateway-protocols/iec61850" }
 ng-engineering-iec61850 = { path = "../../ng-gateway-engineering/iec61850" }
 async-trait = "0.1.92"

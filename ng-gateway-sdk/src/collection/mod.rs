@@ -6,7 +6,11 @@
 //! Construct results with [`output::CollectionOutput`] before allocating samples;
 //! raw-data conversion and post-construction permit attachment are intentionally absent.
 
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::{
+    key::{PointKey, SnapshotScope},
+    value::NGValue,
+};
+pub mod compiled;
 pub mod output;
 pub mod plan;
 
@@ -45,6 +49,10 @@ pub struct CollectionPoint {
     pub device_id: i32,
     /// Globally unique configured point identifier.
     pub point_id: i32,
+    /// Dense generational point handle assigned by the host slot directory.
+    pub key: PointKey,
+    /// Fixed point namespace scope determined at configuration activation.
+    pub scope: SnapshotScope,
     /// Configured key, not a driver-supplied replacement.
     pub point_key: Arc<str>,
     /// Expected telemetry or attribute namespace.

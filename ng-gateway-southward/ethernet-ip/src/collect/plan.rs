@@ -1,52 +1,68 @@
-//! Pre-admitted borrowed logical aliases and distinct physical scalar targets.
+//! Pre-admitted owned logical aliases and distinct physical scalar targets.
 
 use super::invalid;
 use crate::types::{EthernetIpDevice, EthernetIpPoint};
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{collection::CollectionPlanCacheKey, value::data_type::DataType};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
-    collection::CollectionContext,
+    collection::compiled::CompiledProtocolPlan,
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
-
 use rust_ethernet_ip::client::ReadTarget;
-use std::{alloc::Layout, ops::Range};
+use std::{alloc::Layout, mem, ops::Range, sync::Arc};
 
 /// One physical observation owns a contiguous range of logical aliases.
-pub(super) struct Group<'a> {
-    pub(super) first: &'a EthernetIpPoint,
+#[derive(Debug)]
+pub(super) struct Group {
+    pub(super) first: Arc<EthernetIpPoint>,
     pub(super) aliases: Range<usize>,
 }
 
 /// Every planning allocation retires before its original aggregate byte admission.
-pub(super) struct Plan<'a> {
-    pub(super) points: Vec<&'a EthernetIpPoint>,
-    pub(super) groups: Vec<Group<'a>>,
+#[derive(Debug)]
+pub(super) struct Plan {
+    cache_key: CollectionPlanCacheKey,
+    pub(super) devices: Vec<(i32, Arc<str>)>,
+    pub(super) points: Vec<Arc<EthernetIpPoint>>,
+    pub(super) groups: Vec<Group>,
     pub(super) types: Vec<Vec<u16>>,
-    /// Last field: no borrowed route vector survives its charge.
+    /// Last field: no owned route vector survives its charge.
     lease: ByteLease,
 }
 
-impl<'a> Plan<'a> {
+impl CompiledProtocolPlan for Plan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
+impl Plan {
     /// Measure and admit route descriptors before retaining any logical point.
     pub(super) fn new(
-        items: &'a [CollectItem],
-        context: &CollectionContext,
+        items: &[CollectItem],
+        plan_key: CollectionPlanCacheKey,
         channel: i32,
         max_points: usize,
         limit: usize,
         budget: &ByteBudget,
     ) -> DriverResult<Self> {
         let mut count = 0usize;
+        let mut device_name_bytes = 0usize;
         for (device, points) in items {
-            context.remaining()?;
             let device = device
                 .downcast_ref::<EthernetIpDevice>()
                 .ok_or_else(|| invalid("foreign device type"))?;
             if device.channel_id != channel {
                 return Err(invalid("foreign device channel"));
             }
+            device_name_bytes = device_name_bytes
+                .checked_add(device.device_name.len())
+                .ok_or_else(|| capacity("CIP planning bytes"))?;
             for point in points.iter() {
                 let point = point
                     .downcast_ref::<EthernetIpPoint>()
@@ -63,7 +79,13 @@ impl<'a> Plan<'a> {
         if count == 0 {
             return Err(invalid("empty collection"));
         }
-        let bytes = array_bytes::<&EthernetIpPoint>(count)?;
+        let device_bytes = array_bytes::<(i32, Arc<str>)>(items.len())?
+            .checked_add(device_name_bytes)
+            .ok_or_else(|| capacity("CIP planning bytes"))?;
+        let bytes = mem::size_of::<Self>()
+            .checked_add(device_bytes)
+            .and_then(|total| total.checked_add(array_bytes::<Arc<EthernetIpPoint>>(count).ok()?))
+            .ok_or_else(|| capacity("CIP planning bytes"))?;
         if bytes > limit {
             return Err(capacity("CIP planning bytes"));
         }
@@ -71,21 +93,29 @@ impl<'a> Plan<'a> {
             .reserve(bytes)
             .ok_or_else(|| capacity("shared CIP pending ingress"))?;
         let mut plan = Self {
+            cache_key: plan_key,
+            devices: Vec::new(),
             points: Vec::new(),
             groups: Vec::new(),
             types: Vec::new(),
             lease,
         };
+        reserve_exact(&mut plan.devices, items.len())?;
         reserve_exact(&mut plan.points, count)?;
-        for (_, points) in items {
+        for (device, points) in items {
+            let device = device
+                .downcast_ref::<EthernetIpDevice>()
+                .ok_or_else(|| invalid("foreign device type"))?;
+            plan.devices
+                .push((device.id, Arc::from(device.device_name.as_str())));
             for point in points.iter() {
                 if plan.points.len() == count {
                     return Err(invalid("collection cardinality changed"));
                 }
                 plan.points.push(
-                    point
-                        .downcast_ref::<EthernetIpPoint>()
-                        .ok_or_else(|| invalid("foreign point type"))?,
+                    Arc::clone(point)
+                        .downcast_arc::<EthernetIpPoint>()
+                        .map_err(|_| invalid("foreign point type"))?,
                 );
             }
         }
@@ -117,7 +147,7 @@ impl<'a> Plan<'a> {
             .checked_mul(16)
             .ok_or_else(|| capacity("CIP planning types"))?;
         let type_bytes = array_bytes::<u16>(type_count)?;
-        let additional = array_bytes::<Group<'_>>(groups)?
+        let additional = array_bytes::<Group>(groups)?
             .checked_add(descriptors)
             .and_then(|bytes| bytes.checked_add(type_bytes))
             .ok_or_else(|| capacity("CIP planning bytes"))?;
@@ -134,7 +164,7 @@ impl<'a> Plan<'a> {
         reserve_exact(&mut plan.types, groups)?;
         let mut start = 0;
         while start < plan.points.len() {
-            let first = plan.points[start];
+            let first = Arc::clone(&plan.points[start]);
             let mut end = start + 1;
             let mut storage = Vec::new();
             reserve_exact(&mut storage, 16)?;
@@ -161,7 +191,6 @@ impl<'a> Plan<'a> {
             plan.types.push(storage);
             start = end;
         }
-        context.remaining()?;
         Ok(plan)
     }
 

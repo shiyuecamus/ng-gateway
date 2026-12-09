@@ -5,8 +5,10 @@ use crate::{
     cancellation::Authority,
     capability::{Context, Reply, ResponseReservation},
     collection::{
-        output::CollectionOutput, plan::CollectionPlan, CollectionContext, CollectionIdentity,
-        CollectionOutcome,
+        compiled::{CompiledProtocolPlan, EmptyProtocolPlan},
+        output::CollectionOutput,
+        plan::CollectionPlan,
+        CollectionContext, CollectionIdentity, CollectionOutcome,
     },
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
@@ -30,10 +32,12 @@ use uuid::Uuid;
 use watch::Receiver;
 
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
         phase::ControlSendPhase,
     },
+    generation::{ActivationGeneration, SessionGeneration},
     value::NGValue,
 };
 use std::{
@@ -131,18 +135,32 @@ impl Driver for ControlledDriver {
         }
         Ok(())
     }
-    async fn collect_data(
+    fn session_capabilities(
         &self,
-        items: &[CollectItem],
+        _: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>> {
+        Ok(Some(SessionCapabilities::static_default()))
+    }
+    fn compile_collection_plan(
+        &self,
+        _: IngressGeneration,
+        _: &[CollectItem],
+        _: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        EmptyProtocolPlan::try_new(plan_key, budget)
+            .map(|plan| plan as Arc<dyn CompiledProtocolPlan>)
+            .ok_or_else(|| DriverError::ResourceExhausted {
+                resource: "compiled protocol plan".into(),
+            })
+    }
+    async fn execute_compiled_plan(
+        &self,
+        _: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
-        let output = CollectionOutput::new(
-            &context,
-            items
-                .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
-            0,
-        )?;
+        let output = CollectionOutput::new(&context, iter::empty::<(i32, &str)>(), 0)?;
         context
             .run(async {
                 self.events
@@ -497,6 +515,23 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
     )
 }
 
+fn empty_compiled_plan() -> Result<Arc<dyn CompiledProtocolPlan>, Box<dyn StdError>> {
+    let root = ByteBudget::control_bytes()?;
+    let budget = ByteBudget::try_new(
+        root.checked_add(4096)
+            .ok_or_else(|| Error::from(StdErrorKind::OutOfMemory))?,
+    )?;
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: SessionCapabilities::static_default(),
+        concurrency_profile: 1,
+    };
+    EmptyProtocolPlan::try_new(key, &budget)
+        .map(|plan| plan as Arc<dyn CompiledProtocolPlan>)
+        .ok_or_else(|| Box::new(Error::from(StdErrorKind::OutOfMemory)) as Box<dyn StdError>)
+}
+
 #[tokio::test]
 async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
 ) -> Result<(), Box<dyn StdError>> {
@@ -530,7 +565,7 @@ async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
     driver
         .tx
         .send(DriverCall::Collect {
-            items: Arc::from([]),
+            plan: empty_compiled_plan()?,
             context: collection_context()?,
             reply,
         })
@@ -552,7 +587,7 @@ async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
     let (reply, _) = oneshot::channel();
     assert!(matches!(
         driver.tx.try_send(DriverCall::Collect {
-            items: Arc::from([]),
+            plan: empty_compiled_plan()?,
             context: collection_context()?,
             reply
         }),
@@ -608,7 +643,7 @@ async fn cancelled_queued_controls_never_reach_the_driver_or_journal(
     driver
         .tx
         .send(DriverCall::Collect {
-            items: Arc::from([]),
+            plan: empty_compiled_plan()?,
             context: collection_context()?,
             reply,
         })
@@ -843,10 +878,11 @@ async fn queued_poll_expiration_never_invokes_the_native_collector() -> Result<(
     };
     driver.start().await?;
     let (reply, first) = oneshot::channel();
+    let plan = empty_compiled_plan()?;
     driver
         .tx
         .send(DriverCall::Collect {
-            items: Arc::from([]),
+            plan: Arc::clone(&plan),
             context: collection_context()?,
             reply,
         })
@@ -854,7 +890,7 @@ async fn queued_poll_expiration_never_invokes_the_native_collector() -> Result<(
     assert_eq!(received.recv().await, Some("collect"));
     let waiting = collection_context()?.with_deadline(Instant::now() + Duration::from_millis(10));
     assert!(matches!(
-        driver.collect_data(&[], waiting).await,
+        driver.execute_compiled_plan(&plan, waiting).await,
         Err(DriverError::Timeout(_))
     ));
     release.add_permits(1);

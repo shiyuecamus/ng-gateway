@@ -15,11 +15,15 @@ pub mod validation;
 pub mod wire;
 
 use crate::{
+    admission::ByteBudget,
     allocation::Shared,
     capability::{Context as CapabilityContext, Definition, Reply},
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
+    ingress::IngressGeneration,
     southward::preparation::{Context, Resources},
     supervision::state::ConnectionState,
     transform::Transform,
@@ -32,7 +36,9 @@ use model::{
     ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext,
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
+    key::SnapshotScope,
     value::{data_type::DataType, NGValue},
 };
 use std::{
@@ -363,7 +369,7 @@ macro_rules! ng_driver_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v2!(
+        $crate::ng_native_artifact_entry_v3!(
             $crate::ffi::abi::NG_PLUGIN_SOUTHWARD,
             NG_DRIVER_TYPE,
             $name,
@@ -372,7 +378,7 @@ macro_rules! ng_driver_factory {
             $crate::southward::log::set_log_sink,
             $crate::southward::log::set_max_level,
             $crate::southward::log::poll_log_retirement,
-            ng_gateway_create_factory_v2,
+            ng_gateway_create_factory_v3,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::southward::DriverFactory>,
             >,
@@ -383,6 +389,7 @@ macro_rules! ng_driver_factory {
             ::core::option::Option::Some($crate::ffi::southward_instance::create),
             ::core::option::Option::Some($crate::ffi::southward_instance::run),
             ::core::option::Option::Some($crate::ffi::southward_instance::schedule),
+            ::core::option::Option::Some($crate::ffi::southward_instance::capabilities),
             ::core::option::Option::Some($crate::ffi::southward_instance::collection::prepare),
             ::core::option::Option::Some($crate::ffi::southward_instance::collection::start),
             ::core::option::Option::Some($crate::ffi::southward_instance::collection::visit),
@@ -395,7 +402,7 @@ macro_rules! ng_driver_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v2(
+        unsafe extern "C" fn ng_gateway_create_factory_v3(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -594,17 +601,29 @@ pub trait Driver: DowncastSync + Send + Sync {
         None
     }
 
-    /// Collect data from specified devices and points (group-aware batch API).
-    ///
-    /// # Input invariants (enforced by the Collector)
-    /// - The Collector will never call this with an empty slice.
-    /// - If `collection_group_key()` returns `None` for a device, the Collector guarantees
-    ///   `items.len() == 1`.
-    /// - If `collection_group_key()` returns `Some(k)`, the Collector guarantees all items
-    ///   in the slice belong to the same `k`.
-    async fn collect_data(
+    /// Query the negotiated protocol capabilities of the active session fenced at
+    /// `expected_generation`. Returns `Ok(None)` when capability discovery is incomplete.
+    fn session_capabilities(
         &self,
+        expected_generation: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>>;
+
+    /// Compile an immutable protocol-specific collection plan for one scheduled group
+    /// bound to `expected_generation` and `plan_key`, metering allocations to `budget`.
+    fn compile_collection_plan(
+        &self,
+        expected_generation: IngressGeneration,
         items: &[CollectItem],
+        expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>>;
+
+    /// Execute a previously compiled protocol collection plan using only per-tick
+    /// dynamic state (`context`: identity, absolute deadline, cancellation).
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome>;
 
@@ -708,6 +727,18 @@ pub trait RuntimePoint: DowncastSync + Send + Sync + Debug {
 
     /// Get the data point's type
     fn r#type(&self) -> DataPointType;
+
+    /// Fixed immutable snapshot namespace assigned to this point at configuration activation.
+    ///
+    /// Telemetry points always map to [`SnapshotScope::Telemetry`]. Attribute points
+    /// default to [`SnapshotScope::ClientAttribute`] unless configured as shared or
+    /// server attributes. Changing a point's scope requires re-activation with a new generation.
+    fn snapshot_scope(&self) -> SnapshotScope {
+        match self.r#type() {
+            DataPointType::Telemetry => SnapshotScope::Telemetry,
+            DataPointType::Attribute => SnapshotScope::ClientAttribute,
+        }
+    }
 
     /// Get the data point's data type
     fn data_type(&self) -> DataType;

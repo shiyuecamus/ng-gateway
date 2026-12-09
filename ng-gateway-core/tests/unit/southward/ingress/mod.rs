@@ -1,10 +1,19 @@
 use super::{sample_bytes, ChannelSampleIngress, CommitPause, SnapshotScope};
 use crate::{
     capability::InstalledDefinitions,
+    collection::plan::ChannelCollectionPlanner,
     southward::{
-        bus::SouthwardDataBus, index::PointEntry, loader::SouthwardRegistration,
-        native_driver::RuntimeDriver, native_models::RuntimeChannelView,
-        observer::SouthwardChannelObserverFactory, topology::ChannelActivationState,
+        bus::SouthwardDataBus,
+        index::PointEntry,
+        loader::SouthwardRegistration,
+        native_driver::RuntimeDriver,
+        native_models::RuntimeChannelView,
+        observer::SouthwardChannelObserverFactory,
+        state::{
+            slots::{ChannelActivationInput, DeviceActivationInput},
+            ChannelStateStore,
+        },
+        topology::ChannelActivationState,
         ChannelInstance, DeviceInstance, NGSouthwardManager,
     },
 };
@@ -23,6 +32,7 @@ use ng_gateway_domain::{
     settings::{Southward, SouthwardRetainedStateLimits},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
@@ -39,6 +49,7 @@ use ng_gateway_sdk::{
     admission::ByteBudget as AdmissionByteBudget,
     allocation::{PreparedShared, Shared as AllocationShared},
     collection::{
+        compiled::CompiledProtocolPlan,
         output::CollectionOutput,
         plan::{CollectionPlan, CollectionPointSpec},
         CollectionContext, CollectionIdentity, CollectionOutcome,
@@ -182,6 +193,7 @@ struct Point {
     key: String,
     kind: DataType,
     point_type: DataPointType,
+    scope: SnapshotScope,
     transform: Transform,
     minimum: Option<f64>,
     maximum: Option<f64>,
@@ -201,6 +213,9 @@ impl RuntimePoint for Point {
     }
     fn r#type(&self) -> DataPointType {
         self.point_type
+    }
+    fn snapshot_scope(&self) -> SnapshotScope {
+        self.scope
     }
     fn data_type(&self) -> DataType {
         self.kind
@@ -263,9 +278,27 @@ impl Driver for TestDriver {
         }
         Ok(())
     }
-    async fn collect_data(
+    fn session_capabilities(
         &self,
+        _: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>> {
+        Ok(Some(SessionCapabilities::static_default()))
+    }
+    fn compile_collection_plan(
+        &self,
+        _: IngressGeneration,
         _: &[CollectItem],
+        _: &Arc<CollectionPlan>,
+        _: CollectionPlanCacheKey,
+        _: &AdmissionByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        Err(DriverError::ExecutionError(
+            "fixture does not collect".into(),
+        ))
+    }
+    async fn execute_compiled_plan(
+        &self,
+        _: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         context
@@ -360,6 +393,10 @@ impl DriverFactory for TestFactory {
             key: model.key,
             kind: model.data_type,
             point_type: model.r#type,
+            scope: match model.r#type {
+                DataPointType::Telemetry => SnapshotScope::Telemetry,
+                DataPointType::Attribute => SnapshotScope::ClientAttribute,
+            },
             transform: model.transform,
             minimum: model.min_value,
             maximum: model.max_value,
@@ -471,11 +508,13 @@ impl Fixture {
             .prepare_channel_activation(validated, 2, &self.bus)
             .await?;
         if installed {
-            self.manager.install_channel_activations(
-                self.manager
-                    .validate_install_batch(vec![prepared])
-                    .map_err(|rejected| rejected.error)?,
-            );
+            self.manager
+                .install_channel_activations(
+                    self.manager
+                        .validate_install_batch(vec![prepared])
+                        .map_err(|rejected| rejected.error)?,
+                )
+                .map_err(|rejected| rejected.error)?;
         } else {
             drop(prepared);
         }
@@ -618,6 +657,7 @@ impl Fixture {
             ChannelInstance {
                 configuration_revision: 1,
                 ingress: Arc::clone(&ingress),
+                collection_planner: Arc::new(ChannelCollectionPlanner::new()),
                 driver: RuntimeDriver::fixture(driver.clone()),
                 definitions: InstalledDefinitions::Linked(factory.capabilities()),
                 boot_certificate: None,
@@ -661,6 +701,7 @@ impl Fixture {
                 key: key.clone(),
                 kind,
                 point_type: DataPointType::Telemetry,
+                scope: SnapshotScope::Telemetry,
                 transform: Transform::default(),
                 minimum: None,
                 maximum: None,
@@ -710,8 +751,113 @@ impl Fixture {
             bus,
             _runtime: owned_runtime,
         };
+        fixture.sync_state_store()?;
         fixture.phase(Phase::Connecting);
         Ok(fixture)
+    }
+
+    /// Synchronize channel 1's dense slot directory, dirty queue, and state store with index entries.
+    fn sync_state_store(&self) -> Result<(), Box<dyn Error>> {
+        let runtime = &self.manager.runtime;
+        let device_ids = runtime
+            .index
+            .channel_devices
+            .get(&1)
+            .map(|ids| ids.to_vec())
+            .unwrap_or_default();
+        let mut owned_devices = Vec::with_capacity(device_ids.len());
+        let mut owned_points = Vec::with_capacity(device_ids.len());
+        for device_id in device_ids {
+            let device = runtime
+                .index
+                .devices
+                .get(&device_id)
+                .map(|d| Arc::clone(&d.config))
+                .ok_or("missing fixture device")?;
+            let points = runtime
+                .index
+                .device_points_slice(device_id)
+                .map(|slice| slice.to_vec())
+                .unwrap_or_default();
+            owned_devices.push(device);
+            owned_points.push(points);
+        }
+        let activation_devices: Vec<DeviceActivationInput<'_>> = owned_devices
+            .iter()
+            .zip(owned_points.iter())
+            .map(|(device, points)| DeviceActivationInput {
+                device: device.as_ref(),
+                points: points.as_slice(),
+            })
+            .collect();
+        let outcome = runtime
+            .slot_directory
+            .activate_channel(ChannelActivationInput {
+                channel_id: 1,
+                channel_name: "channel",
+                report_type: ReportType::Change,
+                devices: activation_devices,
+            })
+            .map_err(|error| format!("slot directory activation failed: {error:?}"))?;
+        runtime.dirty_queue.activate_channel(
+            &outcome.topology,
+            &outcome.retired_devices,
+            outcome.device_slot_capacity,
+        );
+        let store = ChannelStateStore::try_new(
+            outcome.topology,
+            runtime.retained_memory.clone(),
+            Arc::clone(&runtime.dirty_queue),
+            Arc::clone(&runtime.ingress_bytes),
+            Arc::clone(self.ingress.retained_budget()),
+        )?;
+        self.ingress.bind_state_store(Arc::new(store));
+        Ok(())
+    }
+
+    /// Clear retained state for channel 1 and release its logical retained-state charge.
+    fn clear_retained_state(&self) -> Result<(), Box<dyn Error>> {
+        self.ingress.require_state_store()?.clear_state()?;
+        Ok(())
+    }
+
+    /// Build a two-point coverage plan for device 10 using live dense slot keys.
+    fn coverage(&self, budget: AdmissionByteBudget) -> DriverResult<Arc<CollectionPlan>> {
+        let store = self
+            .ingress
+            .require_state_store()
+            .map_err(|_| DriverError::ServiceUnavailable)?;
+        let version = store.load_full();
+        let meta_7 = version
+            .topology
+            .point_by_id(7)
+            .ok_or_else(|| DriverError::ConfigurationError("missing point 7 slot".into()))?;
+        let meta_8 = version
+            .topology
+            .point_by_id(8)
+            .ok_or_else(|| DriverError::ConfigurationError("missing point 8 slot".into()))?;
+        CollectionPlan::new(
+            [
+                CollectionPointSpec {
+                    device_id: 10,
+                    point_id: 7,
+                    key: meta_7.key,
+                    scope: meta_7.fixed_scope(),
+                    point_key: "point-7",
+                    kind: DataPointType::Telemetry,
+                },
+                CollectionPointSpec {
+                    device_id: 10,
+                    point_id: 8,
+                    key: meta_8.key,
+                    scope: meta_8.fixed_scope(),
+                    point_key: "point-8",
+                    kind: DataPointType::Telemetry,
+                },
+            ]
+            .into_iter(),
+            budget,
+        )
     }
     /// Expected idle storage includes the live root and configured metric owners.
     fn retained_baseline_bytes(&self) -> usize {
@@ -763,6 +909,7 @@ impl Fixture {
             key: "point-9".into(),
             kind: DataType::Int32,
             point_type: DataPointType::Telemetry,
+            scope: SnapshotScope::Telemetry,
             transform: Transform::default(),
             minimum: None,
             maximum: None,
@@ -802,6 +949,7 @@ impl Fixture {
         self.metric_bytes
             .store(metric_plan.retained_bytes(), Ordering::Relaxed);
         self.ingress.prom.install_devices(metric_plan);
+        self.sync_state_store()?;
         Ok(())
     }
 }
@@ -834,8 +982,14 @@ fn native_source_retirement_keeps_the_next_generation_current() -> Result<(), Bo
         .manager
         .get_device_snapshot(10)
         .ok_or("first sample missing")?;
-    assert_eq!(retired.telemetry[&7].sample.value, Some(NGValue::Int32(11)));
-    assert_eq!(retired.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        retired.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(11))
+    );
+    assert_eq!(
+        retired.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
     drop(retired);
 
     fixture.phase(Phase::Reconnecting);
@@ -849,8 +1003,14 @@ fn native_source_retirement_keeps_the_next_generation_current() -> Result<(), Bo
         .manager
         .get_device_snapshot(10)
         .ok_or("replacement sample missing")?;
-    assert_eq!(current.telemetry[&7].sample.value, Some(NGValue::Int32(12)));
-    assert_eq!(current.telemetry[&7].sample.freshness, Freshness::Current);
+    assert_eq!(
+        current.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(12))
+    );
+    assert_eq!(
+        current.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
     drop(current);
 
     drop(provider);
@@ -897,14 +1057,17 @@ fn native_point_batches_commit_only_through_the_original_channel() -> Result<(),
         .get_device_snapshot(10)
         .ok_or("missing accepted native data")?;
     assert_eq!(
-        accepted.telemetry[&7].sample.value,
+        accepted.telemetry_entries()[&7].sample.value,
         Some(NGValue::Int32(17))
     );
     assert_eq!(
-        accepted.telemetry[&8].sample.value,
+        accepted.telemetry_entries()[&8].sample.value,
         Some(NGValue::Int32(18))
     );
-    assert_eq!(accepted.telemetry[&7].sample.freshness, Freshness::Current);
+    assert_eq!(
+        accepted.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
     drop(accepted);
 
     let invalid = payload(vec![
@@ -920,9 +1083,18 @@ fn native_point_batches_commit_only_through_the_original_channel() -> Result<(),
         .manager
         .get_device_snapshot(10)
         .ok_or("missing original native data")?;
-    assert_eq!(refused.telemetry[&7].sample.value, Some(NGValue::Int32(17)));
-    assert_eq!(refused.telemetry[&8].sample.value, Some(NGValue::Int32(18)));
-    assert_eq!(refused.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        refused.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(17))
+    );
+    assert_eq!(
+        refused.telemetry_entries()[&8].sample.value,
+        Some(NGValue::Int32(18))
+    );
+    assert_eq!(
+        refused.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
     drop(refused);
 
     let future = IngressGeneration {
@@ -987,7 +1159,7 @@ fn native_point_patches_keep_the_original_baseline_and_atomic_merge_rule(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing original patched sample")?;
-    let sample = &accepted.telemetry[&7].sample;
+    let sample = accepted.telemetry_entries()[&7].sample.clone();
     assert_eq!(sample.value, Some(NGValue::Int32(27)));
     assert_eq!(sample.source_quality.test, Some(false));
     assert_eq!(sample.source_time, None);
@@ -1006,8 +1178,11 @@ fn native_point_patches_keep_the_original_baseline_and_atomic_merge_rule(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing original sample after refusal")?;
-    assert_eq!(refused.telemetry[&7].sample.value, Some(NGValue::Int32(27)));
-    assert!(!refused.telemetry.contains_key(&8));
+    assert_eq!(
+        refused.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(27))
+    );
+    assert!(!refused.telemetry_entries().contains_key(&8));
     assert_eq!(pending.used_bytes(), baseline);
     Ok(())
 }
@@ -1081,8 +1256,14 @@ fn native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt() -> Result<(
         .manager
         .get_device_snapshot(11)
         .ok_or("missing second accepted device")?;
-    assert_eq!(first.telemetry[&7].sample.value, Some(NGValue::Int32(17)));
-    assert_eq!(second.telemetry[&9].sample.value, Some(NGValue::Int32(19)));
+    assert_eq!(
+        first.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(17))
+    );
+    assert_eq!(
+        second.telemetry_entries()[&9].sample.value,
+        Some(NGValue::Int32(19))
+    );
     assert_eq!(pending.used_bytes(), baseline);
     Ok(())
 }
@@ -1227,10 +1408,10 @@ fn native_sample_ingress_reuses_only_the_installed_sources_working_credit(
         .get_device_snapshot(10)
         .ok_or("missing prior accepted sample")?;
     assert_eq!(
-        retained.telemetry[&7].sample.value,
+        retained.telemetry_entries()[&7].sample.value,
         Some(NGValue::Int32(17))
     );
-    assert!(!retained.telemetry.contains_key(&8));
+    assert!(!retained.telemetry_entries().contains_key(&8));
     drop(retained);
     drop(work);
     assert_eq!(pending.used_bytes(), baseline);
@@ -1304,7 +1485,7 @@ fn partial_reports_merge_only_into_matching_current_host_baselines() -> Result<(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing patched snapshot")?;
-    let current = &snapshot.telemetry[&7].sample;
+    let current = snapshot.telemetry_entries()[&7].sample.clone();
     assert_eq!(current.value, Some(NGValue::Int32(10)));
     assert_eq!(
         current.source_quality.validity,
@@ -1323,7 +1504,7 @@ fn partial_reports_merge_only_into_matching_current_host_baselines() -> Result<(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing updated snapshot")?;
-    let current = &snapshot.telemetry[&7].sample;
+    let current = snapshot.telemetry_entries()[&7].sample.clone();
     assert_eq!(current.value, Some(NGValue::Int32(20)));
     assert_eq!(
         current.source_quality.validity,
@@ -1345,7 +1526,7 @@ fn partial_reports_merge_only_into_matching_current_host_baselines() -> Result<(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing timestamp update")?;
-    let current = &snapshot.telemetry[&7].sample;
+    let current = snapshot.telemetry_entries()[&7].sample.clone();
     assert_eq!(current.value, Some(NGValue::Int32(20)));
     assert_eq!(current.source_time, Some(updated_time));
     assert_eq!(current.time_quality, None);
@@ -1386,10 +1567,22 @@ fn partial_report_batch_is_atomic_and_stale_or_wrong_source_cannot_restore_curre
         .manager
         .get_device_snapshot(10)
         .ok_or("missing snapshots after rejection")?;
-    assert_eq!(snapshot.telemetry[&7].sample.value, Some(NGValue::Int32(7)));
-    assert_eq!(snapshot.telemetry[&8].sample.value, Some(NGValue::Int32(8)));
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(7))
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.value,
+        Some(NGValue::Int32(8))
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     fixture.phase(Phase::Reconnecting);
     assert!(matches!(
         fixture
@@ -1440,10 +1633,13 @@ fn oversized_partial_report_preserves_value_and_invalidates_matching_freshness(
         .get_device_snapshot(10)
         .ok_or("missing retained source evidence")?;
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::Binary(BinaryValue::from(vec![1; 16])))
     );
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 
@@ -1463,7 +1659,7 @@ fn retained_ingress_work_and_report_patches_share_one_gateway_byte_limit(
             generation,
             attempt: 1,
         },
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -1502,8 +1698,14 @@ fn retained_ingress_work_and_report_patches_share_one_gateway_byte_limit(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing retained state")?;
-    assert_eq!(snapshot.telemetry[&7].sample.value, Some(NGValue::Int32(7)));
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(7))
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
     drop(occupied);
     drop(pending);
     drop(collection);
@@ -1544,9 +1746,15 @@ fn full_envelope_staging_shares_pending_budget_and_recovers_without_partial_comm
         .manager
         .get_device_snapshot(10)
         .ok_or("missing retained state")?;
-    assert_eq!(retained.telemetry[&7].sample.value, Some(NGValue::Int32(1)));
-    assert_eq!(retained.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert!(!retained.telemetry.contains_key(&8));
+    assert_eq!(
+        retained.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(1))
+    );
+    assert_eq!(
+        retained.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert!(!retained.telemetry_entries().contains_key(&8));
     drop(retained);
     drop(occupied);
     assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
@@ -1558,14 +1766,17 @@ fn full_envelope_staging_shares_pending_budget_and_recovers_without_partial_comm
         .get_device_snapshot(10)
         .ok_or("missing recovered state")?;
     assert_eq!(
-        recovered.telemetry[&7].sample.value,
+        recovered.telemetry_entries()[&7].sample.value,
         Some(NGValue::Int32(2))
     );
     assert_eq!(
-        recovered.telemetry[&8].sample.value,
+        recovered.telemetry_entries()[&8].sample.value,
         Some(NGValue::Int32(99))
     );
-    assert_eq!(recovered.telemetry[&7].sample.freshness, Freshness::Current);
+    assert_eq!(
+        recovered.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
     Ok(())
 }
 
@@ -1577,7 +1788,7 @@ fn admitted_collection_binary_backing_transfers_without_a_second_payload_copy(
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
     let budget = fixture.manager.runtime.pending_ingress.host().clone();
     let attempt = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -1610,7 +1821,7 @@ fn admitted_collection_binary_backing_transfers_without_a_second_payload_copy(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing accepted binary")?;
-    let Some(NGValue::Binary(value)) = &snapshot.telemetry[&7].sample.value else {
+    let Some(NGValue::Binary(value)) = snapshot.telemetry_entries()[&7].sample.value.clone() else {
         return Err("stored point lost binary representation".into());
     };
     assert_eq!(
@@ -1627,27 +1838,6 @@ fn admitted_collection_binary_backing_transfers_without_a_second_payload_copy(
     Ok(())
 }
 
-fn coverage(budget: AdmissionByteBudget) -> DriverResult<Arc<CollectionPlan>> {
-    CollectionPlan::new(
-        [
-            CollectionPointSpec {
-                device_id: 10,
-                point_id: 7,
-                point_key: "point-7",
-                kind: DataPointType::Telemetry,
-            },
-            CollectionPointSpec {
-                device_id: 10,
-                point_id: 8,
-                point_key: "point-8",
-                kind: DataPointType::Telemetry,
-            },
-        ]
-        .into_iter(),
-        budget,
-    )
-}
-
 #[test]
 fn collection_partial_coverage_stales_only_missing_points_after_acceptance(
 ) -> Result<(), Box<dyn Error>> {
@@ -1657,7 +1847,7 @@ fn collection_partial_coverage_stales_only_missing_points_after_acceptance(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -1676,20 +1866,24 @@ fn collection_partial_coverage_stales_only_missing_points_after_acceptance(
     assert_eq!(receipt.failed_points, 1);
     let snapshot = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing snapshot")?;
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::UInt16(3))
     );
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Current);
     assert_eq!(
-        snapshot.telemetry[&8].sample.value,
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.value,
         Some(NGValue::UInt16(2))
     );
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 
@@ -1702,7 +1896,7 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let old = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -1717,7 +1911,7 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
     })?;
     let old_result = output.finish(Utc::now())?;
     let newer = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -1732,20 +1926,24 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
     drop(newer);
     let snapshot = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing snapshot")?;
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::UInt16(4))
     );
     assert_eq!(
-        snapshot.telemetry[&8].sample.value,
+        snapshot.telemetry_entries()[&8].sample.value,
         Some(NGValue::UInt16(5))
     );
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Current);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Current);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Current
+    );
     Ok(())
 }
 
@@ -1758,7 +1956,7 @@ fn collection_valid_prefix_is_not_committed_when_later_sample_is_invalid(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -1780,20 +1978,24 @@ fn collection_valid_prefix_is_not_committed_when_later_sample_is_invalid(
     ));
     let snapshot = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing snapshot")?;
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::UInt16(1))
     );
     assert_eq!(
-        snapshot.telemetry[&8].sample.value,
+        snapshot.telemetry_entries()[&8].sample.value,
         Some(NGValue::UInt16(2))
     );
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 fn payload(values: Vec<PointSample>) -> [NorthwardData; 1] {
@@ -1844,8 +2046,14 @@ fn expired_baseline_cannot_publish_current() -> Result<(), Box<dyn Error>> {
         .manager
         .get_device_snapshot(10)
         .ok_or("missing prior baseline")?;
-    assert_eq!(retained.telemetry[&7].sample.value, Some(NGValue::Int32(1)));
-    assert_eq!(retained.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        retained.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(1))
+    );
+    assert_eq!(
+        retained.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 
@@ -1855,7 +2063,11 @@ fn baseline_waiting_for_publication_gate_expires_without_a_partial_commit(
     let fixture = Fixture::new(DataType::Int32, Southward::default())?;
     fixture.register_second_device()?;
     let generation = fixture.ingress.generation()?;
-    let publication_guard = fixture.ingress.snapshot_group_gate.read();
+    let publication_guard = fixture
+        .ingress
+        .session
+        .lock()
+        .map_err(|_| "poisoned session")?;
     let deadline = Instant::now() + Duration::from_millis(500);
     let ingress = Arc::clone(&fixture.ingress);
     let (started_tx, started_rx) = mpsc::channel();
@@ -1934,7 +2146,7 @@ fn one_gi_batch_across_two_devices_rejects_all_before_any_current_state(
             .manager
             .get_device_snapshot(10)
             .ok_or("missing first device")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Current
@@ -1944,7 +2156,7 @@ fn one_gi_batch_across_two_devices_rejects_all_before_any_current_state(
             .manager
             .get_device_snapshot(11)
             .ok_or("missing second device")?
-            .telemetry[&9]
+            .telemetry_entries()[&9]
             .sample
             .freshness,
         Freshness::Current
@@ -1974,19 +2186,19 @@ fn one_gi_batch_across_two_devices_rejects_all_before_any_current_state(
         .get_device_snapshot(11)
         .ok_or("missing preserved second state")?;
     assert_eq!(
-        first_snapshot.telemetry[&7].sample.value,
+        first_snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::Int32(7))
     );
     assert_eq!(
-        second_snapshot.telemetry[&9].sample.value,
+        second_snapshot.telemetry_entries()[&9].sample.value,
         Some(NGValue::Int32(9))
     );
     assert_eq!(
-        first_snapshot.telemetry[&7].sample.freshness,
+        first_snapshot.telemetry_entries()[&7].sample.freshness,
         Freshness::Stale
     );
     assert_eq!(
-        second_snapshot.telemetry[&9].sample.freshness,
+        second_snapshot.telemetry_entries()[&9].sample.freshness,
         Freshness::Stale
     );
     Ok(())
@@ -2037,14 +2249,14 @@ fn snapshot_readers_cannot_observe_a_batch_between_device_envelopes() -> Result<
                 .ok();
         });
         ready_rx.recv_timeout(Duration::from_secs(1))?;
-        let before_release = result_rx.recv_timeout(Duration::from_millis(30));
+        // Wait-free ArcSwap snapshots never block readers during a paused multi-device commit;
+        // instead readers immediately see the consistent pre-commit version with neither device.
+        let (before_first, before_second) = result_rx.recv_timeout(Duration::from_secs(1))?;
+        assert!(
+            before_first.is_none() && before_second.is_none(),
+            "reader observed partial cross-device batch before atomic ArcSwap store"
+        );
         pause.release.wait();
-        assert!(matches!(before_release, Err(RecvTimeoutError::Timeout)));
-        let (first, second) = result_rx.recv_timeout(Duration::from_secs(1))?;
-        let first = first.ok_or("missing first device snapshot")?;
-        let second = second.ok_or("missing second device snapshot")?;
-        assert_eq!(first.telemetry[&7].sample.value, Some(NGValue::Int32(7)));
-        assert_eq!(second.telemetry[&9].sample.value, Some(NGValue::Int32(9)));
         Ok::<(), Box<dyn Error>>(())
     })?;
     assert_eq!(
@@ -2053,6 +2265,22 @@ fn snapshot_readers_cannot_observe_a_batch_between_device_envelopes() -> Result<
             .map_err(|_| "batch writer panicked")??
             .accepted_samples,
         2
+    );
+    let first = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing first device snapshot")?;
+    let second = fixture
+        .manager
+        .get_device_snapshot(11)
+        .ok_or("missing second device snapshot")?;
+    assert_eq!(
+        first.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(7))
+    );
+    assert_eq!(
+        second.telemetry_entries()[&9].sample.value,
+        Some(NGValue::Int32(9))
     );
     assert!(
         pending_during_publication > fixture.retained_baseline_bytes(),
@@ -2108,7 +2336,7 @@ fn baseline_receipt_records_admission_before_a_slow_publication_returns(
             .manager
             .get_device_snapshot(10)
             .ok_or("missing first device")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Current
@@ -2118,7 +2346,7 @@ fn baseline_receipt_records_admission_before_a_slow_publication_returns(
             .manager
             .get_device_snapshot(11)
             .ok_or("missing second device")?
-            .telemetry[&9]
+            .telemetry_entries()[&9]
             .sample
             .freshness,
         Freshness::Current
@@ -2142,27 +2370,27 @@ async fn acceptance_precedes_notifications_and_congestion_coalesces_only_wakes(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing accepted state")?;
-    assert_eq!(snapshot.device_name.as_ref(), "device");
+    assert_eq!(snapshot.device_name(), "device");
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::Int32(99))
     );
-    assert_eq!(snapshot.telemetry[&7].revision, 100);
+    assert_eq!(snapshot.telemetry_entries()[&7].revision, 100);
     time::timeout(Duration::from_millis(100), fixture.bus.notified()).await?;
     assert!(
         time::timeout(Duration::from_millis(2), fixture.bus.notified())
             .await
             .is_err()
     );
-    let dispatch = fixture.manager.take_pending_snapshot_dispatches();
-    assert_eq!(dispatch.len(), 1);
-    assert_eq!(dispatch[0].revisions[0].revision, 100);
-    assert!(fixture
+    let batches = fixture.manager.take_pending_canonical_batches();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].entries[0].token.semantic, 100);
+    assert!(fixture.manager.take_pending_canonical_batches().is_empty());
+    let replay = fixture
         .manager
-        .take_pending_snapshot_dispatches()
-        .is_empty());
-    fixture.manager.retry_snapshot_dispatch(10);
-    assert_eq!(fixture.manager.take_pending_snapshot_dispatches().len(), 1);
+        .snapshot_canonical_batch(10)
+        .ok_or("missing replay canonical batch")?;
+    assert_eq!(replay.entries[0].token.semantic, 100);
     Ok(())
 }
 
@@ -2184,13 +2412,16 @@ fn disconnect_preserves_source_evidence_and_fences_the_old_session() -> Result<(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
     assert_eq!(
-        snapshot.telemetry[&7].sample.source_time,
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.source_time,
         observed.source_time
     );
     assert_eq!(
-        snapshot.telemetry[&7].sample.source_quality,
+        snapshot.telemetry_entries()[&7].sample.source_quality,
         observed.source_quality
     );
     assert!(matches!(
@@ -2226,8 +2457,11 @@ fn unknown_points_reject_the_entire_batch_before_replacing_any_state() -> Result
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    assert_eq!(snapshot.telemetry.len(), 1);
-    assert_eq!(snapshot.telemetry[&7].sample.value, Some(NGValue::Int32(1)));
+    assert_eq!(snapshot.telemetry_entries().len(), 1);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(1))
+    );
     Ok(())
 }
 
@@ -2285,11 +2519,11 @@ fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
             .manager
             .get_device_snapshot(10)
             .ok_or("missing state")?
-            .telemetry
+            .telemetry_entries()
             .len(),
         1
     );
-    fixture.manager.runtime.device_snapshots.remove(&10);
+    fixture.clear_retained_state()?;
     assert_eq!(
         fixture
             .manager
@@ -2303,7 +2537,7 @@ fn byte_reservations_use_replacement_deltas_and_release_on_store_removal(
         0
     );
     assert_eq!(
-        before.telemetry.len(),
+        before.telemetry_entries().len(),
         1,
         "detached snapshots do not own state accounting"
     );
@@ -2384,10 +2618,13 @@ fn reported_state_survives_live_reduction_and_uses_the_new_limit_after_retiremen
         .manager
         .get_device_snapshot(10)
         .ok_or("missing retained samples")?;
-    assert_eq!(retained.telemetry.len(), 2);
-    assert_eq!(retained.telemetry[&7].sample.value, report(7, 127, 1).value);
+    assert_eq!(retained.telemetry_entries().len(), 2);
+    assert_eq!(
+        retained.telemetry_entries()[&7].sample.value,
+        report(7, 127, 1).value
+    );
 
-    runtime.device_snapshots.remove(&10);
+    fixture.clear_retained_state()?;
     assert_eq!(readback().retained.used.0, 0);
     let expected_value = larger.value.clone();
     fixture.accept(vec![larger])?;
@@ -2411,7 +2648,7 @@ fn reported_state_survives_live_reduction_and_uses_the_new_limit_after_retiremen
             .manager
             .get_device_snapshot(10)
             .ok_or("missing new sample")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .value,
         expected_value
@@ -2501,7 +2738,7 @@ fn stored_binary_does_not_retain_a_large_backing_frame() -> Result<(), Box<dyn E
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    let Some(NGValue::Binary(value)) = &snapshot.telemetry[&7].sample.value else {
+    let Some(NGValue::Binary(value)) = snapshot.telemetry_entries()[&7].sample.value.clone() else {
         return Err("wrong stored type".into());
     };
     assert_eq!(value.as_ref(), &[9]);
@@ -2525,7 +2762,7 @@ fn freshness_cannot_undercharge_the_value_retained_in_the_store() -> Result<(), 
         .runtime
         .ingress_bytes
         .load(Ordering::Acquire);
-    let mut stale = snapshot.telemetry[&7]
+    let mut stale = snapshot.telemetry_entries()[&7]
         .sample
         .with_freshness(Freshness::Stale, Utc::now());
     stale.value = None;
@@ -2543,7 +2780,7 @@ fn freshness_cannot_undercharge_the_value_retained_in_the_store() -> Result<(), 
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?
-        .telemetry[&7]
+        .telemetry_entries()[&7]
         .sample
         .value
         .is_some());
@@ -2576,6 +2813,7 @@ fn configuration_replacement_reuses_retained_channel_budget_and_revokes_old_bind
         .get_mut(&1)
         .ok_or("missing channel")?
         .ingress = Arc::clone(&replacement);
+    replacement.bind_state_store(fixture.ingress.require_state_store()?);
     replacement.on_state(
         &ConnectionState::arc_now(Phase::Connecting, 0),
         &fixture.manager.metrics_hub,
@@ -2609,7 +2847,7 @@ fn configuration_replacement_reuses_retained_channel_budget_and_revokes_old_bind
             .load(Ordering::Acquire),
         charge
     );
-    fixture.manager.runtime.device_snapshots.remove(&10);
+    fixture.clear_retained_state()?;
     assert_eq!(replacement.retained_budget.used.load(Ordering::Acquire), 0);
     assert_eq!(
         fixture
@@ -2701,7 +2939,7 @@ fn validation_does_not_initialize_drivers_or_hide_an_invalid_action() -> Result<
             .manager
             .get_device_snapshot(10)
             .ok_or("missing original state")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .value,
         Some(NGValue::Int32(1))
@@ -2741,12 +2979,15 @@ async fn changing_only_the_address_revokes_old_frames_and_installs_a_new_generat
         .prepare_channel_activation(validated, 2, &fixture.bus)
         .await?;
     assert_eq!(
-        fixture.manager.install_channel_activations(
-            fixture
-                .manager
-                .validate_install_batch(vec![prepared])
-                .map_err(|rejected| rejected.error)?
-        ),
+        fixture
+            .manager
+            .install_channel_activations(
+                fixture
+                    .manager
+                    .validate_install_batch(vec![prepared])
+                    .map_err(|rejected| rejected.error)?
+            )
+            .map_err(|rejected| rejected.error)?,
         vec![1]
     );
     assert!(
@@ -2788,12 +3029,15 @@ async fn failed_activation_is_fenced_against_a_late_connected_callback(
         .manager
         .prepare_channel_activation(validated, 2, &fixture.bus)
         .await?;
-    fixture.manager.install_channel_activations(
-        fixture
-            .manager
-            .validate_install_batch(vec![prepared])
-            .map_err(|rejected| rejected.error)?,
-    );
+    fixture
+        .manager
+        .install_channel_activations(
+            fixture
+                .manager
+                .validate_install_batch(vec![prepared])
+                .map_err(|rejected| rejected.error)?,
+        )
+        .map_err(|rejected| rejected.error)?;
     assert!(matches!(
         fixture.manager.start_activated_channel(1, 1).await,
         Err(NGError::DriverError(_))
@@ -2980,12 +3224,15 @@ async fn uninstalled_batch_drop_preserves_driver_and_old_stop_failure_retains_in
         .manager
         .prepare_channel_activation(validated, 3, &fixture.bus)
         .await?;
-    fixture.manager.install_channel_activations(
-        fixture
-            .manager
-            .validate_install_batch(vec![prepared])
-            .map_err(|rejected| rejected.error)?,
-    );
+    fixture
+        .manager
+        .install_channel_activations(
+            fixture
+                .manager
+                .validate_install_batch(vec![prepared])
+                .map_err(|rejected| rejected.error)?,
+        )
+        .map_err(|rejected| rejected.error)?;
     fixture.manager.revoke_channel_ingress(1)?;
     fixture.factory_fail_stops.store(2, Ordering::Release);
     assert!(matches!(
@@ -3071,7 +3318,7 @@ fn rejected_type_stales_only_the_known_planned_source_and_preserves_evidence(
     first.origin.source_id = Some(Arc::from("source-a"));
     first.origin.source_epoch = Some(2);
     fixture.accept(vec![first.clone(), sample(8, NGValue::Int32(2))])?;
-    fixture.manager.take_pending_snapshot_dispatches();
+    fixture.manager.take_pending_canonical_batches();
     let before = fixture
         .manager
         .get_device_snapshot(10)
@@ -3092,7 +3339,7 @@ fn rejected_type_stales_only_the_known_planned_source_and_preserves_evidence(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    let stored = &snapshot.telemetry[&7];
+    let stored = snapshot.telemetry_entries()[&7].clone();
     assert_eq!(stored.sample.freshness, Freshness::Stale);
     assert_eq!(stored.sample.value, first.value);
     assert_eq!(stored.sample.source_quality, first.source_quality);
@@ -3100,10 +3347,13 @@ fn rejected_type_stales_only_the_known_planned_source_and_preserves_evidence(
     assert_eq!(stored.sample.received_time, first.received_time);
     assert_eq!(
         stored.last_observed_ms,
-        before.telemetry[&7].last_observed_ms
+        before.telemetry_entries()[&7].last_observed_ms
     );
     assert_eq!(stored.observation_revision, 1);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Current);
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Current
+    );
     assert_eq!(
         fixture
             .manager
@@ -3112,10 +3362,7 @@ fn rejected_type_stales_only_the_known_planned_source_and_preserves_evidence(
             .load(Ordering::Acquire),
         charged
     );
-    assert!(!fixture
-        .manager
-        .take_pending_snapshot_dispatches()
-        .is_empty());
+    assert!(!fixture.manager.take_pending_canonical_batches().is_empty());
     first.value = Some(NGValue::Int32(3));
     fixture.accept(vec![first])?;
     assert_eq!(
@@ -3123,7 +3370,7 @@ fn rejected_type_stales_only_the_known_planned_source_and_preserves_evidence(
             .manager
             .get_device_snapshot(10)
             .ok_or("missing recovery")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Current
@@ -3151,8 +3398,11 @@ fn budget_rejection_marks_stale_even_when_no_state_bytes_remain() -> Result<(), 
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    assert_eq!(snapshot.telemetry[&7].sample.value, first.value);
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
+    assert_eq!(snapshot.telemetry_entries()[&7].sample.value, first.value);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
     assert_eq!(
         fixture
             .manager
@@ -3205,9 +3455,12 @@ fn obsolete_unknown_and_conflicting_sources_cannot_invalidate_current_state(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Current);
-    assert_eq!(snapshot.telemetry[&7].sample.value, current.value);
-    assert_eq!(snapshot.telemetry[&7].revision, 1);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
+    assert_eq!(snapshot.telemetry_entries()[&7].sample.value, current.value);
+    assert_eq!(snapshot.telemetry_entries()[&7].revision, 1);
     Ok(())
 }
 
@@ -3230,10 +3483,22 @@ fn whole_batch_rejection_marks_matching_planned_points_without_committing_values
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    assert_eq!(snapshot.telemetry[&7].sample.value, Some(NGValue::Int32(1)));
-    assert_eq!(snapshot.telemetry[&8].sample.value, Some(NGValue::Int32(2)));
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(1))
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.value,
+        Some(NGValue::Int32(2))
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 
@@ -3375,7 +3640,7 @@ fn current_session_can_mark_the_same_sources_previous_observation_stale_without_
         .manager
         .get_device_snapshot(10)
         .ok_or("missing observation")?
-        .telemetry[&7]
+        .telemetry_entries()[&7]
         .clone();
     let previous_generation = fixture.ingress.generation()?;
     fixture.phase(Phase::Reconnecting);
@@ -3395,7 +3660,7 @@ fn current_session_can_mark_the_same_sources_previous_observation_stale_without_
         .manager
         .get_device_snapshot(10)
         .ok_or("missing observation")?
-        .telemetry[&7]
+        .telemetry_entries()[&7]
         .clone();
     assert_eq!(after.sample.value, before.sample.value);
     assert_eq!(after.sample.source_time, before.sample.source_time);
@@ -3414,7 +3679,7 @@ fn current_session_can_mark_the_same_sources_previous_observation_stale_without_
             .manager
             .get_device_snapshot(10)
             .ok_or("missing state")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Stale
@@ -3446,8 +3711,14 @@ fn reconnect_freshness_cannot_cross_a_source_binding_or_model_epoch() -> Result<
         .manager
         .get_device_snapshot(10)
         .ok_or("missing state")?;
-    assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::Int32(9)));
-    assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Recovering);
+    assert_eq!(
+        state.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(9))
+    );
+    assert_eq!(
+        state.telemetry_entries()[&7].sample.freshness,
+        Freshness::Recovering
+    );
     Ok(())
 }
 
@@ -3460,7 +3731,7 @@ fn collection_expired_before_admission_still_has_a_host_failure_owner() -> Resul
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now(),
         CancellationToken::new(),
     )?;
@@ -3468,16 +3739,20 @@ fn collection_expired_before_admission_still_has_a_host_failure_owner() -> Resul
     drop(attempt);
     let snapshot = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing snapshot")?;
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::UInt16(1))
     );
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 
@@ -3531,13 +3806,22 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
     ));
     assert_eq!(budget.used_bytes(), budget.limit());
     {
-        let state = runtime
-            .device_snapshots
-            .get(&10)
+        let state = fixture
+            .manager
+            .get_device_snapshot(10)
             .ok_or("missing rejected-plan state")?;
-        assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(1)));
-        assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Stale);
-        assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Stale);
+        assert_eq!(
+            state.telemetry_entries()[&7].sample.value,
+            Some(NGValue::UInt16(1))
+        );
+        assert_eq!(
+            state.telemetry_entries()[&7].sample.freshness,
+            Freshness::Stale
+        );
+        assert_eq!(
+            state.telemetry_entries()[&8].sample.freshness,
+            Freshness::Stale
+        );
     }
     drop(occupied);
     fixture.accept(vec![
@@ -3549,13 +3833,22 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
         Err(IngressError::ObsoleteCollection)
     ));
     {
-        let state = runtime
-            .device_snapshots
-            .get(&10)
+        let state = fixture
+            .manager
+            .get_device_snapshot(10)
             .ok_or("missing newer observation")?;
-        assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(4)));
-        assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Current);
-        assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Current);
+        assert_eq!(
+            state.telemetry_entries()[&7].sample.value,
+            Some(NGValue::UInt16(4))
+        );
+        assert_eq!(
+            state.telemetry_entries()[&7].sample.freshness,
+            Freshness::Current
+        );
+        assert_eq!(
+            state.telemetry_entries()[&8].sample.freshness,
+            Freshness::Current
+        );
     }
     let recovered = fixture.ingress.begin_collection(
         fixture.ingress.collection_plan(&items, None)?,
@@ -3580,13 +3873,19 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
         2
     );
     {
-        let state = runtime
-            .device_snapshots
-            .get(&10)
+        let state = fixture
+            .manager
+            .get_device_snapshot(10)
             .ok_or("missing recovered collection state")?;
         for id in [7, 8] {
-            assert_eq!(state.telemetry[&id].sample.value, Some(NGValue::UInt16(6)));
-            assert_eq!(state.telemetry[&id].sample.freshness, Freshness::Current);
+            assert_eq!(
+                state.telemetry_entries()[&id].sample.value,
+                Some(NGValue::UInt16(6))
+            );
+            assert_eq!(
+                state.telemetry_entries()[&id].sample.freshness,
+                Freshness::Current
+            );
         }
     }
     assert!(
@@ -3607,7 +3906,7 @@ fn collection_plan_from_another_gateway_budget_cannot_register_an_attempt(
     let root27 = AdmissionByteBudget::control_bytes().expect("test root layout");
     let foreign = AdmissionByteBudget::try_new(root27.checked_add(8192).expect("test quota total"))
         .expect("test budget admission");
-    let plan = coverage(foreign.clone())?;
+    let plan = fixture.coverage(foreign.clone())?;
     assert!(matches!(
         fixture.ingress.begin_collection(
             plan,
@@ -3648,8 +3947,8 @@ fn repeated_collection_retains_state_clock_and_refreshes_observation_clock(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing repeated observation")?;
-    let old = &before.telemetry[&7];
-    let new = &after.telemetry[&7];
+    let old = before.telemetry_entries()[&7].clone();
+    let new = after.telemetry_entries()[&7].clone();
     assert_eq!(new.sample.value, old.sample.value);
     assert_eq!(new.sample.source_time, None);
     assert_eq!(new.sample.received_time, Some(received));
@@ -3684,12 +3983,12 @@ fn partial_source_time_unavailability_is_explicit_and_invalid_evidence_is_reject
         .manager
         .get_device_snapshot(10)
         .ok_or("missing cleared timestamp")?;
-    assert_eq!(before.telemetry[&7].sample.source_time, None);
+    assert_eq!(before.telemetry_entries()[&7].sample.source_time, None);
     assert_eq!(
-        before.telemetry[&7].sample.source_time_status,
+        before.telemetry_entries()[&7].sample.source_time_status,
         SourceTimeStatus::Uninterpreted
     );
-    assert_eq!(before.telemetry[&7].sample.value, first.value);
+    assert_eq!(before.telemetry_entries()[&7].sample.value, first.value);
     patch.source_time = Some(SourceTimeUpdate::Unavailable(SourceTimeStatus::Provided));
     assert!(matches!(
         fixture.ingress.accept_patches(generation, &[patch]),
@@ -3700,12 +3999,12 @@ fn partial_source_time_unavailability_is_explicit_and_invalid_evidence_is_reject
         .get_device_snapshot(10)
         .ok_or("missing retained timestamp")?;
     assert_eq!(
-        after.telemetry[&7].sample.received_time,
-        before.telemetry[&7].sample.received_time
+        after.telemetry_entries()[&7].sample.received_time,
+        before.telemetry_entries()[&7].sample.received_time
     );
     assert_eq!(
-        after.telemetry[&7].sample.source_time_status,
-        before.telemetry[&7].sample.source_time_status
+        after.telemetry_entries()[&7].sample.source_time_status,
+        before.telemetry_entries()[&7].sample.source_time_status
     );
     Ok(())
 }
@@ -3727,7 +4026,7 @@ fn host_publication_owns_state_change_time_without_replacing_reception(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing publication")?;
-    let sample = &snapshot.telemetry[&7].sample;
+    let sample = snapshot.telemetry_entries()[&7].sample.clone();
     assert_eq!(sample.received_time, Some(received));
     assert!(sample.state_changed_at >= before && sample.state_changed_at <= after);
     assert_ne!(sample.state_changed_at, forged);
@@ -3774,10 +4073,13 @@ fn source_work_reuses_its_binary_working_bound_after_the_first_baseline(
         .get_device_snapshot(10)
         .ok_or("missing binary source baseline")?;
     assert_eq!(
-        snapshot.telemetry[&7].sample.value,
+        snapshot.telemetry_entries()[&7].sample.value,
         Some(NGValue::Binary(BinaryValue::from(vec![4u8, 2])))
     );
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Current);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
     drop(occupied);
     drop(work);
     assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
@@ -3793,7 +4095,7 @@ fn collection_fence_registration_requires_its_own_admission() -> Result<(), Box<
         sample(8, NGValue::UInt16(2)),
     ])?;
     let budget = fixture.manager.runtime.pending_ingress.sdk().clone();
-    let plan = coverage(budget.clone())?;
+    let plan = fixture.coverage(budget.clone())?;
     let occupied = budget
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining fence capacity denied")?;
@@ -3820,13 +4122,20 @@ fn collection_fence_registration_requires_its_own_admission() -> Result<(), Box<
     assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     let state = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing failed fence state")?;
-    assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(1)));
-    assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        state.telemetry_entries()[&7].sample.value,
+        Some(NGValue::UInt16(1))
+    );
+    assert_eq!(
+        state.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        state.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     Ok(())
 }
 
@@ -3835,7 +4144,7 @@ fn collection_fence_registration_requires_its_own_admission() -> Result<(), Box<
 fn collection_fence_capacity_stays_owned_until_session_reset() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     let budget = fixture.manager.runtime.pending_ingress.sdk().clone();
-    let plan = coverage(budget.clone())?;
+    let plan = fixture.coverage(budget.clone())?;
     let metadata = plan.retained_bytes();
     let attempt = fixture.ingress.begin_collection(
         plan,
@@ -3867,7 +4176,7 @@ fn collection_cancellation_requires_admission_after_fences_are_prepared(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let budget = fixture.manager.runtime.pending_ingress.sdk().clone();
-    let plan = coverage(budget.clone())?;
+    let plan = fixture.coverage(budget.clone())?;
     let first = fixture.ingress.begin_collection(
         Arc::clone(&plan),
         Instant::now() + Duration::from_secs(1),
@@ -3890,13 +4199,20 @@ fn collection_cancellation_requires_admission_after_fences_are_prepared(
     drop(occupied);
     let state = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing rejected cancellation state")?;
-    assert_eq!(state.telemetry[&7].sample.value, Some(NGValue::UInt16(1)));
-    assert_eq!(state.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(state.telemetry[&8].sample.freshness, Freshness::Stale);
+    assert_eq!(
+        state.telemetry_entries()[&7].sample.value,
+        Some(NGValue::UInt16(1))
+    );
+    assert_eq!(
+        state.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        state.telemetry_entries()[&8].sample.freshness,
+        Freshness::Stale
+    );
     drop(state);
     let recovered = fixture.ingress.begin_collection(
         plan,
@@ -3919,13 +4235,17 @@ fn collection_cancellation_requires_admission_after_fences_are_prepared(
     assert_eq!(receipt.failed_points, 0);
     let state = fixture
         .manager
-        .runtime
-        .device_snapshots
-        .get(&10)
+        .get_device_snapshot(10)
         .ok_or("missing recovered cancellation state")?;
     for id in [7, 8] {
-        assert_eq!(state.telemetry[&id].sample.value, Some(NGValue::UInt16(9)));
-        assert_eq!(state.telemetry[&id].sample.freshness, Freshness::Current);
+        assert_eq!(
+            state.telemetry_entries()[&id].sample.value,
+            Some(NGValue::UInt16(9))
+        );
+        assert_eq!(
+            state.telemetry_entries()[&id].sample.freshness,
+            Freshness::Current
+        );
     }
     Ok(())
 }
@@ -3936,7 +4256,7 @@ fn collection_cancellation_credit_survives_the_last_native_signal() -> Result<()
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     let budget = fixture.manager.runtime.pending_ingress.host().clone();
     let attempt = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
     )?;
@@ -4076,14 +4396,23 @@ fn partial_quota_rejection_stales_only_the_matching_source() -> Result<(), Box<d
         .manager
         .get_device_snapshot(10)
         .ok_or("missing rejected patch state")?;
-    assert_eq!(after.telemetry[&7].sample.value, Some(NGValue::Int32(7)));
-    assert_eq!(after.telemetry[&7].sample.freshness, Freshness::Stale);
     assert_eq!(
-        after.telemetry[&8].sample.freshness,
+        after.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(7))
+    );
+    assert_eq!(
+        after.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        after.telemetry_entries()[&8].sample.freshness,
         Freshness::Current,
         "one source patch quota rejection invalidated an unrelated active source"
     );
-    assert_eq!(after.telemetry[&8].sample, before.telemetry[&8].sample);
+    assert_eq!(
+        after.telemetry_entries()[&8].sample,
+        before.telemetry_entries()[&8].sample
+    );
     drop(occupied);
     assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     let mut recovered = sample(7, NGValue::Int32(71));
@@ -4097,10 +4426,13 @@ fn partial_quota_rejection_stales_only_the_matching_source() -> Result<(), Box<d
         .get_device_snapshot(10)
         .ok_or("missing patch recovery")?;
     assert_eq!(
-        recovered.telemetry[&7].sample.value,
+        recovered.telemetry_entries()[&7].sample.value,
         Some(NGValue::Int32(70))
     );
-    assert_eq!(recovered.telemetry[&8].sample, before.telemetry[&8].sample);
+    assert_eq!(
+        recovered.telemetry_entries()[&8].sample,
+        before.telemetry_entries()[&8].sample
+    );
     assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     Ok(())
 }
@@ -4134,11 +4466,14 @@ fn partial_quota_rejection_never_invalidates_a_foreign_source_epoch() -> Result<
         .get_device_snapshot(10)
         .ok_or("missing refused source state")?;
     assert_eq!(
-        after.telemetry[&7].sample.freshness,
+        after.telemetry_entries()[&7].sample.freshness,
         Freshness::Current,
         "a foreign source epoch invalidated the current source under quota pressure"
     );
-    assert_eq!(after.telemetry[&7].sample, before.telemetry[&7].sample);
+    assert_eq!(
+        after.telemetry_entries()[&7].sample,
+        before.telemetry_entries()[&7].sample
+    );
     drop(occupied);
     assert_eq!(budget.used_bytes(), fixture.retained_baseline_bytes());
     Ok(())
@@ -4168,6 +4503,7 @@ fn partial_projection_preserves_each_existing_attribute_namespace() -> Result<()
             key: "point-7".into(),
             kind: DataType::Int32,
             point_type: DataPointType::Attribute,
+            scope: namespace,
             transform: Transform::default(),
             minimum: None,
             maximum: None,
@@ -4185,6 +4521,7 @@ fn partial_projection_preserves_each_existing_attribute_namespace() -> Result<()
             .map(|entry| Arc::clone(&entry.point))
             .ok_or("missing second point")?;
         index.set_device_points(10, vec![point, other]);
+        fixture.sync_state_store()?;
         let generation = fixture.ingress.generation()?;
         let mut baseline = sample(7, NGValue::Int32(22));
         baseline.origin = source_origin(generation);
@@ -4213,9 +4550,18 @@ fn partial_projection_preserves_each_existing_attribute_namespace() -> Result<()
             .get_device_snapshot(10)
             .ok_or("missing patched attributes")?;
         for (scope, entries) in [
-            (SnapshotScope::ClientAttribute, &snapshot.client_attributes),
-            (SnapshotScope::SharedAttribute, &snapshot.shared_attributes),
-            (SnapshotScope::ServerAttribute, &snapshot.server_attributes),
+            (
+                SnapshotScope::ClientAttribute,
+                snapshot.scope_entries(SnapshotScope::ClientAttribute),
+            ),
+            (
+                SnapshotScope::SharedAttribute,
+                snapshot.scope_entries(SnapshotScope::SharedAttribute),
+            ),
+            (
+                SnapshotScope::ServerAttribute,
+                snapshot.scope_entries(SnapshotScope::ServerAttribute),
+            ),
         ] {
             if scope == namespace {
                 assert_eq!(
@@ -4233,10 +4579,149 @@ fn partial_projection_preserves_each_existing_attribute_namespace() -> Result<()
                 );
             }
         }
+        // Writing to a mismatched attribute scope must fail closed without mutating the slot.
+        let wrong_scope = match namespace {
+            SnapshotScope::ClientAttribute => SnapshotScope::SharedAttribute,
+            SnapshotScope::SharedAttribute => SnapshotScope::ServerAttribute,
+            SnapshotScope::ServerAttribute => SnapshotScope::ClientAttribute,
+            SnapshotScope::Telemetry => SnapshotScope::ClientAttribute,
+        };
+        let mut wrong_attrs = AttributeData {
+            device_id: 10,
+            device_name: "device".into(),
+            timestamp: Utc::now(),
+            client_attributes: Vec::new(),
+            shared_attributes: Vec::new(),
+            server_attributes: Vec::new(),
+        };
+        let mut wrong_sample = sample(7, NGValue::Int32(99));
+        wrong_sample.origin = source_origin(generation);
+        match wrong_scope {
+            SnapshotScope::ClientAttribute => wrong_attrs.client_attributes.push(wrong_sample),
+            SnapshotScope::SharedAttribute => wrong_attrs.shared_attributes.push(wrong_sample),
+            SnapshotScope::ServerAttribute => wrong_attrs.server_attributes.push(wrong_sample),
+            SnapshotScope::Telemetry => {}
+        }
+        assert!(matches!(
+            fixture
+                .ingress
+                .accept(generation, &[NorthwardData::Attributes(wrong_attrs)]),
+            Err(IngressError::InvalidSample { point_id: 7, .. })
+        ));
         assert_eq!(
             fixture.manager.runtime.pending_ingress.host().used_bytes(),
             fixture.retained_baseline_bytes()
         );
     }
+    Ok(())
+}
+
+/// Source epoch `Some(0)` is distinct from `None` through ingress, CoW storage, and snapshot readback.
+#[test]
+fn origin_epochs_distinguish_none_from_some_zero_through_ingress_and_state(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let generation = fixture.ingress.generation()?;
+
+    let mut no_source = sample(7, NGValue::Int32(10));
+    no_source.origin.config_epoch = Some(generation.config_epoch);
+    no_source.origin.session_epoch = Some(generation.session_epoch);
+    no_source.origin.source_epoch = None;
+    fixture
+        .ingress
+        .accept(generation, &payload(vec![no_source]))?;
+    let snap_none = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing snapshot for None source_epoch")?;
+    assert_eq!(
+        snap_none.telemetry_entries()[&7].sample.origin.source_epoch,
+        None
+    );
+
+    let mut zero_source = sample(7, NGValue::Int32(20));
+    zero_source.origin.config_epoch = Some(generation.config_epoch);
+    zero_source.origin.session_epoch = Some(generation.session_epoch);
+    zero_source.origin.source_epoch = Some(0);
+    fixture
+        .ingress
+        .accept(generation, &payload(vec![zero_source]))?;
+    let snap_zero = fixture
+        .manager
+        .get_device_snapshot(10)
+        .ok_or("missing snapshot for Some(0) source_epoch")?;
+    assert_eq!(
+        snap_zero.telemetry_entries()[&7].sample.origin.source_epoch,
+        Some(0)
+    );
+    assert_eq!(
+        snap_zero.telemetry_entries()[&7].sample.value,
+        Some(NGValue::Int32(20))
+    );
+
+    // Regressing from Some(0) back to None must fail closed as ObsoleteGeneration.
+    let mut regressed = sample(7, NGValue::Int32(30));
+    regressed.origin.config_epoch = Some(generation.config_epoch);
+    regressed.origin.session_epoch = Some(generation.session_epoch);
+    regressed.origin.source_epoch = None;
+    assert!(matches!(
+        fixture
+            .ingress
+            .accept(generation, &payload(vec![regressed])),
+        Err(IngressError::ObsoleteGeneration)
+    ));
+    Ok(())
+}
+
+/// Empty staged batches still run the final deadline/cancellation authority check in `commit_updates`.
+#[test]
+fn empty_batch_enforces_deadline_and_cancellation() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let generation = fixture.ingress.generation()?;
+
+    // Push path explicitly rejects empty observation arrays.
+    assert!(matches!(
+        fixture
+            .ingress
+            .accept_before(generation, &[], Instant::now()),
+        Err(IngressError::InvalidSample { .. })
+    ));
+
+    // Polling collection with no observed/missing transitions produces `updates.is_empty()` in
+    // `ChannelStateStore::commit_updates`; expired and cancelled attempts MUST still fail closed.
+    let plan = fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?;
+    let cancel = CancellationToken::new();
+    let attempt = fixture.ingress.begin_collection(
+        plan,
+        Instant::now() + Duration::from_secs(5),
+        cancel.clone(),
+    )?;
+    let output = CollectionOutput::new(attempt.context(), [(10, "device")].into_iter(), 0)?;
+    let outcome = output.finish(Utc::now())?;
+    cancel.cancel();
+    assert!(matches!(
+        attempt.finish(outcome),
+        Err(IngressError::CollectionExpired)
+    ));
+
+    // Direct empty commit on `ChannelStateStore` also invokes `admit_check` before returning Ok.
+    let store = fixture.ingress.require_state_store()?;
+    assert!(matches!(
+        store.commit_updates(
+            &fixture.manager.runtime.retained_state_quota,
+            Vec::new(),
+            || Err(IngressError::AdmissionExpired),
+            false,
+        ),
+        Err(IngressError::AdmissionExpired)
+    ));
+    let receipt = store.commit_updates(
+        &fixture.manager.runtime.retained_state_quota,
+        Vec::new(),
+        || Ok(()),
+        false,
+    )?;
+    assert_eq!(receipt.accepted_samples, 0);
+    assert_eq!(receipt.changed_samples, 0);
     Ok(())
 }

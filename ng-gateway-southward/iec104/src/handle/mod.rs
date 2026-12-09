@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         phase::ControlSendPhase,
@@ -28,7 +29,11 @@ use ng_gateway_models::{
     value::{data_type::DataType, NGValue, NGValueCastError},
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
@@ -62,6 +67,7 @@ use ng_proto_iec104::{
 };
 use std::{
     collections::HashMap,
+    mem,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -1060,6 +1066,23 @@ impl Iec104Handle {
     }
 }
 
+#[derive(Debug)]
+struct CompiledIec104Plan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledIec104Plan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
 #[async_trait]
 impl SouthwardHandle for Iec104Handle {
     fn resolve_control_binding(
@@ -1122,17 +1145,49 @@ impl SouthwardHandle for Iec104Handle {
         control::binding_for_commands(authority_id, &commands)
     }
 
-    #[instrument(level = "debug", skip_all)]
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        Some(SessionCapabilities::static_default())
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let mut devices = Vec::with_capacity(items.len());
+        let mut retained = mem::size_of::<CompiledIec104Plan>();
+        for (device, _) in items {
+            let name: Arc<str> = Arc::from(device.device_name());
+            retained = retained
+                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
+                .saturating_add(name.len());
+            devices.push((device.id(), name));
+        }
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        Ok(Arc::new(CompiledIec104Plan {
+            cache_key: plan_key,
+            devices: devices.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan.downcast_ref::<CompiledIec104Plan>().ok_or_else(|| {
+            DriverError::ConfigurationError("Unexpected compiled IEC104 plan".into())
+        })?;
         CollectionOutput::new(
             &context,
-            items
+            compiled
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             0,
         )?
         .finish(Utc::now())

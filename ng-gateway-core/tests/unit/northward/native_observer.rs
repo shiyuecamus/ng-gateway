@@ -1,5 +1,6 @@
 use super::*;
 use ng_gateway_common::metrics::NGMetricsHub;
+use ng_gateway_models::generation::RouteGeneration;
 use ng_gateway_native::{budget::HostBudgetProvider, observer::ObserverProvider};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -15,8 +16,8 @@ use std::error::Error;
 fn native_reports_preserve_app_state_and_metrics() -> Result<(), Box<dyn Error>> {
     let metrics = NGMetricsHub::new()?;
     let queue = QueuePolicy::default();
-    let io = AppIo::new(&metrics, 701, 71, queue)?;
-    let other = AppIo::new(&metrics, 702, 71, queue)?;
+    let io = AppIo::new(&metrics, 701, 71, queue, RouteGeneration::initial())?;
+    let other = AppIo::new(&metrics, 702, 71, queue, RouteGeneration::initial())?;
     let mut transitions = io.conn_state.subscribe();
     let other_transitions = other.conn_state.subscribe();
     let owner = NorthwardAppObserverFactory::new(701, &io, queue).create_northward(

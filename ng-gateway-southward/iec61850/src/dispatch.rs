@@ -11,12 +11,16 @@ use crate::{
 };
 use bytes::Bytes;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::NGValue,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     capability::{Context as CapabilityContext, Definition, Reply},
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -74,15 +78,37 @@ impl SouthwardHandle for Handle {
             Self::Goose(handle) => handle.collector_concurrency_profile(),
         }
     }
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        match self {
+            Self::Mms(handle) => handle.session_capabilities(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Goose(handle) => handle.session_capabilities(),
+        }
+    }
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        match self {
+            Self::Mms(handle) => handle.compile_collection_plan(items, expected, plan_key, budget),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Goose(handle) => {
+                handle.compile_collection_plan(items, expected, plan_key, budget)
+            }
+        }
+    }
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         match self {
-            Self::Mms(handle) => handle.collect_data(items, context).await,
+            Self::Mms(handle) => handle.execute_compiled_plan(plan, context).await,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Goose(handle) => handle.collect_data(items, context).await,
+            Self::Goose(handle) => handle.execute_compiled_plan(plan, context).await,
         }
     }
     async fn execute_action(

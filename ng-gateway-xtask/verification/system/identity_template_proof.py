@@ -17,7 +17,7 @@ CASE = "each_role_accepts_identity"
 INPUTS = {
     TEMPLATE, IDENTITY, MANIFEST, TEST, "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
     "tests/support/Cargo.toml", "tests/support/src/lib.rs", "ng-gateway-sdk/src/ffi/abi.rs",
-    "ng-gateway-sdk/abi/ng_gateway_plugin_v2.h", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/Cargo.toml",
+    "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/Cargo.toml",
 }
 
 

@@ -23,7 +23,9 @@ use ng_gateway_domain::{
     settings::{Collector, LoggingControl, Southward},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlFootprint, PhysicalAuthorityId},
+    generation::{ActivationGeneration, SessionGeneration},
     sample::Freshness,
     value::{data_type::DataType, NGValue},
 };
@@ -55,7 +57,7 @@ use ng_gateway_sdk::{
         NgOperationKey, NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
         NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_RETIRED,
     },
-    ingress::IngressError,
+    ingress::{IngressError, SampleIngress},
     revocation,
     southward::{
         model::{ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, Parameter, PointModel},
@@ -582,9 +584,17 @@ async fn verify_collection(
         .point_entries_by_id
         .get(&7)
         .ok_or("original Core point missing")?;
+    let store = fixture.ingress.require_state_store()?;
+    let version = store.load_full();
+    let slot_meta = version
+        .topology
+        .point_by_id(7)
+        .ok_or("original Core point slot missing")?;
     let spec = CollectionPointSpec {
         device_id: point.meta.device_id,
         point_id: point.meta.point_id,
+        key: slot_meta.key,
+        scope: slot_meta.fixed_scope(),
         point_key: point.meta.point_key.as_ref(),
         kind: point.meta.point_type,
     };
@@ -598,9 +608,24 @@ async fn verify_collection(
         pending.clone(),
     )?;
     drop(point);
+    let ingress_generation = fixture.ingress.generation()?;
+    let plan_key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: SessionCapabilities::static_default(),
+        concurrency_profile: 1,
+    };
     let mut rejected_callback = CollectionPrepareCall::default();
     assert!(matches!(
-        NativeCollectionPlan::prepare(instance.clone(), 1, devices, wrong, &mut rejected_callback,),
+        NativeCollectionPlan::prepare(
+            instance.clone(),
+            1,
+            ingress_generation,
+            plan_key,
+            devices,
+            wrong,
+            &mut rejected_callback,
+        ),
         Err(FactoryError::Status(NG_STATUS_CONFIGURATION))
     ));
     assert!(rejected_callback.entered);
@@ -608,6 +633,8 @@ async fn verify_collection(
     let plan = NativeCollectionPlan::prepare(
         instance.clone(),
         1,
+        ingress_generation,
+        plan_key,
         devices,
         Arc::clone(&expected),
         &mut accepted_callback,
@@ -653,7 +680,7 @@ async fn verify_collection(
     assert!(fixture
         .manager
         .get_device_snapshot(10)
-        .is_none_or(|sample| !sample.telemetry.contains_key(&7)));
+        .is_none_or(|sample| !sample.telemetry_entries().contains_key(&7)));
     let receipt = first.finish_native(&result)?;
     assert_eq!((receipt.accepted_samples, receipt.failed_points), (1, 0));
     let while_retained = pending.used_bytes();
@@ -737,9 +764,9 @@ fn assert_register(fixture: &Fixture, freshness: Freshness) -> Result<(), Box<dy
         .manager
         .get_device_snapshot(10)
         .ok_or("missing real host snapshot")?;
-    let observation = &snapshot
-        .telemetry
-        .get(&7)
+    let observation = snapshot
+        .telemetry_entries()
+        .remove(&7)
         .ok_or("missing actual register value")?
         .sample;
     assert_eq!(observation.value, Some(NGValue::UInt16(0x5AC3)));
@@ -824,7 +851,12 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
     let validated = manager
         .validate_install_batch(vec![prepared])
         .map_err(|rejected| rejected.error)?;
-    assert_eq!(manager.install_channel_activations(validated), [1]);
+    assert_eq!(
+        manager
+            .install_channel_activations(validated)
+            .map_err(|rejected| rejected.error)?,
+        [1]
+    );
     assert!(manager
         .get_channel(1)
         .is_some_and(|channel| matches!(channel.driver.backend(), ComponentBackend::Native(_))));
@@ -848,8 +880,8 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
         let sample = timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(snapshot) = manager.get_device_snapshot(10) {
-                    if let Some(point) = snapshot.telemetry.get(&7) {
-                        return point.sample.clone();
+                    if let Some(point) = snapshot.telemetry_entries().remove(&7) {
+                        return point.sample;
                     }
                 }
                 time::sleep(Duration::from_millis(5)).await;

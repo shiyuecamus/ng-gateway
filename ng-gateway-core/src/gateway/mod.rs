@@ -166,8 +166,8 @@ use ng_gateway_domain::{
         engineering_publication::EngineeringPublication,
         logging::LogOverrideScope,
         metrics::MetricsSource,
-        monitor::MonitorSnapshots,
         network::{NetworkManagement, NetworkStart, NetworkStarter},
+        observation::RuntimeObservationPort,
         plugin_read::PluginArtifactReader,
         quota_journal::QuotaChanges,
         runtime_quotas::{QuotaApplyContext, QuotaPublicationGrant, RuntimeQuotas},
@@ -905,7 +905,6 @@ impl NGGateway {
         }
         // Common already holds this exact Arc before any background owner starts.
         context.check()?;
-        self.southward_manager.start_snapshot_gc(&context).await?;
         self.app_configuration
             .initialize_topology(
                 Arc::clone(&self.quota_alarms),
@@ -1798,9 +1797,9 @@ impl NGGateway {
         })
     }
 
-    /// Clone the installed source of read-only monitor observations for Web assembly.
-    pub fn monitor_snapshots(&self) -> Arc<dyn MonitorSnapshots> {
-        Arc::clone(&self.southward_manager) as Arc<dyn MonitorSnapshots>
+    /// Clone the installed lock-free runtime observation port for Web monitor assembly.
+    pub fn runtime_observation(&self) -> Arc<dyn RuntimeObservationPort> {
+        Arc::clone(&self.southward_manager) as Arc<dyn RuntimeObservationPort>
     }
 
     /// Get the southward manager for accessing channel connection states

@@ -52,7 +52,7 @@ def input_paths():
         ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / ".cargo/config.toml",
         ROOT / "rust-toolchain.toml", ROOT / ".github/workflows/check-build.yml",
         ROOT / EXIT_CRITERIA, DIRECTORY / "performance/workloads.json",
-        ROOT / "ng-gateway-sdk/abi/ng_gateway_plugin_v2.h",
+        ROOT / "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h",
         ROOT / "ng-gateway-sdk/boot-contract",
         fixtures, *(ROOT / name for case in architecture_cases for name in case["inputs"]),
         DIRECTORY / "architecture/semantic-queries.json", DIRECTORY / "architecture/native-boundary-reviews.json",

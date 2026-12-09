@@ -27,14 +27,16 @@ use data::{AccessResult, Limits as DataLimits};
 use mms::{Limits as MmsLimits, ObjectName, Pdu, Reject, Request, Response, VariableAccess};
 use mpsc::Receiver;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{binding::PhysicalAuthorityId, phase::ControlSendPhase},
+    generation::{ActivationGeneration, SessionGeneration},
     sample::{Freshness, PointSample, QualityValidity, SampleUpdateKind},
     value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
         ControlTarget, ProtocolCompletion,
@@ -835,6 +837,8 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
     handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
+        send_bound: 65536,
+        receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
@@ -3625,6 +3629,8 @@ async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> Anyhow
     handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
+        send_bound: 65536,
+        receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
@@ -3676,6 +3682,8 @@ async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_draine
     handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
+        send_bound: 65536,
+        receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx,
         query_tx: mpsc::channel(1).0,
@@ -4364,6 +4372,8 @@ async fn full_admission_quota_returns_failure_without_bypassing_host_admission()
     handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
+        send_bound: 65536,
+        receive_bound: 65536,
         tx,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
@@ -4377,9 +4387,7 @@ async fn full_admission_quota_returns_failure_without_bypassing_host_admission()
         result_bytes: Arc::new(Semaphore::new(1024)),
     })));
     assert!(matches!(
-        handle
-            .collect_data(&items, collection_context(&items)?)
-            .await,
+        collect_compiled(&handle, &items, collection_context(&items)?).await,
         Err(DriverError::ServiceUnavailable)
     ));
     assert!(rx.try_recv().is_err());
@@ -4808,8 +4816,8 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
     )?;
     reverse_next_pair.store(true, Ordering::SeqCst);
     let (first, second) = tokio::join!(
-        handle.collect_data(&items, first_context),
-        handle.collect_data(&items, second_context),
+        collect_compiled(&handle, &items, first_context),
+        collect_compiled(&handle, &items, second_context),
     );
     task.stop().await?;
     for result in [first?, second?] {
@@ -4856,9 +4864,7 @@ async fn reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt() 
         config,
     });
     let (_, task, handle) = ready(ctx).await?;
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     let outcome = result?;
     let [batch] = outcome.data() else {
@@ -4970,11 +4976,11 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
     let first_handle = Arc::clone(&handle);
     let second_handle = Arc::clone(&handle);
     let first =
-        tokio::spawn(async move { first_handle.collect_data(&first_items, first_context).await });
+        tokio::spawn(
+            async move { collect_compiled(&first_handle, &first_items, first_context).await },
+        );
     let second = tokio::spawn(async move {
-        second_handle
-            .collect_data(&second_items, second_context)
-            .await
+        collect_compiled(&second_handle, &second_items, second_context).await
     });
     timeout(Duration::from_secs(2), held.notified()).await?;
     first_cancel.cancel();
@@ -5087,7 +5093,9 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
     let first_handle = Arc::clone(&handle);
     let first_context = collection_context(&items)?;
     let first =
-        tokio::spawn(async move { first_handle.collect_data(&first_items, first_context).await });
+        tokio::spawn(
+            async move { collect_compiled(&first_handle, &first_items, first_context).await },
+        );
     timeout(Duration::from_secs(2), held.notified()).await?;
     let short = CollectionContext::new(
         CollectionIdentity {
@@ -5106,7 +5114,7 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
         CancellationToken::new(),
     )?;
     assert!(matches!(
-        handle.collect_data(&items, short).await,
+        collect_compiled(&handle, &items, short).await,
         Err(DriverError::Timeout(_))
     ));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
@@ -5125,9 +5133,7 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
 async fn poll_independent_edition(port: u16) -> AnyhowResult<()> {
     let (ctx, items, ingress) = fixture(port, vec![point(3, DataType::Binary, true)?])?;
     let (supervisor, task, handle) = ready(ctx).await?;
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     let outcome = result?;
     let data = outcome.data();
@@ -8039,9 +8045,7 @@ async fn reference_peer_association_discovery_types_poll_aliases_and_join() -> A
     )?;
     let (supervisor, task, handle) = ready(ctx).await?;
     assert_eq!(handle.collector_concurrency_profile().get(), 4);
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     let outcome = result?;
     let data = outcome.data();
@@ -8103,9 +8107,7 @@ async fn reference_peer_parameter_write_uses_durable_grant_and_same_poll_associa
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
         assert_eq!(progress.grants.load(Ordering::Acquire), 1);
-        let observed = handle
-            .collect_data(&items, collection_context(&items)?)
-            .await?;
+        let observed = collect_compiled(&handle, &items, collection_context(&items)?).await?;
         let first_samples = samples(&observed.data()[0]);
         assert_eq!(first_samples[0].value, Some(NGValue::Int32(42)));
 
@@ -8124,9 +8126,7 @@ async fn reference_peer_parameter_write_uses_durable_grant_and_same_poll_associa
             .await
             .is_err());
         assert_eq!(denied.grants.load(Ordering::Acquire), 0);
-        let observed = handle
-            .collect_data(&items, collection_context(&items)?)
-            .await?;
+        let observed = collect_compiled(&handle, &items, collection_context(&items)?).await?;
         let second_samples = samples(&observed.data()[0]);
         assert_eq!(second_samples[0].value, Some(NGValue::Int32(42)));
         Ok::<(), AnyhowError>(())
@@ -8336,9 +8336,7 @@ async fn reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_ho
     blocked.store(true, Ordering::Release);
     let read_handle = Arc::clone(&handle);
     let poll = tokio::spawn(async move {
-        read_handle
-            .collect_data(&items, collection_context(&items)?)
-            .await
+        collect_compiled(&read_handle, &items, collection_context(&items)?).await
     });
     timeout(Duration::from_secs(2), seen.notified()).await?;
     poll.abort();
@@ -8394,6 +8392,8 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> AnyhowRes
     handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
+        send_bound: 65536,
+        receive_bound: 65536,
         tx,
         control_tx: mpsc::channel(1).0,
         query_tx: mpsc::channel(1).0,
@@ -8407,9 +8407,7 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> AnyhowRes
         result_bytes: Arc::new(Semaphore::new(4096)),
     })));
     assert!(matches!(
-        handle
-            .collect_data(&items, collection_context(&items)?)
-            .await,
+        collect_compiled(&handle, &items, collection_context(&items)?).await,
         Err(DriverError::Timeout(_))
     ));
     assert_eq!(
@@ -8451,9 +8449,7 @@ async fn reference_peer_per_variable_denial_preserves_other_observations() -> An
         vec![point(3, DataType::Binary, false)?, Arc::new(denied)],
     )?;
     let (_, task, handle) = ready(ctx).await?;
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     let outcome = result?;
     let data = outcome.data();
@@ -8565,9 +8561,7 @@ async fn reference_peer_output_budget_stays_owned_until_host_disposition() -> An
     let live = handle.live.load_full().context("live")?;
     let permits = u32::try_from(live.result_bytes.available_permits())?;
     let held = Arc::clone(&live.result_bytes).try_acquire_many_owned(permits)?;
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     assert!(matches!(result, Err(DriverError::SessionError(_))));
     assert_eq!(
         ingress
@@ -8578,9 +8572,7 @@ async fn reference_peer_output_budget_stays_owned_until_host_disposition() -> An
         0
     );
     drop(held);
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     assert!(result.is_ok());
     assert!(live.result_bytes.available_permits() < usize::try_from(permits)?);
@@ -8648,9 +8640,7 @@ async fn reference_peer_hidden_directory_does_not_override_exact_attribute_evide
     assert!(address.ip().is_loopback());
     let (ctx, items, _) = fixture(address.port(), vec![point(3, DataType::Binary, false)?])?;
     let (_, task, handle) = ready(ctx).await?;
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     let outcome = result?;
     let data = outcome.data();
@@ -8780,9 +8770,7 @@ async fn reference_peer_output_budget_includes_device_envelope_strings() -> Anyh
     let available = live.result_bytes.available_permits();
     let held =
         Arc::clone(&live.result_bytes).try_acquire_many_owned(u32::try_from(available - 4096)?)?;
-    let result = handle
-        .collect_data(&items, collection_context(&items)?)
-        .await;
+    let result = collect_compiled(&handle, &items, collection_context(&items)?).await;
     task.stop().await?;
     assert!(matches!(result, Err(DriverError::SessionError(_))));
     assert_eq!(
@@ -8895,6 +8883,27 @@ fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> 
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),
     )
+}
+
+async fn collect_compiled(
+    handle: &MmsHandle,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let caps = handle
+        .session_capabilities()
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled = handle.compile_collection_plan(items, context.plan(), key, &budget)?;
+    handle.execute_compiled_plan(&compiled, context).await
 }
 
 async fn read_tpkt<R: AsyncRead + Unpin>(reader: &mut R) -> AnyhowResult<Vec<u8>> {

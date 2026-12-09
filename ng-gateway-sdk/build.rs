@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
         return Err("SDK API contract must be boot".into());
     }
     let boot_contract = "boot";
-    let header = manifest_dir.join("abi/ng_gateway_plugin_v2.h");
+    let header = manifest_dir.join("abi/ng_gateway_plugin_v3.h");
     let native_abi_fingerprint: [u8; 32] = Sha256::digest(fs::read(&header)?).into();
     println!("cargo:rerun-if-changed={}", header.display());
 

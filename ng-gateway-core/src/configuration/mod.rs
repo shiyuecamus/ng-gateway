@@ -1065,10 +1065,10 @@ impl ConfigurationCoordinator {
         }
         let installed = {
             let install_guard = self.install.lock().await;
-            let result = match self.runtime.validate_install_batch(prepared) {
-                Ok(validated) => Ok(self.runtime.install_channel_activations(validated)),
-                Err(rejected) => Err(rejected),
-            };
+            let result = self
+                .runtime
+                .validate_install_batch(prepared)
+                .and_then(|validated| self.runtime.install_channel_activations(validated));
             drop(install_guard);
             result
         };
@@ -1078,10 +1078,7 @@ impl ConfigurationCoordinator {
                 let cleanup = self.discard(rejected.prepared).await;
                 self.fail_batch(
                     &revisions,
-                    &format!(
-                        "runtime installation preflight failed: {}{cleanup}",
-                        rejected.error
-                    ),
+                    &format!("runtime installation failed: {}{cleanup}", rejected.error),
                     FailureStage::Activation,
                 )
                 .await;

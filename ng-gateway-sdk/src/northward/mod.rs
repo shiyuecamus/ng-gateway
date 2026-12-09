@@ -380,7 +380,7 @@ macro_rules! ng_plugin_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v2!(
+        $crate::ng_native_artifact_entry_v3!(
             $crate::ffi::abi::NG_PLUGIN_NORTHWARD,
             $plugin_type,
             $name,
@@ -389,7 +389,7 @@ macro_rules! ng_plugin_factory {
             $crate::northward::log::set_log_sink,
             $crate::northward::log::set_max_level,
             $crate::northward::log::poll_log_retirement,
-            ng_gateway_create_factory_v2,
+            ng_gateway_create_factory_v3,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::northward::PluginFactory>,
             >,
@@ -397,6 +397,7 @@ macro_rules! ng_plugin_factory {
             ::core::option::Option::Some($crate::ffi::northward_instance::create),
             ::core::option::Option::Some($crate::ffi::northward_instance::start_operation),
             $crate::ffi::factory::visit_plugin_capabilities,
+            ::core::option::Option::None,
             ::core::option::Option::None,
             ::core::option::Option::None,
             ::core::option::Option::None,
@@ -412,7 +413,7 @@ macro_rules! ng_plugin_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v2(
+        unsafe extern "C" fn ng_gateway_create_factory_v3(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {

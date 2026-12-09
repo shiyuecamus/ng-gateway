@@ -18,7 +18,13 @@ use super::{
     producer::{build_producer_config, ProducerOwner},
     session::{KafkaSession, KafkaSessionArgs},
 };
-use ng_gateway_northward_codec::downlink::{DownlinkKind, DownlinkRouteTable};
+use ng_gateway_northward_codec::{
+    downlink::{DownlinkKind, DownlinkRouteTable},
+    payload::{
+        compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
+        UplinkEventKind,
+    },
+};
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -50,6 +56,7 @@ pub struct KafkaConnector {
     events_tx: NorthwardEventSender,
     original: ByteBudget,
     retry_policy: RetryPolicy,
+    uplink: Arc<CompiledUplinkPlan>,
     downlink: Option<ConsumerPlan>,
 }
 
@@ -83,6 +90,43 @@ impl KafkaConnector {
         });
         let original = native_budget(&ctx.allocation_budget)
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
+        let uplink = CompiledUplinkPlan::compile(
+            ctx.app_id,
+            &ctx.app_name,
+            "kafka",
+            UplinkRoutesSpec {
+                enabled: config.uplink.enabled,
+                device_connected: UplinkRouteSpec {
+                    enabled: config.uplink.device_connected.enabled,
+                    event_kind: UplinkEventKind::DeviceConnected,
+                    topic: config.uplink.device_connected.topic.as_str(),
+                    key: config.uplink.device_connected.key.as_str(),
+                    payload: &config.uplink.device_connected.payload,
+                },
+                device_disconnected: UplinkRouteSpec {
+                    enabled: config.uplink.device_disconnected.enabled,
+                    event_kind: UplinkEventKind::DeviceDisconnected,
+                    topic: config.uplink.device_disconnected.topic.as_str(),
+                    key: config.uplink.device_disconnected.key.as_str(),
+                    payload: &config.uplink.device_disconnected.payload,
+                },
+                telemetry: UplinkRouteSpec {
+                    enabled: config.uplink.telemetry.enabled,
+                    event_kind: UplinkEventKind::Telemetry,
+                    topic: config.uplink.telemetry.topic.as_str(),
+                    key: config.uplink.telemetry.key.as_str(),
+                    payload: &config.uplink.telemetry.payload,
+                },
+                attributes: UplinkRouteSpec {
+                    enabled: config.uplink.attributes.enabled,
+                    event_kind: UplinkEventKind::Attributes,
+                    topic: config.uplink.attributes.topic.as_str(),
+                    key: config.uplink.attributes.key.as_str(),
+                    payload: &config.uplink.attributes.payload,
+                },
+            },
+            &ctx.allocation_budget,
+        )?;
 
         Ok(Self {
             installation_root: ctx.installation_root,
@@ -93,6 +137,7 @@ impl KafkaConnector {
             events_tx: ctx.events_tx,
             original,
             retry_policy: ctx.retry_policy,
+            uplink,
             downlink,
         })
     }
@@ -166,7 +211,7 @@ impl Connector for KafkaConnector {
 
         Ok(KafkaSession::new(KafkaSessionArgs {
             handle: Arc::new(KafkaHandle::new(
-                Arc::clone(&self.config),
+                Arc::clone(&self.uplink),
                 self.app_id,
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),

@@ -175,7 +175,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
         ).strip()
         == arch
     )
-    current_contract = version == "0.3.0"
+    current_contract = version in ("0.3.0", "0.4.0")
     require(current_contract or version == "0.2.0", "No qualified reference journey exists for this SDK version")
     if current_contract:
         subprocess.run(docker + [
@@ -718,7 +718,7 @@ def replay_images(docker, work, peer, broker_image, images, modules, *, version,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk-version", choices=("0.2.0", "0.3.0"), required=True)
+    parser.add_argument("--sdk-version", choices=("0.2.0", "0.3.0", "0.4.0"), required=True)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--index", required=True)
     parser.add_argument(

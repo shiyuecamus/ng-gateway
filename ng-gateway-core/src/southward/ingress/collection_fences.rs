@@ -286,20 +286,23 @@ impl Iterator for ConfiguredPointIds<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_models::key::{PointKey, SnapshotScope};
     use ng_gateway_sdk::{
         admission::ByteBudget as AdmissionByteBudget,
         collection::plan::{CollectionPlan, CollectionPointSpec},
         southward::types::DataPointType,
     };
-    use std::{cell::Cell, error::Error, iter};
+    use std::{cell::Cell, error::Error, iter, num::NonZeroU32};
 
     fn plan(ids: &[i32]) -> Result<Arc<CollectionPlan>, Box<dyn Error>> {
         Ok(CollectionPlan::new(
             ids.iter().map(|id| CollectionPointSpec {
+                key: PointKey::new(*id as u32, NonZeroU32::MIN),
                 device_id: 10,
                 point_id: *id,
                 point_key: "point",
                 kind: DataPointType::Telemetry,
+                scope: SnapshotScope::Telemetry,
             }),
             {
                 let root = AdmissionByteBudget::control_bytes().expect("test root layout");

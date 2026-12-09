@@ -25,6 +25,7 @@ pub mod factory;
 pub mod ingress;
 pub mod lease;
 mod lifecycle;
+pub mod northward_binary;
 mod northward_delivery;
 pub mod northward_instance;
 pub mod northward_runtime;

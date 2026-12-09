@@ -2,6 +2,7 @@
 mod concurrency;
 pub mod preparation_observer;
 use crate::{
+    collection::plan::{CollectionPlanRequest, CompiledChannelPlan, CompiledGroupBackend},
     dirty_observation,
     native_operation::ComponentBackend,
     southward::{
@@ -22,18 +23,16 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::Collector,
 };
-use ng_gateway_native::{
-    collection_observation,
-    operation::{CollectionPrepareCall, NativeObject},
-};
+use ng_gateway_models::{collection::CollectionPlanCacheKey, generation::SessionGeneration};
+use ng_gateway_native::{collection_observation, operation::NativeObject};
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     collection::{CollectionOutcome, CollectionReceipt},
     error::DriverError,
+    ingress::SampleIngress,
     retry::{RetryController, RetryDecision, RetryPolicy},
-    southward::{CollectItem, CollectionGroupKey, RuntimeDevice, RuntimePoint},
 };
-use preparation_observer::{FirstUse, Probe};
+use preparation_observer::FirstUse;
 use std::{
     collections::HashMap,
     io::Result as StdResult,
@@ -54,30 +53,6 @@ pub fn write_observations() -> StdResult<()> {
     preparation_observer::write()
         .and(collection_observation::write())
         .and(dirty_observation::write())
-}
-
-/// A flattened device entry used by the collector hot path.
-///
-/// The collector first builds a list of device entries, then re-groups them by
-/// `(driver instance, group key)` to maximize batching and throughput.
-#[derive(Clone)]
-struct DeviceEntry {
-    device_id: i32,
-    runtime_device: Arc<dyn RuntimeDevice>,
-    points: Arc<[Arc<dyn RuntimePoint>]>,
-}
-
-/// A tuple containing the driver handle and a list of device entries.
-type DeviceEntries = (Option<RuntimeDriver>, Vec<DeviceEntry>);
-
-/// A single driver group call containing a batch of collect items.
-///
-/// Each group should share the same physical session semantics (e.g. Modbus slave ID)
-/// so the southward driver can execute the batch efficiently.
-#[derive(Clone)]
-struct GroupCall {
-    items: Vec<CollectItem>,
-    preparation: Option<Probe>,
 }
 
 enum GroupOutcome {
@@ -297,100 +272,6 @@ impl NGCollector {
         Ok(())
     }
 
-    /// Build device entries for one channel tick, ensuring a single driver instance.
-    ///
-    /// # Notes
-    /// Devices without readable points are skipped.
-    fn build_device_entries(
-        southward_manager: &Arc<NGSouthwardManager>,
-        device_ids: Vec<i32>,
-    ) -> NGResult<DeviceEntries> {
-        let mut driver_handle: Option<RuntimeDriver> = None;
-        let mut entries = Vec::with_capacity(device_ids.len());
-
-        for device_id in device_ids.into_iter() {
-            let (driver, runtime_device) = {
-                let dev = southward_manager
-                    .get_device(device_id)
-                    .ok_or(NGError::Error(format!("Device {} not found", device_id)))?;
-                (dev.driver.clone(), dev.config.clone())
-            };
-
-            let points = southward_manager
-                .runtime
-                .index
-                .readable_device_points(device_id);
-            if points.is_empty() {
-                continue;
-            }
-
-            if let Some(existing) = &driver_handle {
-                debug_assert!(
-                    existing.same_instance(&driver),
-                    "Collector observed multiple driver instances in one channel tick"
-                );
-            } else {
-                driver_handle = Some(driver.clone());
-            }
-
-            entries.push(DeviceEntry {
-                device_id,
-                runtime_device,
-                points,
-            });
-        }
-
-        Ok((driver_handle, entries))
-    }
-
-    /// Build driver group calls from device entries.
-    ///
-    /// Groups devices by driver-provided `CollectionGroupKey`. Devices without a key
-    /// become singleton calls. Each key produces exactly one `GroupCall` — intra-group
-    /// parallelism is the driver's responsibility inside `collect_data()`.
-    fn build_group_calls(
-        driver: &RuntimeDriver,
-        entries: Vec<DeviceEntry>,
-    ) -> NGResult<Vec<GroupCall>> {
-        let mut keyed: HashMap<CollectionGroupKey, Vec<DeviceEntry>> = HashMap::new();
-        let mut singles: Vec<DeviceEntry> = Vec::new();
-
-        for e in entries {
-            match driver
-                .collection_group_key(e.runtime_device.as_ref())
-                .map_err(|error| NGError::DriverError(error.to_string()))?
-            {
-                Some(k) => keyed.entry(k).or_default().push(e),
-                None => singles.push(e),
-            }
-        }
-
-        let mut groups = Vec::with_capacity(keyed.len() + singles.len());
-
-        for (_k, mut vec) in keyed {
-            vec.sort_by_key(|e| e.device_id);
-            let items: Vec<CollectItem> = vec
-                .into_iter()
-                .map(|e| (e.runtime_device, e.points))
-                .collect();
-            if !items.is_empty() {
-                groups.push(GroupCall {
-                    items,
-                    preparation: None,
-                });
-            }
-        }
-
-        for e in singles {
-            groups.push(GroupCall {
-                items: vec![(e.runtime_device, e.points)],
-                preparation: None,
-            });
-        }
-
-        Ok(groups)
-    }
-
     /// Record one collector cycle with unified success/fail/timeout semantics.
     fn record_collector_cycle(
         metrics_hub: &NGMetricsHub,
@@ -408,34 +289,19 @@ impl NGCollector {
         }
     }
 
-    /// Execute one driver group call with cancellation + semaphore bounding.
+    /// Execute one compiled driver group call using only per-tick dynamic state.
     async fn collect_one_group(
         driver: RuntimeDriver,
-        group: GroupCall,
+        channel_plan: Arc<CompiledChannelPlan>,
+        group_idx: usize,
         ctx: GroupCollectContext,
         initial: CollectionAttempt,
     ) -> Result<CollectionReceipt, GroupCollectError> {
         let started = Instant::now();
-        let expected = Arc::clone(initial.context().plan());
-        let native_plan = match driver.backend() {
-            ComponentBackend::Native(native) => {
-                let prepared = {
-                    let prepare = |callback: &mut CollectionPrepareCall| {
-                        native.prepare_collection(&group.items, Arc::clone(&expected), callback)
-                    };
-                    match group.preparation {
-                        Some(probe) => probe.native(initial.context().identity(), prepare),
-                        None => prepare(&mut CollectionPrepareCall::default()),
-                    }
-                };
-                Some(prepared.map_err(|error| GroupCollectError {
-                    error: NGError::DriverError(error.to_string()),
-                    is_timeout: Instant::now() >= ctx.deadline,
-                })?)
-            }
-            ComponentBackend::Fixture(_) => None,
-        };
-        let mut first_use = FirstUse::new(group.preparation, initial.context().identity());
+        let group = &channel_plan.groups[group_idx];
+        let expected = Arc::clone(&group.expected);
+        let mut first_use =
+            FirstUse::new(group.take_first_use_probe(), initial.context().identity());
         let mut attempt = Some(initial);
         let mut retry =
             RetryController::try_from(&ctx.retry_policy).map_err(|error| GroupCollectError {
@@ -462,23 +328,27 @@ impl NGCollector {
                     if concurrency.is_none() {
                         concurrency = Some(sem.acquire().await?);
                     }
-                    match driver.backend() {
-                        ComponentBackend::Native(driver) => {
-                            let plan = native_plan.as_ref().ok_or_else(|| {
-                                DriverError::ConfigurationError(
-                                    "missing native collection plan".into(),
-                                )
-                            })?;
+                    match (&driver.backend(), &group.backend) {
+                        (ComponentBackend::Native(native), CompiledGroupBackend::Native(plan)) => {
                             first_use.observe(context.identity());
-                            driver
+                            native
                                 .collect(plan, &context)
                                 .await
                                 .map(GroupOutcome::Native)
                         }
-                        ComponentBackend::Fixture(driver) => driver
-                            .collect_data(&group.items, context.clone())
-                            .await
-                            .map(GroupOutcome::Fixture),
+                        (
+                            ComponentBackend::Fixture(_),
+                            CompiledGroupBackend::Fixture(protocol_plan),
+                        ) => {
+                            first_use.observe(context.identity());
+                            driver
+                                .execute_fixture_plan(protocol_plan, context.clone())
+                                .await
+                                .map(GroupOutcome::Fixture)
+                        }
+                        _ => Err(DriverError::InvalidStateError(
+                            "compiled collection plan backend mismatch".into(),
+                        )),
                     }
                 })
                 .await;
@@ -511,7 +381,7 @@ impl NGCollector {
             if let Some(prom) = &ctx.prom {
                 let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                 prom.record_collect_batch(
-                    group.items.iter().map(|(device, _)| device.id()),
+                    group.device_ids.iter().copied(),
                     CollectBatchOutcome {
                         ok,
                         is_timeout,
@@ -573,8 +443,27 @@ impl NGCollector {
         }
     }
 
+    /// Execute one real production collector tick for unit verification.
+    #[cfg(test)]
+    pub(crate) async fn collect_channel_once(
+        &self,
+        channel_id: i32,
+        channel_name: &str,
+    ) -> NGResult<()> {
+        Self::collect_channel_data(
+            channel_id,
+            channel_name,
+            &self.southward_manager,
+            &self.metrics_hub,
+            &self.config,
+            &self.semaphore,
+            &self.master_token,
+        )
+        .await
+    }
+
     #[instrument(name = "channel-collection", skip_all)]
-    /// Channel data collection with simplified device handling
+    /// Execute one polling tick using the channel's capability-fenced compiled plan.
     async fn collect_channel_data(
         channel_id: i32,
         channel_name: &str,
@@ -584,108 +473,120 @@ impl NGCollector {
         semaphore: &Arc<CollectionConcurrency>,
         cancellation_token: &CancellationToken,
     ) -> NGResult<()> {
-        // Check if cancelled before starting
         if cancellation_token.is_cancelled() {
             return Ok(());
         }
-
-        // Skip collection if channel is not collectable
         if !southward_manager.is_channel_collectable(channel_id) {
             return Ok(());
         }
 
-        let ingress = southward_manager
-            .get_channel(channel_id)
-            .map(|channel| Arc::clone(&channel.ingress))
-            .ok_or_else(|| {
+        let (ingress, planner, driver, prom) = {
+            let channel = southward_manager.get_channel(channel_id).ok_or_else(|| {
                 NGError::InvalidStateError(format!("channel {channel_id} disappeared"))
             })?;
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(config.collection_timeout_ms().max(1)))
-            .ok_or_else(|| NGError::InvalidStateError("collection deadline overflow".into()))?;
-        let device_ids = southward_manager.get_collectable_device_ids(channel_id);
-        if device_ids.is_empty() {
+            (
+                Arc::clone(&channel.ingress),
+                Arc::clone(&channel.collection_planner),
+                channel.driver.clone(),
+                Some(Arc::clone(&channel.prom)),
+            )
+        };
+
+        let Some(state_version) = ingress.load_state_full() else {
             return Ok(());
-        }
-
-        debug!(
-            "📡 Channel [{channel_name}] processing {} devices",
-            device_ids.len()
-        );
-
-        let start_time = Instant::now();
-
-        // Build device entries and group calls (batching plan) up-front.
-        let (driver, entries) = Self::build_device_entries(southward_manager, device_ids)?;
-        if entries.is_empty() {
-            debug!("📭 Channel [{channel_name}] no collectable points; skipping tick");
+        };
+        let generation = match ingress.generation() {
+            Ok(gen) => gen,
+            Err(_) => {
+                planner.invalidate();
+                return Ok(());
+            }
+        };
+        let Some(session_generation) = SessionGeneration::from_raw(generation.session_epoch) else {
+            planner.invalidate();
             return Ok(());
-        }
-        let driver = driver.ok_or(
-            NGError::Error(format!(
-                "Invariant violation: channel [{channel_name}] has {} collectable device entries but no driver handle",
-                entries.len()
-            ))
-        )?;
+        };
+
+        // Never reuse a compiled plan while session capabilities are unknown (`None`).
+        let capabilities = match driver
+            .session_capabilities(generation)
+            .map_err(|error| NGError::DriverError(error.to_string()))?
+        {
+            Some(caps) => caps,
+            None => {
+                planner.invalidate();
+                debug!(
+                    channel_id,
+                    "Channel [{channel_name}] session capabilities not yet negotiated; skipping tick"
+                );
+                return Ok(());
+            }
+        };
 
         let profile = driver
             .collector_concurrency_profile()
             .map_err(|error| NGError::DriverError(error.to_string()))?;
-        let groups = Self::build_group_calls(&driver, entries)?;
-        if groups.is_empty() {
+        let cache_key = CollectionPlanCacheKey {
+            activation_generation: state_version.activation_generation,
+            session_generation,
+            capabilities,
+            concurrency_profile: u16::try_from(profile.get()).unwrap_or(u16::MAX),
+        };
+
+        let start_time = Instant::now();
+        let deadline = start_time
+            .checked_add(Duration::from_millis(config.collection_timeout_ms().max(1)))
+            .ok_or_else(|| NGError::InvalidStateError("collection deadline overflow".into()))?;
+
+        let compiled = planner.get_or_compile(CollectionPlanRequest {
+            channel_id,
+            cache_key,
+            max_in_flight: profile.get(),
+            generation,
+            driver: &driver,
+            ingress: &ingress,
+            southward_manager,
+        })?;
+        if compiled.groups.is_empty() {
+            debug!("📭 Channel [{channel_name}] no collectable points; skipping tick");
             return Ok(());
         }
 
-        debug!(
-            "📦 Channel [{channel_name}] built {} collection groups",
-            groups.len(),
-        );
-
-        let prom = southward_manager.get_channel_metric_handles(channel_id);
         let retry_policy = config.retry_policy();
-        let max_in_flight = profile.get();
-
-        // Execute groups concurrently without spawning per-device tasks.
-        //
-        // Why: per-device `tokio::spawn` creates significant scheduling overhead at scale.
-        // We keep concurrency via `buffer_unordered` + a shared semaphore (global bound).
+        let max_in_flight = compiled.max_in_flight;
         let mut successful = 0;
         let mut failed = 0;
         let mut timeouts = 0;
 
-        let groups = groups
-            .into_iter()
-            .map(|group| {
-                let group = {
-                    let mut group = group;
-                    group.preparation = Probe::offer();
-                    group
-                };
-                let expected = ingress
-                    .collection_plan(&group.items, group.preparation)
-                    .map_err(|error| NGError::DriverError(error.to_string()))?;
+        let attempts = (0..compiled.groups.len())
+            .map(|group_idx| {
+                let expected = Arc::clone(&compiled.groups[group_idx].expected);
                 let attempt = ingress
                     .begin_collection(expected, deadline, cancellation_token.clone())
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
-                Ok((group, attempt))
+                Ok((group_idx, attempt))
             })
             .collect::<NGResult<Vec<_>>>()?;
-        let mut stream = futures_stream::iter(groups.into_iter())
-            .map(|(group, attempt)| {
-                let driver = driver.clone();
-                let ctx = GroupCollectContext {
-                    deadline,
-                    ingress: Arc::clone(&ingress),
-                    retry_policy,
-                    semaphore: Arc::clone(semaphore),
-                    metrics_hub: Arc::clone(metrics_hub),
-                    prom: prom.clone(),
-                    token: cancellation_token.clone(),
-                };
-                async move { Self::collect_one_group(driver, group, ctx, attempt).await }
-            })
-            // Keep at most N futures in-flight per channel tick to limit memory and polling work.
-            .buffer_unordered(max_in_flight);
+
+        let mut stream =
+            futures_stream::iter(attempts.into_iter())
+                .map(|(group_idx, attempt)| {
+                    let driver = driver.clone();
+                    let compiled = Arc::clone(&compiled);
+                    let ctx = GroupCollectContext {
+                        deadline,
+                        ingress: Arc::clone(&ingress),
+                        retry_policy,
+                        semaphore: Arc::clone(semaphore),
+                        metrics_hub: Arc::clone(metrics_hub),
+                        prom: prom.clone(),
+                        token: cancellation_token.clone(),
+                    };
+                    async move {
+                        Self::collect_one_group(driver, compiled, group_idx, ctx, attempt).await
+                    }
+                })
+                .buffer_unordered(max_in_flight);
 
         while let Some(result) = stream.next().await {
             match result {
@@ -693,7 +594,12 @@ impl NGCollector {
                     successful += 1;
                 }
                 Err(e) => {
-                    debug!(channel_id, error = %e.error, is_timeout = e.is_timeout, "Collection group failed");
+                    debug!(
+                        channel_id,
+                        error = %e.error,
+                        is_timeout = e.is_timeout,
+                        "Collection group failed"
+                    );
                     if e.is_timeout {
                         timeouts += 1;
                     } else {
@@ -710,7 +616,9 @@ impl NGCollector {
         );
 
         let collection_duration_ms = start_time.elapsed().as_millis();
-        debug!("📈 Channel [{channel_name}] collection completed: {successful} successful, {failed} failed, {timeouts} timeouts, duration in {collection_duration_ms}ms");
+        debug!(
+            "📈 Channel [{channel_name}] collection completed: {successful} successful, {failed} failed, {timeouts} timeouts, duration in {collection_duration_ms}ms"
+        );
 
         Ok(())
     }

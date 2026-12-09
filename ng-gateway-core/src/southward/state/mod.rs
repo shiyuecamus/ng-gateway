@@ -1,0 +1,552 @@
+//! Per-channel authoritative state store backed by structural-sharing CoW snapshots.
+//!
+//! Each active channel owns one [`ChannelStateStore`] publishing immutable
+//! [`DefaultStateVersion`] snapshots via a single `ArcSwap::store`. Readers never
+//! block writers and never acquire any group lock; writers serialize only against
+//! other writers on the same channel and notify the global [`DirtyQueue`] in O(dirty).
+
+pub(crate) mod directory;
+pub(crate) mod dirty;
+pub(crate) mod pages;
+pub(crate) mod slots;
+pub(crate) mod snapshot;
+
+#[cfg(test)]
+use self::snapshot::ChannelStateVersion;
+use self::{
+    directory::SlotMutation,
+    dirty::DirtyQueue,
+    pages::{SampleRejection, SlotState, SlotValue},
+    slots::ChannelTopologySnapshot,
+    snapshot::{DefaultStateVersion, PreparedEmptyVersion, SlotView},
+};
+use super::ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner};
+use arc_swap::{ArcSwap, Guard};
+use chrono::{DateTime, Utc};
+use ng_gateway_models::{
+    key::SnapshotScope,
+    sample::{Freshness, PointSample},
+};
+use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::ingress::IngressError;
+use parking_lot::Mutex;
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    io::Result as StdResult,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+/// Staged validated slot update awaiting atomic publication into [`ChannelStateStore`].
+#[derive(Debug)]
+pub(crate) struct StagedSlotUpdate {
+    /// Channel-local dense slot offset.
+    pub(crate) local_slot: u32,
+    /// Channel-local dense device offset.
+    pub(crate) local_device_idx: u32,
+    /// Database point identifier.
+    pub(crate) point_id: i32,
+    /// Fully projected replacement slot state.
+    pub(crate) next_state: SlotState,
+    /// Previously charged logical bytes in the current version (`0` if newly populated).
+    pub(crate) old_logical_bytes: usize,
+    /// Newly charged logical bytes for `next_state`.
+    pub(crate) new_logical_bytes: usize,
+    /// True if semantic state changed compared to the previous version.
+    pub(crate) semantic_changed: bool,
+}
+
+/// Per-point change summary returned by an atomic commit for observability traces.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommittedChangeRecord {
+    /// Database point identifier.
+    pub(crate) point_id: i32,
+    /// Optional `u16` scalar value (used by P01/P05 dirty observation proofs).
+    pub(crate) uint16_value: Option<u16>,
+}
+
+/// Result summary of one atomic [`ChannelStateStore`] commit.
+#[derive(Debug)]
+pub(crate) struct StateCommitReceipt {
+    /// Total admitted slot updates.
+    pub(crate) accepted_samples: usize,
+    /// Number of slots whose semantic state changed.
+    pub(crate) changed_samples: usize,
+    /// Semantic change records emitted during publication.
+    pub(crate) changes: Vec<CommittedChangeRecord>,
+}
+
+/// Authoritative per-channel state store owning structural-sharing snapshots.
+///
+/// Dropping this store releases its remaining logical retained-state charge from
+/// `global_logical_bytes` and `channel_retained_budget`, while any still-pinned
+/// `Arc<DefaultStateVersion>` keeps its physical pages billed in `memory` until drop.
+pub(crate) struct ChannelStateStore {
+    channel_id: i32,
+    memory: ByteBudget,
+    current: ArcSwap<DefaultStateVersion>,
+    write_lock: Mutex<()>,
+    dirty_queue: Arc<DirtyQueue>,
+    logical_bytes: AtomicUsize,
+    global_logical_bytes: Arc<AtomicUsize>,
+    channel_retained_budget: Arc<ChannelRetainedBudget>,
+}
+
+impl Debug for ChannelStateStore {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_struct("ChannelStateStore")
+            .field("channel_id", &self.channel_id)
+            .field("logical_bytes", &self.logical_bytes.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ChannelStateStore {
+    fn drop(&mut self) {
+        let remaining = self.logical_bytes.swap(0, Ordering::AcqRel);
+        if remaining != 0 {
+            self.global_logical_bytes
+                .fetch_sub(remaining, Ordering::AcqRel);
+            self.channel_retained_budget.release_logical(remaining);
+        }
+    }
+}
+
+impl ChannelStateStore {
+    /// Construct an initially empty authoritative state store from pre-reserved backing.
+    pub(crate) fn from_prepared(
+        prepared: PreparedEmptyVersion,
+        topology: Arc<ChannelTopologySnapshot>,
+        memory: ByteBudget,
+        dirty_queue: Arc<DirtyQueue>,
+        global_logical_bytes: Arc<AtomicUsize>,
+        channel_retained_budget: Arc<ChannelRetainedBudget>,
+    ) -> StdResult<Self> {
+        let channel_id = topology.channel_id;
+        let initial = prepared.into_version(topology)?;
+        Ok(Self {
+            channel_id,
+            memory,
+            current: ArcSwap::from(initial),
+            write_lock: Mutex::new(()),
+            dirty_queue,
+            logical_bytes: AtomicUsize::new(0),
+            global_logical_bytes,
+            channel_retained_budget,
+        })
+    }
+
+    /// Construct an initially empty authoritative state store for one channel activation.
+    #[cfg(test)]
+    pub(crate) fn try_new(
+        topology: Arc<ChannelTopologySnapshot>,
+        memory: ByteBudget,
+        dirty_queue: Arc<DirtyQueue>,
+        global_logical_bytes: Arc<AtomicUsize>,
+        channel_retained_budget: Arc<ChannelRetainedBudget>,
+    ) -> StdResult<Self> {
+        let channel_id = topology.channel_id;
+        let initial = ChannelStateVersion::try_empty(topology, &memory)?;
+        Ok(Self {
+            channel_id,
+            memory,
+            current: ArcSwap::from(initial),
+            write_lock: Mutex::new(()),
+            dirty_queue,
+            logical_bytes: AtomicUsize::new(0),
+            global_logical_bytes,
+            channel_retained_budget,
+        })
+    }
+
+    /// Borrow the latest committed state version via a short wait-free guard.
+    pub(crate) fn load(&self) -> Guard<Arc<DefaultStateVersion>> {
+        self.current.load()
+    }
+
+    /// Acquire an owned reference to the latest committed state version.
+    pub(crate) fn load_full(&self) -> Arc<DefaultStateVersion> {
+        self.current.load_full()
+    }
+
+    /// Project one incoming sample against the currently committed slot without mutating state.
+    pub(crate) fn project_against_version(
+        &self,
+        version: &DefaultStateVersion,
+        local_slot: u32,
+        scope: SnapshotScope,
+        sample: &PointSample,
+        logical_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(SlotState, usize, bool), IngressError> {
+        match version.tree.get(local_slot) {
+            Some(current) => {
+                let old_bytes = current.logical_bytes as usize;
+                let (next, changed) = current
+                    .project_sample(&self.memory, scope, sample, logical_bytes, now_ms)
+                    .map_err(map_sample_rejection)?
+                    .map_err(|_| IngressError::BudgetExceeded {
+                        scope: "process",
+                        limit: self.memory.limit(),
+                    })?;
+                Ok((next, old_bytes, changed))
+            }
+            None => {
+                let next =
+                    SlotState::try_initial(&self.memory, scope, sample, logical_bytes, now_ms)
+                        .map_err(|_| IngressError::BudgetExceeded {
+                            scope: "process",
+                            limit: self.memory.limit(),
+                        })?;
+                Ok((next, 0, true))
+            }
+        }
+    }
+
+    /// Commit staged updates atomically with one `ArcSwap::store` and O(dirty) wake marking.
+    ///
+    /// `admit_check` executes immediately before publication (and on empty batches) so
+    /// expired deadlines or cancelled collection attempts fail closed with zero visible
+    /// side effects.
+    pub(crate) fn commit_updates(
+        &self,
+        quota_owner: &RetainedStateQuotaOwner,
+        mut updates: Vec<StagedSlotUpdate>,
+        admit_check: impl FnOnce() -> Result<(), IngressError>,
+        record_changes: bool,
+    ) -> Result<StateCommitReceipt, IngressError> {
+        let _writer = self.write_lock.lock();
+        if updates.is_empty() {
+            admit_check()?;
+            return Ok(StateCommitReceipt {
+                accepted_samples: 0,
+                changed_samples: 0,
+                changes: Vec::new(),
+            });
+        }
+
+        let current = self.current.load_full();
+
+        let mut old_bytes = 0usize;
+        let mut new_bytes = 0usize;
+        let mut changed_samples = 0usize;
+        for item in &updates {
+            old_bytes = old_bytes
+                .checked_add(item.old_logical_bytes)
+                .ok_or(IngressError::RevisionExhausted)?;
+            new_bytes = new_bytes
+                .checked_add(item.new_logical_bytes)
+                .ok_or(IngressError::RevisionExhausted)?;
+            changed_samples += usize::from(item.semantic_changed);
+        }
+
+        let reservation = BatchReservation::new_logical(
+            quota_owner,
+            Arc::clone(&self.global_logical_bytes),
+            Arc::clone(&self.channel_retained_budget),
+            old_bytes,
+            new_bytes,
+        )?;
+
+        let commit_now = Utc::now();
+        let accepted_samples = updates.len();
+        let mut touched_devices: Vec<u32> = Vec::with_capacity(accepted_samples);
+        let mut mutations = Vec::with_capacity(accepted_samples);
+        let mut changes = if record_changes {
+            Vec::with_capacity(changed_samples)
+        } else {
+            Vec::new()
+        };
+
+        // Group dirty relative offsets by local_device_idx for O(dirty) DirtyQueue updates.
+        let mut dirty_pairs: Vec<(u32, u32)> = Vec::with_capacity(accepted_samples);
+
+        for mut item in updates.drain(..) {
+            if item.semantic_changed {
+                item.next_state.state_changed_at = commit_now;
+                if record_changes {
+                    let uint16_value = match item.next_state.value {
+                        SlotValue::UInt16(v) => Some(v),
+                        _ => None,
+                    };
+                    changes.push(CommittedChangeRecord {
+                        point_id: item.point_id,
+                        uint16_value,
+                    });
+                }
+            }
+            touched_devices.push(item.local_device_idx);
+            if let Some(dev_meta) = current.topology.device(item.local_device_idx) {
+                if let Some(rel) = dev_meta.relative_offset(item.local_slot) {
+                    dirty_pairs.push((item.local_device_idx, rel));
+                }
+            }
+            mutations.push(SlotMutation {
+                local_slot: item.local_slot,
+                state: item.next_state,
+            });
+        }
+        touched_devices.sort_unstable();
+        touched_devices.dedup();
+
+        // Perform all fallible CoW page allocations BEFORE final deadline/cancel admission.
+        let next_version = current
+            .try_next(&self.memory, mutations, &touched_devices, commit_now)
+            .map_err(|_| IngressError::BudgetExceeded {
+                scope: "process",
+                limit: self.memory.limit(),
+            })?;
+
+        // Final authority recheck right before visibility: expiry/cancellation drops
+        // `next_version` and `reservation` with zero observable mutation.
+        admit_check()?;
+
+        // Single atomic publication point: readers never observe a partial cross-device update.
+        self.current.store(Arc::clone(&next_version));
+        reservation.commit();
+
+        if new_bytes >= old_bytes {
+            self.logical_bytes
+                .fetch_add(new_bytes - old_bytes, Ordering::AcqRel);
+        } else {
+            self.logical_bytes
+                .fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
+        }
+        drop(_writer);
+
+        self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
+
+        Ok(StateCommitReceipt {
+            accepted_samples,
+            changed_samples,
+            changes,
+        })
+    }
+
+    /// Atomically apply a freshness transition across selected slots matching `predicate`.
+    ///
+    /// Fails closed if any matched slot would overflow its semantic revision counter or
+    /// if physical memory cannot admit the replacement CoW pages.
+    pub(crate) fn apply_freshness_where(
+        &self,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+        mut predicate: impl FnMut(SlotView<'_>) -> bool,
+    ) -> Result<usize, IngressError> {
+        let _writer = self.write_lock.lock();
+        let current = self.current.load_full();
+        let point_count = current.topology.point_count() as u32;
+        let mut mutations = Vec::new();
+        let mut touched_devices: Vec<u32> = Vec::new();
+        let mut dirty_pairs: Vec<(u32, u32)> = Vec::new();
+        let mut rejection = None;
+
+        current
+            .tree
+            .for_each_in_range(0..point_count, |local_slot, slot| {
+                if rejection.is_some() {
+                    return;
+                }
+                let Some(meta) = current.topology.point(local_slot) else {
+                    return;
+                };
+                let view = SlotView { meta, slot };
+                if !predicate(view) {
+                    return;
+                }
+                match slot.project_freshness(freshness, now) {
+                    Ok((next_state, changed)) => {
+                        if changed {
+                            touched_devices.push(meta.local_device_idx);
+                            if let Some(dev) = current.topology.device(meta.local_device_idx) {
+                                if let Some(rel) = dev.relative_offset(local_slot) {
+                                    dirty_pairs.push((meta.local_device_idx, rel));
+                                }
+                            }
+                            mutations.push(SlotMutation {
+                                local_slot,
+                                state: next_state,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        rejection = Some(err);
+                    }
+                }
+            });
+
+        if let Some(err) = rejection {
+            return Err(map_sample_rejection(err));
+        }
+        if mutations.is_empty() {
+            return Ok(0);
+        }
+
+        touched_devices.sort_unstable();
+        touched_devices.dedup();
+        let changed = mutations.len();
+        let next_version = current
+            .try_next(&self.memory, mutations, &touched_devices, now)
+            .map_err(|_| IngressError::BudgetExceeded {
+                scope: "process",
+                limit: self.memory.limit(),
+            })?;
+        self.current.store(Arc::clone(&next_version));
+        drop(_writer);
+
+        self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
+        Ok(changed)
+    }
+
+    /// Atomically mark a specific list of `local_slot`s stale if their current state matches.
+    pub(crate) fn mark_slots_stale(
+        &self,
+        local_slots: &[u32],
+        now: DateTime<Utc>,
+        mut filter: impl FnMut(SlotView<'_>) -> bool,
+    ) -> Result<usize, IngressError> {
+        if local_slots.is_empty() {
+            return Ok(0);
+        }
+        let _writer = self.write_lock.lock();
+        let current = self.current.load_full();
+        let mut mutations = Vec::new();
+        let mut touched_devices: Vec<u32> = Vec::new();
+        let mut dirty_pairs: Vec<(u32, u32)> = Vec::new();
+
+        for &local_slot in local_slots {
+            let Some(view) = current.slot_by_local(local_slot) else {
+                continue;
+            };
+            if !filter(view) {
+                continue;
+            }
+            let (next_state, changed) = view
+                .slot
+                .project_freshness(Freshness::Stale, now)
+                .map_err(map_sample_rejection)?;
+            if changed {
+                let dev_idx = view.meta.local_device_idx;
+                touched_devices.push(dev_idx);
+                if let Some(dev) = current.topology.device(dev_idx) {
+                    if let Some(rel) = dev.relative_offset(local_slot) {
+                        dirty_pairs.push((dev_idx, rel));
+                    }
+                }
+                mutations.push(SlotMutation {
+                    local_slot,
+                    state: next_state,
+                });
+            }
+        }
+
+        if mutations.is_empty() {
+            return Ok(0);
+        }
+
+        touched_devices.sort_unstable();
+        touched_devices.dedup();
+        let changed = mutations.len();
+        let next_version = current
+            .try_next(&self.memory, mutations, &touched_devices, now)
+            .map_err(|_| IngressError::BudgetExceeded {
+                scope: "process",
+                limit: self.memory.limit(),
+            })?;
+        self.current.store(Arc::clone(&next_version));
+        drop(_writer);
+
+        self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
+        Ok(changed)
+    }
+
+    /// Notify [`DirtyQueue`] per touched device with sorted, deduplicated relative point offsets.
+    fn notify_dirty_pairs(
+        &self,
+        topology: &ChannelTopologySnapshot,
+        dirty_pairs: &mut Vec<(u32, u32)>,
+    ) {
+        if dirty_pairs.is_empty() {
+            return;
+        }
+        dirty_pairs.sort_unstable();
+        dirty_pairs.dedup();
+        let mut cursor = 0usize;
+        let mut offsets_buf = Vec::new();
+        while cursor < dirty_pairs.len() {
+            let dev_idx = dirty_pairs[cursor].0;
+            offsets_buf.clear();
+            while cursor < dirty_pairs.len() && dirty_pairs[cursor].0 == dev_idx {
+                offsets_buf.push(dirty_pairs[cursor].1);
+                cursor += 1;
+            }
+            if let Some(dev_meta) = topology.device(dev_idx) {
+                self.dirty_queue.mark_dirty(dev_meta.key, &offsets_buf);
+            }
+        }
+    }
+
+    /// Atomically reset this channel's state to an empty snapshot on the current topology
+    /// and release its logical retained-state charge.
+    #[cfg(test)]
+    pub(crate) fn clear_state(&self) -> StdResult<()> {
+        let _writer = self.write_lock.lock();
+        let current = self.current.load_full();
+        let empty = ChannelStateVersion::try_empty(Arc::clone(&current.topology), &self.memory)?;
+        self.current.store(empty);
+        let released = self.logical_bytes.swap(0, Ordering::AcqRel);
+        if released != 0 {
+            self.global_logical_bytes
+                .fetch_sub(released, Ordering::AcqRel);
+            self.channel_retained_budget.release_logical(released);
+        }
+        Ok(())
+    }
+
+    /// Test helper: override one populated slot's semantic revision via an immutable CoW version.
+    #[cfg(test)]
+    pub(crate) fn set_slot_revision_for_test(
+        &self,
+        point_id: i32,
+        revision: u64,
+    ) -> Result<(), &'static str> {
+        let _writer = self.write_lock.lock();
+        let current = self.current.load_full();
+        let view = current.slot_by_point_id(point_id).ok_or("missing slot")?;
+        let mut next_state = view.slot.clone();
+        next_state.revisions.semantic = revision;
+        let next = current
+            .try_next(
+                &self.memory,
+                vec![SlotMutation {
+                    local_slot: view.meta.local_slot,
+                    state: next_state,
+                }],
+                &[view.meta.local_device_idx],
+                Utc::now(),
+            )
+            .map_err(|_| "failed to allocate test version")?;
+        self.current.store(next);
+        Ok(())
+    }
+}
+
+pub(crate) fn map_sample_rejection(reason: SampleRejection) -> IngressError {
+    match reason {
+        SampleRejection::RevisionExhausted => IngressError::RevisionExhausted,
+        SampleRejection::ObsoleteGeneration => IngressError::ObsoleteGeneration,
+        SampleRejection::ConflictingSource | SampleRejection::FreshnessSourceMismatch => {
+            IngressError::InvalidSample {
+                point_id: 0,
+                reason: "conflicting source generation or freshness evidence",
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/southward/p05_performance_profile.rs"]
+mod performance_profile;

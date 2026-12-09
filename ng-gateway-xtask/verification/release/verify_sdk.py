@@ -45,7 +45,7 @@ def staged_manifests(archive, index, commit, *, ui_commit=None):
 
 def verify(args):
     """Read registries anonymously, then build and exercise independently pinned consumers."""
-    require(__debug__ and VERSION == "0.3.0" and ABI_HEADER == "abi/ng_gateway_plugin_v2.h",
+    require(__debug__ and VERSION == "0.4.0" and ABI_HEADER == "abi/ng_gateway_plugin_v3.h",
             "The Phase-03 public verifier requires the reviewed SDK/ABI and enabled assertions")
     require(DIGEST.fullmatch(args.index), "Expected a full immutable SHA-256 OCI index")
     require(DIGEST.fullmatch(args.arm64) and DIGEST.fullmatch(args.amd64),
@@ -96,7 +96,7 @@ def verify(args):
             "Public qualification inputs changed while the consumers were running")
     raw_result = directory / "journey-results.json"
     copyfile(workspace / "journey-results.json", raw_result)
-    return {"sdk": VERSION, "abi": 2, "commit": commit, "ui_commit": ui, "scope": scope,
+    return {"sdk": VERSION, "abi": 3, "commit": commit, "ui_commit": ui, "scope": scope,
             "source_sha256": source_identity(sources), "local_archive_sha256": archive_sha,
             "crates": crates, "image": {"repository": REPOSITORY, "index_digest": args.index, "manifests": children},
             "modbus_peer_sha256": peer_sha, "consumers": consumers,

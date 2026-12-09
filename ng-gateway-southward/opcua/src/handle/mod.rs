@@ -2,7 +2,7 @@
 //!
 //! This is the **only** hot-path object published by the SDK supervision loop.
 //! It provides:
-//! - polling reads (`collect_data`)
+//! - polling reads (`compile_collection_plan` / `execute_compiled_plan`)
 //! - writes (`write_point`, `execute_action`)
 //! - immutable subscription topology for one activated configuration
 //!
@@ -24,15 +24,20 @@ use super::{
 };
 use async_trait::async_trait;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         phase::ControlSendPhase,
     },
+    generation::CapabilityVersion,
     value::NGValue,
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionOutcome},
+    admission::ByteBudget as SdkByteBudget,
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
@@ -48,7 +53,8 @@ use ng_gateway_sdk::{
 use opcua_client::{services::write::Write, Session};
 use opcua_core::sync::RwLock;
 use opcua_types::{
-    admission::shared::SharedDecoded, NodeId, StatusCode, WriteResponse, WriteValue,
+    admission::shared::SharedDecoded, constants::MAX_ARRAY_LENGTH, NodeId, StatusCode,
+    WriteResponse, WriteValue,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -82,6 +88,10 @@ pub struct OpcUaHandle {
 
     /// Effective max nodes per `Session::read()` call (0 means unknown).
     read_chunk_size: AtomicU64,
+    /// Monotonic capability revision incremented on session attach or adaptive chunk reduction.
+    capability_version: AtomicU64,
+    /// Monotonic namespace-map epoch incremented each time an initialized session attaches.
+    namespace_version: AtomicU64,
     /// Consecutive read timeout counter. Reconnect is requested only after
     /// exceeding [`Self::RECONNECT_TIMEOUT_THRESHOLD`] to avoid churn when
     /// the server is briefly slow.
@@ -120,6 +130,8 @@ impl OpcUaHandle {
             session: RwLock::new(None),
             reconnect: OnceLock::new(),
             read_chunk_size: AtomicU64::new(0),
+            capability_version: AtomicU64::new(0),
+            namespace_version: AtomicU64::new(0),
             consecutive_timeouts: AtomicU64::new(0),
             point_catalog,
             device_catalog,
@@ -132,7 +144,12 @@ impl OpcUaHandle {
 
     /// Attach a connected session for this attempt.
     pub(crate) fn attach_session(&self, session: SharedDecoded<Session>) {
-        let retired = { self.session.write().replace(session) };
+        let retired = {
+            let mut current = self.session.write();
+            self.namespace_version.fetch_add(1, Ordering::AcqRel);
+            self.capability_version.fetch_add(1, Ordering::AcqRel);
+            current.replace(session)
+        };
         drop(retired);
     }
 
@@ -196,8 +213,30 @@ impl OpcUaHandle {
 
     /// Best-effort update read chunk size from server capacity probe.
     pub(crate) fn set_read_chunk_size(&self, n: usize) {
-        self.read_chunk_size
-            .store(n.max(1) as u64, Ordering::Release);
+        let next = n.max(1) as u64;
+        let prev = self.read_chunk_size.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.capability_version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Lower the adaptive read chunk ceiling after `BadTooManyOperations` and advance
+    /// the published capability revision so subsequent ticks recompile smaller chunks.
+    pub(super) fn reduce_read_chunk_size(&self, reduced: usize) {
+        let target = reduced.max(1) as u64;
+        let updated =
+            self.read_chunk_size
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    let next = if current == 0 {
+                        target
+                    } else {
+                        current.min(target)
+                    };
+                    (next != current).then_some(next)
+                });
+        if updated.is_ok() {
+            self.capability_version.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Complete registration for this exact namespace snapshot before the SDK
@@ -562,12 +601,46 @@ impl SouthwardHandle for OpcUaHandle {
             .map(|d| CollectionGroupKey::from_u64(Self::KIND_OPCUA_CHANNEL, d.channel_id as u64))
     }
 
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        let guard = self.session.read();
+        guard.as_ref()?;
+        let chunk = match self.read_chunk_size.load(Ordering::Acquire) {
+            0 => MAX_ARRAY_LENGTH.max(1),
+            n => (n as usize).max(1),
+        };
+        let version =
+            CapabilityVersion::from_raw(self.capability_version.load(Ordering::Acquire).max(1))
+                .unwrap_or_else(CapabilityVersion::initial);
+        let namespace_version = self.namespace_version.load(Ordering::Acquire);
+        Some(SessionCapabilities {
+            version,
+            pdu_bytes: 0,
+            namespace_version,
+            max_items_per_request: chunk.min(u32::MAX as usize) as u32,
+            max_in_flight_requests: self
+                .inner
+                .config
+                .max_concurrent_reads
+                .min(u16::MAX as usize) as u16,
+        })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &SdkByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        self.compile_plan(items, plan_key, budget)
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
-        self.collect(items, context).await
+        self.execute_plan(plan, context).await
     }
 
     async fn execute_action(

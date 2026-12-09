@@ -158,7 +158,7 @@ impl NativeFactoryFixture {
                 .manager
                 .get_device_snapshot(10)
                 .ok_or("native factory snapshot")?;
-            let sample = &snapshot.telemetry[&7].sample;
+            let sample = snapshot.telemetry_entries()[&7].sample.clone();
             assert_eq!(sample.value, Some(NGValue::Boolean(true)));
             assert_eq!(sample.freshness, Freshness::Current);
             assert!(sample.source_time.is_none());
@@ -174,7 +174,7 @@ impl NativeFactoryFixture {
                         .manager
                         .get_device_snapshot(10)
                         .is_some_and(|snapshot| {
-                            snapshot.telemetry[&7].sample.freshness == Freshness::Stale
+                            snapshot.telemetry_entries()[&7].sample.freshness == Freshness::Stale
                         })
                     {
                         break;
@@ -311,16 +311,26 @@ pub(crate) fn compiled_wire_into_real_receiver(wire: Wire) -> TestResult<Source>
         .manager
         .get_device_snapshot(10)
         .ok_or("compiled receiver snapshot")?;
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Current);
-    assert!(snapshot.telemetry[&7].sample.source_quality.raw.is_some());
-    assert!(snapshot.telemetry[&7].sample.source_time.is_some());
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Current
+    );
+    assert!(snapshot.telemetry_entries()[&7]
+        .sample
+        .source_quality
+        .raw
+        .is_some());
+    assert!(snapshot.telemetry_entries()[&7]
+        .sample
+        .source_time
+        .is_some());
     source.retire(Utc::now())?;
     assert_eq!(
         fixture
             .manager
             .get_device_snapshot(10)
             .ok_or("retired compiled receiver snapshot")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Recovering
@@ -376,7 +386,7 @@ fn real_receiver_owns_local_catalog_until_its_retired_source_is_destroyed() -> T
             .manager
             .get_device_snapshot(10)
             .ok_or("snapshot")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Current
@@ -387,7 +397,7 @@ fn real_receiver_owns_local_catalog_until_its_retired_source_is_destroyed() -> T
             .manager
             .get_device_snapshot(10)
             .ok_or("snapshot")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Recovering
@@ -727,8 +737,14 @@ fn real_source_group_expires_an_independent_source_during_continuous_healthy_inp
     assert_eq!(states[1].source_epoch, 1);
     assert!(states[1].counters.delivered > 1);
     let snapshot = fixture.manager.get_device_snapshot(10).ok_or("snapshot")?;
-    assert_eq!(snapshot.telemetry[&7].sample.freshness, Freshness::Stale);
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Current);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.freshness,
+        Freshness::Stale
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Current
+    );
     assert!(registry.reserved_bytes()? > 0);
     drop(sources);
     assert_eq!(registry.reserved_bytes()?, 0);
@@ -790,7 +806,7 @@ fn real_source_group_preserves_healthy_peers_after_one_host_projection_is_reject
             .manager
             .get_device_snapshot(10)
             .ok_or("snapshot")?
-            .telemetry[&8]
+            .telemetry_entries()[&8]
             .sample
             .freshness,
         Freshness::Current
@@ -1012,7 +1028,7 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
     ));
     let current = fixture.manager.get_device_snapshot(10).ok_or("snapshot")?;
     for point in [7, 8] {
-        let sample = &current.telemetry[&point].sample;
+        let sample = current.telemetry_entries()[&point].sample.clone();
         assert_eq!(sample.freshness, Freshness::Current);
         assert_eq!(
             sample
@@ -1051,8 +1067,8 @@ fn real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal(
         .get_device_snapshot(10)
         .ok_or("stale snapshot")?;
     for point in [7, 8] {
-        let old = &current.telemetry[&point].sample;
-        let new = &stale.telemetry[&point].sample;
+        let old = current.telemetry_entries()[&point].sample.clone();
+        let new = stale.telemetry_entries()[&point].sample.clone();
         assert_eq!(new.freshness, Freshness::Stale);
         assert_eq!(new.value, old.value);
         assert_eq!(new.source_quality, old.source_quality);
@@ -1137,8 +1153,8 @@ fn real_receiver_capture_retirement_preserves_evidence_and_retries_refused_withd
             .get_device_snapshot(10)
             .ok_or("withdrawn capture baseline")?;
         for point in [7, 8] {
-            let before = &original.telemetry[&point].sample;
-            let after = &withdrawn.telemetry[&point].sample;
+            let before = original.telemetry_entries()[&point].sample.clone();
+            let after = withdrawn.telemetry_entries()[&point].sample.clone();
             assert_eq!(after.freshness, Freshness::Recovering);
             assert_eq!(after.value, before.value);
             assert_eq!(after.source_quality, before.source_quality);
@@ -1197,8 +1213,8 @@ fn real_generation_retirement_withdraws_all_points_without_replaying_a_rejected_
         .get_device_snapshot(10)
         .ok_or("withdrawn state")?;
     for point in [7, 8] {
-        let before = &original.telemetry[&point].sample;
-        let after = &withdrawn.telemetry[&point].sample;
+        let before = original.telemetry_entries()[&point].sample.clone();
+        let after = withdrawn.telemetry_entries()[&point].sample.clone();
         assert_eq!(after.freshness, Freshness::Stale);
         assert_eq!(after.value, before.value);
         assert_eq!(after.source_quality, before.source_quality);
@@ -1253,7 +1269,10 @@ fn real_generation_retirement_preserves_a_newer_connection_and_rejects_a_foreign
         .manager
         .get_device_snapshot(10)
         .ok_or("preserved baseline")?;
-    assert_eq!(after.telemetry[&7].sample, before.telemetry[&7].sample);
+    assert_eq!(
+        after.telemetry_entries()[&7].sample,
+        before.telemetry_entries()[&7].sample
+    );
     for generation in [
         IngressGeneration {
             config_epoch: current.config_epoch + 1,
@@ -1298,7 +1317,7 @@ fn real_receiver_cannot_publish_partial_current_when_one_projected_point_is_abse
     assert_eq!(receiver.status(), Status::Recovering);
     let snapshot = fixture.manager.get_device_snapshot(10);
     assert!(snapshot.as_ref().is_none_or(|snapshot| snapshot
-        .telemetry
+        .telemetry_entries()
         .values()
         .all(|entry| entry.sample.freshness != Freshness::Current)));
     assert_eq!(
@@ -1347,7 +1366,7 @@ fn real_receiver_rejects_an_old_capture_generation_without_rebinding_its_source(
         .get_device_snapshot(10)
         .ok_or("old snapshot")?;
     assert!(snapshot
-        .telemetry
+        .telemetry_entries()
         .values()
         .all(|entry| entry.sample.freshness != Freshness::Current));
     Ok(())
@@ -1460,8 +1479,8 @@ fn real_receiver_reuses_unchanged_samples_under_an_exact_live_output_reservation
         .get_device_snapshot(10)
         .ok_or("renewed baseline")?;
     for point in [7, 8] {
-        let old = &before.telemetry[&point].sample;
-        let new = &after.telemetry[&point].sample;
+        let old = before.telemetry_entries()[&point].sample.clone();
+        let new = after.telemetry_entries()[&point].sample.clone();
         assert_eq!(new.value, old.value);
         assert_eq!(new.source_quality, old.source_quality);
         assert_eq!(new.source_time, old.source_time);
@@ -1566,7 +1585,7 @@ fn real_receiver_finishes_late_host_receipts_with_stale_values_and_original_memb
         .get_device_snapshot(10)
         .ok_or("late snapshot")?;
     for point in [7, 8] {
-        let sample = &snapshot.telemetry[&point].sample;
+        let sample = snapshot.telemetry_entries()[&point].sample.clone();
         assert_eq!(sample.freshness, Freshness::Stale);
         assert!(sample.value.is_some());
         assert!(sample.source_quality.raw.is_some());
@@ -1728,15 +1747,15 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
         .get_device_snapshot(11)
         .ok_or("second snapshot")?;
     assert_eq!(
-        first.telemetry[&7].sample.value,
+        first.telemetry_entries()[&7].sample.value,
         Some(NGValue::Boolean(false))
     );
     assert_eq!(
-        second.telemetry[&9].sample.value,
+        second.telemetry_entries()[&9].sample.value,
         Some(NGValue::Int32(-1234))
     );
     assert_eq!(
-        first.telemetry[&7]
+        first.telemetry_entries()[&7]
             .sample
             .source_time
             .ok_or("nested time")?
@@ -1744,22 +1763,22 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
         3
     );
     assert_eq!(
-        second.telemetry[&9]
+        second.telemetry_entries()[&9]
             .sample
             .source_time
             .ok_or("companion time")?
             .timestamp(),
         2
     );
-    let clock = first.telemetry[&7]
+    let clock = first.telemetry_entries()[&7]
         .sample
         .time_quality
-        .as_ref()
+        .clone()
         .ok_or("clock quality")?;
     assert!(clock.clock_failure == Some(true) && clock.clock_not_synchronized == Some(true));
     assert_eq!(
-        first.telemetry[&7].sample.origin,
-        second.telemetry[&9].sample.origin
+        first.telemetry_entries()[&7].sample.origin,
+        second.telemetry_entries()[&9].sample.origin
     );
     source.advance(source.next_deadline()?.ok_or("deadline")?, Utc::now())?;
     for (device, point) in [(10, 7), (11, 9)] {
@@ -1768,7 +1787,7 @@ fn real_receiver_projects_nested_arrays_and_distinct_companion_members_across_de
                 .manager
                 .get_device_snapshot(device)
                 .ok_or("stale snapshot")?
-                .telemetry[&point]
+                .telemetry_entries()[&point]
                 .sample
                 .freshness,
             Freshness::Stale
@@ -1830,7 +1849,7 @@ fn stale(fixture: &Fixture, generation: IngressGeneration) -> TestResult {
     let samples = [7, 8]
         .iter()
         .map(|point| {
-            snapshot.telemetry[point]
+            snapshot.telemetry_entries()[point]
                 .sample
                 .with_freshness(Freshness::Stale, Utc::now())
         })
@@ -1879,7 +1898,7 @@ fn real_core_receipt_seals_all_projected_points_with_the_exact_source_generation
         .get_device_snapshot(10)
         .ok_or("no baseline snapshot")?;
     for point in [7, 8] {
-        let sample = &snapshot.telemetry[&point].sample;
+        let sample = snapshot.telemetry_entries()[&point].sample.clone();
         assert_eq!(sample.value, Some(NGValue::Boolean(true)));
         assert_eq!(sample.freshness, Freshness::Current);
         assert_eq!(sample.origin.source_epoch, Some(commit.source_epoch));
@@ -1939,15 +1958,18 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
         .ok_or("no stale snapshot")?;
     for point in [7, 8] {
         assert_eq!(
-            snapshot.telemetry[&point].sample.freshness,
+            snapshot.telemetry_entries()[&point].sample.freshness,
             Freshness::Stale
         );
         assert_eq!(
-            snapshot.telemetry[&point].sample.value,
+            snapshot.telemetry_entries()[&point].sample.value,
             Some(NGValue::Boolean(true))
         );
         assert_eq!(
-            snapshot.telemetry[&point].sample.origin.source_epoch,
+            snapshot.telemetry_entries()[&point]
+                .sample
+                .origin
+                .source_epoch,
             Some(1)
         );
     }
@@ -1969,7 +1991,7 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
             .manager
             .get_device_snapshot(10)
             .ok_or("no snapshot")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .freshness,
         Freshness::Stale
@@ -2004,7 +2026,7 @@ fn actual_early_host_receipt_processed_after_tal_requires_stale_with_values_pres
             .manager
             .get_device_snapshot(10)
             .ok_or("no recovered snapshot")?
-            .telemetry[&7]
+            .telemetry_entries()[&7]
             .sample
             .origin
             .source_epoch,
@@ -2098,8 +2120,14 @@ fn a_lost_waiter_retains_the_candidate_until_the_real_original_host_receipt_is_r
         .manager
         .get_device_snapshot(10)
         .ok_or("missing actual baseline")?;
-    assert_eq!(snapshot.telemetry[&7].sample.origin.source_epoch, Some(1));
-    assert_eq!(snapshot.telemetry[&8].sample.freshness, Freshness::Current);
+    assert_eq!(
+        snapshot.telemetry_entries()[&7].sample.origin.source_epoch,
+        Some(1)
+    );
+    assert_eq!(
+        snapshot.telemetry_entries()[&8].sample.freshness,
+        Freshness::Current
+    );
     drop(source);
     assert_eq!(pool.used_bytes(), 0);
     Ok(())

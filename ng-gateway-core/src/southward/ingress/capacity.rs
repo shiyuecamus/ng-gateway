@@ -11,9 +11,9 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::SouthwardRetainedStateLimits,
 };
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::ingress::IngressError;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc,
@@ -153,22 +153,24 @@ fn record_refusal(counter: &AtomicU64) {
     });
 }
 
-/// The original channel charge also owns its bounded historical measurements.
+/// Logical retained-state accounting domain for one channel across configuration revisions.
+///
+/// Physical CoW page and payload memory is charged directly to the process-wide
+/// `retained_memory` `ByteBudget` by `ChannelStateStore`; this structure enforces
+/// logical per-channel and gateway-wide `max_channel_bytes` / `max_state_bytes` quotas.
 #[derive(Debug)]
-pub(super) struct ChannelRetainedBudget {
-    /// Aggregate only once per batch. Each surviving point retains the channel that owns its charge.
-    backing: Mutex<ByteLease>,
+pub(crate) struct ChannelRetainedBudget {
     id: Uuid,
-    pub(super) used: AtomicUsize,
+    pub(crate) used: AtomicUsize,
     peak: AtomicUsize,
     refused_channel: AtomicU64,
     refused_gateway: AtomicU64,
 }
 
 impl ChannelRetainedBudget {
-    pub(super) fn new(memory: &ByteBudget) -> Self {
+    /// Construct a fresh logical retained-state accounting domain for a channel.
+    pub(crate) fn new_logical() -> Self {
         Self {
-            backing: Mutex::new(ByteLease::new(memory.clone())),
             id: Uuid::new_v4(),
             used: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -177,26 +179,29 @@ impl ChannelRetainedBudget {
         }
     }
 
-    pub(super) fn release(&self, bytes: usize) {
+    /// Release logical retained bytes when slots shrink or a channel store retires.
+    pub(crate) fn release_logical(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
-        let mut backing = self.backing.lock();
-        if let Some(left) = backing.bytes().checked_sub(bytes) {
-            backing.shrink_to(left);
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
-        } else {
-            // Retain the original charge if a corrupt accounting record attempts a second release.
+        let result = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_sub(bytes)
+            });
+        if result.is_err() {
             tracing::error!(channel_owner = %self.id, bytes, "invalid retained-state retirement");
         }
     }
 
-    pub(super) fn record_channel_refusal(&self) {
+    /// Record a channel-scope quota refusal.
+    pub(crate) fn record_channel_refusal(&self) {
         record_refusal(&self.refused_channel);
     }
 }
 
-pub(super) struct BatchReservation {
+/// Transactional logical-quota reservation rolled back automatically if dropped uncommitted.
+pub(crate) struct BatchReservation {
     global: Arc<AtomicUsize>,
     channel: Arc<ChannelRetainedBudget>,
     global_increase: usize,
@@ -206,72 +211,55 @@ pub(super) struct BatchReservation {
 }
 
 impl BatchReservation {
-    pub(super) fn new(
+    /// Reserve net logical replacement deltas against gateway and channel quota ceilings.
+    pub(crate) fn new_logical(
         owner: &RetainedStateQuotaOwner,
         global: Arc<AtomicUsize>,
         channel: Arc<ChannelRetainedBudget>,
-        old_global: usize,
-        old_channel: usize,
-        new: usize,
+        old_bytes: usize,
+        new_bytes: usize,
     ) -> Result<Self, IngressError> {
-        let global_increase = new.saturating_sub(old_global);
-        let channel_increase = new.saturating_sub(old_channel);
+        let increase = new_bytes.saturating_sub(old_bytes);
+        let decrease = old_bytes.saturating_sub(new_bytes);
         let policy = owner.policy.read();
-        let used = reserve_bytes(
-            &global,
-            global_increase,
-            policy.limits.max_state_bytes,
-            "gateway",
-        )
-        .inspect_err(|_| {
-            record_refusal(&owner.refused_gateway);
-            record_refusal(&channel.refused_gateway);
-        })?;
+        let used = reserve_bytes(&global, increase, policy.limits.max_state_bytes, "gateway")
+            .inspect_err(|_| {
+                record_refusal(&owner.refused_gateway);
+                record_refusal(&channel.refused_gateway);
+            })?;
         owner.peak.fetch_max(used, Ordering::Relaxed);
         let channel_used = reserve_bytes(
             &channel.used,
-            channel_increase,
+            increase,
             policy.limits.max_channel_bytes,
             "channel",
         )
         .inspect_err(|_| {
-            global.fetch_sub(global_increase, Ordering::AcqRel);
+            global.fetch_sub(increase, Ordering::AcqRel);
             record_refusal(&owner.refused_channel);
             channel.record_channel_refusal();
         })?;
-        if channel_increase != 0 {
-            let mut backing = channel.backing.lock();
-            if !backing.grow(channel_increase) {
-                channel.used.fetch_sub(channel_increase, Ordering::AcqRel);
-                global.fetch_sub(global_increase, Ordering::AcqRel);
-                record_refusal(&owner.refused_gateway);
-                record_refusal(&channel.refused_gateway);
-                return Err(IngressError::BudgetExceeded {
-                    scope: "process",
-                    limit: backing.budget().limit(),
-                });
-            }
-        }
-        if channel_increase != 0 {
+        if increase != 0 {
             channel.peak.fetch_max(channel_used, Ordering::Relaxed);
         }
         Ok(Self {
             global,
             channel,
-            global_increase,
-            global_decrease: old_global.saturating_sub(new),
-            channel_increase,
-            channel_decrease: old_channel.saturating_sub(new),
+            global_increase: increase,
+            global_decrease: decrease,
+            channel_increase: increase,
+            channel_decrease: decrease,
         })
     }
 
-    pub(super) fn commit(mut self) {
+    /// Finalize the reservation, releasing any net logical byte reduction.
+    pub(crate) fn commit(mut self) {
         if self.global_decrease != 0 {
             self.global
                 .fetch_sub(self.global_decrease, Ordering::AcqRel);
         }
         if self.channel_decrease != 0 {
-            self.channel.release(self.channel_decrease);
+            self.channel.release_logical(self.channel_decrease);
         }
         self.global_increase = 0;
         self.channel_increase = 0;
@@ -285,7 +273,7 @@ impl Drop for BatchReservation {
                 .fetch_sub(self.global_increase, Ordering::AcqRel);
         }
         if self.channel_increase != 0 {
-            self.channel.release(self.channel_increase);
+            self.channel.release_logical(self.channel_increase);
         }
     }
 }

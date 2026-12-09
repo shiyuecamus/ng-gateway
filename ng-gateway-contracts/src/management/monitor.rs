@@ -57,6 +57,18 @@ pub struct MonitorAttributes<Points> {
     pub server: Points,
 }
 
+/// Removed attribute point keys grouped by attribute scope inside one delta frame.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct MonitorRemovedAttributes<'a> {
+    /// Removed client attribute point keys.
+    pub client: &'a [&'a str],
+    /// Removed shared attribute point keys.
+    pub shared: &'a [&'a str],
+    /// Removed server attribute point keys.
+    pub server: &'a [&'a str],
+}
+
 /// Typed monitor messages while their original point backing remains live.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
@@ -69,10 +81,16 @@ pub enum MonitorResponse<'a, Points> {
         /// Device identities authorized for this connection.
         device_ids: &'a [i32],
     },
-    /// Publish one complete device state.
+    /// Publish one complete device state at `(activation_generation, version)`.
     Snapshot {
         /// Selection identity owning this snapshot.
         request_id: &'a str,
+        /// Monotonic channel activation generation owning this topology.
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        activation_generation: DecimalU64,
+        /// Monotonic device state version represented by this snapshot.
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        version: DecimalU64,
         /// Current device metadata.
         meta: MonitorDeviceView<'a>,
         /// Current telemetry keyed by its stable point key.
@@ -80,6 +98,34 @@ pub enum MonitorResponse<'a, Points> {
         /// Current attribute maps for all three scopes.
         attributes: MonitorAttributes<Points>,
         /// Last gateway update, absent for an empty baseline.
+        #[cfg_attr(test, schemars(with = "Option<String>"))]
+        last_update: Option<DateTime<Utc>>,
+    },
+    /// Publish an exact multi-version delta from `base_version` to `version` within the same
+    /// `activation_generation`.
+    Delta {
+        /// Selection identity owning this delta.
+        request_id: &'a str,
+        /// Monotonic channel activation generation matching the client's accepted baseline.
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        activation_generation: DecimalU64,
+        /// Last client-acknowledged version from which this delta applies cleanly.
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        base_version: DecimalU64,
+        /// Resulting device state version after applying this delta atomically.
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        version: DecimalU64,
+        /// Current device metadata.
+        meta: MonitorDeviceView<'a>,
+        /// Telemetry points created or updated strictly after `base_version`.
+        telemetry_upserts: Points,
+        /// Attribute points created or updated strictly after `base_version`.
+        attributes_upserts: MonitorAttributes<Points>,
+        /// Telemetry keys removed within the same activation generation.
+        removed_telemetry: &'a [&'a str],
+        /// Attribute keys removed within the same activation generation.
+        removed_attributes: MonitorRemovedAttributes<'a>,
+        /// Last gateway update timestamp for this delta.
         #[cfg_attr(test, schemars(with = "Option<String>"))]
         last_update: Option<DateTime<Utc>>,
     },
@@ -205,7 +251,8 @@ struct SampleOriginView<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        MonitorAttributes, MonitorDeviceView, MonitorRequest, MonitorResponse, MonitorSample,
+        DecimalU64, MonitorAttributes, MonitorDeviceView, MonitorRemovedAttributes, MonitorRequest,
+        MonitorResponse, MonitorSample,
     };
     use crate::management::schema;
     use chrono::DateTime;
@@ -480,6 +527,8 @@ mod tests {
         );
         let snapshot = MonitorResponse::Snapshot {
             request_id: "selection",
+            activation_generation: DecimalU64(1),
+            version: DecimalU64(10),
             meta: MonitorDeviceView {
                 id: 7,
                 channel_id: 3,
@@ -498,7 +547,37 @@ mod tests {
         };
         let view = serde_json::to_value(&snapshot)?;
         assert_eq!(view["request_id"], "selection");
+        assert_eq!(view["activation_generation"], "1");
+        assert_eq!(view["version"], "10");
         assert_eq!(view["meta"]["channel_id"], 3);
+        let delta = MonitorResponse::Delta {
+            request_id: "selection",
+            activation_generation: DecimalU64(1),
+            base_version: DecimalU64(10),
+            version: DecimalU64(12),
+            meta: MonitorDeviceView {
+                id: 7,
+                channel_id: 3,
+                device_name: "meter",
+            },
+            telemetry_upserts: BTreeMap::from([("clock", MonitorSample::try_from(&sample)?)]),
+            attributes_upserts: MonitorAttributes {
+                client: BTreeMap::new(),
+                shared: BTreeMap::new(),
+                server: BTreeMap::new(),
+            },
+            removed_telemetry: &[],
+            removed_attributes: MonitorRemovedAttributes {
+                client: &[],
+                shared: &[],
+                server: &[],
+            },
+            last_update: Some(now),
+        };
+        let delta_view = serde_json::to_value(&delta)?;
+        assert_eq!(delta_view["type"], "delta");
+        assert_eq!(delta_view["base_version"], "10");
+        assert_eq!(delta_view["version"], "12");
         let clock = &view["telemetry"]["clock"];
         assert_eq!(clock["origin"]["session_epoch"], "9007199254740993");
         assert_eq!(clock["source_quality"]["raw"]["bit_len"], 4);

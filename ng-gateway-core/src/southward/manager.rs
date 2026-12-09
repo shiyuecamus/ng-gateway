@@ -1,6 +1,9 @@
 use super::{
-    super::southward::index::RuntimeIndex, ingress::capacity::RetainedStateQuotaOwner,
-    material_quota::MaterialQuotaOwner, NGSouthwardManager, SnapshotGcRuntime, SouthwardRuntime,
+    super::southward::index::RuntimeIndex,
+    ingress::capacity::RetainedStateQuotaOwner,
+    material_quota::MaterialQuotaOwner,
+    state::{dirty::DirtyQueue, slots::SlotDirectory},
+    NGSouthwardManager, SouthwardRuntime,
 };
 use crate::southward::loader::SouthwardRegistry;
 use dashmap::DashMap;
@@ -8,7 +11,6 @@ use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMet
 use ng_gateway_domain::{
     core::metrics::{ChannelStatsSnapshot, SouthwardManagerMetricsSnapshot},
     error::{NGError, NGResult},
-    lifecycle::StartupContext,
     settings::Southward,
     SouthwardManager,
 };
@@ -31,37 +33,36 @@ impl NGSouthwardManager {
     pub fn new(
         southward_registry: SouthwardRegistry,
         metrics_hub: Arc<NGMetricsHub>,
-        snapshot_gc_cfg: Arc<Southward>,
+        southward_cfg: Arc<Southward>,
         revocations: Arc<dyn Authority>,
         originals: Arc<dyn Originals>,
         memory: ProcessMemory,
         host_runtime: Handle,
     ) -> NGResult<Self> {
         let index = Arc::new(RuntimeIndex::default());
-        let snapshot_gc = Arc::new(SnapshotGcRuntime::new(snapshot_gc_cfg));
         let allocation_budget = memory.runtime().clone();
         let runtime = Arc::new(SouthwardRuntime {
             originals,
-            material_quota: Arc::new(MaterialQuotaOwner::new(snapshot_gc.cfg.as_ref().into())?),
-
+            material_quota: Arc::new(MaterialQuotaOwner::new(southward_cfg.as_ref().into())?),
             revocations,
             ethernet_captures: EthernetCaptureRegistry::new(
-                snapshot_gc.cfg.ethernet_capture_max_interfaces(),
-                snapshot_gc.cfg.ethernet_capture_max_bytes(),
+                southward_cfg.ethernet_capture_max_interfaces(),
+                southward_cfg.ethernet_capture_max_bytes(),
             )
             .map_err(|error| NGError::ConfigurationError(error.to_string()))?,
             candidates: Arc::new(DashMap::new()),
             ingress_bytes: Arc::new(AtomicUsize::new(0)),
             retained_memory: memory.category(memory.usage().1)?,
             retained_state_quota: Arc::new(RetainedStateQuotaOwner::new(
-                snapshot_gc.cfg.as_ref().into(),
+                southward_cfg.as_ref().into(),
             )?),
             pending_ingress: PendingIngress::try_from(
-                memory.category(snapshot_gc.cfg.ingress_max_pending_bytes())?,
+                memory.category(southward_cfg.ingress_max_pending_bytes())?,
             )?,
+            southward_cfg,
             index,
-            device_snapshots: Arc::new(DashMap::new()),
-            snapshot_gc,
+            slot_directory: Arc::new(SlotDirectory::new()),
+            dirty_queue: Arc::new(DirtyQueue::new()),
         });
         Ok(Self {
             allocation_budget,
@@ -185,20 +186,6 @@ impl NGSouthwardManager {
             created_at,
             last_activity,
         })
-    }
-
-    /// Start snapshot maintenance under the original activation witnesses.
-    pub(crate) async fn start_snapshot_gc(&self, startup: &StartupContext) -> NGResult<()> {
-        self.runtime
-            .snapshot_gc
-            .start(
-                &self.host_runtime,
-                &self.allocation_budget,
-                Arc::clone(&self.runtime.device_snapshots),
-                Arc::clone(&self.runtime.index),
-                startup,
-            )
-            .await
     }
 }
 

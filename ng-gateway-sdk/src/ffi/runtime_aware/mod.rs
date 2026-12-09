@@ -37,11 +37,14 @@ use crate::{
     admission::{future::AdmittedFuture, task::TaskSet, ByteBudget},
     allocation::{Buffer, PreparedShared, Shared},
     capability::{Context as CapabilityContext, Definition, Reply},
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     delivery::{DeliveryRequest, DeliveryTicket},
     error::{DriverError, DriverResult, NorthwardError, NorthwardResult},
     ffi::runtime::LibraryBinding,
+    ingress::IngressGeneration,
     northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
     southward::{
         concurrency::CollectorConcurrencyProfile,
@@ -59,6 +62,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::NGValue,
 };
@@ -248,7 +252,7 @@ impl DriverFactory for RuntimeAwareDriverFactory {
 /// Calls that may run concurrently within the configured actor budget.
 enum DriverCall {
     Collect {
-        items: Arc<[CollectItem]>,
+        plan: Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
         reply: Sender<DriverResult<CollectionOutcome>>,
     },
@@ -451,17 +455,17 @@ impl Driver for RuntimeAwareDriver {
                             let Some(message) = message else { break; };
                             let inner = inner.clone();
                             match message {
-                                DriverCall::Collect {items,context,reply} => {
+                                DriverCall::Collect {plan,context,reply} => {
                                     let collect_sem = Arc::clone(&collect_sem);
-                                    let mut input = Some((items,context,reply));
+                                    let mut input = Some((plan,context,reply));
                                     let accepted = collections.try_spawn_on(&work_handle, || {
                                         let input = input.take();
                                         async move {
-                                            let Some((items,context,reply)) = input else { return; };
+                                            let Some((plan,context,reply)) = input else { return; };
                                             let result = context.run(async {
                                                 let permit = collect_sem.acquire_owned().await.map_err(|_| DriverError::Unreachable("Driver collection budget closed".into()))?;
                                                 if reply.is_closed() { return Err(DriverError::ServiceUnavailable); }
-                                                let result = inner.collect_data(items.as_ref(), context.clone()).await;
+                                                let result = inner.execute_compiled_plan(&plan, context.clone()).await;
                                                 drop(permit);
                                                 result
                                             }).await;
@@ -585,19 +589,38 @@ impl Driver for RuntimeAwareDriver {
         }
     }
 
-    async fn collect_data(
+    fn session_capabilities(
         &self,
+        expected_generation: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>> {
+        self.inner.session_capabilities(expected_generation)
+    }
+
+    fn compile_collection_plan(
+        &self,
+        expected_generation: IngressGeneration,
         items: &[CollectItem],
+        expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        self.inner
+            .compile_collection_plan(expected_generation, items, expected, plan_key, budget)
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         let (tx, rx) = oneshot::channel();
-        let items: Arc<[CollectItem]> = Arc::from(items);
+        let plan = Arc::clone(plan);
         let handle = self.rt_handle.clone();
         TokioContext::new(
             context.run(async {
                 self.tx
                     .send(DriverCall::Collect {
-                        items,
+                        plan,
                         context: context.clone(),
                         reply: tx,
                     })

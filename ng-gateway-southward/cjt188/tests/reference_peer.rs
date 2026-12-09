@@ -6,12 +6,14 @@ mod common;
 use common::{build_init_context, build_profile_topology, init_tracing};
 use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
     sample::QualityValidity,
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     error::{DriverError, DriverResult},
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
@@ -129,6 +131,30 @@ fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContex
         CancellationToken::new(),
     )
 }
+
+async fn collect_compiled(
+    driver: &impl Driver,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let generation = context.identity().generation;
+    let caps = driver
+        .session_capabilities(generation)?
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::from_raw(generation.session_epoch)
+            .unwrap_or_else(SessionGeneration::initial),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled =
+        driver.compile_collection_plan(generation, items, context.plan(), key, &budget)?;
+    driver.execute_compiled_plan(&compiled, context).await
+}
 #[tokio::test]
 #[ignore = "requires explicitly configured independent CJ/T188 reference peer"]
 async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_and_stop_joins_tcp(
@@ -192,7 +218,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
         })
         .await??;
         let items = [(Arc::clone(&device), Arc::clone(&points))];
-        let outcome = driver.collect_data(&items, context(&items, 1)?).await;
+        let outcome = collect_compiled(&driver, &items, context(&items, 1)?).await;
         if matches!(fault, "normal" | "markers") {
             let outcome = outcome?;
             let samples = outcome

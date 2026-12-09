@@ -120,29 +120,19 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
     );
     let connection_notice = ticket(&mut submitted, "device 7 lifecycle").await?;
     assert!(matches!(
-        connection_notice.request.data.as_ref(),
-        NorthwardData::DeviceConnected(_)
+        connection_notice.request.data.view(),
+        DeliveryView::DeviceConnected(_)
     ));
     assert!(actor.send_snapshot(&snapshot(1, 1))?);
-    let mut other = snapshot(1, 2);
-    other.data = Arc::new(NorthwardData::Telemetry(TelemetryData::new(
-        9,
-        "independent",
-        vec![PointSample::observed(
-            1,
-            Arc::from("p1"),
-            NGValue::Int64(2),
-            Utc::now(),
-        )],
-    )));
+    let other = snapshot_for(9, "independent", 1, 2);
     assert!(actor.send_snapshot(&other)?);
     let ordinary = ticket(&mut submitted, "unrelated device 9 snapshot").await?;
-    assert_eq!(ordinary.request.data.as_ref().device_id(), 9);
+    assert_eq!(ordinary.request.data.view().device_id(), 9);
     // Both original ordinary tickets are now awaiting confirmation.
     assert!(actor.send_data(reply("first", 7)).await?);
     let first = ticket(&mut submitted, "first reply").await?;
     assert!(
-        matches!(first.request.data.as_ref(),NorthwardData::RpcResponse(value) if value.request_id=="first")
+        matches!(first.request.data.view(), DeliveryView::RpcResponse(value) if value.request_id == "first")
     );
     assert!(actor.send_data(reply("second", 7)).await?);
     assert!(
@@ -156,7 +146,7 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
     let second = ticket(&mut submitted, "second reply after the first ACK").await?;
     assert!(
-        matches!(second.request.data.as_ref(),NorthwardData::RpcResponse(value) if value.request_id=="second")
+        matches!(second.request.data.view(), DeliveryView::RpcResponse(value) if value.request_id == "second")
     );
     second
         .completion
@@ -178,7 +168,7 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
     );
     assert!(actor.send_data(lifecycle(11)).await?);
     let independent_event = ticket(&mut submitted, "independent device 11 lifecycle").await?;
-    assert_eq!(independent_event.request.data.as_ref().device_id(), 11);
+    assert_eq!(independent_event.request.data.view().device_id(), 11);
     independent_event
         .completion
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
@@ -187,7 +177,7 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
     let released = ticket(&mut submitted, "device 7 snapshot after the lifecycle ACK").await?;
     assert!(
-        matches!(released.request.data.as_ref(),NorthwardData::Telemetry(value) if value.device_id==7)
+        matches!(released.request.data.view(), DeliveryView::Telemetry(value) if value.device_id == 7)
     );
     released
         .completion
@@ -304,7 +294,7 @@ fn reply_ledger_count_and_bytes_recover_independently_of_ordinary_saturation() -
     policy
         .validate()
         .map_err(|error| NGError::Error(error.to_string()))?;
-    let mut ledger = LatestDelivery::new(policy);
+    let mut ledger = LatestDelivery::new(policy, NonZeroU64::MIN, RouteGeneration::initial());
     assert!(ledger.reserve_event(&ordinary)?);
     assert!(ledger.reserve_event(&ordinary)?);
     assert!(!ledger.reserve_event(&ordinary)?);
@@ -327,10 +317,14 @@ fn reply_ledger_count_and_bytes_recover_independently_of_ordinary_saturation() -
     assert_eq!(scope.refusals.reply_slots.0, 1);
     assert_eq!(scope.reserved_reply_encoding_bytes.0, 2 * 16 * 1024);
 
-    let mut byte_limited = LatestDelivery::new(QueuePolicy {
-        reply_capacity: 2,
-        ..policy
-    });
+    let mut byte_limited = LatestDelivery::new(
+        QueuePolicy {
+            reply_capacity: 2,
+            ..policy
+        },
+        NonZeroU64::MIN,
+        RouteGeneration::initial(),
+    );
     assert!(byte_limited.reserve_event(&response)?);
     assert!(byte_limited.quota_progress(Instant::now()).has_pending_work);
     assert!(!byte_limited.reserve_event(&response)?);

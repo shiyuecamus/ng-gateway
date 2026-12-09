@@ -13,8 +13,8 @@ crate-type = ["cdylib"]
 [dependencies]
 async-trait = "=0.1.92"
 chrono = "=0.4.45"
-ng-gateway-models = "=0.3.0"
-ng-gateway-sdk = "=0.3.0"
+ng-gateway-models = "=0.4.0"
+ng-gateway-sdk = "=0.4.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 tokio = { version = "=1.53.3", features = ["macros", "net", "sync", "time"] }

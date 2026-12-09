@@ -15,8 +15,8 @@ use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
-        Freshness, PointSample, QualityValidity, RawQuality, SampleOrigin, SampleUpdateKind,
-        SourceQuality, TimeQuality,
+        Freshness, PointSample, QualityValidity, RawQuality, RetainedBacking, SampleOrigin,
+        SampleUpdateKind, SourceQuality, TimeQuality,
     },
     value::NGValue,
 };
@@ -167,6 +167,7 @@ impl NgPointSample {
                     .ok_or(NG_STATUS_INVALID_BUFFER)?,
                 origin: self.origin.copy(limit, reserve)?,
                 update_kind: update(self.update_kind)?,
+                retained_backing: RetainedBacking::default(),
             }
         };
         point

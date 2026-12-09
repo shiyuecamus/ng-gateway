@@ -18,6 +18,7 @@ use ng_gateway_common::metrics::{
     channel::{InstrumentedSender, QueueObserver},
     northward::NorthwardAppMetricHandles,
 };
+use ng_gateway_models::generation::SessionGeneration;
 use ng_gateway_sdk::{
     northward::{model::QueuePolicy, NorthwardData},
     supervision::{
@@ -40,19 +41,70 @@ use watch::{Receiver, Sender};
 #[path = "../../../tests/unit/northward/native_observer.rs"]
 mod tests;
 
+/// Authoritative transport session observation published alongside connection state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ObservedSession {
+    /// Active connected transport session generation, or `None` when disconnected or exhausted.
+    pub(crate) active: Option<SessionGeneration>,
+    /// Last session generation issued to this actor across all reconnects.
+    last_issued: Option<SessionGeneration>,
+    /// Last connected supervision identity `(attempt, phase_entered_at_unix_ms)`.
+    last_identity: Option<(u64, u64)>,
+    /// Fail-closed latch set if the session generation counter reaches `u64::MAX`.
+    exhausted: bool,
+}
+
+impl ObservedSession {
+    /// Advance the authoritative session generation whenever a new connected session begins.
+    fn observe(&mut self, state: &ConnectionState) {
+        if self.exhausted {
+            self.active = None;
+            return;
+        }
+        if state.phase.is_connected() {
+            let identity = (state.attempt, state.phase_entered_at_unix_ms);
+            if self.active.is_some() && self.last_identity == Some(identity) {
+                return;
+            }
+            let next = match self.last_issued {
+                None => Some(SessionGeneration::initial()),
+                Some(previous) => previous.checked_next(),
+            };
+            match next {
+                Some(generation) => {
+                    self.last_issued = Some(generation);
+                    self.active = Some(generation);
+                    self.last_identity = Some(identity);
+                }
+                None => {
+                    self.active = None;
+                    self.last_identity = None;
+                    self.exhausted = true;
+                }
+            }
+        } else {
+            self.active = None;
+            self.last_identity = None;
+        }
+    }
+}
+
 /// One app-scoped observation, available to synchronous readers and host waiters.
 pub(crate) struct ConnectionStateCell {
     pub(crate) latest: ArcSwap<ConnectionState>,
     updates: Sender<Arc<ConnectionState>>,
+    sessions: Sender<ObservedSession>,
 }
 
 impl Default for ConnectionStateCell {
     fn default() -> Self {
         let state = ConnectionState::arc_now(Phase::Disconnected, 0);
         let (updates, _) = watch::channel(Arc::clone(&state));
+        let (sessions, _) = watch::channel(ObservedSession::default());
         Self {
             latest: ArcSwap::new(state),
             updates,
+            sessions,
         }
     }
 }
@@ -62,12 +114,18 @@ impl ConnectionStateCell {
         let next = Arc::new(state.clone());
         self.updates.send_modify(|publication| {
             self.latest.store(Arc::clone(&next));
-            *publication = next;
+            *publication = Arc::clone(&next);
+            self.sessions.send_modify(|session| session.observe(&next));
         });
     }
 
     pub(crate) fn subscribe(&self) -> Receiver<Arc<ConnectionState>> {
         self.updates.subscribe()
+    }
+
+    /// Subscribe to monotonic sink session generation transitions without coalescing reconnects.
+    pub(crate) fn subscribe_session(&self) -> Receiver<ObservedSession> {
+        self.sessions.subscribe()
     }
 }
 

@@ -176,6 +176,8 @@ impl Session for MmsSession {
             .take()
             .ok_or_else(|| error("missing initialized transport"))?;
         let calling_window = link.calling_window()?;
+        let send_bound = link.send_bound;
+        let receive_bound = link.receive_bound;
         let cancel = ctx.cancel.child_token();
         let (tx, rx) = mpsc::channel(self.handle.channel.config.limits.max_pending_jobs);
         let (control_tx, control_rx) =
@@ -186,6 +188,8 @@ impl Session for MmsSession {
         let live = Arc::new(Live {
             generation: self.generation,
             calling_window,
+            send_bound,
+            receive_bound,
             tx,
             control_tx,
             query_tx,
@@ -1347,7 +1351,7 @@ struct EarlyResponse {
 struct PollWork {
     id: u64,
     job: Job,
-    roots: Vec<(usize, Vec<usize>)>,
+    roots: Arc<[(usize, Box<[usize]>)]>,
     cursor: usize,
     flight: Option<Flight>,
     result_bytes: OwnedSemaphorePermit,
@@ -1355,60 +1359,17 @@ struct PollWork {
 }
 
 struct PollPreparation {
-    roots: Vec<(usize, Vec<usize>)>,
+    roots: Arc<[(usize, Box<[usize]>)]>,
     result_bytes: OwnedSemaphorePermit,
 }
 
 impl PollPreparation {
-    /// Admit complete native working descriptors before their allocation.
-    fn new(job: &Job, catalog: &MmsCatalog, quota: &Arc<Semaphore>) -> DriverResult<Self> {
+    /// Admit retained output byte quota for an already compiled root projection.
+    fn new(job: &Job, quota: &Arc<Semaphore>) -> DriverResult<Self> {
         job.context.remaining()?;
-        let count = job.indices.len();
-        let descriptor_bytes = count
-            .checked_mul(
-                mem::size_of::<(usize, usize)>()
-                    + mem::size_of::<(usize, Vec<usize>)>()
-                    + mem::size_of::<usize>(),
-            )
-            .ok_or_else(|| error("poll descriptor layout overflow"))?;
-        let mut result_bytes = reserve_bytes(
-            quota,
-            descriptor_bytes
-                .checked_add(job.output.admitted_bytes())
-                .ok_or_else(|| error("poll aggregate layout overflow"))?,
-        )?;
-        let mut points = Vec::new();
-        points
-            .try_reserve_exact(count)
-            .map_err(|cause| error(format!("poll route allocation failed: {cause}")))?;
-        for index in job.indices.as_ref() {
-            points.push((catalog.point_roots[*index], *index));
-        }
-        points.sort_unstable();
-        let mut roots = Vec::new();
-        roots
-            .try_reserve_exact(count)
-            .map_err(|cause| error(format!("poll root allocation failed: {cause}")))?;
-        for group in points.chunk_by(|left, right| left.0 == right.0) {
-            job.context.remaining()?;
-            let mut indices = Vec::new();
-            indices
-                .try_reserve_exact(group.len())
-                .map_err(|cause| error(format!("poll index allocation failed: {cause}")))?;
-            indices.extend(group.iter().map(|(_, index)| *index));
-            roots.push((group[0].0, indices));
-        }
-        drop(points);
-        let temporary_bytes = count
-            .checked_mul(mem::size_of::<(usize, usize)>())
-            .ok_or_else(|| error("temporary poll route layout overflow"))?;
-        drop(
-            result_bytes
-                .split(temporary_bytes)
-                .ok_or_else(|| error("poll route quota split failed"))?,
-        );
+        let result_bytes = reserve_bytes(quota, job.output.admitted_bytes())?;
         Ok(Self {
-            roots,
+            roots: Arc::clone(&job.roots),
             result_bytes,
         })
     }
@@ -1557,12 +1518,12 @@ impl PollWork {
                                     cause.to_string(),
                                 ))
                             })?;
-                            for index in indices {
+                            for index in indices.iter() {
                                 project(*index, Some(data))?;
                             }
                         }
                         AccessResult::Failure(cause) => {
-                            for index in indices {
+                            for index in indices.iter() {
                                 tracing::warn!(
                                     point_id = catalog.points[*index].id,
                                     ?cause,
@@ -1578,7 +1539,7 @@ impl PollWork {
             Pdu::ConfirmedError { error: cause, .. } => {
                 tracing::warn!(?cause, "MMS Read service rejected");
                 for (_, indices) in chunk {
-                    for index in indices {
+                    for index in indices.iter() {
                         project(*index, None)?;
                     }
                 }
@@ -2584,7 +2545,7 @@ async fn run_owner(
                         break;
                     };
                     next_id = id;
-                    match PollPreparation::new(&job, &handle.catalog, &live.result_bytes) {
+                    match PollPreparation::new(&job, &live.result_bytes) {
                         Ok(prepared) => {
                             let work = PollWork::new(id, job, prepared);
                             watchers.push(watch_work(

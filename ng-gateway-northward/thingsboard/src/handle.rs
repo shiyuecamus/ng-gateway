@@ -14,13 +14,13 @@ use crate::payload::{
 };
 use bytes::Bytes;
 use mpsc::{error::TrySendError, Sender};
-use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    delivery_view::{DeliveryView, SampleSliceView},
     error::{NorthwardError, NorthwardResult},
-    northward::{supervised::NorthwardHandle, types::TargetType, NorthwardData},
+    northward::{supervised::NorthwardHandle, types::TargetType},
 };
 
 use std::{
@@ -235,7 +235,7 @@ impl ThingsBoardHandle {
     fn telemetry(
         &self,
         device: &str,
-        samples: &[PointSample],
+        samples: SampleSliceView<'_>,
         max_total_bytes: usize,
     ) -> NorthwardResult<VecDeque<MqttPublish>> {
         let mut messages = EncodedDelivery::new(max_total_bytes);
@@ -247,12 +247,12 @@ impl ThingsBoardHandle {
                 .max_payload_bytes
                 .min(max_total_bytes),
         )?;
-        for sample in samples {
+        for sample in samples.iter() {
             let Some(data_time) = sample.data_time() else {
                 continue;
             };
             if let Some(bytes) =
-                chunker.push(&sample.point_key, sample, data_time.time.timestamp_millis())?
+                chunker.push(sample.point_key, &sample, data_time.time.timestamp_millis())?
             {
                 messages.push(MqttPublish::new(
                     &self.allocation_budget,
@@ -276,7 +276,7 @@ impl ThingsBoardHandle {
     fn attributes(
         &self,
         device: &str,
-        samples: &[PointSample],
+        samples: SampleSliceView<'_>,
         max_total_bytes: usize,
     ) -> NorthwardResult<VecDeque<MqttPublish>> {
         let mut messages = EncodedDelivery::new(max_total_bytes);
@@ -288,8 +288,8 @@ impl ThingsBoardHandle {
                 .max_payload_bytes
                 .min(max_total_bytes),
         )?;
-        for sample in samples {
-            if let Some(bytes) = chunker.push(&sample.point_key, sample)? {
+        for sample in samples.iter() {
+            if let Some(bytes) = chunker.push(sample.point_key, &sample)? {
                 messages.push(MqttPublish::new(
                     &self.allocation_budget,
                     format_args!("{BASE_GATEWAY_API_TOPIC}{ATTRIBUTES}"),
@@ -313,7 +313,6 @@ impl ThingsBoardHandle {
 #[async_trait::async_trait]
 impl NorthwardHandle for ThingsBoardHandle {
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
-        request.validate_json_budget()?;
         if Instant::now() >= request.deadline {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
@@ -329,9 +328,10 @@ impl NorthwardHandle for ThingsBoardHandle {
             });
         }
         let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
-        let lane = match request.data.as_ref() {
-            NorthwardData::RpcResponse(_) => DeliveryLane::Reply,
-            NorthwardData::WritePointResponse(_) | NorthwardData::Alarm(_) => {
+        let view = request.data.view();
+        let lane = match view {
+            DeliveryView::RpcResponse(_) => DeliveryLane::Reply,
+            DeliveryView::WritePointResponse(_) | DeliveryView::Alarm(_) => {
                 completion.complete(Ok(DeliveryConfirmation::NotApplicable));
                 return Ok(ticket);
             }
@@ -339,23 +339,23 @@ impl NorthwardHandle for ThingsBoardHandle {
         };
         let slot = self.reserve_slot(lane)?;
         let retain = self.config.communication.retain_messages;
-        let messages = match request.data.as_ref() {
-            NorthwardData::Telemetry(data) => {
-                self.telemetry(&data.device_name, &data.values, request.max_payload_bytes)?
+        let messages = match view {
+            DeliveryView::Telemetry(data) => {
+                self.telemetry(data.device_name, data.values, request.max_payload_bytes)?
             }
-            NorthwardData::Attributes(data) => {
+            DeliveryView::Attributes(data) => {
                 if !data.shared_attributes.is_empty() || !data.server_attributes.is_empty() {
                     return Err(NorthwardError::ConfigurationError {
                         message: "ThingsBoard Gateway attributes support client scope only".into(),
                     });
                 }
                 self.attributes(
-                    &data.device_name,
-                    &data.client_attributes,
+                    data.device_name,
+                    data.client_attributes,
                     request.max_payload_bytes,
                 )?
             }
-            NorthwardData::DeviceConnected(data) => VecDeque::from([MqttPublish::new(
+            DeliveryView::DeviceConnected(data) => VecDeque::from([MqttPublish::new(
                 &self.allocation_budget,
                 format_args!("{BASE_GATEWAY_API_TOPIC}{CONNECT}"),
                 payload::encode(
@@ -365,13 +365,13 @@ impl NorthwardHandle for ThingsBoardHandle {
                         .max_payload_bytes
                         .min(request.max_payload_bytes),
                     &Connected {
-                        device: &data.device_name,
-                        device_type: &data.device_type,
+                        device: data.device_name,
+                        device_type: data.device_type,
                     },
                 )?,
                 retain,
             )?]),
-            NorthwardData::DeviceDisconnected(data) => VecDeque::from([MqttPublish::new(
+            DeliveryView::DeviceDisconnected(data) => VecDeque::from([MqttPublish::new(
                 &self.allocation_budget,
                 format_args!("{BASE_GATEWAY_API_TOPIC}{DISCONNECT}"),
                 payload::encode(
@@ -381,12 +381,12 @@ impl NorthwardHandle for ThingsBoardHandle {
                         .max_payload_bytes
                         .min(request.max_payload_bytes),
                     &Disconnected {
-                        device: &data.device_name,
+                        device: data.device_name,
                     },
                 )?,
                 retain,
             )?]),
-            NorthwardData::RpcResponse(response) => {
+            DeliveryView::RpcResponse(response) => {
                 let body = match response.target_type {
                     TargetType::SubDevice => {
                         let name = response.device_name.as_deref().ok_or_else(|| {
@@ -434,7 +434,7 @@ impl NorthwardHandle for ThingsBoardHandle {
                 };
                 VecDeque::from([message])
             }
-            NorthwardData::WritePointResponse(_) | NorthwardData::Alarm(_) => {
+            DeliveryView::WritePointResponse(_) | DeliveryView::Alarm(_) => {
                 completion.complete(Ok(DeliveryConfirmation::NotApplicable));
                 return Ok(ticket);
             }
@@ -487,7 +487,10 @@ mod tests {
     use crate::config::{CommunicationConfig, ConnectionConfig, PublishLimits};
     use ::chrono::Utc;
     use chrono::{DateTime, Duration};
-    use ng_gateway_models::{sample::Freshness, value::NGValue};
+    use ng_gateway_models::{
+        sample::{Freshness, PointSample},
+        value::NGValue,
+    };
     use ng_gateway_sdk::admission::ByteBudget;
     use serde_json::Value;
     use std::{error::Error as StdError, io::ErrorKind as StdErrorKind, slice};
@@ -517,7 +520,11 @@ mod tests {
         stale.point_id = 3;
         stale.point_key = Arc::from("stale");
         let initial = PointSample::uninitialized(4, Arc::from("initial"), received);
-        let messages = handle.telemetry("device", &[supplied, polled, stale, initial], 8192)?;
+        let messages = handle.telemetry(
+            "device",
+            SampleSliceView::Slice(&[supplied, polled, stale, initial]),
+            8192,
+        )?;
         let bytes = &messages.front().ok_or("missing telemetry")?.payload;
         let json: Value = serde_json::from_slice(bytes)?;
         let entries = json["device"]
@@ -545,11 +552,11 @@ mod tests {
             handle
                 .telemetry(
                     "device",
-                    &[PointSample::uninitialized(
+                    SampleSliceView::Slice(&[PointSample::uninitialized(
                         4,
                         Arc::from("initial"),
                         received
-                    )],
+                    )]),
                     8192,
                 )?
                 .len(),
@@ -585,14 +592,22 @@ mod tests {
         let (outbound, _receiver) =
             mpsc::channel(PublishLimits::try_from(&config.communication)?.host_queue);
         let handle = ThingsBoardHandle::new(config, original.clone(), outbound)?;
-        let accepted = handle.telemetry("meter", slice::from_ref(&sample), 8192)?;
+        let accepted = handle.telemetry(
+            "meter",
+            SampleSliceView::Slice(slice::from_ref(&sample)),
+            8192,
+        )?;
         let aggregate = accepted
             .iter()
             .map(|message| message.payload.len() + message.topic.len())
             .sum();
         let held = original.used_bytes();
         assert!(matches!(
-            handle.telemetry("meter", &[sample.clone(), sample], aggregate),
+            handle.telemetry(
+                "meter",
+                SampleSliceView::Slice(&[sample.clone(), sample]),
+                aggregate
+            ),
             Err(NorthwardError::SerializationError { .. })
         ));
         assert_eq!(

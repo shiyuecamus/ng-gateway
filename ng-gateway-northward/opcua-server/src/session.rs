@@ -337,7 +337,7 @@ async fn apply_batch(
             if &binding.meta != meta.as_ref() {
                 return Err(StatusCode::BadInvalidState);
             }
-            server.set_sample(binding.node_id.as_ref(), pv)
+            server.set_sample(binding.node_id.as_ref(), &pv)
         }) {
             Some(Ok(())) => continue,
             Some(Err(error))
@@ -363,7 +363,7 @@ async fn apply_batch(
                 if &binding.meta != meta.as_ref() {
                     return Err(StatusCode::BadInvalidState);
                 }
-                server.set_sample(binding.node_id.as_ref(), pv)
+                server.set_sample(binding.node_id.as_ref(), &pv)
             })
             .ok_or_else(|| DeliveryError::Transient("OPC UA point model was retired".into()))?
             .map_err(|error| DeliveryError::Transient(error.to_string()))?;

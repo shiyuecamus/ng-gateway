@@ -144,7 +144,15 @@ struct Request {
 }
 
 /// An encoded observation capability cannot carry a prepared control write.
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedRead(Prepared);
+
+impl PreparedRead {
+    /// Return the encoded wire frame length in bytes.
+    pub(crate) fn wire_len(&self) -> usize {
+        self.0.bytes().len()
+    }
+}
 
 /// Entirely encoded original write sequence; no application validation occurs after dispatch.
 pub struct PreparedWrites {

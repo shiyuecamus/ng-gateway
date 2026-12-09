@@ -28,8 +28,8 @@ from check import ROOT, digest, require
 from fixture_inputs import CASE_ROOT, materialize
 from release.public_release import PACKAGES
 
-VERSION = "0.3.0"
-ABI_HEADER = "abi/ng_gateway_plugin_v2.h"
+VERSION = "0.4.0"
+ABI_HEADER = "abi/ng_gateway_plugin_v3.h"
 
 FIXTURES = ROOT / CASE_ROOT / "AR005" / "sdk_installation"
 IMAGE_DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")

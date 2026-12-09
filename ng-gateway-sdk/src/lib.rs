@@ -6,6 +6,7 @@ pub mod collection;
 pub mod control;
 pub mod control_operation;
 pub mod delivery;
+pub mod delivery_view;
 pub mod engineering;
 pub mod error;
 #[doc(hidden)]

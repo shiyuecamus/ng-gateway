@@ -1,6 +1,7 @@
 pub mod actor;
 mod alarm_monitor;
 pub mod bus;
+pub(crate) mod canonical_batch;
 pub(crate) mod configuration;
 pub(crate) mod extension;
 mod latest_delivery;
@@ -12,3 +13,7 @@ pub mod router;
 mod runtime_api;
 mod subscription_sync;
 mod topology;
+
+#[cfg(test)]
+#[path = "../../tests/unit/northward/p06_performance_profile.rs"]
+mod performance_profile;

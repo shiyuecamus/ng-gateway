@@ -245,6 +245,24 @@ function checkMonitor() {
   assert.equal(validateOutput(frame({
     ...sample, value_type: 14, value: '170141183460469231731687303715884105728',
   })), false);
+  // Validate P06.15/17 Delta frame contract alongside Snapshot.
+  const delta = {
+    type: 'delta',
+    request_id: 'device',
+    activation_generation: '1',
+    base_version: '10',
+    version: '12',
+    meta: response.meta,
+    telemetry_upserts: { clock: sample },
+    attributes_upserts: { client: {}, shared: {}, server: {} },
+    removed_telemetry: [],
+    removed_attributes: { client: [], shared: [], server: [] },
+    last_update: response.last_update,
+  };
+  assert.ok(validateOutput(delta), JSON.stringify(validateOutput.errors));
+  assert.equal(validateOutput({ ...delta, version: 12 }), false);
+  assert.equal(validateOutput({ ...delta, base_version: '18446744073709551616' }), false);
+  assert.equal(validateOutput({ ...delta, unexpected: true }), false);
 }
 
 function checkMetrics() {
@@ -967,7 +985,7 @@ for (const [schema, title, file] of declarations) {
       : schema;
   const declaration = await compile(declarationSchema, title, {
     bannerComment: `// Generated from the Rust management ${contract} contract.`,
-    format: isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || (schema === output && isMetrics),
+    format: isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || (schema === output && (isMetrics || isMonitor)),
     unknownAny: true,
     strictIndexSignatures: true,
     unreachableDefinitions: false,

@@ -7,16 +7,17 @@ pub mod fanout_trace;
 
 use super::{
     bus::{NorthwardEventSubmission, NorthwardEventsBus},
+    canonical_batch::CanonicalSampleBatch,
     latest_delivery::{
         is_lifecycle, CompletionOutcome, DeliveryFailure, EventQueueRefusal, LatestDelivery,
         SnapshotRoster,
     },
     native::AppInstance,
-    observer::ConnectionStateCell,
+    observer::{ConnectionStateCell, ObservedSession},
 };
 use crate::{
     capability::InstalledDefinitions, native_operation::ComponentBackend,
-    southward::snapshot_cache::SnapshotDispatch,
+    southward::NGSouthwardManager,
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_common::metrics::{
@@ -35,7 +36,10 @@ use ng_gateway_domain::{
     },
     error::{NGError, NGResult},
 };
-use ng_gateway_models::lifecycle::DeliveryDrain;
+use ng_gateway_models::{
+    generation::{RouteGeneration, SessionGeneration},
+    lifecycle::DeliveryDrain,
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget as HostBudget, DataLease as HostDataLease},
     allocation::Shared as HostShared,
@@ -44,7 +48,9 @@ use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
     capability::{Context, Reply},
-    delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
+    delivery::{
+        DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryReceipt, DeliveryRequest,
+    },
     error::{NorthwardError, NorthwardResult},
     northward::{
         model::{
@@ -59,8 +65,10 @@ use ng_gateway_sdk::{
 use std::{
     alloc::Layout,
     collections::{HashMap, HashSet, VecDeque},
+    future,
+    num::NonZeroU64,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -76,7 +84,7 @@ use tokio::{
         Mutex as AsyncMutex, Notify,
     },
     task::{Id, JoinError, JoinHandle, JoinSet},
-    time::{interval, timeout, timeout_at, Instant as TimeInstant, MissedTickBehavior},
+    time::{sleep_until, timeout, timeout_at, Instant as TimeInstant},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument, Span};
@@ -119,8 +127,26 @@ impl Drop for EventReservation {
     }
 }
 
+static NEXT_APP_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a strictly monotonic, nonzero incarnation identifier for one `AppActor`.
+pub(crate) fn next_app_instance_id() -> NGResult<NonZeroU64> {
+    let raw = NEXT_APP_INSTANCE_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| {
+            NGError::InvalidStateError("northward app instance identifier space exhausted".into())
+        })?;
+    NonZeroU64::new(raw).ok_or_else(|| {
+        NGError::InvalidStateError("northward app instance identifier must be nonzero".into())
+    })
+}
+
 /// Per-app transport queues and metrics shared with the supervision observer.
 pub struct AppIo {
+    /// Strictly monotonic host incarnation identifier for this application instance.
+    pub(crate) app_instance_id: NonZeroU64,
     pub prom: Arc<NorthwardAppMetricHandles>,
     pub data_tx: InstrumentedSender<Arc<NorthwardData>>,
     pub data_rx: InstrumentedReceiver<Arc<NorthwardData>>,
@@ -139,10 +165,12 @@ impl AppIo {
         app_id: i32,
         plugin_id: i32,
         queue_policy: QueuePolicy,
+        route_generation: RouteGeneration,
     ) -> NGResult<Self> {
         queue_policy
             .validate()
             .map_err(|error| NGError::Error(error.to_string()))?;
+        let app_instance_id = next_app_instance_id()?;
         let prom = metrics_hub.register_northward_app_metrics(app_id, plugin_id)?;
         let (data_tx, data_rx) = bounded(
             metrics_hub,
@@ -165,6 +193,7 @@ impl AppIo {
             buffer_capacity,
         )?;
         Ok(Self {
+            app_instance_id,
             prom,
             data_tx,
             data_rx,
@@ -173,7 +202,11 @@ impl AppIo {
             buffer_observer,
             buffer_queue: Arc::new(BufferedEvents {
                 queue: Mutex::new(VecDeque::new()),
-                ledger: Arc::new(Mutex::new(LatestDelivery::new(queue_policy))),
+                ledger: Arc::new(Mutex::new(LatestDelivery::new(
+                    queue_policy,
+                    app_instance_id,
+                    route_generation,
+                ))),
                 notify: Arc::new(Notify::new()),
             }),
             conn_state: Arc::new(ConnectionStateCell::default()),
@@ -188,6 +221,8 @@ pub struct AppActor {
     reply_budget: ByteBudget,
     host_runtime: Handle,
     app_id: i32,
+    /// Authoritative nonzero host incarnation identity issued to this actor.
+    app_instance_id: NonZeroU64,
     app_name: String,
     plugin_id: i32,
     configuration_revision: u64,
@@ -195,7 +230,7 @@ pub struct AppActor {
     capabilities: InstalledDefinitions,
     span: Span,
     plugin: AppInstance,
-    conn_state: Arc<ConnectionStateCell>,
+    pub(crate) conn_state: Arc<ConnectionStateCell>,
     queue_policy: QueuePolicy,
     data_tx: InstrumentedSender<Arc<NorthwardData>>,
     data_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
@@ -213,6 +248,7 @@ pub struct AppActor {
     prom: Arc<NorthwardAppMetricHandles>,
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
+    southward_manager: Option<Arc<NGSouthwardManager>>,
     tasks: AsyncMutex<JoinSet<()>>,
     lifecycle: AsyncMutex<()>,
     created_at: DateTime<Utc>,
@@ -237,6 +273,9 @@ pub(super) struct AppActorParams {
     pub queue_policy: QueuePolicy,
     pub shutdown_token: CancellationToken,
     pub io: AppIo,
+    /// Optional southward handle used exclusively by this actor's worker to repair its
+    /// own deferred devices without coupling back into the global southward dirty queue.
+    pub southward_manager: Option<Arc<NGSouthwardManager>>,
 }
 
 impl AppActor {
@@ -260,6 +299,7 @@ impl AppActor {
             reply_budget: params.reply_budget,
             host_runtime: params.host_runtime,
             app_id: params.app_id,
+            app_instance_id: params.io.app_instance_id,
             app_name: params.app_name,
             plugin_id: params.plugin_id,
             configuration_revision: params.configuration_revision,
@@ -268,6 +308,7 @@ impl AppActor {
             span: tracing::info_span!(
                 "northward-app",
                 app_id = params.app_id,
+                app_instance_id = params.io.app_instance_id.get(),
                 plugin_id = params.plugin_id
             ),
             plugin: params.plugin,
@@ -287,6 +328,7 @@ impl AppActor {
             prom: params.io.prom,
             buffer_queue: params.io.buffer_queue,
             buffer_observer: params.io.buffer_observer,
+            southward_manager: params.southward_manager,
             tasks: AsyncMutex::new(JoinSet::new()),
             lifecycle: AsyncMutex::new(()),
             created_at: Utc::now(),
@@ -372,6 +414,42 @@ impl AppActor {
 
     pub fn app_id(&self) -> i32 {
         self.app_id
+    }
+
+    /// Return the unique nonzero host incarnation identifier of this app actor.
+    pub fn app_instance_id(&self) -> NonZeroU64 {
+        self.app_instance_id
+    }
+
+    /// Synchronize the authoritative route generation for this actor and fence stale attempts.
+    pub(crate) fn sync_route_generation(&self, generation: RouteGeneration) -> NGResult<()> {
+        let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
+        ledger.set_route_generation(generation, Instant::now());
+        drop(ledger);
+        self.buffer_queue.notify.notify_one();
+        Ok(())
+    }
+
+    /// Synchronously prune revoked devices and advance the authoritative route generation (P06.4).
+    pub(crate) fn revoke_scope(
+        &self,
+        generation: RouteGeneration,
+        keep_device: impl Fn(i32) -> bool,
+    ) -> NGResult<()> {
+        let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
+        ledger.revoke_scope(generation, keep_device, Instant::now());
+        drop(ledger);
+        self.buffer_queue.notify.notify_one();
+        Ok(())
+    }
+
+    /// Mark one device for independent local snapshot repair on this sink's own worker.
+    pub(crate) fn mark_repair_device(&self, device_id: i32) -> NGResult<()> {
+        let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
+        ledger.mark_repair_device(device_id);
+        drop(ledger);
+        self.buffer_queue.notify.notify_one();
+        Ok(())
     }
     pub fn app_name(&self) -> String {
         self.app_name.clone()
@@ -460,18 +538,91 @@ impl AppActor {
         Ok(())
     }
 
-    /// Atomic latest replacement; successful admission is not destination confirmation.
-    pub(crate) fn send_snapshot(&self, dispatch: &SnapshotDispatch) -> NGResult<bool> {
+    /// Atomic latest replacement from a shared canonical batch; never awaits or blocks fan-out.
+    pub(crate) fn send_snapshot(&self, batch: &CanonicalSampleBatch) -> NGResult<bool> {
         self.ensure_running()?;
         let accepted = {
             let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
             self.ensure_running()?;
-            ledger.admit(dispatch, Instant::now())?
+            ledger.admit(batch, Instant::now())?
         };
         if accepted {
             self.buffer_queue.notify.notify_one();
         }
         Ok(accepted)
+    }
+
+    /// Non-blocking synchronous event admission for the shared forwarder and lifecycle reconciler.
+    ///
+    /// Unlike `send_data().await`, this never blocks on `DropPolicy::Block` so one slow or
+    /// full destination cannot stall lifecycle or telemetry fan-out for healthy sinks (P06.3).
+    pub(crate) fn try_send_data_immediate(&self, data: Arc<NorthwardData>) -> NGResult<bool> {
+        self.ensure_running()?;
+        let connected = self.conn_state.latest.load().phase.is_connected();
+        if !connected && !self.queue_policy.buffer_enabled {
+            self.prom.record_uplink_dropped();
+            return Ok(false);
+        }
+        if !self
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .reserve_event(&data)?
+        {
+            self.prom.record_uplink_dropped();
+            return Ok(false);
+        }
+        let mut reservation = EventReservation {
+            buffer: Arc::clone(&self.buffer_queue),
+            data: Arc::clone(&data),
+            committed: false,
+            refusal: None,
+        };
+        let reply = data.is_reply();
+        let result = if !connected {
+            let mut queue = self.buffer_queue.queue.lock().map_err(|_| poisoned())?;
+            let capacity = if reply {
+                self.queue_policy.reply_capacity
+            } else {
+                self.queue_policy.buffer_capacity
+            } as usize;
+            if self.shutdown_token.is_cancelled() {
+                Err(NGError::InvalidStateError("app is stopping".into()))
+            } else if queue
+                .iter()
+                .filter(|(queued, _)| queued.is_reply() == reply)
+                .count()
+                >= capacity
+            {
+                self.buffer_observer.dropped(DropReason::BufferFull);
+                reservation.refusal = Some(EventQueueRefusal::DisconnectedBufferFull);
+                Ok(false)
+            } else {
+                queue.push_back((Arc::clone(&data), Instant::now()));
+                self.buffer_observer.inc();
+                Ok(true)
+            }
+        } else {
+            let sender = if reply { &self.reply_tx } else { &self.data_tx };
+            match sender.try_send(Arc::clone(&data)) {
+                Ok(()) => Ok(true),
+                Err(TrySendError::Full(_)) => {
+                    reservation.refusal = Some(EventQueueRefusal::MailboxFull);
+                    Ok(false)
+                }
+                Err(TrySendError::Closed(_)) => {
+                    Err(NGError::Error("app event channel closed".into()))
+                }
+            }
+        };
+        if matches!(result, Ok(true)) {
+            reservation.committed = true;
+            self.buffer_queue.notify.notify_one();
+        } else {
+            self.prom.record_uplink_dropped();
+        }
+        result
     }
 
     /// Remove the revoked application's pending snapshots, retaining issued work.
@@ -831,6 +982,7 @@ impl AppActor {
         self.prom.set_state(AppActorState::Starting as u8 as i64);
         let worker = Worker {
             app_id: self.app_id,
+            app_instance_id: self.app_instance_id,
             plugin: self.plugin.clone(),
             prom: Arc::clone(&self.prom),
             policy: self.queue_policy,
@@ -841,7 +993,8 @@ impl AppActor {
             reply_tx: self.reply_tx.clone(),
             buffer: Arc::clone(&self.buffer_queue),
             buffer_observer: self.buffer_observer.clone(),
-            connection: self.conn_state.subscribe(),
+            southward_manager: self.southward_manager.clone(),
+            sessions: self.conn_state.subscribe_session(),
             token: self.shutdown_token.clone(),
         };
         let mut tasks = self.tasks.lock().await;
@@ -1047,7 +1200,7 @@ impl AppActor {
 struct PendingEvent {
     id: Uuid,
     data: Arc<NorthwardData>,
-    in_flight: Option<Uuid>,
+    in_flight: Option<(Uuid, DeliveryFencing)>,
     retry_at: Instant,
     blocked: bool,
 }
@@ -1075,12 +1228,14 @@ enum AttemptKind {
 #[derive(Clone, Copy)]
 struct AttemptOwner {
     id: Uuid,
+    fencing: DeliveryFencing,
     kind: AttemptKind,
     started: Instant,
 }
 
 struct Worker {
     app_id: i32,
+    app_instance_id: NonZeroU64,
     plugin: AppInstance,
     prom: Arc<NorthwardAppMetricHandles>,
     policy: QueuePolicy,
@@ -1092,46 +1247,87 @@ struct Worker {
     reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     buffer: BufferQueue,
     buffer_observer: QueueObserver,
-    connection: WatchReceiver<Arc<ConnectionState>>,
+    southward_manager: Option<Arc<NGSouthwardManager>>,
+    sessions: WatchReceiver<ObservedSession>,
     token: CancellationToken,
 }
 
+/// Maximum deferred devices repaired per worker loop turn to bound CPU per wakeup.
+const REPAIR_CURSOR_BATCH_LIMIT: usize = 16;
+
 impl Worker {
+    fn repair_deferred_devices(&self) -> bool {
+        let Some(south) = &self.southward_manager else {
+            return false;
+        };
+        let device_ids = match self.buffer.ledger.lock() {
+            Ok(mut ledger) => {
+                if !ledger.has_repair_devices() {
+                    return false;
+                }
+                ledger.take_repair_devices(REPAIR_CURSOR_BATCH_LIMIT)
+            }
+            Err(_) => return false,
+        };
+        let mut deferred_again = false;
+        for device_id in device_ids {
+            let Some(batch) = south.snapshot_canonical_batch(device_id) else {
+                continue;
+            };
+            match self.buffer.ledger.lock() {
+                Ok(mut ledger) => match ledger.admit(&batch, Instant::now()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ledger.mark_repair_device(device_id);
+                        deferred_again = true;
+                        break;
+                    }
+                    Err(error) => {
+                        warn!(
+                            app_id = self.app_id,
+                            device_id,
+                            %error,
+                            "Local sink repair snapshot exceeded delivery limits"
+                        );
+                    }
+                },
+                Err(_) => break,
+            }
+        }
+        deferred_again
+    }
+
     async fn run(mut self) {
         let mut tickets = JoinSet::new();
         let mut owners: HashMap<Id, AttemptOwner> = HashMap::new();
         let mut events: VecDeque<PendingEvent> = VecDeque::new();
-        let mut session: Option<(u64, u64)> = None;
-        let mut tick = interval(Duration::from_millis(self.policy.delivery_retry_ms));
-        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut applied_session: Option<Option<SessionGeneration>> = None;
         while !self.token.is_cancelled() {
-            let state = Arc::clone(&self.connection.borrow_and_update());
-            let current_session = state
-                .phase
-                .is_connected()
-                .then_some((state.attempt, state.phase_entered_at_unix_ms));
-            if current_session != session {
+            let current_session = self.sessions.borrow_and_update().active;
+            if Some(current_session) != applied_session {
                 for event in &mut events {
                     // Lifecycle state must reach this session before its point replay. A late
                     // receipt for the old ID still owns its ticket but cannot release this barrier.
-                    if matches!(
-                        event.data.as_ref(),
-                        NorthwardData::DeviceConnected(_) | NorthwardData::DeviceDisconnected(_)
-                    ) {
+                    if is_lifecycle(&event.data) {
                         event.in_flight = None;
                     }
                     event.blocked = false;
                     event.retry_at = Instant::now();
                 }
                 match self.buffer.ledger.lock() {
-                    Ok(mut ledger) => ledger.reset_session(Instant::now()),
+                    Ok(mut ledger) => ledger.set_session(current_session, Instant::now()),
                     Err(_) => {
-                        error!(app_id = self.app_id, "Delivery ledger poisoned");
+                        error!(
+                            app_id = self.app_id,
+                            app_instance_id = self.app_instance_id.get(),
+                            "Delivery ledger poisoned"
+                        );
                         break;
                     }
                 }
-                session = current_session;
+                applied_session = Some(current_session);
             }
+            let mut repair_backpressured = false;
             if current_session.is_some() {
                 if let Err(error) = AppActor::flush_buffer(
                     &self.buffer,
@@ -1158,6 +1354,7 @@ impl Worker {
                         }
                     }
                 }
+                repair_backpressured = self.repair_deferred_devices();
                 self.schedule_events(&mut events, &mut tickets, &mut owners);
                 // Always reserve one completion slot for independent events.
                 let latest_limit = self.policy.delivery_max_in_flight.saturating_sub(1) as usize;
@@ -1201,11 +1398,43 @@ impl Worker {
                     ordinary_count += 1;
                 }
             }
+            let next_deadline = if current_session.is_some() {
+                let (ledger_due, more_repairs) = match self.buffer.ledger.lock() {
+                    Ok(ledger) => (ledger.next_retry_deadline(), ledger.has_repair_devices()),
+                    Err(_) => (None, false),
+                };
+                let event_due = events
+                    .iter()
+                    .filter(|event| event.in_flight.is_none() && !event.blocked)
+                    .map(|event| event.retry_at)
+                    .min();
+                let repair_due = if more_repairs {
+                    if repair_backpressured {
+                        Some(Instant::now() + Duration::from_millis(self.policy.delivery_retry_ms))
+                    } else {
+                        Some(Instant::now())
+                    }
+                } else {
+                    None
+                };
+                [ledger_due, event_due, repair_due]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            } else {
+                None
+            };
+            let timer = async {
+                match next_deadline {
+                    Some(deadline) => sleep_until(TimeInstant::from_std(deadline)).await,
+                    None => future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = self.token.cancelled() => break,
-                result = self.connection.changed() => if result.is_err() { break; },
+                result = self.sessions.changed() => if result.is_err() { break; },
                 _ = self.buffer.notify.notified() => {},
-                _ = tick.tick() => {},
+                _ = timer => {},
                 incoming = self.receiver.recv() => match incoming {
                     Some(data) => {
                         let result = self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.received_event(&data));
@@ -1228,7 +1457,7 @@ impl Worker {
                         // Retire receipts already available before selecting the next latest batch.
                         // A session change or shutdown advances through its original owner first.
                         while !self.token.is_cancelled()
-                            && matches!(self.connection.has_changed(), Ok(false))
+                            && matches!(self.sessions.has_changed(), Ok(false))
                         {
                             let Some(completed) = tickets.try_join_next_with_id() else { break };
                             self.joined(completed, &mut owners, &mut events, false);
@@ -1319,6 +1548,19 @@ impl Worker {
         tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
         owners: &mut HashMap<Id, AttemptOwner>,
     ) {
+        let Some(fencing) = (match self.buffer.ledger.lock() {
+            Ok(ledger) => ledger.current_fencing(),
+            Err(_) => {
+                error!(
+                    app_id = self.app_id,
+                    app_instance_id = self.app_instance_id.get(),
+                    "Delivery ledger poisoned"
+                );
+                return;
+            }
+        }) else {
+            return;
+        };
         let now = Instant::now();
         let mut replies = owners
             .values()
@@ -1358,8 +1600,9 @@ impl Worker {
                     data: Arc::clone(&event.data).into(),
                     deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
                     max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
+                    fencing,
                 };
-                event.in_flight = Some(request.delivery_id);
+                event.in_flight = Some((request.delivery_id, fencing));
                 let kind = if reply {
                     AttemptKind::Reply(event.id)
                 } else {
@@ -1385,20 +1628,48 @@ impl Worker {
         let completed_at = Instant::now();
         let outcome = match owner.kind {
             AttemptKind::Latest => match self.buffer.ledger.lock() {
-                Ok(mut ledger) => ledger.complete(owner.id, &result, completed_at),
+                Ok(mut ledger) => ledger.complete(owner.id, owner.fencing, &result, completed_at),
                 Err(_) => {
-                    error!(app_id = self.app_id, "Delivery ledger poisoned");
+                    error!(
+                        app_id = self.app_id,
+                        app_instance_id = self.app_instance_id.get(),
+                        "Delivery ledger poisoned"
+                    );
                     return;
                 }
             },
             AttemptKind::Event(event_id) | AttemptKind::Reply(event_id) => {
-                let Some(index) = events
-                    .iter()
-                    .position(|event| event.id == event_id && event.in_flight == Some(owner.id))
-                else {
+                let Some(index) = events.iter().position(|event| {
+                    event.id == event_id && event.in_flight == Some((owner.id, owner.fencing))
+                }) else {
                     return;
                 };
-                match &result {
+                let stale_lifecycle = events.get(index).is_some_and(|event| {
+                    is_lifecycle(&event.data)
+                        && match self.buffer.ledger.lock() {
+                            Ok(ledger) => ledger.current_fencing() != Some(owner.fencing),
+                            Err(_) => true,
+                        }
+                });
+                if stale_lifecycle {
+                    if let Some(event) = events.get_mut(index) {
+                        event.in_flight = None;
+                        event.retry_at = completed_at;
+                    }
+                    return;
+                }
+                let mismatch;
+                let checked = match &result {
+                    Ok(receipt) if receipt.delivery_id != owner.id => {
+                        mismatch = Err(DeliveryError::ConfigurationRejected(
+                            "event delivery receipt identity mismatch".into(),
+                        )
+                        .into());
+                        &mismatch
+                    }
+                    other => other,
+                };
+                match checked {
                     Ok(receipt) => {
                         if let Some(event) = events.remove(index) {
                             match self.buffer.ledger.lock() {
@@ -1436,6 +1707,15 @@ impl Worker {
         match outcome {
             CompletionOutcome::Confirmed => {
                 let elapsed = completed_at.saturating_duration_since(owner.started);
+                debug!(
+                    app_id = self.app_id,
+                    app_instance_id = owner.fencing.app_instance_id,
+                    sink_session_generation = owner.fencing.sink_session_generation.get(),
+                    route_generation = owner.fencing.route_generation.get(),
+                    repair_generation = owner.fencing.repair_generation.get(),
+                    delivery_id = %owner.id,
+                    "Northward delivery confirmed"
+                );
                 self.prom.record_uplink_success(
                     elapsed.as_nanos().min(u64::MAX as u128) as u64,
                     elapsed.as_secs_f64(),
@@ -1447,7 +1727,14 @@ impl Worker {
                         .saturating_duration_since(owner.started)
                         .as_secs_f64(),
                 );
-                warn!(app_id = self.app_id, delivery_id = %owner.id, ?outcome, ?result, "Delivery remains unconfirmed");
+                warn!(
+                    app_id = self.app_id,
+                    app_instance_id = owner.fencing.app_instance_id,
+                    delivery_id = %owner.id,
+                    ?outcome,
+                    ?result,
+                    "Delivery remains unconfirmed"
+                );
             }
             CompletionOutcome::NotApplicable | CompletionOutcome::Obsolete => {}
         }
@@ -1463,6 +1750,7 @@ fn spawn_attempt(
 ) {
     let owner = AttemptOwner {
         id: request.delivery_id,
+        fencing: request.fencing,
         kind,
         started: Instant::now(),
     };

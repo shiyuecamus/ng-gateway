@@ -58,6 +58,53 @@ pub struct WireEnvelopeRef<'a, T> {
     pub payload: WirePayload<T>,
 }
 
+/// Zero-allocation borrowed wire envelope whose metadata strings are borrowed slices.
+#[derive(Debug, Serialize)]
+pub struct BorrowedWireEnvelope<'a, T> {
+    /// Protocol contract identifier selected by the caller's codec.
+    pub boot_contract: &'a str,
+    /// Event discriminator used for routing.
+    pub event: EnvelopeEvent,
+    /// Borrowed metadata from the current application and device observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<EnvelopeMetaRef<'a>>,
+    /// Payload view whose data stays under the wire wrapper.
+    pub payload: WirePayload<T>,
+}
+
+/// Zero-allocation borrowed metadata envelope.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct EnvelopeMetaRef<'a> {
+    /// Timestamp (unix ms).
+    pub ts_ms: i64,
+    /// Borrowed application identity.
+    pub app: EnvelopeAppRef<'a>,
+    /// Borrowed device identity.
+    pub device: EnvelopeDeviceRef<'a>,
+}
+
+/// Zero-allocation borrowed application metadata.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct EnvelopeAppRef<'a> {
+    /// App id in gateway.
+    pub id: i32,
+    /// App name.
+    pub name: &'a str,
+    /// Plugin type string (e.g. "pulsar").
+    pub plugin_type: &'a str,
+}
+
+/// Zero-allocation borrowed device metadata.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct EnvelopeDeviceRef<'a> {
+    /// Device id in gateway.
+    pub id: i32,
+    /// Device name.
+    pub name: &'a str,
+    /// Optional device type.
+    pub r#type: Option<&'a str>,
+}
+
 /// Envelope event discriminator.
 #[derive(Debug, Clone, Serialize, Deserialize, Copy)]
 #[serde(deny_unknown_fields)]

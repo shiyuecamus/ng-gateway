@@ -3,10 +3,23 @@ use super::{
     write_report::WriteBatchResult,
     Connection, ConnectionConfig, ConnectionLifecycle, SessionRequest,
 };
-use crate::{control, error::Error, framing::Codec};
+use crate::{
+    control,
+    error::Error,
+    framing::Codec,
+    handle::S7Handle,
+    types::{CpuType, S7Channel, S7ChannelConfig, TsapConfig},
+};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use ng_gateway_sdk::control::ControlOutcome;
+use ng_gateway_sdk::{
+    control::ControlOutcome,
+    southward::{
+        model::ConnectionPolicy,
+        supervised::SouthwardHandle,
+        types::{CollectionType, ReportType, Status},
+    },
+};
 use ng_proto_s7::{
     address::Address, error::Error as S7Error, pdu::Pdu, transaction::Transactions, value::Value,
 };
@@ -755,5 +768,73 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
     owner_cancel.cancel();
     runner.await?;
     assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_capabilities_publish_negotiated_setup_and_clear_on_disconnect() -> TestResult {
+    let channel = Arc::new(S7Channel {
+        id: 1,
+        name: "s7-cap".into(),
+        driver_id: 1,
+        collection_type: CollectionType::Collection,
+        report_type: ReportType::Change,
+        period: Some(1000),
+        status: Status::Enabled,
+        connection_policy: ConnectionPolicy::default(),
+        config: S7ChannelConfig {
+            cpu: CpuType::S71200,
+            host: "127.0.0.1".into(),
+            port: 102,
+            tsap: TsapConfig::RackSlot { rack: 0, slot: 1 },
+            preferred_pdu_size: Some(480),
+            preferred_amq_caller: Some(2),
+            preferred_amq_callee: Some(2),
+        },
+    });
+    let handle = S7Handle::new(channel);
+    assert!(handle.session_capabilities().is_none());
+
+    let config = Arc::new(ConnectionConfig {
+        preferred_pdu_size: Some(480),
+        preferred_amq_caller: Some(2),
+        preferred_amq_callee: Some(2),
+        ..ConnectionConfig::default()
+    });
+    let cancel = CancellationToken::new();
+    let session = Connection::new(Arc::clone(&config), cancel.clone());
+    handle.attach_session(Arc::clone(&session));
+    assert!(
+        handle.session_capabilities().is_none(),
+        "capabilities must remain None before S7 SetupCommunication handshake completes"
+    );
+
+    let (stream, peer) = tokio_io::duplex(4096);
+    let mut peer = Framed::new(peer, Codec::default());
+    let mut lifecycle = session.lifecycle();
+    let runner = tokio::spawn(run_connection_with_stream(
+        Arc::clone(&session),
+        Box::new(stream),
+        config,
+        cancel.clone(),
+    ));
+    handshake(&mut peer).await?;
+    lifecycle
+        .wait_for(|state| *state == ConnectionLifecycle::Active)
+        .await?;
+
+    let negotiated = handle
+        .session_capabilities()
+        .ok_or("capabilities missing after S7 handshake")?;
+    assert_eq!(negotiated.pdu_bytes, 480);
+    assert_eq!(negotiated.max_in_flight_requests, 2);
+    assert_eq!(negotiated.max_items_per_request, 20);
+
+    cancel.cancel();
+    runner.await?;
+    assert!(
+        handle.session_capabilities().is_none(),
+        "capabilities must clear once S7 connection exits"
+    );
     Ok(())
 }

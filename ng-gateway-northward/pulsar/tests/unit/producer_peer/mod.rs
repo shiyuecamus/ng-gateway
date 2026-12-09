@@ -1246,10 +1246,20 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
             let mut cache = ProducerCache::new(client, config)?;
             let before = original.used_bytes();
             let connections = state.lock().map_err(|_| "peer poisoned")?.connect_requests;
-            let mut encoded = EncodedPayload::new(&original, 1024)?;
-            let source_capacity = original.used_bytes() - before;
-            Write::write_all(&mut encoded, b"state")?;
+            let mut encoded = EncodedPayload::new(&original, 8192)?;
+            let peak_capacity = original.used_bytes() - before;
+            assert_eq!(
+                peak_capacity, 16384,
+                "encoding must reserve the conservative doubling peak"
+            );
+            Write::write_all(&mut encoded, &[b's'; 4096])?;
             let (payload, source_owner): (Vec<u8>, Bytes) = encoded.into();
+            let source_capacity = original.used_bytes() - before;
+            assert_eq!(
+                source_capacity,
+                payload.capacity(),
+                "handoff must shrink the reservation to exact physical backing capacity"
+            );
             let retired = Arc::new(AtomicBool::new(false));
             let owner = Bytes::from_owner(BackingOwner::new(
                 source_owner,
@@ -1294,13 +1304,15 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
                 source_retired,
                 pending_capacity,
                 source_capacity,
+                peak_capacity,
                 connection_reused,
             ))
         })
         .await;
         cancel.cancel();
         peer.await??;
-        let (source_retired, pending_capacity, source_capacity, connection_reused) = result??;
+        let (source_retired, pending_capacity, source_capacity, peak_capacity, connection_reused) =
+            result??;
         assert!(
             connection_reused,
             "pending capacity must exclude a new wire connection"
@@ -1311,7 +1323,7 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
         );
         if compressed {
             assert!(
-                (1..source_capacity).contains(&pending_capacity),
+                (1..peak_capacity).contains(&pending_capacity),
                 "default LZ4 must retain compressed output capacity while the receipt is pending"
             );
         } else {

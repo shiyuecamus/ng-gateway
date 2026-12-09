@@ -1,8 +1,8 @@
 mod abi;
 
 use abi::{
-    NgByteSlice, NgIdentityReceiver, NgLogSink, NgMetadataReceiver, NgPluginApiV2,
-    NgPluginDescriptor, NgPluginIdentityV2, NgPluginMetadataV2, NG_ABI_MAJOR, NG_CAPABILITY_LOG,
+    NgByteSlice, NgIdentityReceiver, NgLogSink, NgMetadataReceiver, NgPluginApiV3,
+    NgPluginDescriptor, NgPluginIdentityV3, NgPluginMetadataV3, NG_ABI_MAJOR, NG_CAPABILITY_LOG,
     NG_CAPABILITY_METADATA, NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD, NG_STATUS_INVALID_BUFFER,
     NG_STATUS_OK,
 };
@@ -24,7 +24,7 @@ unsafe extern "C" fn identity(receiver: NgIdentityReceiver) -> u32 {
     let Some(visit) = receiver.receive else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let identity = NgPluginIdentityV2 {
+    let identity = NgPluginIdentityV3 {
         boot_contract: NgByteSlice::from_static(env!("NG_FIXTURE_CONTRACT").as_bytes()),
         sdk_version: NgByteSlice::from_static(env!("NG_FIXTURE_SDK").as_bytes()),
         build_id: option_env!("NG_FIXTURE_BUILD_ID")
@@ -42,7 +42,7 @@ unsafe extern "C" fn metadata(receiver: NgMetadataReceiver) -> u32 {
     let Some(visit) = receiver.receive else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let metadata = NgPluginMetadataV2 {
+    let metadata = NgPluginMetadataV3 {
         version: NgByteSlice::from_static(b"1.0.0"),
         component_type: NgByteSlice::from_static(b"identity-fixture"),
         name: NgByteSlice::from_static(b"metadata fixture"),
@@ -75,8 +75,8 @@ unsafe extern "C" fn poll_logs() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ng_gateway_plugin_v2(major: u16, minimum_size: u32) -> *const NgPluginApiV2 {
-    static API: NgPluginApiV2 = NgPluginApiV2 {
+pub extern "C" fn ng_gateway_plugin_v3(major: u16, minimum_size: u32) -> *const NgPluginApiV3 {
+    static API: NgPluginApiV3 = NgPluginApiV3 {
         descriptor: NgPluginDescriptor {
             capabilities: if cfg!(fixture_logging) {
                 NG_CAPABILITY_METADATA | NG_CAPABILITY_LOG
@@ -85,7 +85,7 @@ pub extern "C" fn ng_gateway_plugin_v2(major: u16, minimum_size: u32) -> *const 
             },
             ..NgPluginDescriptor::new(KIND, FINGERPRINT)
         },
-        table_size: size_of::<NgPluginApiV2>() as u32,
+        table_size: size_of::<NgPluginApiV3>() as u32,
         reserved: 0,
         identity: Some(identity),
         metadata: Some(metadata),
@@ -111,6 +111,7 @@ pub extern "C" fn ng_gateway_plugin_v2(major: u16, minimum_size: u32) -> *const 
         create_southward_instance: None,
         start_southward_operation: None,
         southward_schedule: None,
+        southward_session_capabilities: None,
         prepare_southward_collection: None,
         start_southward_collection: None,
         visit_collection: None,

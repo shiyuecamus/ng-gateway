@@ -1,23 +1,42 @@
-//! A polling attempt publishes its whole disposition at the channel's snapshot gate.
+//! A polling attempt publishes its whole cross-device disposition atomically via `ArcSwap`.
 
 use super::*;
-use dashmap::try_result::TryResult;
 use futures::FutureExt;
 use ng_gateway_sdk::collection::CollectionOutcome;
-use std::{iter, pin};
+use std::{
+    iter, pin,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 fn two_device_plan(fixture: &Fixture) -> DriverResult<Arc<CollectionPlan>> {
+    let store = fixture
+        .ingress
+        .require_state_store()
+        .map_err(|_| DriverError::ServiceUnavailable)?;
+    let version = store.load_full();
+    let meta_7 = version
+        .topology
+        .point_by_id(7)
+        .ok_or_else(|| DriverError::ConfigurationError("missing point 7 slot".into()))?;
+    let meta_9 = version
+        .topology
+        .point_by_id(9)
+        .ok_or_else(|| DriverError::ConfigurationError("missing point 9 slot".into()))?;
     CollectionPlan::new(
         [
             CollectionPointSpec {
                 device_id: 10,
                 point_id: 7,
+                key: meta_7.key,
+                scope: meta_7.fixed_scope(),
                 point_key: "point-7",
                 kind: DataPointType::Telemetry,
             },
             CollectionPointSpec {
                 device_id: 11,
                 point_id: 9,
+                key: meta_9.key,
+                scope: meta_9.fixed_scope(),
                 point_key: "point-9",
                 kind: DataPointType::Telemetry,
             },
@@ -25,17 +44,6 @@ fn two_device_plan(fixture: &Fixture) -> DriverResult<Arc<CollectionPlan>> {
         .into_iter(),
         fixture.manager.runtime.pending_ingress.sdk().clone(),
     )
-}
-
-/// Wait for the actual queued writer, so interruption occurs after preparation.
-fn wait_for_writer(ingress: &ChannelSampleIngress, until: Instant) -> bool {
-    while Instant::now() < until {
-        if ingress.snapshot_group_gate.try_read().is_none() {
-            return true;
-        }
-        thread::yield_now();
-    }
-    false
 }
 
 fn observed_pair(context: &CollectionContext) -> DriverResult<CollectionOutcome> {
@@ -82,7 +90,7 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
         let budget = if cancel {
             Duration::from_secs(10)
         } else {
-            Duration::from_millis(750)
+            Duration::from_millis(250)
         };
         let deadline = Instant::now() + budget;
         let cancellation = CancellationToken::new();
@@ -92,17 +100,27 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
             cancellation.clone(),
         )?;
         let outcome = observed_pair(attempt.context())?;
-        let read = fixture.ingress.snapshot_group_gate.read();
-        let writer = thread::spawn(move || attempt.finish(outcome));
-        let queued = wait_for_writer(&fixture.ingress, deadline);
+        let held_session = fixture
+            .ingress
+            .session
+            .lock()
+            .map_err(|_| "poisoned session")?;
+        let (started_tx, started_rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let _ = started_tx.send(());
+            attempt.finish(outcome)
+        });
+        started_rx.recv_timeout(Duration::from_secs(2))?;
+        thread::sleep(Duration::from_millis(20));
         if cancel {
             cancellation.cancel();
         } else {
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(10),
+            );
         }
-        drop(read);
+        drop(held_session);
         let result = writer.join().map_err(|_| "polling writer panicked")?;
-        assert!(queued, "polling result never reached the publication gate");
         assert!(
             matches!(result, Err(IngressError::CollectionExpired)),
             "late result: {result:?}, cancel={cancel}"
@@ -114,11 +132,16 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
 }
 
 #[test]
-fn one_device_poll_publishes_on_its_shard_without_waiting_for_the_group(
-) -> Result<(), Box<dyn Error>> {
+fn reader_holding_prior_version_never_blocks_concurrent_publication() -> Result<(), Box<dyn Error>>
+{
     let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    fixture.accept(vec![sample(7, NGValue::Int32(11))])?;
+    let store = fixture.ingress.require_state_store()?;
+    let pinned_old = store.load_full();
+    let baseline_mem = fixture.manager.runtime.retained_memory.used_bytes();
+
     let attempt = fixture.ingress.begin_collection(
-        coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )?;
@@ -132,87 +155,116 @@ fn one_device_poll_publishes_on_its_shard_without_waiting_for_the_group(
         )))
     })?;
     let outcome = output.finish(Utc::now())?;
-    let group = fixture.ingress.snapshot_group_gate.read();
     let (send, receive) = mpsc::channel();
     let writer = thread::spawn(move || send.send(attempt.finish(outcome)));
     let reported = receive.recv_timeout(Duration::from_secs(2));
-    drop(group);
     writer.join().map_err(|_| "polling writer panicked")??;
     let receipt = reported??;
     assert_eq!(receipt.accepted_samples, 1);
+
+    // Pinned old version stays intact and billed in retained memory while live state advanced.
+    assert_eq!(
+        pinned_old
+            .slot_by_point_id(7)
+            .and_then(|view| view.slot.value.to_ng_value()),
+        Some(NGValue::Int32(11))
+    );
+    assert!(
+        fixture.manager.runtime.retained_memory.used_bytes() > baseline_mem,
+        "pinned old CoW version must stay billed until reader releases it"
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .get_device_snapshot(10)
+            .ok_or("missing updated snapshot")?
+            .telemetry_entries()[&7]
+            .sample
+            .value,
+        Some(NGValue::Int32(71))
+    );
+    drop(pinned_old);
+    assert_eq!(
+        fixture.manager.runtime.retained_memory.used_bytes(),
+        baseline_mem,
+        "dropping old CoW version must return physical memory to steady baseline"
+    );
     Ok(())
 }
 
 #[test]
 fn abandoned_attempt_publishes_one_group_of_stale_points() -> Result<(), Box<dyn Error>> {
-    // DashMap randomizes the shard assignment. Select disjoint shards so the
-    // second device can be held while the first remains independently readable.
-    for _ in 0..32 {
-        let fixture = Fixture::new(DataType::Int32, Southward::default())?;
-        fixture.register_second_device()?;
-        seed_pair(&fixture)?;
-        let attempt = fixture.ingress.begin_collection(
-            two_device_plan(&fixture)?,
-            Instant::now() + Duration::from_secs(5),
-            CancellationToken::new(),
-        )?;
-        let group = fixture.ingress.snapshot_group_gate.read();
-        let snapshots = &fixture.manager.runtime.device_snapshots;
-        let second = snapshots.get(&11).ok_or("second device missing")?;
-        if !matches!(snapshots.try_get_mut(&10), TryResult::Present(_)) {
-            continue;
-        }
-        // Consume the seed's permit and register two real forwarder waiters.
-        assert!(fixture.ingress.bus.notified().now_or_never().is_some());
-        let mut first_wake = pin::pin!(fixture.ingress.bus.notified());
-        let mut second_wake = pin::pin!(fixture.ingress.bus.notified());
-        assert!(first_wake.as_mut().now_or_never().is_none());
-        assert!(second_wake.as_mut().now_or_never().is_none());
-        let writer = thread::spawn(move || drop(attempt));
-        let end = Instant::now() + Duration::from_secs(2);
-        let mut mixed = false;
-        let mut queued = false;
-        while Instant::now() < end {
-            let first = snapshots.get(&10).ok_or("first device missing")?;
-            mixed = first.telemetry[&7].sample.freshness == Freshness::Stale
-                && second.telemetry[&9].sample.freshness == Freshness::Current;
-            queued = fixture.ingress.snapshot_group_gate.try_read().is_none();
-            if mixed || queued {
-                break;
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    fixture.register_second_device()?;
+    seed_pair(&fixture)?;
+    let attempt = fixture.ingress.begin_collection(
+        two_device_plan(&fixture)?,
+        Instant::now() + Duration::from_secs(5),
+        CancellationToken::new(),
+    )?;
+    let store = fixture.ingress.require_state_store()?;
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let saw_mixed = Arc::new(AtomicBool::new(false));
+    let reader_store = Arc::clone(&store);
+    let reader_stop = Arc::clone(&stop_reader);
+    let reader_mixed = Arc::clone(&saw_mixed);
+
+    // Consume the seed's permit and register two real forwarder waiters.
+    assert!(fixture.ingress.bus.notified().now_or_never().is_some());
+    let mut first_wake = pin::pin!(fixture.ingress.bus.notified());
+    let mut second_wake = pin::pin!(fixture.ingress.bus.notified());
+    assert!(first_wake.as_mut().now_or_never().is_none());
+    assert!(second_wake.as_mut().now_or_never().is_none());
+
+    let reader = thread::spawn(move || {
+        while !reader_stop.load(Ordering::Acquire) {
+            let version = reader_store.load();
+            let f1 = version
+                .slot_by_point_id(7)
+                .map(|v| v.slot.flags.freshness());
+            let f2 = version
+                .slot_by_point_id(9)
+                .map(|v| v.slot.flags.freshness());
+            if f1 != f2 {
+                reader_mixed.store(true, Ordering::Release);
             }
             thread::yield_now();
         }
-        drop(second);
-        drop(group);
-        writer.join().map_err(|_| "polling writer panicked")?;
-        let wakes = [
-            first_wake.as_mut().now_or_never(),
-            second_wake.as_mut().now_or_never(),
-        ];
+    });
+
+    let writer = thread::spawn(move || drop(attempt));
+    writer.join().map_err(|_| "polling writer panicked")?;
+    stop_reader.store(true, Ordering::Release);
+    reader.join().map_err(|_| "reader panicked")?;
+
+    let wakes = [
+        first_wake.as_mut().now_or_never(),
+        second_wake.as_mut().now_or_never(),
+    ];
+    assert_eq!(
+        wakes.into_iter().flatten().count(),
+        1,
+        "only the complete failed group wakes the forwarder"
+    );
+    assert!(
+        !saw_mixed.load(Ordering::Acquire),
+        "lock-free reader observed mixed stale and current across one abandoned attempt"
+    );
+    for (device, point, value) in [(10, 7, 17), (11, 9, 19)] {
+        let snapshot = fixture
+            .manager
+            .get_device_snapshot(device)
+            .ok_or("missing device")?;
         assert_eq!(
-            wakes.into_iter().flatten().count(),
-            1,
-            "only the complete failed group wakes the forwarder"
+            snapshot.telemetry_entries()[&point].sample.value,
+            Some(NGValue::Int32(value))
         );
-        assert!(!mixed, "read stale and current for one abandoned attempt");
-        assert!(
-            queued,
-            "failure publication never waited for the snapshot reader"
+        assert_eq!(
+            snapshot.telemetry_entries()[&point].sample.freshness,
+            Freshness::Stale
         );
-        for (device, point, value) in [(10, 7, 17), (11, 9, 19)] {
-            let snapshot = snapshots.get(&device).ok_or("missing device")?;
-            assert_eq!(
-                snapshot.telemetry[&point].sample.value,
-                Some(NGValue::Int32(value))
-            );
-            assert_eq!(
-                snapshot.telemetry[&point].sample.freshness,
-                Freshness::Stale
-            );
-        }
-        return Ok(());
     }
-    Err("could not select two independent snapshot shards".into())
+    Ok(())
 }
 
 #[test]
@@ -228,19 +280,10 @@ fn exhausted_revision_retires_authority_without_publishing_a_stale_prefix(
         CancellationToken::new(),
     )?;
     let authority = attempt.context().identity();
-    {
-        let mut device = fixture
-            .manager
-            .runtime
-            .device_snapshots
-            .get_mut(&11)
-            .ok_or("missing device")?;
-        device
-            .telemetry
-            .get_mut(&9)
-            .ok_or("missing point")?
-            .revision = u64::MAX;
-    }
+    fixture
+        .ingress
+        .require_state_store()?
+        .set_slot_revision_for_test(9, u64::MAX)?;
     assert!(fixture.ingress.bus.notified().now_or_never().is_some());
     drop(attempt);
     assert!(fixture.ingress.bus.notified().now_or_never().is_none());
@@ -253,12 +296,10 @@ fn exhausted_revision_retires_authority_without_publishing_a_stale_prefix(
         assert!(!session.collections.is_current(point, authority.attempt));
         let snapshot = fixture
             .manager
-            .runtime
-            .device_snapshots
-            .get(&device)
+            .get_device_snapshot(device)
             .ok_or("missing device")?;
         assert_eq!(
-            snapshot.telemetry[&point].sample.freshness,
+            snapshot.telemetry_entries()[&point].sample.freshness,
             Freshness::Current
         );
     }
@@ -296,11 +337,11 @@ fn retired_session_completion_cannot_stale_new_session_snapshots() -> Result<(),
             .get_device_snapshot(device)
             .ok_or("missing seeded device")?;
         assert_eq!(
-            snapshot.telemetry[&point].sample.value,
+            snapshot.telemetry_entries()[&point].sample.value,
             Some(NGValue::Int32(value))
         );
         assert_eq!(
-            snapshot.telemetry[&point].sample.freshness,
+            snapshot.telemetry_entries()[&point].sample.freshness,
             Freshness::Current
         );
     }
@@ -337,11 +378,11 @@ fn admitted_pair_can_finish_after_its_deadline_and_cancellation() -> Result<(), 
             .get_device_snapshot(device)
             .ok_or("missing committed device")?;
         assert_eq!(
-            snapshot.telemetry[&point].sample.value,
+            snapshot.telemetry_entries()[&point].sample.value,
             Some(NGValue::Int32(90))
         );
         assert_eq!(
-            snapshot.telemetry[&point].sample.freshness,
+            snapshot.telemetry_entries()[&point].sample.freshness,
             Freshness::Current
         );
     }

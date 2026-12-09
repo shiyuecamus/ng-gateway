@@ -1,7 +1,7 @@
 //! Capture the measured mapped encoder stages in isolated native benchmark images.
 
-use super::NorthwardData;
 use crate::observation::TraceFile;
+use ng_gateway_sdk::delivery_view::DeliveryView;
 use std::{
     fs::File,
     io::{Cursor, Error as IoError, Result as StdResult, Write},
@@ -24,13 +24,13 @@ pub(super) struct MappingObservation {
 
 impl MappingObservation {
     /// Begin before the actual configuration traversal or construction.
-    pub(super) fn begin<'a>(inputs: impl FnOnce() -> (i32, &'a NorthwardData)) -> Option<Self> {
+    pub(super) fn begin<'a>(inputs: impl FnOnce() -> (i32, DeliveryView<'a>)) -> Option<Self> {
         let destination = TRACE.destination()?;
         let start = Instant::now();
-        let (app, data) = inputs();
-        let points = match data {
-            NorthwardData::Telemetry(data) => data.values.len(),
-            NorthwardData::Attributes(data) => {
+        let (app, view) = inputs();
+        let points = match view {
+            DeliveryView::Telemetry(data) => data.values.len(),
+            DeliveryView::Attributes(data) => {
                 data.client_attributes.len()
                     + data.shared_attributes.len()
                     + data.server_attributes.len()
@@ -47,7 +47,8 @@ impl MappingObservation {
         })
     }
 
-    /// Record the completed real compiler call even when it returned an error.
+    /// Record a completed compiler call in unit observation fixtures.
+    #[cfg(test)]
     pub(super) fn compile<T>(observer: Option<&mut Self>, work: impl FnOnce() -> T) -> T {
         let Some(observer) = observer else {
             return work();

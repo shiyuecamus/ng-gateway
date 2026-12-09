@@ -82,8 +82,8 @@ pub mod menu;
 /// Runtime statistics read by management streams.
 pub mod metrics;
 
-/// Borrow latest device snapshots from the installed Southward owner.
-pub mod monitor;
+/// Immutable latest-state and delta observation port from the installed Southward owner.
+pub mod observation;
 
 /// Installed native network management and startup input.
 pub mod network;

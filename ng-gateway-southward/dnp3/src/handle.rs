@@ -28,11 +28,16 @@ use dnp3::{
     master::{control::ControlOptions, AssociationHandle, CommandBuilder, CommandSupport as _},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::{data_type::DataType, NGValue, NGValueCastError},
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
@@ -42,7 +47,7 @@ use ng_gateway_sdk::{
     },
 };
 use serde_json::json;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, mem, sync::Arc};
 
 fn parse_crob_control_code(value: &NGValue) -> DriverResult<Dnp3ControlCode> {
     let code_u8 = u8::try_from(value).map_err(|_| {
@@ -257,6 +262,23 @@ impl Dnp3Handle {
     }
 }
 
+#[derive(Debug)]
+struct CompiledDnp3Plan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledDnp3Plan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
 #[async_trait]
 impl SouthwardHandle for Dnp3Handle {
     fn resolve_control_binding(
@@ -267,16 +289,48 @@ impl SouthwardHandle for Dnp3Handle {
         control::resolve(self.inner.config.remote_addr, authority_id, request)
     }
 
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        Some(SessionCapabilities::static_default())
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let mut devices = Vec::with_capacity(items.len());
+        let mut retained = mem::size_of::<CompiledDnp3Plan>();
+        for (device, _) in items {
+            let name: Arc<str> = Arc::from(device.device_name());
+            retained = retained
+                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
+                .saturating_add(name.len());
+            devices.push((device.id(), name));
+        }
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        Ok(Arc::new(CompiledDnp3Plan {
+            cache_key: plan_key,
+            devices: devices.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan.downcast_ref::<CompiledDnp3Plan>().ok_or_else(|| {
+            DriverError::ConfigurationError("Unexpected compiled DNP3 plan".into())
+        })?;
         CollectionOutput::new(
             &context,
-            items
+            compiled
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             0,
         )?
         .finish(Utc::now())

@@ -3,7 +3,11 @@
 use super::*;
 use crate::handle::control_tests::native_peer::ControlPeer;
 use ::anyhow::Result as AnyhowResult;
-use ng_gateway_models::sample::{Freshness, QualityValidity};
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+    sample::{Freshness, QualityValidity},
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{
@@ -52,8 +56,25 @@ async fn polling_alias_result_retains_credit_through_host_disposition_and_recove
             CancellationToken::new(),
         )
     };
+    let plan_budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(65536).expect("test quota total"))
+            .expect("test budget admission")
+    };
+    let capabilities = handle
+        .session_capabilities()
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let plan_key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities,
+        concurrency_profile: 1,
+    };
+    let compiled = handle.compile_collection_plan(&items, &expected, plan_key, &plan_budget)?;
     let before = peer.reads.load(Ordering::Acquire);
-    let result = handle.collect_data(&items, context(&expected, 1)?).await?;
+    let result = handle
+        .execute_compiled_plan(&compiled, context(&expected, 1)?)
+        .await?;
     assert_eq!(peer.reads.load(Ordering::Acquire), before + 1);
     assert_eq!(
         result
@@ -114,7 +135,9 @@ async fn polling_alias_result_retains_credit_through_host_disposition_and_recove
         Err(DriverError::ResourceExhausted { .. })
     ));
     assert!(matches!(
-        handle.collect_data(&items, admitted.clone()).await,
+        handle
+            .execute_compiled_plan(&compiled, admitted.clone())
+            .await,
         Err(DriverError::ResourceExhausted { .. })
     ));
     assert_eq!(budget.used_bytes(), budget.limit());
@@ -128,7 +151,7 @@ async fn polling_alias_result_retains_credit_through_host_disposition_and_recove
     let cancelled = context(&expected, 4)?;
     cancelled.cancellation().cancel();
     assert!(matches!(
-        handle.collect_data(&items, cancelled).await,
+        handle.execute_compiled_plan(&compiled, cancelled).await,
         Err(DriverError::ServiceUnavailable)
     ));
     assert_eq!(
@@ -136,13 +159,20 @@ async fn polling_alias_result_retains_credit_through_host_disposition_and_recove
         metadata + ByteBudget::control_bytes().expect("root layout")
     );
     assert_eq!(peer.reads.load(Ordering::Acquire), before + 1);
-    let recovered = handle.collect_data(&items, context(&expected, 5)?).await?;
+    let recovered = handle
+        .execute_compiled_plan(&compiled, context(&expected, 5)?)
+        .await?;
     assert_eq!(peer.reads.load(Ordering::Acquire), before + 2);
     assert_eq!(recovered.coverage(), expected_coverage.as_slice());
     drop(recovered);
     assert_eq!(
         budget.used_bytes(),
         metadata + ByteBudget::control_bytes().expect("root layout")
+    );
+    drop(compiled);
+    assert_eq!(
+        plan_budget.used_bytes(),
+        ByteBudget::control_bytes().expect("root layout")
     );
     drop(expected);
     assert_eq!(

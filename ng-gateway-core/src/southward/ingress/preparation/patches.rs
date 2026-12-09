@@ -1,9 +1,20 @@
-//! Direct, admitted partial-report projection into the canonical snapshot owner.
+//! Direct, admitted partial-report projection into the dense channel state store.
 
-use super::*;
-use crate::southward::DeviceDataSnapshot;
-use ng_gateway_models::sample::time::SourceTimeStatus;
-use ng_gateway_sdk::ingress::{PointPatch, SourceTimeUpdate};
+use super::{
+    array_bytes, reserve_exact, sample_bytes, validate_sample, ChannelSampleIngress,
+    PreparedBatches, Staging,
+};
+use crate::southward::{
+    internal::snapshot_now_ms,
+    state::{ChannelStateStore, StagedSlotUpdate},
+    SouthwardRuntime,
+};
+use ng_gateway_models::sample::{time::SourceTimeStatus, Freshness, PointSample, SampleUpdateKind};
+use ng_gateway_sdk::{
+    ingress::{IngressError, IngressGeneration, PointPatch, SourceTimeUpdate},
+    southward::types::Status,
+};
+use std::sync::Arc;
 
 /// Validation failures and lost established observations have different freshness authority.
 pub(in crate::southward::ingress) struct PatchFailure {
@@ -18,6 +29,7 @@ impl PatchFailure {
             invalidate: false,
         }
     }
+
     fn projection(cause: IngressError) -> Self {
         Self {
             cause,
@@ -26,18 +38,19 @@ impl PatchFailure {
     }
 }
 
-/// Borrowed patches and immutable metadata are measured before retaining this vector.
 struct Target<'a> {
     patch: &'a PointPatch,
-    meta: Arc<PointMeta>,
+    local_slot: u32,
+    local_device_idx: u32,
 }
 
 impl PreparedBatches<'static> {
-    /// Construct final device batches directly, without an intermediate hash map,
-    /// full sample collection or northward envelope allocation.
+    /// Construct final slot updates directly from partial `PointPatch` reports without
+    /// intermediate hash maps or northward envelope allocations.
     pub(in crate::southward::ingress) fn from_patches(
         ingress: &ChannelSampleIngress,
         runtime: &SouthwardRuntime,
+        store: &ChannelStateStore,
         generation: IngressGeneration,
         patches: &[PointPatch],
     ) -> Result<Self, PatchFailure> {
@@ -46,12 +59,14 @@ impl PreparedBatches<'static> {
             scope: "pending ingress bytes",
             limit,
         };
-        if patches.len() > runtime.index.point_entries_by_id.len() {
+        let version = store.load_full();
+        if patches.len() > version.topology.point_count() {
             return Err(PatchFailure::projection(IngressError::BudgetExceeded {
                 scope: "partial observation batch",
                 limit,
             }));
         }
+
         let route_bytes =
             array_bytes::<Target<'_>>(patches.len(), limit).map_err(PatchFailure::projection)?;
         let lease = runtime
@@ -60,14 +75,14 @@ impl PreparedBatches<'static> {
             .reserve(route_bytes)
             .ok_or_else(|| PatchFailure::projection(exhausted()))?;
         let mut owner = Self {
-            batches: Vec::new(),
-            limit,
-            copy_binary: true,
+            updates: Vec::new(),
+            device_count: 0,
             staging: Staging::Owned(lease),
         };
-        // Locals retire before owner on every error; it holds all simultaneous credit.
+
         let mut targets = Vec::new();
         reserve_exact(&mut targets, patches.len(), limit).map_err(PatchFailure::projection)?;
+
         for patch in patches {
             if patch.value.is_none()
                 && patch.source_quality.is_none()
@@ -78,11 +93,15 @@ impl PreparedBatches<'static> {
                     reason: "partial observation carries no source field",
                 }));
             }
-            let meta = runtime
-                .index
-                .point_entries_by_id
-                .get(&patch.point_id)
-                .map(|entry| Arc::clone(&entry.meta))
+            let meta = version
+                .topology
+                .point_by_id(patch.point_id)
+                .filter(|_| {
+                    runtime
+                        .index
+                        .point_entries_by_id
+                        .contains_key(&patch.point_id)
+                })
                 .ok_or_else(|| {
                     PatchFailure::preflight(IngressError::UnregisteredPoint {
                         point_id: patch.point_id,
@@ -104,8 +123,13 @@ impl PreparedBatches<'static> {
             {
                 return Err(PatchFailure::preflight(IngressError::ObsoleteGeneration));
             }
-            targets.push(Target { patch, meta });
+            targets.push(Target {
+                patch,
+                local_slot: meta.local_slot,
+                local_device_idx: meta.local_device_idx,
+            });
         }
+
         targets.sort_unstable_by_key(|target| target.patch.point_id);
         if let Some(pair) = targets
             .windows(2)
@@ -117,159 +141,110 @@ impl PreparedBatches<'static> {
             }));
         }
         targets.sort_unstable_by_key(|target| (target.patch.device_id, target.patch.point_id));
-        let groups = targets
-            .iter()
-            .enumerate()
-            .filter(|(index, target)| {
-                *index == 0 || targets[*index - 1].patch.device_id != target.patch.device_id
-            })
-            .count();
-        let additional = array_bytes::<PreparedBatch>(groups, limit)
-            .and_then(|bytes| {
-                bytes
-                    .checked_add(array_bytes::<(SnapshotScope, PointSnapshotEntry, usize)>(
-                        patches.len(),
-                        limit,
-                    )?)
-                    .ok_or_else(exhausted)
-            })
+
+        let staged_bytes = array_bytes::<StagedSlotUpdate>(patches.len(), limit)
             .map_err(PatchFailure::projection)?;
         owner
             .staging
-            .reserve(additional, limit)
+            .reserve(staged_bytes, limit)
             .map_err(PatchFailure::projection)?;
-        reserve_exact(&mut owner.batches, groups, limit).map_err(PatchFailure::projection)?;
+        reserve_exact(&mut owner.updates, patches.len(), limit)
+            .map_err(PatchFailure::projection)?;
+
         let channel_limit = runtime.retained_state_quota.channel_limit();
+        let max_sample_bytes = runtime.southward_cfg.ingress_max_sample_bytes();
+        let now_ms = snapshot_now_ms();
+        let mut batch_new_bytes = 0usize;
         let mut offset = 0usize;
+
         while offset < targets.len() {
             let device_id = targets[offset].patch.device_id;
             let end = offset
                 + targets[offset..].partition_point(|target| target.patch.device_id == device_id);
-            let device = runtime
-                .index
-                .devices
-                .get(&device_id)
-                .filter(|device| {
-                    device.config.channel_id() == ingress.channel_id
-                        && device.status == Status::Enabled
-                })
-                .ok_or_else(|| {
-                    PatchFailure::preflight(IngressError::UnregisteredDevice { device_id })
-                })?;
-            owner
-                .reserve_name(device.config.device_name().len())
-                .map_err(PatchFailure::projection)?;
-            let name = device.config.device_name().to_owned();
-            drop(device);
-            let mut batch = PreparedBatch {
-                device_id,
-                device_name: name,
-                staged: Vec::new(),
-                old_bytes: 0,
-                old_channel_bytes: 0,
-                new_bytes: 0,
-                changed_samples: 0,
-            };
-            reserve_exact(&mut batch.staged, end - offset, limit)
-                .map_err(PatchFailure::projection)?;
-            let snapshot = runtime.device_snapshots.get(&device_id).ok_or_else(|| {
-                PatchFailure::preflight(IngressError::MissingBaseline {
-                    point_id: targets[offset].patch.point_id,
-                })
-            })?;
+            let enabled = runtime.index.devices.get(&device_id).is_some_and(|device| {
+                device.config.channel_id() == ingress.channel_id && device.status == Status::Enabled
+            });
+            if !enabled {
+                return Err(PatchFailure::preflight(IngressError::UnregisteredDevice {
+                    device_id,
+                }));
+            }
+            owner.device_count += 1;
+
             for target in &targets[offset..end] {
                 let patch = target.patch;
-                if !runtime
-                    .index
-                    .point_entries_by_id
-                    .get(&patch.point_id)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.meta, &target.meta))
-                {
-                    return Err(PatchFailure::preflight(IngressError::UnregisteredPoint {
+                let view = version.slot_by_local(target.local_slot).ok_or_else(|| {
+                    PatchFailure::preflight(IngressError::MissingBaseline {
                         point_id: patch.point_id,
-                    }));
-                }
-                let (scope, current) =
-                    baseline(&snapshot, patch.point_id).map_err(PatchFailure::preflight)?;
-                if current.sample.freshness != Freshness::Current
-                    || current.sample.value.is_none()
-                    || current.sample.origin != patch.origin
+                    })
+                })?;
+                let baseline_sample = view.to_point_sample();
+                if baseline_sample.freshness != Freshness::Current
+                    || baseline_sample.value.is_none()
+                    || baseline_sample.origin != patch.origin
                 {
                     return Err(PatchFailure::preflight(IngressError::MissingBaseline {
                         point_id: patch.point_id,
                     }));
                 }
-                let value = patch.value.as_ref().or(current.sample.value.as_ref());
-                owner
-                    .reserve_clones(value, Some(current))
-                    .map_err(PatchFailure::projection)?;
-                let mut sample = merge(&current.sample, patch);
-                sample.point_key = target.meta.point_key.clone().into();
+                let established_scope = view.slot.flags.scope();
+                let mut merged = merge(&baseline_sample, patch);
+                merged.point_key = Arc::clone(&view.meta.point_key);
                 validate_sample(
-                    &sample,
-                    &target.meta,
+                    &merged,
+                    view.meta,
                     ingress.channel_id,
                     device_id,
-                    scope,
+                    established_scope,
                     generation,
                 )
                 .map_err(PatchFailure::projection)?;
-                let sample_limit = runtime.snapshot_gc.cfg.ingress_max_sample_bytes();
-                if sample_bytes(&sample) > sample_limit {
+
+                let new_logical_bytes = sample_bytes(&merged);
+                if new_logical_bytes > max_sample_bytes {
                     return Err(PatchFailure::projection(IngressError::BudgetExceeded {
                         scope: "sample",
-                        limit: sample_limit,
+                        limit: max_sample_bytes,
                     }));
                 }
-                let projected = owner
-                    .stage_sample(ingress, generation, sample, Some(current))
+                let (next_state, old_logical_bytes, semantic_changed) = store
+                    .project_against_version(
+                        &version,
+                        target.local_slot,
+                        established_scope,
+                        &merged,
+                        new_logical_bytes,
+                        now_ms,
+                    )
                     .map_err(PatchFailure::projection)?;
-                batch
-                    .push_staged(scope, projected, channel_limit)
-                    .map_err(PatchFailure::projection)?;
+
+                batch_new_bytes = batch_new_bytes
+                    .checked_add(new_logical_bytes)
+                    .ok_or_else(|| PatchFailure::projection(IngressError::RevisionExhausted))?;
+                if batch_new_bytes > channel_limit {
+                    ingress.retained_budget.record_channel_refusal();
+                    return Err(PatchFailure::projection(IngressError::BudgetExceeded {
+                        scope: "channel",
+                        limit: channel_limit,
+                    }));
+                }
+                owner.updates.push(StagedSlotUpdate {
+                    local_slot: target.local_slot,
+                    local_device_idx: target.local_device_idx,
+                    point_id: patch.point_id,
+                    next_state,
+                    old_logical_bytes,
+                    new_logical_bytes,
+                    semantic_changed,
+                });
             }
-            owner.batches.push(batch);
             offset = end;
         }
         Ok(owner)
     }
 }
 
-/// A partial observation remains in its established attribute namespace.
-fn baseline(
-    snapshot: &DeviceDataSnapshot,
-    point_id: i32,
-) -> Result<(SnapshotScope, &PointSnapshotEntry), IngressError> {
-    let mut found = [
-        (SnapshotScope::Telemetry, snapshot.telemetry.get(&point_id)),
-        (
-            SnapshotScope::ClientAttribute,
-            snapshot.client_attributes.get(&point_id),
-        ),
-        (
-            SnapshotScope::SharedAttribute,
-            snapshot.shared_attributes.get(&point_id),
-        ),
-        (
-            SnapshotScope::ServerAttribute,
-            snapshot.server_attributes.get(&point_id),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(scope, entry)| entry.map(|entry| (scope, entry)));
-    let first = found
-        .next()
-        .ok_or(IngressError::MissingBaseline { point_id })?;
-    if found.next().is_some() {
-        return Err(IngressError::InvalidSample {
-            point_id,
-            reason: "partial baseline exists in multiple namespaces",
-        });
-    }
-    Ok(first)
-}
-
-/// Preserve value/quality/clock provenance except for fields actually observed.
+/// Preserve value/quality/clock provenance except for fields actually observed in `patch`.
 fn merge(current: &PointSample, patch: &PointPatch) -> PointSample {
     let mut sample = current.clone();
     if patch

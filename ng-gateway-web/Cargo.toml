@@ -21,7 +21,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.3.0"
+version = "=0.4.0"
 
 # Actix
 [dependencies.actix-web]

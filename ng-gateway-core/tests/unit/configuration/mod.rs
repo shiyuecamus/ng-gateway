@@ -38,6 +38,7 @@ use ng_gateway_domain::{
     settings::{Collector, ControlSettings, EngineeringSettings, Sqlite},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
         phase::ControlSendPhase,
@@ -53,13 +54,17 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use ng_gateway_sdk::{
+    admission::ByteBudget as SdkByteBudget,
     allocation::{PreparedShared, Shared as AllocationShared},
     capability::{Context as CapabilityContext, Definition, Reply},
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     engineering::{self as ng_gateway_sdk_engineering, AssetDigest, Originals, ReadContext},
     error::{DriverError, DriverResult},
-    ingress::SampleIngress,
+    ingress::{IngressGeneration, SampleIngress},
     revocation, sdk,
     southward::{
         model::{
@@ -471,16 +476,44 @@ impl Driver for TestDriver {
     fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.state.subscribe()
     }
-    async fn collect_data(
+    fn session_capabilities(
         &self,
+        _: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>> {
+        Ok(Some(SessionCapabilities::static_default()))
+    }
+    fn compile_collection_plan(
+        &self,
+        _: IngressGeneration,
         items: &[CollectItem],
+        _: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        _: &SdkByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let devices = items
+            .iter()
+            .map(|(device, _)| (device.id(), Arc::from(device.device_name())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(Arc::new(ConfigTestCompiledPlan {
+            cache_key: plan_key,
+            devices,
+        }))
+    }
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan
+            .downcast_ref::<ConfigTestCompiledPlan>()
+            .ok_or_else(|| DriverError::ConfigurationError("unexpected test plan".into()))?;
         let output = CollectionOutput::new(
             &context,
-            items
+            compiled
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             0,
         )?;
         context.run(async { Ok(output) }).await?.finish(Utc::now())
@@ -504,6 +537,22 @@ impl Driver for TestDriver {
         _: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         Err(DriverError::ExecutionError("fixture does not write".into()))
+    }
+}
+
+#[derive(Debug)]
+struct ConfigTestCompiledPlan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+}
+
+impl CompiledProtocolPlan for ConfigTestCompiledPlan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        0
     }
 }
 

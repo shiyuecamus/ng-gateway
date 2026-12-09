@@ -48,6 +48,21 @@ pub struct AuthorizationDecision {
     pub policy_revision: i64,
 }
 
+/// Lock-free effective permission projection used by WebSocket admission and shared body caching.
+///
+/// `cache_projection_key` is a canonical SHA-256 digest over `(policy_generation, visibility_profile,
+/// normalized_effective_grants)` — never raw role names or user identifiers — so subscribers with
+/// identical effective visibility share serialized bodies while differing projections remain isolated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectivePermissionProjection {
+    /// Whether all requested permissions are currently authorized.
+    pub allowed: bool,
+    /// Active transactional authorization policy generation (`PolicyGeneration`).
+    pub policy_generation: i64,
+    /// Canonical SHA-256 effective permission projection key for `SharedWsBodyCache`.
+    pub cache_projection_key: [u8; 32],
+}
+
 /// Validated server authority is separate from serialized JWT claims.
 #[derive(Clone, Debug)]
 pub struct AuthenticatedPrincipal {
@@ -280,6 +295,16 @@ pub trait AuthenticationAuthority: Send + Sync {
         credential_generation: i64,
         permission: &Permission,
     ) -> Result<AuthorizationDecision, AuthError>;
+    /// Evaluate current authorization and canonical cache projection from the lock-free published
+    /// policy snapshot with zero mutex contention and zero database I/O (P06.16, P06.18, P06.20).
+    ///
+    /// Fails closed if the service is shutting down, the session lease is cancelled or expired,
+    /// or no published policy snapshot is currently installed.
+    fn effective_projection(
+        &self,
+        lease: &AuthenticatedSessionLease,
+        permission: &Permission,
+    ) -> Result<EffectivePermissionProjection, AuthError>;
     /// Observe revocation/expiry of a validated session; stream owners retain the token.
     async fn session_lease(
         &self,

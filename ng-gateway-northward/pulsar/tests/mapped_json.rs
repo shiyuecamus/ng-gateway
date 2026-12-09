@@ -10,12 +10,13 @@ use ng_gateway_northward_codec::{
     },
     mapping::control::MappingControl,
     payload::{
-        build_context, encode_uplink_payload, MappedJsonConfig, PayloadBuffer, UplinkEventKind,
-        UplinkPayloadConfig,
+        build_context, compiled::CompiledUplinkPayload, MappedJsonConfig, PayloadBuffer,
+        UplinkEventKind, UplinkPayloadConfig,
     },
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
+    delivery_view::DeliveryView,
     northward::{
         model::{PointMeta, TelemetryData},
         runtime_api::NorthwardRuntimeApi,
@@ -79,13 +80,17 @@ fn test_uplink_mapped_json() {
         limits: Default::default(),
     };
 
+    let view = DeliveryView::from_data(&data);
+    let compiled = CompiledUplinkPayload::compile(&config, &MappingControl::default())
+        .expect("compile mapped_json");
+
     // 3. Build Context
     let ctx = build_context(
         1,
         &Arc::from("test-app"),
         &Arc::from("pulsar"),
         UplinkEventKind::Telemetry,
-        &data,
+        view,
         &(Arc::clone(&runtime) as Arc<dyn NorthwardRuntimeApi>),
         MappingControl::default(),
     )
@@ -93,14 +98,9 @@ fn test_uplink_mapped_json() {
 
     // 4. Encode
     let mut encoded = PayloadBuffer::new(16384);
-    encode_uplink_payload(
-        &config,
-        &ctx,
-        &data,
-        &(runtime as Arc<dyn NorthwardRuntimeApi>),
-        &mut encoded,
-    )
-    .expect("encoding failed");
+    compiled
+        .encode(&ctx, view, runtime.as_ref(), &mut encoded)
+        .expect("encoding failed");
 
     // 5. Verify
     let output: Value = serde_json::from_slice(encoded.as_ref()).expect("invalid json");

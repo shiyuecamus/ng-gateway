@@ -9,12 +9,17 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use mpsc::Sender as MpscSender;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    generation::CapabilityVersion,
     value::NGValue,
 };
 use ng_gateway_sdk::{
-    admission::ByteBudget,
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
@@ -571,10 +576,30 @@ impl MmsCatalog {
         Ok(result)
     }
 }
+/// Precompiled immutable MMS polling plan holding pre-grouped root projections.
+#[derive(Debug)]
+struct CompiledMmsPlan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+    roots: Arc<[(usize, Box<[usize]>)]>,
+    point_count: u32,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledMmsPlan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
 pub(crate) struct Job {
     /// Actual SDK projection storage stays in the queued/running owner.
     pub output: CollectionOutput,
-    pub indices: Arc<[usize]>,
+    pub roots: Arc<[(usize, Box<[usize]>)]>,
     pub context: CollectionContext,
     pub deadline: Instant,
     pub reply: Sender<DriverResult<CollectionOutcome>>,
@@ -590,6 +615,8 @@ pub(crate) struct ControlJob {
 pub(crate) struct Live {
     pub generation: IngressGeneration,
     pub calling_window: u16,
+    pub send_bound: usize,
+    pub receive_bound: usize,
     pub tx: MpscSender<Job>,
     pub control_tx: MpscSender<ControlJob>,
     pub query_tx: MpscSender<QueryOwnerJob>,
@@ -756,9 +783,76 @@ impl SouthwardHandle for MmsHandle {
             })
             .unwrap_or_else(CollectorConcurrencyProfile::serial)
     }
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        if self.channel.collection_type == CollectionType::Report {
+            return Some(SessionCapabilities::static_default());
+        }
+        let live = self.live.load_full()?;
+        Some(SessionCapabilities {
+            version: CapabilityVersion::initial(),
+            pdu_bytes: live
+                .send_bound
+                .min(live.receive_bound)
+                .min(u32::MAX as usize) as u32,
+            namespace_version: 0,
+            max_items_per_request: self.channel.config.limits.max_roots.min(u32::MAX as usize)
+                as u32,
+            max_in_flight_requests: live.calling_window,
+        })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        if self.channel.collection_type == CollectionType::Report {
+            return Err(config_error(
+                "report channels cannot start a polling collection",
+            ));
+        }
+        let indices = self.catalog.indices(items)?;
+        let point_count =
+            u32::try_from(indices.len()).map_err(|_| config_error("Poll point quota overflow"))?;
+        let mut devices = Vec::with_capacity(items.len());
+        let mut retained = mem::size_of::<CompiledMmsPlan>();
+        for (device, _) in items {
+            let name: Arc<str> = Arc::from(device.device_name());
+            retained = retained
+                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
+                .saturating_add(name.len());
+            devices.push((device.id(), name));
+        }
+
+        let mut pairs = Vec::with_capacity(indices.len());
+        for index in indices {
+            pairs.push((self.catalog.point_roots[index], index));
+        }
+        pairs.sort_unstable();
+        let mut roots = Vec::new();
+        for group in pairs.chunk_by(|left, right| left.0 == right.0) {
+            let root_points: Box<[usize]> = group.iter().map(|(_, index)| *index).collect();
+            retained = retained
+                .saturating_add(mem::size_of::<(usize, Box<[usize]>)>())
+                .saturating_add(root_points.len().saturating_mul(mem::size_of::<usize>()));
+            roots.push((group[0].0, root_points));
+        }
+
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        Ok(Arc::new(CompiledMmsPlan {
+            cache_key: plan_key,
+            devices: devices.into_boxed_slice(),
+            roots: Arc::from(roots.into_boxed_slice()),
+            point_count,
+            lease,
+        }))
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         if self.channel.collection_type == CollectionType::Report {
@@ -766,7 +860,9 @@ impl SouthwardHandle for MmsHandle {
                 "report channels cannot start a polling collection",
             ));
         }
-        let indices = self.catalog.indices(items)?;
+        let compiled = plan
+            .downcast_ref::<CompiledMmsPlan>()
+            .ok_or_else(|| config_error("Unexpected compiled IEC 61850 MMS collection plan"))?;
         let live = self
             .live
             .load_full()
@@ -786,13 +882,13 @@ impl SouthwardHandle for MmsHandle {
         let context = context.with_deadline(deadline);
         let output = CollectionOutput::new(
             &context,
-            items
+            compiled
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             1,
         )?;
-        let count =
-            u32::try_from(indices.len()).map_err(|_| config_error("Poll point quota overflow"))?;
+        let count = compiled.point_count;
         let (reply, receive) = oneshot::channel();
         context
             .run(async {
@@ -802,7 +898,7 @@ impl SouthwardHandle for MmsHandle {
                 live.tx
                     .send(Job {
                         output: output.with_permit(permit)?,
-                        indices: indices.into(),
+                        roots: Arc::clone(&compiled.roots),
                         context: context.clone(),
                         deadline,
                         reply,

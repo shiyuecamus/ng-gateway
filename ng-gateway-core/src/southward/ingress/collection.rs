@@ -1,20 +1,22 @@
 //! Host ownership of polling attempts and cancellation-safe freshness disposition.
 
 use super::{
-    collection_fences::ConfiguredPointIds, preparation::PollingResult, BatchInput,
-    ChannelSampleIngress, PreparedBatches, PublicationAuthority, SessionFence,
+    collection_fences::ConfiguredPointIds,
+    preparation::{BatchInput, PollingResult, PreparedBatches},
+    ChannelSampleIngress, PublicationAuthority, SessionFence,
 };
 use crate::{
     collector::preparation_observer::Probe,
     dirty_observation::DirtyBatch,
     performance_observer::{self, IngressCounts, IngressStart},
-    southward::{snapshot_observation, SouthwardRuntime},
+    southward::{
+        snapshot_observation,
+        state::{pages::SlotValue, slots::ChannelTopologySnapshot, ChannelStateStore},
+        SouthwardRuntime,
+    },
 };
 use chrono::Utc;
-use ng_gateway_models::{
-    sample::{Freshness, SampleUpdateKind},
-    value::NGValue,
-};
+use ng_gateway_models::sample::Freshness;
 use ng_gateway_native::{collection_observation, operation::NativeObject};
 use ng_gateway_sdk::{
     collection::{
@@ -136,18 +138,20 @@ impl Drop for CollectionAttempt {
 }
 
 impl ChannelSampleIngress {
-    /// Build coverage once, before queueing, and retain host failure semantics
-    /// even when no variable metadata can be admitted.
+    /// Build coverage once using the channel activation's generational `PointKey`s,
+    /// retaining host failure semantics even when no variable metadata can be admitted.
     pub(crate) fn collection_plan(
         &self,
         items: &[CollectItem],
         probe: Option<Probe>,
     ) -> Result<Arc<CollectionPlan>, IngressError> {
         let runtime = self.runtime()?;
+        let store = self.require_state_store()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         if !session.active || session.revoked {
             return Err(IngressError::Inactive);
         }
+        let version = store.load_full();
         for (device, points) in items {
             for point in points.iter() {
                 if point.device_id() != device.id() {
@@ -155,11 +159,19 @@ impl ChannelSampleIngress {
                         point_id: point.id(),
                     });
                 }
+                let meta = version.topology.point_by_id(point.id()).ok_or(
+                    IngressError::UnregisteredPoint {
+                        point_id: point.id(),
+                    },
+                )?;
                 self.validate_collection_point(
                     &runtime,
+                    &version.topology,
                     CollectionPointSpec {
                         device_id: device.id(),
                         point_id: point.id(),
+                        key: meta.key,
+                        scope: meta.fixed_scope(),
                         point_key: point.key(),
                         kind: point.r#type(),
                     },
@@ -167,7 +179,19 @@ impl ChannelSampleIngress {
             }
         }
         let plan = {
-            let build = || CollectionPlan::from_items(items, runtime.pending_ingress.sdk().clone());
+            let topology = &version.topology;
+            let build = || {
+                CollectionPlan::from_items_with_resolver(
+                    items,
+                    runtime.pending_ingress.sdk().clone(),
+                    |_device_id, point_id, _kind| {
+                        let meta = topology.point_by_id(point_id).ok_or_else(|| {
+                            DriverError::ValidationError("unregistered collection point".into())
+                        })?;
+                        Ok((meta.key, meta.fixed_scope()))
+                    },
+                )
+            };
             match probe {
                 Some(probe) => probe.coverage(build),
                 None => build(),
@@ -176,19 +200,13 @@ impl ChannelSampleIngress {
         match plan {
             Ok(plan) => Ok(plan),
             Err(DriverError::ResourceExhausted { .. }) => {
-                self.publish_failed_coverage(
-                    &runtime,
-                    &mut session,
-                    items.iter().flat_map(|(_, points)| {
-                        points.iter().map(|point| CollectionPointSpec {
-                            device_id: point.device_id(),
-                            point_id: point.id(),
-                            point_key: point.key(),
-                            kind: point.r#type(),
-                        })
-                    }),
-                    None,
-                )?;
+                let mut failed_ids = Vec::new();
+                for (_, points) in items {
+                    for point in points.iter() {
+                        failed_ids.push((point.id(), point.key()));
+                    }
+                }
+                self.publish_failed_coverage(&store, &mut session, &failed_ids, None)?;
                 Err(IngressError::BudgetExceeded {
                     scope: "collection metadata",
                     limit: runtime.pending_ingress.host().limit(),
@@ -201,24 +219,23 @@ impl ChannelSampleIngress {
         }
     }
 
-    /// Validate borrowed or admitted coverage against the current configuration.
     fn validate_collection_point(
         &self,
         runtime: &SouthwardRuntime,
+        topology: &ChannelTopologySnapshot,
         point: CollectionPointSpec<'_>,
     ) -> Result<(), IngressError> {
-        let registered = runtime
-            .index
-            .point_entries_by_id
-            .get(&point.point_id)
+        let meta = topology
+            .point_by_id(point.point_id)
             .ok_or(IngressError::UnregisteredPoint {
                 point_id: point.point_id,
             })?;
-        let meta = &registered.meta;
         if meta.channel_id != self.channel_id
             || meta.device_id != point.device_id
+            || meta.key != point.key
             || meta.point_key.as_ref() != point.point_key
             || meta.point_type != point.kind
+            || meta.fixed_scope != point.scope
         {
             return Err(IngressError::InvalidSample {
                 point_id: point.point_id,
@@ -238,7 +255,16 @@ impl ChannelSampleIngress {
         Ok(())
     }
 
-    /// Register coverage before waiting for global, FFI or native admission.
+    /// Preview the next positive collection attempt identifier for preparation tracing.
+    pub(crate) fn peek_next_attempt(&self) -> Result<u64, IngressError> {
+        let session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        session
+            .next_collection
+            .checked_add(1)
+            .ok_or(IngressError::RevisionExhausted)
+    }
+
+    /// Register coverage before waiting for global, FFI, or native admission.
     pub(crate) fn begin_collection(
         self: &Arc<Self>,
         expected: Arc<CollectionPlan>,
@@ -246,6 +272,7 @@ impl ChannelSampleIngress {
         cancel: CancellationToken,
     ) -> Result<CollectionAttempt, IngressError> {
         let runtime = self.runtime()?;
+        let store = self.require_state_store()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         if !session.active || session.revoked {
             return Err(IngressError::Inactive);
@@ -253,9 +280,6 @@ impl ChannelSampleIngress {
         if !expected.is_admitted_by(runtime.pending_ingress.sdk()) {
             return Err(IngressError::Unavailable);
         }
-        // Even an already expired attempt must retain a host failure owner.
-        // Context::remaining prevents dispatch; dropping the owner still marks
-        // the expected points stale when planning exhausted the original budget.
         let generation = IngressGeneration {
             config_epoch: self.config_epoch,
             session_epoch: session.session_epoch,
@@ -264,8 +288,9 @@ impl ChannelSampleIngress {
             .next_collection
             .checked_add(1)
             .ok_or(IngressError::RevisionExhausted)?;
+        let version = store.load_full();
         for point in expected.points() {
-            self.validate_collection_point(&runtime, point.into())?;
+            self.validate_collection_point(&runtime, &version.topology, point.into())?;
         }
         let admission = session
             .collections
@@ -297,12 +322,12 @@ impl ChannelSampleIngress {
         let context = match admission {
             Ok(context) => context,
             Err(cause) => {
-                self.publish_failed_coverage(
-                    &runtime,
-                    &mut session,
-                    expected.points().iter().map(CollectionPointSpec::from),
-                    None,
-                )?;
+                let failed: Vec<(i32, &str)> = expected
+                    .points()
+                    .iter()
+                    .map(|p| (p.point_id, p.point_key.as_ref()))
+                    .collect();
+                self.publish_failed_coverage(&store, &mut session, &failed, None)?;
                 return Err(cause);
             }
         };
@@ -346,6 +371,7 @@ impl ChannelSampleIngress {
         ingress_started: Option<IngressStart>,
     ) -> Result<CollectionReceipt, IngressError> {
         let runtime = self.runtime()?;
+        let store = self.require_state_store()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         self.validate_collection(&session, context)?;
         if context.remaining().is_err() {
@@ -378,6 +404,7 @@ impl ChannelSampleIngress {
         let mut batches = PreparedBatches::new(
             self,
             &runtime,
+            &store,
             context.identity().generation,
             BatchInput::Collection(result),
             None,
@@ -392,7 +419,7 @@ impl ChannelSampleIngress {
                 PointCollectionStatus::Observed => observations += 1,
                 PointCollectionStatus::Missing => {
                     failed_points += 1;
-                    batches.push_missing(self, &runtime, point)?;
+                    batches.push_missing(&store, point)?;
                 }
                 PointCollectionStatus::Unavailable => {
                     failed_points += 1;
@@ -402,10 +429,11 @@ impl ChannelSampleIngress {
         if context.remaining().is_err() {
             return Err(IngressError::CollectionExpired);
         }
-        let devices = snapshot_observation::publication_devices(|| batches.batches.len());
+        let devices = snapshot_observation::publication_devices(|| batches.device_count);
         let mut dirty = DirtyBatch::offered(self.channel_id, || context.identity());
-        let _committed = self.commit_batches(
+        let committed = self.commit_batches(
             &runtime,
+            &store,
             batches,
             PublicationAuthority::Poll(context),
             dirty.as_mut(),
@@ -422,13 +450,13 @@ impl ChannelSampleIngress {
         self.bus.notify();
         {
             if let Some(devices) = devices {
-                snapshot_observation::published(context, devices, observations, |device, point| {
-                    let snapshot = runtime.device_snapshots.get(&device)?;
-                    let Some(NGValue::UInt16(value)) = snapshot.entry(point)?.sample.value.as_ref()
-                    else {
-                        return None;
-                    };
-                    Some(*value)
+                let latest = store.load();
+                snapshot_observation::published(context, devices, observations, |_, point| {
+                    let view = latest.slot_by_point_id(point)?;
+                    match view.slot.value {
+                        SlotValue::UInt16(value) => Some(value),
+                        _ => None,
+                    }
                 });
             }
             drop(session);
@@ -436,7 +464,7 @@ impl ChannelSampleIngress {
                 dirty.committed(
                     observations,
                     failed_points,
-                    _committed.receipt.changed_samples,
+                    committed.receipt.changed_samples,
                     at,
                 );
             }
@@ -445,17 +473,22 @@ impl ChannelSampleIngress {
                     let Some(first) = context.expected().first() else {
                         return 0;
                     };
-                    let Some(snapshot) = runtime.device_snapshots.get(&first.device_id) else {
-                        return 0;
-                    };
-                    context.expected().iter().filter(|point| {
-                        let address = point.point_key.strip_prefix("p1-0-")
-                            .and_then(|value| value.parse::<u16>().ok());
-                        let sample = snapshot.entry(point.point_id)
-                            .and_then(|entry| entry.sample.value.as_ref());
-                        point.device_id == first.device_id
-                            && matches!(sample, Some(NGValue::UInt16(value)) if Some(*value) == address)
-                    }).count()
+                    let latest = store.load();
+                    context
+                        .expected()
+                        .iter()
+                        .filter(|point| {
+                            let address = point
+                                .point_key
+                                .strip_prefix("p1-0-")
+                                .and_then(|value| value.parse::<u16>().ok());
+                            let val = latest
+                                .slot_by_point_id(point.point_id)
+                                .map(|view| &view.slot.value);
+                            point.device_id == first.device_id
+                                && matches!(val, Some(SlotValue::UInt16(value)) if Some(*value) == address)
+                        })
+                        .count()
                 });
             }
             if let Some(published) = ingress_published {
@@ -470,6 +503,7 @@ impl ChannelSampleIngress {
 
     fn fail_collection(&self, context: &CollectionContext) -> Result<(), IngressError> {
         let runtime = self.runtime()?;
+        let store = self.require_state_store()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         if session.revoked
             || !session.active
@@ -478,74 +512,63 @@ impl ChannelSampleIngress {
         {
             return Err(IngressError::ObsoleteGeneration);
         }
+        let _ = runtime;
+        let failed: Vec<(i32, &str)> = context
+            .expected()
+            .iter()
+            .map(|point| (point.point_id, point.point_key.as_ref()))
+            .collect();
         self.publish_failed_coverage(
-            &runtime,
+            &store,
             &mut session,
-            context.expected().iter().map(CollectionPointSpec::from),
+            &failed,
             Some(context.identity().attempt),
         )
     }
 
-    /// Borrow configured coverage even at exhausted capacity. Preflight the whole
-    /// still-owned set before publishing any revision under the same group guard.
-    fn publish_failed_coverage<'a>(
+    /// Atomically mark still-owned failed points stale via one `ChannelStateStore` commit.
+    fn publish_failed_coverage(
         &self,
-        runtime: &SouthwardRuntime,
+        store: &ChannelStateStore,
         session: &mut SessionFence,
-        points: impl Iterator<Item = CollectionPointSpec<'a>> + Clone,
+        points: &[(i32, &str)],
         attempt: Option<u64>,
     ) -> Result<(), IngressError> {
-        let publication = self.snapshot_group_gate.write();
         let owns = |session: &SessionFence, id: i32| {
             attempt.is_none_or(|attempt| session.collections.is_current(id, attempt))
         };
-        let exhausted = points.clone().any(|point| {
-            owns(session, point.point_id)
-                && runtime
-                    .device_snapshots
-                    .get(&point.device_id)
-                    .is_some_and(|snapshot| {
-                        snapshot.entry(point.point_id).is_some_and(|entry| {
-                            entry.sample.point_key.as_ref() == point.point_key
-                                && entry.sample.freshness != Freshness::Stale
-                                && entry.revision == u64::MAX
-                        })
-                    })
-        });
-        let now = Utc::now();
-        let mut changed = false;
-        for point in points {
-            if !owns(session, point.point_id) {
+        let current = store.load_full();
+        let mut target_slots = Vec::new();
+        let mut exhausted = false;
+
+        for &(point_id, point_key) in points {
+            if !owns(session, point_id) {
                 continue;
             }
-            // Exhausted revisions still revoke authority to accept a late result.
-            session.collections.invalidate(point.point_id);
-            if exhausted {
+            session.collections.invalidate(point_id);
+            let Some(meta) = current.topology.point_by_id(point_id) else {
+                continue;
+            };
+            if meta.point_key.as_ref() != point_key {
                 continue;
             }
-            let Some(mut snapshot) = runtime.device_snapshots.get_mut(&point.device_id) else {
-                continue;
-            };
-            let Some(entry) = snapshot.entry_mut(point.point_id) else {
-                continue;
-            };
-            if entry.sample.point_key.as_ref() == point.point_key
-                && entry.sample.freshness != Freshness::Stale
-            {
-                entry.revision += 1;
-                entry.sample.freshness = Freshness::Stale;
-                entry.sample.update_kind = SampleUpdateKind::Freshness;
-                entry.sample.state_changed_at = now;
-                snapshot.last_update = now;
-                snapshot.wake_pending = true;
-                changed = true;
+            if let Some(slot) = current.tree.get(meta.local_slot) {
+                if slot.flags.freshness() != Freshness::Stale {
+                    if slot.revisions.semantic == u64::MAX {
+                        exhausted = true;
+                    } else {
+                        target_slots.push(meta.local_slot);
+                    }
+                }
             }
         }
-        drop(publication);
         if exhausted {
             return Err(IngressError::RevisionExhausted);
         }
-        if changed {
+        let changed = store.mark_slots_stale(&target_slots, Utc::now(), |view| {
+            view.slot.flags.freshness() != Freshness::Stale
+        })?;
+        if changed != 0 {
             self.bus.notify();
         }
         Ok(())

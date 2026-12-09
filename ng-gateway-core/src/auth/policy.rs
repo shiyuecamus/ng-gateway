@@ -1,7 +1,7 @@
 //! Bounded immutable role grants, keyed by stable SQL identity and explicit namespace.
 use chrono::Utc;
 use ng_gateway_domain::{
-    authentication::{AuthorizationDecision, Permission},
+    authentication::{AuthorizationDecision, EffectivePermissionProjection, Permission},
     domain::{
         auth_session::{AuthorizationSnapshot, AuthorizationUser},
         resource_quota::{
@@ -12,6 +12,7 @@ use ng_gateway_domain::{
     rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::AuthorizationPolicyQuotaLimits,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -100,6 +101,93 @@ impl PolicySnapshot {
             policy_revision: self.revision,
         })
     }
+
+    /// Evaluate authorization and compute the canonical SHA-256 effective permission projection
+    /// key over `(policy_generation, effective_visibility_outcomes)` without hashing raw role codes
+    /// or user identifiers (P06.16, P06.20).
+    pub fn effective_projection(
+        &self,
+        user_id: i32,
+        generation: i64,
+        permission: &Permission,
+    ) -> Result<EffectivePermissionProjection, AuthError> {
+        let user = self.users.get(&user_id).ok_or(AuthError::InvalidSession)?;
+        let identity_valid = user.generation == generation && !user.bootstrap_required;
+        let allowed = identity_valid && self.permits(user_id, permission);
+        let mut hasher = Sha256::new();
+        hasher.update(b"ng-gateway:ws-effective-projection:v1\0");
+        hasher.update(self.revision.to_le_bytes());
+        hasher.update([u8::from(allowed)]);
+        self.hash_effective_projection(&mut hasher, user_id, identity_valid, permission);
+        let digest = hasher.finalize();
+        let mut cache_projection_key = [0u8; 32];
+        cache_projection_key.copy_from_slice(&digest);
+        Ok(EffectivePermissionProjection {
+            allowed,
+            policy_generation: self.revision,
+            cache_projection_key,
+        })
+    }
+
+    /// Deterministically hash the effective visibility outcomes of `permission` without leaking
+    /// raw role names or user IDs into the cache key.
+    fn hash_effective_projection(
+        &self,
+        hasher: &mut Sha256,
+        user_id: i32,
+        identity_valid: bool,
+        permission: &Permission,
+    ) {
+        match permission {
+            Permission::All(children) => {
+                hasher.update(b"all:");
+                hasher.update((children.len() as u64).to_le_bytes());
+                for child in children {
+                    self.hash_effective_projection(hasher, user_id, identity_valid, child);
+                }
+            }
+            Permission::Any(children) => {
+                // Hash the canonical effective capability targets and the overall effective grant
+                // rather than which specific role code satisfied the disjunction.
+                let granted = identity_valid && self.permits(user_id, permission);
+                hasher.update(b"any:");
+                hasher.update([u8::from(granted)]);
+                let mut targets = Vec::new();
+                collect_effective_targets(children, &mut targets);
+                targets.sort_unstable();
+                targets.dedup();
+                hasher.update((targets.len() as u64).to_le_bytes());
+                for target in targets {
+                    hasher.update((target.len() as u64).to_le_bytes());
+                    hasher.update(target.as_bytes());
+                }
+            }
+            Permission::AnyRole(_) => {
+                let granted = identity_valid && self.permits(user_id, permission);
+                hasher.update(b"role_gate:");
+                hasher.update([u8::from(granted)]);
+            }
+            Permission::Resource {
+                resource,
+                operation,
+            } => {
+                let granted = identity_valid && self.permits(user_id, permission);
+                hasher.update(b"res:");
+                hasher.update([u8::from(granted)]);
+                hasher.update((resource.len() as u64).to_le_bytes());
+                hasher.update(resource.as_bytes());
+                hasher.update((operation.len() as u64).to_le_bytes());
+                hasher.update(operation.as_bytes());
+            }
+            Permission::Scope(scope) => {
+                let granted = identity_valid && self.permits(user_id, permission);
+                hasher.update(b"scope:");
+                hasher.update([u8::from(granted)]);
+                hasher.update((scope.len() as u64).to_le_bytes());
+                hasher.update(scope.as_bytes());
+            }
+        }
+    }
     fn has_role(&self, user: i32, code: &str) -> bool {
         self.roles.get(code).is_some_and(|id| {
             self.memberships
@@ -132,6 +220,28 @@ impl PolicySnapshot {
                 operation,
             } => self.grant(user, "resource", resource, operation),
             Permission::Scope(scope) => self.grant(user, "scope", scope, "access"),
+        }
+    }
+}
+
+/// Collect canonical resource/scope targets from a `Permission::Any` tree, deliberately excluding
+/// raw role codes so different roles granting identical effective visibility share cache keys.
+fn collect_effective_targets(permissions: &[Permission], out: &mut Vec<String>) {
+    for perm in permissions {
+        match perm {
+            Permission::Any(children) | Permission::All(children) => {
+                collect_effective_targets(children, out);
+            }
+            Permission::AnyRole(_) => {}
+            Permission::Resource {
+                resource,
+                operation,
+            } => {
+                out.push(format!("r:{resource}:{operation}"));
+            }
+            Permission::Scope(scope) => {
+                out.push(format!("s:{scope}"));
+            }
         }
     }
 }
@@ -286,6 +396,101 @@ mod tests {
             !snapshot
                 .authorize(1, 7, &Permission::AnyRole(vec!["SYSTEM_ADMIN".into()]))?
                 .allowed
+        );
+        Ok(())
+    }
+
+    /// Two users with distinct role names granting identical effective device monitor visibility
+    /// share the exact same `cache_projection_key`, while policy generation advance or revocation
+    /// isolates the projection immediately (P06.16, P06.20).
+    #[test]
+    fn effective_projection_shares_across_roles_and_isolates_policy_generation_or_revocation(
+    ) -> Result<(), AuthError> {
+        let build = |revision: i64, revoke_viewer: bool| -> Result<PolicySnapshot, AuthError> {
+            let mut policies = vec![
+                AuthorizationPolicy {
+                    role: "PLANT_VIEWER".into(),
+                    object: "monitor:read".into(),
+                    action: "access".into(),
+                    kind: "scope".into(),
+                },
+                AuthorizationPolicy {
+                    role: "PLANT_VIEWER".into(),
+                    object: "device:7:read".into(),
+                    action: "access".into(),
+                    kind: "scope".into(),
+                },
+            ];
+            if revoke_viewer {
+                policies.pop();
+            }
+            PolicySnapshot::new(AuthorizationSnapshot {
+                revision,
+                charged_entries: 6,
+                charged_bytes: 512,
+                users: vec![
+                    AuthorizationUser {
+                        user_id: 1,
+                        generation: 1,
+                        bootstrap_required: false,
+                    },
+                    AuthorizationUser {
+                        user_id: 2,
+                        generation: 1,
+                        bootstrap_required: false,
+                    },
+                ],
+                roles: vec![
+                    AuthorizationRole {
+                        role_id: 1,
+                        code: "SYSTEM_ADMIN".into(),
+                    },
+                    AuthorizationRole {
+                        role_id: 2,
+                        code: "PLANT_VIEWER".into(),
+                    },
+                ],
+                memberships: vec![(1, 1), (2, 2)],
+                policies,
+            })
+        };
+
+        let monitor_dev7 = Permission::All(vec![
+            Permission::Any(vec![
+                Permission::AnyRole(vec!["SYSTEM_ADMIN".into()]),
+                Permission::Scope("monitor:read".into()),
+            ]),
+            Permission::Any(vec![
+                Permission::AnyRole(vec!["SYSTEM_ADMIN".into()]),
+                Permission::Scope("device:7:read".into()),
+            ]),
+        ]);
+
+        let rev1 = build(1, false)?;
+        let admin_p1 = rev1.effective_projection(1, 1, &monitor_dev7)?;
+        let viewer_p1 = rev1.effective_projection(2, 1, &monitor_dev7)?;
+        assert!(admin_p1.allowed && viewer_p1.allowed);
+        assert_eq!(admin_p1.policy_generation, 1);
+        assert_eq!(
+            admin_p1.cache_projection_key, viewer_p1.cache_projection_key,
+            "different role names with identical effective visibility must share projection key"
+        );
+
+        let rev2 = build(2, false)?;
+        let admin_p2 = rev2.effective_projection(1, 1, &monitor_dev7)?;
+        assert_ne!(
+            admin_p1.cache_projection_key, admin_p2.cache_projection_key,
+            "policy generation advance must change projection key"
+        );
+
+        let rev3_revoked = build(3, true)?;
+        let admin_p3 = rev3_revoked.effective_projection(1, 1, &monitor_dev7)?;
+        let viewer_p3 = rev3_revoked.effective_projection(2, 1, &monitor_dev7)?;
+        assert!(admin_p3.allowed);
+        assert!(!viewer_p3.allowed);
+        assert_ne!(
+            admin_p3.cache_projection_key, viewer_p3.cache_projection_key,
+            "revoked user must never share projection key with authorized user"
         );
         Ok(())
     }

@@ -114,7 +114,7 @@ pub(super) fn web_startup(
         management: WebManagement {
             capabilities: gateway.capabilities(),
             metrics: Arc::clone(gateway) as Arc<dyn MetricsSource>,
-            monitor_snapshots: gateway.monitor_snapshots(),
+            runtime_observation: gateway.runtime_observation(),
             runtime_quotas: Arc::clone(gateway) as Arc<dyn RuntimeQuotas>,
             scoped_logging,
             scoped_log_targets: repository.scoped_log_targets(),

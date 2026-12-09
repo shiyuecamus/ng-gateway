@@ -428,6 +428,8 @@ async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> AnyhowResul
     handle.live.store(Some(Arc::new(Live {
         generation: GENERATION,
         calling_window: 1,
+        send_bound: 65536,
+        receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
         query_tx: tx,
@@ -657,7 +659,7 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
                 .collect();
             let items = vec![(device, points)];
             let (poll, observation) = tokio::join!(
-                handle.collect_data(&items, collection_context(&items)?),
+                collect_compiled(&handle, &items, collection_context(&items)?),
                 observe(
                     &handle,
                     query::TYPE,

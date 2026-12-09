@@ -69,7 +69,7 @@ impl Forwarder {
             move || {
                 async move {
                 let interval = Duration::from_millis(
-                    south.runtime.snapshot_gc.cfg.ingress_retry_interval_ms(),
+                    south.runtime.southward_cfg.ingress_retry_interval_ms(),
                 );
                 let mut retry = time::interval(interval);
                 retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -85,18 +85,24 @@ impl Forwarder {
                     if bus.take_lifecycle_dirty() || periodic || final_pass {
                         north.reconcile_device_lifecycle().await;
                     }
-                    let pending = south.take_pending_snapshot_dispatches();
-                    let offered = pending.len();
-                    let mut deferred = 0;
-                    for dispatch in pending {
-                        let device = dispatch.data.device_id();
-                        if !north.route_snapshot(dispatch).await {
-                            south.retry_snapshot_dispatch(device);
-                            deferred += 1;
-                        }
-                        tokio_task::consume_budget().await;
-                    }
+                    let mut offered = 0u64;
+                    let mut deferred = 0u64;
                     if final_pass {
+                        // On final shutdown pass, drain all pending bounded batches cleanly
+                        // without re-dirtying southward state across healthy sinks.
+                        loop {
+                            let pending = south.take_pending_canonical_batches();
+                            if pending.is_empty() {
+                                break;
+                            }
+                            offered += pending.len() as u64;
+                            for batch in pending {
+                                if !north.route_canonical_batch(&batch) {
+                                    deferred += 1;
+                                }
+                                tokio_task::consume_budget().await;
+                            }
+                        }
                         if before == i64::MAX as u64 || before != bus.publication_wakes() {
                             return Err(NGError::ShutdownError(
                                 "source publication crossed the final forwarding fence".into(),
@@ -104,13 +110,21 @@ impl Forwarder {
                         }
                         end.set(ForwardingWatermark {
                             publication_wakes: before,
-                            final_dispatches: offered as u64,
-                            fully_admitted_dispatches: (offered - deferred) as u64,
+                            final_dispatches: offered,
+                            fully_admitted_dispatches: offered.saturating_sub(deferred),
                         })
                         .map_err(|_| {
                             NGError::InvalidStateError("telemetry watermark already sealed".into())
                         })?;
                         return Ok(());
+                    }
+                    let pending = south.take_pending_canonical_batches();
+                    for batch in pending {
+                        let _ = north.route_canonical_batch(&batch);
+                        tokio_task::consume_budget().await;
+                    }
+                    if south.has_pending_canonical_batches() {
+                        bus.notify();
                     }
                 }
             }

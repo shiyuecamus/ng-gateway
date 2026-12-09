@@ -11,14 +11,19 @@ use ::anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use ::tracing::Span;
 use ::uuid::Uuid;
 use control_context::{Input, JournalProbe};
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlTarget,
     },
+    error::DriverResult,
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
@@ -30,7 +35,7 @@ use ng_gateway_sdk::{
         supervised::SupervisedDriver,
         transport::noop::NoopSouthwardTransportMeter,
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
-        Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        CollectItem, Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::{
         observer::Observer,
@@ -418,11 +423,13 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
             )
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
-        let mut read = Box::pin(driver.collect_data(&items, collection(1)?));
+        let mut read = Box::pin(collect_compiled(&driver, &items, collection(1)?));
         tokio::select! {result=&mut read=>return Err(anyhow::anyhow!("read completed before drop: {result:?}")),result=observed=>result?};
         drop(read);
         wait_attempt(&mut state, 2).await?;
-        assert!(driver.collect_data(&items, collection(1)?).await.is_err());
+        assert!(collect_compiled(&driver, &items, collection(1)?)
+            .await
+            .is_err());
         for expected in [41, 73, 99] {
             if expected != 41 {
                 let value = NGValue::Int32(expected);
@@ -492,7 +499,7 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 };
                 assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
             }
-            let outcome = driver.collect_data(&items, collection(2)?).await?;
+            let outcome = collect_compiled(&driver, &items, collection(2)?).await?;
             assert!(outcome.fully_observed());
             let got = outcome
                 .data()
@@ -508,7 +515,9 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         }
         driver.stop().await?;
         driver.stop().await?;
-        assert!(driver.collect_data(&items, collection(2)?).await.is_err());
+        assert!(collect_compiled(&driver, &items, collection(2)?)
+            .await
+            .is_err());
         Ok::<_, AnyhowError>(())
     };
     let (operation, target) = tokio::join!(operation, target);
@@ -516,6 +525,30 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
     target?;
     assert_eq!(frames.load(Ordering::Acquire), 7);
     Ok(())
+}
+
+async fn collect_compiled(
+    driver: &impl Driver,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let generation = context.identity().generation;
+    let caps = driver
+        .session_capabilities(generation)?
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::from_raw(generation.session_epoch)
+            .unwrap_or_else(SessionGeneration::initial),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled =
+        driver.compile_collection_plan(generation, items, context.plan(), key, &budget)?;
+    driver.execute_compiled_plan(&compiled, context).await
 }
 
 async fn wait_attempt(

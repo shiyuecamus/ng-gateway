@@ -4,7 +4,7 @@ P01 正在主仓执行，依赖 [P00](phase-00-baseline.md)。[确认版 V2](../
 
 负责范围：T03—T11、T14、T16、T19、T32、T50、T54、T57—T60、T65。后续阶段不得承担这里遗漏的范式/契约/边界整改。
 
-[本阶段完成条件](../../../ng-gateway-xtask/verification/exit-criteria.md)规定当前交付验收的有限范围和七个正式入口。主仓及其 UI 子模块使用同一套正常构建与验证流程。
+[本阶段完成条件](../../../ng-gateway-xtask/verification/exit-criteria.md)规定当前交付验收的有限范围和七个正式入口。主仓及其 UI 子模块使用同一套正常构建与验证流程。构建目录和证据留存遵守 [构建目录与证据](../../../ng-gateway-xtask/verification/build-artifacts.md)。
 
 ## 1. 为什么必须首先做
 

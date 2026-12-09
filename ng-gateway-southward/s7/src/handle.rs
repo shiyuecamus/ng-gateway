@@ -14,17 +14,24 @@ use super::{
 };
 use crate::control;
 use arc_swap::ArcSwapOption;
+use bytes::Bytes;
 use chrono::Utc;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         phase::ControlSendPhase,
     },
+    generation::CapabilityVersion,
     sample::PointSample,
     value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -33,10 +40,31 @@ use ng_gateway_sdk::{
         RuntimePoint,
     },
 };
-use ng_proto_s7::scalar::ScalarType;
-use std::sync::Arc;
+use ng_proto_s7::{planner::ReadPlan, scalar::ScalarType, variable::Variable};
+use std::{mem, sync::Arc};
 use tokio::time::{timeout, Duration};
 use tracing::instrument;
+
+/// Precompiled immutable S7 collection plan for one channel group and negotiated session.
+#[derive(Debug)]
+struct CompiledS7Plan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+    points: Box<[Arc<S7Point>]>,
+    read_plan: Option<ReadPlan>,
+    frames: Box<[Bytes]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledS7Plan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
 
 /// S7 data-plane handle published when the protocol session is Ready.
 pub struct S7Handle {
@@ -95,71 +123,130 @@ impl SouthwardHandle for S7Handle {
             .map(|d| CollectionGroupKey::from_u64(Self::KIND_S7_CHANNEL, d.channel_id as u64))
     }
 
-    #[instrument(level = "debug", skip_all)]
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        let session = self.session.load_full()?;
+        let setup = session.negotiated_setup()?;
+        Some(SessionCapabilities {
+            version: CapabilityVersion::initial(),
+            pdu_bytes: u32::from(setup.pdu_len),
+            namespace_version: 0,
+            max_items_per_request: session.max_items_per_request().min(u32::MAX as usize) as u32,
+            max_in_flight_requests: setup.amq_caller,
+        })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        if items.is_empty() {
+            return Err(DriverError::ValidationError(
+                "compile_collection_plan called with empty items".to_string(),
+            ));
+        }
+
+        let mut devices = Vec::with_capacity(items.len());
+        let mut s7_points = Vec::new();
+        let mut retained = mem::size_of::<CompiledS7Plan>();
+
+        for (dev_any, points_any) in items {
+            let dev = dev_any
+                .downcast_ref::<S7Device>()
+                .ok_or(DriverError::ConfigurationError(
+                    "RuntimeDevice is not S7Device for S7Handle".into(),
+                ))?;
+            if dev.channel_id != self.inner.id {
+                return Err(DriverError::ConfigurationError(
+                    "S7 collection device belongs to another channel".into(),
+                ));
+            }
+            let dev_name: Arc<str> = Arc::from(dev.device_name.as_str());
+            retained = retained
+                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
+                .saturating_add(dev_name.len());
+            devices.push((dev.id, dev_name));
+
+            for p_any in points_any.iter() {
+                let p = Arc::clone(p_any).downcast_arc::<S7Point>().map_err(|_| {
+                    DriverError::ConfigurationError(
+                        "S7 collection contains another point type".into(),
+                    )
+                })?;
+                if p.device_id != dev.id {
+                    return Err(DriverError::ConfigurationError(
+                        "S7 collection point belongs to another device".into(),
+                    ));
+                }
+                if !p.readable() {
+                    continue;
+                }
+                retained = retained.saturating_add(mem::size_of::<Arc<S7Point>>());
+                s7_points.push(p);
+            }
+        }
+
+        let (read_plan, frames) = if s7_points.is_empty() {
+            (None, Vec::new())
+        } else {
+            let session = self.load_session()?;
+            let addresses = s7_points.iter().map(|p| &p.address).collect::<Vec<_>>();
+            let (plan, frames) = session
+                .compile_read_plan(&addresses)
+                .map_err(|e| DriverError::ExecutionError(e.to_string()))?;
+            for batch in &plan.batches {
+                retained = retained
+                    .saturating_add(mem::size_of::<Vec<Variable>>())
+                    .saturating_add(batch.len().saturating_mul(mem::size_of::<Variable>()));
+            }
+            for frame in &frames {
+                retained = retained
+                    .saturating_add(mem::size_of::<Bytes>())
+                    .saturating_add(frame.len());
+            }
+            (Some(plan), frames)
+        };
+
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        Ok(Arc::new(CompiledS7Plan {
+            cache_key: plan_key,
+            devices: devices.into_boxed_slice(),
+            points: s7_points.into_boxed_slice(),
+            read_plan,
+            frames: frames.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan.downcast_ref::<CompiledS7Plan>().ok_or_else(|| {
+            DriverError::ConfigurationError("Unexpected compiled S7 collection plan".into())
+        })?;
         let mut output = CollectionOutput::new(
             &context,
-            items
+            compiled
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             0,
         )?;
         let output = context
             .run(async {
-                if items.is_empty() {
-                    return Err(DriverError::ValidationError(
-                        "collect_data called with empty items".to_string(),
-                    ));
-                }
-
-                // Build one merged native point list; output storage is already admitted.
-                let mut s7_points = Vec::new();
-
-                for (dev_any, points_any) in items.iter() {
-                    let dev = dev_any.downcast_ref::<S7Device>().ok_or(
-                        DriverError::ConfigurationError(
-                            "RuntimeDevice is not S7Device for S7Handle".into(),
-                        ),
-                    )?;
-                    if dev.channel_id != self.inner.id {
-                        return Err(DriverError::ConfigurationError(
-                            "S7 collection device belongs to another channel".into(),
-                        ));
-                    }
-
-                    for p_any in points_any.iter() {
-                        let p = Arc::clone(p_any).downcast_arc::<S7Point>().map_err(|_| {
-                            DriverError::ConfigurationError(
-                                "S7 collection contains another point type".into(),
-                            )
-                        })?;
-                        if p.device_id != dev.id {
-                            return Err(DriverError::ConfigurationError(
-                                "S7 collection point belongs to another device".into(),
-                            ));
-                        }
-                        if !p.readable() {
-                            continue;
-                        }
-                        s7_points.push(p);
-                    }
-                }
-
-                if s7_points.is_empty() {
+                let Some(read_plan) = compiled.read_plan.as_ref() else {
                     return Ok(output);
-                }
+                };
 
                 let session = self.load_session()?;
 
-                // Batch read across all points with an outer deadline that caps total
-                // collect_data duration. Without this, N batches each consuming nearly
-                // `read_timeout` could exceed the collection interval by N×.
-                // Outer deadline = 3× read_timeout (min 5 s) to cap the total duration when
-                // AMQ-bounded waves cause `ceil(N / AMQ) × read_timeout` latency.
+                // Outer deadline = 3x read_timeout (min 5 s) to cap the total duration when
+                // AMQ-bounded waves cause `ceil(N / AMQ) x read_timeout` latency.
                 let collect_timeout = Duration::from_millis(
                     self.inner
                         .connection_policy
@@ -167,11 +254,11 @@ impl SouthwardHandle for S7Handle {
                         .saturating_mul(3)
                         .max(5000),
                 );
-                let addresses = s7_points.iter().map(|p| &p.address).collect::<Vec<_>>();
                 let results = match timeout(
                     collect_timeout,
-                    session.read_addresses_typed(
-                        &addresses,
+                    session.execute_compiled_reads(
+                        read_plan,
+                        &compiled.frames,
                         context.deadline(),
                         context.cancellation().clone(),
                     ),
@@ -184,7 +271,7 @@ impl SouthwardHandle for S7Handle {
                 };
 
                 let mut text = BoundedText::default();
-                for (p, it) in s7_points.iter().zip(results.iter()) {
+                for (p, it) in compiled.points.iter().zip(results.iter()) {
                     let (Some(v), Some(received_at)) = (it.item.value.as_ref(), it.received_at)
                     else {
                         continue;

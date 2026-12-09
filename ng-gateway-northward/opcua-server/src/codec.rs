@@ -1,33 +1,34 @@
 //! Gateway samples become native values only after original-domain admission.
 
 use chrono::{TimeZone, Utc};
-use ng_gateway_models::{
-    sample::{Freshness, PointSample, QualityValidity},
-    value::NGValue,
-};
+use ng_gateway_models::sample::{Freshness, QualityValidity};
 use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::delivery_view::{BorrowedPointSample, BorrowedValue};
 use opcua_types::{
     admission::{buffer::ByteBuffer, DecodeScope, Decoded},
     ByteString, DataValue, DateTime, EncodingResult, Error, StatusCode, UAString, Variant,
 };
 use std::io::Write;
 
-/// Admit every real string, binary and boxed timestamp before converting the SDK value.
-pub fn value_to_variant(value: &NGValue, scope: DecodeScope) -> EncodingResult<Decoded<Variant>> {
+/// Admit every real string, binary and boxed timestamp before converting the borrowed value.
+pub fn value_to_variant(
+    value: BorrowedValue<'_>,
+    scope: DecodeScope,
+) -> EncodingResult<Decoded<Variant>> {
     let scalar = match value {
-        NGValue::Boolean(value) => Variant::Boolean(*value),
-        NGValue::Int8(value) => Variant::SByte(*value),
-        NGValue::UInt8(value) => Variant::Byte(*value),
-        NGValue::Int16(value) => Variant::Int16(*value),
-        NGValue::UInt16(value) => Variant::UInt16(*value),
-        NGValue::Int32(value) => Variant::Int32(*value),
-        NGValue::UInt32(value) => Variant::UInt32(*value),
-        NGValue::Int64(value) => Variant::Int64(*value),
-        NGValue::UInt64(value) => Variant::UInt64(*value),
-        NGValue::Float32(value) => Variant::Float(*value),
-        NGValue::Float64(value) => Variant::Double(*value),
-        NGValue::Int128(value) => {
-            // A signed128-bit decimal needs at most40 UTF-8 bytes.
+        BorrowedValue::Boolean(value) => Variant::Boolean(value),
+        BorrowedValue::Int8(value) => Variant::SByte(value),
+        BorrowedValue::UInt8(value) => Variant::Byte(value),
+        BorrowedValue::Int16(value) => Variant::Int16(value),
+        BorrowedValue::UInt16(value) => Variant::UInt16(value),
+        BorrowedValue::Int32(value) => Variant::Int32(value),
+        BorrowedValue::UInt32(value) => Variant::UInt32(value),
+        BorrowedValue::Int64(value) => Variant::Int64(value),
+        BorrowedValue::UInt64(value) => Variant::UInt64(value),
+        BorrowedValue::Float32(value) => Variant::Float(value),
+        BorrowedValue::Float64(value) => Variant::Double(value),
+        BorrowedValue::Int128(value) => {
+            // A signed 128-bit decimal needs at most 40 UTF-8 bytes.
             let mut output = ByteBuffer::new(&scope, 40)?;
             if write!(&mut output, "{value}").is_err() {
                 return Err(Error::new(
@@ -44,17 +45,17 @@ pub fn value_to_variant(value: &NGValue, scope: DecodeScope) -> EncodingResult<D
                 })
                 .map_err(|status| Error::new(status, "Int128 output is not UTF-8"));
         }
-        NGValue::String(value) => {
-            return Ok(Decoded::<UAString>::try_from((value.as_ref(), scope))?.map(Variant::String))
+        BorrowedValue::String(value) => {
+            return Ok(Decoded::<UAString>::try_from((value, scope))?.map(Variant::String))
         }
-        NGValue::Binary(value) => {
+        BorrowedValue::Binary(value) => {
             let mut bytes = scope.vector::<u8>(value.len())?;
             bytes.extend_from_slice(value);
             Variant::ByteString(ByteString::from(bytes))
         }
-        NGValue::Timestamp(milliseconds) => {
+        BorrowedValue::Timestamp(milliseconds) => {
             let time = Utc
-                .timestamp_millis_opt(*milliseconds)
+                .timestamp_millis_opt(milliseconds)
                 .single()
                 .ok_or_else(|| {
                     Error::new(
@@ -77,7 +78,7 @@ pub fn value_to_variant(value: &NGValue, scope: DecodeScope) -> EncodingResult<D
 
 /// Preserve source, receipt and state provenance; resource refusal stays a typed operation error.
 pub fn sample_to_data_value(
-    sample: &PointSample,
+    sample: &BorrowedPointSample<'_>,
     budget: &ByteBudget,
 ) -> EncodingResult<Decoded<DataValue>> {
     let quality = match sample.freshness {
@@ -89,7 +90,7 @@ pub fn sample_to_data_value(
             QualityValidity::Unknown | QualityValidity::Questionable => StatusCode::Uncertain,
         },
     };
-    let value = match sample.value.as_ref() {
+    let value = match sample.value {
         Some(value) => value_to_variant(value, DecodeScope::new(budget)),
         None => Ok(DecodeScope::new(budget).finish(Variant::Empty)),
     };
@@ -125,6 +126,7 @@ mod tests {
         value::NGValue,
     };
     use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::delivery_view::BorrowedPointSample;
     use opcua_types::{DateTime, StatusCode, Variant};
     use std::sync::Arc;
 
@@ -142,7 +144,8 @@ mod tests {
             NGValue::Timestamp(i64::MAX),
             Utc::now(),
         );
-        let output = sample_to_data_value(&sample, &budget).expect("admitted sample fixture");
+        let output = sample_to_data_value(&BorrowedPointSample::from_sample(&sample), &budget)
+            .expect("admitted sample fixture");
         assert_eq!(output.status, Some(StatusCode::BadOutOfRange));
         assert_eq!(output.value, Some(Variant::Empty));
         assert_eq!(output.source_timestamp, None);
@@ -161,7 +164,8 @@ mod tests {
             PointSample::observed(1, Arc::from("position"), NGValue::Boolean(true), now);
         let received = now + Duration::seconds(10);
         sample.received_time = Some(received);
-        let output = sample_to_data_value(&sample, &budget).expect("admitted sample fixture");
+        let output = sample_to_data_value(&BorrowedPointSample::from_sample(&sample), &budget)
+            .expect("admitted sample fixture");
         assert_eq!(output.server_timestamp, Some(DateTime::from(received)));
         assert_eq!(output.source_timestamp, None);
     }
@@ -178,25 +182,26 @@ mod tests {
             PointSample::observed(1, Arc::from("position"), NGValue::Boolean(true), now);
         sample.source_quality.validity = QualityValidity::Good;
         assert_eq!(
-            sample_to_data_value(&sample, &budget)
+            sample_to_data_value(&BorrowedPointSample::from_sample(&sample), &budget)
                 .expect("admitted sample fixture")
                 .status,
             Some(StatusCode::Good)
         );
         sample.source_quality.validity = QualityValidity::Invalid;
         assert_eq!(
-            sample_to_data_value(&sample, &budget)
+            sample_to_data_value(&BorrowedPointSample::from_sample(&sample), &budget)
                 .expect("admitted sample fixture")
                 .status,
             Some(StatusCode::Bad)
         );
         let stale = sample.with_freshness(Freshness::Stale, now);
-        let output = sample_to_data_value(&stale, &budget).expect("admitted stale sample fixture");
+        let output = sample_to_data_value(&BorrowedPointSample::from_sample(&stale), &budget)
+            .expect("admitted stale sample fixture");
         assert_eq!(output.status, Some(StatusCode::BadNoCommunication));
         assert_eq!(output.source_timestamp, None);
         assert_eq!(
             output.value,
-            sample_to_data_value(&sample, &budget)
+            sample_to_data_value(&BorrowedPointSample::from_sample(&sample), &budget)
                 .expect("admitted sample fixture")
                 .value
         );
@@ -215,7 +220,7 @@ mod tests {
             Utc::now(),
         );
         assert!(
-            matches!(sample_to_data_value(&sample, &budget), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+            matches!(sample_to_data_value(&BorrowedPointSample::from_sample(&sample), &budget), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
         );
         assert_eq!(
             budget.used_bytes(),

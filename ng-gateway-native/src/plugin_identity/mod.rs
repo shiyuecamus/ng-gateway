@@ -176,7 +176,7 @@ mod tests {
         assert!(matches!(
             images.with_image(&image, None, |_| Ok(())).await,
             Err(NativeImageError::Identity(message))
-                if message.contains("Missing native export ng_gateway_plugin_v2")
+                if message.contains("Missing native export ng_gateway_plugin_v3")
         ));
         Ok(())
     }

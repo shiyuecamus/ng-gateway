@@ -2,11 +2,15 @@
 
 use super::{OutboundPublish, PulsarHandle};
 use crate::{config::PulsarPluginConfig, test_runtime::NoMetadataRuntime};
+use ng_gateway_northward_codec::payload::{
+    compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
+    UplinkEventKind,
+};
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_sdk::{
     admission::ByteBudget,
     cancellation::Cancellation,
-    delivery::{DeliveryConfirmation, DeliveryRequest},
+    delivery::{DeliveryConfirmation, DeliveryFencing, DeliveryRequest},
     error::NorthwardError,
     northward::{
         model::{AttributeData, DeviceConnectedData, DeviceDisconnectedData, TelemetryData},
@@ -37,11 +41,48 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
         config.uplink.attributes.enabled = !uplink_enabled;
         let original = ByteBudget::try_new(1024 * 1024)?;
         let budget = native_budget(&original)?;
+        let plan = CompiledUplinkPlan::compile(
+            1,
+            "owned-disabled-routes",
+            "pulsar",
+            UplinkRoutesSpec {
+                enabled: config.uplink.enabled,
+                device_connected: UplinkRouteSpec {
+                    enabled: config.uplink.device_connected.enabled,
+                    event_kind: UplinkEventKind::DeviceConnected,
+                    topic: config.uplink.device_connected.topic.as_str(),
+                    key: config.uplink.device_connected.key.as_str(),
+                    payload: &config.uplink.device_connected.payload,
+                },
+                device_disconnected: UplinkRouteSpec {
+                    enabled: config.uplink.device_disconnected.enabled,
+                    event_kind: UplinkEventKind::DeviceDisconnected,
+                    topic: config.uplink.device_disconnected.topic.as_str(),
+                    key: config.uplink.device_disconnected.key.as_str(),
+                    payload: &config.uplink.device_disconnected.payload,
+                },
+                telemetry: UplinkRouteSpec {
+                    enabled: config.uplink.telemetry.enabled,
+                    event_kind: UplinkEventKind::Telemetry,
+                    topic: config.uplink.telemetry.topic.as_str(),
+                    key: config.uplink.telemetry.key.as_str(),
+                    payload: &config.uplink.telemetry.payload,
+                },
+                attributes: UplinkRouteSpec {
+                    enabled: config.uplink.attributes.enabled,
+                    event_kind: UplinkEventKind::Attributes,
+                    topic: config.uplink.attributes.topic.as_str(),
+                    key: config.uplink.attributes.key.as_str(),
+                    payload: &config.uplink.attributes.payload,
+                },
+            },
+            &original,
+        )?;
         let cancellation = Cancellation::scope(None, original)?;
         let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundPublish>(1);
         drop(outbound_rx);
         let handle = PulsarHandle::new(
-            Arc::new(config),
+            plan,
             1,
             "owned-disabled-routes".into(),
             Arc::new(NoMetadataRuntime),
@@ -75,6 +116,7 @@ async fn disabled_routes_complete_as_not_applicable_with_closed_native_queue() -
                     data: Arc::new(event).into(),
                     deadline: Instant::now() + Duration::from_secs(1),
                     max_payload_bytes: 16384,
+                    fencing: DeliveryFencing::initial(0),
                 })
                 .await?;
             let outcome = time::timeout(Duration::from_secs(1), ticket.wait()).await?;
@@ -98,11 +140,48 @@ async fn enabled_route_keeps_disconnection_and_cancelled_attempt_errors() -> Tes
     config.uplink.device_connected.enabled = true;
     let original = ByteBudget::try_new(1024 * 1024)?;
     let budget = native_budget(&original)?;
+    let plan = CompiledUplinkPlan::compile(
+        1,
+        "owned-enabled-route",
+        "pulsar",
+        UplinkRoutesSpec {
+            enabled: config.uplink.enabled,
+            device_connected: UplinkRouteSpec {
+                enabled: config.uplink.device_connected.enabled,
+                event_kind: UplinkEventKind::DeviceConnected,
+                topic: config.uplink.device_connected.topic.as_str(),
+                key: config.uplink.device_connected.key.as_str(),
+                payload: &config.uplink.device_connected.payload,
+            },
+            device_disconnected: UplinkRouteSpec {
+                enabled: config.uplink.device_disconnected.enabled,
+                event_kind: UplinkEventKind::DeviceDisconnected,
+                topic: config.uplink.device_disconnected.topic.as_str(),
+                key: config.uplink.device_disconnected.key.as_str(),
+                payload: &config.uplink.device_disconnected.payload,
+            },
+            telemetry: UplinkRouteSpec {
+                enabled: config.uplink.telemetry.enabled,
+                event_kind: UplinkEventKind::Telemetry,
+                topic: config.uplink.telemetry.topic.as_str(),
+                key: config.uplink.telemetry.key.as_str(),
+                payload: &config.uplink.telemetry.payload,
+            },
+            attributes: UplinkRouteSpec {
+                enabled: config.uplink.attributes.enabled,
+                event_kind: UplinkEventKind::Attributes,
+                topic: config.uplink.attributes.topic.as_str(),
+                key: config.uplink.attributes.key.as_str(),
+                payload: &config.uplink.attributes.payload,
+            },
+        },
+        &original,
+    )?;
     let cancellation = Cancellation::scope(None, original)?;
     let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundPublish>(1);
     drop(outbound_rx);
     let handle = PulsarHandle::new(
-        Arc::new(config),
+        plan,
         1,
         "owned-enabled-route".into(),
         Arc::new(NoMetadataRuntime),
@@ -125,6 +204,7 @@ async fn enabled_route_keeps_disconnection_and_cancelled_attempt_errors() -> Tes
                 .into(),
                 deadline: Instant::now() + Duration::from_secs(1),
                 max_payload_bytes: 16384,
+                fencing: DeliveryFencing::initial(0),
             })
             .await;
         assert!(matches!(outcome, Err(NorthwardError::NotConnected)));

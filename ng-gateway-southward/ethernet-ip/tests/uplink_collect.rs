@@ -7,14 +7,18 @@ use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
 use ng_driver_ethernet_ip::{connector::EthernetIpConnector, types::EthernetIpChannel};
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
-    error::DriverError,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
+    error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     northward::NorthwardData,
-    southward::{supervised::SupervisedDriver, types::AccessMode, Driver},
+    southward::{supervised::SupervisedDriver, types::AccessMode, CollectItem, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
@@ -71,7 +75,7 @@ async fn uplink_collect_data_once() -> AnyhowResult<()> {
             Instant::now() + Duration::from_secs(3),
             CancellationToken::new(),
         )?;
-        let outcome = driver.collect_data(&items, context).await?;
+        let outcome = collect_compiled(&driver, &items, context).await?;
         assert!(outcome.fully_observed());
         let returned = outcome
             .data()
@@ -95,6 +99,29 @@ async fn uplink_collect_data_once() -> AnyhowResult<()> {
     exercise?;
     stopped?;
     Ok(())
+}
+
+async fn collect_compiled(
+    driver: &impl Driver,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let generation = context.identity().generation;
+    let caps = driver
+        .session_capabilities(generation)?
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled =
+        driver.compile_collection_plan(generation, items, context.plan(), key, &budget)?;
+    driver.execute_compiled_plan(&compiled, context).await
 }
 
 #[tokio::test]

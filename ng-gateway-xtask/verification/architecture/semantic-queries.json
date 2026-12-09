@@ -777,23 +777,11 @@
     "resources": {
       "sources": [
         "ng-gateway-core/src/lib.rs",
-        "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
         "ng-gateway-runtime/src/allocation/mod.rs",
         "ng-gateway-runtime/src/admission/task.rs",
         "ng-gateway-runtime/src/admission/future.rs"
       ],
       "files": [
-        {
-          "file": "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
-          "queries": [
-            {
-              "kind": "resolve_call",
-              "site": {
-                "text": "Mailbox::open(original)"
-              }
-            }
-          ]
-        },
         {
           "file": "ng-gateway-core/src/northward/extension/mod.rs",
           "queries": [
@@ -1247,151 +1235,6 @@
               "site": {
                 "text": "reads\n        .repository\n        .device_directory(query, input.storage_credit(), &mut |id, name| {\n            let name = scope\n                .string::<Failure>(name)\n                .map_err(|_| AppSubReadError::Capacity)?;\n            scope\n                .push::<_, Failure>(&mut records, DeviceDirectoryEntry { id, name })\n                .map_err(|_| AppSubReadError::Capacity)\n        })"
               }
-            }
-          ]
-        }
-      ]
-    },
-    "snapshot-gc-wiring": {
-      "sources": [
-        "ng-gateway-core/src/lib.rs",
-        "ng-gateway-core/src/southward/mod.rs",
-        "ng-gateway-runtime/src/admission/task.rs",
-        "ng-gateway-runtime/src/admission/future.rs"
-      ],
-      "files": [
-        {
-          "file": "ng-gateway-core/src/gateway/mod.rs",
-          "queries": [
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "self.southward_manager.start_snapshot_gc(&context)"
-              }
-            }
-          ]
-        },
-        {
-          "file": "ng-gateway-core/src/southward/manager.rs",
-          "queries": [
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "self.runtime\n            .snapshot_gc\n            .start(\n                &self.host_runtime,\n                &self.allocation_budget,\n                Arc::clone(&self.runtime.device_snapshots),\n                Arc::clone(&self.runtime.index),\n                startup,\n            )"
-              }
-            }
-          ]
-        },
-        {
-          "file": "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
-          "queries": [
-            {
-              "kind": "module_contexts"
-            },
-            {
-              "kind": "resolve_module_binding",
-              "name": "SnapshotGcRuntime"
-            },
-            {
-              "kind": "resolve_module_binding",
-              "name": "TaskSet"
-            },
-            {
-              "kind": "resolve_call",
-              "site": {
-                "text": "TaskSet::new(original, SNAPSHOT_GC_MAX_WORKERS + 1)"
-              }
-            },
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "active.tasks.try_spawn_on(host, || {\n                    prune_pending_devices(\n                        Arc::clone(&snapshots),\n                        Arc::clone(&index),\n                        self.shutdown.child_token(),\n                        receiver,\n                    )\n                    .in_current_span()\n                })"
-              }
-            },
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "active.tasks.try_spawn_on(host, || {\n                schedule_pruning(\n                    snapshots,\n                    Arc::clone(&self.cfg),\n                    self.shutdown.child_token(),\n                    senders,\n                )\n                .in_current_span()\n            })"
-              }
-            },
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "registered.tasks.join_next()"
-              }
-            },
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "registered.tasks.close()"
-              }
-            },
-            {
-              "kind": "resolve_call",
-              "site": {
-                "text": "timeout_at(deadline, retirement)"
-              }
-            },
-            {
-              "kind": "resolve_module_binding",
-              "name": "Mailbox"
-            },
-            {
-              "kind": "expand_macro",
-              "site": {
-                "text": "tokio::select",
-                "before": "    let mut cursor = None;\n    loop {\n        "
-              }
-            },
-            {
-              "kind": "expand_macro",
-              "site": {
-                "text": "tokio::select",
-                "before": ") {\n    loop {\n        "
-              }
-            },
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "senders.try_push_with(|| sender)"
-              }
-            }
-          ]
-        },
-        {
-          "file": "ng-gateway-core/src/southward/lifecycle.rs",
-          "queries": [
-            {
-              "kind": "resolve_method",
-              "site": {
-                "text": "self.runtime.snapshot_gc.request_stop(deadline)"
-              }
-            },
-            {
-              "kind": "expand_macro",
-              "site": {
-                "text": "tokio::join"
-              }
-            }
-          ]
-        },
-        {
-          "file": "ng-gateway-core/src/southward/snapshot_gc/queue.rs",
-          "queries": [
-            {
-              "kind": "module_contexts"
-            },
-            {
-              "kind": "resolve_module_binding",
-              "name": "Mailbox"
-            },
-            {
-              "kind": "resolve_module_binding",
-              "name": "Sender"
-            },
-            {
-              "kind": "resolve_module_binding",
-              "name": "Receiver"
             }
           ]
         }

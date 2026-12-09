@@ -258,6 +258,8 @@ pub struct Connection {
     timeouts_total: Arc<AtomicU64>,
     /// Negotiated planner configuration after handshake (lock-free reads).
     planner_config: Arc<ArcSwapOption<PlannerConfig>>,
+    /// Negotiated Setup parameters after handshake (lock-free reads).
+    negotiated_setup: Arc<ArcSwapOption<Setup>>,
 }
 
 /// Actual transport task owned and joined by the supervised attempt.
@@ -292,6 +294,7 @@ impl Connection {
         let inflight_gauge = Arc::new(AtomicUsize::new(0));
         let timeouts_total = Arc::new(AtomicU64::new(0));
         let planner_config = Arc::new(ArcSwapOption::from(None));
+        let negotiated_setup = Arc::new(ArcSwapOption::from(None));
 
         Arc::new(Connection {
             config,
@@ -303,7 +306,18 @@ impl Connection {
             inflight_gauge,
             timeouts_total,
             planner_config,
+            negotiated_setup,
         })
+    }
+
+    /// Return the negotiated Setup parameters once handshake completes.
+    pub(crate) fn negotiated_setup(&self) -> Option<Setup> {
+        self.negotiated_setup.load().as_ref().map(|setup| **setup)
+    }
+
+    /// Return the configured per-request ReadVar item ceiling.
+    pub(crate) fn max_items_per_request(&self) -> usize {
+        self.config.maximum_items_per_request
     }
 
     /// Get a lifecycle watch receiver clone.
@@ -452,29 +466,60 @@ impl Connection {
         result
     }
 
-    /// Execute bounded native batches concurrently under the exact negotiated caller window.
-    async fn execute_reads(
+    /// Compile an immutable ReadVar plan and pre-encoded request PDUs for the active session.
+    pub(crate) fn compile_read_plan(
+        &self,
+        addresses: &[&Address],
+    ) -> Result<(ReadPlan, Vec<Bytes>)> {
+        let config = self
+            .planner_config
+            .load()
+            .as_ref()
+            .map(|config| **config)
+            .ok_or(Error::ErrNotActive)?;
+        let specs: Vec<Variable> = addresses
+            .iter()
+            .map(|address| Variable::try_from(*address))
+            .collect::<GenericResult<_, _>>()?;
+        let plan = ReadPlan::new(&config, &specs)?;
+        let mut frames = Vec::with_capacity(plan.batches.len());
+        for batch in &plan.batches {
+            frames.push(read_request(batch)?);
+        }
+        Ok((plan, frames))
+    }
+
+    /// Execute pre-encoded native ReadVar batches concurrently under the negotiated caller window.
+    async fn execute_compiled_read_batches(
         &self,
         plan: &ReadPlan,
+        frames: &[Bytes],
         deadline: Instant,
         cancel: impl Into<Cancellation>,
     ) -> Result<(Vec<ReadBatch>, Vec<Option<(Instant, DateTime<Utc>)>>)> {
+        if plan.batches.len() != frames.len() {
+            return Err(Error::ErrInvalidParam);
+        }
         let cancel: Cancellation = cancel.into();
         let deadline = deadline.min(Instant::now() + self.config.read_timeout);
-        let futures = plan.batches.iter().map(|batch| {
-            let cancel = cancel.clone();
-            async move {
-                let raw = self
-                    .send_raw(read_request(batch)?, deadline, cancel)
-                    .await?;
-                let pdu = response(&raw.bytes, 4, batch.len())?;
-                let offset = raw.bytes.len() - pdu.data().len();
-                Ok::<_, Error>((
-                    ReadBatch::Payload(raw.bytes.slice(offset..)),
-                    Some((raw.received_monotonic, raw.received_at)),
-                ))
-            }
-        });
+        let futures = plan
+            .batches
+            .iter()
+            .zip(frames.iter())
+            .map(|(batch, frame)| {
+                let cancel = cancel.clone();
+                let frame = frame.clone();
+                let expected_items = batch.len();
+                async move {
+                    let raw = self.send_raw(frame, deadline, cancel).await?;
+                    let pdu = response(&raw.bytes, 4, expected_items)?;
+                    let offset = raw.bytes.len() - pdu.data().len();
+                    Ok::<_, Error>((
+                        ReadBatch::Payload(raw.bytes.slice(offset..)),
+                        Some((raw.received_monotonic, raw.received_at)),
+                    ))
+                }
+            });
         let mut any_response = false;
         let (responses, received): (Vec<_>, Vec<_>) = join_all(futures).await.into_iter().enumerate().map(|(batch, result)| match result {
             Ok(bytes) => { any_response = true; bytes }
@@ -485,6 +530,31 @@ impl Connection {
             return Err(Error::AllBatchesFailed);
         }
         Ok((responses, received))
+    }
+
+    /// Execute a precompiled read plan and project typed scalar observations in point order.
+    pub(crate) async fn execute_compiled_reads(
+        &self,
+        plan: &ReadPlan,
+        frames: &[Bytes],
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ReadObservation>> {
+        let (responses, received) = self
+            .execute_compiled_read_batches(plan, frames, deadline, cancel)
+            .await?;
+        Ok(plan.merge_typed(&responses, |item, sources| {
+            let received_at = if item.value.is_some() {
+                sources
+                    .batches()
+                    .filter_map(|batch| received[batch])
+                    .max_by_key(|(instant, _)| *instant)
+                    .map(|(_, wall)| wall)
+            } else {
+                None
+            };
+            ReadObservation { item, received_at }
+        }))
     }
 
     /// Read raw memory using the only native planner and preserving partial result cardinality.
@@ -503,7 +573,13 @@ impl Connection {
             .map(|config| **config)
             .ok_or(Error::ErrNotActive)?;
         let plan = ReadPlan::new(&config, specs)?;
-        let (responses, _) = self.execute_reads(&plan, deadline, cancel).await?;
+        let mut frames = Vec::with_capacity(plan.batches.len());
+        for batch in &plan.batches {
+            frames.push(read_request(batch)?);
+        }
+        let (responses, _) = self
+            .execute_compiled_read_batches(&plan, &frames, deadline, cancel)
+            .await?;
         Ok(plan.merge(&responses))
     }
 
@@ -575,36 +651,6 @@ impl Connection {
         report
     }
 
-    /// Scalar observations are qualified independently and projected in original point order.
-    async fn read_var_typed(
-        &self,
-        specs: &[Variable],
-        deadline: Instant,
-        cancel: impl Into<Cancellation>,
-    ) -> Result<ReadResults<ReadObservation>> {
-        let cancel: Cancellation = cancel.into();
-        let config = self
-            .planner_config
-            .load()
-            .as_ref()
-            .map(|config| **config)
-            .ok_or(Error::ErrNotActive)?;
-        let plan = ReadPlan::new(&config, specs)?;
-        let (responses, received) = self.execute_reads(&plan, deadline, cancel).await?;
-        Ok(plan.merge_typed(&responses, |item, sources| {
-            let received_at = if item.value.is_some() {
-                sources
-                    .batches()
-                    .filter_map(|batch| received[batch])
-                    .max_by_key(|(instant, _)| *instant)
-                    .map(|(_, wall)| wall)
-            } else {
-                None
-            };
-            ReadObservation { item, received_at }
-        }))
-    }
-
     /// WriteVar (typed): encode provided typed values per `Variable` and send sequential batches.
     ///
     /// Only scalar writes are supported (spec.count must be 1). For Bit writes, the boolean value
@@ -654,6 +700,7 @@ impl Connection {
     }
 
     /// Batch read a list of `Address` and decode them as typed values.
+    #[cfg(test)]
     pub async fn read_addresses_typed(
         &self,
         addresses: &[&Address],
@@ -664,11 +711,9 @@ impl Connection {
         if addresses.is_empty() {
             return Ok(ReadResults::default());
         }
-        let specs: Vec<Variable> = addresses
-            .iter()
-            .map(|address| Variable::try_from(*address))
-            .collect::<GenericResult<_, _>>()?;
-        self.read_var_typed(&specs, deadline, cancel).await
+        let (plan, frames) = self.compile_read_plan(addresses)?;
+        self.execute_compiled_reads(&plan, &frames, deadline, cancel)
+            .await
     }
 }
 

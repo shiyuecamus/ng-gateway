@@ -74,7 +74,7 @@ impl RuntimeChannelView {
         }))
     }
 
-    pub(super) fn from_linked(channel: Arc<dyn RuntimeChannel>) -> Arc<Self> {
+    pub(crate) fn from_linked(channel: Arc<dyn RuntimeChannel>) -> Arc<Self> {
         Arc::new(Self {
             owner: ComponentBackend::Fixture(channel),
             _arc: None,

@@ -232,7 +232,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
 
     let Some(build_root) = cohort else {
         fields.insert("identity-scope".into(), b"standalone-sdk".to_vec());
-        let header = manifest_dir.join("abi/ng_gateway_plugin_v2.h");
+        let header = manifest_dir.join("abi/ng_gateway_plugin_v3.h");
         collect_input(
             manifest_dir,
             &header,

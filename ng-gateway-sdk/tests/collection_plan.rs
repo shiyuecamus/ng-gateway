@@ -1,3 +1,4 @@
+use ng_gateway_models::key::{PointKey, SnapshotScope};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::plan::{CollectionPlan, CollectionPointSpec},
@@ -5,7 +6,7 @@ use ng_gateway_sdk::{
     southward::types::DataPointType,
 };
 
-use std::{error::Error, sync::Arc};
+use std::{error::Error, num::NonZeroU32, sync::Arc};
 
 /// Deliberately unsorted configuration must yield stable host coverage.
 fn points() -> [CollectionPointSpec<'static>; 2] {
@@ -13,12 +14,16 @@ fn points() -> [CollectionPointSpec<'static>; 2] {
         CollectionPointSpec {
             device_id: 10,
             point_id: 8,
+            key: PointKey::new(1, NonZeroU32::MIN),
+            scope: SnapshotScope::ClientAttribute,
             point_key: "second",
             kind: DataPointType::Attribute,
         },
         CollectionPointSpec {
             device_id: 10,
             point_id: 7,
+            key: PointKey::new(0, NonZeroU32::MIN),
+            scope: SnapshotScope::Telemetry,
             point_key: "first",
             kind: DataPointType::Telemetry,
         },
@@ -120,12 +125,17 @@ fn dense_and_sparse_point_lookups_preserve_original_order() -> Result<(), Box<dy
     let budget = ByteBudget::try_new(64 * 1024)?;
     for ids in [&[7, 8, 9][..], &[7, 9, i32::MAX][..], &[][..]] {
         let plan = CollectionPlan::new(
-            ids.iter().rev().map(|&id| CollectionPointSpec {
-                device_id: 1,
-                point_id: id,
-                point_key: "x",
-                kind: DataPointType::Telemetry,
-            }),
+            ids.iter()
+                .rev()
+                .enumerate()
+                .map(|(slot, &id)| CollectionPointSpec {
+                    device_id: 1,
+                    point_id: id,
+                    key: PointKey::new(slot as u32, NonZeroU32::MIN),
+                    scope: SnapshotScope::Telemetry,
+                    point_key: "x",
+                    kind: DataPointType::Telemetry,
+                }),
             budget.clone(),
         )?;
         for id in [i32::MIN, -1, 0, 6, 7, 8, 9, 10, i32::MAX - 1, i32::MAX] {

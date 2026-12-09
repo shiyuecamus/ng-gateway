@@ -2,15 +2,17 @@
 
 use super::{
     abi::{
-        NgDeliveryReceipt, NgNativeObject, NgNorthwardOperationRequest, NgOperationHandle,
-        NgOperationRequest, NG_DELIVERY_APPLIED_LOCALLY, NG_DELIVERY_BROKER_ACKNOWLEDGED,
-        NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_TRANSPORT_FLUSHED, NG_OBJECT_DELIVERY_TICKET,
-        NG_STATUS_BUSY, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
-        NG_STATUS_DELIVERY_CAPACITY_INPUT, NG_STATUS_DELIVERY_CAPACITY_OTHER,
-        NG_STATUS_DELIVERY_DISCONNECTED, NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT,
-        NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
-        NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
+        NgDeliveryFencing, NgDeliveryReceipt, NgNativeObject, NgNorthwardOperationRequest,
+        NgOperationHandle, NgOperationRequest, NG_DELIVERY_APPLIED_LOCALLY,
+        NG_DELIVERY_BROKER_ACKNOWLEDGED, NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_TRANSPORT_FLUSHED,
+        NG_NORTHWARD_ENCODING_CANONICAL_BINARY, NG_OBJECT_DELIVERY_TICKET, NG_STATUS_BUSY,
+        NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION, NG_STATUS_DELIVERY_CAPACITY_INPUT,
+        NG_STATUS_DELIVERY_CAPACITY_OTHER, NG_STATUS_DELIVERY_DISCONNECTED,
+        NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT, NG_STATUS_EXPIRED,
+        NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
+        NG_STATUS_RESOURCE_RETIRED,
     },
+    northward_binary::{self, ValidatedBinaryFrame},
     northward_instance::Instance,
     object::OfferedObject,
     operation::{self, AcknowledgementMode, Reply},
@@ -21,13 +23,14 @@ use crate::{
     admission::{ByteBudget, DataLease},
     allocation::{BackingOwner, PreparedShared, Shared},
     delivery::{
-        DeliveryConfirmation, DeliveryError, DeliveryPayload, DeliveryReceipt, DeliveryRequest,
-        DeliveryTicket,
+        DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryPayload, DeliveryReceipt,
+        DeliveryRequest, DeliveryTicket,
     },
     error::NorthwardError,
     ffi::owned::Prepared,
     northward::NorthwardData,
 };
+use ng_gateway_models::generation::{RepairGeneration, RouteGeneration, SessionGeneration};
 use tokio::time;
 
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
@@ -45,6 +48,24 @@ pub(super) struct Ticket {
     deadline: Instant,
 }
 
+fn decode_fencing(raw: NgDeliveryFencing) -> Result<DeliveryFencing, u32> {
+    if raw.app_instance_id == 0 {
+        return Err(NG_STATUS_INVALID_BUFFER);
+    }
+    let sink_session_generation =
+        SessionGeneration::from_raw(raw.sink_session_generation).ok_or(NG_STATUS_INVALID_BUFFER)?;
+    let route_generation =
+        RouteGeneration::from_raw(raw.route_generation).ok_or(NG_STATUS_INVALID_BUFFER)?;
+    let repair_generation =
+        RepairGeneration::from_raw(raw.repair_generation).ok_or(NG_STATUS_INVALID_BUFFER)?;
+    Ok(DeliveryFencing {
+        app_instance_id: raw.app_instance_id,
+        sink_session_generation,
+        route_generation,
+        repair_generation,
+    })
+}
+
 /// # Safety
 /// The original application's exact instance, time callback and input remain live through retain.
 pub(super) unsafe fn submit(
@@ -54,6 +75,13 @@ pub(super) unsafe fn submit(
 ) -> u32 {
     let Some(remaining) = request.remaining_ns else {
         return NG_STATUS_INVALID_BUFFER;
+    };
+    if request.payload_encoding != NG_NORTHWARD_ENCODING_CANONICAL_BINARY || request.reserved != 0 {
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    let fencing = match decode_fencing(request.fencing) {
+        Ok(fencing) => fencing,
+        Err(status) => return status,
     };
     let (Ok(max_payload_bytes), Ok(receiving_bytes), Ok(retained_bytes)) = (
         usize::try_from(request.max_payload_bytes),
@@ -109,16 +137,8 @@ pub(super) unsafe fn submit(
                         return Reply::status(NG_STATUS_EXPIRED);
                     }
                     let original = active.binding.budget();
-                    let Some(mut credit) = original.reserve(receiving_bytes) else {
-                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
-                    };
-                    let Ok(payload) = PreparedShared::<
-                        BackingOwner<NorthwardData, Shared<DataLease>>,
-                    >::try_new(original) else {
-                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
-                    };
-                    let mut data = match serde_json::from_slice(input.bytes()) {
-                        Ok(data) => data,
+                    let kind = match northward_binary::peek_kind(input.bytes()) {
+                        Ok(kind) => kind,
                         Err(error) => {
                             return Reply::diagnostic(
                                 NG_STATUS_DELIVERY_PAYLOAD,
@@ -127,23 +147,89 @@ pub(super) unsafe fn submit(
                             );
                         }
                     };
-                    if !credit.shrink_to(retained_bytes) {
-                        return Reply::status(NG_STATUS_INVALID_BUFFER);
-                    }
-                    let Ok(receiving) = Shared::try_new(original, || DataLease::from(credit))
-                    else {
-                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
-                    };
-                    if let NorthwardData::WritePointResponse(response) = &mut data {
-                        response.admit_receiving(receiving.clone());
-                    }
-                    let Ok(data) = payload.initialize(BackingOwner::new(data, receiving)) else {
-                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                    let data = if kind.is_borrowed_hot_path() {
+                        // Validate all bounds, enums, timestamps and UTF-8 in-place with 0 allocs.
+                        let layout = match northward_binary::validate_slice(input.bytes()) {
+                            Ok(layout) => layout,
+                            Err(error) => {
+                                return Reply::diagnostic(
+                                    NG_STATUS_DELIVERY_PAYLOAD,
+                                    original,
+                                    format_args!("{error}"),
+                                );
+                            }
+                        };
+                        let Some(mut credit) = original.reserve(receiving_bytes) else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        let Ok(payload) = PreparedShared::<
+                            BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>,
+                        >::try_new(original) else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        let mut frame_bytes = Vec::new();
+                        if frame_bytes.try_reserve_exact(input.bytes().len()).is_err() {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        }
+                        frame_bytes.extend_from_slice(input.bytes());
+                        let frame = ValidatedBinaryFrame::from_validated(
+                            frame_bytes.into_boxed_slice(),
+                            layout,
+                        );
+                        if !credit.shrink_to(retained_bytes) {
+                            return Reply::status(NG_STATUS_INVALID_BUFFER);
+                        }
+                        let Ok(receiving) = Shared::try_new(original, || DataLease::from(credit))
+                        else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        let Ok(owned) = payload.initialize(BackingOwner::new(frame, receiving))
+                        else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        DeliveryPayload::received_frame(owned)
+                    } else {
+                        let Some(mut credit) = original.reserve(receiving_bytes) else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        let Ok(payload) = PreparedShared::<
+                            BackingOwner<NorthwardData, Shared<DataLease>>,
+                        >::try_new(original) else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        let mut owned_data =
+                            match northward_binary::decode_control_or_alarm(input.bytes()) {
+                                Ok(data) => data,
+                                Err(error) => {
+                                    return Reply::diagnostic(
+                                        NG_STATUS_DELIVERY_PAYLOAD,
+                                        original,
+                                        format_args!("{error}"),
+                                    );
+                                }
+                            };
+                        if !credit.shrink_to(retained_bytes) {
+                            return Reply::status(NG_STATUS_INVALID_BUFFER);
+                        }
+                        let Ok(receiving) = Shared::try_new(original, || DataLease::from(credit))
+                        else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        if let NorthwardData::WritePointResponse(response) = &mut owned_data {
+                            response.admit_receiving(receiving.clone());
+                        }
+                        let Ok(owned) =
+                            payload.initialize(BackingOwner::new(owned_data, receiving))
+                        else {
+                            return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                        };
+                        DeliveryPayload::received_owned(owned)
                     };
                     drop(input);
                     let request = DeliveryRequest {
                         delivery_id,
-                        data: DeliveryPayload::received(data),
+                        fencing,
+                        data,
                         deadline,
                         max_payload_bytes,
                     };

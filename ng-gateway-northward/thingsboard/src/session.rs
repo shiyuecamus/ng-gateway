@@ -495,7 +495,9 @@ mod tests {
     use ng_gateway_models::{sample::PointSample, value::NGValue};
     use ng_gateway_sdk::{
         admission::ByteBudget,
-        delivery::{DeliveryConfirmation, DeliveryError, DeliveryRequest, DeliveryTicket},
+        delivery::{
+            DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryRequest, DeliveryTicket,
+        },
         error::NorthwardError,
         mqtt::router::MessageRouter,
         northward::{
@@ -676,6 +678,7 @@ mod tests {
                     ))).into(),
                     deadline: Instant::now() + Duration::from_secs(4),
                     max_payload_bytes: 8192,
+                    fencing: DeliveryFencing::initial(0),
                 })
                 .await?;
             let mut completion = Box::pin(ticket.wait());
@@ -787,6 +790,7 @@ mod tests {
                     .into(),
                     deadline: Instant::now() + Duration::from_millis(300),
                     max_payload_bytes: 8192,
+                    fencing: DeliveryFencing::initial(0),
                 })
                 .await?;
             assert!(matches!(ticket.wait().await, Err(DeliveryError::TimedOut)));
@@ -809,6 +813,7 @@ mod tests {
                         .into(),
                         deadline: Instant::now() + Duration::from_secs(1),
                         max_payload_bytes: 8192,
+                        fencing: DeliveryFencing::initial(0),
                     })
                     .await,
                 Err(NorthwardError::NotConnected)
@@ -914,6 +919,7 @@ mod tests {
                         .into(),
                         deadline: Instant::now() + Duration::from_secs(3),
                         max_payload_bytes: 8192,
+                        fencing: DeliveryFencing::initial(0),
                     })
                     .await?;
                 seen_rx.await?;
@@ -1171,6 +1177,7 @@ mod tests {
                                 Duration::from_secs(3)
                             },
                         max_payload_bytes: 8192,
+                        fencing: DeliveryFencing::initial(0),
                     })
                     .await?;
                 seen_rx.await?;
@@ -1337,6 +1344,7 @@ mod tests {
                 data: data.into(),
                 deadline: Instant::now() + Duration::from_secs(4),
                 max_payload_bytes: 8192,
+                fencing: DeliveryFencing::initial(0),
             };
             let ticket = handle.submit_delivery(request(Arc::clone(&data))).await?;
             data_seen_rx.await?;
@@ -2426,6 +2434,7 @@ mod tests {
                                     Duration::from_secs(3)
                                 },
                             max_payload_bytes: 8192,
+                            fencing: DeliveryFencing::initial(0),
                         })
                         .await?;
                     if attempt == 0 {
@@ -2586,7 +2595,7 @@ mod tests {
             let original=ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();
             let identities=ClientIdentities::default();let store=MemoryStore::shared();
             let telemetry=|value|Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("value"),NGValue::Boolean(value),Utc::now())])));
-            let request=|data: Arc<NorthwardData>|DeliveryRequest {delivery_id:Uuid::new_v4(),data:data.into(),deadline:Instant::now()+Duration::from_secs(5),max_payload_bytes:8192};
+            let request=|data: Arc<NorthwardData>|DeliveryRequest {delivery_id:Uuid::new_v4(),data:data.into(),deadline:Instant::now()+Duration::from_secs(5),max_payload_bytes:8192,fencing:DeliveryFencing::initial(0)};
             let mut first=ThingsBoardSession::managed_fixture(Arc::clone(&config),&original,&identities,&store).await?;
             first.initialize(&CancellationToken::new()).await?;let handle=Arc::clone(&first.handle);
             let first_runner=tokio::spawn(async move {first.run_delivery_loop(CancellationToken::new()).await});
@@ -2703,6 +2712,7 @@ mod tests {
                     .into(),
                     deadline: Instant::now() + Duration::from_millis(100),
                     max_payload_bytes: 8192,
+                    fencing: DeliveryFencing::initial(0),
                 })
                 .await?;
             assert_eq!(ticket.wait().await, Err(DeliveryError::TimedOut));
@@ -2842,7 +2852,7 @@ mod tests {
             session.initialize(&CancellationToken::new()).await?;let handle=Arc::clone(&session.handle);
             backend.stall_next_write(150);
             let runner=tokio::spawn(async move {session.run_delivery_loop(CancellationToken::new()).await});
-            let ticket=handle.submit_delivery(DeliveryRequest {delivery_id:Uuid::new_v4(),data:Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("late"),NGValue::Boolean(true),Utc::now())]))).into(),deadline:Instant::now()+Duration::from_millis(50),max_payload_bytes:8192}).await?;
+            let ticket=handle.submit_delivery(DeliveryRequest {delivery_id:Uuid::new_v4(),data:Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("late"),NGValue::Boolean(true),Utc::now())]))).into(),deadline:Instant::now()+Duration::from_millis(50),max_payload_bytes:8192,fencing:DeliveryFencing::initial(0)}).await?;
             assert_eq!(ticket.wait().await,Err(DeliveryError::TimedOut));let outcome=runner.await?;
             assert!(matches!(outcome,Err(NorthwardError::MqttError {..})|Ok(RunOutcome::ReconnectRequested(_))));
             assert_eq!(backend.stall_next_ms.load(Ordering::Acquire),0,"the planned checkpoint completion stall must occur");

@@ -2,6 +2,7 @@
 
 use chrono::Utc;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
         phase::ControlSendPhase,
@@ -10,8 +11,11 @@ use ng_gateway_models::{
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
-    admission::ByteBudget,
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -231,6 +235,31 @@ struct RegisterHandle {
     stop: CancellationToken,
 }
 
+#[derive(Debug)]
+struct CompiledRegisterItem {
+    unit: u8,
+    point_id: i32,
+    address: u16,
+}
+
+#[derive(Debug)]
+struct CompiledRegisterPlan {
+    cache_key: CollectionPlanCacheKey,
+    devices: Box<[(i32, Arc<str>)]>,
+    reads: Box<[CompiledRegisterItem]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledRegisterPlan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
 #[async_trait::async_trait]
 impl Connector for RegisterReader {
     type InitContext = SouthwardInitContext;
@@ -365,11 +394,53 @@ impl SouthwardHandle for RegisterHandle {
         })
     }
 
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        Some(SessionCapabilities::static_protocol(1, 1))
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let mut devices = Vec::with_capacity(items.len());
+        let mut reads = Vec::new();
+        let mut retained = mem::size_of::<CompiledRegisterPlan>();
+        for (device, points) in items {
+            let name: Arc<str> = Arc::from(device.device_name());
+            retained = retained.saturating_add(mem::size_of::<(i32, Arc<str>)>() + name.len());
+            devices.push((device.id(), name));
+            for point in points.iter().filter(|point| point.readable()) {
+                let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
+                reads.push(CompiledRegisterItem {
+                    unit,
+                    point_id: point.id(),
+                    address: point.1,
+                });
+            }
+        }
+        retained = retained.saturating_add(reads.len() * mem::size_of::<CompiledRegisterItem>());
+        let lease = budget
+            .reserve(retained)
+            .ok_or(DriverError::DataAdmission)?;
+        Ok(Arc::new(CompiledRegisterPlan {
+            cache_key: plan_key,
+            devices: devices.into_boxed_slice(),
+            reads: reads.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan
+            .downcast_ref::<CompiledRegisterPlan>()
+            .ok_or_else(|| invalid("Unexpected compiled Modbus plan"))?;
         let _attempt = self
             .one_attempt
             .try_acquire()
@@ -381,35 +452,33 @@ impl SouthwardHandle for RegisterHandle {
         let collect = async {
             let mut output = CollectionOutput::new(
                 &context,
-                items
+                compiled
+                    .devices
                     .iter()
-                    .map(|(device, _)| (device.id(), device.device_name())),
+                    .map(|(id, name)| (*id, name.as_ref())),
                 0,
             )?;
-            for (device, points) in items {
-                for point in points.iter().filter(|point| point.readable()) {
-                    let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
-                    let mut stream = self.connection(unit).await?;
-                    let words = stream
-                        .read_holding_registers(point.1, 1)
-                        .await
-                        .map_err(|error| DriverError::ExecutionError(error.to_string()))?
-                        .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
-                    let [value] = words.as_slice() else {
-                        return Err(DriverError::ExecutionError(
-                            "Invalid register count from peer".into(),
-                        ));
-                    };
-                    let observed = Utc::now();
-                    output.project(point.id(), 0, |expected| {
-                        Ok(Some(PointSample::observed(
-                            point.id(),
-                            Arc::clone(&expected.point_key),
-                            NGValue::UInt16(*value),
-                            observed,
-                        )))
-                    })?;
-                }
+            for item in compiled.reads.iter() {
+                let mut stream = self.connection(item.unit).await?;
+                let words = stream
+                    .read_holding_registers(item.address, 1)
+                    .await
+                    .map_err(|error| DriverError::ExecutionError(error.to_string()))?
+                    .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+                let [value] = words.as_slice() else {
+                    return Err(DriverError::ExecutionError(
+                        "Invalid register count from peer".into(),
+                    ));
+                };
+                let observed = Utc::now();
+                output.project(item.point_id, 0, |expected| {
+                    Ok(Some(PointSample::observed(
+                        item.point_id,
+                        Arc::clone(&expected.point_key),
+                        NGValue::UInt16(*value),
+                        observed,
+                    )))
+                })?;
             }
             output.finish(Utc::now())
         };

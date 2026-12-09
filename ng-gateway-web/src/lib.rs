@@ -31,6 +31,7 @@ use crate::{
             system::{LoggingAccess, SettingsRead},
             topology::TopologyReads,
             user::UserProfileReads,
+            ws::shared_cache::SharedWsBodyCache,
         },
         public::health,
     },
@@ -86,8 +87,8 @@ use ng_gateway_domain::{
         logging::{HostLogging, LogOverrideScope, ScopedLogTargets, ScopedLogging},
         menu::MenuReader,
         metrics::MetricsSource,
-        monitor::MonitorSnapshots,
         network::{NetworkManagement, NetworkStart, NetworkStarter},
+        observation::RuntimeObservationPort,
         plugin_read::{PluginArtifactReader, PluginReader},
         plugin_registration::PluginRegistrationStore,
         quota_alarm::{QuotaAlarmReader, QuotaAlarmWriter},
@@ -225,7 +226,9 @@ pub struct ManagementServices {
     engineering: Arc<dyn Engineering>,
     engineering_publication: Arc<dyn EngineeringPublication>,
     metrics: Arc<dyn MetricsSource>,
-    monitor_snapshots: Arc<dyn MonitorSnapshots>,
+    runtime_observation: Arc<dyn RuntimeObservationPort>,
+    /// Process-wide bounded shared body cache for monitor WS fan-out (P06.16).
+    monitor_body_cache: Arc<SharedWsBodyCache>,
     /// The subscription mutation capability used by its HTTP handlers.
     app_subscriptions: Arc<dyn AppSubRuntimeCmd>,
     /// Log override leases are owned by the original installed controller.
@@ -312,7 +315,8 @@ pub struct NGWebServer {
     northward: Arc<dyn NorthwardManager>,
     capabilities: Arc<dyn Capabilities>,
     metrics: Arc<dyn MetricsSource>,
-    monitor_snapshots: Arc<dyn MonitorSnapshots>,
+    runtime_observation: Arc<dyn RuntimeObservationPort>,
+    monitor_body_cache: Arc<SharedWsBodyCache>,
     runtime_quotas: Arc<dyn RuntimeQuotas>,
     branding: Arc<dyn BrandingWriter>,
     branding_reader: Arc<dyn BrandingReader>,
@@ -519,7 +523,8 @@ impl NGWebServer {
             engineering: Arc::clone(&self.engineering),
             engineering_publication: Arc::clone(&self.engineering_publication),
             metrics: Arc::clone(&self.metrics),
-            monitor_snapshots: Arc::clone(&self.monitor_snapshots),
+            runtime_observation: Arc::clone(&self.runtime_observation),
+            monitor_body_cache: Arc::clone(&self.monitor_body_cache),
             app_subscriptions: Arc::clone(&self.app_subscriptions),
             scoped_logging: self.scoped_logging.clone(),
             history_cursor: HistoryCursorCodec::generate()?,
@@ -827,7 +832,7 @@ impl NGWebServer {
                 WebManagement {
                     capabilities,
                     metrics,
-                    monitor_snapshots,
+                    runtime_observation,
                     runtime_quotas,
                     scoped_logging,
                     scoped_log_targets,
@@ -862,6 +867,10 @@ impl NGWebServer {
             settings.web.authentication.clone(),
             Duration::from_millis(settings.general.shutdown_timeout_ms),
         )?;
+        let monitor_body_cache = Arc::new(SharedWsBodyCache::new(
+            api.allocation_budget().clone(),
+            16 * 1024 * 1024,
+        ));
         let ui = if settings.web.ui.enabled {
             Some(UiPreparation::new(settings, &startup, &memory)?)
         } else {
@@ -898,7 +907,8 @@ impl NGWebServer {
             northward,
             capabilities,
             metrics,
-            monitor_snapshots,
+            runtime_observation,
+            monitor_body_cache,
             runtime_quotas,
             branding,
             branding_reader,

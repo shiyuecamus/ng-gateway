@@ -4,13 +4,15 @@ use crate::{
     types::{Endianness, ModbusChannel, ModbusDevice, ModbusFunctionCode, ModbusPoint},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
     sample::QualityValidity,
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
-    error::DriverError,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
+    error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{
@@ -125,6 +127,27 @@ fn context(items: &[CollectItem]) -> Result<CollectionContext, Box<dyn Error>> {
     )?)
 }
 
+async fn collect_compiled(
+    handle: &ModbusHandle,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let caps = handle
+        .session_capabilities()
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled = handle.compile_collection_plan(items, context.plan(), key, &budget)?;
+    handle.execute_compiled_plan(&compiled, context).await
+}
+
 async fn request<T: AsyncRead + Unpin>(peer: &mut T) -> StdResult<[u8; 12]> {
     let mut bytes = [0; 12];
     peer.read_exact(&mut bytes).await?;
@@ -197,7 +220,7 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
         };
         let context = context(&items)?;
         let (result, peer) = time::timeout(Duration::from_secs(3), async {
-            tokio::join!(handle.collect_data(&items, context), server)
+            tokio::join!(collect_compiled(&handle, &items, context), server)
         })
         .await?;
         let mut peer = peer?;
@@ -223,12 +246,12 @@ async fn tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_r
         Ok::<_, IoError>(peer)
     };
     let caller = async {
-        let rejected = handle.collect_data(&items, context(&items)?).await;
+        let rejected = collect_compiled(&handle, &items, context(&items)?).await;
         assert!(
             matches!(rejected, Err(DriverError::ExecutionError(message)) if message.contains("IllegalDataAddress"))
         );
         assert!(owner.available().await && !owner.cancellation().is_cancelled());
-        let recovered = handle.collect_data(&items, context(&items)?).await?;
+        let recovered = collect_compiled(&handle, &items, context(&items)?).await?;
         assert!(recovered.fully_observed());
         let [NorthwardData::Telemetry(telemetry)] = recovered.data() else {
             return Err("fresh TCP sample absent".into());
@@ -284,7 +307,7 @@ async fn complete_large_fields_aliases_last_address_and_all_orders_use_each_pdu_
                 }
                 Ok::<_, IoError>((peer, observed))
             };
-            let (result, peer) = tokio::join!(handle.collect_data(&items, context), server);
+            let (result, peer) = tokio::join!(collect_compiled(&handle, &items, context), server);
             let (mut peer, observed) = peer?;
             assert_eq!(observed.len(), 2);
             let result = result?;
@@ -361,7 +384,8 @@ async fn a_failed_later_pdu_never_publishes_zero_filled_or_partial_original_fiel
             }
             Ok::<_, IoError>(peer)
         };
-        let (result, peer) = tokio::join!(handle.collect_data(&items, context(&items)?), server);
+        let (result, peer) =
+            tokio::join!(collect_compiled(&handle, &items, context(&items)?), server);
         let mut peer = peer?;
         assert!(
             result.is_err(),
@@ -395,7 +419,9 @@ async fn invalid_field_shape_or_address_is_denied_before_any_wire_byte(
     ] {
         let (handle, device, mut peer) = fixture(Endianness::BigEndian, Endianness::BigEndian)?;
         let items = items(device, vec![invalid]);
-        assert!(handle.collect_data(&items, context(&items)?).await.is_err());
+        assert!(collect_compiled(&handle, &items, context(&items)?)
+            .await
+            .is_err());
         assert!(
             time::timeout(Duration::from_millis(10), peer.read(&mut [0; 1]))
                 .await
@@ -403,5 +429,100 @@ async fn invalid_field_shape_or_address_is_denied_before_any_wire_byte(
         );
         assert!(handle.connection()?.available().await);
     }
+    Ok(())
+}
+
+/// Changing Modbus `maxBatchRegisters` changes `session_capabilities` and recompiles wire batching.
+#[tokio::test]
+async fn modbus_config_max_batch_registers_change_changes_capabilities_and_rebatches_plan(
+) -> Result<(), Box<dyn Error>> {
+    let make_handle =
+        |max_batch_registers: u16| -> Result<(ModbusHandle, DuplexStream), Box<dyn Error>> {
+            let channel = ModbusChannel {
+                id: 1,
+                name: "rebatch-collection".into(),
+                driver_id: 1,
+                collection_type: CollectionType::Collection,
+                report_type: ReportType::Always,
+                period: Some(1000),
+                status: Status::Enabled,
+                connection_policy: ConnectionPolicy::default(),
+                config: serde_json::from_value(serde_json::json!({
+                    "connection": {"kind": "tcp", "host": "127.0.0.1", "port": 1},
+                    "byteOrder": Endianness::BigEndian,
+                    "wordOrder": Endianness::BigEndian,
+                    "maxBatchRegisters": max_batch_registers,
+                    "maxGapRegisters": 0,
+                }))?,
+            };
+            let handle = ModbusHandle::new(Arc::new(channel));
+            let (stream, peer) = tokio_io::duplex(4096);
+            handle.attach(Arc::new(Connection::tcp(
+                stream,
+                CancellationToken::new(),
+                32,
+                32 * 1024 * 1024,
+                None,
+            )));
+            Ok((handle, peer))
+        };
+
+    let device = Arc::new(ModbusDevice {
+        id: 1,
+        channel_id: 1,
+        device_name: "rebatch-device".into(),
+        device_type: "test".into(),
+        status: Status::Enabled,
+        slave_id: 1,
+    });
+    let points: Vec<ModbusPoint> = (0u16..8)
+        .map(|i| point(i32::from(i) + 1, i, 1, DataType::UInt16))
+        .collect();
+    let items = items(device, points);
+
+    // maxBatchRegisters = 4 -> 2 wire PDUs (4 registers each).
+    let (handle_4, mut peer_4) = make_handle(4)?;
+    let caps_4 = handle_4
+        .session_capabilities()
+        .ok_or("missing capabilities for batch 4")?;
+    assert_eq!(caps_4.max_items_per_request, 4);
+    let server_4 = async {
+        let mut pdu_count = 0usize;
+        for _ in 0..2 {
+            let req = request(&mut peer_4).await?;
+            assert_eq!(u16::from_be_bytes([req[10], req[11]]), 4);
+            let pdu = [3, 8, 0, 1, 0, 2, 0, 3, 0, 4];
+            respond(&mut peer_4, &req, &pdu).await?;
+            pdu_count += 1;
+        }
+        Ok::<_, IoError>(pdu_count)
+    };
+    let (res_4, count_4) = tokio::join!(
+        collect_compiled(&handle_4, &items, context(&items)?),
+        server_4
+    );
+    assert!(res_4?.fully_observed());
+    assert_eq!(count_4?, 2);
+
+    // maxBatchRegisters = 8 -> capabilities change & recompiled plan issues 1 single 8-register PDU.
+    let (handle_8, mut peer_8) = make_handle(8)?;
+    let caps_8 = handle_8
+        .session_capabilities()
+        .ok_or("missing capabilities for batch 8")?;
+    assert_eq!(caps_8.max_items_per_request, 8);
+    assert_ne!(caps_4, caps_8);
+    let server_8 = async {
+        let req = request(&mut peer_8).await?;
+        assert_eq!(u16::from_be_bytes([req[10], req[11]]), 8);
+        let pdu = [3, 16, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8];
+        respond(&mut peer_8, &req, &pdu).await?;
+        Ok::<_, IoError>(1usize)
+    };
+    let (res_8, count_8) = tokio::join!(
+        collect_compiled(&handle_8, &items, context(&items)?),
+        server_8
+    );
+    assert!(res_8?.fully_observed());
+    assert_eq!(count_8?, 1);
     Ok(())
 }

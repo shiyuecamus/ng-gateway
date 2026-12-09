@@ -18,17 +18,15 @@ use tokio::{
 mod reply_capacity_tests;
 #[path = "reply_receiving.rs"]
 mod reply_receiving_tests;
-use crate::southward::snapshot_cache::{SnapshotRevision, SnapshotScope};
 use async_trait::async_trait;
 use ng_gateway_error::control::WritePointErrorKind;
-use ng_gateway_models::{sample::PointSample, value::NGValue};
+use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
 use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryTicket},
+    delivery_view::{BorrowedValue, DeliveryView},
     error::NorthwardResult,
     northward::{
-        model::{
-            AlarmData, Command, DeviceConnectedData, TelemetryData, WritePoint, WritePointResult,
-        },
+        model::{AlarmData, Command, DeviceConnectedData, WritePoint, WritePointResult},
         types::{AlarmSeverity, TargetType},
         Plugin,
     },
@@ -119,25 +117,30 @@ impl Plugin for TicketPlugin {
     }
 }
 
-fn snapshot(revision: u64, value: i64) -> SnapshotDispatch {
-    SnapshotDispatch {
-        data: Arc::new(NorthwardData::Telemetry(TelemetryData::new(
-            7,
-            "test-device",
-            vec![PointSample::observed(
-                1,
-                Arc::from("p1"),
-                NGValue::Int64(value),
-                Utc::now(),
-            )],
-        ))),
-        revisions: vec![SnapshotRevision {
-            scope: SnapshotScope::Telemetry,
-            point_id: 1,
+fn snapshot_for(
+    device_id: i32,
+    device_name: &str,
+    revision: u64,
+    value: i64,
+) -> Arc<CanonicalSampleBatch> {
+    let now = Utc::now();
+    CanonicalSampleBatch::from_test_parts(
+        device_id,
+        device_name,
+        now,
+        SnapshotScope::Telemetry,
+        HashMap::new(),
+        vec![(
+            PointSample::observed(1, Arc::from("p1"), NGValue::Int64(value), now),
             revision,
-            observation_revision: 0,
-        }],
-    }
+            0,
+        )],
+    )
+    .expect("valid canonical test batch")
+}
+
+fn snapshot(revision: u64, value: i64) -> Arc<CanonicalSampleBatch> {
+    snapshot_for(7, "test-device", revision, value)
 }
 
 fn fixture(
@@ -163,7 +166,7 @@ fn fixture_with_policy(
     let connected = ConnectionState::now(Phase::Connected, 1);
     let (submitted, receiver) = mpsc::channel(16);
     let metrics = NGMetricsHub::new()?;
-    let io = AppIo::new(&metrics, 701, 71, policy)?;
+    let io = AppIo::new(&metrics, 701, 71, policy, RouteGeneration::initial())?;
     io.conn_state.observe(&connected);
     let state = Arc::clone(&io.conn_state);
     let (_, events_rx) = mpsc::channel(8);
@@ -188,6 +191,7 @@ fn fixture_with_policy(
         queue_policy: policy,
         shutdown_token: CancellationToken::new(),
         io,
+        southward_manager: None,
     })?;
     Ok((actor, receiver, state))
 }
@@ -262,8 +266,8 @@ async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> 
     assert!(actor.send_snapshot(&snapshot(1, 1))?);
     let connected = next(&mut submitted).await;
     assert!(matches!(
-        connected.request.data.as_ref(),
-        NorthwardData::DeviceConnected(_)
+        connected.request.data.view(),
+        DeliveryView::DeviceConnected(_)
     ));
     assert!(
         timeout(Duration::from_millis(40), submitted.recv())
@@ -276,8 +280,8 @@ async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> 
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
     let first = next(&mut submitted).await;
     assert!(matches!(
-        first.request.data.as_ref(),
-        NorthwardData::Telemetry(_)
+        first.request.data.view(),
+        DeliveryView::Telemetry(_)
     ));
 
     for revision in 2..=30 {
@@ -298,7 +302,7 @@ async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> 
     );
     let rpc = next(&mut submitted).await;
     assert!(
-        matches!(rpc.request.data.as_ref(), NorthwardData::RpcResponse(_)),
+        matches!(rpc.request.data.view(), DeliveryView::RpcResponse(_)),
         "RPC was held behind a snapshot ACK"
     );
     rpc.completion
@@ -314,14 +318,14 @@ async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> 
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
     let latest = next(&mut submitted).await;
     assert!(
-        matches!(latest.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(30)))
+        matches!(latest.request.data.view(), DeliveryView::Telemetry(data) if matches!(data.values.get(0).and_then(|s| s.value), Some(BorrowedValue::Int64(30))))
     );
     latest
         .completion
         .complete(Err(DeliveryError::Transient("native transport".into())));
     let retry = next(&mut submitted).await;
     assert!(
-        matches!(retry.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(30)))
+        matches!(retry.request.data.view(), DeliveryView::Telemetry(data) if matches!(data.values.get(0).and_then(|s| s.value), Some(BorrowedValue::Int64(30))))
     );
     retry
         .completion
@@ -360,7 +364,7 @@ async fn session_repair_replays_latest_and_stop_joins_pending_receipts() -> NGRe
     state.observe(&ConnectionState::now(Phase::Connected, 2));
     let replay = next(&mut submitted).await;
     assert!(
-        matches!(replay.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(2)))
+        matches!(replay.request.data.view(), DeliveryView::Telemetry(data) if matches!(data.values.get(0).and_then(|s| s.value), Some(BorrowedValue::Int64(2))))
     );
     let stop = actor.stop(Some(TimeInstant::now() + Duration::from_secs(1)));
     tokio::pin!(stop);
@@ -434,8 +438,8 @@ async fn late_old_session_ack_does_not_confirm_a_replayed_snapshot() -> NGResult
     let replay = next(&mut submitted).await;
     assert_ne!(old.request.delivery_id, replay.request.delivery_id);
     assert_eq!(
-        old.request.data.as_ref().device_id(),
-        replay.request.data.as_ref().device_id()
+        old.request.data.view().device_id(),
+        replay.request.data.view().device_id()
     );
 
     let stop = actor.stop(Some(TimeInstant::now() + Duration::from_secs(2)));
@@ -502,8 +506,8 @@ async fn northward_reconnect_reannounces_device_before_full_snapshot() -> NGResu
     state.observe(&ConnectionState::now(Phase::Connected, 2));
     let reconnect = next(&mut submitted).await;
     assert!(matches!(
-        reconnect.request.data.as_ref(),
-        NorthwardData::DeviceConnected(_)
+        reconnect.request.data.view(),
+        DeliveryView::DeviceConnected(_)
     ));
     assert!(timeout(Duration::from_millis(40), submitted.recv())
         .await
@@ -513,7 +517,7 @@ async fn northward_reconnect_reannounces_device_before_full_snapshot() -> NGResu
         .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
     let replay = next(&mut submitted).await;
     assert!(
-        matches!(replay.request.data.as_ref(), NorthwardData::Telemetry(data) if data.values[0].value == Some(NGValue::Int64(1)))
+        matches!(replay.request.data.view(), DeliveryView::Telemetry(data) if matches!(data.values.get(0).and_then(|s| s.value), Some(BorrowedValue::Int64(1))))
     );
     replay
         .completion
@@ -739,8 +743,8 @@ async fn saturated_gateway_returns_rejections_to_the_exact_source_without_execut
         .await
         .map_err(|error| NGError::Error(error.to_string()))?;
     let reply = next(&mut submitted).await;
-    match reply.request.data.as_ref() {
-        NorthwardData::WritePointResponse(response) => {
+    match reply.request.data.view() {
+        DeliveryView::WritePointResponse(response) => {
             assert_eq!(response.request_id, "rejected-write");
             assert!(matches!(&response.result,
                 WritePointResult::Rejected { error } if error.kind == WritePointErrorKind::ResourceExhausted));
@@ -767,7 +771,7 @@ async fn saturated_gateway_returns_rejections_to_the_exact_source_without_execut
         .map_err(|error| NGError::Error(error.to_string()))?;
     let reply = next(&mut submitted).await;
     assert!(
-        matches!(reply.request.data.as_ref(), NorthwardData::RpcResponse(response)
+        matches!(reply.request.data.view(), DeliveryView::RpcResponse(response)
         if response.request_id == "rejected-command" && response.result.is_none() && response.error.is_some())
     );
     reply
@@ -829,5 +833,332 @@ async fn native_stop_and_owned_task_join_share_one_configured_deadline() -> NGRe
         actor.stop(None).await.is_err(),
         "draining later must not silently reset quarantine"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn actor_stamps_real_fencing_generations_and_rejects_late_old_session_ack() -> NGResult<()> {
+    let policy = QueuePolicy {
+        delivery_max_in_flight: 4,
+        delivery_max_payload_bytes: 16 * 1024,
+        latest_max_bytes: 256 * 1024,
+        delivery_retry_ms: 20,
+        ..QueuePolicy::default()
+    };
+    let (actor, mut submitted, state) =
+        fixture_with_policy(HostBudget::try_new(2 * 1024 * 1024)?, policy)?;
+    let instance_id = actor.app_instance_id().get();
+    assert!(instance_id > 0);
+    actor.start().await?;
+
+    // 1. Lifecycle delivery carries real app_instance_id and initial generations.
+    assert!(
+        actor
+            .send_data(Arc::new(NorthwardData::DeviceConnected(
+                DeviceConnectedData {
+                    device_id: 7,
+                    device_name: "test-device".into(),
+                    device_type: "meter".into(),
+                }
+            )))
+            .await?
+    );
+    let connected = next(&mut submitted).await;
+    assert_eq!(connected.request.fencing.app_instance_id, instance_id);
+    assert_eq!(connected.request.fencing.sink_session_generation.get(), 1);
+    assert_eq!(connected.request.fencing.route_generation.get(), 1);
+    assert_eq!(connected.request.fencing.repair_generation.get(), 1);
+    connected
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(view) = actor.queue_quota_snapshot() {
+                if !view.progress.has_pending_work
+                    && view.progress.completions.broker_acknowledged.0 == 1
+                {
+                    break;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| NGError::Error("initial DeviceConnected was not confirmed".into()))?;
+
+    // 2. Route generation sync propagates into telemetry requests.
+    let route_v2 = RouteGeneration::initial()
+        .checked_next()
+        .ok_or(NGError::DataAdmission)?;
+    actor.sync_route_generation(route_v2)?;
+    assert!(actor.send_snapshot(&snapshot(1, 100))?);
+    let old_session_delivery = next(&mut submitted).await;
+    assert!(matches!(
+        old_session_delivery.request.data.view(),
+        DeliveryView::Telemetry(_)
+    ));
+    assert_eq!(
+        old_session_delivery.request.fencing.app_instance_id,
+        instance_id
+    );
+    assert_eq!(
+        old_session_delivery
+            .request
+            .fencing
+            .sink_session_generation
+            .get(),
+        1
+    );
+    assert_eq!(
+        old_session_delivery.request.fencing.route_generation,
+        route_v2
+    );
+    assert_eq!(
+        old_session_delivery.request.fencing.repair_generation.get(),
+        1
+    );
+
+    // 3. Reconnect advances sink_session_generation and repair_generation.
+    state.observe(&ConnectionState::now(Phase::Disconnected, 1));
+    state.observe(&ConnectionState::now(Phase::Connected, 2));
+    assert!(actor.send_snapshot(&snapshot(2, 200))?);
+
+    // Lifecycle replay must precede the new session's telemetry replay.
+    let replayed_connect = next(&mut submitted).await;
+    assert!(matches!(
+        replayed_connect.request.data.view(),
+        DeliveryView::DeviceConnected(_)
+    ));
+    assert_eq!(
+        replayed_connect
+            .request
+            .fencing
+            .sink_session_generation
+            .get(),
+        2
+    );
+    assert_eq!(replayed_connect.request.fencing.repair_generation.get(), 2);
+    replayed_connect
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+
+    let new_session_delivery = next(&mut submitted).await;
+    assert_eq!(
+        new_session_delivery.request.fencing.app_instance_id,
+        instance_id
+    );
+    assert_eq!(
+        new_session_delivery
+            .request
+            .fencing
+            .sink_session_generation
+            .get(),
+        2
+    );
+    assert_eq!(
+        new_session_delivery.request.fencing.route_generation,
+        route_v2
+    );
+    assert_eq!(
+        new_session_delivery.request.fencing.repair_generation.get(),
+        2
+    );
+
+    // 4. Late ACK from old session cannot clear the new session's pending revision.
+    old_session_delivery
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    time::sleep(Duration::from_millis(40)).await;
+    let during_pending = actor.queue_quota_snapshot().ok_or(NGError::DataAdmission)?;
+    assert!(during_pending.progress.has_pending_work);
+    assert_eq!(during_pending.progress.completions.broker_acknowledged.0, 2);
+
+    // 5. Completing the new session's own attempt confirms and clears pending work.
+    new_session_delivery
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(view) = actor.queue_quota_snapshot() {
+                if !view.progress.has_pending_work
+                    && view.progress.completions.broker_acknowledged.0 == 3
+                {
+                    break;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| NGError::Error("new session confirmation did not clear dirty state".into()))?;
+    actor.stop(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn healthy_sink_continues_unblocked_while_degraded_sink_retries_and_revokes_independently(
+) -> NGResult<()> {
+    let healthy_budget = ByteBudget::try_new(1024 * 1024).map_err(|_| NGError::DataAdmission)?;
+    let degraded_budget = ByteBudget::try_new(1024 * 1024).map_err(|_| NGError::DataAdmission)?;
+    let policy = QueuePolicy {
+        latest_capacity: 64,
+        latest_max_bytes: 256 * 1024,
+        delivery_max_in_flight: 4,
+        reply_max_in_flight: 1,
+        delivery_max_payload_bytes: 16 * 1024,
+        delivery_timeout_ms: 2000,
+        delivery_retry_ms: 25,
+        ..QueuePolicy::default()
+    };
+    let (healthy_actor, mut healthy_rx, _healthy_state) =
+        fixture_with_policy(healthy_budget, policy)?;
+    let (degraded_actor, mut degraded_rx, degraded_state) =
+        fixture_with_policy(degraded_budget, policy)?;
+    healthy_actor.start().await?;
+    degraded_actor.start().await?;
+
+    let connected = Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
+        device_id: 7,
+        device_name: "isolated-dev".into(),
+        device_type: "sensor".into(),
+    }));
+    healthy_actor.try_send_data_immediate(Arc::clone(&connected))?;
+    degraded_actor.try_send_data_immediate(Arc::clone(&connected))?;
+    next(&mut healthy_rx)
+        .await
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    next(&mut degraded_rx)
+        .await
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+
+    // Fan out one shared CanonicalSampleBatch across both sinks; hold degraded_sink in-flight
+    // (simulating a delayed/stalled sink) while healthy_sink receives revisions 1..=4 continuously.
+    let batch1 = snapshot_for(7, "isolated-dev", 1, 10);
+    assert!(healthy_actor.send_snapshot(&batch1)?);
+    assert!(degraded_actor.send_snapshot(&batch1)?);
+
+    let healthy_d1 = next(&mut healthy_rx).await;
+    let degraded_stalled = next(&mut degraded_rx).await;
+    healthy_d1
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+
+    for rev in 2..=4u64 {
+        let batch = snapshot_for(7, "isolated-dev", rev, (rev as i64) * 10);
+        // Both sinks share the exact same Arc<CanonicalPointEntry> without cloning point samples.
+        assert!(healthy_actor.send_snapshot(&batch)?);
+        assert!(degraded_actor.send_snapshot(&batch)?);
+
+        let delivered = next(&mut healthy_rx).await;
+        match delivered.request.data.view() {
+            DeliveryView::Telemetry(t) => {
+                assert_eq!(t.values.len(), 1);
+                assert!(matches!(
+                    t.values.get(0).and_then(|s| s.value),
+                    Some(BorrowedValue::Int64(v)) if v == (rev as i64) * 10
+                ));
+            }
+            other => panic!("expected telemetry on healthy sink, got {other:?}"),
+        }
+        delivered
+            .completion
+            .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    }
+
+    // Healthy sink has completely drained its backlog (zero pending work, 5 confirmations).
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(view) = healthy_actor.queue_quota_snapshot() {
+                if !view.progress.has_pending_work
+                    && view.progress.completions.broker_acknowledged.0 == 5
+                {
+                    break;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| NGError::Error("healthy sink did not confirm all revisions".into()))?;
+
+    // Degraded sink fails rev 1 transiently -> only degraded sink retries latest coalesced rev 4!
+    degraded_stalled
+        .completion
+        .complete(Err(DeliveryError::Transient("broker busy".into())));
+    let degraded_retry = next(&mut degraded_rx).await;
+    match degraded_retry.request.data.view() {
+        DeliveryView::Telemetry(t) => {
+            assert!(matches!(
+                t.values.get(0).and_then(|s| s.value),
+                Some(BorrowedValue::Int64(40))
+            ));
+        }
+        other => panic!("expected latest coalesced telemetry rev 4 on retry, got {other:?}"),
+    }
+
+    // Disconnect + reconnect replays lifecycle barrier before latest rev 4 on degraded sink alone.
+    degraded_state.observe(&ConnectionState::now(Phase::Disconnected, 1));
+    degraded_state.observe(&ConnectionState::now(Phase::Connected, 2));
+    let replayed_connect = next(&mut degraded_rx).await;
+    assert!(matches!(
+        replayed_connect.request.data.view(),
+        DeliveryView::DeviceConnected(_)
+    ));
+    replayed_connect
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    let replayed_rev4 = next(&mut degraded_rx).await;
+    assert_eq!(
+        replayed_rev4.request.fencing.sink_session_generation.get(),
+        2
+    );
+
+    // Late ACK from session 1 must NOT confirm session 2's replayed rev 4.
+    degraded_retry
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        degraded_actor
+            .queue_quota_snapshot()
+            .ok_or(NGError::DataAdmission)?
+            .progress
+            .has_pending_work
+    );
+
+    // Revoking device 7 from degraded sink clears pending work and fences the in-flight attempt.
+    let revoked_route = RouteGeneration::from_raw(2).ok_or(NGError::DataAdmission)?;
+    degraded_actor.revoke_scope(revoked_route, |device_id| device_id != 7)?;
+    replayed_rev4
+        .completion
+        .complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(view) = degraded_actor.queue_quota_snapshot() {
+                if !view.progress.has_pending_work {
+                    break;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| NGError::Error("scope revocation did not clear pending state".into()))?;
+    // Healthy sink remains unaffected.
+    assert_eq!(
+        healthy_actor
+            .queue_quota_snapshot()
+            .ok_or(NGError::DataAdmission)?
+            .progress
+            .completions
+            .broker_acknowledged
+            .0,
+        5
+    );
+
+    healthy_actor.stop(None).await?;
+    degraded_actor.stop(None).await?;
     Ok(())
 }

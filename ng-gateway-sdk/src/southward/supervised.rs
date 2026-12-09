@@ -22,13 +22,18 @@ use super::super::{
     },
 };
 use crate::{
+    admission::ByteBudget,
     capability::{Context, Reply},
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
+    ingress::IngressGeneration,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
 use downcast_rs::{impl_downcast, DowncastSync};
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::NGValue,
 };
@@ -62,9 +67,30 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
         CollectorConcurrencyProfile::serial()
     }
 
-    async fn collect_data(
+    /// Return the active session's negotiated protocol capabilities, or `None` when
+    /// handshake or capability discovery has not completed yet.
+    ///
+    /// Returning `None` strictly prevents the collector from reusing any compiled
+    /// collection plan against unknown peer bounds.
+    fn session_capabilities(&self) -> Option<SessionCapabilities>;
+
+    /// Compile an immutable protocol-specific collection plan for one scheduled group.
+    ///
+    /// Implementations MUST charge retained protocol plan metadata and prebuilt frames
+    /// to `budget` and keep that lease alive until the returned plan is dropped.
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>>;
+
+    /// Execute a previously compiled protocol collection plan using only per-tick
+    /// dynamic state (identity, absolute deadline, cancellation).
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome>;
 
@@ -216,16 +242,58 @@ where
             .unwrap_or(self.concurrency_profile_default)
     }
 
-    async fn collect_data(
+    fn session_capabilities(
         &self,
-        items: &[CollectItem],
-        context: CollectionContext,
-    ) -> DriverResult<CollectionOutcome> {
+        expected_generation: IngressGeneration,
+    ) -> DriverResult<Option<SessionCapabilities>> {
         let h = self
             .supervisor
-            .load_handle_at_generation(context.identity().generation)
+            .load_handle_at_generation(expected_generation)
             .ok_or(DriverError::ServiceUnavailable)?;
-        h.collect_data(items, context).await
+        Ok(h.session_capabilities())
+    }
+
+    fn compile_collection_plan(
+        &self,
+        expected_generation: IngressGeneration,
+        items: &[CollectItem],
+        expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        if plan_key.session_generation.get() != expected_generation.session_epoch {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        let h = self
+            .supervisor
+            .load_handle_at_generation(expected_generation)
+            .ok_or(DriverError::ServiceUnavailable)?;
+        if h.session_capabilities() != Some(plan_key.capabilities) {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        let compiled = h.compile_collection_plan(items, expected, plan_key, budget)?;
+        if compiled.cache_key() != plan_key {
+            return Err(DriverError::ConfigurationError(
+                "compiled protocol plan cache key does not match requested key".into(),
+            ));
+        }
+        Ok(compiled)
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
+        let generation = context.identity().generation;
+        if plan.cache_key().session_generation.get() != generation.session_epoch {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        let h = self
+            .supervisor
+            .load_handle_at_generation(generation)
+            .ok_or(DriverError::ServiceUnavailable)?;
+        h.execute_compiled_plan(plan, context).await
     }
 
     async fn execute_action(

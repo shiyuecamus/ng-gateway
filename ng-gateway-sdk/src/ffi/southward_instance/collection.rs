@@ -5,18 +5,19 @@ use crate::{
     admission::{ByteBudget, ByteLease},
     allocation::{Buffer, Shared},
     collection::{
-        plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome,
-        PointCollectionStatus,
+        compiled::CompiledProtocolPlan,
+        plan::{CollectionPlan, CollectionPointSpec},
+        CollectionContext, CollectionIdentity, CollectionOutcome, PointCollectionStatus,
     },
     error::DriverError,
     ffi::{
         abi::{
-            NgCollectionCoverage, NgCollectionIdentity, NgCollectionReceiver, NgCollectionResult,
-            NgNativeObject, NgOperationHandle, NgSouthwardCollectionPlan,
-            NgSouthwardCollectionRequest, NG_COLLECTION_MISSING, NG_COLLECTION_OBSERVED,
-            NG_COLLECTION_UNAVAILABLE, NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN,
-            NG_SAMPLE_ATTRIBUTE_BATCH, NG_SAMPLE_TELEMETRY_BATCH, NG_SOUTHWARD_COLLECT,
-            NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION, NG_STATUS_EXPIRED,
+            NgCollectionCoverage, NgCollectionIdentity, NgCollectionPlanCacheKey,
+            NgCollectionReceiver, NgCollectionResult, NgNativeObject, NgOperationHandle,
+            NgSouthwardCollectionPlan, NgSouthwardCollectionRequest, NG_COLLECTION_MISSING,
+            NG_COLLECTION_OBSERVED, NG_COLLECTION_UNAVAILABLE, NG_OBJECT_COLLECTION_OUTCOME,
+            NG_OBJECT_COLLECTION_PLAN, NG_SAMPLE_ATTRIBUTE_BATCH, NG_SAMPLE_TELEMETRY_BATCH,
+            NG_SOUTHWARD_COLLECT, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION, NG_STATUS_EXPIRED,
             NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
             NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SAMPLE_UNAVAILABLE,
         },
@@ -28,21 +29,53 @@ use crate::{
     },
     southward::{types::DataPointType, CollectItem, RuntimePoint},
 };
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, CapabilityVersion, SessionGeneration},
+    key::{PointKey, SnapshotScope},
+};
 
 use std::{
     alloc::Layout,
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
-    ptr, slice,
+    ptr, slice, str,
     sync::Arc,
     time::Instant,
 };
 
 pub(in crate::ffi) struct PreparedCollection {
-    items: Buffer<CollectItem>,
+    compiled: Arc<dyn CompiledProtocolPlan>,
     plan: Arc<CollectionPlan>,
     instance: Shared<DriverInstance>,
-    _point_arrays: ByteLease,
+}
+
+fn decode_cache_key(raw: NgCollectionPlanCacheKey) -> Result<CollectionPlanCacheKey, u32> {
+    if raw.reserved != [0; 6]
+        || raw.capabilities.known != 1
+        || raw.capabilities.reserved != [0; 5]
+        || raw.concurrency_profile == 0
+    {
+        return Err(NG_STATUS_INVALID_BUFFER);
+    }
+    let activation_generation = ActivationGeneration::from_raw(raw.activation_generation)
+        .ok_or(NG_STATUS_INVALID_BUFFER)?;
+    let session_generation =
+        SessionGeneration::from_raw(raw.session_generation).ok_or(NG_STATUS_INVALID_BUFFER)?;
+    let version =
+        CapabilityVersion::from_raw(raw.capabilities.version).ok_or(NG_STATUS_INVALID_BUFFER)?;
+    Ok(CollectionPlanCacheKey {
+        activation_generation,
+        session_generation,
+        capabilities: SessionCapabilities {
+            version,
+            pdu_bytes: raw.capabilities.pdu_bytes,
+            namespace_version: raw.capabilities.namespace_version,
+            max_items_per_request: raw.capabilities.max_items_per_request,
+            max_in_flight_requests: raw.capabilities.max_in_flight_requests,
+        },
+        concurrency_profile: raw.concurrency_profile,
+    })
 }
 
 impl PreparedCollection {
@@ -53,6 +86,12 @@ impl PreparedCollection {
         raw: NgSouthwardCollectionPlan,
     ) -> Result<Self, u32> {
         let budget = &instance.pending;
+        let cache_key = decode_cache_key(raw.cache_key)?;
+        if raw.ingress_generation.session_epoch == 0
+            || raw.ingress_generation.session_epoch != cache_key.session_generation.get()
+        {
+            return Err(NG_STATUS_INVALID_BUFFER);
+        }
         // SAFETY: The host retains both complete request arrays through this function.
         let (devices, expected) = unsafe {
             (
@@ -64,7 +103,7 @@ impl PreparedCollection {
             return Err(NG_STATUS_CONFIGURATION);
         }
         let mut point_arrays = ByteLease::new(budget.clone());
-        let mut items = Buffer::try_with_capacity(budget, devices.len())
+        let mut items: Buffer<CollectItem> = Buffer::try_with_capacity(budget, devices.len())
             .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         for entry in devices {
             // SAFETY: This device is a verified same-image model retained by the caller.
@@ -90,12 +129,15 @@ impl PreparedCollection {
             }
             let mut retained = Buffer::try_with_capacity(budget, points.len())
                 .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
-            for raw in points {
+            for raw_point in points {
                 // SAFETY: The issuing image owns this exact point model.
-                let Some(DriverModel::Point(point)) = (unsafe { object::driver_model(*raw) })
+                let Some(DriverModel::Point(point)) = (unsafe { object::driver_model(*raw_point) })
                 else {
                     return Err(NG_STATUS_INVALID_BUFFER);
                 };
+                if point.device_id() != device.id() {
+                    return Err(NG_STATUS_CONFIGURATION);
+                }
                 retained
                     .try_push_with(|| Arc::clone(point))
                     .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
@@ -104,35 +146,88 @@ impl PreparedCollection {
                 .try_push_with(|| (Arc::clone(device), Arc::from(&retained[..])))
                 .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         }
-        let plan =
-            CollectionPlan::from_items(&items, budget.clone()).map_err(|error| match error {
-                DriverError::ResourceExhausted { .. } => NG_STATUS_RESOURCE_LIMIT,
-                _ => NG_STATUS_CONFIGURATION,
-            })?;
-        if plan.points().len() != expected.len() {
-            return Err(NG_STATUS_CONFIGURATION);
-        }
-        for (actual, expected) in plan.points().iter().zip(expected) {
-            // SAFETY: The same original host lends each exact length-delimited key.
-            let key = unsafe { view(expected.key.data, expected.key.len, budget.limit()) }?;
-            let kind = match actual.kind {
-                DataPointType::Attribute => NG_SAMPLE_ATTRIBUTE_BATCH,
-                DataPointType::Telemetry => NG_SAMPLE_TELEMETRY_BATCH,
+        let mut specs = Vec::new();
+        specs
+            .try_reserve_exact(expected.len())
+            .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+        for spec in expected {
+            if spec.reserved != [0; 3] {
+                return Err(NG_STATUS_INVALID_BUFFER);
+            }
+            let key = PointKey::from_raw(spec.point_key_id.slot, spec.point_key_id.generation)
+                .ok_or(NG_STATUS_INVALID_BUFFER)?;
+            let scope = SnapshotScope::from_u8(spec.scope).ok_or(NG_STATUS_INVALID_BUFFER)?;
+            let kind = match spec.kind {
+                NG_SAMPLE_ATTRIBUTE_BATCH => DataPointType::Attribute,
+                NG_SAMPLE_TELEMETRY_BATCH => DataPointType::Telemetry,
+                _ => return Err(NG_STATUS_INVALID_BUFFER),
             };
-            if expected.reserved != 0
-                || expected.device_id != actual.device_id
-                || expected.point_id != actual.point_id
-                || expected.kind != kind
-                || key != actual.point_key.as_bytes()
-            {
-                return Err(NG_STATUS_CONFIGURATION);
+            // SAFETY: The same original host lends each exact length-delimited key.
+            let raw_key = unsafe { view(spec.key.data, spec.key.len, budget.limit()) }?;
+            let point_key = str::from_utf8(raw_key).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
+            specs.push(CollectionPointSpec {
+                device_id: spec.device_id,
+                point_id: spec.point_id,
+                key,
+                scope,
+                point_key,
+                kind,
+            });
+        }
+        let plan =
+            CollectionPlan::new(specs.into_iter(), budget.clone()).map_err(
+                |error| match error {
+                    DriverError::ResourceExhausted { .. } => NG_STATUS_RESOURCE_LIMIT,
+                    _ => NG_STATUS_CONFIGURATION,
+                },
+            )?;
+        // Verify exact 1:1 correspondence between runtime items and host-expected points.
+        let mut item_point_count = 0usize;
+        for (device, points) in items.iter() {
+            item_point_count = item_point_count
+                .checked_add(points.len())
+                .ok_or(NG_STATUS_RESOURCE_LIMIT)?;
+            for point in points.iter() {
+                let Some(index) = plan.point_index(point.id()) else {
+                    return Err(NG_STATUS_CONFIGURATION);
+                };
+                let actual = &plan.points()[index];
+                if actual.device_id != device.id()
+                    || actual.kind != point.r#type()
+                    || actual.point_key.as_ref() != point.key()
+                {
+                    return Err(NG_STATUS_CONFIGURATION);
+                }
             }
         }
+        if item_point_count != plan.points().len() {
+            return Err(NG_STATUS_CONFIGURATION);
+        }
+        let compiled = instance
+            .driver
+            .compile_collection_plan(
+                raw.ingress_generation.into(),
+                &items,
+                &plan,
+                cache_key,
+                budget,
+            )
+            .map_err(|error| match error {
+                DriverError::ResourceExhausted { .. } | DriverError::DataAdmission => {
+                    NG_STATUS_RESOURCE_LIMIT
+                }
+                DriverError::ServiceUnavailable => NG_STATUS_SAMPLE_UNAVAILABLE,
+                DriverError::ConfigurationError(_) | DriverError::ValidationError(_) => {
+                    NG_STATUS_CONFIGURATION
+                }
+                _ => NG_STATUS_PLUGIN_FAILURE,
+            })?;
+        drop(items);
+        drop(point_arrays);
         Ok(Self {
-            items,
+            compiled,
             plan,
             instance: instance.clone(),
-            _point_arrays: point_arrays,
         })
     }
 }
@@ -272,7 +367,7 @@ pub unsafe extern "C" fn start(
                                 .ok_or(DriverError::ServiceUnavailable)?;
                             instance
                                 .driver
-                                .collect_data(&group.items, context.clone())
+                                .execute_compiled_plan(&group.compiled, context.clone())
                                 .await
                         })
                         .await;

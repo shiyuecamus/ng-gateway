@@ -1,0 +1,22 @@
+---
+description: 只保留一个 Cargo target；证据只留摘要，禁止把编译目录写入 roadmap
+alwaysApply: true
+---
+
+# 构建目录与证据
+
+规范正文：`ng-gateway-xtask/verification/build-artifacts.md`。P00—P11 都遵守。
+
+- 长期编译缓存只有仓库根 `target/`。不要设置会留下来的 `CARGO_TARGET_DIR`，包括 `target/phase-*` 和带运行号的目录。
+- 隔离构建使用 `mktemp -d`，在 `trap EXIT` 里删除。不保留最近 1–2 份完整 `target`。
+- 禁止把 `target/`、`deps/`、`incremental/` 或整棵源码树拷进 `roadmap/evidence` 或 `roadmap/recovery`。不要重建这两个目录。
+- 历史只留结果摘要。需要活过 `cargo clean` 时，写到 `ng-gateway-xtask/verification/results/<phase>/current-results.json`；替换前最多把旧文件改名为 `previous-results.json`。
+- 阶段文档不把 `target/` 或 `roadmap/` 路径写成通过条件。旧链接是历史记录，复现就重跑正式入口。
+- 磁盘不足时，确认没有 Cargo 正在写 `target/`，执行 `cargo clean` 后重试原命令。开发机 Cargo 并行度不超过 `-j 2`。
+
+```bash
+# 隔离探针：结束即删
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+CARGO_TARGET_DIR="$scratch" cargo test --locked -p ng-gateway-bin
+```

@@ -17,8 +17,8 @@ use ng_gateway_domain::{
 };
 use ng_gateway_sdk::{
     ffi::abi::{
-        platform, NgByteSlice, NgIdentityReceiver, NgMetadataReceiver, NgPluginApiV2,
-        NgPluginDescriptor, NgPluginEntryV2, NgPluginIdentityV2, NgPluginMetadataV2, NgSdkContract,
+        platform, NgByteSlice, NgIdentityReceiver, NgMetadataReceiver, NgPluginApiV3,
+        NgPluginDescriptor, NgPluginEntryV3, NgPluginIdentityV3, NgPluginMetadataV3, NgSdkContract,
         NG_ABI_MAJOR, NG_ABI_MINOR, NG_CAPABILITY_FACTORY, NG_CAPABILITY_FACTORY_MANIFEST,
         NG_CAPABILITY_LOG, NG_CAPABILITY_METADATA, NG_CAPABILITY_NORTHWARD_INSTANCE,
         NG_CAPABILITY_OBSERVATION, NG_CAPABILITY_OPERATIONS, NG_CAPABILITY_SOUTHWARD_INSTANCE,
@@ -37,7 +37,7 @@ use std::{
 };
 use thiserror::Error;
 
-pub(crate) const ENTRY_V2: &[u8] = b"ng_gateway_plugin_v2\0";
+pub(crate) const ENTRY_V3: &[u8] = b"ng_gateway_plugin_v3\0";
 
 #[derive(Debug, Error)]
 pub(crate) enum ReadError {
@@ -72,7 +72,7 @@ impl ReadError {
 /// Table and borrowed code remain available through the verified resident image.
 pub(crate) struct ArtifactApi<'image> {
     image: &'image ResidentImage,
-    table: &'image NgPluginApiV2,
+    table: &'image NgPluginApiV3,
     identity: PluginBuildIdentity,
 }
 
@@ -90,30 +90,30 @@ impl<'image> ArtifactApi<'image> {
         kind: PluginKind,
         source: SourceType,
     ) -> Result<Self, ReadError> {
-        image.verify_exports(&[ENTRY_V2])?;
+        image.verify_exports(&[ENTRY_V3])?;
         // SAFETY: The trusted artifact's export was verified against the retained mapping.
-        let entry = unsafe { image.library().get::<NgPluginEntryV2>(ENTRY_V2) }
+        let entry = unsafe { image.library().get::<NgPluginEntryV3>(ENTRY_V3) }
             .map_err(|error| NativeImageError::Identity(error.to_string()))?;
-        let required = size_of::<NgPluginApiV2>() as u32;
-        // SAFETY: The symbol belongs to this image and has the negotiated v2 entry signature.
+        let required = size_of::<NgPluginApiV3>() as u32;
+        // SAFETY: The symbol belongs to this image and has the negotiated v3 entry signature.
         let pointer = unsafe { entry(NG_ABI_MAJOR, required) };
         if pointer.is_null() || !pointer.is_aligned() {
-            return Err(ReadError::Descriptor("missing or unaligned v2 table"));
+            return Err(ReadError::Descriptor("missing or unaligned v3 table"));
         }
         image.verify_address(pointer.cast())?;
         let base = pointer.cast::<u8>();
-        let header_size = offset_of!(NgPluginApiV2, identity);
+        let header_size = offset_of!(NgPluginApiV3, identity);
         image.verify_address(base.wrapping_add(header_size - 1).cast())?;
-        // SAFETY: A non-null trusted v2 result lends its descriptor and size header.
+        // SAFETY: A non-null trusted v3 result lends its descriptor and size header.
         // Read only that header before considering the full callback table.
         let descriptor = unsafe { pointer.cast::<NgPluginDescriptor>().read() };
         let table_size = unsafe {
-            base.add(offset_of!(NgPluginApiV2, table_size))
+            base.add(offset_of!(NgPluginApiV3, table_size))
                 .cast::<u32>()
                 .read()
         };
         let reserved = unsafe {
-            base.add(offset_of!(NgPluginApiV2, reserved))
+            base.add(offset_of!(NgPluginApiV3, reserved))
                 .cast::<u32>()
                 .read()
         };
@@ -164,7 +164,7 @@ impl<'image> ArtifactApi<'image> {
 
     fn read_identity(
         image: &ResidentImage,
-        table: &NgPluginApiV2,
+        table: &NgPluginApiV3,
     ) -> Result<PluginBuildIdentity, ReadError> {
         let callback = table
             .identity
@@ -310,6 +310,7 @@ impl<'image> ArtifactApi<'image> {
             create_southward,
             run_southward,
             southward_schedule,
+            southward_session_capabilities,
             collection,
             control_binding,
             start_control,
@@ -334,6 +335,14 @@ impl<'image> ArtifactApi<'image> {
                     "southward collection schedule callback",
                 ))?;
                 self.image.verify_address(schedule as *const c_void)?;
+                let session_capabilities =
+                    self.table
+                        .southward_session_capabilities
+                        .ok_or(ReadError::Required(
+                            "southward session capabilities callback",
+                        ))?;
+                self.image
+                    .verify_address(session_capabilities as *const c_void)?;
                 let collection =
                     CollectionCallbacks {
                         prepare: self.table.prepare_southward_collection.ok_or(
@@ -373,6 +382,7 @@ impl<'image> ArtifactApi<'image> {
                     Some(callback),
                     Some(run),
                     Some(schedule),
+                    Some(session_capabilities),
                     Some(collection),
                     Some(control),
                     Some(execute),
@@ -381,6 +391,7 @@ impl<'image> ArtifactApi<'image> {
                 if self.table.create_southward_instance.is_some()
                     || self.table.start_southward_operation.is_some()
                     || self.table.southward_schedule.is_some()
+                    || self.table.southward_session_capabilities.is_some()
                     || self.table.prepare_southward_collection.is_some()
                     || self.table.start_southward_collection.is_some()
                     || self.table.visit_collection.is_some()
@@ -391,7 +402,7 @@ impl<'image> ArtifactApi<'image> {
                         "unexpected southward instance callback",
                     ));
                 }
-                (None, None, None, None, None, None)
+                (None, None, None, None, None, None, None)
             };
         let preparation = match (
             self.table.descriptor.kind,
@@ -469,6 +480,7 @@ impl<'image> ArtifactApi<'image> {
                 create_southward,
                 run_southward,
                 southward_schedule,
+                southward_session_capabilities,
                 collection,
                 control_binding,
                 start_control,
@@ -523,20 +535,20 @@ impl<T> Receive<T> {
 
 unsafe extern "C" fn receive_identity(
     context: *mut c_void,
-    data: *const NgPluginIdentityV2,
+    data: *const NgPluginIdentityV3,
 ) -> u32 {
     // SAFETY: ArtifactApi::read_identity supplies this exact receiver state and a synchronous reply.
-    let decoder = |view: &NgPluginIdentityV2, limit| unsafe { decode_identity(view, limit) };
+    let decoder = |view: &NgPluginIdentityV3, limit| unsafe { decode_identity(view, limit) };
     unsafe { accept_reply(context, data, decoder) }
 }
 
 unsafe extern "C" fn receive_metadata<Schemas: DeserializeOwned>(
     context: *mut c_void,
-    data: *const NgPluginMetadataV2,
+    data: *const NgPluginMetadataV3,
 ) -> u32 {
     // SAFETY: ArtifactApi::metadata supplies this exact receiver state and a synchronous reply.
     let decoder =
-        |view: &NgPluginMetadataV2, limit| unsafe { decode_metadata::<Schemas>(view, limit) };
+        |view: &NgPluginMetadataV3, limit| unsafe { decode_metadata::<Schemas>(view, limit) };
     unsafe { accept_reply(context, data, decoder) }
 }
 
@@ -597,7 +609,7 @@ unsafe fn strict_text(
 }
 
 unsafe fn decode_identity(
-    data: &NgPluginIdentityV2,
+    data: &NgPluginIdentityV3,
     limit: u64,
 ) -> Result<PluginBuildIdentity, ReadError> {
     let boot = unsafe { strict_text("boot_contract", &data.boot_contract, limit) }?;
@@ -631,7 +643,7 @@ unsafe fn label(field: &'static str, value: &NgByteSlice, limit: u64) -> Result<
 }
 
 unsafe fn decode_metadata<Schemas: DeserializeOwned>(
-    data: &NgPluginMetadataV2,
+    data: &NgPluginMetadataV3,
     limit: u64,
 ) -> Result<ArtifactMetadata<Schemas>, ReadError> {
     let component_type = unsafe { label("type", &data.component_type, limit) }?;

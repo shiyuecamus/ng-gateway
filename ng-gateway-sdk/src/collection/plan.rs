@@ -6,10 +6,12 @@ use crate::{
     error::{DriverError, DriverResult},
     southward::{types::DataPointType, CollectItem},
 };
+use ng_gateway_models::key::{PointKey, SnapshotScope};
 
 use std::{
     alloc::Layout,
     fmt::{Debug, Formatter, Result as FmtResult},
+    num::NonZeroU32,
     sync::Arc,
 };
 
@@ -20,6 +22,10 @@ pub struct CollectionPointSpec<'a> {
     pub device_id: i32,
     /// Globally unique configured point identity.
     pub point_id: i32,
+    /// Dense generational point handle assigned by the host slot directory.
+    pub key: PointKey,
+    /// Fixed point namespace scope determined at configuration activation.
+    pub scope: SnapshotScope,
     /// Key borrowed from configuration; no owned copy exists before admission.
     pub point_key: &'a str,
     /// Configured telemetry or attribute namespace.
@@ -31,6 +37,8 @@ impl<'a> From<&'a CollectionPoint> for CollectionPointSpec<'a> {
         Self {
             device_id: point.device_id,
             point_id: point.point_id,
+            key: point.key,
+            scope: point.scope,
             point_key: &point.point_key,
             kind: point.kind,
         }
@@ -115,6 +123,8 @@ impl CollectionPlan {
             plan.points.push(CollectionPoint {
                 device_id: point.device_id,
                 point_id: point.point_id,
+                key: point.key,
+                scope: point.scope,
                 point_key: Arc::from(point.point_key),
                 kind: point.kind,
             });
@@ -138,27 +148,57 @@ impl CollectionPlan {
         Ok(Arc::new(plan))
     }
 
-    /// Validate the device boundary and compile directly from borrowed runtime items.
+    /// Validate the device boundary and compile directly from borrowed runtime items,
+    /// assigning sequential dense slots when called outside the host slot directory.
     pub fn from_items(
         items: &[CollectItem],
         pending_budget: ByteBudget,
     ) -> DriverResult<Arc<Self>> {
+        let mut next_slot = 0u32;
+        Self::from_items_with_resolver(items, pending_budget, |_, _, kind| {
+            let slot = next_slot;
+            next_slot = next_slot.checked_add(1).ok_or_else(capacity)?;
+            let key = PointKey::new(slot, NonZeroU32::MIN);
+            let scope = match kind {
+                DataPointType::Telemetry => SnapshotScope::Telemetry,
+                DataPointType::Attribute => SnapshotScope::ClientAttribute,
+            };
+            Ok((key, scope))
+        })
+    }
+
+    /// Validate the device boundary and compile using host-resolved dense `PointKey` and fixed `SnapshotScope`.
+    pub fn from_items_with_resolver<F>(
+        items: &[CollectItem],
+        pending_budget: ByteBudget,
+        mut resolve: F,
+    ) -> DriverResult<Arc<Self>>
+    where
+        F: FnMut(i32, i32, DataPointType) -> DriverResult<(PointKey, SnapshotScope)>,
+    {
+        let mut count = 0usize;
         for (device, points) in items {
             if points.iter().any(|point| point.device_id() != device.id()) {
                 return Err(invalid("collection point belongs to another device"));
             }
+            count = count.checked_add(points.len()).ok_or_else(capacity)?;
         }
-        Self::new(
-            items.iter().flat_map(|(device, points)| {
-                points.iter().map(move |point| CollectionPointSpec {
+        let mut resolved = Vec::new();
+        resolved.try_reserve_exact(count).map_err(|_| capacity())?;
+        for (device, points) in items {
+            for point in points.iter() {
+                let (key, scope) = resolve(device.id(), point.id(), point.r#type())?;
+                resolved.push(CollectionPointSpec {
                     device_id: device.id(),
                     point_id: point.id(),
+                    key,
+                    scope,
                     point_key: point.key(),
                     kind: point.r#type(),
-                })
-            }),
-            pending_budget,
-        )
+                });
+            }
+        }
+        Self::new(resolved.into_iter(), pending_budget)
     }
 
     /// Borrow canonical coverage without copying keys or revalidating uniqueness.
@@ -196,7 +236,7 @@ impl CollectionPlan {
 impl CollectionPointSpec<'_> {
     /// Invalid identities never reach owned key allocation.
     fn validate(self) -> DriverResult<()> {
-        if self.device_id <= 0 || self.point_id <= 0 {
+        if self.device_id <= 0 || self.point_id <= 0 || !self.key.is_valid() {
             return Err(invalid("invalid collection point identity"));
         }
         Ok(())

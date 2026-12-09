@@ -8,10 +8,14 @@ use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
 use ng_driver_ethernet_ip::{connector::EthernetIpConnector, types::EthernetIpAction};
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     control::{ControlBindingRequest, ControlOutcome},
     error::DriverResult,
     ingress::IngressGeneration,
@@ -84,9 +88,7 @@ async fn downlink_write_point() -> AnyhowResult<()> {
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
         let items = [(Arc::clone(&device), Arc::clone(&points))];
-        let observed = driver
-            .collect_data(&items, collection_context(&items)?)
-            .await?;
+        let observed = collect_compiled(&driver, &items, collection_context(&items)?).await?;
         assert!(observed.fully_observed());
         assert_eq!(find_value(observed.data(), &tags[0].0), Some(value));
         Ok::<_, AnyhowError>(())
@@ -173,9 +175,7 @@ async fn execute_two_parameter_action() -> AnyhowResult<()> {
             .await?;
         assert!(matches!(outcome, ControlOutcome::ServiceAccepted { .. }));
         let items = [(Arc::clone(&device), Arc::clone(&points))];
-        let observed = driver
-            .collect_data(&items, collection_context(&items)?)
-            .await?;
+        let observed = collect_compiled(&driver, &items, collection_context(&items)?).await?;
         assert!(observed.fully_observed());
         assert_eq!(
             find_value(observed.data(), &tags[0].0),
@@ -224,4 +224,27 @@ fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> 
         Instant::now() + Duration::from_secs(3),
         CancellationToken::new(),
     )
+}
+
+async fn collect_compiled(
+    driver: &impl Driver,
+    items: &[CollectItem],
+    context: CollectionContext,
+) -> DriverResult<CollectionOutcome> {
+    let generation = context.identity().generation;
+    let caps = driver
+        .session_capabilities(generation)?
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let root = ByteBudget::control_bytes().expect("test root layout");
+    let budget = ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+        .expect("test budget admission");
+    let compiled =
+        driver.compile_collection_plan(generation, items, context.plan(), key, &budget)?;
+    driver.execute_compiled_plan(&compiled, context).await
 }

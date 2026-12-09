@@ -1301,13 +1301,10 @@ impl ControlRuntime {
                 {
                     return Ok(None);
                 }
-                // Select and admit one sample while the publication snapshot is borrowed.
+                // Receive one complete sample from the latest immutable state version without locking.
                 let observation =
                     self.southward
-                        .inspect_device_snapshot(operation.device_id, |snapshot| match snapshot {
-                            Some(snapshot) => snapshot.receive_point(point_id, receiving),
-                            None => Ok(None),
-                        });
+                        .receive_point(operation.device_id, point_id, receiving);
                 drop(binding_guard);
                 observation
             })

@@ -17,14 +17,15 @@ use self::{
     session_quota::SessionQuota,
 };
 use crate::{allocation_observation::Attribution, auth::rate::LoginAdmission};
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use ng_gateway_domain::{
     authentication::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority,
-        AuthorizationDecision, ControlAuthorizationLease, DispatchAuthorization, IdentityMutation,
-        Permission,
+        AuthorizationDecision, ControlAuthorizationLease, DispatchAuthorization,
+        EffectivePermissionProjection, IdentityMutation, Permission,
     },
     domain::{
         auth::{Claims, LoginAttempt, LoginOutcome},
@@ -109,7 +110,10 @@ struct Inner {
     session_gate: Mutex<()>,
     sessions: StdMutex<HashMap<Uuid, Weak<AuthenticatedSessionLease>>>,
     session_quota: SessionQuota,
-    policy: Mutex<Option<Arc<PolicySnapshot>>>,
+    /// Lock-free published immutable authorization graph read by WS hot paths.
+    policy: ArcSwapOption<PolicySnapshot>,
+    /// Serializes database policy reloads without blocking concurrent lock-free readers.
+    policy_reload_gate: Mutex<()>,
     policy_quota: PolicyQuota,
     controls: StdMutex<Vec<Weak<ControlAuthorizationLease>>>,
     policy_events: Sender<i64>,
@@ -176,7 +180,8 @@ impl AuthenticationService {
                 session_gate: Mutex::new(()),
                 sessions: StdMutex::new(HashMap::new()),
                 session_quota: SessionQuota::default(),
-                policy: Mutex::new(None),
+                policy: ArcSwapOption::empty(),
+                policy_reload_gate: Mutex::new(()),
                 policy_quota: PolicyQuota::default(),
                 controls: StdMutex::new(Vec::new()),
                 policy_events: events,
@@ -369,14 +374,14 @@ impl AuthenticationService {
             .await
     }
 
-    /// Observe the currently installed original authorization graph.
+    /// Observe the currently installed original authorization graph without locking.
     pub(crate) fn authorization_policy_snapshot(&self) -> Option<AuthorizationPolicyQuotaSnapshot> {
-        let policy = self.inner.policy.try_lock().ok()?;
+        let policy = self.inner.policy.load();
         self.inner.policy_quota.sample(
             self.inner.quota.id,
             !self.inner.closing.load(Ordering::Acquire)
                 && self.inner.control_ready.load(Ordering::Acquire),
-            policy.as_ref()?,
+            policy.as_deref()?,
             AuthorizationPolicyQuotaLimits::from(&self.inner.limits),
         )
     }
@@ -569,6 +574,7 @@ impl AuthenticationService {
 
     fn fail_closed(&self) {
         self.inner.control_ready.store(false, Ordering::Release);
+        self.inner.policy.store(None);
         self.inner.policy_events.send_replace(-1);
         if let Ok(sessions) = self.inner.sessions.lock() {
             for lease in sessions.values().filter_map(Weak::upgrade) {
@@ -591,7 +597,8 @@ impl AuthenticationService {
     }
 
     async fn load_policy(&self) -> Result<Arc<PolicySnapshot>, AuthError> {
-        let mut current = self.inner.policy.lock().await;
+        let _reload = self.inner.policy_reload_gate.lock().await;
+        let current = self.inner.policy.load_full();
         let revision = self.inner.store.policy_revision().await?;
         let next = match current
             .as_ref()
@@ -624,10 +631,10 @@ impl AuthenticationService {
         self.inner
             .control_ready
             .store(next.has_ready_administrator(), Ordering::Release);
+        self.inner.policy.store(Some(Arc::clone(&next)));
         if *self.inner.policy_events.borrow() != next.revision {
             self.inner.policy_events.send_replace(next.revision);
         }
-        *current = Some(Arc::clone(&next));
         self.inner.policy_quota.observe(&next);
         Ok(next)
     }
@@ -946,6 +953,27 @@ impl AuthenticationAuthority for AuthenticationService {
         self.current_policy()
             .await?
             .authorize(user_id, credential_generation, permission)
+    }
+
+    fn effective_projection(
+        &self,
+        lease: &AuthenticatedSessionLease,
+        permission: &Permission,
+    ) -> Result<EffectivePermissionProjection, AuthError> {
+        if self.inner.closing.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        if lease.cancellation.is_cancelled() || Utc::now().timestamp() >= lease.principal.claims.exp
+        {
+            return Err(AuthError::InvalidSession);
+        }
+        let policy = self.inner.policy.load();
+        let snapshot = policy.as_deref().ok_or_else(unavailable)?;
+        snapshot.effective_projection(
+            lease.principal.user_id,
+            lease.principal.credential_generation,
+            permission,
+        )
     }
 
     async fn session_lease(

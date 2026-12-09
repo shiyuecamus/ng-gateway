@@ -2,6 +2,8 @@
 
 状态：实施中。依据 2026-12-02 产品裁决，本阶段修复 P01 审计反例，交付 P02 中现有业务依赖的持久化子集，验收 T10—T16、T34、T55。完整 P02 独立签收。
 
+`target/` 与 `roadmap/` 里的历史链接不是通过条件。复现时重跑正式入口。构建目录和证据留存遵守 [构建目录与证据](../../../ng-gateway-xtask/verification/build-artifacts.md)。
+
 ## 1. 入口与 owner
 
 [Application](../../../ng-gateway-app/src/application/mod.rs) 持有根监督器，八组 Web 依赖由 [bundles](../../../ng-gateway-app/src/bundles.rs) 显式装配。纯任务角色、业务实例键、停机事实归 models，实际运行时的 handle、lease 和 join 集合归其执行 owner。SQLite 安装和 schema 校验归 [repository](../../../ng-gateway-repository/src/persistence/installation/mod.rs)，连接耐久配置归 storage。原生镜像与执行器分别由 [resident registry](../../../ng-gateway-native/src/plugin_identity/resident.rs) 和 [SDK runtime](../../../ng-gateway-sdk/src/ffi/runtime.rs) 持有。

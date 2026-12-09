@@ -14,15 +14,19 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         phase::ControlSendPhase,
     },
+    generation::CapabilityVersion,
     value::NGValue,
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -281,12 +285,33 @@ impl SouthwardHandle for EthernetIpHandle {
         CollectorConcurrencyProfile::concurrent(usize::from(self.inner.config.pool_size))
     }
 
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        let pool = self.pool.load_full()?;
+        Some(SessionCapabilities {
+            version: CapabilityVersion::initial(),
+            pdu_bytes: 504,
+            namespace_version: 0,
+            max_items_per_request: u32::from(self.inner.config.batch_size),
+            max_in_flight_requests: pool.len().min(u16::MAX as usize) as u16,
+        })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        self.compile_plan(items, plan_key, budget)
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
-        self.collect(items, context).await
+        self.execute_plan(plan, context).await
     }
 
     async fn execute_action(

@@ -6,14 +6,16 @@
 //! - Pre-parse output paths to minimize per-message overhead
 //! - Provide a stable input view for mapping expressions (see `build_mapping_input`)
 //!
-use crate::mapping::control::MappingControl;
+use crate::mapping::{control::MappingControl, direct_var::DirectRenderHeader};
 use chrono::Utc;
 use jmespath::{
     Context, Control, ErrorReason, Expression, JmespathError, Limits, RuntimeError, Variable,
     DEFAULT_RUNTIME,
 };
 use ng_gateway_plugin_wire::envelope::EnvelopeKind;
-use ng_gateway_sdk::{error::NorthwardError, northward::NorthwardData, sdk};
+use ng_gateway_sdk::{
+    delivery_view::DeliveryView, error::NorthwardError, northward::NorthwardData, sdk,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
@@ -117,6 +119,8 @@ impl MappingLimits {
 }
 
 pub mod control;
+pub mod dependency;
+mod direct_var;
 pub(crate) mod input;
 
 /// Mapping spec as a list of rules.
@@ -192,6 +196,7 @@ pub struct CompiledMappedJson {
     rules: Arc<[CompiledRule]>,
     conflict_policy: OutPathConflictPolicy,
     limits: MappingLimits,
+    dependency: dependency::MappingDependency,
 }
 
 #[derive(Debug, Clone)]
@@ -348,11 +353,59 @@ impl CompiledMappedJson {
             });
         }
 
+        let dependency =
+            dependency::MappingDependency::analyze(out.iter().map(|rule| &rule.compiled));
         Ok(Self {
             rules: Arc::from(out.into_boxed_slice()),
             conflict_policy,
             limits: limits.clone(),
+            dependency,
         })
+    }
+
+    /// Return the static AST dependency projection computed when this rule set was compiled.
+    pub fn dependency(&self) -> &dependency::MappingDependency {
+        &self.dependency
+    }
+
+    /// Evaluate compiled rules directly against a borrowed [`DeliveryView`] using static
+    /// AST dependency pruning and direct `jmespath::Variable` construction (zero JSON/Value round-trip).
+    pub fn apply_delivery_view(
+        &self,
+        plugin_type: &str,
+        app_id: i32,
+        app_name: &str,
+        view: DeliveryView<'_>,
+        control: &MappingControl,
+    ) -> Result<Value, MappingError> {
+        control.check()?;
+        if self.rules.is_empty() {
+            return Ok(Value::Object(Map::new()));
+        }
+        let cancelled = || control.is_cancelled();
+        let mut context = Context::with_limits(
+            "",
+            &DEFAULT_RUNTIME,
+            (&self.limits).into(),
+            Control {
+                deadline: control.deadline(),
+                cancelled: Some(&cancelled),
+            },
+        )
+        .map_err(native_error)?;
+        let input = direct_var::build_direct_variable(
+            DirectRenderHeader {
+                plugin_type,
+                app_id,
+                app_name,
+            },
+            view,
+            &self.dependency,
+            &self.limits,
+            control,
+            &mut context,
+        )?;
+        self.evaluate_against_variable(&input, false, &mut context)
     }
 
     /// Apply the mapping to input JSON and return the generated JSON object.
@@ -396,13 +449,22 @@ impl CompiledMappedJson {
         .map_err(native_error)?;
         input::check_value(input, &self.limits, &mut context)?;
         let input = native_mapping_input(input, &mut context)?;
+        self.evaluate_against_variable(&input, lossy, &mut context)
+    }
+
+    fn evaluate_against_variable<'a>(
+        &'a self,
+        input: &Arc<Variable>,
+        lossy: bool,
+        context: &mut Context<'a>,
+    ) -> Result<Value, MappingError> {
         let mut out = Value::Object(Map::new());
         let mut output_nodes = 1usize;
         let mut output_bytes = 0usize;
         for rule in self.rules.iter() {
             context.expression = rule.expr.as_str();
             context.offset = 0;
-            let value = match eval_compiled_expr(&input, &rule.compiled, &rule.expr, &mut context) {
+            let value = match eval_compiled_expr(input, &rule.compiled, &rule.expr, context) {
                 Ok(value) => value,
                 Err(
                     error @ (MappingError::Resource(_)
@@ -418,7 +480,7 @@ impl CompiledMappedJson {
                     }
                 }
             };
-            let stats = input::check_value(&value, &self.limits, &mut context)?;
+            let stats = input::check_value(&value, &self.limits, context)?;
             let (nodes, bytes) = (stats.nodes, stats.bytes);
             if stats.depth.saturating_add(rule.segments.len()) > self.limits.max_depth {
                 return Err(MappingError::Resource("mapped output depth".into()));

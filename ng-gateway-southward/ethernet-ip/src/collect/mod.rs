@@ -12,11 +12,16 @@ use crate::{
 use chrono::{DateTime, Utc};
 use futures::future::{poll_fn, BoxFuture};
 use ng_gateway_models::{
+    collection::CollectionPlanCacheKey,
     sample::PointSample,
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::ByteBudget,
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, CollectionContext,
+        CollectionOutcome,
+    },
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
@@ -47,16 +52,36 @@ struct ReadSlot<'a> {
 }
 
 impl EthernetIpHandle {
-    pub(crate) async fn collect(
+    pub(crate) fn compile_plan(
         &self,
         items: &[CollectItem],
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let plan = Plan::new(
+            items,
+            plan_key,
+            self.inner.id,
+            self.inner.config.max_points,
+            self.inner.config.max_pending_bytes,
+            budget,
+        )?;
+        Ok(Arc::new(plan))
+    }
+
+    pub(crate) async fn execute_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let planning = plan
+            .downcast_ref::<Plan>()
+            .ok_or_else(|| invalid("unexpected compiled EtherNet/IP collection plan"))?;
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(self.inner.config.timeout))
             .ok_or_else(|| invalid("collection deadline overflow"))?;
         let context = context.with_deadline(deadline);
-        context.run(self.read_and_project(items, &context)).await
+        context.run(self.read_and_project(planning, &context)).await
     }
 
     /// Own one bounded native work scope, preserving original cancellation and retirement proof.
@@ -64,7 +89,7 @@ impl EthernetIpHandle {
         &self,
         pool: Arc<EipSessionPool>,
         context: &CollectionContext,
-        planning: &Plan<'_>,
+        planning: &Plan,
         batch: Range<usize>,
         value_bytes: usize,
     ) -> DriverResult<ReadResult> {
@@ -151,26 +176,19 @@ impl EthernetIpHandle {
     /// Keep the original collection capability across planning, I/O and projection.
     async fn read_and_project(
         &self,
-        items: &[CollectItem],
+        planning: &Plan,
         context: &CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         let mut output = CollectionOutput::new(
             context,
-            items
+            planning
+                .devices
                 .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+                .map(|(id, name)| (*id, name.as_ref())),
             0,
         )?;
         let pool = self.load_pool()?;
         let profile = self.inner.config.value_codec()?;
-        let planning = Plan::new(
-            items,
-            context,
-            self.inner.id,
-            self.inner.config.max_points,
-            self.inner.config.max_pending_bytes,
-            &self.staging,
-        )?;
         let count = planning.groups.len();
         let batch_size = usize::from(self.inner.config.batch_size);
         let batch_count = count.div_ceil(batch_size);
@@ -180,7 +198,7 @@ impl EthernetIpHandle {
         let first = self.read_batch(
             Arc::clone(&pool),
             context,
-            &planning,
+            planning,
             first_range,
             value_bytes,
         );
@@ -270,7 +288,7 @@ impl EthernetIpHandle {
                 future: Some(Box::pin(self.read_batch(
                     Arc::clone(&pool),
                     context,
-                    &planning,
+                    planning,
                     batch,
                     value_bytes,
                 ))),
@@ -307,7 +325,7 @@ impl EthernetIpHandle {
                 reads[slot].future = Some(Box::pin(self.read_batch(
                     Arc::clone(&pool),
                     context,
-                    &planning,
+                    planning,
                     next,
                     value_bytes,
                 )));
@@ -342,7 +360,7 @@ impl EthernetIpHandle {
                     };
                     let heap_bytes = raw.heap_bytes()?;
                     output.with_shared_value(heap_bytes, || Ok(NGValue::from(raw)), |output, wire| {
-                for point in planning.points[group.aliases.clone()].iter().copied() {
+                for point in planning.points[group.aliases.clone()].iter() {
                     if (point.wire_data_type() == DataType::Binary) != binary_only && separate_binary { continue; }
                     context.remaining()?;
                     match point.target.address.project(&value, result.wire_type) {

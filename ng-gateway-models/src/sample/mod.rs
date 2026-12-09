@@ -14,7 +14,8 @@ use serde::{
 };
 use std::{
     alloc::Layout,
-    fmt::{Display, Formatter, Result as FmtResult},
+    any::Any,
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
     sync::Arc,
 };
 
@@ -164,6 +165,38 @@ pub enum SampleUpdateKind {
     Freshness,
 }
 
+/// Optional reference-counted physical memory owner attached to an exported [`PointSample`].
+///
+/// Preserves last-holder physical billing for retained long strings and cold metadata after
+/// the originating state page has been superseded or dropped, without affecting equality or
+/// wire serialization.
+#[derive(Clone, Default)]
+pub struct RetainedBacking(Option<Arc<dyn Any + Send + Sync>>);
+
+impl RetainedBacking {
+    /// Wrap a reference-counted backing owner (e.g. a physical `ByteLease` holder).
+    pub fn from_owner(owner: Arc<dyn Any + Send + Sync>) -> Self {
+        Self(Some(owner))
+    }
+}
+
+impl Debug for RetainedBacking {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        formatter
+            .debug_tuple("RetainedBacking")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for RetainedBacking {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RetainedBacking {}
+
 /// A complete point state with independent source and gateway semantics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointSample {
@@ -196,6 +229,8 @@ pub struct PointSample {
     pub origin: SampleOrigin,
     /// Whether this update originated at the source or in the gateway.
     pub update_kind: SampleUpdateKind,
+    /// Optional retained backing owner keeping physical budget leases live until last drop.
+    pub retained_backing: RetainedBacking,
 }
 
 impl PointSample {
@@ -255,6 +290,7 @@ impl PointSample {
             state_changed_at: received_time,
             origin: SampleOrigin::default(),
             update_kind: SampleUpdateKind::Observation,
+            retained_backing: RetainedBacking::default(),
         }
     }
 
@@ -275,6 +311,7 @@ impl PointSample {
             state_changed_at: now,
             origin: SampleOrigin::default(),
             update_kind: SampleUpdateKind::Freshness,
+            retained_backing: RetainedBacking::default(),
         }
     }
 
@@ -636,6 +673,7 @@ impl<'de> Deserialize<'de> for PointSample {
             state_changed_at: wire.state_changed_at,
             origin: wire.origin,
             update_kind: wire.update_kind,
+            retained_backing: RetainedBacking::default(),
         };
         sample.validate_time().map_err(Error::custom)?;
         if wire.data_time != sample.data_time() {

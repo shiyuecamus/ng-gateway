@@ -12,11 +12,11 @@ use super::{
 };
 use async_trait::async_trait;
 use mpsc::Sender;
-use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    delivery_view::{BorrowedPointSample, DeliveryView},
     error::{NorthwardError, NorthwardResult},
-    northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle, NorthwardData},
+    northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
 use std::{
     sync::Arc,
@@ -57,7 +57,10 @@ impl OpcuaServerHandle {
         }
     }
 
-    pub(crate) fn schedule_point_nodes<'a>(&self, values: impl Iterator<Item = &'a PointSample>) {
+    pub(crate) fn schedule_point_nodes<'a>(
+        &self,
+        values: impl Iterator<Item = BorrowedPointSample<'a>>,
+    ) {
         for pv in values {
             if self
                 .node_cache
@@ -99,10 +102,9 @@ impl NorthwardHandle for OpcuaServerHandle {
                 operation: "OPC UA delivery admission".into(),
             });
         }
-        request.validate_json_budget()?;
         let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
-        match request.data.as_ref() {
-            NorthwardData::Telemetry(_) | NorthwardData::Attributes(_) => {
+        match request.data.view() {
+            DeliveryView::Telemetry(_) | DeliveryView::Attributes(_) => {
                 let batch = UpdateBatch {
                     payload: request.data,
                     completion,
@@ -111,7 +113,7 @@ impl NorthwardHandle for OpcuaServerHandle {
                 self.schedule_point_nodes(batch.samples());
                 self.enqueue_batch(batch).await?;
             }
-            NorthwardData::WritePointResponse(_) => {
+            DeliveryView::WritePointResponse(_) => {
                 self.write_dispatch.on_write_point_response(request.data)?;
                 completion.complete(Ok(DeliveryConfirmation::AppliedLocally));
             }

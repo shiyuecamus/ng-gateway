@@ -14,6 +14,7 @@ use ng_gateway_sdk::{
     admission::ByteBudget,
     allocation::{PreparedShared, Shared},
     error::{DriverError, DriverResult},
+    ingress::SampleIngress,
     installation::InstallationRoot,
     revocation,
     southward::{
@@ -109,7 +110,8 @@ pub async fn build_modbus_channel_runtime(
         },
     });
 
-    let ingress = Arc::new(ReadBenchmarkIngress);
+    let ingress = Arc::new(ReadBenchmarkIngress::new());
+    let observer = ingress.observer();
 
     let mut devices: Vec<Arc<dyn RuntimeDevice>> = Vec::with_capacity(args.devices_per_channel);
     let mut points_by_device: HashMap<i32, Vec<Arc<dyn RuntimePoint>>> =
@@ -206,7 +208,7 @@ pub async fn build_modbus_channel_runtime(
                 .map(|(d, pts)| (d.id(), pts.to_vec()))
                 .collect(),
             runtime_channel: runtime_channel as Arc<dyn RuntimeChannel>,
-            ingress,
+            ingress: Arc::clone(&ingress) as Arc<dyn SampleIngress>,
             channel_id,
             transport_meter: Arc::new(NoopSouthwardTransportMeter),
             observer_factory: Arc::new(NoopObserverFactory),
@@ -222,9 +224,10 @@ pub async fn build_modbus_channel_runtime(
             })?;
     let supervisor_ingress = Arc::clone(&ctx.ingress);
     let connector = <ModbusConnector as Connector>::new(ctx).await?;
-    let (loop_, _state_rx) = SupervisorLoop::new_noop_with_span(
+    let (loop_, _state_rx) = SupervisorLoop::new_with_span(
         connector,
         SupervisorParams::default(),
+        observer,
         Span::current(),
         Some(supervisor_ingress),
     );
@@ -239,12 +242,13 @@ pub async fn build_modbus_channel_runtime(
         })?
         .map(|value| value as &dyn Driver);
 
-    Ok(ChannelRuntime {
-        channel_idx: args.channel_idx,
+    Ok(ChannelRuntime::new(
+        args.channel_idx,
         driver,
+        ingress,
         devices,
-        points_by_device: collect_items,
-    })
+        collect_items,
+    ))
 }
 
 /// Assign a Modbus slave id for a device in a benchmark topology.

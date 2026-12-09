@@ -34,8 +34,8 @@ use ng_gateway_contracts::management::control_history::{
 use ng_gateway_domain::{
     authentication::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority,
-        AuthorizationDecision, ControlAuthorizationLease, DispatchAuthorization, IdentityMutation,
-        Permission,
+        AuthorizationDecision, ControlAuthorizationLease, DispatchAuthorization,
+        EffectivePermissionProjection, IdentityMutation, Permission,
     },
     domain::{
         auth::{Claims, LoginAttempt, LoginOutcome},
@@ -373,6 +373,13 @@ impl AuthenticationAuthority for ScriptedAuthority {
             }),
             Some(None) | None => Err(AuthError::Forbidden),
         }
+    }
+    fn effective_projection(
+        &self,
+        _: &AuthenticatedSessionLease,
+        _: &Permission,
+    ) -> Result<EffectivePermissionProjection, AuthError> {
+        Err(AuthError::Forbidden)
     }
     async fn session_lease(
         &self,

@@ -21,9 +21,10 @@ use crate::{
     sample_metadata::{apply_sample, metadata_node, metadata_node_id, node_properties},
     write_dispatch::{WriteDispatcher, WriteTiming},
 };
-use ng_gateway_models::{sample::PointSample, value::data_type::DataType};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    delivery_view::BorrowedPointSample,
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
     northward::model::PointMeta,
@@ -671,7 +672,11 @@ impl OpcuaServerRuntime {
     }
 
     /// Commit the observed value and its complete read-only metadata together.
-    pub fn set_sample(&self, node_id: &NodeId, sample: &PointSample) -> Result<(), StatusCode> {
+    pub fn set_sample(
+        &self,
+        node_id: &NodeId,
+        sample: &BorrowedPointSample<'_>,
+    ) -> Result<(), StatusCode> {
         let applied = {
             let mut space = self.node_manager.address_space().write();
             apply_sample(&mut space, node_id, sample).map_err(StatusCode::from)?

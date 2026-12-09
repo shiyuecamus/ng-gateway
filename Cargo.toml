@@ -168,16 +168,16 @@ pkcs5 = { path = "./third-party/pkcs5" }
 path = "./ng-gateway-storage"
 [workspace.dependencies.ng-gateway-error]
 path = "./ng-gateway-error"
-version = "=0.3.0"
+version = "=0.4.0"
 [workspace.dependencies.ng-gateway-utils]
 path = "./ng-gateway-utils"
 [workspace.dependencies.ng-gateway-models]
 path = "./ng-gateway-models"
-version = "=0.3.0"
+version = "=0.4.0"
 
 [workspace.dependencies.ng-gateway-plugin-wire]
 path = "./ng-gateway-plugin-wire"
-version = "=0.3.0"
+version = "=0.4.0"
 
 [workspace.dependencies.ng-gateway-plugin-runtime]
 path = "./ng-gateway-plugin-runtime"
@@ -217,7 +217,7 @@ default-features = false
 
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
-version = "=0.3.0"
+version = "=0.4.0"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]

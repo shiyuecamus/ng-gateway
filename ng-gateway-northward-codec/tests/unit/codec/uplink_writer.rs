@@ -3,15 +3,18 @@ use super::*;
 use crate::{
     mapping::control::MappingControl,
     payload::{
-        build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
+        build_context, compiled::CompiledUplinkPayload, PayloadBuffer, UplinkEventKind,
+        UplinkPayloadConfig,
     },
 };
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::{sample::PointSample, value::NGValue};
 use ng_gateway_sdk::{
+    delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::{
         model::{PointSnapshot, TelemetryData},
         runtime_api::{PointChanges, PointList, ScopeChanges},
+        NorthwardData,
     },
 };
 use serde_json::Map;
@@ -19,7 +22,10 @@ use serde_json::Map;
 use std::{
     error::Error,
     io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 /// Observe enrichment calls without supplying host metadata, authority or persistence.
@@ -65,12 +71,13 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
         )],
     ));
     let runtime: Arc<dyn NorthwardRuntimeApi> = Arc::new(Runtime::default());
+    let view = DeliveryView::from_data(&data);
     let ctx = build_context(
         1,
         &Arc::from("app"),
         &Arc::from("pulsar"),
         UplinkEventKind::Telemetry,
-        &data,
+        view,
         &runtime,
         MappingControl::default(),
     )
@@ -87,20 +94,21 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
         },
     ];
     for mode in modes {
+        let compiled = CompiledUplinkPayload::compile(&mode, &MappingControl::default())?;
         let mut expected = Vec::new();
-        encode_uplink_payload(&mode, &ctx, &data, &runtime, &mut expected)?;
+        compiled.encode(&ctx, view, runtime.as_ref(), &mut expected)?;
         let mut exact = PayloadBuffer::new(expected.len());
-        encode_uplink_payload(&mode, &ctx, &data, &runtime, &mut exact)?;
+        compiled.encode(&ctx, view, runtime.as_ref(), &mut exact)?;
         assert_eq!(exact.as_ref(), expected);
         let limit = expected.len().checked_sub(1).ok_or("empty output")?;
         let mut bounded = PayloadBuffer::new(limit);
-        let error = encode_uplink_payload(&mode, &ctx, &data, &runtime, &mut bounded);
+        let error = compiled.encode(&ctx, view, runtime.as_ref(), &mut bounded);
         assert!(
             matches!(error, Err(EncodeError::Json(ref json)) if json.io_error_kind() == Some(StdErrorKind::InvalidData))
         );
         assert!(bounded.as_ref().len() <= limit);
         let mut recovered = PayloadBuffer::new(expected.len());
-        encode_uplink_payload(&mode, &ctx, &data, &runtime, &mut recovered)?;
+        compiled.encode(&ctx, view, runtime.as_ref(), &mut recovered)?;
         assert_eq!(recovered.as_ref(), expected);
     }
     Ok(())
@@ -128,10 +136,10 @@ fn refused_row_receiver_stops_before_any_sample_enrichment() -> Result<(), Box<d
     ));
     let error = encode_uplink(
         NorthwardUplinkFormat::TimeseriesRows { include_meta: true },
-        &Arc::from("pulsar"),
+        "pulsar",
         1,
-        &Arc::from("app"),
-        &data,
+        "app",
+        DeliveryView::from_data(&data),
         &runtime,
         &mut Refuse,
     )
@@ -190,10 +198,10 @@ fn kv_and_rows_keep_samples_borrowed_through_the_receiving_writer() -> Result<()
         let original = Arc::strong_count(&key);
         encode_uplink(
             format,
-            &Arc::from("pulsar"),
+            "pulsar",
             1,
-            &Arc::from("app"),
-            &data,
+            "app",
+            DeliveryView::from_data(&data),
             &Runtime::default(),
             &mut sink,
         )?;
@@ -219,10 +227,10 @@ fn duplicate_kv_keys_keep_the_last_complete_sample() -> Result<(), Box<dyn Error
         NorthwardUplinkFormat::Kv {
             include_meta: false,
         },
-        &Arc::from("pulsar"),
+        "pulsar",
         1,
-        &Arc::from("app"),
-        &data,
+        "app",
+        DeliveryView::from_data(&data),
         &Runtime::default(),
         &mut bytes,
     )?;

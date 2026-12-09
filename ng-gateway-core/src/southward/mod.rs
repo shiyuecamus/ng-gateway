@@ -14,23 +14,24 @@ mod manager;
 mod material_quota;
 pub(crate) mod native_driver;
 pub(crate) mod native_material;
-mod native_models;
+pub(crate) mod native_models;
 pub mod observer;
 mod queries;
-pub(crate) mod snapshot_cache;
-mod snapshot_gc;
 pub mod snapshot_observation;
+pub(crate) mod state;
 pub(crate) mod topology;
 
 use self::{
-    index::RuntimeIndex, loader::SouthwardRegistry, native_driver::RuntimeDriver,
-    snapshot_cache::SnapshotScope, snapshot_gc::SnapshotGcRuntime,
+    index::RuntimeIndex,
+    loader::SouthwardRegistry,
+    native_driver::RuntimeDriver,
+    state::{dirty::DirtyQueue, slots::SlotDirectory},
 };
-
 use crate::{
     capability::InstalledDefinitions,
+    collection::plan::ChannelCollectionPlanner,
     southward::{
-        ingress::{capacity::RetainedStateQuotaOwner, ChannelSampleIngress, SampleAllocation},
+        ingress::{capacity::RetainedStateQuotaOwner, ChannelSampleIngress},
         loader::SouthwardRegistration,
         material_quota::MaterialQuotaOwner,
         native_models::RuntimeChannelView,
@@ -40,7 +41,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
-use ng_gateway_models::sample::PointSample;
+use ng_gateway_domain::settings::Southward;
 use ng_gateway_sdk::{
     engineering::Originals,
     revocation::Authority,
@@ -51,10 +52,7 @@ use ng_gateway_sdk::{
     },
     supervision::state::ConnectionState,
 };
-use std::{
-    collections::HashMap,
-    sync::{atomic::AtomicUsize, Arc},
-};
+use std::sync::{atomic::AtomicUsize, Arc};
 
 // === Public aliases / data structures used across southward and other modules ===
 
@@ -87,104 +85,22 @@ pub struct ConnectedDeviceSnapshot {
 /// Basic device info snapshot for observability/monitoring UIs.
 #[derive(Debug, Clone)]
 pub struct DeviceBasicSnapshot {
+    /// Database device identifier.
     pub device_id: i32,
+    /// Owning channel identifier.
     pub channel_id: i32,
+    /// Immutable device name.
     pub device_name: String,
+    /// Immutable device type label.
     pub device_type: String,
+    /// Configured enablement status.
     pub status: Status,
+    /// Current runtime activity state.
     pub state: DeviceState,
+    /// Last data collection timestamp.
     pub last_collection: Option<DateTime<Utc>>,
+    /// Last data change timestamp.
     pub last_data_change: Option<DateTime<Utc>>,
-}
-
-/// Per-point snapshot entry stored in `DeviceDataSnapshot`.
-///
-/// Receipt timing is independent of state changes and source timestamps.
-#[derive(Debug)]
-pub struct PointSnapshotEntry {
-    /// Monotonic time of the most recent source observation.
-    pub last_observed_ms: u64,
-    /// Monotonic state revision within this point's snapshot lifetime.
-    pub revision: u64,
-    /// Source-observation cadence, separate from semantic change detection.
-    pub observation_revision: u64,
-    /// Accounting owned only by the authoritative entry, never snapshot clones.
-    pub(crate) allocation: Option<SampleAllocation>,
-    /// Complete source evidence and gateway freshness.
-    pub sample: PointSample,
-}
-
-/// Device data snapshot containing the latest telemetry and attribute values.
-///
-/// This snapshot is maintained for each device and updated whenever new data arrives.
-/// It is used to provide full data snapshots to northward apps when they subscribe to devices.
-#[derive(Debug, Clone)]
-pub struct DeviceDataSnapshot {
-    /// A coalesced forwarder wake, never a destination delivery receipt.
-    pub(crate) wake_pending: bool,
-    /// Device identifier.
-    pub device_id: i32,
-    /// Device name.
-    pub device_name: Arc<str>,
-    /// Latest telemetry values (`point_id` -> snapshot entry).
-    ///
-    /// `point_id` is the primary key for hot-path change detection.
-    pub telemetry: HashMap<i32, PointSnapshotEntry>,
-    /// Latest client attributes (`point_id` -> snapshot entry).
-    pub client_attributes: HashMap<i32, PointSnapshotEntry>,
-    /// Latest shared attributes (`point_id` -> snapshot entry).
-    pub shared_attributes: HashMap<i32, PointSnapshotEntry>,
-    /// Latest server attributes (`point_id` -> snapshot entry).
-    pub server_attributes: HashMap<i32, PointSnapshotEntry>,
-    /// Cached mapping from `point_id` to `point_key` for points that have ever appeared in this snapshot.
-    pub point_key_by_id: HashMap<i32, Arc<str>>,
-    /// Timestamp of the last update (wall clock).
-    pub last_update: DateTime<Utc>,
-}
-
-impl DeviceDataSnapshot {
-    /// Look up the current sample in the original telemetry and attribute order.
-    fn entry(&self, point_id: i32) -> Option<&PointSnapshotEntry> {
-        self.telemetry
-            .get(&point_id)
-            .or_else(|| self.client_attributes.get(&point_id))
-            .or_else(|| self.shared_attributes.get(&point_id))
-            .or_else(|| self.server_attributes.get(&point_id))
-    }
-
-    /// Borrow the same authoritative point as the immutable lookup.
-    fn entry_mut(&mut self, point_id: i32) -> Option<&mut PointSnapshotEntry> {
-        self.telemetry
-            .get_mut(&point_id)
-            .or_else(|| self.client_attributes.get_mut(&point_id))
-            .or_else(|| self.shared_attributes.get_mut(&point_id))
-            .or_else(|| self.server_attributes.get_mut(&point_id))
-    }
-
-    /// Borrow the authoritative table for an incoming sample in this scope.
-    fn entries_mut(&mut self, scope: SnapshotScope) -> &mut HashMap<i32, PointSnapshotEntry> {
-        match scope {
-            SnapshotScope::Telemetry => &mut self.telemetry,
-            SnapshotScope::ClientAttribute => &mut self.client_attributes,
-            SnapshotScope::SharedAttribute => &mut self.shared_attributes,
-            SnapshotScope::ServerAttribute => &mut self.server_attributes,
-        }
-    }
-
-    /// Retire rows whose registered key no longer matches their original point identity.
-    fn retain_registered(&mut self, registered: &HashMap<i32, Arc<str>>) {
-        let retain = |point_id: &i32, entry: &mut PointSnapshotEntry| {
-            registered
-                .get(point_id)
-                .is_some_and(|key| key == &entry.sample.point_key)
-        };
-        self.telemetry.retain(retain);
-        self.client_attributes.retain(retain);
-        self.shared_attributes.retain(retain);
-        self.server_attributes.retain(retain);
-        self.point_key_by_id
-            .retain(|point_id, key| registered.get(point_id) == Some(key));
-    }
 }
 
 /// Active channel instance with driver and metadata.
@@ -192,8 +108,10 @@ impl DeviceDataSnapshot {
 pub struct ChannelInstance {
     /// Persisted desired revision represented by this runtime instance.
     pub configuration_revision: u64,
-    /// Current host admission binding; replaced together with this instance.
+    /// Current host admission binding and authoritative state store owner; replaced together with this instance.
     pub(crate) ingress: Arc<ChannelSampleIngress>,
+    /// Capability-fenced compiled collection plan cache bound to this activation.
+    pub(crate) collection_planner: Arc<ChannelCollectionPlanner>,
     /// Driver instance (direct, aligned with AppActor::plugin).
     pub(crate) driver: RuntimeDriver,
     /// Immutable definitions accepted from the issuing factory.
@@ -288,39 +206,37 @@ impl DeviceInstance {
 
 /// Aggregated southward runtime state.
 ///
-/// This struct groups the mutable runtime tables and maintenance runtimes that are used across
-/// multiple southward submodules.
-///
-/// # Notes
-/// - This is **core-internal** only: it must not leak outside the `ng-gateway-core` crate.
-/// - The runtime is designed for high concurrency: hot tables are backed by `DashMap`.
+/// This struct groups the mutable runtime tables, dense generational slot
+/// directory, O(dirty) wake queue, and retained memory domains shared across
+/// southward submodules.
 #[derive(Clone)]
 pub(crate) struct SouthwardRuntime {
     /// Immutable-source reads share the gateway engineering owner and its actual job/byte limits.
     pub(crate) originals: Arc<dyn Originals>,
     /// Original worker and byte reservations across preparation and retained resources.
     pub(crate) material_quota: Arc<MaterialQuotaOwner>,
-
     /// The host's durable revocation authority is independent of channel replacement.
     pub(crate) revocations: Arc<dyn Authority>,
     /// Host-shared exclusive physical interface leases for native Ethernet captures.
     pub(crate) ethernet_captures: Arc<EthernetCaptureRegistry>,
     /// One owned candidate per channel, retained through cancellation or failed cleanup.
     pub(crate) candidates: Arc<DashMap<i32, ChannelCandidateState>>,
-    /// Retained sample bytes reserved across every channel's authoritative state.
+    /// Logical retained sample bytes reserved across every active channel state store.
     pub(crate) ingress_bytes: Arc<AtomicUsize>,
-    /// Actual current-state byte backing shared by all channel generations.
+    /// Physical retained memory budget backing all CoW state versions, pages, and payloads.
     pub(crate) retained_memory: ByteBudget,
-    /// Policy and diagnostics on the same authoritative retained counters.
+    /// Policy and diagnostics on the authoritative logical retained counters.
     pub(crate) retained_state_quota: Arc<RetainedStateQuotaOwner>,
     /// Poll results and report patch staging share this budget until disposition.
     pub(crate) pending_ingress: PendingIngress,
+    /// Southward runtime configuration limits and retry intervals.
+    pub(crate) southward_cfg: Arc<Southward>,
     /// Aggregated runtime index (channels, devices, points, actions, mappings).
     pub(crate) index: Arc<RuntimeIndex>,
-    /// Device data snapshots: device_id -> DeviceDataSnapshot.
-    pub(crate) device_snapshots: Arc<DashMap<i32, DeviceDataSnapshot>>,
-    /// Maintenance of snapshots whose configured point identity was removed.
-    pub(crate) snapshot_gc: Arc<SnapshotGcRuntime>,
+    /// Process-wide dense generational slot directory (`DeviceKey` / `PointKey`).
+    pub(crate) slot_directory: Arc<SlotDirectory>,
+    /// O(dirty), generation-fenced device wake queue and pre-allocated dirty bitmaps.
+    pub(crate) dirty_queue: Arc<DirtyQueue>,
 }
 
 /// High-performance southward manager with connection pooling and health monitoring.
@@ -329,7 +245,7 @@ pub struct NGSouthwardManager {
     /// Exact process original retained for actual driver output construction.
     pub(crate) allocation_budget: ByteBudget,
     pub(super) host_runtime: Handle,
-    /// Aggregated runtime state (index + caches + maintenance runtimes).
+    /// Aggregated runtime state (index + slot directory + dirty queue + retained domains).
     pub(crate) runtime: Arc<SouthwardRuntime>,
     /// Driver registry for creating new drivers.
     pub(crate) southward_registry: SouthwardRegistry,

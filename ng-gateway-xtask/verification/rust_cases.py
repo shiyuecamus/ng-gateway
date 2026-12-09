@@ -110,8 +110,13 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
     def binding_identity():
         if phase == "P01":
             return source_bindings_identity()
-        require(phase == "P03", f"Unknown system case phase: {phase}")
-        return digest(ROOT / "ng-gateway-xtask/verification/system/lifecycle-cases.json")
+        phase_registries = {
+            "P03": "ng-gateway-xtask/verification/system/lifecycle-cases.json",
+            "P05": "ng-gateway-xtask/verification/system/phase-five-cases.json",
+            "P06": "ng-gateway-xtask/verification/system/phase-six-cases.json",
+        }
+        require(phase in phase_registries, f"Unknown system case phase: {phase}")
+        return digest(ROOT / phase_registries[phase])
 
     source_bindings = binding_identity()
     selectors = [part for package in sorted({key[0] for key in bindings}) for part in ("-p", package)]

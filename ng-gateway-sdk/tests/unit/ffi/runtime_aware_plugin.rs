@@ -4,7 +4,7 @@ use super::{PluginShutdown, RuntimeAwarePlugin};
 use crate::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
-    delivery::{DeliveryRequest, DeliveryTicket},
+    delivery::{DeliveryFencing, DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::{model::DeviceConnectedData, NorthwardData, Plugin},
     supervision::state::{ConnectionState, Phase},
@@ -57,6 +57,7 @@ fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none() -> Result<()
         let result = plugin
             .submit_delivery(DeliveryRequest {
                 delivery_id: Uuid::new_v4(),
+                fencing: DeliveryFencing::initial(1),
                 data: Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
                     device_id: 1,
                     device_name: "fixture".into(),

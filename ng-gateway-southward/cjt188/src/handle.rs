@@ -12,12 +12,17 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     sample::{time::SourceTimeStatus, QualityValidity, TimeQuality},
     value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
-    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    admission::{ByteBudget, ByteLease},
+    collection::{
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
@@ -35,6 +40,7 @@ use ng_proto_cjt188::{
 };
 use std::{
     collections::{BTreeMap, HashMap},
+    mem,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -138,6 +144,31 @@ impl Cjt188Handle {
         Ok(read)
     }
 }
+#[derive(Debug)]
+struct CompiledCjt188Group {
+    read: Read,
+    points: Box<[Arc<Cjt188Point>]>,
+}
+
+#[derive(Debug)]
+struct CompiledCjt188Plan {
+    cache_key: CollectionPlanCacheKey,
+    device_id: i32,
+    device_name: Arc<str>,
+    groups: Box<[CompiledCjt188Group]>,
+    lease: ByteLease,
+}
+
+impl CompiledProtocolPlan for CompiledCjt188Plan {
+    fn cache_key(&self) -> CollectionPlanCacheKey {
+        self.cache_key
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+}
+
 #[async_trait]
 impl SouthwardHandle for Cjt188Handle {
     fn resolve_control_binding(
@@ -147,44 +178,85 @@ impl SouthwardHandle for Cjt188Handle {
     ) -> DriverResult<ControlBinding> {
         control::resolve(authority_id, request)
     }
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        self.bus.load().as_ref().map(|_| SessionCapabilities {
+            pdu_bytes: 256,
+            max_items_per_request: 1,
+            ..SessionCapabilities::static_default()
+        })
+    }
+
+    fn compile_collection_plan(
         &self,
         items: &[CollectItem],
+        _expected: &Arc<CollectionPlan>,
+        plan_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        if items.len() != 1 {
+            return Err(invalid(
+                "CJ/T188 collection requires exactly one configured device",
+            ));
+        }
+        let (runtime, points) = &items[0];
+        let device = runtime
+            .downcast_ref::<Cjt188Device>()
+            .ok_or_else(|| invalid("device has another driver type"))?;
+        let mut grouped: BTreeMap<u16, (Read, Vec<Arc<Cjt188Point>>)> = BTreeMap::new();
+        let mut total_points = 0usize;
+        for runtime_point in points.iter() {
+            let read = Self::read(&self.channel, device, runtime_point.as_ref())?;
+            let point = Arc::clone(runtime_point)
+                .downcast_arc::<Cjt188Point>()
+                .map_err(|_| invalid("point has another driver type"))?;
+            grouped
+                .entry(point.di)
+                .or_insert_with(|| (read, Vec::new()))
+                .1
+                .push(point);
+            total_points += 1;
+        }
+        let groups: Vec<CompiledCjt188Group> = grouped
+            .into_values()
+            .map(|(read, pts)| CompiledCjt188Group {
+                read,
+                points: pts.into_boxed_slice(),
+            })
+            .collect();
+        let device_name: Arc<str> = Arc::from(runtime.device_name());
+        let retained = mem::size_of::<CompiledCjt188Plan>()
+            .saturating_add(device_name.len())
+            .saturating_add(groups.len() * mem::size_of::<CompiledCjt188Group>())
+            .saturating_add(total_points * mem::size_of::<Arc<Cjt188Point>>());
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        Ok(Arc::new(CompiledCjt188Plan {
+            cache_key: plan_key,
+            device_id: device.id,
+            device_name,
+            groups: groups.into_boxed_slice(),
+            lease,
+        }))
+    }
+
+    async fn execute_compiled_plan(
+        &self,
+        plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
+        let compiled = plan
+            .downcast_ref::<CompiledCjt188Plan>()
+            .ok_or_else(|| invalid("unexpected compiled CJ/T188 plan"))?;
         let mut output = CollectionOutput::new(
             &context,
-            items
-                .iter()
-                .map(|(device, _)| (device.id(), device.device_name())),
+            [(compiled.device_id, compiled.device_name.as_ref())].into_iter(),
             0,
         )?;
         let output = context
             .run(async {
-                if items.len() != 1 {
-                    return Err(invalid(
-                        "CJ/T188 collection requires exactly one configured device",
-                    ));
-                }
-                let (runtime, points) = &items[0];
-                let device = runtime
-                    .downcast_ref::<Cjt188Device>()
-                    .ok_or_else(|| invalid("device has another driver type"))?;
-                let mut groups: BTreeMap<u16, (Read, Vec<&Cjt188Point>)> = BTreeMap::new();
-                for runtime in points.iter() {
-                    let read = Self::read(&self.channel, device, runtime.as_ref())?;
-                    let point = runtime
-                        .downcast_ref::<Cjt188Point>()
-                        .ok_or_else(|| invalid("point has another driver type"))?;
-                    groups
-                        .entry(point.di)
-                        .or_insert_with(|| (read, Vec::new()))
-                        .1
-                        .push(point);
-                }
                 let bus = self.bus()?;
                 let mut text = BoundedText::default();
-                for (read, points) in groups.into_values() {
+                for group in compiled.groups.iter() {
+                    let read = group.read;
                     let duration = context.timeout(Duration::from_millis(
                         self.channel.connection_policy.read_timeout_ms.max(1),
                     ))?;
@@ -203,7 +275,10 @@ impl SouthwardHandle for Cjt188Handle {
                         }
                     };
                     let offset = self.channel.config.source_utc_offset_minutes;
-                    let clock_field = observation.record.field("datetime").or_else(|| observation.record.field("freeze_datetime"));
+                    let clock_field = observation
+                        .record
+                        .field("datetime")
+                        .or_else(|| observation.record.field("freeze_datetime"));
                     let (source_time, source_time_status) = match clock_field.map(|field| field.state) {
                         Some(State::Present(Value::Calendar(calendar))) => match offset {
                             Some(minutes) => match project(calendar, Some(minutes)) {
@@ -219,13 +294,16 @@ impl SouthwardHandle for Cjt188Handle {
                         _ => (None, SourceTimeStatus::NotProvided),
                     };
                     let status = observation.record.field("status");
-                    for point in points {
+                    for point in group.points.iter() {
                         let field = observation
                             .record
                             .field(&point.field_key)
                             .ok_or_else(|| invalid("admitted field is missing"))?;
-                        let prepared = PreparedSample::new(point, field, observation.received_at, offset, &mut text)?;
-                        let quality = if prepared.has_raw_quality() { None } else {
+                        let prepared =
+                            PreparedSample::new(point, field, observation.received_at, offset, &mut text)?;
+                        let quality = if prepared.has_raw_quality() {
+                            None
+                        } else {
                             status.map(|status| RawEvidence {
                                 protocol: match read.schema().profile() {
                                     Profile::Standard2004 => "cjt188:Standard2004:ST",
@@ -236,36 +314,50 @@ impl SouthwardHandle for Cjt188Handle {
                                 bit_len: 16,
                             })
                         };
-                        let clock = clock_field.map(|clock| {
-                            Ok::<_, DriverError>(RawEvidence {
-                                protocol: "cjt188/calendar",
-                                bytes: clock.raw.as_ref(),
-                                bit_len: u16::try_from(clock.raw.len() * 8).map_err(|_| invalid("calendar bit length overflow"))?,
+                        let clock = clock_field
+                            .map(|clock| {
+                                Ok::<_, DriverError>(RawEvidence {
+                                    protocol: "cjt188/calendar",
+                                    bytes: clock.raw.as_ref(),
+                                    bit_len: u16::try_from(clock.raw.len() * 8)
+                                        .map_err(|_| invalid("calendar bit length overflow"))?,
+                                })
                             })
-                        }).transpose()?;
-                        let heap_bytes = prepared.heap_bytes()?
+                            .transpose()?;
+                        let heap_bytes = prepared
+                            .heap_bytes()?
                             .checked_add(quality.as_ref().map_or(Ok(0), RawEvidence::heap_bytes)?)
-                            .and_then(|bytes| bytes.checked_add(clock.as_ref().map_or(Ok(0), RawEvidence::heap_bytes).ok()?))
+                            .and_then(|bytes| {
+                                bytes.checked_add(
+                                    clock.as_ref().map_or(Ok(0), RawEvidence::heap_bytes).ok()?,
+                                )
+                            })
                             .ok_or_else(|| invalid("sample evidence layout overflow"))?;
                         output.project(point.id, heap_bytes, |expected| {
-                        let mut sample = prepared.materialize(Arc::clone(&expected.point_key))?.with_source_time(source_time);
-                        sample.source_time_status = source_time_status;
-                        if let Some(quality) = quality {
-                            sample.source_quality.raw = Some(quality.into());
-                        }
-                        if let Some(clock) = clock {
-                            sample.time_quality = Some(TimeQuality {
-                                validity: if source_time_status == SourceTimeStatus::Invalid { QualityValidity::Invalid } else { QualityValidity::Unknown },
-                                clock_failure: None,
-                                clock_not_synchronized: None,
-                                leap_seconds_known: None,
-                                summer_time: None,
-                                substituted: None,
-                                accuracy: None,
-                                raw: Some(clock.into()),
-                            });
-                        }
-                        Ok(Some(sample))
+                            let mut sample = prepared
+                                .materialize(Arc::clone(&expected.point_key))?
+                                .with_source_time(source_time);
+                            sample.source_time_status = source_time_status;
+                            if let Some(quality) = quality {
+                                sample.source_quality.raw = Some(quality.into());
+                            }
+                            if let Some(clock) = clock {
+                                sample.time_quality = Some(TimeQuality {
+                                    validity: if source_time_status == SourceTimeStatus::Invalid {
+                                        QualityValidity::Invalid
+                                    } else {
+                                        QualityValidity::Unknown
+                                    },
+                                    clock_failure: None,
+                                    clock_not_synchronized: None,
+                                    leap_seconds_known: None,
+                                    summer_time: None,
+                                    substituted: None,
+                                    accuracy: None,
+                                    raw: Some(clock.into()),
+                                });
+                            }
+                            Ok(Some(sample))
                         })?;
                     }
                 }

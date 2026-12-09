@@ -1,17 +1,20 @@
+//! Bounded uplink payload configuration, borrowed render context, and pre-compiled encoding.
+
+pub mod compiled;
 mod mapping_observer;
+#[cfg(test)]
+#[path = "../../tests/unit/p06_performance_profile.rs"]
+mod performance_profile;
+mod properties;
 
 use crate::{
-    codec::{encode_uplink, rendering_metadata, EncodeError, NorthwardUplinkFormat},
-    mapping::{
-        build_mapping_input, control::MappingControl, CompiledMappedJson, MappedJsonSpec,
-        MappedRule, MappingLimits,
-    },
+    codec::{rendering_metadata, EncodeError},
+    mapping::{control::MappingControl, MappingLimits},
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
-use mapping_observer::MappingObservation;
-use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
-    northward::{model::MetadataText, runtime_api::NorthwardRuntimeApi, NorthwardData},
+    delivery_view::{DeliveryView, SampleSliceView},
+    northward::{model::MetadataText, runtime_api::NorthwardRuntimeApi},
     sdk,
 };
 use serde::{
@@ -43,19 +46,33 @@ impl PayloadBuffer {
             limit,
         }
     }
+
+    /// Shrink the underlying `Vec` to its exact written length and return the owned bytes.
+    pub fn into_exact_vec(mut self) -> Vec<u8> {
+        self.bytes.shrink_to_fit();
+        self.bytes
+    }
+
+    /// Current allocated backing capacity of the internal vector.
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
 }
+
 impl AsRef<[u8]> for PayloadBuffer {
     /// Borrow only initialized serialized bytes.
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
+
 impl From<PayloadBuffer> for Vec<u8> {
     /// Move the same transport backing without cloning it.
     fn from(output: PayloadBuffer) -> Self {
         output.bytes
     }
 }
+
 impl Write for PayloadBuffer {
     /// Enforce the wire ceiling before growing or copying any incoming output chunk.
     fn write(&mut self, value: &[u8]) -> StdResult<usize> {
@@ -88,6 +105,7 @@ impl Write for PayloadBuffer {
         self.bytes.extend_from_slice(value);
         Ok(value.len())
     }
+
     /// In-memory output has no buffered I/O to flush.
     fn flush(&mut self) -> StdResult<()> {
         Ok(())
@@ -100,40 +118,51 @@ impl Write for PayloadBuffer {
 /// - `{ "out.path": "<jmespath expr>", ... }`
 pub type MappedJsonConfig = BTreeMap<String, String>;
 
+/// Declarative uplink payload mode configured per event class.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum UplinkPayloadConfig {
     /// Serialize a stable envelope JSON (recommended default).
     #[default]
     EnvelopeJson,
-    /// Telemetry/attributes optimized {ts, values:{k:v}}.
+    /// Telemetry/attributes optimized `{ts_ms, values:{k:sample}}`.
     Kv {
+        /// Include configured point data type metadata on each entry.
         #[serde(rename = "includeMeta", default)]
         include_meta: bool,
     },
     /// Rows array friendly for lakes / TSDB ingestion.
     TimeseriesRows {
+        /// Include configured point data type metadata on each row.
         #[serde(rename = "includeMeta", default)]
         include_meta: bool,
     },
-    /// Declarative mapping: output a custom JSON object built from expressions.
+    /// Declarative mapping: output a custom JSON object built from pre-compiled JMESPath expressions.
     MappedJson {
+        /// Ordered output-path to JMESPath expression rules.
         config: MappedJsonConfig,
+        /// Explicit whole-mapping resource limits.
         #[serde(default)]
         limits: MappingLimits,
     },
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Uplink event class discriminator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UplinkEventKind {
+    /// Device connected lifecycle event.
     DeviceConnected,
+    /// Device disconnected lifecycle event.
     DeviceDisconnected,
+    /// Telemetry batch event.
     Telemetry,
+    /// Scoped attributes batch event.
     Attributes,
 }
 
 impl UplinkEventKind {
-    pub fn as_str(&self) -> &'static str {
+    /// Stable snake_case wire string.
+    pub const fn as_str(&self) -> &'static str {
         match self {
             UplinkEventKind::DeviceConnected => "device_connected",
             UplinkEventKind::DeviceDisconnected => "device_disconnected",
@@ -165,29 +194,29 @@ impl<'de> Deserialize<'de> for UplinkEventKind {
 }
 
 /// Borrowed render context for hot-path uplink processing.
-///
-/// This avoids per-message cloning of `String` fields (app/device names) when the caller
-/// already owns them (e.g. plugin state or the incoming `NorthwardData`).
-///
-/// # Notes
-/// - This type is intended for high-throughput paths (topic/key templates and payload encoding).
-/// - It is safe to serialize; any required owned data (e.g. `channel_name`) is held by `Arc<str>`.
 #[derive(Debug, Clone)]
 pub struct RenderContext<'a> {
+    /// Application identifier.
     pub app_id: i32,
+    /// Shared application name.
     pub app_name: Arc<str>,
+    /// Shared plugin type string.
     pub plugin_type: Arc<str>,
+    /// Uplink event kind.
     pub event_kind: UplinkEventKind,
+    /// Batch timestamp.
     pub ts: DateTime<Utc>,
+    /// Device identifier.
     pub device_id: i32,
+    /// Borrowed device name slice.
     pub device_name: &'a str,
+    /// Optional borrowed device type slice.
     pub device_type: Option<&'a str>,
+    /// Optional channel name metadata text.
     pub channel_name: Option<MetadataText>,
     /// Original execution control, never serialized as business metadata.
     pub control: MappingControl,
 }
-
-mod properties;
 
 /// Serialize the render context as flat template variables.
 impl Serialize for RenderContext<'_> {
@@ -207,7 +236,6 @@ impl Serialize for RenderContext<'_> {
         if let Some(ch) = &self.channel_name {
             map.serialize_entry("channel_name", ch.as_ref())?;
         }
-        // time partitions (UTC)
         map.serialize_entry("yyyy", &format!("{:04}", self.ts.year()))?;
         map.serialize_entry("MM", &format!("{:02}", self.ts.month()))?;
         map.serialize_entry("dd", &format!("{:02}", self.ts.day()))?;
@@ -216,49 +244,45 @@ impl Serialize for RenderContext<'_> {
     }
 }
 
-/// Build a borrowed render context from northward data.
-///
-/// # Notes
-/// - Telemetry/Attributes do not carry `device_type`. We keep it `None` for now.
-/// - `channel_name` retains the original metadata text through encoding.
+/// Build a borrowed render context directly from a [`DeliveryView`].
 pub fn build_context<'a>(
     app_id: i32,
     app_name: &Arc<str>,
     plugin_type: &Arc<str>,
     event_kind: UplinkEventKind,
-    data: &'a NorthwardData,
+    view: DeliveryView<'a>,
     runtime: &Arc<dyn NorthwardRuntimeApi>,
     control: MappingControl,
 ) -> Option<RenderContext<'a>> {
-    match data {
-        NorthwardData::DeviceConnected(d) => Some(RenderContext {
+    match view {
+        DeliveryView::DeviceConnected(d) => Some(RenderContext {
             app_id,
             app_name: Arc::clone(app_name),
             plugin_type: Arc::clone(plugin_type),
             event_kind,
             ts: Utc::now(),
             device_id: d.device_id,
-            device_name: d.device_name.as_str(),
-            device_type: Some(d.device_type.as_str()),
+            device_name: d.device_name,
+            device_type: Some(d.device_type),
             channel_name: None,
             control,
         }),
-        NorthwardData::DeviceDisconnected(d) => Some(RenderContext {
+        DeliveryView::DeviceDisconnected(d) => Some(RenderContext {
             app_id,
             app_name: Arc::clone(app_name),
             plugin_type: Arc::clone(plugin_type),
             event_kind,
             ts: Utc::now(),
             device_id: d.device_id,
-            device_name: d.device_name.as_str(),
-            device_type: Some(d.device_type.as_str()),
+            device_name: d.device_name,
+            device_type: Some(d.device_type),
             channel_name: None,
             control,
         }),
-        NorthwardData::Telemetry(t) => {
+        DeliveryView::Telemetry(t) => {
             let ch = t
                 .values
-                .first()
+                .get(0)
                 .and_then(|pv| rendering_metadata(runtime.as_ref(), pv.point_id))
                 .map(|m| m.channel_name.clone());
             Some(RenderContext {
@@ -268,19 +292,15 @@ pub fn build_context<'a>(
                 event_kind,
                 ts: t.timestamp,
                 device_id: t.device_id,
-                device_name: t.device_name.as_str(),
+                device_name: t.device_name,
                 device_type: None,
                 channel_name: ch,
                 control,
             })
         }
-        NorthwardData::Attributes(a) => {
-            let first = a
-                .client_attributes
-                .first()
-                .or(a.shared_attributes.first())
-                .or(a.server_attributes.first());
-            let ch = first
+        DeliveryView::Attributes(a) => {
+            let ch = a
+                .first_sample()
                 .and_then(|pv| rendering_metadata(runtime.as_ref(), pv.point_id))
                 .map(|m| m.channel_name.clone());
             Some(RenderContext {
@@ -290,7 +310,7 @@ pub fn build_context<'a>(
                 event_kind,
                 ts: a.timestamp,
                 device_id: a.device_id,
-                device_name: a.device_name.as_str(),
+                device_name: a.device_name,
                 device_type: None,
                 channel_name: ch,
                 control,
@@ -298,98 +318,6 @@ pub fn build_context<'a>(
         }
         _ => None,
     }
-}
-
-/// Encode an uplink payload from the borrowed runtime context.
-pub fn encode_uplink_payload(
-    mode: &UplinkPayloadConfig,
-    ctx: &RenderContext<'_>,
-    data: &NorthwardData,
-    runtime: &Arc<dyn NorthwardRuntimeApi>,
-    output: &mut impl Write,
-) -> Result<(), EncodeError> {
-    ctx.control.check()?;
-    let mut controlled = ControlledWriter {
-        output,
-        control: &ctx.control,
-    };
-    let output = &mut controlled;
-    match mode {
-        UplinkPayloadConfig::EnvelopeJson => encode_uplink(
-            NorthwardUplinkFormat::EnvelopeJson,
-            &ctx.plugin_type,
-            ctx.app_id,
-            &ctx.app_name,
-            data,
-            runtime.as_ref(),
-            output,
-        ),
-        UplinkPayloadConfig::Kv { include_meta } => encode_uplink(
-            NorthwardUplinkFormat::Kv {
-                include_meta: *include_meta,
-            },
-            &ctx.plugin_type,
-            ctx.app_id,
-            &ctx.app_name,
-            data,
-            runtime.as_ref(),
-            output,
-        ),
-        UplinkPayloadConfig::TimeseriesRows { include_meta } => encode_uplink(
-            NorthwardUplinkFormat::TimeseriesRows {
-                include_meta: *include_meta,
-            },
-            &ctx.plugin_type,
-            ctx.app_id,
-            &ctx.app_name,
-            data,
-            runtime.as_ref(),
-            output,
-        ),
-        UplinkPayloadConfig::MappedJson { config, limits } => {
-            let mut observation = MappingObservation::begin(|| (ctx.app_id, data));
-            let mapped = encode_mapped_json(ctx, data, config, limits, observation.as_mut());
-            if let Some(observer) = observation {
-                return observer.encode(output, |writer| {
-                    mapped.and_then(|value| encode_mapped_output(value, data, writer))
-                });
-            }
-            mapped.and_then(|value| encode_mapped_output(value, data, output))
-        }
-    }
-}
-
-fn encode_mapped_json(
-    ctx: &RenderContext<'_>,
-    data: &NorthwardData,
-    cfg: &MappedJsonConfig,
-    limits: &MappingLimits,
-    observation: Option<&mut MappingObservation>,
-) -> Result<Value, EncodeError> {
-    limits.validate_config(cfg)?;
-    let rules: Vec<MappedRule> = cfg
-        .iter()
-        .map(|(out_path, expr)| MappedRule {
-            out_path: out_path.clone(),
-            expr: expr.clone(),
-        })
-        .collect();
-    let spec = MappedJsonSpec {
-        rules,
-        limits: limits.clone(),
-    };
-    let compile = || CompiledMappedJson::compile(&spec, &ctx.control);
-    let compiled = MappingObservation::compile(observation, compile)?;
-
-    let input = build_mapping_input(
-        ctx.plugin_type.as_ref(),
-        ctx.app_id,
-        ctx.app_name.as_ref(),
-        data,
-        limits,
-        &ctx.control,
-    )?;
-    Ok(compiled.apply(&input, &ctx.control)?)
 }
 
 /// Immutable canonical samples retained beside every user-defined state mapping.
@@ -404,15 +332,15 @@ enum CanonicalSamples<'a> {
     Telemetry {
         device_id: i32,
         device_name: &'a str,
-        values: &'a [PointSample],
+        values: SampleSliceView<'a>,
     },
     /// Attribute point state with the original scope retained.
     Attributes {
         device_id: i32,
         device_name: &'a str,
-        client: &'a [PointSample],
-        shared: &'a [PointSample],
-        server: &'a [PointSample],
+        client: SampleSliceView<'a>,
+        shared: SampleSliceView<'a>,
+        server: SampleSliceView<'a>,
     },
 }
 
@@ -428,23 +356,23 @@ struct MappedSampleEnvelope<'a> {
     sample_contract: &'static str,
 }
 
-fn encode_mapped_output(
+pub(super) fn encode_mapped_output(
     mapped: Value,
-    data: &NorthwardData,
+    view: DeliveryView<'_>,
     output: &mut impl Write,
 ) -> Result<(), EncodeError> {
-    let samples = match data {
-        NorthwardData::Telemetry(data) => CanonicalSamples::Telemetry {
+    let samples = match view {
+        DeliveryView::Telemetry(data) => CanonicalSamples::Telemetry {
             device_id: data.device_id,
-            device_name: &data.device_name,
-            values: &data.values,
+            device_name: data.device_name,
+            values: data.values,
         },
-        NorthwardData::Attributes(data) => CanonicalSamples::Attributes {
+        DeliveryView::Attributes(data) => CanonicalSamples::Attributes {
             device_id: data.device_id,
-            device_name: &data.device_name,
-            client: &data.client_attributes,
-            shared: &data.shared_attributes,
-            server: &data.server_attributes,
+            device_name: data.device_name,
+            client: data.client_attributes,
+            shared: data.shared_attributes,
+            server: data.server_attributes,
         },
         _ => return serde_json::to_writer(output, &mapped).map_err(EncodeError::Json),
     };
@@ -464,6 +392,7 @@ pub(super) struct ControlledWriter<'a, W: Write> {
     pub(super) output: &'a mut W,
     pub(super) control: &'a MappingControl,
 }
+
 impl<W: Write> Write for ControlledWriter<'_, W> {
     fn write(&mut self, value: &[u8]) -> StdResult<usize> {
         self.control.check_io()?;
@@ -471,6 +400,7 @@ impl<W: Write> Write for ControlledWriter<'_, W> {
         self.control.check_io()?;
         Ok(written)
     }
+
     fn flush(&mut self) -> StdResult<()> {
         self.control.check_io()?;
         self.output.flush()
@@ -479,15 +409,31 @@ impl<W: Write> Write for ControlledWriter<'_, W> {
 
 #[cfg(test)]
 mod sample_mapping_tests {
-    use super::{encode_mapped_output, PayloadBuffer};
+    use super::{
+        compiled::{CompiledUplinkPayload, CompiledUplinkRoute, UplinkRouteSpec},
+        encode_mapped_output, PayloadBuffer, UplinkEventKind, UplinkPayloadConfig,
+    };
+    use crate::mapping::{
+        build_mapping_input,
+        control::MappingControl,
+        dependency::{RootFlags, SampleFilter},
+        CompiledMappedJson, MappedJsonSpec, MappedRule, MappingLimits,
+    };
     use chrono::Utc;
     use ng_gateway_models::{
         sample::{PointSample, QualityValidity, RawQuality},
         value::NGValue,
     };
-    use ng_gateway_sdk::northward::{model::AttributeData, NorthwardData};
+    use ng_gateway_sdk::{
+        admission::ByteBudget,
+        delivery_view::DeliveryView,
+        northward::{
+            model::{AttributeData, TelemetryData},
+            NorthwardData,
+        },
+    };
     use serde_json::Value;
-    use std::{error::Error, sync::Arc};
+    use std::{collections::BTreeMap, error::Error, sync::Arc};
 
     #[test]
     fn custom_mapping_cannot_replace_canonical_attribute_scope_or_quality(
@@ -512,10 +458,11 @@ mod sample_mapping_tests {
                 Arc::from("shared"),
                 Utc::now(),
             ));
+        let data = NorthwardData::Attributes(attributes);
         let mut bytes = PayloadBuffer::new(16384);
         encode_mapped_output(
             serde_json::json!({"samples":"user-owned"}),
-            &NorthwardData::Attributes(attributes),
+            DeliveryView::from_data(&data),
             &mut bytes,
         )?;
         let decoded: Value = serde_json::from_slice(bytes.as_ref())?;
@@ -549,13 +496,140 @@ mod sample_mapping_tests {
                 vec![sample.clone()],
             ));
             let mut bytes = PayloadBuffer::new(16384);
-            encode_mapped_output(serde_json::json!({"projected":"custom"}), &data, &mut bytes)?;
+            encode_mapped_output(
+                serde_json::json!({"projected":"custom"}),
+                DeliveryView::from_data(&data),
+                &mut bytes,
+            )?;
             let json: Value = serde_json::from_slice(bytes.as_ref())?;
             let restored: PointSample =
                 serde_json::from_value(json["samples"]["client"][0].clone())?;
             assert_eq!(restored, sample);
             assert!(json["samples"]["client"][0]["value"].is_string());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ast_dependency_pruning_and_conservative_fallback_match_full_evaluation_exactly(
+    ) -> Result<(), Box<dyn Error>> {
+        let now = Utc::now();
+        let samples = vec![
+            PointSample::observed(101, Arc::from("temp"), NGValue::Float64(23.5), now),
+            PointSample::observed(102, Arc::from("pressure"), NGValue::Int64(i64::MAX), now),
+            PointSample::observed(103, Arc::from("counter"), NGValue::UInt64(u64::MAX), now),
+            PointSample::observed(104, Arc::from("energy"), NGValue::Int128(i128::MIN), now),
+            PointSample::observed(
+                105,
+                Arc::from("quote\"key"),
+                NGValue::String(Arc::from("line1\n\"line2\"\\")),
+                now,
+            ),
+        ];
+        let data = NorthwardData::Telemetry(TelemetryData::new_with_ts(7, "dev-7", now, samples));
+        let view = DeliveryView::from_data(&data);
+        let control = MappingControl::default();
+
+        // 1. Pruned case: selects only `temp` and `energy` by `pointKey`, plus `device.name`.
+        let pruned_spec = MappedJsonSpec {
+            rules: vec![
+                MappedRule {
+                    out_path: "dev".into(),
+                    expr: "device.name".into(),
+                },
+                MappedRule {
+                    out_path: "t".into(),
+                    expr: "data.Telemetry.values[?pointKey=='temp'].value | [0]".into(),
+                },
+                MappedRule {
+                    out_path: "e".into(),
+                    expr: "data.Telemetry.values[?pointKey=='energy'].value | [0]".into(),
+                },
+            ],
+            limits: MappingLimits::default(),
+        };
+        let pruned = CompiledMappedJson::compile(&pruned_spec, &control)?;
+        assert!(!pruned.dependency().needs_all_roots);
+        assert!(pruned.dependency().roots.contains(RootFlags::DEVICE));
+        assert!(pruned.dependency().roots.contains(RootFlags::DATA));
+        assert!(!pruned.dependency().roots.contains(RootFlags::APP));
+        match &pruned.dependency().telemetry_values {
+            SampleFilter::Selected { keys, .. } => {
+                assert_eq!(keys.len(), 2);
+                assert!(keys.contains("temp"));
+                assert!(keys.contains("energy"));
+            }
+            other => panic!("expected pruned Selected filter, got {other:?}"),
+        }
+        let direct_pruned = pruned.apply_delivery_view("kafka", 1, "app", view, &control)?;
+        let legacy_input = build_mapping_input(
+            "kafka",
+            1,
+            "app",
+            &data,
+            &MappingLimits::default(),
+            &control,
+        )?;
+        let legacy_pruned = pruned.apply(&legacy_input, &control)?;
+        assert_eq!(direct_pruned, legacy_pruned);
+        assert_eq!(direct_pruned["e"], i128::MIN.to_string());
+
+        // 2. Conservative fallback cases (`length`, wildcard `[*]`, root `@`): must NOT prune!
+        let fallback_spec = MappedJsonSpec {
+            rules: vec![
+                MappedRule {
+                    out_path: "count".into(),
+                    expr: "length(data.Telemetry.values)".into(),
+                },
+                MappedRule {
+                    out_path: "allKeys".into(),
+                    expr: "data.Telemetry.values[*].pointKey".into(),
+                },
+                MappedRule {
+                    out_path: "rootKeys".into(),
+                    expr: "length(keys(@))".into(),
+                },
+            ],
+            limits: MappingLimits::default(),
+        };
+        let fallback = CompiledMappedJson::compile(&fallback_spec, &control)?;
+        assert!(fallback.dependency().needs_all_roots);
+        assert_eq!(fallback.dependency().telemetry_values, SampleFilter::All);
+        let direct_fallback = fallback.apply_delivery_view("kafka", 1, "app", view, &control)?;
+        let legacy_fallback = fallback.apply(&legacy_input, &control)?;
+        assert_eq!(direct_fallback, legacy_fallback);
+        assert_eq!(direct_fallback["count"], 5);
+
+        // 3. Activation-time route compilation: compiles ONCE, folds static app constants!
+        let budget = ByteBudget::try_new(1024 * 1024)?;
+        let mut cfg = BTreeMap::new();
+        cfg.insert(
+            "t".to_string(),
+            "data.Telemetry.values[?pointKey=='temp'].value | [0]".to_string(),
+        );
+        let route = CompiledUplinkRoute::compile(
+            42,
+            "my-app",
+            "kafka",
+            UplinkRouteSpec {
+                enabled: true,
+                event_kind: UplinkEventKind::Telemetry,
+                topic: "ng.{{plugin_type}}.{{app_id}}.{{event_kind}}",
+                key: "{{app_name}}:{{device_id}}",
+                payload: &UplinkPayloadConfig::MappedJson {
+                    config: cfg,
+                    limits: MappingLimits::default(),
+                },
+            },
+            &budget,
+        )?;
+        assert_eq!(route.compile_count(), 1);
+        assert!(route.topic.is_static());
+        assert!(!route.key.is_static());
+        assert!(matches!(
+            route.payload,
+            CompiledUplinkPayload::MappedJson { .. }
+        ));
         Ok(())
     }
 }

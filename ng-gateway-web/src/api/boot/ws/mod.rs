@@ -8,6 +8,10 @@ use web::ServiceConfig;
 mod common;
 mod metrics;
 mod monitor;
+#[cfg(test)]
+#[path = "../../../../tests/unit/api/boot/ws/p06_performance_profile.rs"]
+mod performance_profile;
+pub(crate) mod shared_cache;
 
 use actix_web::web;
 

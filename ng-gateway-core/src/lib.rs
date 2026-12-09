@@ -2,6 +2,7 @@ mod allocation_observation;
 pub(crate) mod artifacts;
 pub(crate) mod auth;
 pub(crate) mod capability;
+pub(crate) mod collection;
 pub mod collector;
 pub(crate) mod configuration;
 pub(crate) mod control;

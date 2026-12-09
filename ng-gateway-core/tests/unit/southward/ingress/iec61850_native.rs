@@ -198,12 +198,15 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
             .manager
             .prepare_channel_activation(validated, 2, &fixture.bus)
             .await?;
-        let installed = fixture.manager.install_channel_activations(
-            fixture
-                .manager
-                .validate_install_batch(vec![prepared])
-                .map_err(|rejected| rejected.error)?,
-        );
+        let installed = fixture
+            .manager
+            .install_channel_activations(
+                fixture
+                    .manager
+                    .validate_install_batch(vec![prepared])
+                    .map_err(|rejected| rejected.error)?,
+            )
+            .map_err(|rejected| rejected.error)?;
         if installed != [1] {
             return Err::<(), Box<dyn Error>>("native IEC channel was not installed".into());
         }
@@ -217,7 +220,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
             .get_device_snapshot(10)
             .ok_or("missing GI baseline")?;
         for point_id in [7, 8] {
-            let sample = &baseline.telemetry[&point_id].sample;
+            let sample = baseline.telemetry_entries()[&point_id].sample.clone();
             if sample.freshness != Freshness::Current
                 || !matches!(sample.value, Some(NGValue::Binary(_)))
                 || sample.origin.source_epoch != Some(1)
@@ -225,13 +228,16 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
                 return Err("GI point lacks a complete current report origin".into());
             }
         }
-        let first_revision = baseline.telemetry[&7].observation_revision;
-        let second_revision = baseline.telemetry[&8].observation_revision;
-        let dispatches = fixture.manager.take_pending_snapshot_dispatches();
+        let first_revision = baseline.telemetry_entries()[&7].observation_revision;
+        let second_revision = baseline.telemetry_entries()[&8].observation_revision;
+        let dispatches = fixture.manager.take_pending_canonical_batches();
         if dispatches.is_empty()
-            || !dispatches.iter().any(|dispatch| {
-                matches!(dispatch.data.as_ref(), NorthwardData::Telemetry(data)
-                    if data.values.len() == 2 && data.values.iter().all(|sample| sample.freshness == Freshness::Current))
+            || !dispatches.iter().any(|batch| {
+                batch.entries.len() == 2
+                    && batch.entries.iter().all(|entry| {
+                        entry.scope == SnapshotScope::Telemetry
+                            && entry.sample.freshness == Freshness::Current
+                    })
             })
         {
             return Err("GI baseline did not reach northward snapshot dispatch".into());
@@ -239,8 +245,8 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
         let updated = timeout(Duration::from_secs(6), async {
             loop {
                 if let Some(snapshot) = fixture.manager.get_device_snapshot(10) {
-                    if snapshot.telemetry[&7].observation_revision > first_revision
-                        || snapshot.telemetry[&8].observation_revision > second_revision
+                    if snapshot.telemetry_entries()[&7].observation_revision > first_revision
+                        || snapshot.telemetry_entries()[&8].observation_revision > second_revision
                     {
                         break snapshot;
                     }
@@ -249,10 +255,9 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
             }
         })
         .await?;
-        if ![7, 8]
-            .into_iter()
-            .all(|point_id| updated.telemetry[&point_id].sample.freshness == Freshness::Current)
-            || fixture.manager.take_pending_snapshot_dispatches().is_empty()
+        if ![7, 8].into_iter().all(|point_id| {
+            updated.telemetry_entries()[&point_id].sample.freshness == Freshness::Current
+        }) || fixture.manager.take_pending_canonical_batches().is_empty()
         {
             return Err("live report patch did not reach Core and northward snapshot".into());
         }
@@ -260,10 +265,9 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
         let stale = timeout(Duration::from_secs(6), async {
             loop {
                 if let Some(snapshot) = fixture.manager.get_device_snapshot(10) {
-                    if [7, 8]
-                        .into_iter()
-                        .all(|point_id| snapshot.telemetry[&point_id].sample.freshness == Freshness::Stale)
-                    {
+                    if [7, 8].into_iter().all(|point_id| {
+                        snapshot.telemetry_entries()[&point_id].sample.freshness == Freshness::Stale
+                    }) {
                         break snapshot;
                     }
                 }
@@ -273,7 +277,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
         .await?;
         if [7, 8]
             .into_iter()
-            .any(|point_id| stale.telemetry[&point_id].sample.value.is_none())
+            .any(|point_id| stale.telemetry_entries()[&point_id].sample.value.is_none())
         {
             return Err("disconnect lost the last observed point values".into());
         }
@@ -477,12 +481,15 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             .manager
             .prepare_channel_activation(validated, 2, &fixture.bus)
             .await?;
-        let installed = fixture.manager.install_channel_activations(
-            fixture
-                .manager
-                .validate_install_batch(vec![prepared])
-                .map_err(|rejected| rejected.error)?,
-        );
+        let installed = fixture
+            .manager
+            .install_channel_activations(
+                fixture
+                    .manager
+                    .validate_install_batch(vec![prepared])
+                    .map_err(|rejected| rejected.error)?,
+            )
+            .map_err(|rejected| rejected.error)?;
         if installed != [1] {
             return Err::<(), Box<dyn Error>>("native overflow channel was not installed".into());
         }
@@ -495,7 +502,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             .manager
             .get_device_snapshot(10)
             .ok_or("missing first GI baseline")?;
-        let first = &baseline.telemetry[&7];
+        let first = baseline.telemetry_entries()[&7].clone();
         if first.sample.freshness != Freshness::Current
             || !matches!(first.sample.value, Some(NGValue::Binary(_)))
         {
@@ -506,7 +513,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             .origin
             .session_epoch
             .ok_or("first GI has no session epoch")?;
-        fixture.manager.take_pending_snapshot_dispatches();
+        fixture.manager.take_pending_canonical_batches();
         pause_sender
             .send(())
             .map_err(|_| "overflow proxy did not accept pause")?;
@@ -529,7 +536,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                         .last_failure
                         .as_ref()
                         .map(|report| report.summary.as_ref());
-                    if snapshot.telemetry[&7].sample.freshness == Freshness::Stale
+                    if snapshot.telemetry_entries()[&7].sample.freshness == Freshness::Stale
                         && channel.state.phase == Phase::Reconnecting
                         && failure.is_some_and(|summary| summary.contains("BufferOverflow"))
                     {
@@ -549,19 +556,21 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                     channel.state.last_failure.as_ref().map(|report| report.summary.as_ref()))
             });
             let freshness = fixture.manager.get_device_snapshot(10)
-                .map(|snapshot| format!("{:?}", snapshot.telemetry[&7].sample.freshness));
+                .map(|snapshot| format!("{:?}", snapshot.telemetry_entries()[&7].sample.freshness));
             IoError::other(format!("overflow Stale deadline elapsed: {state:?}, freshness={freshness:?}, associations={}", associations.load(Ordering::Acquire)))
         })?;
-        if stale.telemetry[&7].sample.value.is_none() {
+        if stale.telemetry_entries()[&7].sample.value.is_none() {
             return Err("overflow stale transition erased the last observed value".into());
         }
         if !fixture
             .manager
-            .take_pending_snapshot_dispatches()
+            .take_pending_canonical_batches()
             .iter()
-            .any(|dispatch| {
-                matches!(dispatch.data.as_ref(), NorthwardData::Telemetry(data)
-                if data.values.iter().any(|sample| sample.freshness == Freshness::Stale))
+            .any(|batch| {
+                batch.entries.iter().any(|entry| {
+                    entry.scope == SnapshotScope::Telemetry
+                        && entry.sample.freshness == Freshness::Stale
+                })
             })
         {
             return Err("overflow Stale did not reach northward snapshot dispatch".into());
@@ -573,7 +582,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                     fixture.manager.get_device_snapshot(10),
                     fixture.manager.get_channel(1),
                 ) {
-                    let sample = &snapshot.telemetry[&7].sample;
+                    let sample = snapshot.telemetry_entries()[&7].sample.clone();
                     if channel.state.phase == Phase::Connected
                         && sample.freshness == Freshness::Current
                         && sample
@@ -597,21 +606,27 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
                     channel.state.last_failure.as_ref().map(|report| report.summary.as_ref()))
             });
             let freshness = fixture.manager.get_device_snapshot(10).map(|snapshot| {
-                format!("{:?}, epoch={:?}", snapshot.telemetry[&7].sample.freshness,
-                    snapshot.telemetry[&7].sample.origin.session_epoch)
+                format!("{:?}, epoch={:?}", snapshot.telemetry_entries()[&7].sample.freshness,
+                    snapshot.telemetry_entries()[&7].sample.origin.session_epoch)
             });
             IoError::other(format!("overflow recovery deadline elapsed: {state:?}, freshness={freshness:?}, associations={}", associations.load(Ordering::Acquire)))
         })?;
-        if recovered.telemetry[&7].observation_revision <= stale.telemetry[&7].observation_revision
+        if recovered.telemetry_entries()[&7].observation_revision <= stale.telemetry_entries()[&7].observation_revision
             || associations.load(Ordering::Acquire) < 2
             || !fixture
                 .manager
-                .take_pending_snapshot_dispatches()
+                .take_pending_canonical_batches()
                 .iter()
-                .any(|dispatch| {
-                    matches!(dispatch.data.as_ref(), NorthwardData::Telemetry(data)
-                    if data.values.iter().any(|sample| sample.freshness == Freshness::Current
-                        && sample.origin.session_epoch.is_some_and(|epoch| epoch > first_epoch)))
+                .any(|batch| {
+                    batch.entries.iter().any(|entry| {
+                        entry.scope == SnapshotScope::Telemetry
+                            && entry.sample.freshness == Freshness::Current
+                            && entry
+                                .sample
+                                .origin
+                                .session_epoch
+                                .is_some_and(|epoch| epoch > first_epoch)
+                    })
                 })
         {
             return Err(

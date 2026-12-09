@@ -12,12 +12,15 @@ use crate::{
     model::{Device, GooseChannel, GoosePoint},
 };
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     value::NGValue,
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{CollectionContext, CollectionOutcome},
+    collection::{
+        compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionContext, CollectionOutcome,
+    },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
@@ -58,9 +61,23 @@ impl SouthwardHandle for Handle {
     ) -> DriverResult<ControlBinding> {
         Err(config_error("GOOSE subscription has no control binding"))
     }
-    async fn collect_data(
+    fn session_capabilities(&self) -> Option<SessionCapabilities> {
+        Some(SessionCapabilities::static_default())
+    }
+    fn compile_collection_plan(
         &self,
         _: &[CollectItem],
+        _: &Arc<CollectionPlan>,
+        _: CollectionPlanCacheKey,
+        _: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        Err(config_error(
+            "GOOSE subscription is report acquisition and cannot be polled",
+        ))
+    }
+    async fn execute_compiled_plan(
+        &self,
+        _: &Arc<dyn CompiledProtocolPlan>,
         _: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         Err(config_error(

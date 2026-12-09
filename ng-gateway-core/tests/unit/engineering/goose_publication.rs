@@ -208,7 +208,7 @@ impl Fixture {
                     .and_then(|device| self.manager.get_device_snapshot(*device))
                     .is_some_and(|snapshot| {
                         snapshot
-                            .telemetry
+                            .telemetry_entries()
                             .values()
                             .any(|entry| entry.sample.freshness == Freshness::Current)
                     })
@@ -236,9 +236,9 @@ impl Fixture {
                     .first()
                     .and_then(|device| self.manager.get_device_snapshot(*device))
                     .is_some_and(|snapshot| {
-                        !snapshot.telemetry.is_empty()
-                            && snapshot
-                                .telemetry
+                        let telemetry = snapshot.telemetry_entries();
+                        !telemetry.is_empty()
+                            && telemetry
                                 .values()
                                 .all(|entry| entry.sample.freshness == Freshness::Stale)
                     })

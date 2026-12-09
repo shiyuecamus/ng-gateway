@@ -5,11 +5,12 @@ use core::mem::{align_of, offset_of, size_of};
 use core::{array::TryFromSliceError, ffi::c_void, mem, ptr};
 use std::borrow::Cow;
 
-pub const NG_ABI_MAJOR: u16 = 2;
+pub const NG_ABI_MAJOR: u16 = 3;
 pub const NG_ABI_MINOR: u16 = 0;
 pub const NG_SDK_CONTRACT_MAJOR: u16 = 0;
-pub const NG_SDK_CONTRACT_MINOR: u16 = 3;
+pub const NG_SDK_CONTRACT_MINOR: u16 = 4;
 pub const NG_SDK_CONTRACT_PATCH: u16 = 0;
+pub const NG_NORTHWARD_ENCODING_CANONICAL_BINARY: u32 = 1;
 
 pub const NG_PLUGIN_SOUTHWARD: u32 = 1;
 pub const NG_PLUGIN_NORTHWARD: u32 = 2;
@@ -430,7 +431,7 @@ impl NgByteSlice {
 
 /// Build identity available before schema generation or runtime initialization.
 #[repr(C)]
-pub struct NgPluginIdentityV2 {
+pub struct NgPluginIdentityV3 {
     pub boot_contract: NgByteSlice,
     pub sdk_version: NgByteSlice,
     pub build_id: NgByteSlice,
@@ -438,7 +439,7 @@ pub struct NgPluginIdentityV2 {
 
 /// Metadata queried only after the host accepts the artifact identity.
 #[repr(C)]
-pub struct NgPluginMetadataV2 {
+pub struct NgPluginMetadataV3 {
     pub version: NgByteSlice,
     pub component_type: NgByteSlice,
     pub name: NgByteSlice,
@@ -450,14 +451,14 @@ pub struct NgPluginMetadataV2 {
 #[repr(C)]
 pub struct NgIdentityReceiver {
     pub context: *mut c_void,
-    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPluginIdentityV2) -> u32>,
+    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPluginIdentityV3) -> u32>,
 }
 
 /// Host callback consuming metadata before the library retires its borrow.
 #[repr(C)]
 pub struct NgMetadataReceiver {
     pub context: *mut c_void,
-    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPluginMetadataV2) -> u32>,
+    pub receive: Option<unsafe extern "C" fn(*mut c_void, *const NgPluginMetadataV3) -> u32>,
 }
 
 /// One definition borrowed only while delivering its synchronous visitor call.
@@ -1123,20 +1124,56 @@ pub struct NgSouthwardSchedule {
     pub reserved: u32,
 }
 
-/// The exact host-configured point in a reusable group.
+/// Dense generational point handle across ABI v3 boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct NgPointKey {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+/// Protocol-negotiated session capabilities published by a connected driver session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct NgSessionCapabilities {
+    pub version: u64,
+    pub namespace_version: u64,
+    pub pdu_bytes: u32,
+    pub max_items_per_request: u32,
+    pub max_in_flight_requests: u16,
+    pub known: u8,
+    pub reserved: [u8; 5],
+}
+
+/// Complete invalidation key binding a compiled native collection plan to one generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct NgCollectionPlanCacheKey {
+    pub activation_generation: u64,
+    pub session_generation: u64,
+    pub capabilities: NgSessionCapabilities,
+    pub concurrency_profile: u16,
+    pub reserved: [u8; 6],
+}
+
+/// The exact host-configured point in a reusable compiled group.
 #[repr(C)]
 pub struct NgCollectionPointSpec {
     pub device_id: i32,
     pub point_id: i32,
+    pub point_key_id: NgPointKey,
     pub kind: u32,
-    pub reserved: u32,
+    pub scope: u8,
+    pub reserved: [u8; 3],
     pub key: NgByteSlice,
 }
 
-/// The host lends its original model objects and expected coverage during preparation.
+/// The host lends its original model objects, cache key, and expected coverage during compilation.
 #[repr(C)]
 pub struct NgSouthwardCollectionPlan {
     pub generation: u64,
+    pub ingress_generation: NgSampleGeneration,
+    pub cache_key: NgCollectionPlanCacheKey,
     pub devices: *const NgSouthwardDevice,
     pub device_count: u64,
     pub expected: *const NgCollectionPointSpec,
@@ -1530,15 +1567,28 @@ pub struct NgSouthwardControlRequest {
     pub max_terminal_bytes: u64,
 }
 
-/// A northward operation. Delivery admission alone uses the fixed-length attempt
-/// identity, limits and the original owner's remaining monotonic deadline callback.
+/// Complete host fencing identity attached to one northward delivery attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct NgDeliveryFencing {
+    pub app_instance_id: u64,
+    pub sink_session_generation: u64,
+    pub route_generation: u64,
+    pub repair_generation: u64,
+}
+
+/// A northward operation. Delivery admission carries fixed-length fencing, compact binary encoding
+/// discriminant, limits, and the original owner's remaining monotonic deadline callback.
 #[repr(C)]
 pub struct NgNorthwardOperationRequest {
     pub request: NgOperationRequest,
     pub delivery_id: [u8; 16],
+    pub fencing: NgDeliveryFencing,
     pub max_payload_bytes: u64,
     pub receiving_bytes: u64,
     pub retained_bytes: u64,
+    pub payload_encoding: u32,
+    pub reserved: u32,
     pub remaining_ns: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> u32>,
 }
 
@@ -1579,9 +1629,9 @@ pub struct NgLogSink {
     pub emit_batch_json: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
 }
 
-/// Versioned table returned by the single native bootstrap symbol.
+/// Versioned table returned by the single native bootstrap symbol `ng_gateway_plugin_v3`.
 #[repr(C)]
-pub struct NgPluginApiV2 {
+pub struct NgPluginApiV3 {
     pub descriptor: NgPluginDescriptor,
     pub table_size: u32,
     pub reserved: u32,
@@ -1626,6 +1676,14 @@ pub struct NgPluginApiV2 {
     >,
     pub southward_schedule: Option<
         unsafe extern "C" fn(NgNativeObject, u64, NgNativeObject, *mut NgSouthwardSchedule) -> u32,
+    >,
+    pub southward_session_capabilities: Option<
+        unsafe extern "C" fn(
+            NgNativeObject,
+            u64,
+            NgSampleGeneration,
+            *mut NgSessionCapabilities,
+        ) -> u32,
     >,
     pub prepare_southward_collection: Option<
         unsafe extern "C" fn(NgNativeObject, NgSouthwardCollectionPlan, *mut NgNativeObject) -> u32,
@@ -1691,8 +1749,8 @@ pub struct NgPluginApiV2 {
     pub poll_log_retirement: Option<unsafe extern "C" fn() -> u32>,
 }
 
-/// Signature of the exported native symbol ng_gateway_plugin_v2.
-pub type NgPluginEntryV2 = unsafe extern "C" fn(u16, u32) -> *const NgPluginApiV2;
+/// Signature of the exported native symbol ng_gateway_plugin_v3.
+pub type NgPluginEntryV3 = unsafe extern "C" fn(u16, u32) -> *const NgPluginApiV3;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -1721,8 +1779,8 @@ const _: () = {
     assert!(offset_of!(NgPointPatch, value) == 24);
     assert!(offset_of!(NgPointPatch, source_time) == 208);
     assert!(offset_of!(NgPointPatch, flags) == 256);
-    assert!(size_of::<NgPluginIdentityV2>() == 48);
-    assert!(size_of::<NgPluginMetadataV2>() == 80);
+    assert!(size_of::<NgPluginIdentityV3>() == 48);
+    assert!(size_of::<NgPluginMetadataV3>() == 80);
     assert!(size_of::<NgIdentityReceiver>() == 16);
     assert!(size_of::<NgMetadataReceiver>() == 16);
     assert!(size_of::<NgCapabilityDefinition>() == 128);
@@ -1829,8 +1887,26 @@ const _: () = {
     assert!(offset_of!(NgSouthwardInstanceRequest, observer) == 488);
     assert!(size_of::<NgSouthwardSchedule>() == 32);
     assert!(offset_of!(NgSouthwardSchedule, group) == 8);
-    assert!(size_of::<NgCollectionPointSpec>() == 32);
-    assert!(size_of::<NgSouthwardCollectionPlan>() == 40);
+    assert!(size_of::<NgPointKey>() == 8);
+    assert!(offset_of!(NgPointKey, generation) == 4);
+    assert!(size_of::<NgSessionCapabilities>() == 32);
+    assert!(offset_of!(NgSessionCapabilities, namespace_version) == 8);
+    assert!(offset_of!(NgSessionCapabilities, pdu_bytes) == 16);
+    assert!(offset_of!(NgSessionCapabilities, max_items_per_request) == 20);
+    assert!(offset_of!(NgSessionCapabilities, max_in_flight_requests) == 24);
+    assert!(offset_of!(NgSessionCapabilities, known) == 26);
+    assert!(size_of::<NgCollectionPlanCacheKey>() == 56);
+    assert!(offset_of!(NgCollectionPlanCacheKey, capabilities) == 16);
+    assert!(offset_of!(NgCollectionPlanCacheKey, concurrency_profile) == 48);
+    assert!(size_of::<NgCollectionPointSpec>() == 40);
+    assert!(offset_of!(NgCollectionPointSpec, point_key_id) == 8);
+    assert!(offset_of!(NgCollectionPointSpec, scope) == 20);
+    assert!(offset_of!(NgCollectionPointSpec, key) == 24);
+    assert!(size_of::<NgSouthwardCollectionPlan>() == 112);
+    assert!(offset_of!(NgSouthwardCollectionPlan, ingress_generation) == 8);
+    assert!(offset_of!(NgSouthwardCollectionPlan, cache_key) == 24);
+    assert!(offset_of!(NgSouthwardCollectionPlan, devices) == 80);
+    assert!(offset_of!(NgSouthwardCollectionPlan, expected) == 96);
     assert!(size_of::<NgCollectionIdentity>() == 24);
     assert!(size_of::<NgSouthwardCollectionRequest>() == 168);
     assert!(offset_of!(NgSouthwardCollectionRequest, deadline) == 152);
@@ -1889,10 +1965,17 @@ const _: () = {
     assert!(size_of::<NgSouthwardControlRequest>() == 488);
     assert!(offset_of!(NgSouthwardControlRequest, binding) == 280);
     assert!(offset_of!(NgSouthwardControlRequest, progress) == 400);
-    assert!(size_of::<NgNorthwardOperationRequest>() == 176);
+    assert!(size_of::<NgDeliveryFencing>() == 32);
+    assert!(offset_of!(NgDeliveryFencing, sink_session_generation) == 8);
+    assert!(offset_of!(NgDeliveryFencing, route_generation) == 16);
+    assert!(offset_of!(NgDeliveryFencing, repair_generation) == 24);
+    assert!(size_of::<NgNorthwardOperationRequest>() == 216);
     assert!(offset_of!(NgNorthwardOperationRequest, delivery_id) == 128);
-    assert!(offset_of!(NgNorthwardOperationRequest, retained_bytes) == 160);
-    assert!(offset_of!(NgNorthwardOperationRequest, remaining_ns) == 168);
+    assert!(offset_of!(NgNorthwardOperationRequest, fencing) == 144);
+    assert!(offset_of!(NgNorthwardOperationRequest, max_payload_bytes) == 176);
+    assert!(offset_of!(NgNorthwardOperationRequest, retained_bytes) == 192);
+    assert!(offset_of!(NgNorthwardOperationRequest, payload_encoding) == 200);
+    assert!(offset_of!(NgNorthwardOperationRequest, remaining_ns) == 208);
     assert!(size_of::<NgDeliveryReceipt>() == NG_DELIVERY_RECEIPT_SIZE);
     assert!(align_of::<NgDeliveryReceipt>() == 1);
     assert!(offset_of!(NgDeliveryReceipt, confirmation) == 16);
@@ -1906,35 +1989,36 @@ const _: () = {
     assert!(size_of::<NgDriverConversionResult>() == 48);
     assert!(offset_of!(NgDriverConversionResult, object) == 16);
     assert!(size_of::<NgDriverConversionReceiver>() == 16);
-    assert!(size_of::<NgPluginApiV2>() == 304);
-    assert!(offset_of!(NgPluginApiV2, poll_log_retirement) == 296);
-    assert!(offset_of!(NgPluginApiV2, project_driver_properties) == 280);
-    assert!(offset_of!(NgPluginApiV2, convert_driver_model) == 288);
-    assert!(offset_of!(NgPluginApiV2, set_log_sink) == 88);
-    assert!(offset_of!(NgPluginApiV2, identity) == 72);
-    assert!(offset_of!(NgPluginApiV2, metadata) == 80);
-    assert!(offset_of!(NgPluginApiV2, create_factory) == 104);
-    assert!(offset_of!(NgPluginApiV2, release_factory) == 112);
-    assert!(offset_of!(NgPluginApiV2, start_factory_operation) == 120);
-    assert!(offset_of!(NgPluginApiV2, cancel_operation) == 128);
-    assert!(offset_of!(NgPluginApiV2, release_operation) == 136);
-    assert!(offset_of!(NgPluginApiV2, release_object) == 144);
-    assert!(offset_of!(NgPluginApiV2, create_northward_instance) == 152);
-    assert!(offset_of!(NgPluginApiV2, start_northward_operation) == 160);
-    assert!(offset_of!(NgPluginApiV2, visit_factory_capabilities) == 168);
-    assert!(offset_of!(NgPluginApiV2, create_southward_instance) == 176);
-    assert!(offset_of!(NgPluginApiV2, start_southward_operation) == 184);
-    assert!(offset_of!(NgPluginApiV2, southward_schedule) == 192);
-    assert!(offset_of!(NgPluginApiV2, prepare_southward_collection) == 200);
-    assert!(offset_of!(NgPluginApiV2, start_southward_collection) == 208);
-    assert!(offset_of!(NgPluginApiV2, visit_collection) == 216);
-    assert!(offset_of!(NgPluginApiV2, resolve_southward_control) == 224);
-    assert!(offset_of!(NgPluginApiV2, start_southward_control) == 232);
-    assert!(offset_of!(NgPluginApiV2, invoke_capability) == 240);
-    assert!(offset_of!(NgPluginApiV2, borrow_capability_reply) == 248);
-    assert!(offset_of!(NgPluginApiV2, southward_preparation_bytes) == 256);
-    assert!(offset_of!(NgPluginApiV2, start_southward_material) == 264);
-    assert!(offset_of!(NgPluginApiV2, retained_material_bytes) == 272);
+    assert!(size_of::<NgPluginApiV3>() == 312);
+    assert!(offset_of!(NgPluginApiV3, poll_log_retirement) == 304);
+    assert!(offset_of!(NgPluginApiV3, project_driver_properties) == 288);
+    assert!(offset_of!(NgPluginApiV3, convert_driver_model) == 296);
+    assert!(offset_of!(NgPluginApiV3, set_log_sink) == 88);
+    assert!(offset_of!(NgPluginApiV3, identity) == 72);
+    assert!(offset_of!(NgPluginApiV3, metadata) == 80);
+    assert!(offset_of!(NgPluginApiV3, create_factory) == 104);
+    assert!(offset_of!(NgPluginApiV3, release_factory) == 112);
+    assert!(offset_of!(NgPluginApiV3, start_factory_operation) == 120);
+    assert!(offset_of!(NgPluginApiV3, cancel_operation) == 128);
+    assert!(offset_of!(NgPluginApiV3, release_operation) == 136);
+    assert!(offset_of!(NgPluginApiV3, release_object) == 144);
+    assert!(offset_of!(NgPluginApiV3, create_northward_instance) == 152);
+    assert!(offset_of!(NgPluginApiV3, start_northward_operation) == 160);
+    assert!(offset_of!(NgPluginApiV3, visit_factory_capabilities) == 168);
+    assert!(offset_of!(NgPluginApiV3, create_southward_instance) == 176);
+    assert!(offset_of!(NgPluginApiV3, start_southward_operation) == 184);
+    assert!(offset_of!(NgPluginApiV3, southward_schedule) == 192);
+    assert!(offset_of!(NgPluginApiV3, southward_session_capabilities) == 200);
+    assert!(offset_of!(NgPluginApiV3, prepare_southward_collection) == 208);
+    assert!(offset_of!(NgPluginApiV3, start_southward_collection) == 216);
+    assert!(offset_of!(NgPluginApiV3, visit_collection) == 224);
+    assert!(offset_of!(NgPluginApiV3, resolve_southward_control) == 232);
+    assert!(offset_of!(NgPluginApiV3, start_southward_control) == 240);
+    assert!(offset_of!(NgPluginApiV3, invoke_capability) == 248);
+    assert!(offset_of!(NgPluginApiV3, borrow_capability_reply) == 256);
+    assert!(offset_of!(NgPluginApiV3, southward_preparation_bytes) == 264);
+    assert!(offset_of!(NgPluginApiV3, start_southward_material) == 272);
+    assert!(offset_of!(NgPluginApiV3, retained_material_bytes) == 280);
 };
 
 /// Sanitize a length-delimited artifact label using the original host-facing text rules.
@@ -1948,20 +2032,21 @@ pub fn artifact_label(value: &'static str) -> Cow<'static, str> {
 
 #[doc(hidden)]
 #[macro_export]
-macro_rules! ng_native_artifact_entry_v2 {
+macro_rules! ng_native_artifact_entry_v3 {
     ($kind:expr, $component:expr, $name:expr, $description:expr, $schemas:ident,
      $set_sink:path, $set_level:path, $poll_logs:path, $create_factory:path, $release_factory:path,
      $start_factory_operation:expr, $create_northward:expr, $run_northward:expr,
      $visit_factory_capabilities:path, $create_southward:expr, $run_southward:expr,
-     $southward_schedule:expr, $prepare_collection:expr, $start_collection:expr,
-     $visit_collection:expr, $resolve_southward_control:expr, $start_southward_control:expr) => {
-        unsafe extern "C" fn ng_gateway_identity_v2(
+     $southward_schedule:expr, $southward_session_capabilities:expr, $prepare_collection:expr,
+     $start_collection:expr, $visit_collection:expr, $resolve_southward_control:expr,
+     $start_southward_control:expr) => {
+        unsafe extern "C" fn ng_gateway_identity_v3(
             receiver: $crate::ffi::abi::NgIdentityReceiver,
         ) -> u32 {
             let ::core::option::Option::Some(receive) = receiver.receive else {
                 return $crate::ffi::abi::NG_STATUS_INVALID_BUFFER;
             };
-            let identity = $crate::ffi::abi::NgPluginIdentityV2 {
+            let identity = $crate::ffi::abi::NgPluginIdentityV3 {
                 boot_contract: $crate::ffi::abi::NgByteSlice::from_static(
                     $crate::sdk::SDK_BOOT_CONTRACT.as_bytes(),
                 ),
@@ -1976,7 +2061,7 @@ macro_rules! ng_native_artifact_entry_v2 {
             unsafe { receive(receiver.context, &identity) }
         }
 
-        unsafe extern "C" fn ng_gateway_metadata_v2(
+        unsafe extern "C" fn ng_gateway_metadata_v3(
             receiver: $crate::ffi::abi::NgMetadataReceiver,
         ) -> u32 {
             let ::core::option::Option::Some(receive) = receiver.receive else {
@@ -1993,7 +2078,7 @@ macro_rules! ng_native_artifact_entry_v2 {
             static DESCRIPTION: ::std::sync::LazyLock<
                 ::core::option::Option<::std::borrow::Cow<'static, str>>,
             > = ::std::sync::LazyLock::new(|| ($description).map($crate::ffi::abi::artifact_label));
-            let data = ::std::panic::catch_unwind(|| $crate::ffi::abi::NgPluginMetadataV2 {
+            let data = ::std::panic::catch_unwind(|| $crate::ffi::abi::NgPluginMetadataV3 {
                 version: $crate::ffi::abi::NgByteSlice::from_static(VERSION.as_bytes()),
                 component_type: $crate::ffi::abi::NgByteSlice::from_static(COMPONENT.as_bytes()),
                 name: $crate::ffi::abi::NgByteSlice::from_static(NAME.as_bytes()),
@@ -2010,7 +2095,7 @@ macro_rules! ng_native_artifact_entry_v2 {
             unsafe { receive(receiver.context, &metadata) }
         }
 
-        unsafe extern "C" fn ng_gateway_log_sink_v2(sink: $crate::ffi::abi::NgLogSink) -> u32 {
+        unsafe extern "C" fn ng_gateway_log_sink_v3(sink: $crate::ffi::abi::NgLogSink) -> u32 {
             let result = ::std::panic::catch_unwind(|| {
                 // SAFETY: The host stores this context for as long as the image can emit logs.
                 unsafe { ($set_sink)(sink) }
@@ -2018,24 +2103,24 @@ macro_rules! ng_native_artifact_entry_v2 {
             result.unwrap_or($crate::ffi::abi::NG_STATUS_PLUGIN_FAILURE)
         }
 
-        unsafe extern "C" fn ng_gateway_log_level_v2(level: u8) -> u32 {
+        unsafe extern "C" fn ng_gateway_log_level_v3(level: u8) -> u32 {
             let result = ::std::panic::catch_unwind(|| ($set_level)(level));
             result.unwrap_or($crate::ffi::abi::NG_STATUS_PLUGIN_FAILURE)
         }
 
-        unsafe extern "C" fn ng_gateway_poll_logs_v2() -> u32 {
+        unsafe extern "C" fn ng_gateway_poll_logs_v3() -> u32 {
             ::std::panic::catch_unwind(|| ($poll_logs)())
                 .unwrap_or($crate::ffi::abi::NG_STATUS_PLUGIN_FAILURE)
         }
 
         /// Discover the native table belonging to this plugin artifact.
         #[unsafe(no_mangle)]
-        pub extern "C" fn ng_gateway_plugin_v2(
+        pub extern "C" fn ng_gateway_plugin_v3(
             requested_major: u16,
             minimum_size: u32,
-        ) -> *const $crate::ffi::abi::NgPluginApiV2 {
-            static API: $crate::ffi::abi::NgPluginApiV2 = $crate::ffi::abi::NgPluginApiV2 {
-                poll_log_retirement: Some(ng_gateway_poll_logs_v2),
+        ) -> *const $crate::ffi::abi::NgPluginApiV3 {
+            static API: $crate::ffi::abi::NgPluginApiV3 = $crate::ffi::abi::NgPluginApiV3 {
+                poll_log_retirement: Some(ng_gateway_poll_logs_v3),
                 descriptor: $crate::ffi::abi::NgPluginDescriptor {
                     capabilities: $crate::ffi::abi::NG_CAPABILITY_METADATA
                         | $crate::ffi::abi::NG_CAPABILITY_LOG
@@ -2053,12 +2138,12 @@ macro_rules! ng_native_artifact_entry_v2 {
                         $crate::sdk::NATIVE_ABI_FINGERPRINT,
                     )
                 },
-                table_size: ::core::mem::size_of::<$crate::ffi::abi::NgPluginApiV2>() as u32,
+                table_size: ::core::mem::size_of::<$crate::ffi::abi::NgPluginApiV3>() as u32,
                 reserved: 0,
-                identity: ::core::option::Option::Some(ng_gateway_identity_v2),
-                metadata: ::core::option::Option::Some(ng_gateway_metadata_v2),
-                set_log_sink: ::core::option::Option::Some(ng_gateway_log_sink_v2),
-                set_max_log_level: ::core::option::Option::Some(ng_gateway_log_level_v2),
+                identity: ::core::option::Option::Some(ng_gateway_identity_v3),
+                metadata: ::core::option::Option::Some(ng_gateway_metadata_v3),
+                set_log_sink: ::core::option::Option::Some(ng_gateway_log_sink_v3),
+                set_max_log_level: ::core::option::Option::Some(ng_gateway_log_level_v3),
                 create_factory: ::core::option::Option::Some($create_factory),
                 release_factory: ::core::option::Option::Some($release_factory),
                 start_factory_operation: $start_factory_operation,
@@ -2073,6 +2158,7 @@ macro_rules! ng_native_artifact_entry_v2 {
                 create_southward_instance: $create_southward,
                 start_southward_operation: $run_southward,
                 southward_schedule: $southward_schedule,
+                southward_session_capabilities: $southward_session_capabilities,
                 prepare_southward_collection: $prepare_collection,
                 start_southward_collection: $start_collection,
                 visit_collection: $visit_collection,

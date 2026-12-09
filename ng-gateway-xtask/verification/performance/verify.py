@@ -543,7 +543,8 @@ def main():
             require(args.phase == "P03" and os.environ.get(WORKER_ROOT_ENV),
                     "P03 continuation requires a new retained worker output directory")
         if args.phase == "P03":
-            os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target/phase-03/cargo"))
+            # Reuse the single workspace target. See verification/build-artifacts.md.
+            os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
         if args.worker:
             return worker(args.worker, phase=args.phase)
         registered = args.phase == "P03"

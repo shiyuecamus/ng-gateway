@@ -24,6 +24,17 @@ impl BinaryValue {
         Self::heap_bytes_for_len(self.len())
     }
 
+    /// Construct an immutable binary value backed by a custom reference-counted owner.
+    ///
+    /// Any physical budget lease held inside `owner` stays charged until the very last
+    /// clone of this `BinaryValue` (or `Bytes` derived from it) is dropped.
+    pub fn from_owner<T>(owner: T) -> Self
+    where
+        T: AsRef<[u8]> + Send + 'static,
+    {
+        Self(Bytes::from_owner(owner))
+    }
+
     /// Whether two immutable values retain the same complete allocation.
     pub fn shares_backing(&self, other: &Self) -> bool {
         self.as_ptr() == other.as_ptr() && self.len() == other.len()

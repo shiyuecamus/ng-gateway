@@ -152,12 +152,19 @@ mod tests {
     use ::rust_ethernet_ip::{
         batch::BatchError, client::MessagingMode, udt::UdtManager, EipClient,
     };
+    use ng_gateway_models::{
+        collection::{CollectionPlanCacheKey, SessionCapabilities},
+        generation::{ActivationGeneration, SessionGeneration},
+    };
     use ng_gateway_sdk::{
         admission::ByteBudget,
-        collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+        collection::{
+            plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome,
+        },
+        error::DriverResult,
         ingress::IngressGeneration,
         northward::NorthwardData,
-        southward::{supervised::SouthwardHandle, RuntimeDevice, RuntimePoint},
+        southward::{supervised::SouthwardHandle, CollectItem, RuntimeDevice, RuntimePoint},
     };
     use rust_ethernet_ip_protocol::values::{TextEncoding, ValueCodec};
     use serde_json::Value;
@@ -170,6 +177,25 @@ mod tests {
         time::{Duration, Instant, SystemTime},
     };
     use tokio_util::sync::CancellationToken;
+
+    async fn collect_compiled(
+        handle: &crate::handle::EthernetIpHandle,
+        items: &[CollectItem],
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
+        let caps = handle
+            .session_capabilities()
+            .unwrap_or_else(SessionCapabilities::static_default);
+        let key = CollectionPlanCacheKey {
+            activation_generation: ActivationGeneration::initial(),
+            session_generation: SessionGeneration::initial(),
+            capabilities: caps,
+            concurrency_profile: 1,
+        };
+        let compiled =
+            handle.compile_collection_plan(items, context.plan(), key, &handle.staging)?;
+        handle.execute_compiled_plan(&compiled, context).await
+    }
 
     #[tokio::test]
     async fn numeric_wire_mismatch_cannot_exceed_real_collection_text_credit() -> AnyhowResult<()> {
@@ -238,7 +264,7 @@ mod tests {
                 Ok::<_, AnyhowError>(())
             };
             let collect_and_inspect = async {
-                let outcome = fixture.handle.collect_data(&items, context).await?;
+                let outcome = collect_compiled(&fixture.handle, &items, context).await?;
                 assert_eq!(outcome.fully_observed(), wire == DataType::String);
                 let host_owned = outcome
                     .data()
@@ -403,7 +429,7 @@ mod tests {
             ))
         };
         let (outcome, served) = time::timeout(Duration::from_secs(4), async {
-            tokio::join!(fixture.handle.collect_data(&items, context), serve)
+            tokio::join!(collect_compiled(&fixture.handle, &items, context), serve)
         })
         .await?;
         let (exchanges, final_send) = served?;
@@ -545,7 +571,7 @@ mod tests {
                 Ok::<_, AnyhowError>(())
             };
             let (outcome, served) = time::timeout(Duration::from_secs(4), async {
-                tokio::join!(fixture.handle.collect_data(&items, context), serve)
+                tokio::join!(collect_compiled(&fixture.handle, &items, context), serve)
             })
             .await?;
             served?;
@@ -715,7 +741,7 @@ mod tests {
             Ok::<_, AnyhowError>(())
         };
         let (outcome, served) = time::timeout(Duration::from_secs(4), async {
-            tokio::join!(fixture.handle.collect_data(&items, context), serve)
+            tokio::join!(collect_compiled(&fixture.handle, &items, context), serve)
         })
         .await?;
         served?;
@@ -880,7 +906,7 @@ mod tests {
                     Ok::<_, AnyhowError>(final_sent)
                 };
                 let (outcome, served) = time::timeout(Duration::from_secs(4), async {
-                    tokio::join!(fixture.handle.collect_data(&items, context), serve)
+                    tokio::join!(collect_compiled(&fixture.handle, &items, context), serve)
                 })
                 .await?;
                 let final_sent = served?;

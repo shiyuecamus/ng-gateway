@@ -135,6 +135,8 @@ fn handle() -> OpcUaHandle {
         session: RwLock::new(None),
         reconnect: OnceLock::new(),
         read_chunk_size: AtomicU64::new(0),
+        capability_version: AtomicU64::new(0),
+        namespace_version: AtomicU64::new(0),
         consecutive_timeouts: AtomicU64::new(0),
         point_catalog: Vec::new(),
         device_catalog: HashMap::new(),
@@ -729,5 +731,46 @@ fn delayed_native_loop_cleanup_cannot_detach_the_new_attempt_session() -> Anyhow
     assert!(handle.detach_session(&next));
     assert!(handle.load_session().is_err());
     assert!(!handle.detach_session(&next));
+    Ok(())
+}
+
+#[test]
+fn session_capabilities_track_attach_chunk_reduction_and_detach() -> AnyhowResult<()> {
+    let first_path = tempfile::tempdir()?;
+    let next_path = tempfile::tempdir()?;
+    let first = session(first_path.path())?;
+    let next = session(next_path.path())?;
+    let handle = handle();
+    assert!(handle.session_capabilities().is_none());
+
+    handle.attach_session(first.clone());
+    let initial = handle
+        .session_capabilities()
+        .ok_or_else(|| anyhow::anyhow!("capabilities missing after attach"))?;
+    assert!(initial.namespace_version >= 1);
+
+    handle.set_read_chunk_size(64);
+    let configured = handle
+        .session_capabilities()
+        .ok_or_else(|| anyhow::anyhow!("capabilities missing after chunk probe"))?;
+    assert_eq!(configured.max_items_per_request, 64);
+    assert!(configured.version.get() > initial.version.get());
+
+    handle.reduce_read_chunk_size(16);
+    let reduced = handle
+        .session_capabilities()
+        .ok_or_else(|| anyhow::anyhow!("capabilities missing after adaptive reduction"))?;
+    assert_eq!(reduced.max_items_per_request, 16);
+    assert!(reduced.version.get() > configured.version.get());
+
+    handle.attach_session(next.clone());
+    let reconnected = handle
+        .session_capabilities()
+        .ok_or_else(|| anyhow::anyhow!("capabilities missing after reconnect"))?;
+    assert!(reconnected.namespace_version > reduced.namespace_version);
+    assert!(reconnected.version.get() > reduced.version.get());
+
+    assert!(handle.detach_session(&next));
+    assert!(handle.session_capabilities().is_none());
     Ok(())
 }

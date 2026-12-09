@@ -216,7 +216,7 @@ enum PreparedPayload {
     Mapped {
         filter: MappedDownlinkFilterConfig,
         limits: MappingLimits,
-        compiled: CompiledMappedJson,
+        compiled: Box<CompiledMappedJson>,
     },
 }
 
@@ -335,11 +335,14 @@ impl DownlinkRouteTable {
                         limits,
                         filter,
                     } => PreparedPayload::Mapped {
-                        compiled: CompiledMappedJson::compile_config(config, limits, &control)
-                            .map_err(|error| match error {
-                                MappingError::Allocation => NorthwardError::out_of_memory(),
-                                other => configuration(other.to_string()),
-                            })?,
+                        compiled: Box::new(
+                            CompiledMappedJson::compile_config(config, limits, &control).map_err(
+                                |error| match error {
+                                    MappingError::Allocation => NorthwardError::out_of_memory(),
+                                    other => configuration(other.to_string()),
+                                },
+                            )?,
+                        ),
                         filter: filter.clone(),
                         limits: limits.clone(),
                     },

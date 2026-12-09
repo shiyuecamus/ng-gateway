@@ -33,6 +33,7 @@ use std::{
     time::Instant,
 };
 use tokio::time;
+use tracing::debug;
 
 /// The issuing image is the sole production owner of the executable application.
 #[derive(Clone)]
@@ -125,7 +126,22 @@ impl NativeApp {
         &self,
         request: DeliveryRequest,
     ) -> Result<DeliveryReceipt, DeliveryFailure> {
+        if request.fencing.app_instance_id == 0 {
+            return Err(DeliveryError::ConfigurationRejected(
+                "native northward delivery requires a nonzero app_instance_id".into(),
+            )
+            .into());
+        }
         let id = request.delivery_id;
+        let fencing = request.fencing;
+        debug!(
+            delivery_id = %id,
+            app_instance_id = fencing.app_instance_id,
+            sink_session_generation = fencing.sink_session_generation.get(),
+            route_generation = fencing.route_generation.get(),
+            repair_generation = fencing.repair_generation.get(),
+            "Submitting native northward delivery"
+        );
         let key = self.scope.key().map_err(|_| DeliveryError::Cancelled)?;
         let submit = NativeOperation::submit_northward_delivery(
             self.object.clone(),
@@ -143,15 +159,24 @@ impl NativeApp {
         let wait = NativeOperation::wait_for_northward_delivery(ticket, key)
             .map_err(|error| self.delivery_start_failure(error))?;
         let outcome = self.delivery_outcome(wait.outcome().await)?;
-        outcome
+        let receipt = outcome
             .confirmation
             .filter(|receipt| receipt.delivery_id == id)
             .ok_or_else(|| {
                 DeliveryError::ConfigurationRejected(
                     "native receipt returned a different delivery identity".into(),
                 )
-                .into()
-            })
+            })?;
+        debug!(
+            delivery_id = %receipt.delivery_id,
+            app_instance_id = fencing.app_instance_id,
+            sink_session_generation = fencing.sink_session_generation.get(),
+            route_generation = fencing.route_generation.get(),
+            repair_generation = fencing.repair_generation.get(),
+            confirmation = ?receipt.confirmation,
+            "Native northward delivery ticket confirmed"
+        );
+        Ok(receipt)
     }
 
     fn delivery_start_failure(&self, error: FactoryError) -> DeliveryFailure {

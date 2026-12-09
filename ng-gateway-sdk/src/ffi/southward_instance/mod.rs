@@ -5,11 +5,12 @@ pub mod control;
 
 use super::{
     abi::{
-        NgFactoryHandle, NgNativeObject, NgOperationHandle, NgOperationRequest,
-        NgSouthwardInstanceRequest, NgSouthwardSchedule, NG_FACTORY_CREATE_SOUTHWARD,
-        NG_OBJECT_SOUTHWARD_INSTANCE, NG_SOUTHWARD_START, NG_SOUTHWARD_STOP,
-        NG_STATUS_CONFIGURATION, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
-        NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
+        NgFactoryHandle, NgNativeObject, NgOperationHandle, NgOperationRequest, NgSampleGeneration,
+        NgSessionCapabilities, NgSouthwardInstanceRequest, NgSouthwardSchedule,
+        NG_FACTORY_CREATE_SOUTHWARD, NG_OBJECT_SOUTHWARD_INSTANCE, NG_SOUTHWARD_START,
+        NG_SOUTHWARD_STOP, NG_STATUS_CONFIGURATION, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK,
+        NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
+        NG_STATUS_SAMPLE_UNAVAILABLE, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
     budget::HostBudget,
     factory::Factory,
@@ -388,6 +389,66 @@ pub unsafe extern "C" fn schedule(
             group_present: u32::from(group.is_some()),
             reserved: 0,
         })
+    }));
+    match result {
+        Ok(Ok(value)) => {
+            // SAFETY: The host still lends this result exclusively.
+            unsafe { output.write(value) };
+            NG_STATUS_OK
+        }
+        Ok(Err(code)) => code,
+        Err(_) => NG_STATUS_PLUGIN_FAILURE,
+    }
+}
+
+/// Query negotiated protocol capabilities for the active session at `expected_generation`.
+///
+/// # Safety
+/// The exact same-image driver and exclusive output struct stay live through the call.
+pub unsafe extern "C" fn capabilities(
+    raw: NgNativeObject,
+    generation: u64,
+    expected_generation: NgSampleGeneration,
+    output: *mut NgSessionCapabilities,
+) -> u32 {
+    if output.is_null()
+        || !output.is_aligned()
+        || raw.kind != NG_OBJECT_SOUTHWARD_INSTANCE
+        || raw.reserved != 0
+        || expected_generation.session_epoch == 0
+    {
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    // SAFETY: The host exclusively lends the result through this synchronous query.
+    unsafe { output.write(NgSessionCapabilities::default()) };
+    // SAFETY: This issuing table stores the exact typed driver behind the retained handle.
+    let Some(instance) = (unsafe { owned::borrow::<Shared<DriverInstance>>(raw.handle) }) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    if generation != instance.generation {
+        return NG_STATUS_RESOURCE_RETIRED;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        match instance
+            .driver
+            .session_capabilities(expected_generation.into())
+        {
+            Ok(Some(caps)) => Ok(NgSessionCapabilities {
+                version: caps.version.get(),
+                namespace_version: caps.namespace_version,
+                pdu_bytes: caps.pdu_bytes,
+                max_items_per_request: caps.max_items_per_request,
+                max_in_flight_requests: caps.max_in_flight_requests,
+                known: 1,
+                reserved: [0; 5],
+            }),
+            Ok(None) => Ok(NgSessionCapabilities::default()),
+            Err(DriverError::ServiceUnavailable) => Err(NG_STATUS_SAMPLE_UNAVAILABLE),
+            Err(DriverError::ConfigurationError(_)) | Err(DriverError::ValidationError(_)) => {
+                Err(NG_STATUS_CONFIGURATION)
+            }
+            Err(_) => Err(NG_STATUS_PLUGIN_FAILURE),
+        }
     }));
     match result {
         Ok(Ok(value)) => {

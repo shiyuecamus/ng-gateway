@@ -1,6 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use ng_gateway_models::{
+    key::{PointKey, SnapshotScope},
     sample::PointSample,
     value::{binary::BinaryValue, NGValue},
 };
@@ -21,6 +22,7 @@ use std::{
     alloc::Layout,
     error::Error,
     iter, mem,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -66,6 +68,8 @@ fn context(budget: ByteBudget) -> Result<CollectionContext, DriverError> {
             ([CollectionPoint {
                 device_id: 10,
                 point_id: 7,
+                key: PointKey::new(0, NonZeroU32::MIN),
+                scope: SnapshotScope::Telemetry,
                 point_key: Arc::from("value"),
                 kind: DataPointType::Telemetry,
             }])
@@ -331,18 +335,24 @@ fn device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration(
                 CollectionPoint {
                     device_id: 20,
                     point_id: 9,
+                    key: PointKey::new(2, NonZeroU32::MIN),
+                    scope: SnapshotScope::ClientAttribute,
                     point_key: Arc::from("other"),
                     kind: DataPointType::Attribute,
                 },
                 CollectionPoint {
                     device_id: 10,
                     point_id: 7,
+                    key: PointKey::new(0, NonZeroU32::MIN),
+                    scope: SnapshotScope::Telemetry,
                     point_key: Arc::from("telemetry"),
                     kind: DataPointType::Telemetry,
                 },
                 CollectionPoint {
                     device_id: 10,
                     point_id: 8,
+                    key: PointKey::new(1, NonZeroU32::MIN),
+                    scope: SnapshotScope::ClientAttribute,
                     point_key: Arc::from("attribute"),
                     kind: DataPointType::Attribute,
                 },
@@ -453,6 +463,8 @@ fn aliases(budget: ByteBudget) -> Result<CollectionContext, DriverError> {
             ([7, 8, 9].map(|point_id| CollectionPoint {
                 device_id: 10,
                 point_id,
+                key: PointKey::new((point_id - 7) as u32, NonZeroU32::MIN),
+                scope: SnapshotScope::Telemetry,
                 point_key: Arc::from(format!("value-{point_id}")),
                 kind: DataPointType::Telemetry,
             }))

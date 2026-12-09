@@ -222,7 +222,13 @@ impl NGNorthwardManager {
         };
 
         let (events_tx, events_rx) = mpsc::channel(1024);
-        let io = AppIo::new(&self.metrics_hub, app.id, app.plugin_id, policies.queue)?;
+        let io = AppIo::new(
+            &self.metrics_hub,
+            app.id,
+            app.plugin_id,
+            policies.queue,
+            self.router.app_route_generation(app.id),
+        )?;
         let observers = Arc::new(NorthwardAppObserverFactory::new(
             app.id,
             &io,
@@ -340,6 +346,7 @@ impl NGNorthwardManager {
             queue_policy: policies.queue,
             shutdown_token,
             io,
+            southward_manager: Some(Arc::clone(&self.southward_manager)),
         })?))
     }
 
@@ -385,6 +392,7 @@ impl NGNorthwardManager {
         let actor = self.create_app_actor(app, events, shutdown_token).await?;
         if let Some(sub) = sub {
             self.router.update(sub)?;
+            actor.sync_route_generation(self.router.app_route_generation(app.id))?;
         }
 
         Ok((actor, pending_plan))

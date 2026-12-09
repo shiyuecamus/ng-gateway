@@ -15,8 +15,11 @@ use actix_ws::{
 };
 use chrono::Utc;
 use header::HeaderValue;
-use ng_gateway_domain::authentication::{AuthenticationAuthority, Permission};
-use ng_gateway_runtime::{admission::ByteBudget, cancellation::Cancellation};
+use ng_gateway_domain::{
+    authentication::{AuthenticationAuthority, EffectivePermissionProjection, Permission},
+    error::auth::AuthError,
+};
+use ng_gateway_runtime::cancellation::Cancellation;
 use oneshot::Receiver as OneshotReceiver;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,6 +37,7 @@ use web::{Data, Payload};
 
 pub(super) enum Event {
     Text(String),
+    Ack(u64),
     Tick,
     PolicyChanged,
     Closed,
@@ -48,7 +52,6 @@ struct AcknowledgementWait {
 /// This owner is the only sender for its connection and retains its capacity until exit.
 pub(super) struct Connection {
     pub state: Data<ManagementServices>,
-    pub(super) snapshot_budget: ByteBudget,
     endpoint: Endpoint,
     inflight: Option<AcknowledgementWait>,
     observed_monitor: Option<Monitor>,
@@ -80,6 +83,34 @@ impl Connection {
         });
     }
 
+    pub(super) fn current_policy_generation(&self) -> i64 {
+        *self.policy.borrow()
+    }
+
+    /// Lock-free effective permission projection against the published immutable policy snapshot
+    /// (zero mutex locking and zero SQLite I/O on the WS hot path, P06.16/18/20).
+    pub(super) fn effective_projection(
+        &self,
+        permission: &Permission,
+    ) -> Result<EffectivePermissionProjection, WebError> {
+        if self.process.is_cancelled() {
+            return Err(WebError::ServiceUnavailable);
+        }
+        if self.admission.session.cancellation.is_cancelled()
+            || self.state.streams.cancel.is_cancelled()
+            || Instant::now() >= self.expires
+        {
+            return Err(WebError::Unauthorized);
+        }
+        let projection = self
+            .authority
+            .effective_projection(&self.admission.session, permission)?;
+        if !projection.allowed {
+            return Err(WebError::Forbidden("Stream permission was revoked".into()));
+        }
+        Ok(projection)
+    }
+
     pub async fn require(&self, permission: &Permission) -> Result<(), WebError> {
         if self.process.is_cancelled() {
             return Err(WebError::ServiceUnavailable);
@@ -89,6 +120,19 @@ impl Connection {
             || Instant::now() >= self.expires
         {
             return Err(WebError::Unauthorized);
+        }
+        match self
+            .authority
+            .effective_projection(&self.admission.session, permission)
+        {
+            Ok(projection) => {
+                if !projection.allowed {
+                    return Err(WebError::Forbidden("Stream permission was revoked".into()));
+                }
+                return Ok(());
+            }
+            Err(AuthError::InvalidSession) => return Err(WebError::Unauthorized),
+            Err(_) => {}
         }
         let principal = &self.admission.session.principal;
         if !self
@@ -261,6 +305,7 @@ impl Connection {
                                 if let Some(monitor) = self.observed_monitor {
                                     monitor.acknowledged(parsed);
                                 }
+                                return Ok(Event::Ack(parsed));
                             }
                             ControlMessage::Ping { ts } => {
                                 self.send(&serde_json::json!({"type":"pong","ts":ts}))
@@ -346,7 +391,6 @@ where
     let transport = ingress::upgrade_output(&request, state.streams.close_timeout)
         .map_err(ingress::input_error)?;
     let (mut response, session, messages) = actix_ws::handle(&request, body)?;
-    let snapshot_budget = transport.output.allocation_budget().clone();
     response.head_mut().output_owner = Some(transport.output);
     response.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
@@ -356,7 +400,6 @@ where
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let connection = Connection {
         state: state.clone(),
-        snapshot_budget,
         endpoint,
         admission,
         policy: authority.policy_events(),
@@ -448,7 +491,11 @@ pub(super) struct Batch {
     traffic: Arc<StreamTraffic>,
 }
 impl Batch {
-    fn new(sequence: u64, limit: usize, traffic: Arc<StreamTraffic>) -> Result<Self, WebError> {
+    pub(super) fn new(
+        sequence: u64,
+        limit: usize,
+        traffic: Arc<StreamTraffic>,
+    ) -> Result<Self, WebError> {
         let mut batch = Self {
             sequence,
             buffer: LimitedBuffer::new(limit),
@@ -462,6 +509,10 @@ impl Batch {
         .map_err(|error| batch.encoding_error(Some(error.kind())))?;
         Ok(batch)
     }
+    /// Sequence number assigned to this batch envelope.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
     pub fn push(&mut self, message: &impl Serialize) -> Result<(), WebError> {
         if self.count > 0 {
             self.buffer
@@ -473,10 +524,37 @@ impl Batch {
         self.count += 1;
         Ok(())
     }
+    /// Append one monitor `snapshot` or `delta` item by combining this connection's private
+    /// `request_id` with a pre-serialized shared JSON body object (`{"activation_generation":...}`).
+    pub fn push_shared_monitor_item(
+        &mut self,
+        kind: &str,
+        request_id: &str,
+        shared_body_json: &str,
+    ) -> Result<(), WebError> {
+        let rest = shared_body_json.strip_prefix('{').ok_or_else(frame_error)?;
+        if self.count > 0 {
+            self.buffer
+                .write_all(b",")
+                .map_err(|error| self.encoding_error(Some(error.kind())))?;
+        }
+        write!(self.buffer, "{{\"type\":\"{kind}\",\"request_id\":")
+            .map_err(|error| self.encoding_error(Some(error.kind())))?;
+        serde_json::to_writer(&mut self.buffer, request_id)
+            .map_err(|error| self.encoding_error(error.io_error_kind()))?;
+        self.buffer
+            .write_all(b",")
+            .map_err(|error| self.encoding_error(Some(error.kind())))?;
+        self.buffer
+            .write_all(rest.as_bytes())
+            .map_err(|error| self.encoding_error(Some(error.kind())))?;
+        self.count += 1;
+        Ok(())
+    }
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
-    fn finish(mut self) -> Result<String, WebError> {
+    pub(super) fn finish(mut self) -> Result<String, WebError> {
         self.buffer
             .write_all(b"]}")
             .map_err(|error| self.encoding_error(Some(error.kind())))?;

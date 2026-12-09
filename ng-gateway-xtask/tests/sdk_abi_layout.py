@@ -14,7 +14,7 @@ from build_receipt import build_events
 from check import ROOT, digest, require
 
 SDK = ROOT / "ng-gateway-sdk"
-HEADER = SDK / "abi" / "ng_gateway_plugin_v2.h"
+HEADER = SDK / "abi" / "ng_gateway_plugin_v3.h"
 ABI = SDK / "src" / "ffi" / "abi.rs"
 
 
@@ -27,7 +27,7 @@ def layout_sources():
     }
     require(types and types == fields.keys(), "The exported C structures differ from the Rust ABI")
     c = [
-        '#include "ng_gateway_plugin_v2.h"',
+        '#include "ng_gateway_plugin_v3.h"',
         "#include <stddef.h>",
         "#include <stdio.h>",
         "_Static_assert(_Generic(((NgControlBindingReceiver*)0)->diagnostic,",

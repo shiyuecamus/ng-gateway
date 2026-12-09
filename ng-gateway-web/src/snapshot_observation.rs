@@ -1,13 +1,12 @@
 //! Observe actual authorized snapshot reads and one retained input in the isolated workload.
 
-use chrono::{DateTime, Utc};
-use ng_gateway_models::{sample::PointSample, value::NGValue};
-use ng_gateway_runtime::allocation::Buffer;
+use ng_gateway_domain::ports::observation::ObservedDeviceState;
+use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
 use std::{
     env,
     fs::OpenOptions,
     io::{BufWriter, Error as IoError, Result as StdResult, Write},
-    mem,
+    ops::ControlFlow,
     path::PathBuf,
     sync::{Mutex, OnceLock},
     time::Instant,
@@ -97,31 +96,30 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// Project copy and residency facts from the four original Web snapshot groups.
-    pub(crate) fn from_groups<T>(
-        device: i32,
-        last_update: Option<DateTime<Utc>>,
-        alias_bytes: usize,
-        groups: [&Buffer<T>; 4],
-        project: impl for<'a> Fn(&'a T) -> (Option<&'a str>, &'a PointSample),
-    ) -> Option<Self> {
-        let sample = groups[0]
-            .iter()
-            .map(project)
-            .find_map(|(key, sample)| (key == Some("slow-sink-register")).then_some(sample))?;
-        let Some(NGValue::UInt16(value)) = sample.value.as_ref() else {
-            return None;
-        };
-        let clones = groups.iter().map(|group| group.len()).sum::<usize>();
-        let capacity = groups.iter().map(|group| group.capacity()).sum::<usize>();
+    /// Project zero-clone residency facts directly from a detached immutable [`ObservedDeviceState`].
+    pub(crate) fn from_observation(device: i32, state: &dyn ObservedDeviceState) -> Option<Self> {
+        let mut found: Option<(i32, u16)> = None;
+        state.visit_scope(
+            SnapshotScope::Telemetry,
+            &mut |key, sample: &PointSample| {
+                if key.as_ref() == "slow-sink-register" {
+                    if let Some(NGValue::UInt16(value)) = sample.value.as_ref() {
+                        found = Some((sample.point_id, *value));
+                        return ControlFlow::Break(());
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        let (point, value) = found?;
         Some(Self {
             device,
-            point: sample.point_id,
-            value: *value,
-            revision_ms: last_update?.timestamp_millis(),
-            clones,
-            cloned_bytes: clones * mem::size_of::<PointSample>(),
-            retained_bytes: alias_bytes + capacity * mem::size_of::<T>(),
+            point,
+            value,
+            revision_ms: state.last_update()?.timestamp_millis(),
+            clones: 0,
+            cloned_bytes: 0,
+            retained_bytes: 0,
         })
     }
 

@@ -6,7 +6,7 @@
 
 use super::{
     bus::SouthwardDataBus,
-    ingress::ChannelSampleIngress,
+    ingress::{capacity::ChannelRetainedBudget, ChannelSampleIngress},
     loader::SouthwardRegistration,
     material_quota::{MaterialQuotaOwner, MaterialWork},
     native_driver::{NativeDriver, ObservedDriver, RuntimeDriver},
@@ -15,10 +15,18 @@ use super::{
         self, factory_error, NativeAction, NativeDevice, NativePoint, RuntimeChannelView,
     },
     observer::{ChannelBoundTransportMeter, SouthwardChannelObserverFactory},
+    state::{
+        slots::{
+            ChannelActivationInput, ChannelTopologySnapshot, DeviceActivationInput, SlotError,
+        },
+        snapshot::PreparedEmptyVersion,
+        ChannelStateStore,
+    },
     ChannelInstance, DeviceInstance, NGSouthwardManager,
 };
 use crate::{
     capability::InstalledDefinitions,
+    collection::plan::ChannelCollectionPlanner,
     lifecycle::StartPolicy,
     native_operation::{ComponentBackend, OperationScope},
 };
@@ -222,8 +230,30 @@ impl ValidatedChannelConfiguration {
 pub(crate) struct PreparedChannelActivation {
     instance: ChannelInstance,
     device_metrics: PreparedDeviceMetrics,
+    empty_state: Option<PreparedEmptyVersion>,
     devices: Vec<ValidatedDeviceConfiguration>,
     reservation: CandidateReservation,
+}
+
+/// Internal rollback error unifying slot allocation and state-store construction failures.
+enum AtomicInstallError {
+    Slot(SlotError),
+    Runtime(NGError),
+}
+
+impl From<SlotError> for AtomicInstallError {
+    fn from(error: SlotError) -> Self {
+        Self::Slot(error)
+    }
+}
+
+impl AtomicInstallError {
+    fn into_ng_error(self) -> NGError {
+        match self {
+            Self::Slot(error) => NGError::InvalidStateError(error.to_string()),
+            Self::Runtime(error) => error,
+        }
+    }
 }
 
 impl PreparedChannelActivation {
@@ -612,6 +642,8 @@ impl NGSouthwardManager {
             validated.devices.iter().map(|device| device.device.id()),
             self.runtime.pending_ingress.host().clone(),
         )?;
+        let empty_state =
+            PreparedEmptyVersion::try_new(&self.runtime.retained_memory, validated.devices.len())?;
         let ingress = ChannelSampleIngress::new(
             &self.runtime,
             Arc::clone(bus),
@@ -797,6 +829,7 @@ impl NGSouthwardManager {
         let instance = ChannelInstance {
             configuration_revision: desired_revision,
             ingress,
+            collection_planner: Arc::new(ChannelCollectionPlanner::new()),
             driver,
             definitions,
             boot_certificate: None,
@@ -813,6 +846,7 @@ impl NGSouthwardManager {
         Ok(PreparedChannelActivation {
             instance,
             device_metrics,
+            empty_state: Some(empty_state),
             devices: validated.devices,
             reservation,
         })
@@ -960,13 +994,19 @@ impl NGSouthwardManager {
                                 removed: actions.iter().cloned().collect(),
                             });
                 }
-                self.runtime.device_snapshots.remove(&device_id);
                 removed.push(device.config);
             }
         }
+        let retired_channels: Vec<i32> = affected.iter().copied().collect();
+        let retired_devices = self
+            .runtime
+            .slot_directory
+            .retire_channels(&retired_channels);
+        self.runtime.dirty_queue.retire_devices(&retired_devices);
         for channel_id in affected {
             self.runtime.index.channel_devices.remove(&channel_id);
             if let Some((_, channel)) = self.runtime.index.channels.remove(&channel_id) {
+                channel.ingress.retire_state_store();
                 self.metrics_hub
                     .unregister_southward_channel_metrics(channel_id, &channel.driver_label);
                 self.metrics_hub
@@ -1075,6 +1115,10 @@ impl NGSouthwardManager {
                 }
             }
         }
+        self.runtime
+            .slot_directory
+            .check_capacity(prepared.len(), device_ids.len(), point_ids.len())
+            .map_err(|error| NGError::InvalidStateError(error.to_string()))?;
         Ok(())
     }
 
@@ -1174,12 +1218,91 @@ impl NGSouthwardManager {
         }
     }
 
-    /// Install a preflighted batch with all source and write gates closed.
+    /// Atomically install a preflighted batch with all source and write gates closed.
+    ///
+    /// Allocates every generational slot and constructs every `ChannelStateStore` BEFORE
+    /// retiring or removing any old generation. If any slot allocation or store construction
+    /// fails, live topology and directory state remain untouched and candidate ownership is
+    /// returned inside [`ChannelInstallRejection`] for deterministic cleanup.
     pub(crate) fn install_channel_activations(
         &self,
         validated: ValidatedChannelInstallation,
-    ) -> Vec<i32> {
-        let prepared = validated.channels;
+    ) -> Result<Vec<i32>, Box<ChannelInstallRejection>> {
+        let mut prepared = validated.channels;
+        let mut empty_states: Vec<Option<PreparedEmptyVersion>> = prepared
+            .iter_mut()
+            .map(|item| item.empty_state.take())
+            .collect();
+        let channel_names: Vec<String> = prepared
+            .iter()
+            .map(|item| item.instance.config.name().to_string())
+            .collect();
+        let retained_budgets: Vec<Arc<ChannelRetainedBudget>> = prepared
+            .iter()
+            .map(|item| Arc::clone(item.instance.ingress.retained_budget()))
+            .collect();
+
+        let activation_result = {
+            let inputs: Vec<ChannelActivationInput<'_>> = prepared
+                .iter()
+                .zip(channel_names.iter())
+                .map(|(item, channel_name)| {
+                    let activation_devices: Vec<DeviceActivationInput<'_>> = item
+                        .devices
+                        .iter()
+                        .map(|device| DeviceActivationInput {
+                            device: device.device.as_ref(),
+                            points: &device.points,
+                        })
+                        .collect();
+                    ChannelActivationInput {
+                        channel_id: item.channel_id(),
+                        channel_name: channel_name.as_str(),
+                        report_type: item.instance.config.report_type(),
+                        devices: activation_devices,
+                    }
+                })
+                .collect();
+
+            self.runtime.slot_directory.activate_channels_atomic(
+                inputs,
+                |topologies| -> Result<Vec<Arc<ChannelStateStore>>, AtomicInstallError> {
+                    let mut stores = Vec::with_capacity(topologies.len());
+                    for (idx, topology) in topologies.iter().enumerate() {
+                        let empty_state = empty_states[idx].take().ok_or_else(|| {
+                            AtomicInstallError::Runtime(NGError::InvalidStateError(
+                                "prepared empty channel state missing during atomic install".into(),
+                            ))
+                        })?;
+                        let store = ChannelStateStore::from_prepared(
+                            empty_state,
+                            Arc::clone(topology),
+                            self.runtime.retained_memory.clone(),
+                            Arc::clone(&self.runtime.dirty_queue),
+                            Arc::clone(&self.runtime.ingress_bytes),
+                            Arc::clone(&retained_budgets[idx]),
+                        )
+                        .map_err(|error| AtomicInstallError::Runtime(NGError::from(error)))?;
+                        stores.push(Arc::new(store));
+                    }
+                    Ok(stores)
+                },
+            )
+        };
+
+        let batch = match activation_result {
+            Ok(batch) => batch,
+            Err(error) => {
+                for (item, empty_state) in prepared.iter_mut().zip(empty_states) {
+                    item.empty_state = empty_state;
+                }
+                return Err(Box::new(ChannelInstallRejection {
+                    error: error.into_ng_error(),
+                    prepared,
+                }));
+            }
+        };
+
         let affected = prepared
             .iter()
             .map(PreparedChannelActivation::channel_id)
@@ -1219,22 +1342,38 @@ impl NGSouthwardManager {
                         removed: actions.iter().cloned().collect(),
                     });
                 }
-                self.runtime.device_snapshots.remove(&device_id);
                 removed_devices.push(old.config);
             }
         }
         for channel_id in &affected {
             self.runtime.index.channel_devices.remove(channel_id);
-            self.runtime.index.channels.remove(channel_id);
+            if let Some((_, old_channel)) = self.runtime.index.channels.remove(channel_id) {
+                old_channel.ingress.retire_state_store();
+            }
         }
+
+        let topo_refs: Vec<&ChannelTopologySnapshot> = batch
+            .outcomes
+            .iter()
+            .map(|(topology, _)| topology.as_ref())
+            .collect();
+        self.runtime.dirty_queue.activate_batch(
+            &topo_refs,
+            &batch.retired_devices,
+            batch.device_slot_capacity,
+        );
+
         let mut additions = Vec::new();
         let mut added_devices = Vec::new();
         let mut installed = Vec::with_capacity(prepared.len());
-        for mut prepared in prepared {
+        for ((mut prepared, channel_name), (_, store)) in
+            prepared.into_iter().zip(channel_names).zip(batch.outcomes)
+        {
             let channel_id = prepared.channel_id();
-            let channel_name = prepared.instance.config.name().to_string();
             let driver = prepared.instance.driver.clone();
             let notify = Arc::clone(&prepared.instance.ingress);
+            prepared.instance.ingress.bind_state_store(store);
+
             for device in prepared.devices {
                 let id = device.device.id();
                 self.runtime.index.devices.insert(
@@ -1319,7 +1458,7 @@ impl NGSouthwardManager {
         for delta in additions {
             let _ = self.runtime.index.runtime_delta_tx.send(delta);
         }
-        installed
+        Ok(installed)
     }
 
     /// Await real protocol initialization. Failure permanently fences and stops

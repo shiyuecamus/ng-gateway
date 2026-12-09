@@ -5,7 +5,11 @@ use crate::{
     connection::{Connection, ConnectionConfig},
     types::{McAddress, McChannelConfig},
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{plan::CollectionPlan, CollectionIdentity},
@@ -128,7 +132,22 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
     )?;
-    let outcome = handle.collect_data(&items, context).await?;
+    let plan_budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
+            .expect("test budget admission")
+    };
+    let caps = handle
+        .session_capabilities()
+        .unwrap_or_else(SessionCapabilities::static_default);
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::initial(),
+        session_generation: SessionGeneration::initial(),
+        capabilities: caps,
+        concurrency_profile: 1,
+    };
+    let compiled = handle.compile_collection_plan(&items, context.plan(), key, &plan_budget)?;
+    let outcome = handle.execute_compiled_plan(&compiled, context).await?;
     let count = observed_frames.load(Ordering::Relaxed);
     handle.detach_pool();
     for session in sessions {

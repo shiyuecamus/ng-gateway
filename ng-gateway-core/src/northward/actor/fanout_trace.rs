@@ -1,9 +1,9 @@
 //! Capture original delivery attempts for the isolated fan-out and slow-sink comparison.
 
-use ng_gateway_models::{sample::SampleUpdateKind, value::NGValue};
+use ng_gateway_models::sample::SampleUpdateKind;
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryReceipt, DeliveryRequest},
-    northward::NorthwardData,
+    delivery_view::{BorrowedValue, DeliveryView},
 };
 use std::{
     env,
@@ -130,22 +130,23 @@ pub(super) struct Selected {
 impl Selected {
     pub(super) fn from_request(request: &DeliveryRequest) -> Option<Self> {
         capture()?;
-        let NorthwardData::Telemetry(batch) = request.data.as_ref() else {
+        let DeliveryView::Telemetry(batch) = request.data.view() else {
             return None;
         };
         if batch.device_name != "slow-sink-meter" {
             return None;
         }
-        let [sample] = batch.values.as_slice() else {
+        if batch.values.len() != 1 {
             return None;
-        };
-        let Some(NGValue::UInt16(value)) = sample.value.as_ref() else {
+        }
+        let sample = batch.values.get(0)?;
+        let Some(BorrowedValue::UInt16(value)) = sample.value else {
             return None;
         };
         Some(Self {
             delivery: request.delivery_id,
             device: batch.device_id,
-            sample: *value,
+            sample: value,
             batch_wall_ms: batch.timestamp.timestamp_millis(),
             kind: match sample.update_kind {
                 SampleUpdateKind::Observation => "observation",
