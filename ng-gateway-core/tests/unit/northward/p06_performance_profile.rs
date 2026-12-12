@@ -359,7 +359,7 @@ fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn E
         let pt_idx = iter % points_per_device;
         let dev_id = 1_000_000 + i32::try_from(dev_idx + 1)?;
         let local_slot = u32::try_from(dev_idx * points_per_device + pt_idx)?;
-        let point_id = 10_000_000 + i32::try_from(local_slot + 1)?;
+
         commit_slot_range(
             &store,
             &owner,
@@ -398,12 +398,10 @@ fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn E
         if sink_count > 1 && !shared_ptr_verified {
             let mut all_shared = true;
             for idx in 1..sink_count {
-                if !ledgers[0].1.shares_point_entry_with(
-                    &ledgers[idx].1,
-                    dev_id,
-                    SnapshotScope::Telemetry,
-                    point_id,
-                ) {
+                if !ledgers[0]
+                    .1
+                    .shares_point_entry_with(&ledgers[idx].1, canonical.entries[0].point_key)
+                {
                     all_shared = false;
                     break;
                 }

@@ -9,11 +9,11 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from build_receipt import NATIVE_CARGO_EVENTS, PROTOCOL_TESTS, build_events
+from build_receipt import NATIVE_CARGO_EVENTS, RELEASE_ARTIFACTS, PROTOCOL_TESTS, build_events
 from check import DIRECTORY, ROOT, digest, require
 from execution import execute, save
 from system.identity_template_proof import CASE as IDENTITY_TEMPLATE_CASE
-from rust_cases import artifact_paths, current_packages, verify_case
+from rust_cases import artifact_paths, cargo_binary_bindings, cargo_test_environment, current_packages, verify_case
 
 sys.path.insert(0, str(PROTOCOL_TESTS))
 from native_protocol_fixtures import held_puback, mosquitto, signed_material
@@ -78,7 +78,7 @@ def selected_images(products, root, recorded):
             image = Path(name)
             if image.suffix not in {".so", ".dylib", ".dll"}:
                 continue
-            require(image.resolve(strict=True) == image and root / "release" in image.parents
+            require(image.resolve(strict=True) == image and image.parent == root / "release"
                     and recorded.get(str(image)) == digest(image),
                     f"Native image differs from the current Release build: {package}")
             require(images.setdefault(package, image) == image, f"Repeated native image: {package}")
@@ -147,15 +147,17 @@ def retire_identity_fixture(runtime):
 
 def capture(build_path, output):
     """Keep witnessed cases and report the exact cases that still need a runtime."""
+    build_ref = ref(build_path)
     build = read(build_path)
     events = build_path.with_name("cargo-artifacts.stdout")
-    require(digest(events) == build["cargo_events_sha256"], "The current native Cargo events changed")
+    native_events = build_path.with_name(NATIVE_CARGO_EVENTS)
+    evidence = {build_path: build_ref["sha256"], events: build["cargo_events_sha256"],
+                native_events: build["native_cargo_events_sha256"]}
+    require(all(digest(path) == expected for path, expected in evidence.items()),
+            "The Release receipt or its Cargo event streams changed")
     products = build_events(events)
-    additional = build.get("native_cargo_events_sha256")
-    supplemental = build_path.with_name(NATIVE_CARGO_EVENTS)
-    if additional:
-        require(digest(supplemental) == additional, "The production native Cargo events changed")
-        products.extend(build_events(supplemental))
+    programs = cargo_binary_bindings(products, build_path.with_name(RELEASE_ARTIFACTS))
+    native_products = build_events(native_events)
     registry = read(DIRECTORY / "architecture/native-boundary-reviews.json")
     require(registry["schema_version"] == 2, "Unexpected native review catalogue")
     declarations = {}
@@ -188,7 +190,7 @@ def capture(build_path, output):
         require(actual == expected,
                 f"{key[0]}/{key[1]}/{key[2]} uses Cargo root {actual}; "
                 f"the declaration names {expected}")
-    images = selected_images(products, target, build["native_images_sha256"])
+    images = selected_images(native_products, build_path.with_name(RELEASE_ARTIFACTS), build["native_images_sha256"])
     hashes = {file: digest(file) for file in executables.values()}
     material_producers = {Path(row["executable"]) for row in products if row["reason"] == "compiler-artifact"
                           and row["profile"]["test"] and row.get("executable")
@@ -214,9 +216,9 @@ def capture(build_path, output):
         terminal = None
         try:
             runtime, used_images = case_runtime(name, images, build)
-            environment = None
+            environment = cargo_test_environment(programs.get(selected[package, unit][0]["manifest_path"], {}))
             if used_images:
-                environment = {key: value for key, value in os.environ.items()
+                environment = {key: value for key, value in environment.items()
                                if not key.startswith("NG_PHASE01_") and key != MODBUS_ALLOCATOR_ENV}
                 environment.update(runtime)
                 args.extend(("--ignored", "--show-output"))
@@ -226,7 +228,7 @@ def capture(build_path, output):
             if name == IDENTITY_TEMPLATE_CASE:
                 fixture_runtime = folder / "fixture-runtime"
                 fixture_runtime.mkdir()
-                environment = {**os.environ, "TMPDIR": str(fixture_runtime),
+                environment = {**environment, "TMPDIR": str(fixture_runtime),
                                "TEMP": str(fixture_runtime), "TMP": str(fixture_runtime)}
             with protocol_fixture(name, folder, environment, material_owner) as inputs:
                 terminal = execute(args, folder, target, 120, separate_stderr=True, environment=inputs)
@@ -260,7 +262,7 @@ def capture(build_path, output):
             results.append({"declaration": declaration, "witness": {
                 "case": name, "terminal": ref(path), "executable": {"path": executable.relative_to(ROOT).as_posix(),
                                                                   "sha256": hashes[executable]},
-                "build": ref(build_path),
+                "build": build_ref,
             }})
         else:
             detail = ("Libtest exited zero without passing the exact case" if terminal["state"] == "PASSED"
@@ -272,8 +274,7 @@ def capture(build_path, output):
             if error := terminal.get("protocol_fixture_error"):
                 detail = f"{terminal['state']}, exit {terminal['exit_code']}. {error}"
             pending[group].append({**coordinate, "detail": detail})
-    require(all(digest(file) == value for file, value in hashes.items()) and digest(events) == build["cargo_events_sha256"]
-            and (not additional or digest(supplemental) == additional),
+    require(all(digest(path) == expected for path, expected in (hashes | evidence).items()),
             "The current native test inputs changed during execution")
     catalogue = output / "native-tests.json"
     save(catalogue, {"schema_version": 1, "cargo_events": ref(events), "cases": results})

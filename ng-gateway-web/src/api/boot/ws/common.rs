@@ -11,20 +11,26 @@ use crate::{
 };
 use actix_web::{http::header, web, Error as ActixError, HttpRequest, HttpResponse};
 use actix_ws::{
-    AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, ProtocolError, Session,
+    AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, Message, ProtocolError,
+    Session,
 };
 use chrono::Utc;
+use futures_util::Sink;
 use header::HeaderValue;
 use ng_gateway_domain::{
     authentication::{AuthenticationAuthority, EffectivePermissionProjection, Permission},
     error::auth::AuthError,
+    ports::observation::ObservationBinding,
 };
-use ng_gateway_runtime::cancellation::Cancellation;
+use ng_gateway_models::generation::PolicyGeneration;
+use ng_gateway_runtime::{admission::ByteLease, cancellation::Cancellation};
 use oneshot::Receiver as OneshotReceiver;
 use serde::{Deserialize, Serialize};
 use std::{
-    future::Future,
+    future::{poll_fn, Future},
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
+    num::NonZeroU64,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -76,6 +82,31 @@ enum ControlMessage {
     Ping { ts: i64 },
 }
 
+/// Wait without holding authority. The short read-side fence spans the transport's
+/// synchronous enqueue and serializes it with publication of policy and lease revocation.
+async fn admit_when_ready<S: Sink<Message> + Unpin>(
+    session: &mut S,
+    mut policy: Receiver<i64>,
+    expected: PolicyGeneration,
+    commit: impl FnOnce(&mut S) -> Result<bool, WebError>,
+) -> Result<bool, WebError> {
+    if PolicyGeneration::try_from(*policy.borrow_and_update()).ok() != Some(expected) {
+        return Ok(false);
+    }
+    tokio::select! {
+        biased;
+        changed = policy.changed() => { changed.map_err(|_| WebError::ServiceUnavailable)?; return Ok(false); },
+        ready = poll_fn(|cx| Pin::new(&mut *session).poll_ready(cx)) => {
+            ready.map_err(|_| WebError::ServiceUnavailable)?;
+        }
+    }
+    let published = policy.borrow();
+    if PolicyGeneration::try_from(*published).ok() != Some(expected) {
+        return Ok(false);
+    }
+    commit(session)
+}
+
 impl Connection {
     pub(super) fn record_subscription(&mut self, label: &str) {
         self.observed_monitor = Monitor::subscribed(label, || {
@@ -83,8 +114,8 @@ impl Connection {
         });
     }
 
-    pub(super) fn current_policy_generation(&self) -> i64 {
-        *self.policy.borrow()
+    pub(super) fn current_policy_generation(&self) -> Result<PolicyGeneration, WebError> {
+        PolicyGeneration::try_from(*self.policy.borrow()).map_err(|_| WebError::Unauthorized)
     }
 
     /// Lock-free effective permission projection against the published immutable policy snapshot
@@ -171,7 +202,13 @@ impl Connection {
             Arc::clone(&self.state.streams.traffic),
         )
     }
-    pub async fn send_batch(&mut self, batch: Batch) -> Result<(), WebError> {
+    pub async fn send_batch(
+        &mut self,
+        batch: Batch,
+        expected: PolicyGeneration,
+        sources: &[ObservationBinding],
+        apps: &[(i32, NonZeroU64)],
+    ) -> Result<bool, WebError> {
         if self.inflight.is_some() {
             return Err(WebError::Conflict(
                 "A stream batch is still unconfirmed".into(),
@@ -183,14 +220,70 @@ impl Connection {
         if let Some((monitor, count)) = measured {
             monitor.encoded(sequence, count, text.len(), text.capacity());
         }
-        self.send_text(text).await?;
+        let deadline = self.output_deadline();
+        let state = &self.state;
+        let admission = &self.admission;
+        let process = &self.process;
+        let expires = self.expires;
+        let mut frame = Some(Message::Text(text.into()));
+        let authorized = admit_when_ready(
+            &mut self.session,
+            self.policy.clone(),
+            expected,
+            |session| {
+                let mut sent = false;
+                let mut apps_current = false;
+                let mut refused = None;
+                let current = state.runtime_observation.admit_current(sources, &mut || {
+                    apps_current = state.metrics.admit_apps(apps, &mut || {
+                        let now = Instant::now();
+                        if admission.session.cancellation.is_cancelled() || now >= expires {
+                            refused = Some(WebError::Unauthorized);
+                        } else if process.is_cancelled() || state.streams.cancel.is_cancelled() {
+                            refused = Some(WebError::ServiceUnavailable);
+                        } else if now >= deadline {
+                            refused = Some(WebError::RequestTimeout);
+                        } else if let Some(frame) = frame.take() {
+                            sent = Pin::new(&mut *session).start_send(frame).is_ok();
+                        }
+                    });
+                });
+                if let Some(error) = refused {
+                    return Err(error);
+                }
+                if !current || !apps_current {
+                    return Ok(false);
+                }
+                if !sent {
+                    return Err(WebError::ServiceUnavailable);
+                }
+                Ok(true)
+            },
+        );
+        let transferred = tokio::select! {
+            biased;
+            _ = process.cancelled() => return Err(WebError::ServiceUnavailable),
+            _ = state.streams.cancel.cancelled() => return Err(WebError::ServiceUnavailable),
+            _ = admission.session.cancellation.cancelled() => return Err(WebError::Unauthorized),
+            result = time::timeout_at(deadline.into(), authorized) => result.map_err(|_| WebError::RequestTimeout)??,
+        };
+        if !transferred {
+            return Ok(false);
+        }
+        time::timeout_at(
+            deadline.into(),
+            poll_fn(|cx| Pin::new(&mut self.session).poll_flush(cx)),
+        )
+        .await
+        .map_err(|_| WebError::RequestTimeout)?
+        .map_err(|_| WebError::ServiceUnavailable)?;
         self.sequence = sequence;
         self.inflight = Some(AcknowledgementWait {
             sequence,
             deadline: self.output_deadline(),
             _slot: self.state.streams.traffic.await_acknowledgement(),
         });
-        Ok(())
+        Ok(true)
     }
     pub async fn send(&mut self, message: &impl Serialize) -> Result<(), WebError> {
         let mut buffer = LimitedBuffer::new(self.state.streams.limits.max_ws_frame_bytes);
@@ -443,16 +536,29 @@ pub(super) async fn conclude(mut connection: Connection, result: Result<(), WebE
 }
 
 /// Serialization stops before allocating beyond the connection's configured byte quota.
-struct LimitedBuffer {
+pub(super) struct LimitedBuffer {
     bytes: Vec<u8>,
+    credit: Option<ByteLease>,
     limit: usize,
 }
 impl LimitedBuffer {
     fn new(limit: usize) -> Self {
         Self {
+            credit: None,
             bytes: Vec::new(),
             limit,
         }
+    }
+    pub(super) fn admitted(limit: usize, lease: ByteLease) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+            credit: Some(lease),
+        }
+    }
+    pub(super) fn into_admitted_text(self) -> StdResult<(String, ByteLease)> {
+        let text = String::from_utf8(self.bytes).map_err(|_| StdErrorKind::InvalidData)?;
+        Ok((text, self.credit.ok_or(StdErrorKind::InvalidInput)?))
     }
 }
 impl Write for LimitedBuffer {
@@ -471,9 +577,25 @@ impl Write for LimitedBuffer {
                 .saturating_mul(2)
                 .max(required)
                 .min(self.limit);
-            self.bytes
+            let old_capacity = self.bytes.capacity();
+            if let Some(credit) = &mut self.credit {
+                if !credit.grow(capacity) {
+                    return Err(StdErrorKind::OutOfMemory.into());
+                }
+            }
+            if self
+                .bytes
                 .try_reserve_exact(capacity - self.bytes.len())
-                .map_err(IoError::other)?;
+                .is_err()
+            {
+                if let Some(credit) = &mut self.credit {
+                    credit.shrink_to(credit.bytes() - capacity);
+                }
+                return Err(StdErrorKind::OutOfMemory.into());
+            }
+            if let Some(credit) = &mut self.credit {
+                credit.shrink_to(credit.bytes() - old_capacity);
+            }
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -526,6 +648,12 @@ impl Batch {
     }
     /// Append one monitor `snapshot` or `delta` item by combining this connection's private
     /// `request_id` with a pre-serialized shared JSON body object (`{"activation_generation":...}`).
+    pub(super) fn remaining_bytes(&self) -> usize {
+        self.buffer
+            .limit
+            .saturating_sub(self.buffer.bytes.len() + 2)
+    }
+
     pub fn push_shared_monitor_item(
         &mut self,
         kind: &str,
@@ -578,8 +706,43 @@ fn frame_error() -> WebError {
 mod tests {
 
     use super::*;
+    use futures_util::sink::unfold;
     use serde_json::Error as JsonError;
-    use std::io::ErrorKind as StdErrorKind;
+    use std::{cell::Cell, io::ErrorKind as StdErrorKind};
+    use tokio::task::yield_now;
+
+    #[tokio::test]
+    async fn pending_transport_drops_revoked_frame_before_enqueue() -> Result<(), WebError> {
+        let (publish, receiver) = watch::channel(1);
+        let (release, waiting) = oneshot::channel::<()>();
+        // The first item occupies the sink until the downstream receiver is released.
+        let sink = unfold(Some(waiting), |wait, _: Message| async move {
+            if let Some(wait) = wait {
+                let _ = wait.await;
+            }
+            Ok::<_, ()>(None)
+        });
+        tokio::pin!(sink);
+        Pin::new(&mut sink)
+            .start_send(Message::Nop)
+            .map_err(|_| WebError::ServiceUnavailable)?;
+        let submitted = Cell::new(false);
+        let attempt = admit_when_ready(&mut sink, receiver, PolicyGeneration::initial(), |_| {
+            submitted.set(true);
+            Ok(true)
+        });
+        tokio::pin!(attempt);
+        tokio::select! {
+            biased;
+            _ = &mut attempt => return Err(WebError::InternalError("unexpected transport readiness".into())),
+            _ = yield_now() => {}
+        }
+        publish.send_replace(2);
+        let _ = release.send(());
+        assert!(!attempt.await?);
+        assert!(!submitted.get());
+        Ok(())
+    }
 
     #[test]
     fn encoded_frame_limit_reports_its_exact_writer_error() -> Result<(), JsonError> {

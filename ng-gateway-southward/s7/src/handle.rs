@@ -12,7 +12,7 @@ use super::{
     types::{S7Action, S7Channel, S7Device, S7Parameter, S7Point},
     value_codec::S7Codec,
 };
-use crate::control;
+use crate::{control, error::Error};
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use chrono::Utc;
@@ -40,7 +40,7 @@ use ng_gateway_sdk::{
         RuntimePoint,
     },
 };
-use ng_proto_s7::{planner::ReadPlan, scalar::ScalarType, variable::Variable};
+use ng_proto_s7::{address::Address, planner::ReadPlan, scalar::ScalarType};
 use std::{mem, sync::Arc};
 use tokio::time::{timeout, Duration};
 use tracing::instrument;
@@ -148,9 +148,26 @@ impl SouthwardHandle for S7Handle {
             ));
         }
 
+        let point_count = items
+            .iter()
+            .try_fold(0usize, |sum, (_, points)| sum.checked_add(points.len()))
+            .ok_or(DriverError::DataAdmission)?;
+        let devices_bytes = items
+            .len()
+            .checked_mul(mem::size_of::<(i32, Arc<str>)>())
+            .ok_or(DriverError::DataAdmission)?;
+        let vectors = point_count
+            .checked_mul(mem::size_of::<Arc<S7Point>>() + mem::size_of::<&Address>())
+            .and_then(|bytes| bytes.checked_add(devices_bytes))
+            .ok_or(DriverError::DataAdmission)?;
+        let mut lease = budget
+            .reserve(
+                vectors
+                    .saturating_add(mem::size_of::<CompiledS7Plan>() + 2 * mem::size_of::<usize>()),
+            )
+            .ok_or(DriverError::DataAdmission)?;
         let mut devices = Vec::with_capacity(items.len());
-        let mut s7_points = Vec::new();
-        let mut retained = mem::size_of::<CompiledS7Plan>();
+        let mut s7_points = Vec::with_capacity(point_count);
 
         for (dev_any, points_any) in items {
             let dev = dev_any
@@ -163,10 +180,12 @@ impl SouthwardHandle for S7Handle {
                     "S7 collection device belongs to another channel".into(),
                 ));
             }
+            let name_bytes = (dev.device_name.len() + 2 * mem::size_of::<usize>())
+                .next_multiple_of(mem::align_of::<usize>());
+            if !lease.grow(name_bytes) {
+                return Err(DriverError::DataAdmission);
+            }
             let dev_name: Arc<str> = Arc::from(dev.device_name.as_str());
-            retained = retained
-                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
-                .saturating_add(dev_name.len());
             devices.push((dev.id, dev_name));
 
             for p_any in points_any.iter() {
@@ -183,7 +202,6 @@ impl SouthwardHandle for S7Handle {
                 if !p.readable() {
                     continue;
                 }
-                retained = retained.saturating_add(mem::size_of::<Arc<S7Point>>());
                 s7_points.push(p);
             }
         }
@@ -193,27 +211,26 @@ impl SouthwardHandle for S7Handle {
         } else {
             let session = self.load_session()?;
             let addresses = s7_points.iter().map(|p| &p.address).collect::<Vec<_>>();
-            let (plan, frames) = session
-                .compile_read_plan(&addresses)
-                .map_err(|e| DriverError::ExecutionError(e.to_string()))?;
-            for batch in &plan.batches {
-                retained = retained
-                    .saturating_add(mem::size_of::<Vec<Variable>>())
-                    .saturating_add(batch.len().saturating_mul(mem::size_of::<Variable>()));
-            }
-            for frame in &frames {
-                retained = retained
-                    .saturating_add(mem::size_of::<Bytes>())
-                    .saturating_add(frame.len());
-            }
+            let (plan, frames) =
+                session
+                    .compile_read_plan(&addresses, &mut lease)
+                    .map_err(|error| match error {
+                        Error::PlanAdmission => DriverError::DataAdmission,
+                        other => DriverError::ExecutionError(other.to_string()),
+                    })?;
             (Some(plan), frames)
         };
-
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        let kept_points = s7_points.len();
+        let points = s7_points.into_boxed_slice();
+        lease.shrink_to(
+            lease.bytes()
+                - point_count * mem::size_of::<&Address>()
+                - (point_count - kept_points) * mem::size_of::<Arc<S7Point>>(),
+        );
         Ok(Arc::new(CompiledS7Plan {
             cache_key: plan_key,
             devices: devices.into_boxed_slice(),
-            points: s7_points.into_boxed_slice(),
+            points,
             read_plan,
             frames: frames.into_boxed_slice(),
             lease,

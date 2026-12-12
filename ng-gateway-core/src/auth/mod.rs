@@ -561,7 +561,10 @@ impl AuthenticationService {
                 .await;
             if !matches!(&current, Ok(Some(session)) if session.credential_generation == lease.principal.credential_generation && session.bootstrap_required == lease.principal.bootstrap_required)
             {
-                lease.cancellation.cancel();
+                self.inner.policy_events.send_if_modified(|_| {
+                    lease.cancellation.cancel();
+                    false
+                });
             }
             if let Err(error) = current {
                 self.fail_closed();
@@ -574,8 +577,10 @@ impl AuthenticationService {
 
     fn fail_closed(&self) {
         self.inner.control_ready.store(false, Ordering::Release);
-        self.inner.policy.store(None);
-        self.inner.policy_events.send_replace(-1);
+        self.inner.policy_events.send_modify(|revision| {
+            self.inner.policy.store(None);
+            *revision = -1;
+        });
         if let Ok(sessions) = self.inner.sessions.lock() {
             for lease in sessions.values().filter_map(Weak::upgrade) {
                 lease.cancellation.cancel();
@@ -631,10 +636,14 @@ impl AuthenticationService {
         self.inner
             .control_ready
             .store(next.has_ready_administrator(), Ordering::Release);
-        self.inner.policy.store(Some(Arc::clone(&next)));
-        if *self.inner.policy_events.borrow() != next.revision {
-            self.inner.policy_events.send_replace(next.revision);
-        }
+        self.inner.policy_events.send_if_modified(|published| {
+            let changed = *published != next.revision;
+            if changed {
+                self.inner.policy.store(Some(Arc::clone(&next)));
+                *published = next.revision;
+            }
+            changed
+        });
         self.inner.policy_quota.observe(&next);
         Ok(next)
     }
@@ -818,7 +827,10 @@ impl AuthenticationAuthority for AuthenticationService {
                 .remove(&id)
                 .and_then(|lease| lease.upgrade())
             {
-                lease.cancellation.cancel();
+                service.inner.policy_events.send_if_modified(|_| {
+                    lease.cancellation.cancel();
+                    false
+                });
             }
             drop(session_guard);
             result

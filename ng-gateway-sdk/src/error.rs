@@ -123,6 +123,9 @@ impl DriverError {
 /// Northward communication specific errors
 #[derive(Error, Debug)]
 pub enum NorthwardError {
+    /// The complete encoded delivery exceeded its limit before any external effect or queue submission.
+    #[error("unsubmitted delivery exceeds its encoded byte limit")]
+    UnsentPayloadTooLarge,
     /// Preserve typed original-domain admission refusal without allocating an error string.
     #[error("Memory admission refused: {kind}")]
     MemoryAdmission { kind: StdErrorKind },

@@ -37,6 +37,8 @@ pub(crate) struct BranchNode<
 > {
     /// Bitmask of populated child slots in `0..F`.
     pub(crate) child_mask: u64,
+    populated: [u32; 4],
+    max_version: u64,
     /// Fixed array of optional child subtrees (`None` = empty subtree).
     pub(crate) children: [Option<StateNode<F, P>>; F],
 }
@@ -45,11 +47,21 @@ impl<const F: usize, const P: usize> BranchNode<F, P> {
     fn empty() -> Self {
         Self {
             child_mask: 0,
+            populated: [0; 4],
+            max_version: 0,
             children: array::from_fn(|_| None),
         }
     }
 
     fn set_child(&mut self, index: usize, child: StateNode<F, P>) {
+        let (latest, counts) = child.summary();
+        let previous = self.children[index]
+            .as_ref()
+            .map_or([0; 4], |node| node.summary().1);
+        for i in 0..4 {
+            self.populated[i] = self.populated[i] - previous[i] + counts[i];
+        }
+        self.max_version = self.max_version.max(latest);
         self.children[index] = Some(child);
         self.child_mask |= 1u64 << index;
     }
@@ -68,13 +80,10 @@ pub(crate) enum StateNode<
 }
 
 impl<const F: usize, const P: usize> StateNode<F, P> {
-    /// Fast pointer identity check enabling O(1) skip of unchanged subtrees during diffs.
-    #[cfg(test)]
-    pub(crate) fn ptr_eq(left: &Self, right: &Self) -> bool {
-        match (left, right) {
-            (Self::Leaf(a), Self::Leaf(b)) => Shared::ptr_eq(a, b),
-            (Self::Branch(a), Self::Branch(b)) => Shared::ptr_eq(a, b),
-            _ => false,
+    fn summary(&self) -> (u64, [u32; 4]) {
+        match self {
+            Self::Leaf(page) => (page.max_version, page.populated),
+            Self::Branch(branch) => (branch.max_version, branch.populated),
         }
     }
 }
@@ -178,66 +187,55 @@ impl<const F: usize, const P: usize> StateTree<F, P> {
         range: Range<u32>,
         mut visit: impl FnMut(u32, &SlotState),
     ) {
-        let start = range.start.min(self.capacity);
-        let end = range.end.min(self.capacity);
-        if start >= end {
-            return;
-        }
-        let Some(root) = self.root.as_ref() else {
-            return;
-        };
-        visit_subtree::<F, P>(
-            root,
-            self.height,
-            0,
-            start as usize,
-            end as usize,
-            &mut visit,
-        );
+        self.visit_since(range, None, &mut visit);
     }
 
-    /// Visit every slot in `range` whose state differs between `base` and `self`.
-    ///
-    /// Identical `BranchNode` and `StatePage` pointers are skipped in O(1),
-    /// yielding O(changed_pages) delta computation for WS and northward observers.
-    #[cfg(test)]
-    pub(crate) fn diff_range(
+    /// Visit populated points newer than a cursor, pruning unmodified branches and pages.
+    pub(crate) fn visit_since(
         &self,
-        base: &Self,
         range: Range<u32>,
+        since: Option<u64>,
         mut visit: impl FnMut(u32, &SlotState),
-    ) {
-        let start = range.start.min(self.capacity);
-        let end = range.end.min(self.capacity);
-        if start >= end {
-            return;
-        }
-        let Some(cur_root) = self.root.as_ref() else {
-            return;
-        };
-        match base.root.as_ref() {
-            Some(base_root) if base.height == self.height => {
-                diff_subtrees::<F, P>(
-                    cur_root,
-                    Some(base_root),
-                    self.height,
-                    0,
-                    start as usize,
-                    end as usize,
-                    &mut visit,
-                );
+    ) -> usize {
+        self.walk(range, since, false, |item| {
+            if let RangeItem::Point(slot, state) = item {
+                visit(slot, state);
             }
-            _ => {
-                visit_subtree::<F, P>(
-                    cur_root,
-                    self.height,
-                    0,
-                    start as usize,
-                    end as usize,
-                    &mut visit,
-                );
+        })
+    }
+
+    /// Count points in each scope using subtree totals for fully covered regions.
+    pub(crate) fn counts(&self, range: Range<u32>, since: Option<u64>) -> [usize; 4] {
+        let mut totals = [0; 4];
+        self.walk(range, since, since.is_none(), |item| match item {
+            RangeItem::Totals(counts) => {
+                for (total, count) in totals.iter_mut().zip(counts) {
+                    *total += count as usize;
+                }
             }
+            RangeItem::Point(_, state) => totals[state.flags.scope().index()] += 1,
+        });
+        totals
+    }
+
+    fn walk(
+        &self,
+        range: Range<u32>,
+        since: Option<u64>,
+        aggregate: bool,
+        mut visit: impl FnMut(RangeItem<'_>),
+    ) -> usize {
+        if let Some(root) = &self.root {
+            let mut query = RangeQuery {
+                inspected: 0,
+                slots: range.start as usize..range.end as usize,
+                since,
+                aggregate,
+            };
+            query.visit(root, self.height, 0, &mut visit);
+            return query.inspected;
         }
+        0
     }
 
     /// Apply a batch of mutations atomically using structural sharing.
@@ -379,120 +377,61 @@ fn update_subtree<const F: usize, const P: usize>(
     pool.init_branch(branch).map(StateNode::Branch)
 }
 
-fn visit_subtree<const F: usize, const P: usize>(
-    node: &StateNode<F, P>,
-    level: u8,
-    base_page: usize,
-    start_slot: usize,
-    end_slot: usize,
-    visit: &mut impl FnMut(u32, &SlotState),
-) {
-    match node {
-        StateNode::Leaf(page) => {
-            let page_start = base_page * P;
-            let page_end = page_start + P;
-            if end_slot <= page_start || start_slot >= page_end {
-                return;
-            }
-            let local_start = start_slot.saturating_sub(page_start);
-            let local_end = (end_slot - page_start).min(P);
-            page.for_each_present_in_window(local_start, local_end, |offset, slot| {
-                visit((page_start + offset) as u32, slot);
-            });
-        }
-        StateNode::Branch(branch) => {
-            let child_pages = branch_stride::<F>(level - 1);
-            let child_slots = child_pages * P;
-            let mut mask = branch.child_mask;
-            while mask != 0 {
-                let child_idx = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let child_base_page = base_page + child_idx * child_pages;
-                let child_start = child_base_page * P;
-                let child_end = child_start + child_slots;
-                if end_slot <= child_start || start_slot >= child_end {
-                    continue;
-                }
-                if let Some(child) = branch.children[child_idx].as_ref() {
-                    visit_subtree::<F, P>(
-                        child,
-                        level - 1,
-                        child_base_page,
-                        start_slot,
-                        end_slot,
-                        visit,
-                    );
-                }
-            }
-        }
-    }
+enum RangeItem<'a> {
+    Totals([u32; 4]),
+    Point(u32, &'a SlotState),
 }
 
-#[cfg(test)]
-fn diff_subtrees<const F: usize, const P: usize>(
-    current: &StateNode<F, P>,
-    base: Option<&StateNode<F, P>>,
-    level: u8,
-    base_page: usize,
-    start_slot: usize,
-    end_slot: usize,
-    visit: &mut impl FnMut(u32, &SlotState),
-) {
-    if let Some(base_node) = base {
-        if StateNode::ptr_eq(current, base_node) {
+struct RangeQuery {
+    inspected: usize,
+    slots: Range<usize>,
+    since: Option<u64>,
+    aggregate: bool,
+}
+
+impl RangeQuery {
+    fn visit<const F: usize, const P: usize>(
+        &mut self,
+        node: &StateNode<F, P>,
+        level: u8,
+        base: usize,
+        emit: &mut impl FnMut(RangeItem<'_>),
+    ) {
+        let end = base.saturating_add(branch_stride::<F>(level).saturating_mul(P));
+        if end <= self.slots.start || base >= self.slots.end {
             return;
         }
-    }
-    match (current, base) {
-        (StateNode::Leaf(cur_page), Some(StateNode::Leaf(base_page_ref))) => {
-            let page_start = base_page * P;
-            let page_end = page_start + P;
-            if end_slot <= page_start || start_slot >= page_end {
-                return;
-            }
-            let local_start = start_slot.saturating_sub(page_start);
-            let local_end = (end_slot - page_start).min(P);
-            cur_page.for_each_present_in_window(local_start, local_end, |offset, cur_slot| {
-                let changed = match base_page_ref.get(offset) {
-                    Some(prev_slot) => cur_slot.revisions != prev_slot.revisions,
-                    None => true,
-                };
-                if changed {
-                    visit((page_start + offset) as u32, cur_slot);
-                }
-            });
+        let (latest, counts) = node.summary();
+        if self.since.is_some_and(|cursor| latest <= cursor) {
+            return;
         }
-        (StateNode::Leaf(_), _) => {
-            visit_subtree::<F, P>(current, 0, base_page, start_slot, end_slot, visit);
+        if self.aggregate && self.slots.start <= base && end <= self.slots.end {
+            emit(RangeItem::Totals(counts));
+            return;
         }
-        (StateNode::Branch(cur_branch), base_opt) => {
-            let base_branch = match base_opt {
-                Some(StateNode::Branch(branch)) => Some(branch),
-                _ => None,
-            };
-            let child_pages = branch_stride::<F>(level - 1);
-            let child_slots = child_pages * P;
-            let mut mask = cur_branch.child_mask;
-            while mask != 0 {
-                let child_idx = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let child_base_page = base_page + child_idx * child_pages;
-                let child_start = child_base_page * P;
-                let child_end = child_start + child_slots;
-                if end_slot <= child_start || start_slot >= child_end {
-                    continue;
-                }
-                if let Some(child) = cur_branch.children[child_idx].as_ref() {
-                    let base_child = base_branch.and_then(|b| b.children[child_idx].as_ref());
-                    diff_subtrees::<F, P>(
-                        child,
-                        base_child,
-                        level - 1,
-                        child_base_page,
-                        start_slot,
-                        end_slot,
-                        visit,
-                    );
+        match node {
+            StateNode::Leaf(page) => page.visit_window(
+                self.slots.start.saturating_sub(base),
+                self.slots.end - base,
+                |offset, state| {
+                    self.inspected += 1;
+                    if self
+                        .since
+                        .is_none_or(|cursor| state.last_channel_version > cursor)
+                    {
+                        emit(RangeItem::Point((base + offset) as u32, state));
+                    }
+                },
+            ),
+            StateNode::Branch(branch) => {
+                let stride = branch_stride::<F>(level - 1) * P;
+                let mut mask = branch.child_mask;
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if let Some(child) = &branch.children[i] {
+                        self.visit(child, level - 1, base + i * stride, emit);
+                    }
                 }
             }
         }
@@ -505,6 +444,7 @@ mod tests {
     use crate::southward::state::pages::{SlotState, SlotValue};
     use ng_gateway_models::snapshot::RevisionPair;
     use ng_gateway_runtime::admission::ByteBudget;
+    use std::io::Result as StdResult;
 
     fn budget(extra: usize) -> ByteBudget {
         let root = ByteBudget::control_bytes().expect("root");
@@ -514,11 +454,46 @@ mod tests {
     fn scalar_slot(value: u16, rev: u64) -> SlotState {
         let mut slot = SlotState::empty();
         slot.value = SlotValue::UInt16(value);
+        slot.last_channel_version = rev;
         slot.revisions = RevisionPair {
             semantic: rev,
             observation: rev,
         };
         slot
+    }
+
+    #[test]
+    fn sparse_delta_inspects_only_the_modified_leaf_in_a_populated_large_device() -> StdResult<()> {
+        let points = 100_000;
+        let budget = budget(96 * 1024 * 1024);
+        let base = StateTree::<32, 64>::empty(points).apply_batch(
+            &budget,
+            (0..points)
+                .map(|local_slot| SlotMutation {
+                    local_slot,
+                    state: scalar_slot(10, 1),
+                })
+                .collect(),
+            1,
+        )?;
+        let current = base.apply_batch(
+            &budget,
+            vec![SlotMutation {
+                local_slot: points - 12,
+                state: scalar_slot(11, 2),
+            }],
+            2,
+        )?;
+        let mut changed = Vec::new();
+        let inspected = current.visit_since(0..points, Some(1), |slot, _| changed.push(slot));
+        assert_eq!(changed, [points - 12]);
+        assert!(inspected <= 64);
+        assert_eq!(
+            current.counts(0..points, None).iter().sum::<usize>(),
+            points as usize
+        );
+        assert_eq!(current.counts(0..points, Some(1)).iter().sum::<usize>(), 1);
+        Ok(())
     }
 
     #[test]
@@ -559,7 +534,7 @@ mod tests {
 
         // Diff v2 against v1 must emit ONLY slot 5.
         let mut diffed = Vec::new();
-        v2.diff_range(&v1, 0..200, |slot, state| {
+        v2.visit_since(0..200, Some(1), |slot, state| {
             diffed.push((slot, state.revisions.semantic))
         });
         assert_eq!(diffed, vec![(5, 2)]);

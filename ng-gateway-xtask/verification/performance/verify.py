@@ -137,9 +137,9 @@ def measurement_timeout():
     monitor = (2 * BUILD_TIMEOUT_SECONDS +
                2 * len(registry["workloads"][MONITOR_SCOPE]["subscribers"]) * pairs * MONITOR_TIMEOUT_SECONDS)
     snapshot = 2 * BUILD_TIMEOUT_SECONDS + 2 * pairs * SNAPSHOT_TIMEOUT_SECONDS
-    zero = 2 * BUILD_TIMEOUT_SECONDS + 2 * len(SCALES) * pairs * ROUND_TIMEOUT_SECONDS
+    zero = 2 * BUILD_TIMEOUT_SECONDS + 2 * (len(SCALES) + 1) * pairs * ROUND_TIMEOUT_SECONDS
     native_abi = 2 * BUILD_TIMEOUT_SECONDS + 2 * pairs * ROUND_TIMEOUT_SECONDS
-    dirty = 2 * BUILD_TIMEOUT_SECONDS + 2 * len(dirty_shapes(registry)) * pairs * ROUND_TIMEOUT_SECONDS
+    dirty = 2 * BUILD_TIMEOUT_SECONDS + 2 * (len(dirty_shapes(registry)) + 1) * pairs * ROUND_TIMEOUT_SECONDS
     return zero + preparation + mapping + delivery + monitor + snapshot + native_abi + dirty
 
 

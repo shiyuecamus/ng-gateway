@@ -26,6 +26,9 @@ def layout_sources():
         for name, body in re.findall(r"(?ms)^pub struct (Ng\w+)\s*\{(.*?)^\}", ABI.read_text())
     }
     require(types and types == fields.keys(), "The exported C structures differ from the Rust ABI")
+    exported_status = set(re.findall(r"(?m)^#define (NG_STATUS_[A-Z0-9_]+)\s+", HEADER.read_text()))
+    rust_status = set(re.findall(r"(?m)^pub const (NG_STATUS_[A-Z0-9_]+): u32 =", ABI.read_text()))
+    require(exported_status and exported_status == rust_status, "The exported C status codes differ from the Rust ABI")
     c = [
         '#include "ng_gateway_plugin_v3.h"',
         "#include <stddef.h>",
@@ -35,7 +38,7 @@ def layout_sources():
         "int main(void) {",
     ]
     rust = [
-        "use ng_gateway_sdk::ffi::abi::{" + ", ".join(sorted(fields)) + "};",
+        "use ng_gateway_sdk::ffi::abi::{" + ", ".join(sorted(set(fields) | rust_status)) + "};",
         "use std::{ffi::c_void, hint::black_box, mem::{align_of, offset_of, size_of}};",
         'fn diagnostic(receiver: &NgControlBindingReceiver) -> Option<unsafe extern "C" fn(*mut c_void, NgByteSlice) -> u32> {',
         "    receiver.diagnostic",
@@ -52,9 +55,12 @@ def layout_sources():
             rust.append(f'print!(" {{}}", offset_of!({name}, {member}));')
         c.append('puts("");')
         rust.append("println!();")
+    for code in sorted(exported_status):
+        c.append(f'printf("{code} %u\\n", (unsigned){code});')
+        rust.append(f'println!("{code} {{}}", {code});')
     c.extend(("return 0;", "}"))
     rust.append("}")
-    return c, rust, {"structures": len(fields), "field_offsets": sum(map(len, fields.values()))}
+    return c, rust, {"structures": len(fields), "field_offsets": sum(map(len, fields.values())), "status_codes": len(exported_status)}
 
 
 def verify(events, directory):
@@ -88,6 +94,8 @@ def verify(events, directory):
         timeout=30,
     )
     native = subprocess.check_output([str(c_program)], text=True, timeout=15).splitlines()
+    codes = [int(line.split()[1]) for line in native if line.startswith("NG_STATUS_")]
+    require(len(codes) == len(set(codes)) == counts["status_codes"], "C status codes repeat a wire value")
     for library in sorted(libraries):
         deps = library.parent if library.parent.name == "deps" else library.parent / "deps"
         subprocess.run(
@@ -113,7 +121,7 @@ def verify(events, directory):
             timeout=45,
         )
         compiled = subprocess.check_output([str(rust_program)], text=True, timeout=15).splitlines()
-        require(len(compiled) == len(native) == counts["structures"], "Incomplete executed ABI layout output")
+        require(len(compiled) == len(native) == counts["structures"] + counts["status_codes"], "Incomplete executed ABI layout output")
         for c_layout, rust_layout in zip(native, compiled, strict=True):
             require(c_layout == rust_layout, f"ABI layout differs: C {c_layout}, Rust {rust_layout}")
     require(

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     response::error::WebError,
-    snapshot_observation::{self, Reading},
+    snapshot_observation::{self, RetainedReader},
     streams::{
         traffic::{TrafficPeak, TrafficRefusal},
         Endpoint,
@@ -27,7 +27,8 @@ use ng_gateway_domain::{
     authentication::{EffectivePermissionProjection, Permission},
     enums::common::{EntityType, Operation},
     ports::observation::{
-        DeviceObservation, ObservationCursor, ObservedDeviceState, RuntimeObservationPort,
+        DeviceObservation, ObservationBinding, ObservationCursor, ObservedDeviceState,
+        RuntimeObservationPort,
     },
 };
 use ng_gateway_models::key::SnapshotScope;
@@ -35,7 +36,12 @@ use serde::{
     ser::{Error as SerializeError, SerializeMap},
     Serialize, Serializer,
 };
-use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+    ops::ControlFlow,
+    sync::Arc,
+};
 use web::{Data, Payload};
 
 /// Wire contract format version folded into [`SharedWsBodyKey`].
@@ -100,9 +106,10 @@ struct SharedDeltaBody<'a> {
 
 /// Encode a shared snapshot or delta JSON body outside any state or cache lock.
 pub(super) fn encode_shared_body(
+    output: &mut dyn Write,
     state: &dyn ObservedDeviceState,
     base_version: Option<u64>,
-) -> Result<String, WebError> {
+) -> StdResult<()> {
     let meta = MonitorDeviceView {
         id: state.device_id(),
         channel_id: state.channel_id(),
@@ -127,31 +134,37 @@ pub(super) fn encode_shared_body(
         },
     };
     let serialized = match base_version {
-        None => serde_json::to_string(&SharedSnapshotBody {
-            activation_generation: DecimalU64(state.activation_generation()),
-            version: DecimalU64(state.version()),
-            meta,
-            telemetry,
-            attributes,
-            last_update: state.last_update(),
-        }),
-        Some(base) => serde_json::to_string(&SharedDeltaBody {
-            activation_generation: DecimalU64(state.activation_generation()),
-            base_version: DecimalU64(base),
-            version: DecimalU64(state.version()),
-            meta,
-            telemetry_upserts: telemetry,
-            attributes_upserts: attributes,
-            removed_telemetry: &[],
-            removed_attributes: MonitorRemovedAttributes {
-                client: &[],
-                shared: &[],
-                server: &[],
+        None => serde_json::to_writer(
+            output,
+            &SharedSnapshotBody {
+                activation_generation: DecimalU64(state.activation_generation()),
+                version: DecimalU64(state.version()),
+                meta,
+                telemetry,
+                attributes,
+                last_update: state.last_update(),
             },
-            last_update: state.last_update(),
-        }),
+        ),
+        Some(base) => serde_json::to_writer(
+            output,
+            &SharedDeltaBody {
+                activation_generation: DecimalU64(state.activation_generation()),
+                base_version: DecimalU64(base),
+                version: DecimalU64(state.version()),
+                meta,
+                telemetry_upserts: telemetry,
+                attributes_upserts: attributes,
+                removed_telemetry: &[],
+                removed_attributes: MonitorRemovedAttributes {
+                    client: &[],
+                    shared: &[],
+                    server: &[],
+                },
+                last_update: state.last_update(),
+            },
+        ),
     };
-    serialized.map_err(|_| WebError::BadRequest("Failed to serialize monitor observation".into()))
+    serialized.map_err(Into::into)
 }
 
 /// Per-device subscription state owned exclusively by one WebSocket connection.
@@ -235,8 +248,9 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
     let observation = Arc::clone(&connection.state.runtime_observation);
     let body_cache: Arc<SharedWsBodyCache> = Arc::clone(&connection.state.monitor_body_cache);
     let mut devices: BTreeMap<i32, DeviceSubscription> = BTreeMap::new();
+    let mut projections = Vec::new();
     let mut request_id = String::new();
-    let mut retained: Option<(i32, Arc<dyn ObservedDeviceState>)> = None;
+    let mut retained: Option<RetainedReader> = None;
     // Active subscriber guard registered only while `devices` is non-empty (P06.18/20).
     let mut _subscriber_guard: Option<SubscriberGuard> = None;
     // Pending cursors for the one unacknowledged inflight batch `(sequence, [(device_id, cursor)])`.
@@ -258,12 +272,12 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                 }
             }
             Event::PolicyChanged => {
-                let current_gen = connection.current_policy_generation();
+                let current_gen = connection.current_policy_generation()?;
                 body_cache.invalidate_for_policy_generation(current_gen);
                 if devices.is_empty() {
                     connection.effective_projection(&Endpoint::Monitor.permission())?;
                 } else {
-                    validate_lock_free(connection, observation.as_ref(), &devices)?;
+                    projections = validate_lock_free(connection, observation.as_ref(), &devices)?;
                 }
             }
             Event::Text(text) => {
@@ -310,8 +324,9 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                                 },
                             );
                         }
-                        validate_initial_and_project(connection, observation.as_ref(), &next)
-                            .await?;
+                        projections =
+                            validate_initial_and_project(connection, observation.as_ref(), &next)
+                                .await?;
                         devices = next;
                         // Fresh subscription invalidates any previous inflight cursor promotion.
                         inflight_cursors = None;
@@ -335,14 +350,11 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             ));
                         }
                         devices.clear();
+                        projections.clear();
                         inflight_cursors = None;
                         // Immediately retire subscriber registration so idle cache drops to 0 bytes.
                         _subscriber_guard = None;
-                        snapshot_observation::release(
-                            &mut retained,
-                            &request_id,
-                            |device, state| Reading::from_observation(device, state.as_ref()),
-                        );
+                        snapshot_observation::release(&mut retained, &request_id);
                         request_id = next_id;
                     }
                 }
@@ -358,17 +370,32 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                 if devices.is_empty() || !connection.can_send_batch() {
                     continue;
                 }
-                let projections = validate_lock_free(connection, observation.as_ref(), &devices)?;
+                let policy_gen = connection.current_policy_generation()?;
+                if projections
+                    .iter()
+                    .any(|(_, p)| p.policy_generation != policy_gen)
+                {
+                    projections = validate_lock_free(connection, observation.as_ref(), &devices)?;
+                    if projections
+                        .iter()
+                        .any(|(_, p)| p.policy_generation != policy_gen)
+                    {
+                        continue;
+                    }
+                }
                 let mut batch = connection.batch()?;
                 let mut pending_updates: Vec<(i32, ObservationCursor)> =
                     Vec::with_capacity(devices.len());
-                let mut expected_policy_gen: Option<i64> = None;
+                let mut sources = Vec::with_capacity(devices.len());
 
                 for (id, projection) in &projections {
                     let Some(sub) = devices.get(id) else {
                         continue;
                     };
-                    let Some(observed) = observation.observe_device(*id, sub.acked) else {
+                    let (observed, read_cost) = snapshot_observation::measure(|| {
+                        observation.observe_device(*id, sub.acked)
+                    });
+                    let Some(observed) = observed else {
                         return Err(WebError::Conflict(
                             "Subscribed device is no longer installed; resubscribe".into(),
                         ));
@@ -387,7 +414,10 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             "Subscribed device configuration changed; resubscribe".into(),
                         ));
                     }
-                    expected_policy_gen = Some(projection.policy_generation);
+                    sources.push(ObservationBinding::Device {
+                        id: *id,
+                        generation: state.activation_generation(),
+                    });
 
                     let cache_key = SharedWsBodyKey {
                         cache_projection_key: projection.cache_projection_key,
@@ -399,10 +429,20 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         format_version: MONITOR_FORMAT_VERSION,
                     };
                     let shared_body = body_cache
-                        .get_or_encode(cache_key, || {
-                            encode_shared_body(state.as_ref(), base_version)
-                        })?
-                        .map_err(|_| WebError::TooManyRequests)?;
+                        .get_or_encode(cache_key, batch.remaining_bytes(), |out| {
+                            encode_shared_body(out, state.as_ref(), base_version)
+                        })
+                        .await
+                        .map_err(|error| match error.kind() {
+                            StdErrorKind::FileTooLarge => WebError::PayloadTooLarge,
+                            StdErrorKind::PermissionDenied => {
+                                WebError::Forbidden("Monitor policy changed".into())
+                            }
+                            StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => {
+                                WebError::TooManyRequests
+                            }
+                            _ => WebError::from(error),
+                        })?;
 
                     batch.push_shared_monitor_item(kind, &request_id, shared_body.as_str())?;
                     pending_updates.push((
@@ -417,7 +457,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         &request_id,
                         *id,
                         state,
-                        |device, state| Reading::from_observation(device, state.as_ref()),
+                        read_cost,
                     );
                 }
 
@@ -425,29 +465,13 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                     continue;
                 }
 
-                // Send admission point recheck (P06.18): confirm policy generation, permissions,
-                // and session lease remained valid across encoding before writing to the socket.
-                if let Some(policy_gen) = expected_policy_gen {
-                    let rechecked = validate_lock_free(connection, observation.as_ref(), &devices)?;
-                    if rechecked.len() != projections.len()
-                        || rechecked.iter().zip(projections.iter()).any(|(now, prev)| {
-                            now.0 != prev.0
-                                || now.1.policy_generation != policy_gen
-                                || now.1.cache_projection_key != prev.1.cache_projection_key
-                        })
-                    {
-                        body_cache.invalidate_for_policy_generation(
-                            connection.current_policy_generation(),
-                        );
-                        return Err(WebError::Forbidden(
-                            "Stream authorization changed before dispatch".into(),
-                        ));
-                    }
-                }
-
                 let batch_sequence = batch.sequence();
-                connection.send_batch(batch).await?;
-                inflight_cursors = Some((batch_sequence, pending_updates));
+                if connection
+                    .send_batch(batch, policy_gen, &sources, &[])
+                    .await?
+                {
+                    inflight_cursors = Some((batch_sequence, pending_updates));
+                }
             }
         }
     }
@@ -498,6 +522,10 @@ mod tests {
             self.last_update
         }
 
+        fn version_header_bytes(&self) -> Option<usize> {
+            None
+        }
+
         fn scope_count(&self, scope: SnapshotScope) -> usize {
             if scope == SnapshotScope::Telemetry {
                 self.telemetry.len()
@@ -521,8 +549,8 @@ mod tests {
     /// Assembling a per-connection batch item from `SharedSnapshotBody` / `SharedDeltaBody`
     /// must match `MonitorResponse::Snapshot` / `MonitorResponse::Delta` JSON identically, and
     /// encoding must operate on immutable handles detached from subsequent state mutations (P06.15–17).
-    #[test]
-    fn shared_monitor_body_matches_contract_and_encodes_detached_immutable_state(
+    #[tokio::test]
+    async fn shared_monitor_body_matches_contract_and_encodes_detached_immutable_state(
     ) -> Result<(), Box<dyn Error>> {
         let now = DateTime::from_timestamp_millis(1_700_000_000_000).ok_or("ts")?;
         let live_value = RwLock::new(17u16);
@@ -544,7 +572,9 @@ mod tests {
         // Mutating live state after obtaining the immutable observation must not affect encoding.
         *live_value.write().map_err(|_| "poison")? = 23;
 
-        let snapshot_shared = encode_shared_body(state.as_ref(), None)?;
+        let mut raw = Vec::new();
+        encode_shared_body(&mut raw, state.as_ref(), None)?;
+        let snapshot_shared = String::from_utf8(raw)?;
         let assembled_snapshot = format!(
             "{{\"type\":\"snapshot\",\"request_id\":\"req-1\",{}",
             snapshot_shared.strip_prefix('{').ok_or("missing brace")?
@@ -571,7 +601,9 @@ mod tests {
             expected_snapshot
         );
 
-        let delta_shared = encode_shared_body(state.as_ref(), Some(10))?;
+        let mut raw = Vec::new();
+        encode_shared_body(&mut raw, state.as_ref(), Some(10))?;
+        let delta_shared = String::from_utf8(raw)?;
         let assembled_delta = format!(
             "{{\"type\":\"delta\",\"request_id\":\"req-2\",{}",
             delta_shared.strip_prefix('{').ok_or("missing brace")?
@@ -607,19 +639,22 @@ mod tests {
 
         // Verify zero-subscriber cache does not retain bytes after encoding.
         let budget = ByteBudget::try_new(1024 * 1024)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 128 * 1024)?);
         let baseline = budget.used_bytes();
-        let cache = Arc::new(SharedWsBodyCache::new(budget.clone(), 128 * 1024));
         let key = SharedWsBodyKey {
             cache_projection_key: [9u8; 32],
-            policy_generation: 4,
+            policy_generation: 4_i64.try_into()?,
             activation_generation: 2,
             device_id: 7,
             base_version: Some(10),
             version: 12,
             format_version: MONITOR_FORMAT_VERSION,
         };
-        let encoded =
-            cache.get_or_encode(key, || encode_shared_body(state.as_ref(), Some(10)))??;
+        let encoded = cache
+            .get_or_encode(key, 1024 * 1024, |out| {
+                encode_shared_body(out, state.as_ref(), Some(10))
+            })
+            .await?;
         assert_eq!(encoded.as_str(), delta_shared);
         drop(encoded);
         assert_eq!(budget.used_bytes(), baseline);

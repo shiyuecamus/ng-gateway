@@ -20,10 +20,9 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
-from check import ROOT, digest, require
-from release.public_release import DIGEST
+from check import digest, require
+from release.public_release import DIGEST, consumer_inputs
 
-FIXTURES = ROOT / "ng-gateway-xtask/tests/fixtures/policy/AR005/sdk_installation"
 BROKER_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
 
 
@@ -145,17 +144,8 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
         lib = modules / f"linux_{arch}/libphase01_sdk_{role}_consumer.so"
         expected = catalog["consumers"][role]
         require(digest(lib) == expected["module_sha256"], f"Linux {arch} {role} module changed")
-        fixture = FIXTURES / role
-        source_names = ("Cargo.toml", "src/lib.rs")
-        if commit:
-            source = {
-                name: hashlib.sha256(subprocess.check_output(
-                    ["git", "--no-replace-objects", "cat-file", "blob", f"{commit}:{(fixture / name).relative_to(ROOT)}"],
-                    cwd=ROOT, timeout=15)).hexdigest() for name in source_names
-            }
-        else:
-            source = {name: digest(fixture / name) for name in source_names}
-        require(expected["inputs_sha256"] == source, f"Linux {arch} {role} source differs from its release")
+        _, inputs = consumer_inputs(role, commit, version, staged=expected["staged"])
+        require(expected["inputs"] == inputs, f"Linux {arch} {role} release or compiled inputs changed")
         binaries[role] = lib
     topic = f"phase01/sdk/{arch}/{uuid4().hex}"
     data = work / f"{arch}-data"

@@ -35,6 +35,12 @@
       "target": "lib",
       "name": "northward::subscription_sync::tests::changed_sync_ids_refuse_full_capacity_and_preserve_exact_differences",
       "source": "ng-gateway-core/src/northward/subscription_sync.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::router::tests::captured_route_cannot_admit_after_withdrawal_or_replacement",
+      "source": "ng-gateway-core/src/northward/router.rs"
     }
   ],
   "latest-delivery-fair-retry": [
@@ -97,6 +103,24 @@
       "target": "lib",
       "name": "northward::actor::tests::northward_reconnect_reannounces_device_before_full_snapshot",
       "source": "ng-gateway-core/src/northward/actor/mod.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::latest_delivery::tests::device_repair_survives_backpressure_incremental_admission_and_overflow",
+      "source": "ng-gateway-core/src/northward/latest_delivery.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::latest_delivery::tests::confirmed_source_backed_points_make_room_and_reconnect_reconciles_the_source",
+      "source": "ng-gateway-core/src/northward/latest_delivery.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::latest_delivery::tests::unsent_batch_subdivision",
+      "source": "ng-gateway-core/src/northward/latest_delivery.rs"
     }
   ],
   "d2-borrowed-view-and-codec": [
@@ -159,6 +183,12 @@
       "target": "lib",
       "name": "template::tests::exact_utf8_byte_limit_and_missing_optional_fields",
       "source": "ng-gateway-northward-codec/src/template/mod.rs"
+    },
+    {
+      "package": "ng-gateway-northward-codec",
+      "target": "lib",
+      "name": "payload::sample_mapping_tests::mapped_sample_fields_match_canonical_json_types_and_float_precision",
+      "source": "ng-gateway-northward-codec/src/payload/mod.rs"
     }
   ],
   "four-northward-plugins": [
@@ -253,6 +283,24 @@
       "target": "lib",
       "name": "api::boot::ws::monitor::tests::shared_monitor_body_matches_contract_and_encodes_detached_immutable_state",
       "source": "ng-gateway-web/src/api/boot/ws/monitor.rs"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::ws::shared_cache::tests::concurrent_cold_readers_encode_once_and_quota_failure_can_retry",
+      "source": "ng-gateway-web/src/api/boot/ws/shared_cache.rs"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::ws::common::tests::pending_transport_drops_revoked_frame_before_enqueue",
+      "source": "ng-gateway-web/src/api/boot/ws/common.rs"
+    },
+    {
+      "package": "ng-gateway-web",
+      "target": "lib",
+      "name": "api::boot::ws::shared_cache::tests::cache_quota_reclaims",
+      "source": "ng-gateway-web/src/api/boot/ws/shared_cache.rs"
     }
   ],
   "ws-contract-and-ui-fencing": [

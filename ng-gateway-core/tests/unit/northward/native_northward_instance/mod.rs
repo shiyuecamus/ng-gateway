@@ -55,7 +55,7 @@ use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
     generation::RouteGeneration,
-    key::SnapshotScope,
+    key::{DeviceKey, SnapshotScope},
     sample::{PointSample, QualityValidity},
     value::{data_type::DataType, NGValue},
 };
@@ -111,7 +111,7 @@ use ng_gateway_sdk::{
         RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::{
-        observer::{NorthwardObserverLabels, ObserverFactory, SouthwardObserverLabels},
+        observer::{NorthwardObserverLabels, Observer, ObserverFactory, SouthwardObserverLabels},
         state::{ConnectionState, Phase},
     },
     transform::Transform,
@@ -119,7 +119,9 @@ use ng_gateway_sdk::{
 use ng_gateway_test_support::native_logging;
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
+    error::Error,
+    fs,
     num::NonZeroU64,
     path::{Path, PathBuf},
     str,
@@ -130,7 +132,10 @@ use tempfile::TempDir;
 use tokio::{
     fs as tokio_fs,
     runtime::Handle,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        mpsc::{self, Receiver},
+        watch::{self, Receiver as WatchReceiver},
+    },
     task,
     time::{self, timeout, Instant as TimeInstant},
 };
@@ -1265,8 +1270,8 @@ impl Driver for Step3FixtureDriver {
     ) -> DriverResult<ControlOutcome> {
         Err(DriverError::ExecutionError("fixture does not write".into()))
     }
-    fn subscribe_connection_state(&self) -> tokio::sync::watch::Receiver<Arc<ConnectionState>> {
-        tokio::sync::watch::channel(ConnectionState::arc_now(Phase::Disconnected, 0)).1
+    fn subscribe_connection_state(&self) -> WatchReceiver<Arc<ConnectionState>> {
+        watch::channel(ConnectionState::arc_now(Phase::Disconnected, 0)).1
     }
 }
 
@@ -1445,17 +1450,15 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
 
     let activate_channel_gen = |config_rev: u64| -> TestResult<(
         Arc<ChannelSampleIngress>,
-        Arc<dyn ng_gateway_sdk::supervision::observer::Observer>,
-        ng_gateway_models::key::DeviceKey,
+        Arc<dyn Observer>,
+        DeviceKey,
     )> {
         let prom = metrics.register_southward_channel_metrics(1, Arc::from("step3-fixture"))?;
         let ingress =
             ChannelSampleIngress::new(&southward.runtime, Arc::clone(&bus), Arc::clone(&prom), 1)?;
         let points_slice = vec![Arc::clone(&point_cfg)];
-        let outcome = southward
-            .runtime
-            .slot_directory
-            .activate_channel(ChannelActivationInput {
+        let mut outcome = southward.runtime.slot_directory.activate_channels_atomic(
+            vec![ChannelActivationInput {
                 channel_id: 1,
                 channel_name: "step3-gen-channel",
                 report_type: ReportType::Change,
@@ -1463,22 +1466,27 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
                     device: device_cfg.as_ref(),
                     points: points_slice.as_slice(),
                 }],
-            })
-            .map_err(|error| format!("slot directory activation failed: {error:?}"))?;
-        let device_key = outcome.topology.devices[0].key;
+            }],
+            |_, topology| {
+                ChannelStateStore::try_new(
+                    Arc::clone(topology),
+                    southward.runtime.retained_memory.clone(),
+                    Arc::clone(&southward.runtime.dirty_queue),
+                    Arc::clone(&southward.runtime.ingress_bytes),
+                    Arc::clone(ingress.retained_budget()),
+                )
+                .map(Arc::new)
+                .map_err(Box::<dyn Error>::from)
+            },
+        )?;
+        let (topology, store) = outcome.outcomes.pop().ok_or("missing channel activation")?;
+        let device_key = topology.devices[0].key;
         southward.runtime.dirty_queue.activate_channel(
-            &outcome.topology,
+            &topology,
             &outcome.retired_devices,
             outcome.device_slot_capacity,
         );
-        let store = ChannelStateStore::try_new(
-            outcome.topology,
-            southward.runtime.retained_memory.clone(),
-            Arc::clone(&southward.runtime.dirty_queue),
-            Arc::clone(&southward.runtime.ingress_bytes),
-            Arc::clone(ingress.retained_budget()),
-        )?;
-        ingress.bind_state_store(Arc::new(store));
+        ingress.bind_state_store(store);
         southward.runtime.index.channels.insert(
             1,
             ChannelInstance {
@@ -1577,7 +1585,9 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
                 _ = retry.tick() => {},
                 _ = fwd_bus.notified() => {},
             }
-            fwd_north.reconcile_device_lifecycle().await;
+            if fwd_bus.take_lifecycle_dirty() {
+                fwd_north.request_device_sync();
+            }
             let pending = fwd_south.take_pending_canonical_batches();
             for batch in pending {
                 let _ = fwd_north.route_canonical_batch(&batch);

@@ -18,6 +18,7 @@ use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
@@ -217,10 +218,19 @@ impl NorthwardHandle for KafkaHandle {
                 .saturating_sub(property_bytes),
         );
         let observation = Sample::begin(|| {
-            route
-                .payload
-                .is_mapped()
-                .then(|| (self.app_id, topic.as_str(), ctx.ts.timestamp_millis()))
+            let first = match view {
+                DeliveryView::Telemetry(data) => data.values.get(0),
+                DeliveryView::Attributes(data) => data.first_sample(),
+                _ => None,
+            };
+            route.payload.is_mapped().then(|| {
+                (
+                    self.app_id,
+                    topic.as_str(),
+                    ctx.ts.timestamp_millis(),
+                    first.map_or(0, |p| p.point_id),
+                )
+            })
         });
         let encoded = route
             .payload

@@ -284,6 +284,7 @@ impl ReceivedBatch {
                     let registered = plan.and_then(|plan| {
                         let point = &plan.points()[plan.point_index(raw.point_id)?];
                         (point.device_id == candidate.device_id
+                            && point.scope.envelope_group() == index
                             && point.kind
                                 == if telemetry {
                                     DataPointType::Telemetry

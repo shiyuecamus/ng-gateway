@@ -83,7 +83,7 @@ impl Write for PayloadBuffer {
             .filter(|length| *length <= self.limit)
             .ok_or_else(|| {
                 IoError::new(
-                    StdErrorKind::InvalidData,
+                    StdErrorKind::FileTooLarge,
                     "encoded uplink exceeds configured payload ceiling",
                 )
             })?;
@@ -507,6 +507,58 @@ mod sample_mapping_tests {
             assert_eq!(restored, sample);
             assert!(json["samples"]["client"][0]["value"].is_string());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_sample_fields_match_canonical_json_types_and_float_precision(
+    ) -> Result<(), Box<dyn Error>> {
+        let now = Utc::now();
+        let values = [
+            NGValue::Boolean(true),
+            NGValue::Int8(-1),
+            NGValue::UInt8(255),
+            NGValue::Int16(i16::MIN),
+            NGValue::UInt16(u16::MAX),
+            NGValue::Int32(i32::MIN),
+            NGValue::UInt32(u32::MAX),
+            NGValue::Int64(i64::MIN),
+            NGValue::UInt64(u64::MAX),
+            NGValue::Int128(i128::MIN),
+            NGValue::Float32(0.1),
+            NGValue::Float32(-0.0),
+            NGValue::Float32(f32::from_bits(0x7fc01234)),
+            NGValue::Float64(f64::NEG_INFINITY),
+            NGValue::String(Arc::from("value")),
+            NGValue::Binary((&[0xab, 13]).into()),
+            NGValue::Timestamp(123),
+        ];
+        let samples = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| PointSample::observed(i as i32 + 1, Arc::from("key"), value, now))
+            .collect();
+        let data = NorthwardData::Telemetry(TelemetryData::new_with_ts(1, "meter", now, samples));
+        let ctl = MappingControl::default();
+        let spec = MappedJsonSpec {
+            rules: vec![
+                MappedRule {
+                    out_path: "all".into(),
+                    expr: "data.Telemetry.values".into(),
+                },
+                MappedRule {
+                    out_path: "selected".into(),
+                    expr: "data.Telemetry.values[?valueType == `9`].value".into(),
+                },
+            ],
+            limits: MappingLimits::default(),
+        };
+        let rules = CompiledMappedJson::compile(&spec, &ctl)?;
+        let canonical = build_mapping_input("kafka", 1, "app", &data, &spec.limits, &ctl)?;
+        let projected =
+            rules.apply_delivery_view("kafka", 1, "app", DeliveryView::from_data(&data), &ctl)?;
+        assert_eq!(projected, rules.apply(&canonical, &ctl)?);
+        assert_eq!(projected["selected"][0], 0.1);
         Ok(())
     }
 

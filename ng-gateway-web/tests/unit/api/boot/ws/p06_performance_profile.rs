@@ -84,6 +84,10 @@ impl ObservedDeviceState for ProfileObservedState {
         Some(self.last_update)
     }
 
+    fn version_header_bytes(&self) -> Option<usize> {
+        None
+    }
+
     fn scope_count(&self, scope: SnapshotScope) -> usize {
         if scope == SnapshotScope::Telemetry {
             self.telemetry.len()
@@ -141,7 +145,7 @@ fn emit_record(record: JsonValue) {
     println!("P06_WS_JSON:{record}");
 }
 
-fn profile_ws_subscriber_scale(
+async fn profile_ws_subscriber_scale(
     run_id: usize,
     workload: &str,
     subscribers: usize,
@@ -149,8 +153,8 @@ fn profile_ws_subscriber_scale(
     is_delta: bool,
 ) -> Result<(), Box<dyn Error>> {
     let budget = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let cache = Arc::new(SharedWsBodyCache::new(&budget, 8 * 1024 * 1024)?);
     let baseline = budget.used_bytes();
-    let cache = Arc::new(SharedWsBodyCache::new(budget.clone(), 8 * 1024 * 1024));
     let traffic = Arc::new(StreamTraffic::default());
 
     let mut guards = Vec::with_capacity(subscribers);
@@ -174,7 +178,7 @@ fn profile_ws_subscriber_scale(
         let state = ProfileObservedState::new(point_count, version)?;
         let key = SharedWsBodyKey {
             cache_projection_key: [0x5A; 32],
-            policy_generation: 1,
+            policy_generation: 1_i64.try_into()?,
             activation_generation: 1,
             device_id: state.device_id(),
             base_version,
@@ -185,11 +189,11 @@ fn profile_ws_subscriber_scale(
         let t0 = Instant::now();
         for (idx, req_id) in request_ids.iter().enumerate() {
             let shared = cache
-                .get_or_encode(key, || {
+                .get_or_encode(key, 1024 * 1024, |out| {
                     encode_calls.fetch_add(1, Ordering::Relaxed);
-                    encode_shared_body(&state, base_version)
+                    encode_shared_body(out, &state, base_version)
                 })
-                .map_err(|e| format!("shared cache budget error: {e}"))??;
+                .await?;
             body_bytes = shared.as_str().len();
             let mut batch =
                 Batch::new(u64::try_from(tick + 1)?, 1024 * 1024, Arc::clone(&traffic))?;
@@ -250,10 +254,12 @@ fn profile_ws_subscriber_scale(
     Ok(())
 }
 
-fn profile_policy_churn_and_projection_isolation(run_id: usize) -> Result<(), Box<dyn Error>> {
+async fn profile_policy_churn_and_projection_isolation(
+    run_id: usize,
+) -> Result<(), Box<dyn Error>> {
     let budget = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let cache = Arc::new(SharedWsBodyCache::new(&budget, 8 * 1024 * 1024)?);
     let baseline = budget.used_bytes();
-    let cache = Arc::new(SharedWsBodyCache::new(budget.clone(), 8 * 1024 * 1024));
     let mut guards = Vec::with_capacity(128);
     for _ in 0..128 {
         guards.push(cache.register_subscriber());
@@ -272,7 +278,7 @@ fn profile_policy_churn_and_projection_isolation(run_id: usize) -> Result<(), Bo
             let proj = if sub < 64 { [0x11; 32] } else { [0x22; 32] };
             let key = SharedWsBodyKey {
                 cache_projection_key: proj,
-                policy_generation: policy_gen,
+                policy_generation: policy_gen.try_into()?,
                 activation_generation: 1,
                 device_id: state.device_id(),
                 base_version: Some(98),
@@ -280,13 +286,13 @@ fn profile_policy_churn_and_projection_isolation(run_id: usize) -> Result<(), Bo
                 format_version: 2,
             };
             let _body = cache
-                .get_or_encode(key, || {
+                .get_or_encode(key, 1024 * 1024, |out| {
                     encode_calls.fetch_add(1, Ordering::Relaxed);
-                    encode_shared_body(&state, Some(98))
+                    encode_shared_body(out, &state, Some(98))
                 })
-                .map_err(|e| format!("cache error: {e}"))??;
+                .await?;
         }
-        cache.invalidate_for_policy_generation(policy_gen + 1);
+        cache.invalidate_for_policy_generation((policy_gen + 1).try_into()?);
         assert_eq!(cache.stats().entries, 0);
         round_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
     }
@@ -320,9 +326,9 @@ fn profile_policy_churn_and_projection_isolation(run_id: usize) -> Result<(), Bo
     Ok(())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "Release P06 WS observation performance profiler invoked by xtask performance run --phase P06"]
-fn p06_ws_subscriber_matrix() -> Result<(), Box<dyn Error>> {
+async fn p06_ws_subscriber_matrix() -> Result<(), Box<dyn Error>> {
     let run_id = env::var("NG_P06_PERF_RUN")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -335,15 +341,17 @@ fn p06_ws_subscriber_matrix() -> Result<(), Box<dyn Error>> {
             subscribers,
             2,
             true,
-        )?;
+        )
+        .await?;
         profile_ws_subscriber_scale(
             run_id,
             &format!("ws_full_snapshot_{subscribers}"),
             subscribers,
             128,
             false,
-        )?;
+        )
+        .await?;
     }
-    profile_policy_churn_and_projection_isolation(run_id)?;
+    profile_policy_churn_and_projection_isolation(run_id).await?;
     Ok(())
 }

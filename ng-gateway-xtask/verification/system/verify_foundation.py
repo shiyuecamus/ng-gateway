@@ -10,7 +10,7 @@ from tarfile import TarError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS, source_identity
-from check import DIRECTORY, PLAN_INVARIANTS, ROOT, exact_keys, require
+from check import DIRECTORY, PLAN_INVARIANTS, exact_keys, require
 from system.baseline import read_json, registry_cases
 from execution import run_verifier
 from architecture.retired_paths import compile_paths
@@ -59,12 +59,12 @@ REQUIRED_CURRENT_CASES = {
     "native-driver-log-queue-refusal-and-recovery",
     "native-plugin-log-queue-refusal-and-recovery",
     "native-log-queue-replacement-peak",
-    "snapshot-fifo-full-reuse",
-    "snapshot-fifo-original-budget",
-    "snapshot-fifo-cancelled-wait",
-    "snapshot-fifo-start-rollback",
-    "snapshot-fifo-active-prune",
-    "snapshot-fifo-original-deadline",
+    "observation-queue-held-credit",
+    "observation-queue-byte-limit",
+    "observation-queue-retirement",
+    "state-activation-rollback",
+    "southward-retirement-owns-closure",
+    "southward-shutdown-original-deadline",
 }
 
 
@@ -164,7 +164,7 @@ def published_sdk(directory, source):
         require(peer.is_file() and os.access(peer, os.X_OK), "The independent Modbus peer is not executable")
         consumers = exercise_public_sdk(peer, checksums, index, children, manifests, blobs, authorization,
                                         release_commit=commit)
-        check_consumers(consumers, index, children)
+        check_consumers(consumers, index, children, commit=commit, version=VERSION, staged=False)
         require(commit == publication_commit() and archived_release_inputs(commit, PACKAGES) == (sources, ui)
                 and checksums == package_checksums(packages, commit, sources),
                 "Frozen release inputs changed during the public SDK journey")

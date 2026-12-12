@@ -24,7 +24,7 @@ def kafka_command(owner, tool, *arguments, timeout=30, check=True, stdout=subpro
 
 
 @contextmanager
-def kafka_peer():
+def kafka_peer(*, restartable=False):
     """Own a resource-limited KRaft broker with no mounts or public listener."""
     owner = "ng-p01-mapped-" + uuid4().hex
     with socket.socket() as listener:
@@ -47,8 +47,13 @@ def kafka_peer():
         "KAFKA_LOG_RETENTION_HOURS": "1",
         "KAFKA_HEAP_OPTS": "-Xms256m -Xmx768m",
     }
+    lifecycle = ["--rm"] if not restartable else [
+        "--label", "io.ng-gateway.time-fixture=timestamp-semantics",
+        "--health-cmd", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9092'",
+        "--health-interval", "2s", "--health-timeout", "3s", "--health-retries", "30",
+    ]
     started = subprocess.run(
-        ["docker", "run", "--rm", "--detach", "--name", owner, "--label", "io.ng-gateway.p01=mapped-json",
+        ["docker", "run", *lifecycle, "--detach", "--name", owner, "--label", "io.ng-gateway.p01=mapped-json",
          "--cpus", "2", "--memory", "2g", "--publish", f"127.0.0.1:{local_port}:{PORT}",
          *(arg for item in environment.items() for arg in ("--env", "=".join(item))), IMAGE],
         capture_output=True, check=True, timeout=90, text=True,
@@ -69,8 +74,10 @@ def kafka_peer():
             sleep(1)
         yield identity, f"127.0.0.1:{local_port}", details["Image"]
     finally:
-        subprocess.run(["docker", "stop", "--time", "15", identity],
-                       capture_output=True, check=True, timeout=25)
+        if restartable:
+            subprocess.run(["docker", "rm", "--force", "--volumes", identity], capture_output=True, check=True, timeout=30)
+        else:
+            subprocess.run(["docker", "stop", "--time", "15", identity], capture_output=True, check=True, timeout=25)
 
 
 def topics(owner, prefix, action):

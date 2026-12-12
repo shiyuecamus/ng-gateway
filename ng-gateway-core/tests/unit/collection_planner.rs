@@ -47,7 +47,7 @@ use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     engineering,
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, SampleIngress},
+    ingress::{IngressError, IngressGeneration, SampleIngress},
     northward::model::PointMeta,
     retry::RetryPolicy,
     revocation, sdk,
@@ -74,10 +74,12 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::{Builder, Runtime},
-    sync::watch,
+    sync::watch::{self, Receiver},
+    time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -213,6 +215,7 @@ struct PlannerTestDriver {
     capabilities: Arc<Mutex<Option<SessionCapabilities>>>,
     compile_calls: Arc<AtomicUsize>,
     execute_calls: Arc<AtomicUsize>,
+    change_on_attempt: Arc<Mutex<Option<SessionCapabilities>>>,
 }
 
 #[async_trait]
@@ -269,6 +272,10 @@ impl Driver for PlannerTestDriver {
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         let tick = self.execute_calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(next) = self.change_on_attempt.lock().take() {
+            *self.capabilities.lock() = Some(next);
+            return Err(DriverError::ServiceUnavailable);
+        }
         let now = Utc::now();
         let mut output = CollectionOutput::new(&context, [(10, "planner-device")].into_iter(), 0)?;
         for point in context.expected() {
@@ -305,7 +312,7 @@ impl Driver for PlannerTestDriver {
         Err(DriverError::ExecutionError("not used".into()))
     }
 
-    fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
+    fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         watch::channel(ConnectionState::arc_now(Phase::Connected, 1)).1
     }
 }
@@ -355,6 +362,7 @@ struct Harness {
     capabilities: Arc<Mutex<Option<SessionCapabilities>>>,
     compile_calls: Arc<AtomicUsize>,
     execute_calls: Arc<AtomicUsize>,
+    change_on_attempt: Arc<Mutex<Option<SessionCapabilities>>>,
     ingress: Arc<ChannelSampleIngress>,
     _observer: Arc<dyn Observer>,
     runtime: Runtime,
@@ -389,12 +397,14 @@ impl Harness {
         let capabilities = Arc::new(Mutex::new(Some(SessionCapabilities::static_default())));
         let compile_calls = Arc::new(AtomicUsize::new(0));
         let execute_calls = Arc::new(AtomicUsize::new(0));
+        let change_on_attempt = Arc::new(Mutex::new(None));
         let original_driver_budget = HostBudgetProvider::retained_sdk(&manager.allocation_budget)?;
         let fixture_driver: AllocationShared<dyn Driver> =
             AllocationShared::try_new(&original_driver_budget, || PlannerTestDriver {
                 capabilities: Arc::clone(&capabilities),
                 compile_calls: Arc::clone(&compile_calls),
                 execute_calls: Arc::clone(&execute_calls),
+                change_on_attempt: Arc::clone(&change_on_attempt),
             })?
             .map(|value| value as &dyn Driver);
         let driver = RuntimeDriver::fixture(fixture_driver);
@@ -498,10 +508,8 @@ impl Harness {
         }
         manager.runtime.index.set_device_points(10, points.clone());
 
-        let outcome = manager
-            .runtime
-            .slot_directory
-            .activate_channel(ChannelActivationInput {
+        let mut outcome = manager.runtime.slot_directory.activate_channels_atomic(
+            vec![ChannelActivationInput {
                 channel_id: 1,
                 channel_name: "planner-channel",
                 report_type: ReportType::Change,
@@ -509,21 +517,26 @@ impl Harness {
                     device: device_config.as_ref(),
                     points: points.as_slice(),
                 }],
-            })
-            .map_err(|error| format!("slot directory activation failed: {error:?}"))?;
+            }],
+            |_, topology| {
+                ChannelStateStore::try_new(
+                    Arc::clone(topology),
+                    manager.runtime.retained_memory.clone(),
+                    Arc::clone(&manager.runtime.dirty_queue),
+                    Arc::clone(&manager.runtime.ingress_bytes),
+                    Arc::clone(ingress.retained_budget()),
+                )
+                .map(Arc::new)
+                .map_err(Box::<dyn Error>::from)
+            },
+        )?;
+        let (topology, store) = outcome.outcomes.pop().ok_or("missing channel activation")?;
         manager.runtime.dirty_queue.activate_channel(
-            &outcome.topology,
+            &topology,
             &outcome.retired_devices,
             outcome.device_slot_capacity,
         );
-        let store = ChannelStateStore::try_new(
-            outcome.topology,
-            manager.runtime.retained_memory.clone(),
-            Arc::clone(&manager.runtime.dirty_queue),
-            Arc::clone(&manager.runtime.ingress_bytes),
-            Arc::clone(ingress.retained_budget()),
-        )?;
-        ingress.bind_state_store(Arc::new(store));
+        ingress.bind_state_store(store);
 
         let observer = SouthwardChannelObserverFactory::new(
             1,
@@ -546,6 +559,7 @@ impl Harness {
             capabilities,
             compile_calls,
             execute_calls,
+            change_on_attempt,
             ingress,
             _observer: observer,
             runtime,
@@ -589,7 +603,7 @@ fn steady_state_ticks_compile_once_and_reuse_cached_plan() -> TestResult {
         southward_manager: &harness.manager,
     })?;
     assert_eq!(first.groups.len(), 1);
-    assert_eq!(first.retained_bytes, PLAN_LEASE_BYTES);
+    assert_eq!(first.backend_bytes, PLAN_LEASE_BYTES);
 
     for _ in 0..100 {
         let reused = harness.planner.get_or_compile(CollectionPlanRequest {
@@ -663,6 +677,40 @@ fn unknown_capabilities_invalidate_cached_plan_and_release_budget() -> TestResul
     })?;
     assert_eq!(harness.planner.compile_count(), 2);
     assert_eq!(harness.compile_calls.load(Ordering::Acquire), 2);
+    Ok(())
+}
+
+#[test]
+fn changed_key_can_replace_a_plan_when_only_one_fits() -> TestResult {
+    let harness = Harness::new()?;
+    let generation = harness.ingress.generation()?;
+    let budget = harness.manager.runtime.pending_ingress.sdk();
+    let caps = harness
+        .driver
+        .session_capabilities(generation)?
+        .ok_or("capabilities")?;
+    let request = |epoch| CollectionPlanRequest {
+        channel_id: 1,
+        cache_key: Harness::key(epoch, 1, caps, 1),
+        max_in_flight: 1,
+        generation,
+        driver: &harness.driver,
+        ingress: &harness.ingress,
+        southward_manager: &harness.manager,
+    };
+    let inflight = harness.planner.get_or_compile(request(1))?;
+    // Keep working room for one device's sorted descriptors while leaving less than
+    // a second protocol plan available until the original in-flight lease retires.
+    let pressure = budget
+        .reserve(budget.limit() - budget.used_bytes() - PLAN_LEASE_BYTES / 2)
+        .ok_or("admit pressure")?;
+    assert!(harness.planner.get_or_compile(request(2)).is_err());
+    assert_eq!(harness.planner.invalidation_count(), 1);
+    drop(inflight);
+    drop(harness.planner.get_or_compile(request(2))?);
+    drop(harness.planner.get_or_compile(request(3))?);
+    assert_eq!(harness.planner.compile_count(), 3);
+    drop(pressure);
     Ok(())
 }
 
@@ -845,5 +893,58 @@ fn real_collector_compiles_once_in_steady_state_and_recompiles_on_capability_cha
         .block_on(collector.collect_channel_once(1, "planner-channel"))?;
     assert_eq!(harness.planner.compile_count(), 3);
     assert_eq!(harness.execute_calls.load(Ordering::Acquire), 8);
+    Ok(())
+}
+
+#[test]
+fn retry_respects_plan_identity() -> TestResult {
+    let harness = Harness::new()?;
+    let collector = NGCollector::new(
+        Collector::default(),
+        Arc::clone(&harness.manager),
+        Arc::clone(&harness.metrics),
+        CancellationToken::new(),
+        harness.runtime.handle().clone(),
+    );
+    *harness.change_on_attempt.lock() = Some(SessionCapabilities {
+        max_items_per_request: 7,
+        ..SessionCapabilities::static_default()
+    });
+    harness.runtime.block_on(async {
+        timeout(
+            Duration::from_secs(1),
+            collector.collect_channel_once(1, "planner-channel"),
+        )
+        .await??;
+        assert_eq!(harness.execute_calls.load(Ordering::Acquire), 1);
+        collector.collect_channel_once(1, "planner-channel").await?;
+        Ok::<_, Box<dyn Error>>(())
+    })?;
+    assert_eq!(harness.planner.compile_count(), 2);
+    assert_eq!(harness.execute_calls.load(Ordering::Acquire), 2);
+    let generation = harness.ingress.generation()?;
+    let stale = IngressGeneration {
+        session_epoch: generation.session_epoch.saturating_sub(1),
+        ..generation
+    };
+    let caps = (*harness.capabilities.lock()).ok_or("capabilities")?;
+    let expected = harness.planner.get_or_compile(CollectionPlanRequest {
+        channel_id: 1,
+        cache_key: Harness::key(1, generation.session_epoch, caps, 1),
+        max_in_flight: 1,
+        generation,
+        driver: &harness.driver,
+        ingress: &harness.ingress,
+        southward_manager: &harness.manager,
+    })?;
+    let next = harness.ingress.peek_next_attempt()?;
+    let rejected = harness.ingress.begin_collection(
+        stale,
+        Arc::clone(&expected.groups[0].expected),
+        Instant::now() + Duration::from_secs(1),
+        CancellationToken::new(),
+    );
+    assert!(matches!(rejected, Err(IngressError::ObsoleteGeneration)));
+    assert_eq!(harness.ingress.peek_next_attempt()?, next);
     Ok(())
 }

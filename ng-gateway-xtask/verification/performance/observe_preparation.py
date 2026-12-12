@@ -18,6 +18,7 @@ from execution import execute, save
 from performance.collection_prepare import SCOPE, verify_preparation_pairs
 from performance.stage_observer import stage_baseline
 from performance.observe_zero_rules import (
+    BENCHMARK_INPUTS,
     BENCHMARK, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile, selection_contract, workbook,
 )
 
@@ -49,7 +50,7 @@ def build_role(directory, checkout, environment, role, original, prepared, befor
     return products, configuration, {
         "checkout": str(checkout), "origin_source_sha256": origin,
         "instrumented_source_sha256": source_identity(prepared),
-        "interface": "native_c_v2" if role == "candidate" else "rust_dynamic",
+        "interface": "native_c_v3" if role == "candidate" else "rust_dynamic",
         **installed_role(role),
         "build_terminal": artifact(directory / "terminal.json"),
         "cargo_events": artifact(events),
@@ -70,7 +71,8 @@ def measure_round(folder, role, topology, observation, metadata, products, input
         **contract,
         "points": topology["points"], "period_ms": topology["period_ms"],
         "align_peer_start": True, "runtime_storage_bytes": 512 * 1024 * 1024,
-        "preparation": {**observation, **({"image_allocations": True} if image_allocations else {})},
+        "preparation": {**observation, **({"image_allocations": True} if image_allocations else {}),
+                        **({"persistent_plan": True} if metadata["interface"] == "native_c_v3" else {})},
         **products, **inputs,
     }
     schedule = folder / "schedule.json"
@@ -97,7 +99,7 @@ def paired_preparation(work, registry, modbus_peer, validator):
     require(all(path.is_file() and os.access(path, os.X_OK) for path in (modbus_peer, validator)),
             "Collection preparation needs the independent Modbus and XML validator executables")
     required = input_paths() | {
-        Path(__file__).resolve(), REGISTRY, BENCHMARK,
+        Path(__file__).resolve(), REGISTRY, *BENCHMARK_INPUTS,
         Path(__file__).with_name("collection_prepare.py"),
         Path(__file__).with_name("observe_zero_rules.py"),
         Path(__file__).with_name("stage_observer.py"),
@@ -154,7 +156,9 @@ def paired_preparation(work, registry, modbus_peer, validator):
     recipe = work / "recipe.json"
     save(recipe, {
         **build_context, "topology": topology, "observation": observation,
-        "harness": artifact(BENCHMARK), "peer": inputs["peer"], "validator": inputs["validator"],
+        "harness": artifact(BENCHMARK),
+        "harness_modules": {path.name: artifact(path) for path in sorted(BENCHMARK_INPUTS - {BENCHMARK})},
+        "peer": inputs["peer"], "validator": inputs["validator"],
         "workbook": artifact(table),
     })
     manifests = {}
@@ -174,7 +178,7 @@ def paired_preparation(work, registry, modbus_peer, validator):
             runs[role] = measure_round(folder / role, role, topology, observation, manifest, product, inputs)
         pairs.append({"pair": number, "order": order, "runs": runs})
     index = work / "preparation-receipt.json"
-    save(index, {"schema_version": 3, "scope": SCOPE, "profile": "release",
+    save(index, {"schema_version": 4, "scope": SCOPE, "profile": "release",
                  "roles": manifests, "recipe": artifact(recipe), "pairs": pairs})
     require(sources == workspace_inputs(work / "source-after", required),
             "The primary workspace changed during collection preparation")

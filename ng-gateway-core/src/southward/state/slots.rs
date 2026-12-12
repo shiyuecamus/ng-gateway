@@ -7,6 +7,7 @@
 //! preventing ABA hazards across dirty queues, collection receipts, northward
 //! delivery acknowledgements, and future alarm frames.
 
+use super::ChannelStateStore;
 use arc_swap::{ArcSwap, Guard};
 use ng_gateway_models::{
     generation::ActivationGeneration,
@@ -17,7 +18,7 @@ use ng_gateway_sdk::southward::{
     types::{DataPointType, ReportType},
     RuntimeDevice, RuntimePoint,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU32,
@@ -29,6 +30,9 @@ use thiserror::Error;
 /// Failure returned when generational slot allocation cannot safely proceed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub(crate) enum SlotError {
+    /// A driver-declared attribute namespace contradicts its data category.
+    #[error("point {0} declares an inconsistent snapshot scope")]
+    InvalidScope(i32),
     /// Monotonic activation generation reached `u64::MAX` and failed closed.
     #[error("activation generation exhausted")]
     ActivationGenerationExhausted,
@@ -245,6 +249,8 @@ pub(crate) struct GlobalPointEntry {
 /// Immutable global directory mapping 8-byte generational keys to live channel slots.
 #[derive(Debug, Default)]
 pub(crate) struct SlotDirectorySnapshot {
+    /// Storage bound to exactly the lifetimes and local offsets in this publication.
+    stores: HashMap<i32, Arc<ChannelStateStore>>,
     /// Dense device slot table indexed by `DeviceKey::slot`.
     devices: Box<[Option<GlobalDeviceEntry>]>,
     /// Dense point slot table indexed by `PointKey::slot`.
@@ -256,6 +262,18 @@ pub(crate) struct SlotDirectorySnapshot {
 }
 
 impl SlotDirectorySnapshot {
+    pub(crate) fn device_slot_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    pub(crate) fn device_at(&self, slot: usize) -> Option<GlobalDeviceEntry> {
+        self.devices.get(slot).copied().flatten()
+    }
+
+    pub(crate) fn channel_store(&self, channel_id: i32) -> Option<&ChannelStateStore> {
+        self.stores.get(&channel_id).map(Arc::as_ref)
+    }
+
     /// Verify `key` generation and return its live device binding.
     pub(crate) fn resolve_device(&self, key: DeviceKey) -> Option<GlobalDeviceEntry> {
         self.devices
@@ -315,9 +333,9 @@ pub(crate) struct ChannelActivationOutcome {
 }
 
 /// Result of atomically installing a multi-channel activation batch in [`SlotDirectory`].
-pub(crate) struct BatchActivationOutcome<T> {
+pub(crate) struct BatchActivationOutcome {
     /// Per-channel immutable topology paired with caller-built runtime state.
-    pub(crate) outcomes: Vec<(Arc<ChannelTopologySnapshot>, T)>,
+    pub(crate) outcomes: Vec<(Arc<ChannelTopologySnapshot>, Arc<ChannelStateStore>)>,
     /// All previous device keys retired across the batch.
     pub(crate) retired_devices: Vec<DeviceKey>,
     /// Total device slot table capacity after the batch commits.
@@ -435,7 +453,10 @@ impl SlotAllocator {
         }
     }
 
-    fn build_snapshot(&self) -> Arc<SlotDirectorySnapshot> {
+    fn build_snapshot(
+        &self,
+        stores: HashMap<i32, Arc<ChannelStateStore>>,
+    ) -> Arc<SlotDirectorySnapshot> {
         let mut devices = Vec::with_capacity(self.device_slots.len());
         let mut device_id_to_key = HashMap::with_capacity(self.device_id_to_slot.len());
         for record in &self.device_slots {
@@ -457,6 +478,7 @@ impl SlotAllocator {
             }
         }
         Arc::new(SlotDirectorySnapshot {
+            stores,
             devices: devices.into_boxed_slice(),
             points: points.into_boxed_slice(),
             device_id_to_key,
@@ -553,7 +575,12 @@ impl SlotAllocator {
                 let (pt_slot, pt_gen) = self.alloc_point_slot()?;
                 let point_key_handle = PointKey::new(pt_slot, pt_gen);
                 let point_type = point.r#type();
-                let fixed_scope = normalize_fixed_scope(point_type, point.snapshot_scope());
+                let fixed_scope = point.snapshot_scope();
+                if (fixed_scope == SnapshotScope::Telemetry)
+                    != (point_type == DataPointType::Telemetry)
+                {
+                    return Err(SlotError::InvalidScope(point.id()));
+                }
                 if point_type == DataPointType::Telemetry {
                     telemetry_end = local_slot
                         .checked_add(1)
@@ -633,19 +660,9 @@ impl SlotAllocator {
     }
 }
 
-/// Bind each point permanently to a category-consistent snapshot scope at activation time.
-fn normalize_fixed_scope(point_type: DataPointType, requested: SnapshotScope) -> SnapshotScope {
-    match point_type {
-        DataPointType::Telemetry => SnapshotScope::Telemetry,
-        DataPointType::Attribute => match requested {
-            SnapshotScope::Telemetry => SnapshotScope::ClientAttribute,
-            other => other,
-        },
-    }
-}
-
 /// Process-wide generational slot allocator and lock-free `ArcSwap` directory.
 pub(crate) struct SlotDirectory {
+    publication: RwLock<()>,
     snapshot: ArcSwap<SlotDirectorySnapshot>,
     allocator: Mutex<SlotAllocator>,
 }
@@ -657,9 +674,37 @@ impl Default for SlotDirectory {
 }
 
 impl SlotDirectory {
+    fn publish(&self, next: Arc<SlotDirectorySnapshot>, replaced: impl IntoIterator<Item = i32>) {
+        let previous = {
+            let _publication = self.publication.write();
+            self.snapshot.swap(next)
+        };
+        // A pinned reader may outlive this activation. Its ring must still reach EOF.
+        for channel_id in replaced {
+            if let Some(store) = previous.channel_store(channel_id) {
+                store.retire_observations();
+            }
+        }
+    }
+
+    pub(crate) fn try_at_publication<T>(
+        &self,
+        action: impl FnOnce(&SlotDirectorySnapshot) -> T,
+    ) -> Option<T> {
+        let _publication = self.publication.try_read()?;
+        Some(action(&self.snapshot.load()))
+    }
+
+    /// Serialize only the final consumer admission against the atomic root replacement.
+    pub(crate) fn at_publication<T>(&self, action: impl FnOnce(&SlotDirectorySnapshot) -> T) -> T {
+        let _publication = self.publication.read();
+        action(&self.snapshot.load())
+    }
+
     /// Construct an empty generational slot directory.
     pub(crate) fn new() -> Self {
         Self {
+            publication: RwLock::new(()),
             snapshot: ArcSwap::from_pointee(SlotDirectorySnapshot::default()),
             allocator: Mutex::new(SlotAllocator::default()),
         }
@@ -708,16 +753,20 @@ impl SlotDirectory {
         &self,
         input: ChannelActivationInput<'_>,
     ) -> Result<ChannelActivationOutcome, SlotError> {
-        let mut batch =
-            self.activate_channels_atomic(vec![input], |_| Ok::<_, SlotError>(vec![()]))?;
-        let (topology, ()) = batch
-            .outcomes
-            .pop()
-            .ok_or(SlotError::SlotCapacityExhausted)?;
+        let mut allocator = self.allocator.lock();
+        let mut staged = allocator.clone();
+        let mut retired_devices = Vec::new();
+        staged.retire_channel_inner(input.channel_id, &mut retired_devices);
+        let mut stores = self.snapshot.load().stores.clone();
+        stores.remove(&input.channel_id);
+        let topology = staged.activate_channel_on(input, &mut retired_devices)?;
+        let device_slot_capacity = staged.device_slots.len();
+        self.publish(staged.build_snapshot(stores), [topology.channel_id]);
+        *allocator = staged;
         Ok(ChannelActivationOutcome {
             topology,
-            retired_devices: batch.retired_devices,
-            device_slot_capacity: batch.device_slot_capacity,
+            retired_devices,
+            device_slot_capacity,
         })
     }
 
@@ -726,11 +775,11 @@ impl SlotDirectory {
     /// Every slot allocation and the caller-supplied `build` closure run against an isolated
     /// candidate allocator state; if any channel or store construction fails, neither the
     /// live allocator nor the published `ArcSwap` snapshot is mutated.
-    pub(crate) fn activate_channels_atomic<T, E>(
+    pub(crate) fn activate_channels_atomic<E>(
         &self,
         inputs: Vec<ChannelActivationInput<'_>>,
-        build: impl FnOnce(&[Arc<ChannelTopologySnapshot>]) -> Result<Vec<T>, E>,
-    ) -> Result<BatchActivationOutcome<T>, E>
+        mut build: impl FnMut(usize, &Arc<ChannelTopologySnapshot>) -> Result<Arc<ChannelStateStore>, E>,
+    ) -> Result<BatchActivationOutcome, E>
     where
         E: From<SlotError>,
     {
@@ -742,22 +791,24 @@ impl SlotDirectory {
         for input in &inputs {
             candidate.retire_channel_inner(input.channel_id, &mut retired_devices);
         }
-        let mut topologies = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let topology = candidate.activate_channel_on(input, &mut retired_devices)?;
-            topologies.push(topology);
-        }
-        let built = build(&topologies)?;
-        if built.len() != topologies.len() {
-            return Err(SlotError::SlotCapacityExhausted.into());
+        let mut outcomes = Vec::with_capacity(inputs.len());
+        let mut stores = self.snapshot.load().stores.clone();
+        let topologies = inputs
+            .into_iter()
+            .map(|input| candidate.activate_channel_on(input, &mut retired_devices))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (idx, topology) in topologies.into_iter().enumerate() {
+            let store = build(idx, &topology)?;
+            stores.insert(topology.channel_id, Arc::clone(&store));
+            outcomes.push((topology, store));
         }
         let device_slot_capacity = candidate.device_slots.len();
-        let global_snapshot = candidate.build_snapshot();
+        let global_snapshot = candidate.build_snapshot(stores);
         *allocator = candidate;
-        self.snapshot.store(global_snapshot);
-        drop(allocator);
-
-        let outcomes = topologies.into_iter().zip(built).collect();
+        self.publish(
+            global_snapshot,
+            outcomes.iter().map(|(topology, _)| topology.channel_id),
+        );
         Ok(BatchActivationOutcome {
             outcomes,
             retired_devices,
@@ -769,11 +820,13 @@ impl SlotDirectory {
     pub(crate) fn retire_channels(&self, channel_ids: &[i32]) -> Vec<DeviceKey> {
         let mut allocator = self.allocator.lock();
         let mut retired = Vec::new();
+        let mut stores = self.snapshot.load().stores.clone();
         for &channel_id in channel_ids {
+            stores.remove(&channel_id);
             allocator.retire_channel_inner(channel_id, &mut retired);
         }
-        let global_snapshot = allocator.build_snapshot();
-        self.snapshot.store(global_snapshot);
+        let global_snapshot = allocator.build_snapshot(stores);
+        self.publish(global_snapshot, channel_ids.iter().copied());
         retired
     }
 }
@@ -1032,7 +1085,7 @@ mod tests {
                     }],
                 },
             ],
-            |_| Err::<Vec<()>, FailErr>(FailErr::StoreFailed),
+            |_, _| Err(FailErr::StoreFailed),
         );
         assert!(matches!(result, Err(FailErr::StoreFailed)));
 

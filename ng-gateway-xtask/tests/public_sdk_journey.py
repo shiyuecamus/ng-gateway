@@ -18,11 +18,10 @@ from urllib.request import Request, urlopen
 
 from check import ROOT, digest, exact_keys, require
 from native_protocol_fixtures import MOSQUITTO
-from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, VERSION, publication_commit, request
+from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, VERSION, consumer_inputs, publication_commit, request
 from sdk_reference_oci import anonymous_docker, blob_path, pin_images, replay_images
 from release.sdk_staging import check_archived_sources, registry
 
-FIXTURES = ROOT / "ng-gateway-xtask/tests/fixtures/policy/AR005/sdk_installation"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 ROLES = ("southward", "northward")
 ARCHITECTURES = {"amd64": ("x86_64", 62), "arm64": ("aarch64", 183)}
@@ -88,7 +87,7 @@ def resolve_compilers(commit=None, *, staging_source=None):
 
 
 def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
-                    staging_index=None, staging_source=None):
+                    staging_index=None):
     """Bind only each detached sample source into the compiler container."""
     modules = work / "modules" / f"linux_{arch}"
     modules.mkdir(parents=True)
@@ -96,44 +95,20 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
     consumers = {}
     for role in ROLES:
         crate = work / f"linux-{arch}-{role}"
-        prefix = (FIXTURES / role).relative_to(ROOT)
-        if staging_source is not None:
-            require(staging_index is not None, "Public consumers need the frozen Git source")
-            paths = subprocess.check_output(["git", "--no-replace-objects", "ls-files", "--cached", "-z",
-                                             "--", str(prefix)], cwd=staging_source, timeout=30)
-        else:
-            paths = subprocess.check_output(["git", "--no-replace-objects", "ls-tree", "-rz", "--name-only",
-                                             commit, "--", str(prefix)], cwd=ROOT, timeout=30)
-        sources = {}
-        for name in paths.decode().split("\0")[:-1]:
-            relative = Path(name).relative_to(prefix)
-            if staging_source is not None:
-                data = (staging_source / name).read_bytes()
-            else:
-                data = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "blob", f"{commit}:{name}"],
-                                               cwd=ROOT, timeout=30)
-            destination = crate / relative
+        files, binding = consumer_inputs(role, commit, version, staged=staging_index is not None)
+        for name, data in files.items():
+            destination = crate / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open("xb") as output:
                 output.write(data)
-            sources[relative.as_posix()] = sha256(data).hexdigest()
-        require({"Cargo.toml", "src/lib.rs"} <= sources.keys(), f"Missing frozen {role} consumer")
         home = crate / "cargo-home"
         home.mkdir()
         require(
             not any(home.iterdir()) and not (crate / "target").exists() and not (crate / ".cargo").exists(),
             f"The {role} Linux consumer must start in a fresh Cargo environment",
         )
-        original_files = sources.copy()
         network = []
         if staging_index is not None:
-            manifest = crate / "Cargo.toml"
-            contents = manifest.read_text()
-            for name in ("ng-gateway-sdk", "ng-gateway-models"):
-                contents = contents.replace(f'{name} = "={version}"',
-                                            f'{name} = {{ version = "={version}", registry = "sdk-stage" }}')
-            manifest.write_text(contents)
-            sources["Cargo.toml"] = digest(manifest)
             (crate / ".cargo").mkdir()
             (crate / ".cargo/config.toml").write_text(f'[registries.sdk-stage]\nindex = "{staging_index}"\n')
             if sys.platform == "linux":
@@ -198,16 +173,17 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
         )
         copyfile(artifact, modules / lib)
         require(
-            all(digest(crate / name) == checksum for name, checksum in sources.items()),
+            all(digest(crate / name) == checksum for name, checksum in binding["compiled"].items()),
             f"The {role} package modified its isolated source",
         )
+        (serde,) = [package for package in packages if package["name"] == "serde"]
         consumers[role] = {
-            "inputs_sha256": original_files,
+            "inputs": binding,
+            "staged": staging_index is not None,
+            "serde": {key: serde[key] for key in ("version", "source", "checksum")},
             "lock_sha256": digest(lock),
             "module_sha256": digest(modules / lib),
         }
-        if staging_index is not None:
-            consumers[role]["staged_manifest_sha256"] = sources["Cargo.toml"]
     (modules / "staging.json").write_text(json.dumps({"consumers": consumers}))
     return consumers
 
@@ -304,7 +280,8 @@ def exercise(peer, checksums, index, children, manifests, blob_url, authorizatio
                         "outside_workspace": True,
                         "index_digest": index,
                         "manifest_digest": children[platform],
-                        "consumer_source_sha256": identity(built["inputs_sha256"]),
+                        "consumer_inputs": built["inputs"],
+                        "resolved_serde": built["serde"],
                         "consumer_lock_sha256": built["lock_sha256"],
                         "host_run_id": run["host_run_id"],
                         "cases": consumer_cases(role, run, built),

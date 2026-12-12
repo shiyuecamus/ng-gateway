@@ -28,13 +28,33 @@ pub enum SourceTimeStatus {
 /// Meaning of a protocol timestamp that does not belong to an individual measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[repr(u8)]
 pub enum ProtocolTimeKind {
     /// The upstream OPC UA server received or verified the variable.
-    UpstreamServer,
+    UpstreamServer = 0,
     /// The source created a report or buffered report entry.
-    ReportCreated,
+    ReportCreated = 1,
     /// The GOOSE publisher changed its data-set state.
-    DatasetStateChanged,
+    DatasetStateChanged = 2,
+}
+
+impl From<ProtocolTimeKind> for u8 {
+    fn from(kind: ProtocolTimeKind) -> Self {
+        kind as u8
+    }
+}
+
+impl TryFrom<u8> for ProtocolTimeKind {
+    type Error = u8;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        match raw {
+            n if n == Self::UpstreamServer as u8 => Ok(Self::UpstreamServer),
+            n if n == Self::ReportCreated as u8 => Ok(Self::ReportCreated),
+            n if n == Self::DatasetStateChanged as u8 => Ok(Self::DatasetStateChanged),
+            n => Err(n),
+        }
+    }
 }
 
 /// Protocol-level clock evidence; never a substitute for per-point source time.

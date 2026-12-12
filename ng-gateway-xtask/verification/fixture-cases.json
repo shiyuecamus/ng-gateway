@@ -45,7 +45,8 @@
       "kind": "cargo"
     },
     "CT004/serde_flow": {
-      "kind": "cargo"
+      "kind": "cargo",
+      "locked": true
     },
     "CT005/error_causes": {
       "kind": "cargo"

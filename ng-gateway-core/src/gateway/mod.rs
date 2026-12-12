@@ -216,6 +216,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
+    num::NonZeroU64,
     path::Path,
     sync::{Arc, Mutex as SyncMutex, OnceLock, Weak},
     time::{Duration, Instant},
@@ -2386,6 +2387,16 @@ impl MetricsSource for NGGateway {
 
     fn channel_snapshot(&self, channel_id: i32) -> Option<ChannelStatsSnapshot> {
         self.southward_manager.get_channel_snapshot(channel_id)
+    }
+
+    fn app_incarnation(&self, app_id: i32) -> Option<NonZeroU64> {
+        self.northward_manager
+            .get_app(app_id)
+            .map(|actor| actor.app_instance_id())
+    }
+
+    fn admit_apps(&self, apps: &[(i32, NonZeroU64)], commit: &mut dyn FnMut()) -> bool {
+        self.northward_manager.admit_app_observations(apps, commit)
     }
 
     fn app_snapshot(&self, app_id: i32) -> Option<NorthwardAppStatsSnapshot> {

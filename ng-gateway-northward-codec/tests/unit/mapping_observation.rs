@@ -1,13 +1,18 @@
 use super::MappingObservation;
+use crate::{
+    mapping::{control::MappingControl, MappingLimits},
+    payload::{compiled::CompiledUplinkPayload, UplinkPayloadConfig},
+};
 use ng_gateway_sdk::{
     delivery_view::DeliveryView,
     northward::{model::AttributeData, NorthwardData},
 };
 use std::{
     cell::Cell,
+    collections::BTreeMap,
     env,
     fs::{self, File},
-    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     path::PathBuf,
     process::{self, Command},
 };
@@ -52,15 +57,16 @@ fn measurement_is_lazy_and_preserves_the_encoder_result() -> StdResult<()> {
                 );
                 if matches!(case, "enabled" | "encode-failed") {
                     let raw = fs::read_to_string(trace)?;
-                    let fields = raw.trim_end().split('\t').collect::<Vec<_>>();
-                    assert_eq!(fields.len(), 8);
-                    assert_eq!(
-                        (&fields[2..5], fields[7]),
-                        (
-                            &["7", "0", "1"][..],
-                            if case == "enabled" { "3" } else { "0" }
-                        )
-                    );
+                    let rows: Vec<_> = raw
+                        .lines()
+                        .map(|line| line.split('\t').collect::<Vec<_>>())
+                        .collect();
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows[0][0], "compile");
+                    assert_eq!(rows[0][5], "1");
+                    assert_eq!((rows[1][0], rows[1][3], rows[1][4]), ("encode", "7", "0"));
+                    assert_eq!(rows[1][5], rows[0][2]);
+                    assert_eq!(rows[1][8], if case == "enabled" { "3" } else { "0" });
                 }
             }
             Ok(())
@@ -74,10 +80,20 @@ fn measurement_is_lazy_and_preserves_the_encoder_result() -> StdResult<()> {
         "fixture",
         Vec::new(),
     ));
+    let config = UplinkPayloadConfig::MappedJson {
+        config: BTreeMap::from([("level".into(), "data".into())]),
+        limits: MappingLimits::default(),
+    };
+    let CompiledUplinkPayload::MappedJson { compiled } =
+        CompiledUplinkPayload::compile(&config, &MappingControl::default())
+            .map_err(IoError::other)?
+    else {
+        return Err(StdErrorKind::InvalidData.into());
+    };
     let evaluated = Cell::new(false);
     let mut sample = MappingObservation::begin(|| {
         evaluated.set(true);
-        (7, DeliveryView::from_data(&data))
+        (7, DeliveryView::from_data(&data), compiled.activation_trace)
     });
     assert_eq!(evaluated.get(), !matches!(case, "disabled" | "open-failed"));
     if case == "write-failed" {
@@ -90,7 +106,6 @@ fn measurement_is_lazy_and_preserves_the_encoder_result() -> StdResult<()> {
             .ok_or(StdErrorKind::InvalidData)?
             .destination = Box::leak(Box::new(read_only));
     }
-    MappingObservation::compile(sample.as_mut(), || ());
     let mut bytes = Vec::new();
     if let Some(sample) = sample {
         let encoded: StdResult<()> = sample.encode(&mut bytes, |output| {

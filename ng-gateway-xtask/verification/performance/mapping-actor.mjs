@@ -118,7 +118,55 @@ async function waitForDrain(command, recipe, trace, appId, routes, waitFor) {
   }
 }
 
-export async function observeMapping(api, token, recipe, app, channelId, allocatorTrace, waitFor, sampleResources, command, contractRole) {
+async function finalEncoding(trace, route, appId, cut, field) {
+  const allocations = await readFile(trace, 'utf8');
+  const active = allocations.slice(0, allocations.lastIndexOf('\n')).split('\n')
+    .map(line => line.split('\t')).filter(row => row[2] === String(appId) && row[7] === '1' && row[8] === route
+      && Number(row[9]) >= cut.first_request_ms && Number(row[9]) <= cut.next_scan_ms);
+  if (field.contractRole === 'baseline') {
+    // Each frozen encoder submission contains the complete device.
+    return Math.max(0, ...active.map(row => Number(row[9])));
+  }
+  const encoded = await readFile(field.codecTrace, 'utf8');
+  const fragments = new Map();
+  for (const line of encoded.slice(0, encoded.lastIndexOf('\n')).split('\n')) {
+    const row = line.split('\t');
+    if (row[0] === 'encode' && row[3] === String(appId) && Number(row[9]) >= cut.first_request_ms) {
+      fragments.set(row[9] + '/' + row[10], Number(row[4]));
+    }
+  }
+  const totals = new Map();
+  for (const row of active) {
+    const points = fragments.get(row[9] + '/' + row[10]);
+    if (points !== undefined) totals.set(row[9], (totals.get(row[9]) ?? 0) + points);
+  }
+  return Math.max(0, ...[...totals].filter(([, count]) => count === field.points).map(([ts]) => Number(ts)));
+}
+
+async function finishSource(api, token, field, appId, channelId, trace, route, waitFor) {
+  // Finish one new, independently witnessed scan. Keep the source and its route active
+  // while waiting for that exact terminal batch and for the sink's broker acknowledgements.
+  const cut = await field.finalScan();
+  if (await field.physicalReads() !== cut.last_read) throw new Error('Independent Modbus read counter differs at cutoff');
+  const published = await waitFor(async () => {
+    const timestamp = await finalEncoding(trace, route, appId, cut, field);
+    if (!timestamp) return false;
+    const queue = await api('GET', '/api/system/resource-quotas/apps/' + appId + '/delivery-queue', undefined, token);
+    if (queue?.progress?.hasPendingWork !== false || BigInt(queue.progress.completions.brokerAcknowledged) === 0n) {
+      return false;
+    }
+    return {timestamp, completions: queue.progress.completions.brokerAcknowledged};
+  }, field.readTimeoutMs, 'the last physical scan on active Kafka route ' + route + ' to reach broker confirmation');
+  try {
+    await setCollection(api, token, channelId, 1, waitFor);
+  } finally {
+    // The field input is already sealed. Let the governed channel stop own the disconnect.
+    field.close();
+  }
+  return {...cut, confirmed_timestamp_ms: published.timestamp, acknowledged_operations: String(published.completions)};
+}
+
+export async function observeMapping(api, token, recipe, app, channelId, allocatorTrace, waitFor, sampleResources, command, contractRole, field) {
   const state = async () => {
     const row = await api('GET', '/api/northward-app/detail/' + app.id, undefined, token);
     if (contractRole === 'baseline') return row;
@@ -138,7 +186,7 @@ export async function observeMapping(api, token, recipe, app, channelId, allocat
   }
   const revision = before.desiredRevision;
   // Retire the first route's work before replacing its application owner.
-  await setCollection(api, token, channelId, 1, waitFor);
+  const cut = await finishSource(api, token, field, app.id, channelId, allocatorTrace, 'a', waitFor);
   const beforeSwitch = await waitForDrain(command, recipe, allocatorTrace, app.id, ['a'], waitFor);
   if (!await api('PUT', '/api/northward-app', {
     ...app.app, id: app.id, expectedRevision: revision, config: kafkaMapping(recipe, 'b'),
@@ -148,17 +196,18 @@ export async function observeMapping(api, token, recipe, app, channelId, allocat
     return current?.configurationState === 'active' && current.appliedRevision === current.desiredRevision &&
       BigInt(current.desiredRevision) > BigInt(revision) && current;
   }, 30_000, 'the changed Kafka configuration to become durable and active');
+  field.open();
   await setCollection(api, token, channelId, 0, waitFor);
   await waitFor(() => emitted('b'), 25_000, 'the changed mapped Kafka encoding');
   await waitFor(async () => (await brokerOffset(command, recipe, 'b')) > 0,
     25_000, 'the independent broker to persist a mapped record for the new revision');
   return { revisions: [before, after].map(({ desiredRevision, appliedRevision, configurationState }) =>
-    ({ desiredRevision, appliedRevision, configurationState })), beforeSwitch: beforeSwitch.a,
+    ({ desiredRevision, appliedRevision, configurationState })), beforeSwitch: beforeSwitch.a, cut,
     resources: { start, end } };
 }
 
-export async function drainMapping(api, token, recipe, channelId, appId, trace, waitFor, command) {
-  // Close the fixture's input after measurement, keeping the original sink alive for its pending sends.
-  await setCollection(api, token, channelId, 1, waitFor);
-  return waitForDrain(command, recipe, trace, appId, ['a', 'b'], waitFor);
+export async function drainMapping(api, token, recipe, channelId, appId, trace, waitFor, command, field) {
+  const cut = await finishSource(api, token, field, appId, channelId, trace, 'b', waitFor);
+  const offsets = await waitForDrain(command, recipe, trace, appId, ['a', 'b'], waitFor);
+  return {cut, offsets};
 }

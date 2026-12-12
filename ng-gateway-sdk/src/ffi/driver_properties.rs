@@ -21,7 +21,7 @@ use crate::{
     transform::Transform,
 };
 
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{key::SnapshotScope, value::data_type::DataType};
 use serde::{ser::SerializeSeq, Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
@@ -204,6 +204,8 @@ pub struct Point<Text = String> {
     pub name: Text,
     pub key: Text,
     pub kind: DataPointType,
+    /// Immutable collection and ingress namespace declared by the issuing driver.
+    pub scope: SnapshotScope,
     pub data_type: DataType,
     pub wire_type: DataType,
     pub logical_type: DataType,
@@ -223,6 +225,7 @@ impl<'a> From<&'a dyn RuntimePoint> for Point<&'a str> {
             name: point.name(),
             key: point.key(),
             kind: point.r#type(),
+            scope: point.snapshot_scope(),
             data_type: point.data_type(),
             wire_type: point.wire_data_type(),
             logical_type: point.logical_data_type(),

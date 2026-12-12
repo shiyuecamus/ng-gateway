@@ -266,6 +266,54 @@
       "target": "lib",
       "name": "log::queue::tests::growth_preserves_fifo",
       "source": "ng-gateway-common/src/log/queue.rs"
+    },
+    {
+      "id": "observation-queue-held-credit",
+      "invariant": "INV07",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::observation_gap_follows_its_accepted_prefix_and_held_frames_consume_capacity",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+    },
+    {
+      "id": "observation-queue-byte-limit",
+      "invariant": "INV07",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::collection_publication::handoff_byte_limit",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs"
+    },
+    {
+      "id": "observation-queue-retirement",
+      "invariant": "INV04",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::collection_publication::handoff_retirement",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs"
+    },
+    {
+      "id": "state-activation-rollback",
+      "invariant": "INV09",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::state::slots::tests::atomic_batch_activation_rolls_back_completely_on_store_failure",
+      "source": "ng-gateway-core/src/southward/state/slots.rs"
+    },
+    {
+      "id": "southward-retirement-owns-closure",
+      "invariant": "INV09",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::process_shutdown_deadline_expiry_retains_the_actual_unclosed_owner",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+    },
+    {
+      "id": "southward-shutdown-original-deadline",
+      "invariant": "INV09",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::process_shutdown_uses_original_deadline_for_installed_and_quarantined_owners",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
     }
   ],
   "baseline_source_paths": {

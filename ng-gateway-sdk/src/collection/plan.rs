@@ -155,14 +155,10 @@ impl CollectionPlan {
         pending_budget: ByteBudget,
     ) -> DriverResult<Arc<Self>> {
         let mut next_slot = 0u32;
-        Self::from_items_with_resolver(items, pending_budget, |_, _, kind| {
+        Self::from_items_with_resolver(items, pending_budget, |_, _, scope| {
             let slot = next_slot;
             next_slot = next_slot.checked_add(1).ok_or_else(capacity)?;
             let key = PointKey::new(slot, NonZeroU32::MIN);
-            let scope = match kind {
-                DataPointType::Telemetry => SnapshotScope::Telemetry,
-                DataPointType::Attribute => SnapshotScope::ClientAttribute,
-            };
             Ok((key, scope))
         })
     }
@@ -174,7 +170,7 @@ impl CollectionPlan {
         mut resolve: F,
     ) -> DriverResult<Arc<Self>>
     where
-        F: FnMut(i32, i32, DataPointType) -> DriverResult<(PointKey, SnapshotScope)>,
+        F: FnMut(i32, i32, SnapshotScope) -> DriverResult<(PointKey, SnapshotScope)>,
     {
         let mut count = 0usize;
         for (device, points) in items {
@@ -187,7 +183,13 @@ impl CollectionPlan {
         resolved.try_reserve_exact(count).map_err(|_| capacity())?;
         for (device, points) in items {
             for point in points.iter() {
-                let (key, scope) = resolve(device.id(), point.id(), point.r#type())?;
+                let declared_scope = point.snapshot_scope();
+                let (key, scope) = resolve(device.id(), point.id(), declared_scope)?;
+                if scope != declared_scope {
+                    return Err(invalid(
+                        "collection point scope differs from its activation",
+                    ));
+                }
                 resolved.push(CollectionPointSpec {
                     device_id: device.id(),
                     point_id: point.id(),
@@ -236,6 +238,9 @@ impl CollectionPlan {
 impl CollectionPointSpec<'_> {
     /// Invalid identities never reach owned key allocation.
     fn validate(self) -> DriverResult<()> {
+        if (self.scope == SnapshotScope::Telemetry) != (self.kind == DataPointType::Telemetry) {
+            return Err(invalid("collection point scope and category disagree"));
+        }
         if self.device_id <= 0 || self.point_id <= 0 || !self.key.is_valid() {
             return Err(invalid("invalid collection point identity"));
         }

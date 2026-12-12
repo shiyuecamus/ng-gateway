@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { createConnection, createServer } from 'node:net';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -13,6 +13,8 @@ import { promisify } from 'node:util';
 import { installDestinations, observeDelivery } from './fanout-actor.mjs';
 import { drainMapping, installMapping, observeMapping } from './mapping-actor.mjs';
 import { monitorResults, observeMonitor, subscribeMonitor } from './monitor-actor.mjs';
+import { openModbusPeerRelay } from './modbus-peer-relay.mjs';
+import { ModbusScanFence } from './modbus-scan-fence.mjs';
 
 const command = promisify(execFile);
 const [request, outputArg] = process.argv.slice(2);
@@ -24,6 +26,7 @@ if (plan.gateway_contract !== undefined && plan.gateway_contract !== 'installed-
 }
 const contractRole = plan.gateway_contract === 'installed-v2' ? 'candidate' : plan.role;
 const mapping = plan.mapping;
+const fieldReadTimeoutMs = 1000;
 const fanout = plan.fanout;
 const monitor = plan.monitor;
 const snapshot = plan.snapshot;
@@ -345,61 +348,6 @@ async function observePeerDrain(peer) {
   }, 5000, `original TCP connections to drain for ${peer.name}`);
 }
 
-/** Hold physical replies until every Gateway channel has applied its durable topology. */
-async function alignPeer(peer) {
-  let released = false;
-  const parked = new Set();
-  const sockets = new Set();
-  const relay = createServer({ pauseOnConnect: true }, client => {
-    sockets.add(client);
-    client.once('error', () => client.destroy());
-    client.once('close', () => {
-      sockets.delete(client);
-      parked.delete(client);
-    });
-    if (!released) {
-      parked.add(client);
-      return;
-    }
-    const upstream = createConnection({ host: '127.0.0.1', port: peer.port });
-    sockets.add(upstream);
-    upstream.once('error', () => {
-      upstream.destroy();
-      client.destroy();
-    });
-    upstream.once('close', () => {
-      sockets.delete(upstream);
-      client.destroy();
-    });
-    client.once('close', () => upstream.destroy());
-    client.pipe(upstream);
-    upstream.pipe(client);
-  });
-  relay.listen(0, '127.0.0.1');
-  await once(relay, 'listening');
-  const coordinates = { name: peer.name, port: relay.address().port, physical_peer_port: peer.port };
-  relays.push({
-    release() {
-      released = true;
-      const discarded = parked.size;
-      // Reconnect after the barrier. Work requested before activation never receives a late reply.
-      for (const client of parked) client.destroy();
-      return { ...coordinates, retired_before_release: discarded };
-    },
-    disconnect() {
-      released = false;
-      for (const socket of sockets) socket.destroy();
-    },
-    async close() {
-      const done = once(relay, 'close');
-      relay.close();
-      for (const socket of sockets) socket.destroy();
-      await done;
-    },
-  });
-  return coordinates;
-}
-
 /** Keep the original route/header and retain only diagnostics that contain no credentials. */
 function apiClient(origin) {
   return async (method, path, data, token, signal = AbortSignal.timeout(30_000)) => {
@@ -504,7 +452,7 @@ async function capturePreparation(api, token, pid, selected, configuration) {
   const phases = [{ phase: 'initial', configuration: await active(), first_peer_read: 1, last_peer_read: initialReads }];
   await markPreparation('off');
   await sleep(preparation.warmup_seconds * 1000);
-  const mark = async phase => {
+  const mark = async (phase, extra = {}) => {
     const previous = await physicalReads(peer);
     await markPreparation(phase);
     const start = await preparationMetrics(selected.id);
@@ -520,19 +468,31 @@ async function capturePreparation(api, token, pid, selected, configuration) {
     await markPreparation('off');
     if (last <= previous || final.accepted <= start.accepted) throw new Error(`No accepted ${phase} collection interval`);
     const configuration = await active();
-    phases.push({ phase, configuration, first_peer_read: previous + 1, last_peer_read: last });
+    phases.push({ phase, configuration, first_peer_read: previous + 1, last_peer_read: last, ...extra });
     await writeFile(join(output, `${phase}-start.prom`), start.raw, { flag: 'wx' });
     await writeFile(join(output, `${phase}-end.prom`), final.raw, { flag: 'wx' });
     return { started_ns: start.observed_ns, finished_ns: final.observed_ns, accepted_samples: final.accepted - start.accepted };
   };
   const resourcesStart = await processResources(pid);
   const throughput = await mark('steady');
-  relay.disconnect();
+  await relay.suspend();
   await observePeerDrain(peer);
   const readyForReconnect = await physicalReads(peer);
-  relay.release();
-  await waitFor(async () => await physicalReads(peer) > readyForReconnect, 25_000, 'a real Modbus read after reconnect');
-  await mark('reconnect');
+  if (preparation.persistent_plan) await markPreparation('reconnect');
+  await relay.resume();
+  try {
+    await waitFor(async () => await physicalReads(peer) > readyForReconnect, 25_000, 'a real Modbus read after reconnect');
+  } catch (failure) {
+    const current = await api('GET', `/api/channel/detail/${selected.id}`, undefined, token);
+    const metrics = await preparationMetrics(selected.id);
+    await writeFile(join(output, 'reconnect-failure.prom'), metrics.raw, { flag: 'wx' });
+    await writeJson('reconnect-failure.json', {
+      configuration: current.configuration, state: current.connectionState,
+      accepted: metrics.accepted, previousPeerRead: readyForReconnect, peerReads: await physicalReads(peer),
+    });
+    throw failure;
+  }
+  await mark('reconnect', {retired_peer_read: readyForReconnect});
   const oldRevision = BigInt(phases.at(-1).configuration.desiredRevision);
   const updated = contractRole === 'baseline' ? {
     ...configuration, id: selected.id,
@@ -547,6 +507,7 @@ async function capturePreparation(api, token, pid, selected, configuration) {
       write_timeout_ms: String(configuration.connectionPolicy.writeTimeoutMs),
     },
   };
+  if (preparation.persistent_plan) await markPreparation('reconfigured');
   if (!await api('PUT', '/api/channel', updated, token)) throw new Error('The changed collection configuration was refused');
   await active(oldRevision);
   await mark('reconfigured');
@@ -611,14 +572,16 @@ const snapshotPublications = join(output, 'snapshot-publications.tsv');
 const snapshotReads = join(output, 'snapshot-readers.tsv');
 const abiTrace = join(output, 'native-abi.tsv');
 const dirtyTrace = join(output, 'dirty-delivery.tsv');
-const hostMeasurement = contractRole === 'candidate' && !mapping &&
-  Boolean(window || preparation || fanout || monitor || snapshot || dirty || nativeAbi);
+const mappedDeliveryTrace = join(output, 'mapping-delivery.tsv');
+const hostMeasurement = contractRole === 'candidate' &&
+  Boolean(mapping || window || preparation || fanout || monitor || snapshot || dirty || nativeAbi);
 const measurementStatus = join(output, 'host-observation.status');
 if (hostMeasurement) env.NG_GATEWAY_OBSERVATION_STATUS = measurementStatus;
 const imageWitness = join(output, 'image-observation.status');
 if (mapping && contractRole === 'candidate') {
   await writeFile(imageWitness, 'valid\n', { flag: 'wx', mode: 0o600 });
   env.NG_GATEWAY_IMAGE_OBSERVATION_VALID = imageWitness;
+  env.NG_GATEWAY_MAPPING_DELIVERY_TRACE = mappedDeliveryTrace;
 }
 if (dirty) env.NG_PHASE01_DIRTY_TRACE = dirtyTrace;
 if (nativeAbi) env.NG_PHASE01_NATIVE_ABI_TRACE = abiTrace;
@@ -696,12 +659,18 @@ try {
       throw new Error('Workbook is assigned to a different registered channel');
     }
     const physical = await startPeer(input.channel);
-    const peer = plan.align_peer_start ? await alignPeer(physical) : physical;
-    if (preparation) relays.at(-1).release();
+    let peer = physical;
+    if (plan.align_peer_start) {
+      const scanFence = mapping ? new ModbusScanFence(plan.points) : undefined;
+      const relay = await openModbusPeerRelay(physical, scanFence);
+      relays.push(relay);
+      peer = relay.coordinates;
+      if (preparation) relay.release();
+    }
     const name = `p01-scale-${input.channel}`;
     const configuration = {
       name, driverId: driver.id, collectionType: 1, period: plan.period_ms, reportType: singleDevice || snapshot ? 1 : 0,
-      connectionPolicy: { connectTimeoutMs: 1000, readTimeoutMs: 1000, writeTimeoutMs: 1000 },
+      connectionPolicy: { connectTimeoutMs: 1000, readTimeoutMs: fieldReadTimeoutMs, writeTimeoutMs: 1000 },
       driverConfig: {
         byteOrder: 0, wordOrder: 0,
         connection: { kind: 'tcp', host: '127.0.0.1', port: peer.port },
@@ -833,13 +802,20 @@ try {
     await writeJson('resident-owners.json', { start: initialResidency, end: await residentOwners() });
   }
   if (mapping) {
+    const relay = relays[0];
+    const field = {
+      points: plan.points, codecTrace, contractRole, readTimeoutMs: fieldReadTimeoutMs,
+      finalScan: () => relay.scanFence.park(), physicalReads: () => physicalReads(peers[0]),
+      close: () => relay.disconnect(), open: () => relay.release(),
+    };
     const observed = await observeMapping(api, token, mapping, app, admitted[0].id, allocatorTrace, waitFor,
-      () => processResources(child.pid), command, contractRole);
+      () => processResources(child.pid), command, contractRole, field);
     await writeJson('mapping-revisions.json', { pid: child.pid, app: app.id, revisions: observed.revisions });
     await writeJson('process-resources.json', observed.resources);
     await writeJson('resident-owners.json', { start: initialResidency, end: await residentOwners() });
-    const drained = await drainMapping(api, token, mapping, admitted[0].id, app.id, allocatorTrace, waitFor, command);
-    await writeJson('mapping-drain.json', {beforeSwitch: observed.beforeSwitch, final: drained});
+    const drained = await drainMapping(api, token, mapping, admitted[0].id, app.id, allocatorTrace, waitFor, command, field);
+    await writeJson('mapping-drain.json', {beforeSwitch: observed.beforeSwitch, final: drained.offsets});
+    await writeJson('mapping-fences.json', {a: observed.cut, b: drained.cut});
   }
   if (fanout) {
     const {resources, ...queues} = await observeDelivery(api, token, fanout, destinations, admitted[0].id, waitFor,
@@ -930,6 +906,8 @@ await writeJson('report.json', {
   ...(snapshot ? { publications_sha256: await checksum(snapshotPublications), readers_sha256: await checksum(snapshotReads) } : {}),
   ...(preparation ? { preparation_sha256: await checksum(preparationTrace) } : {}),
   ...(preparation?.image_allocations ? { preparation_image_sha256: await checksum(preparationImageTrace) } : {}),
-  ...(mapping ? { codec_sha256: await checksum(codecTrace), allocation_sha256: await checksum(allocatorTrace) } : {}),
+  ...(mapping ? { codec_sha256: await checksum(codecTrace), allocation_sha256: await checksum(allocatorTrace),
+    field_fences_sha256: await checksum(join(output, 'mapping-fences.json')) } : {}),
+  ...(mapping && contractRole === 'candidate' ? { delivery_sha256: await checksum(mappedDeliveryTrace) } : {}),
 });
 console.log(`Real ${plan.role} Gateway admitted and collected from ${plan.points} persisted Modbus points`);

@@ -25,7 +25,7 @@ use ng_gateway_domain::{
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlFootprint, PhysicalAuthorityId},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::SessionGeneration,
     sample::Freshness,
     value::{data_type::DataType, NGValue},
 };
@@ -56,6 +56,7 @@ use ng_gateway_sdk::{
     ffi::abi::{
         NgOperationKey, NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
         NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_RETIRED,
+        NG_STATUS_SAMPLE_UNAVAILABLE,
     },
     ingress::{IngressError, SampleIngress},
     revocation,
@@ -609,12 +610,36 @@ async fn verify_collection(
     )?;
     drop(point);
     let ingress_generation = fixture.ingress.generation()?;
+    let capabilities = instance
+        .southward_session_capabilities(1, ingress_generation)?
+        .ok_or("missing negotiated Modbus capabilities")?;
+    let (profile, _) = instance.southward_collection_schedule(1, None)?;
     let plan_key = CollectionPlanCacheKey {
-        activation_generation: ActivationGeneration::initial(),
-        session_generation: SessionGeneration::initial(),
-        capabilities: SessionCapabilities::static_default(),
-        concurrency_profile: 1,
+        activation_generation: version.activation_generation,
+        session_generation: SessionGeneration::from_raw(ingress_generation.session_epoch)
+            .ok_or("invalid connected Modbus session generation")?,
+        capabilities,
+        concurrency_profile: u16::try_from(profile.get())?,
     };
+    let stale_capabilities = SessionCapabilities::static_default();
+    assert_ne!(capabilities, stale_capabilities);
+    let mut obsolete_callback = CollectionPrepareCall::default();
+    assert!(matches!(
+        NativeCollectionPlan::prepare(
+            instance.clone(),
+            1,
+            ingress_generation,
+            CollectionPlanCacheKey {
+                capabilities: stale_capabilities,
+                ..plan_key
+            },
+            devices,
+            Arc::clone(&expected),
+            &mut obsolete_callback,
+        ),
+        Err(FactoryError::Status(NG_STATUS_SAMPLE_UNAVAILABLE))
+    ));
+    assert!(obsolete_callback.entered);
     let mut rejected_callback = CollectionPrepareCall::default();
     assert!(matches!(
         NativeCollectionPlan::prepare(
@@ -642,6 +667,7 @@ async fn verify_collection(
     assert!(accepted_callback.entered);
     let expiry = Duration::from_secs(6);
     let expired = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         Arc::clone(&expected),
         Instant::now(),
         CancellationToken::new(),
@@ -653,6 +679,7 @@ async fn verify_collection(
     drop(expired);
 
     let first = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         Arc::clone(&expected),
         Instant::now() + expiry,
         CancellationToken::new(),
@@ -689,6 +716,7 @@ async fn verify_collection(
     assert_register(fixture, Freshness::Current)?;
 
     let old = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         Arc::clone(&expected),
         Instant::now() + expiry,
         CancellationToken::new(),
@@ -705,6 +733,7 @@ async fn verify_collection(
     drop(collect);
 
     let next = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         expected,
         Instant::now() + expiry,
         CancellationToken::new(),

@@ -7,7 +7,7 @@ use crate::{
     variable::{read_items, write_request, Variable},
 };
 use bytes::{Bytes, BytesMut};
-use std::ops::Range;
+use std::{mem::size_of, ops::Range};
 
 /// Explicit planning bounds supplied by the adapter, independent of socket defaults.
 #[derive(Debug, Clone, Copy)]
@@ -168,6 +168,61 @@ pub struct ReadPlan {
 }
 
 impl ReadPlan {
+    /// Bound simultaneous planning allocations before entering the allocator. Each observation
+    /// intersects at most two partial response slices plus its complete interior slices.
+    /// Four slots per emitted item cover Vec's small-buffer growth and reallocating pushes.
+    pub fn working_heap_bound(
+        config: &PlannerConfig,
+        variables: &[Variable],
+    ) -> Result<usize, Error> {
+        config.admit(variables)?;
+        let n = variables.len();
+        let slice = ((usize::from(config.s7_pdu_len) - 18) & !1).min(8190);
+        let source_bytes = variables.iter().map(|v| v.byte_len()).sum::<usize>();
+        let planned = source_bytes
+            .saturating_add(n.saturating_mul(config.gap_bytes.unwrap_or(0)))
+            .min(config.maximum_result_bytes);
+        let chunks = n.saturating_add(planned / slice);
+        let fragments = n.saturating_mul(2).saturating_add(source_bytes / slice);
+        let work = n
+            .saturating_mul(
+                size_of::<(usize, Variable)>()
+                    + size_of::<Group>()
+                    + size_of::<Variable>()
+                    + size_of::<usize>()
+                    + size_of::<Vec<Fragment>>()
+                    + 6 * size_of::<(usize, Range<usize>)>(),
+            )
+            .saturating_add(
+                chunks.saturating_mul(6 * (size_of::<Variable>() + size_of::<(usize, usize)>())),
+            )
+            .saturating_add(
+                chunks
+                    .min(config.maximum_batches)
+                    .saturating_mul(6 * size_of::<Vec<Variable>>()),
+            )
+            .saturating_add(fragments.saturating_mul(6 * size_of::<Fragment>()));
+        Ok(work)
+    }
+
+    /// All retained Vec backing, including per-observation fragment lists and alias indices.
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.batches.capacity() * size_of::<Vec<Variable>>()
+            + self
+                .batches
+                .iter()
+                .map(|v| v.capacity() * size_of::<Variable>())
+                .sum::<usize>()
+            + self.observations.capacity() * size_of::<Variable>()
+            + self.fragments.capacity() * size_of::<Vec<Fragment>>()
+            + self
+                .fragments
+                .iter()
+                .map(|v| v.capacity() * size_of::<Fragment>())
+                .sum::<usize>()
+            + self.inputs.capacity() * size_of::<usize>()
+    }
+
     /// Group only compatible native ranges, split in native address units and
     /// preserve a complete projection back to every caller's original position.
     pub fn new(config: &PlannerConfig, variables: &[Variable]) -> Result<Self, Error> {

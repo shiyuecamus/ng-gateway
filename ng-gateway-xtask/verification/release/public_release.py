@@ -4,6 +4,8 @@ from hashlib import sha256
 import json
 import re
 import subprocess
+import tomllib
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -38,17 +40,64 @@ def request(url, headers=None):
         return response.headers, data
 
 
-def check_consumers(rows, index, children):
+def consumer_inputs(role, commit, version, *, staged):
+    """Prepare exactly the sources which the detached consumer will compile."""
+    require(role in ROLES and type(staged) is bool, "Unknown SDK consumer role or registry mode")
+    fixture = Path("ng-gateway-xtask/tests/fixtures/policy/AR005/sdk_installation") / role
+    listing = ["ls-tree", "-rz", "--name-only", commit] if commit else ["ls-files", "--cached", "-z"]
+    paths = subprocess.check_output(["git", "--no-replace-objects", *listing, "--", str(fixture)],
+                                    cwd=ROOT, timeout=30).decode().split("\0")[:-1]
+    release = {}
+    for path in paths:
+        if commit:
+            data = subprocess.check_output(["git", "--no-replace-objects", "cat-file", "blob", f"{commit}:{path}"],
+                                           cwd=ROOT, timeout=30)
+        else:
+            data = (ROOT / path).read_bytes()
+        release[Path(path).relative_to(fixture).as_posix()] = data
+    exact_keys(release, {"Cargo.toml", "src/lib.rs"}, f"{role} standalone SDK consumer inputs")
+    manifest = release["Cargo.toml"]
+    if version == VERSION:
+        approved = (Path(__file__).parent / "p01-consumers" / f"{role}.toml").read_bytes()
+        expected = tomllib.loads(manifest.decode())
+        serde = expected["dependencies"]["serde"]
+        require(serde == {"version": "=1.0.229", "features": ["derive"]},
+                "The frozen P01 consumer changed its direct serde declaration")
+        serde["version"] = "1.0.229"
+        require(tomllib.loads(approved.decode()) == expected,
+                f"The approved {role} manifest may update only the frozen serde requirement")
+        manifest = approved
+    dependencies = tomllib.loads(manifest.decode())["dependencies"]
+    for name in ("ng-gateway-sdk", "ng-gateway-models"):
+        if name == "ng-gateway-models" and name not in dependencies:
+            continue
+        require(dependencies.get(name) == f"={version}", f"Consumer lacks the exact {name} release")
+        if staged:
+            declaration = f'{name} = "={version}"'.encode()
+            require(manifest.count(declaration) == 1, f"Ambiguous {name} staging declaration")
+            replacement = f'{name} = {{ version = "={version}", registry = "sdk-stage" }}'
+            manifest = manifest.replace(declaration, replacement.encode())
+    compiled = {**release, "Cargo.toml": manifest}
+    binding = {kind: {name: sha256(data).hexdigest() for name, data in files.items()}
+               for kind, files in (("release", release), ("compiled", compiled))}
+    return compiled, binding
+
+
+def check_consumers(rows, index, children, *, commit, version, staged):
     """Match each recorded run to the immutable reference host and its real case outcomes."""
     coordinates = [(row["platform"], row["role"]) for row in rows]
     exact_keys(coordinates, {(platform, role) for platform in LINUX for role in ROLES}, "anonymous consumer runs")
     hosts = {}
+    inputs = {role: consumer_inputs(role, commit, version, staged=staged)[1] for role in ROLES}
     for row in rows:
         platform, role = row["platform"], row["role"]
         require(row["anonymous"] is True and row["empty_cache"] is True
                 and row["outside_workspace"] is True and row["index_digest"] == index
                 and row["manifest_digest"] == children[platform]
-                and SHA256.fullmatch(row["consumer_source_sha256"])
+                and row["consumer_inputs"] == inputs[role]
+                and SHA256.fullmatch(row["resolved_serde"]["checksum"])
+                and row["resolved_serde"]["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+                and row["resolved_serde"]["version"]
                 and SHA256.fullmatch(row["consumer_lock_sha256"]) and row["host_run_id"],
                 f"Anonymous {platform} {role} build or test host identity is missing")
         require(hosts.setdefault(platform, row["host_run_id"]) == row["host_run_id"],
@@ -185,9 +234,9 @@ def verify_publication(result, source_sha256):
     children = image.get("manifests", {})
     exact_keys(children.keys(), LINUX, "public SDK reference platforms")
     require(all(DIGEST.fullmatch(value) for value in children.values()), "Missing public SDK platform manifest digest")
-    check_consumers(result.get("consumers", []), index, children)
     commit = publication_commit()
     require(result["source_commit"] == commit, "The public release belongs to another frozen checkout")
+    check_consumers(result.get("consumers", []), index, children, commit=commit, version=VERSION, staged=False)
     if "release_inputs_sha256" in result:
         from build_receipt import source_identity
 

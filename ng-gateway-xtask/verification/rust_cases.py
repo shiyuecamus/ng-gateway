@@ -43,6 +43,27 @@ def select_packages(metadata, cases):
     return selected
 
 
+def cargo_binary_bindings(events, artifacts):
+    """Resolve each package's normal binaries for a direct Cargo libtest invocation."""
+    packages = defaultdict(dict)
+    for row in events:
+        if (row.get("reason") != "compiler-artifact" or not row.get("executable")
+                or row["profile"]["test"] or row["target"]["kind"] != ["bin"]):
+            continue
+        path = Path(row["executable"])
+        require(path.parent == artifacts / "release" and path.resolve(strict=True) == path and path.is_file(),
+                f"The selected package binary escaped its build: {path}")
+        programs = packages[row["manifest_path"]]
+        require(programs.setdefault(row["target"]["name"], path) == path, "Ambiguous Cargo package binary")
+    return packages
+
+
+def cargo_test_environment(programs):
+    """Recreate Cargo's runtime selection when replaying one exact test binary."""
+    return {**{key: value for key, value in os.environ.items() if not key.startswith("CARGO_BIN_EXE_")},
+            **{f"CARGO_BIN_EXE_{name}": str(path) for name, path in programs.items()}}
+
+
 def artifact_paths(output, selected, target_directory):
     """Require one actual libtest executable in the expected Cargo profile and directory."""
     entries = defaultdict(set)
@@ -146,9 +167,13 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
         identity, events = receipt.identity, directory / "cargo-artifacts.stdout"
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     artifacts = artifact_paths(events, bindings, target)
+    product_root = Path(receipt.manifest["artifact_target"]) if receipt else target
+    programs = cargo_binary_bindings(build_events(events), product_root)
+    by_case = {key: programs.get(package["manifest_path"], {}) for key, (package, _) in bindings.items()}
+    case_files = set(artifacts.values()) | {path for group in by_case.values() for path in group.values()}
 
     def artifact_inputs():
-        return {path: digest(path) for path in set(artifacts.values())}
+        return {path: digest(path) for path in case_files}
 
     binaries = artifact_inputs()
     if receipt is not None:
@@ -168,7 +193,7 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
             try:
                 status, output = run_recorded(
                     [str(path), case["name"], "--exact", "--test-threads=1"],
-                    directory / f"case-{case['id']}", cwd=roots[key],
+                    directory / f"case-{case['id']}", cwd=roots[key], environment=cargo_test_environment(by_case[key]),
                 )
             except subprocess.TimeoutExpired:
                 outcome = "TIMEOUT"

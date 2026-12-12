@@ -20,13 +20,19 @@ use ng_gateway_models::collection::CollectionPlanCacheKey;
 use ng_gateway_native::operation::{CollectionPrepareCall, NativeCollectionPlan};
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
-    collection::{compiled::CompiledProtocolPlan, plan::CollectionPlan, CollectionIdentity},
+    admission::ByteLease,
+    allocation::Buffer,
+    collection::{
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        plan::CollectionPlan,
+        CollectionIdentity,
+    },
     ingress::IngressGeneration,
-    southward::{CollectItem, CollectionGroupKey, RuntimeDevice, RuntimePoint},
+    southward::{types::Status, CollectItem},
 };
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    ops::Range,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -45,7 +51,7 @@ pub(crate) enum CompiledGroupBackend {
 /// One compiled scheduled group inside a channel's [`CompiledChannelPlan`].
 pub(crate) struct CompiledGroupPlan {
     /// Database device IDs covered by this group (for low-cardinality metric recording).
-    pub(crate) device_ids: Box<[i32]>,
+    pub(crate) device_ids: Buffer<i32>,
     /// Pre-validated immutable expected-point plan shared across every tick.
     pub(crate) expected: Arc<CollectionPlan>,
     /// Compiled protocol-level batching/addressing plan.
@@ -72,9 +78,11 @@ pub(crate) struct CompiledChannelPlan {
     /// Pre-resolved collector concurrency limit (`profile.get()`).
     pub(crate) max_in_flight: usize,
     /// Compiled scheduled groups in deterministic order.
-    pub(crate) groups: Box<[CompiledGroupPlan]>,
-    /// Total protocol-reported retained bytes across all groups.
-    pub(crate) retained_bytes: usize,
+    pub(crate) groups: Buffer<CompiledGroupPlan>,
+    /// Host-visible native handle storage or the fixture's reported protocol bytes.
+    pub(crate) backend_bytes: usize,
+    /// The shared plan header remains admitted until its last cached or in-flight owner drops.
+    _lease: ByteLease,
 }
 
 /// Per-channel collection plan cache with exact invalidation and compile telemetry.
@@ -125,23 +133,23 @@ impl ChannelCollectionPlanner {
         &self,
         request: CollectionPlanRequest<'_>,
     ) -> NGResult<Arc<CompiledChannelPlan>> {
-        if let Some(existing) = self.cached.lock().as_ref() {
+        let mut slot = self.cached.lock();
+        if let Some(existing) = slot.as_ref() {
             if existing.cache_key == request.cache_key {
                 return Ok(Arc::clone(existing));
             }
+            // Only actual executions retain credit after their key is invalidated.
+            slot.take();
+            self.invalidation_count.fetch_add(1, Ordering::Relaxed);
         }
 
         let compiled = compile_channel_plan(request)?;
         debug!(
             channel_id = request.channel_id,
             groups = compiled.groups.len(),
-            retained_bytes = compiled.retained_bytes,
+            backend_bytes = compiled.backend_bytes,
             "Compiled capability-fenced channel collection plan"
         );
-        let mut slot = self.cached.lock();
-        if slot.is_some() {
-            self.invalidation_count.fetch_add(1, Ordering::Relaxed);
-        }
         self.compile_count.fetch_add(1, Ordering::AcqRel);
         *slot = Some(Arc::clone(&compiled));
         Ok(compiled)
@@ -168,9 +176,9 @@ pub(crate) struct CollectionPlanRequest<'a> {
 }
 
 struct DeviceEntry {
-    device_id: i32,
-    runtime_device: Arc<dyn RuntimeDevice>,
-    points: Arc<[Arc<dyn RuntimePoint>]>,
+    group: Option<[u8; 16]>,
+    id: i32,
+    item: CollectItem,
 }
 
 fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<CompiledChannelPlan>> {
@@ -183,49 +191,68 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
         ingress,
         southward_manager,
     } = request;
-    let device_ids = southward_manager.get_collectable_device_ids(channel_id);
-    let mut entries = Vec::with_capacity(device_ids.len());
-    for device_id in device_ids {
-        let runtime_device = {
-            let dev = southward_manager
-                .get_device(device_id)
-                .ok_or_else(|| NGError::Error(format!("Device {device_id} not found")))?;
+    let sdk_budget = southward_manager.runtime.pending_ingress.sdk();
+    let state = ingress.load_state_full().ok_or_else(|| {
+        NGError::InvalidStateError(format!("Channel {channel_id} has no installed state"))
+    })?;
+    let owner = PlanLayout::shared::<CompiledChannelPlan>()
+        .reserve(sdk_budget)
+        .map_err(|error| NGError::DriverError(error.to_string()))?;
+    let mut entries = Buffer::try_with_capacity(sdk_budget, state.topology.devices.len())?;
+    for device in &state.topology.devices {
+        let id = device.device_id;
+        let model = {
+            let dev = southward_manager.get_device(id).ok_or_else(|| {
+                NGError::InvalidStateError(format!("Collection device {id} is no longer installed"))
+            })?;
+            if dev.status != Status::Enabled {
+                continue;
+            }
             Arc::clone(&dev.config)
         };
-        let points = southward_manager
-            .runtime
-            .index
-            .readable_device_points(device_id);
-        if points.is_empty() {
-            continue;
+        let points = southward_manager.runtime.index.readable_device_points(id);
+        if !points.is_empty() {
+            let group = driver
+                .collection_group_key(model.as_ref())
+                .map_err(|error| NGError::DriverError(error.to_string()))?
+                .map(|key| key.0);
+            entries.try_push_with(|| DeviceEntry {
+                group,
+                id,
+                item: (model, points),
+            })?;
         }
-        entries.push(DeviceEntry {
-            device_id,
-            runtime_device,
-            points,
-        });
     }
-
-    if entries.is_empty() {
-        return Ok(Arc::new(CompiledChannelPlan {
-            cache_key,
-            max_in_flight,
-            groups: Box::new([]),
-            retained_bytes: 0,
-        }));
+    drop(state);
+    entries.sort_unstable_by_key(|entry| (entry.group, entry.id));
+    let same_group = |a: &DeviceEntry, b: &DeviceEntry| a.group.is_some() && a.group == b.group;
+    let mut ranges = Buffer::try_with_capacity(sdk_budget, entries.chunk_by(same_group).count())?;
+    let mut offset = 0;
+    for group in entries.chunk_by(same_group) {
+        let end = offset + group.len();
+        ranges.try_push_with(|| offset..end)?;
+        offset = end;
     }
-
-    let raw_groups = build_grouped_items(driver, entries)?;
-    let mut compiled_groups = Vec::with_capacity(raw_groups.len());
-    let mut total_retained = 0usize;
-    let sdk_budget = southward_manager.runtime.pending_ingress.sdk();
-
-    for items in raw_groups {
+    // Preserve protocol-group priority and each group's minimum configured device ID.
+    ranges.sort_unstable_by_key(|r: &Range<usize>| {
+        (entries[r.start].group.is_none(), entries[r.start].id)
+    });
+    let mut items = Buffer::try_with_capacity(sdk_budget, entries.len())?;
+    for entry in entries {
+        items.try_push_with(|| entry.item)?;
+    }
+    let mut compiled_groups = Buffer::try_with_capacity(sdk_budget, ranges.len())?;
+    let mut backend_bytes = 0usize;
+    for range in ranges {
+        let group = &items[range];
         let probe = Probe::offer();
         let expected = ingress
-            .collection_plan(&items, probe)
+            .collection_plan(group, probe)
             .map_err(|error| NGError::DriverError(error.to_string()))?;
-        let device_ids: Box<[i32]> = items.iter().map(|(dev, _)| dev.id()).collect();
+        let mut device_ids = Buffer::try_with_capacity(sdk_budget, group.len())?;
+        for (dev, _) in group {
+            device_ids.try_push_with(|| dev.id())?;
+        }
 
         let (backend, group_bytes) = match driver.backend() {
             ComponentBackend::Native(native) => {
@@ -238,7 +265,7 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
                 };
                 let prepare = |callback: &mut CollectionPrepareCall| {
                     native.prepare_collection(
-                        &items,
+                        group,
                         Arc::clone(&expected),
                         generation,
                         cache_key,
@@ -255,64 +282,27 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
             }
             ComponentBackend::Fixture(fixture) => {
                 let protocol_plan = fixture
-                    .compile_collection_plan(generation, &items, &expected, cache_key, sdk_budget)
+                    .compile_collection_plan(generation, group, &expected, cache_key, sdk_budget)
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
                 let bytes = protocol_plan.retained_bytes();
                 (CompiledGroupBackend::Fixture(protocol_plan), bytes)
             }
         };
 
-        total_retained = total_retained.saturating_add(group_bytes);
-        compiled_groups.push(CompiledGroupPlan {
+        backend_bytes = backend_bytes.saturating_add(group_bytes);
+        compiled_groups.try_push_with(|| CompiledGroupPlan {
             device_ids,
             expected,
             backend,
             first_use_probe: Mutex::new(probe),
-        });
+        })?;
     }
 
     Ok(Arc::new(CompiledChannelPlan {
         cache_key,
         max_in_flight,
-        groups: compiled_groups.into_boxed_slice(),
-        retained_bytes: total_retained,
+        groups: compiled_groups,
+        backend_bytes,
+        _lease: owner,
     }))
-}
-
-fn build_grouped_items(
-    driver: &RuntimeDriver,
-    entries: Vec<DeviceEntry>,
-) -> NGResult<Vec<Vec<CollectItem>>> {
-    let mut keyed: HashMap<CollectionGroupKey, Vec<DeviceEntry>> = HashMap::new();
-    let mut singles: Vec<DeviceEntry> = Vec::new();
-
-    for entry in entries {
-        match driver
-            .collection_group_key(entry.runtime_device.as_ref())
-            .map_err(|error| NGError::DriverError(error.to_string()))?
-        {
-            Some(key) => keyed.entry(key).or_default().push(entry),
-            None => singles.push(entry),
-        }
-    }
-
-    let mut groups = Vec::with_capacity(keyed.len() + singles.len());
-    let mut keyed_vec: Vec<(CollectionGroupKey, Vec<DeviceEntry>)> = keyed.into_iter().collect();
-    keyed_vec.sort_by_key(|(_, entries)| entries.iter().map(|e| e.device_id).min().unwrap_or(0));
-
-    for (_, mut vec) in keyed_vec {
-        vec.sort_by_key(|entry| entry.device_id);
-        let items: Vec<CollectItem> = vec
-            .into_iter()
-            .map(|entry| (entry.runtime_device, entry.points))
-            .collect();
-        if !items.is_empty() {
-            groups.push(items);
-        }
-    }
-    singles.sort_by_key(|entry| entry.device_id);
-    for entry in singles {
-        groups.push(vec![(entry.runtime_device, entry.points)]);
-    }
-    Ok(groups)
 }

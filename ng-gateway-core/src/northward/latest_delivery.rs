@@ -2,11 +2,13 @@
 //! bounded replaceable retry timers, shared canonical sample admission, and full
 //! generation fencing (P06.2–P06.8).
 
+use super::mapped_delivery_observation::MappingDeliveryTrace;
 use crate::{
     dirty_observation,
     native_operation::ComponentBackend,
     northward::canonical_batch::{
         measure_json_bytes, CanonicalPointEntry, CanonicalSampleBatch, RevisionToken,
+        SelectedPoints,
     },
 };
 use ng_gateway_domain::{
@@ -21,29 +23,29 @@ use ng_gateway_domain::{
 };
 use ng_gateway_models::{
     generation::{RepairGeneration, RouteGeneration, SessionGeneration},
-    key::{DeviceKey, PointKey as GlobalPointKey, SnapshotScope},
+    key::{DeviceKey, PointKey, SnapshotScope},
     sample::SampleOrigin,
     value::NGValue,
 };
-use ng_gateway_runtime::{
-    admission::DataLease,
-    allocation::{Buffer, Shared},
-};
+use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{
     admission::DataLease as SdkDataLease,
     allocation::Shared as SdkShared,
     delivery::{
         DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryReceipt, DeliveryRequest,
     },
+    delivery_view::DeliverySelection,
+    ingress::IngressGeneration,
     northward::{model::QueuePolicy, NorthwardData},
 };
 use serde::Serialize;
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::{Debug, Formatter, Result as FmtResult},
     hash::{Hash, Hasher},
     mem,
     num::NonZeroU64,
+    ops::Bound,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -53,21 +55,13 @@ use uuid::Uuid;
 /// large device cannot starve smaller devices sharing the same sink.
 const MAX_POINTS_PER_QUANTUM: usize = 256;
 
-/// Logical point slot key inside one sink's latest-state ledger.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct DeliveryPointKey {
-    device_id: i32,
-    scope: SnapshotScope,
-    point_id: i32,
-}
-
 /// Compatibility group key guaranteeing all ready points inside one [`ReadyGroup`]
 /// can be batched together without scanning incompatible devices, scopes, frozen
 /// contexts, or configuration/session generations (P06.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DeliveryGroupKey {
     device_id: i32,
-    device_key: Option<DeviceKey>,
+    device_key: DeviceKey,
     scope: SnapshotScope,
     context_fingerprint: u64,
     source_generation_fingerprint: u64,
@@ -92,9 +86,6 @@ fn source_generation_fingerprint(origin: &SampleOrigin) -> u64 {
     hasher.finish()
 }
 
-/// Sorted by device ID; each device's point buffer is sorted by `(scope, point ID)`.
-pub(super) type SnapshotRoster = Buffer<(i32, Buffer<(SnapshotScope, i32)>)>;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScheduleState {
     /// Clean, in-flight, or permanently blocked.
@@ -109,6 +100,8 @@ struct PointSlot {
     latest: Option<Arc<CanonicalPointEntry>>,
     in_flight: Option<Uuid>,
     dirty: bool,
+    /// Largest batch still eligible for this point after an unsent encoding refusal.
+    batch_limit: usize,
     schedule: ScheduleState,
     blocked: Option<BlockedRevision>,
 }
@@ -124,7 +117,7 @@ impl PointSlot {
 #[derive(Default)]
 struct ReadyGroup {
     /// Dirty ready points belonging strictly to this compatibility group.
-    points: VecDeque<DeliveryPointKey>,
+    points: VecDeque<PointKey>,
     /// Ensures this group appears at most once in `LatestDelivery::runnable_groups`.
     in_runnable: bool,
 }
@@ -134,15 +127,15 @@ struct ReadyGroup {
 #[derive(Default)]
 struct RetryTimerIndex {
     /// Ordered by earliest `retry_at`, tie-broken by monotonic sequence and key.
-    due: BTreeSet<(Instant, u64, DeliveryPointKey)>,
+    due: BTreeSet<(Instant, u64, PointKey)>,
     /// Exact active `(retry_at, seq)` per point for O(log D) replacement or cancellation.
-    by_point: HashMap<DeliveryPointKey, (Instant, u64)>,
+    by_point: HashMap<PointKey, (Instant, u64)>,
     next_seq: u64,
 }
 
 impl RetryTimerIndex {
     /// Schedule or replace the retry timer for `key` without accumulating duplicates.
-    fn upsert(&mut self, key: DeliveryPointKey, retry_at: Instant) {
+    fn upsert(&mut self, key: PointKey, retry_at: Instant) {
         if let Some((prev_at, prev_seq)) = self.by_point.remove(&key) {
             self.due.remove(&(prev_at, prev_seq, key));
         }
@@ -153,7 +146,7 @@ impl RetryTimerIndex {
     }
 
     /// Cancel any active retry timer for `key` in O(log D).
-    fn remove(&mut self, key: &DeliveryPointKey) -> bool {
+    fn remove(&mut self, key: &PointKey) -> bool {
         if let Some((prev_at, prev_seq)) = self.by_point.remove(key) {
             self.due.remove(&(prev_at, prev_seq, *key));
             true
@@ -163,7 +156,7 @@ impl RetryTimerIndex {
     }
 
     /// Pop only entries with `retry_at <= now` (`O(due * log D)`), never scanning future entries.
-    fn pop_due(&mut self, now: Instant, mut visit: impl FnMut(DeliveryPointKey)) {
+    fn pop_due(&mut self, now: Instant, mut visit: impl FnMut(PointKey)) {
         while let Some(&(at, seq, key)) = self.due.first() {
             if at > now {
                 break;
@@ -268,6 +261,7 @@ pub(crate) enum CompletionOutcome {
     Confirmed,
     NotApplicable,
     Retry,
+    Split,
     Blocked,
     Obsolete,
 }
@@ -300,7 +294,27 @@ struct DeliveryObservations {
 /// generational point keys, and sample revisions.
 struct AttemptRecord {
     fencing: DeliveryFencing,
-    revisions: Vec<(DeliveryPointKey, Option<GlobalPointKey>, RevisionToken)>,
+    revisions: Vec<(PointKey, RevisionToken)>,
+}
+
+/// Outstanding position in an authoritative device replay. A new refusal during
+/// traversal requests another pass after the current one reaches its end.
+#[derive(Default)]
+struct DeviceRepair {
+    lifecycle: bool,
+    offset: u32,
+    rearmed: bool,
+    single_point: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RepairPosition {
+    pub lifecycle: bool,
+    pub device_id: i32,
+    pub offset: u32,
+    incarnation: Option<(DeviceKey, Option<IngressGeneration>)>,
+    pub limit: u32,
+    pub route: RouteGeneration,
 }
 
 /// Latest values and destination confirmation are deliberately different states.
@@ -318,7 +332,10 @@ pub(crate) struct LatestDelivery {
     repair_generation: RepairGeneration,
     /// Fail-closed latch set if generation advancement ever reaches `u64::MAX`.
     fencing_exhausted: bool,
-    points: HashMap<DeliveryPointKey, PointSlot>,
+    points: HashMap<PointKey, PointSlot>,
+    /// Confirmed entries whose authoritative source can reconstruct a reconnect replay.
+    reclaimable: BTreeSet<PointKey>,
+    source_replay_required: bool,
     /// Compatibility groups holding ready points (`O(1)` lookup per group).
     groups: HashMap<DeliveryGroupKey, ReadyGroup>,
     /// Device-to-group reverse index for O(groups_for_device) unblocking when lifecycle barriers clear.
@@ -329,7 +346,11 @@ pub(crate) struct LatestDelivery {
     retry_timers: RetryTimerIndex,
     /// Per-sink independent repair set for devices deferred by this sink's own backpressure
     /// or pre-announcement state, never re-dirtying healthy sinks via southward `DirtyQueue`.
-    repair_devices: BTreeSet<i32>,
+    announced: HashMap<i32, (DeviceKey, Option<IngressGeneration>)>,
+    repair_devices: BTreeMap<i32, DeviceRepair>,
+    repair_after: Option<i32>,
+    sweep_slot: Option<usize>,
+    repeat_sweep: bool,
     attempts: HashMap<Uuid, AttemptRecord>,
     /// Point slots with dirty or still-owned in-flight work.
     pending_latest: usize,
@@ -367,11 +388,17 @@ impl LatestDelivery {
             repair_generation: RepairGeneration::initial(),
             fencing_exhausted: false,
             points: HashMap::new(),
+            reclaimable: BTreeSet::new(),
+            source_replay_required: false,
             groups: HashMap::new(),
             device_groups: HashMap::new(),
             runnable_groups: VecDeque::new(),
             retry_timers: RetryTimerIndex::default(),
-            repair_devices: BTreeSet::new(),
+            announced: HashMap::new(),
+            repair_devices: BTreeMap::new(),
+            repair_after: None,
+            sweep_slot: None,
+            repeat_sweep: false,
             attempts: HashMap::new(),
             pending_latest: 0,
             pending_since: None,
@@ -415,18 +442,7 @@ impl LatestDelivery {
 
     /// Verify two sinks share the exact same [`CanonicalPointEntry`] allocation for `(device_id, scope, point_id)`.
     #[cfg(test)]
-    pub(super) fn shares_point_entry_with(
-        &self,
-        other: &Self,
-        device_id: i32,
-        scope: SnapshotScope,
-        point_id: i32,
-    ) -> bool {
-        let key = DeliveryPointKey {
-            device_id,
-            scope,
-            point_id,
-        };
+    pub(super) fn shares_point_entry_with(&self, other: &Self, key: PointKey) -> bool {
         match (
             self.points.get(&key).and_then(|s| s.latest.as_ref()),
             other.points.get(&key).and_then(|s| s.latest.as_ref()),
@@ -438,34 +454,160 @@ impl LatestDelivery {
 
     /// Record a device ID that requires independent local snapshot repair for this sink only.
     pub(crate) fn mark_repair_device(&mut self, device_id: i32) {
-        let cap = (self.policy.latest_capacity as usize).max(1024);
-        if self.repair_devices.len() < cap || self.repair_devices.contains(&device_id) {
-            self.repair_devices.insert(device_id);
+        if let Some(job) = self.repair_devices.get_mut(&device_id) {
+            job.rearmed = true;
+        } else if self.repair_devices.len() < self.repair_capacity() {
+            self.repair_devices
+                .insert(device_id, DeviceRepair::default());
+        } else {
+            self.request_sweep();
         }
     }
 
-    /// Check whether this sink has deferred devices waiting for local snapshot repair.
+    pub(super) fn defer_announcement(&mut self, device_id: i32) -> bool {
+        if !self.repair_devices.contains_key(&device_id)
+            && self.repair_devices.len() >= self.repair_capacity()
+        {
+            self.request_sweep();
+            return false;
+        }
+        self.repair_devices.entry(device_id).or_default().lifecycle = true;
+        true
+    }
+
+    fn repair_capacity(&self) -> usize {
+        (self.policy.latest_capacity as usize).max(1)
+    }
+
+    pub(super) fn set_announcement(
+        &mut self,
+        id: i32,
+        key: DeviceKey,
+        source: Option<IngressGeneration>,
+    ) {
+        if self.announced.insert(id, (key, source)) != Some((key, source)) {
+            self.repair_devices.remove(&id);
+        }
+        self.mark_repair_device(id);
+    }
+
+    pub(super) fn is_announced(
+        &self,
+        id: i32,
+        key: DeviceKey,
+        source: Option<IngressGeneration>,
+    ) -> bool {
+        self.announced.get(&id) == Some(&(key, source))
+    }
+
+    pub(super) fn repair_count(&self) -> usize {
+        self.repair_devices.len()
+    }
+
+    pub(super) fn route_generation(&self) -> RouteGeneration {
+        self.route_generation
+    }
+
+    pub(super) fn request_sweep(&mut self) {
+        if self.sweep_slot.is_some() {
+            self.repeat_sweep = true;
+        } else {
+            self.sweep_slot = Some(0);
+        }
+    }
+
+    /// Walk the published directory only on explicit overflow or contention.
+    /// Never advance past a live target until its bounded marker is present.
+    pub(super) fn refill_repairs(
+        &mut self,
+        slots: usize,
+        mut authorized_id: impl FnMut(usize) -> Option<i32>,
+    ) {
+        let Some(mut index) = self.sweep_slot else {
+            return;
+        };
+        let stop = index.saturating_add(64).min(slots);
+        while index < stop {
+            if let Some(id) = authorized_id(index) {
+                if !self.repair_devices.contains_key(&id) {
+                    if self.repair_devices.len() >= self.repair_capacity() {
+                        break;
+                    }
+                    self.repair_devices.insert(id, DeviceRepair::default());
+                }
+            }
+            index += 1;
+        }
+        self.sweep_slot = if index < slots {
+            Some(index)
+        } else if mem::take(&mut self.repeat_sweep) {
+            Some(0)
+        } else {
+            None
+        };
+    }
+
     pub(crate) fn has_repair_devices(&self) -> bool {
-        !self.repair_devices.is_empty()
+        self.sweep_slot.is_some() || !self.repair_devices.is_empty()
     }
 
-    /// Pop up to `limit` deferred devices for bounded cursor repair on this sink's worker.
-    pub(crate) fn take_repair_devices(&mut self, limit: usize) -> Vec<i32> {
-        let mut out = Vec::with_capacity(limit.min(self.repair_devices.len()));
-        while out.len() < limit {
-            let Some(device_id) = self.repair_devices.pop_first() else {
-                break;
-            };
-            out.push(device_id);
+    pub(super) fn next_repair(&mut self) -> Option<RepairPosition> {
+        let next = self
+            .repair_after
+            .and_then(|after| {
+                self.repair_devices
+                    .range((Bound::Excluded(after), Bound::Unbounded))
+                    .next()
+            })
+            .or_else(|| self.repair_devices.first_key_value())?;
+        let (&device_id, job) = next;
+        self.repair_after = Some(device_id);
+        Some(RepairPosition {
+            device_id,
+            offset: job.offset,
+            lifecycle: job.lifecycle,
+            incarnation: self.announced.get(&device_id).copied(),
+            limit: if job.single_point {
+                1
+            } else {
+                self.policy.latest_capacity.clamp(1, 64)
+            },
+            route: self.route_generation,
+        })
+    }
+
+    pub(super) fn finish_repair(
+        &mut self,
+        position: RepairPosition,
+        next: Option<u32>,
+        admitted: bool,
+    ) {
+        if position.route != self.route_generation
+            || position.incarnation != self.announced.get(&position.device_id).copied()
+        {
+            return;
         }
-        out
+        let Some(job) = self.repair_devices.get_mut(&position.device_id) else {
+            return;
+        };
+        if !admitted {
+            job.single_point = true;
+            return;
+        }
+        if let Some(offset) = next {
+            job.offset = offset;
+        } else if job.rearmed {
+            *job = DeviceRepair::default();
+        } else {
+            self.repair_devices.remove(&position.device_id);
+        }
     }
 
     fn device_blocked(&self, device_id: i32) -> bool {
         self.lifecycle_barriers.contains_key(&device_id) || self.replay_needed.contains(&device_id)
     }
 
-    fn enqueue_ready(&mut self, key: DeliveryPointKey, group_key: DeliveryGroupKey) {
+    fn enqueue_ready(&mut self, key: PointKey, group_key: DeliveryGroupKey) {
         let device_blocked = self.device_blocked(group_key.device_id);
         let group = self.groups.entry(group_key).or_default();
         group.points.push_back(key);
@@ -676,7 +818,6 @@ impl LatestDelivery {
                 "delivery payload exceeds retained budget".into(),
             ));
         }
-        let max_payload_bytes = self.policy.delivery_max_payload_bytes as usize;
         let mut proposed_bytes = self.latest_bytes;
         let mut proposed_count = self.points.len();
         for entry in batch.entries.iter() {
@@ -686,17 +827,7 @@ impl LatestDelivery {
                 ));
             }
             let entry_bytes = entry.encoded_bytes();
-            if entry_bytes > max_payload_bytes {
-                return Err(NGError::Error(
-                    "delivery payload exceeds budget or cannot serialize: delivery payload exceeds byte limit"
-                        .into(),
-                ));
-            }
-            let key = DeliveryPointKey {
-                device_id: entry.device_id,
-                scope: entry.scope,
-                point_id: entry.point_id,
-            };
+            let key = entry.point_key;
             if let Some(slot) = self.points.get(&key) {
                 if let Some(current) = &slot.latest {
                     if entry.token.precedes(&current.token) {
@@ -710,6 +841,30 @@ impl LatestDelivery {
             proposed_bytes = proposed_bytes
                 .checked_add(entry_bytes)
                 .ok_or_else(|| NGError::Error("latest delivery byte accounting overflow".into()))?;
+        }
+        let slot_limit = self.policy.latest_capacity as usize;
+        let byte_limit =
+            retained_budget.saturating_sub(self.event_bytes.saturating_add(self.lifecycle_bytes));
+        let mut reclaim = Vec::new();
+        if !self.reclaimable.is_empty()
+            && (proposed_count > slot_limit || proposed_bytes > byte_limit)
+        {
+            let incoming: HashSet<_> = batch.entries.iter().map(|entry| entry.point_key).collect();
+            for key in &self.reclaimable {
+                if incoming.contains(key) {
+                    continue;
+                }
+                let Some(latest) = self.points.get(key).and_then(|slot| slot.latest.as_ref())
+                else {
+                    continue;
+                };
+                reclaim.push(*key);
+                proposed_count -= 1;
+                proposed_bytes -= latest.encoded_bytes();
+                if proposed_count <= slot_limit && proposed_bytes <= byte_limit {
+                    break;
+                }
+            }
         }
         if proposed_count > self.policy.latest_capacity as usize {
             let refusals = &mut self.observations.refusals.latest_slots.0;
@@ -726,18 +881,42 @@ impl LatestDelivery {
             return Ok(false);
         }
 
+        for key in reclaim {
+            if let Some(latest) = self.points.remove(&key).and_then(|slot| slot.latest) {
+                self.latest_bytes -= latest.encoded_bytes();
+                self.source_replay_required = true;
+            }
+            self.reclaimable.remove(&key);
+        }
         self.snapshot_admissions = self.snapshot_admissions.saturating_add(1);
+        if let Some(trace) = MappingDeliveryTrace::active() {
+            let accepted = batch.entries.iter().filter_map(|entry| {
+                let previous = self
+                    .points
+                    .get(&entry.point_key)
+                    .and_then(|slot| slot.latest.as_deref());
+                if previous.is_some_and(|old| entry.token.precedes(&old.token)) {
+                    return None;
+                }
+                let predecessor = previous
+                    .filter(|old| old.token.origin == entry.token.origin)
+                    .map_or(0, |old| old.token.observation);
+                Some((entry.as_ref(), predecessor))
+            });
+            trace.admitted(
+                self.app_instance_id.get(),
+                self.route_generation.get(),
+                accepted,
+            );
+        }
         for entry in batch.entries.iter() {
-            let key = DeliveryPointKey {
-                device_id: entry.device_id,
-                scope: entry.scope,
-                point_id: entry.point_id,
-            };
+            let key = entry.point_key;
             let next_group = DeliveryGroupKey::from_entry(entry);
             let slot = self.points.entry(key).or_insert_with(|| PointSlot {
                 latest: None,
                 in_flight: None,
                 dirty: false,
+                batch_limit: MAX_POINTS_PER_QUANTUM,
                 schedule: ScheduleState::Idle,
                 blocked: None,
             });
@@ -752,6 +931,17 @@ impl LatestDelivery {
                     current.token.origin.config_epoch != entry.token.origin.config_epoch;
                 self.latest_bytes = self.latest_bytes.saturating_sub(current.encoded_bytes());
                 if changed {
+                    if reconfigured {
+                        slot.batch_limit = MAX_POINTS_PER_QUANTUM;
+                    } else if entry.sample_bytes < current.sample_bytes {
+                        slot.batch_limit = slot
+                            .batch_limit
+                            .saturating_mul(current.sample_bytes)
+                            .checked_div(entry.sample_bytes)
+                            .unwrap_or(MAX_POINTS_PER_QUANTUM)
+                            .min(MAX_POINTS_PER_QUANTUM);
+                    }
+                    self.reclaimable.remove(&key);
                     if dirty_observation::enabled() {
                         if let (
                             true,
@@ -767,7 +957,7 @@ impl LatestDelivery {
                         ) {
                             dirty_observation::superseded(
                                 slot.in_flight,
-                                key.point_id,
+                                entry.point_id,
                                 *previous,
                                 *next,
                                 now,
@@ -812,7 +1002,6 @@ impl LatestDelivery {
                 self.enqueue_ready(key, next_group);
             }
         }
-        self.repair_devices.remove(&batch.device_id);
         self.refresh_pending_period(|| now);
         self.observations.peaks.latest_slots =
             self.observations.peaks.latest_slots.max(self.points.len());
@@ -1003,7 +1192,7 @@ impl LatestDelivery {
 
         let max_payload = self.policy.delivery_max_payload_bytes as usize;
         let mut visited = 0usize;
-        let mut selected: Vec<(DeliveryPointKey, Arc<CanonicalPointEntry>)> = Vec::new();
+        let mut selected: Vec<Arc<CanonicalPointEntry>> = Vec::new();
         let mut first_entry: Option<Arc<CanonicalPointEntry>> = None;
 
         while let Some(group_key) = self.runnable_groups.pop_front() {
@@ -1018,8 +1207,9 @@ impl LatestDelivery {
             };
             group.in_runnable = false;
             let mut estimated_bytes = 0usize;
+            let mut batch_limit = MAX_POINTS_PER_QUANTUM;
 
-            while selected.len() < MAX_POINTS_PER_QUANTUM {
+            while selected.len() < batch_limit {
                 let Some(key) = group.points.pop_front() else {
                     break;
                 };
@@ -1047,6 +1237,11 @@ impl LatestDelivery {
                         break;
                     }
                 }
+                if selected.len() >= slot.batch_limit {
+                    group.points.push_front(key);
+                    break;
+                }
+                batch_limit = batch_limit.min(slot.batch_limit);
                 let incremental = if selected.is_empty() {
                     entry.encoded_bytes()
                 } else {
@@ -1057,16 +1252,14 @@ impl LatestDelivery {
                     group.points.push_front(key);
                     break;
                 }
-                if selected.is_empty() && entry.encoded_bytes() > max_payload {
-                    slot.schedule = ScheduleState::Idle;
-                    continue;
-                }
+                // The canonical JSON cost guides grouping. A singleton may occupy fewer
+                // bytes in the native frame or the actual sink's selected encoding.
                 slot.schedule = ScheduleState::Idle;
                 estimated_bytes = estimated_bytes.saturating_add(incremental);
                 if first_entry.is_none() {
                     first_entry = Some(Arc::clone(entry));
                 }
-                selected.push((key, Arc::clone(entry)));
+                selected.push(Arc::clone(entry));
             }
 
             if !group.points.is_empty() {
@@ -1092,21 +1285,30 @@ impl LatestDelivery {
         let first = first_entry?;
         let id = Uuid::new_v4();
         let mut revisions = Vec::with_capacity(selected.len());
-        let mut samples = Vec::with_capacity(selected.len());
-        for (key, entry) in selected {
-            if let Some(slot) = self.points.get_mut(&key) {
+        for entry in &selected {
+            if let Some(slot) = self.points.get_mut(&entry.point_key) {
                 slot.in_flight = Some(id);
             }
-            revisions.push((key, entry.point_key, entry.token.clone()));
-            samples.push(entry.sample.clone());
+            revisions.push((entry.point_key, entry.token.clone()));
         }
-        dirty_observation::submitted(id, &samples, now);
-        let data = first.build_envelope(samples);
+        if let Some(trace) = MappingDeliveryTrace::active() {
+            trace.selected(
+                self.app_instance_id.get(),
+                self.route_generation.get(),
+                first.timestamp.timestamp_millis(),
+                &selected,
+            );
+        }
+        dirty_observation::submitted(id, selected.iter().map(|entry| &entry.sample), now);
+        let data: Arc<dyn DeliverySelection> = Arc::new(SelectedPoints {
+            context: first,
+            entries: selected,
+        });
         self.attempts
             .insert(id, AttemptRecord { fencing, revisions });
         Some(DeliveryRequest {
             delivery_id: id,
-            data: Arc::new(data).into(),
+            data: data.into(),
             deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
             max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
             fencing,
@@ -1156,7 +1358,18 @@ impl LatestDelivery {
                 now,
             );
         }
+        // Only this typed refusal proves that nothing reached the transport or a local applier.
+        // Every rejected selection strictly shrinks until it fits or one revision is irreducible.
+        let split = matches!(
+            result,
+            Err(DeliveryFailure {
+                error: DeliveryError::UnsentPayloadTooLarge,
+                ..
+            })
+        ) && revisions.len() > 1;
+        let next_limit = revisions.len().div_ceil(2);
         let outcome = match result {
+            Err(_) if split => CompletionOutcome::Split,
             Ok(receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable => {
                 CompletionOutcome::NotApplicable
             }
@@ -1165,14 +1378,17 @@ impl LatestDelivery {
                 CompletionOutcome::Confirmed
             }
             Err(DeliveryFailure {
-                error: DeliveryError::PayloadRejected(_) | DeliveryError::ConfigurationRejected(_),
+                error:
+                    DeliveryError::UnsentPayloadTooLarge
+                    | DeliveryError::PayloadRejected(_)
+                    | DeliveryError::ConfigurationRejected(_),
                 ..
             }) => CompletionOutcome::Blocked,
             Err(_) => CompletionOutcome::Retry,
         };
         let mut any_blocked = false;
         let retry_deadline = now + Duration::from_millis(self.policy.delivery_retry_ms);
-        for (key, attempted_point_key, token) in revisions {
+        for (key, token) in revisions {
             let Some(slot) = self.points.get_mut(&key) else {
                 continue;
             };
@@ -1190,18 +1406,23 @@ impl LatestDelivery {
             match result {
                 Ok(_) => {
                     // Only clear dirty when both revision token and generational point key match.
-                    slot.dirty = latest.token != token || latest.point_key != attempted_point_key;
+                    slot.dirty = latest.token != token;
+                }
+                Err(_) if split => {
+                    slot.dirty = true;
+                    if latest.token.origin == token.origin {
+                        slot.batch_limit = slot.batch_limit.min(next_limit);
+                    }
                 }
                 Err(DeliveryFailure {
                     error:
-                        DeliveryError::PayloadRejected(_) | DeliveryError::ConfigurationRejected(_),
+                        DeliveryError::UnsentPayloadTooLarge
+                        | DeliveryError::PayloadRejected(_)
+                        | DeliveryError::ConfigurationRejected(_),
                     scope,
                     ..
                 }) if match scope {
-                    RejectionScope::Revision => {
-                        latest.token.same_semantic_state(&token)
-                            && latest.point_key == attempted_point_key
-                    }
+                    RejectionScope::Revision => latest.token.same_semantic_state(&token),
                     RejectionScope::Configuration => {
                         latest.token.origin.config_epoch == token.origin.config_epoch
                     }
@@ -1217,7 +1438,7 @@ impl LatestDelivery {
                 Err(_) => {
                     slot.dirty = true;
                     schedule_retry = true;
-                    dirty_observation::scheduled_retry(key.point_id, now);
+                    dirty_observation::scheduled_retry(latest.point_id, now);
                 }
             }
             let mut enqueue_group = None;
@@ -1233,6 +1454,9 @@ impl LatestDelivery {
                 }
             } else {
                 slot.schedule = ScheduleState::Idle;
+            }
+            if !slot.holds_work() && self.announced.contains_key(&latest.device_id) {
+                self.reclaimable.insert(key);
             }
             self.pending_latest -= usize::from(!slot.holds_work());
             if schedule_retry {
@@ -1326,7 +1550,7 @@ impl LatestDelivery {
         self.retain(|key| keep_device(key.device_id));
         self.retain_lifecycle_devices(&keep_device);
         self.repair_devices
-            .retain(|device_id| keep_device(*device_id));
+            .retain(|device_id, _| keep_device(*device_id));
         self.refresh_pending_period(|| now);
     }
 
@@ -1338,6 +1562,10 @@ impl LatestDelivery {
     }
 
     fn reset_attempts_for_replay(&mut self, now: Instant) {
+        self.reclaimable.clear();
+        if mem::take(&mut self.source_replay_required) {
+            self.request_sweep();
+        }
         self.attempts.clear();
         self.groups.clear();
         self.device_groups.clear();
@@ -1390,7 +1618,11 @@ impl LatestDelivery {
     pub(crate) fn clear_snapshots(&mut self) {
         self.retain(|_| false);
         self.retain_lifecycle_devices(|_| false);
+        self.reclaimable.clear();
+        self.source_replay_required = false;
         self.repair_devices.clear();
+        self.sweep_slot = None;
+        self.repeat_sweep = false;
         self.refresh_pending_period(Instant::now);
     }
 
@@ -1399,27 +1631,24 @@ impl LatestDelivery {
     }
 
     /// Do not retire a point using a roster captured across a newer admission.
-    pub(super) fn retain_snapshots(&mut self, live: &SnapshotRoster, admissions: u64) -> bool {
+    pub(super) fn retain_snapshots(
+        &mut self,
+        admissions: u64,
+        keep_device: impl Fn(i32) -> bool,
+        keep_point: impl Fn(&CanonicalPointEntry) -> bool,
+    ) -> bool {
         if admissions == u64::MAX || admissions != self.snapshot_admissions {
             return false;
         }
-        let find_device = |device_id| live.binary_search_by_key(&device_id, |(id, _)| *id);
-        self.retain(|key| {
-            find_device(key.device_id).is_ok_and(|device| {
-                live[device]
-                    .1
-                    .binary_search(&(key.scope, key.point_id))
-                    .is_ok()
-            })
-        });
-        self.retain_lifecycle_devices(|device_id| find_device(device_id).is_ok());
-        self.repair_devices
-            .retain(|device_id| find_device(*device_id).is_ok());
+        self.retain(keep_point);
+        self.retain_lifecycle_devices(&keep_device);
+        self.repair_devices.retain(|id, _| keep_device(*id));
         self.refresh_pending_period(Instant::now);
         true
     }
 
     fn retain_lifecycle_devices(&mut self, keep: impl Fn(i32) -> bool) {
+        self.announced.retain(|id, _| keep(*id));
         self.connected_devices.retain(|device_id, device| {
             if keep(*device_id) {
                 return true;
@@ -1430,12 +1659,13 @@ impl LatestDelivery {
         self.replay_needed.retain(|device_id| keep(*device_id));
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&DeliveryPointKey) -> bool) {
+    fn retain(&mut self, mut keep: impl FnMut(&CanonicalPointEntry) -> bool) {
         let mut removed_timers = Vec::new();
         self.points.retain(|key, slot| {
-            if keep(key) {
+            if slot.latest.as_ref().is_some_and(|entry| keep(entry)) {
                 return true;
             }
+            self.reclaimable.remove(key);
             if let Some(latest) = slot.latest.take() {
                 self.latest_bytes = self.latest_bytes.saturating_sub(latest.encoded_bytes());
             }
@@ -1493,9 +1723,9 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use ng_gateway_models::{sample::PointSample, value::NGValue};
-    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
         delivery_view::{BorrowedValue, DeliveryView},
+        ffi::northward_binary::{encoded_len, BinaryFrameError},
         northward::model::DeviceConnectedData,
     };
     use serde_json::Value;
@@ -1777,6 +2007,66 @@ mod tests {
     }
 
     #[test]
+    fn unsent_batch_subdivision() -> NGResult<()> {
+        let mut ledger = test_ledger(QueuePolicy::default());
+        let now = Instant::now();
+        let points: Vec<_> = (1..=9).map(|id| (id, i64::from(id))).collect();
+        assert!(ledger.admit(&dispatch(1, &points), now)?);
+        let mut confirmed = Vec::<i32>::new();
+        let mut attempts = 0;
+        let mut isolated = false;
+        while let Some(request) = ledger.next_attempt(now) {
+            attempts += 1;
+            assert!(attempts <= 40, "unsent attempts must converge");
+            let DeliveryView::Telemetry(data) = request.data.view() else {
+                panic!("telemetry selection");
+            };
+            let ids: Vec<_> = data.values.iter().map(|p| p.point_id).collect();
+            assert!(!ids.is_empty());
+            let size_refusal = ids.len() > 2 || ids.contains(&3);
+            let result = if size_refusal {
+                Err(DeliveryError::UnsentPayloadTooLarge.into())
+            } else {
+                confirmed.extend(&ids);
+                acknowledged(request.delivery_id)
+            };
+            let outcome = ledger.complete(request.delivery_id, request.fencing, &result, now);
+            if size_refusal && ids.len() == 1 {
+                assert_eq!(ids, [3]);
+                assert_eq!(outcome, CompletionOutcome::Blocked);
+                isolated = true;
+            } else if size_refusal {
+                assert_eq!(outcome, CompletionOutcome::Split);
+            } else {
+                assert_eq!(outcome, CompletionOutcome::Confirmed);
+            }
+            assert_eq!(
+                ledger.complete(request.delivery_id, request.fencing, &result, now),
+                CompletionOutcome::Obsolete
+            );
+        }
+        confirmed.sort_unstable();
+        assert_eq!(confirmed, [1, 2, 4, 5, 6, 7, 8, 9]);
+        assert!(isolated);
+        assert!(ledger.retry_timers.next_deadline().is_none());
+        assert!(ledger.admit(&dispatch(2, &[(3, 99)]), now)?);
+        let fixed = ledger
+            .next_attempt(now)
+            .expect("new revision of the irreducible point");
+        assert_eq!(
+            ledger.complete(
+                fixed.delivery_id,
+                fixed.fencing,
+                &acknowledged(fixed.delivery_id),
+                now
+            ),
+            CompletionOutcome::Confirmed
+        );
+        assert!(!ledger.quota_progress(now).has_pending_work);
+        Ok(())
+    }
+
+    #[test]
     fn old_ack_cannot_clear_new_latest_and_one_point_has_one_attempt() -> NGResult<()> {
         let mut ledger = test_ledger(QueuePolicy::default());
         let now = Instant::now();
@@ -1961,28 +2251,28 @@ mod tests {
     fn batch_pruning_visits_each_slot_once_and_retains_exact_namespaces() -> NGResult<()> {
         let mut ledger = test_ledger(QueuePolicy::default());
         let now = Instant::now();
-        let budget = ByteBudget::try_new(64 * 1024)?;
-        let mut roster = SnapshotRoster::try_with_capacity(&budget, 24)?;
         for id in 1..=24 {
             let telemetry = batch_for(id, SnapshotScope::Telemetry, 1, &[(1, 10), (2, 20)]);
             let attributes = batch_for(id, SnapshotScope::ClientAttribute, 1, &[(1, 10)]);
             assert!(ledger.admit(&telemetry, now)?);
             assert!(ledger.admit(&attributes, now)?);
-            let mut keys = Buffer::try_with_capacity(&budget, 1)?;
-            keys.try_push_with(|| (SnapshotScope::Telemetry, 1))?;
-            roster.try_push_with(|| (id, keys))?;
         }
         assert_eq!((ledger.points.len(), ledger.total_ready_points()), (72, 72));
         let previous_bytes = ledger.latest_bytes;
 
-        assert!(ledger.retain_snapshots(&roster, ledger.snapshot_admissions()));
+        assert!(ledger.retain_snapshots(
+            ledger.snapshot_admissions(),
+            |_| true,
+            |p| p.scope == SnapshotScope::Telemetry && p.point_id == 1
+        ));
 
         assert_eq!(ledger.points.len(), 24);
         assert_eq!(ledger.pending_latest, 24);
         assert_eq!(ledger.total_ready_points(), 24);
         assert!(ledger
             .points
-            .keys()
+            .values()
+            .filter_map(|slot| slot.latest.as_ref())
             .all(|key| key.scope == SnapshotScope::Telemetry && key.point_id == 1));
         assert!(ledger.latest_bytes < previous_bytes);
         assert_eq!(
@@ -2007,14 +2297,10 @@ mod tests {
     fn expired_pruning_roster_preserves_new_unissued_delivery() -> NGResult<()> {
         let mut ledger = test_ledger(QueuePolicy::default());
         let now = Instant::now();
-        let budget = ByteBudget::try_new(64 * 1024)?;
-        let mut roster = SnapshotRoster::try_with_capacity(&budget, 1)?;
-        let empty = Buffer::try_with_capacity(&budget, 0)?;
-        roster.try_push_with(|| (7, empty))?;
         let admissions = ledger.snapshot_admissions();
 
         assert!(ledger.admit(&dispatch(1, &[(1, 20)]), now)?);
-        assert!(!ledger.retain_snapshots(&roster, admissions));
+        assert!(!ledger.retain_snapshots(admissions, |id| id == 7, |_| false));
         assert!(
             ledger.next_attempt(now).is_some(),
             "an older point roster retired a newly accepted, unissued value"
@@ -2026,22 +2312,18 @@ mod tests {
     fn batch_pruning_then_readding_point_keeps_old_attempt_fenced() -> NGResult<()> {
         let mut ledger = test_ledger(QueuePolicy::default());
         let now = Instant::now();
-        let budget = ByteBudget::try_new(64 * 1024)?;
-        let mut empty_device = SnapshotRoster::try_with_capacity(&budget, 1)?;
-        let no_points = Buffer::try_with_capacity(&budget, 0)?;
-        empty_device.try_push_with(|| (7, no_points))?;
 
         assert!(ledger.admit(&dispatch(1, &[(1, 10)]), now)?);
         let first = ledger.next_attempt(now).expect("initial attempt");
         let witness = ledger.snapshot_admissions();
-        assert!(ledger.retain_snapshots(&empty_device, witness));
+        assert!(ledger.retain_snapshots(witness, |id| id == 7, |_| false));
         assert_eq!(ledger.latest_bytes, 0);
         assert_eq!(
             ledger.pending_latest, 1,
             "the removal retained one in-flight owner"
         );
         assert!(ledger.admit(&dispatch(2, &[(1, 20)]), now)?);
-        assert!(!ledger.retain_snapshots(&empty_device, witness));
+        assert!(!ledger.retain_snapshots(witness, |id| id == 7, |_| false));
         assert!(ledger.next_attempt(now).is_none());
         assert_eq!(
             ledger.complete(
@@ -2154,7 +2436,7 @@ mod tests {
     }
 
     #[test]
-    fn single_point_admission_counts_the_exact_encoded_envelope() -> NGResult<()> {
+    fn canonical_envelope_measurement() -> NGResult<()> {
         let now = Utc::now();
         let mut metadata: HashMap<String, Value> = HashMap::new();
         metadata.insert("escaped".into(), serde_json::json!({"x": ["\n", 1]}));
@@ -2202,7 +2484,12 @@ mod tests {
             delivery_max_payload_bytes: (exact - 1) as u64,
             ..QueuePolicy::default()
         });
-        assert!(small_ledger.admit(&batch, Instant::now()).is_err());
+        let at = Instant::now();
+        assert!(small_ledger.admit(&batch, at)?);
+        let first = small_ledger
+            .next_attempt(at)
+            .expect("an individually encodable point");
+        assert!(encoded_len(first.data.view(), exact - 1).is_ok());
         Ok(())
     }
 
@@ -2224,8 +2511,24 @@ mod tests {
             delivery_max_payload_bytes: 10,
             ..QueuePolicy::default()
         });
-        assert!(limited.admit(&dispatch(1, &[(1, 10)]), now).is_err());
-        assert!(limited.points.is_empty());
+        assert!(limited.admit(&dispatch(1, &[(1, 10)]), now)?);
+        let single = limited
+            .next_attempt(now)
+            .expect("attempt against the actual wire ceiling");
+        assert!(matches!(
+            encoded_len(single.data.view(), 10),
+            Err(BinaryFrameError::LimitExceeded)
+        ));
+        assert_eq!(
+            limited.complete(
+                single.delivery_id,
+                single.fencing,
+                &Err(DeliveryError::UnsentPayloadTooLarge.into()),
+                now
+            ),
+            CompletionOutcome::Blocked
+        );
+        assert!(limited.next_attempt(now).is_none());
         Ok(())
     }
 
@@ -2492,6 +2795,62 @@ mod tests {
     }
 
     #[test]
+    fn device_repair_survives_backpressure_incremental_admission_and_overflow() -> NGResult<()> {
+        let mut ledger = test_ledger(QueuePolicy {
+            latest_capacity: 2,
+            ..QueuePolicy::default()
+        });
+        for id in [7, 8, 9] {
+            ledger.mark_repair_device(id);
+        }
+        let first = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        ledger.finish_repair(first, None, false);
+        assert!(ledger.admit(&dispatch(1, &[(1, 2)]), Instant::now())?);
+        let other = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!(other.device_id, 8);
+        ledger.finish_repair(other, None, true);
+        ledger.refill_repairs(1, |_| Some(9));
+        let overflow = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!(overflow.device_id, 9);
+        ledger.finish_repair(overflow, None, true);
+        let first = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!((first.device_id, first.offset, first.limit), (7, 0, 1));
+        ledger.finish_repair(first, Some(1), true);
+        let rest = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!(rest.offset, 1);
+        ledger.finish_repair(rest, None, true);
+        assert!(!ledger.has_repair_devices());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_source_backed_points_make_room_and_reconnect_reconciles_the_source() -> NGResult<()>
+    {
+        let mut ledger = test_ledger(QueuePolicy {
+            latest_capacity: 1,
+            ..QueuePolicy::default()
+        });
+        let now = Instant::now();
+        let x = dispatch(1, &[(1, 12)]);
+        let y = dispatch(1, &[(2, 35)]);
+        ledger.set_announcement(x.device_id, x.entries[0].device_key, None);
+        assert!(ledger.admit(&x, now)?);
+        let sent = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+        assert!(!ledger.admit(&y, now)?);
+        ledger.complete(
+            sent.delivery_id,
+            sent.fencing,
+            &acknowledged(sent.delivery_id),
+            now,
+        );
+        assert!(ledger.admit(&y, now)?);
+        assert_eq!(ledger.points.len(), 1);
+        reset_session(&mut ledger, now);
+        assert!(ledger.sweep_slot.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn scope_revocation_prunes_pending_retry_and_repair_and_fences_in_flight_acks() -> NGResult<()>
     {
         let route_v1 = RouteGeneration::initial();
@@ -2514,7 +2873,11 @@ mod tests {
         // Revoke device 20 while keeping device 10.
         ledger.revoke_scope(route_v2, |dev_id| dev_id == 10, now);
         assert!(!ledger.has_repair_devices());
-        assert!(ledger.points.keys().all(|k| k.device_id == 10));
+        assert!(ledger
+            .points
+            .values()
+            .filter_map(|s| s.latest.as_ref())
+            .all(|e| e.device_id == 10));
         // Late ACK from revoked route_v1 is strictly obsolete.
         assert_eq!(
             ledger.complete(
@@ -2544,11 +2907,7 @@ mod tests {
         assert!(sink_a.admit(&batch, now)?);
         assert!(sink_b.admit(&batch, now)?);
 
-        let key = DeliveryPointKey {
-            device_id: 7,
-            scope: SnapshotScope::Telemetry,
-            point_id: 1,
-        };
+        let key = batch.entries[0].point_key;
         let ptr_a = sink_a.points[&key]
             .latest
             .as_ref()

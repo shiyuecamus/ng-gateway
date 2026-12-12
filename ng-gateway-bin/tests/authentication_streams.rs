@@ -184,6 +184,7 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
 }
 
 struct GatewayProcess {
+    binary: PathBuf,
     completed: bool,
     directory: TempDir,
     config: PathBuf,
@@ -192,6 +193,21 @@ struct GatewayProcess {
     client: Client,
 }
 impl GatewayProcess {
+    fn new(directory: TempDir, config: PathBuf, port: u16, timeout: Duration) -> TestResult<Self> {
+        let binary = std_env::var_os("CARGO_BIN_EXE_ng-gateway-bin")
+            .map(PathBuf::from)
+            .ok_or("missing Cargo-selected Gateway binary")?;
+        Ok(Self {
+            binary,
+            completed: false,
+            directory,
+            config,
+            child: None,
+            origin: format!("http://127.0.0.1:{port}"),
+            client: Client::builder().timeout(timeout).build()?,
+        })
+    }
+
     async fn start(
         lifetime_seconds: u64,
         json_body_timeout_ms: u64,
@@ -231,14 +247,7 @@ allowed_ws_origins = ["http://console.example"]
             ),
         )?;
         drop(listener);
-        let mut gateway = Self {
-            completed: false,
-            directory,
-            config,
-            child: None,
-            origin: format!("http://127.0.0.1:{port}"),
-            client: Client::builder().timeout(Duration::from_secs(20)).build()?,
-        };
+        let mut gateway = Self::new(directory, config, port, Duration::from_secs(20))?;
         gateway.spawn().await?;
         Ok(gateway)
     }
@@ -249,7 +258,7 @@ allowed_ws_origins = ["http://console.example"]
             .join("data/ng-gateway.db")
             .try_exists()?
         {
-            let status = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"))
+            let status = Command::new(&self.binary)
                 .current_dir(self.directory.path())
                 .env_clear()
                 .arg("--init-empty")
@@ -265,7 +274,7 @@ allowed_ws_origins = ["http://console.example"]
             }
         }
         let log = File::create(self.directory.path().join("gateway.log"))?;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"));
+        let mut command = Command::new(&self.binary);
         command
             .arg("--config")
             .arg(&self.config)
@@ -2040,14 +2049,7 @@ filesystem_root = {:?}
         ),
     )?;
     drop(listener);
-    let mut gateway = GatewayProcess {
-        completed: false,
-        directory,
-        config,
-        child: None,
-        origin: format!("http://127.0.0.1:{port}"),
-        client: Client::builder().timeout(Duration::from_secs(2)).build()?,
-    };
+    let mut gateway = GatewayProcess::new(directory, config, port, Duration::from_secs(2))?;
     assert!(
         gateway.spawn().await.is_err(),
         "failed UI preparation became ready"
@@ -2140,14 +2142,7 @@ enabled = false
         ),
     )?;
     drop(listener);
-    let mut gateway = GatewayProcess {
-        completed: false,
-        directory,
-        config,
-        child: None,
-        origin: format!("http://127.0.0.1:{port}"),
-        client: Client::builder().timeout(Duration::from_secs(2)).build()?,
-    };
+    let mut gateway = GatewayProcess::new(directory, config, port, Duration::from_secs(2))?;
     assert!(
         gateway.spawn().await.is_err(),
         "expired original startup became ready"

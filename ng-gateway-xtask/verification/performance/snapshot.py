@@ -46,25 +46,39 @@ def reader_events(path, devices, points, values, role):
     output = defaultdict(list)
     held = []
     previous = -1
+    shared = role == "candidate"
     with path.open() as stream:
+        if shared:
+            require(stream.readline() == "ng-gateway.snapshot-reader.v3\n",
+                    "Missing the current host allocator and version lease snapshot schema")
         for line in stream:
             require(line.endswith("\n"), "Incomplete snapshot reader observation")
-            stage, *raw = line.rstrip("\n").split("\t")
-            at, reader, device, point, value, revision, clones, copy_bytes, retained = map(int, raw)
+            stage, *fields = line.rstrip("\n").split("\t")
+            at, reader, device, point, value, revision, *cost = map(int, fields)
             require(at >= previous and 0 <= reader < len(devices) and device == devices[reader]
-                    and point == points[device] and value in values[device] and revision > 0
-                    and (clones == 0) == (copy_bytes == 0) and copy_bytes >= clones and retained >= 0,
-                    "Snapshot reader did not retain its actual authorized publication or copy accounting")
+                    and point == points[device] and value in values[device] and revision > 0,
+                    "Snapshot reader did not retain its actual authorized publication")
             previous = at
-            row = {"at": at, "device": device, "point": point, "value": value, "revision": revision,
-                   "clones": clones, "copy_bytes": copy_bytes, "retained_bytes": retained}
+            row = {"at": at, "device": device, "point": point, "value": value, "revision": revision}
+            if shared:
+                requests, allocated, view_bytes, root_bytes, sample_bytes, inspected = cost
+                require(requests >= 1 and allocated >= view_bytes > 0 and root_bytes > 0
+                        and sample_bytes > view_bytes and 1 <= inspected <= POINTS // len(devices),
+                        "Invalid measured reader allocation, immutable version charge or sampled slot count")
+                row.update(acquisition_allocations=requests, acquisition_bytes=allocated, view_bytes=view_bytes,
+                           version_header_lease_bytes=root_bytes, sample_layout_bytes=sample_bytes,
+                           probe_visits=inspected)
+            else:
+                clones, copy_bytes, retained = cost
+                require((clones == 0) == (copy_bytes == 0) and copy_bytes >= clones and retained == 0
+                        and clones == (0 if stage == "read" else POINTS // len(devices)),
+                        "Frozen reader clone trace differs from the qualified physical read or held vector")
+                row.update(clones=clones, copy_bytes=copy_bytes, retained_bytes=retained)
             if stage == "read":
-                require(clones == (50 if role == "candidate" else 0),
-                        "Snapshot reader copy count differs from the captured actual device points")
                 output[reader].append(row)
             else:
-                require(reader == 0 and stage in {"hold", "held", "release"} and clones == 50,
-                        "A different owner claimed the isolated retained reader")
+                require(reader == 0 and stage in {"hold", "held", "release"},
+                        "A different owner claimed the isolated retained reader or its final retirement")
                 held.append((stage, row))
     require(output.keys() == set(range(len(devices))) and len(held) >= 3
             and held[0][0] == "hold" and held[-1][0] == "release"
@@ -72,18 +86,17 @@ def reader_events(path, devices, points, values, role):
             "Missing the original retained reader or its actual release")
     origin, release = held[0][1], held[-1][1]
     require(all({k: v for k, v in row.items() if k != "at"} ==
-                {k: v for k, v in origin.items() if k != "at"} for _, row in held)
-            and ((origin["retained_bytes"] > 0) == (role == "candidate")),
+                {k: v for k, v in origin.items() if k != "at"} for _, row in held),
             "An old reader changed after publication or lost the original backing owner")
     advanced = {row["value"] for row in output[0]
                 if origin["at"] <= row["at"] < release["at"]
                 and values[devices[0]][row["value"]][1] > values[devices[0]][origin["value"]][1]}
     require(advanced and release["at"] > origin["at"],
             "The original retained sample was never read concurrently with real later publications")
-    return output, {"value": origin["value"], "revision_ms": origin["revision"],
-                    "held_ns": release["at"] - origin["at"], "newer_publications": len(advanced),
-                    "clones": origin["clones"], "cloned_bytes": origin["copy_bytes"],
-                    "retained_bytes": origin["retained_bytes"]}
+    retained = {k: v for k, v in origin.items() if k not in {"at", "device", "point", "revision"}}
+    retained.update(held_ns=release["at"] - origin["at"], newer_publications=len(advanced))
+    retained["version" if shared else "revision_ms"] = origin["revision"]
+    return output, retained
 
 
 def verify_snapshots(output, clients, devices, physical, observation, ingress, role):
@@ -123,10 +136,20 @@ def verify_snapshots(output, clients, devices, physical, observation, ingress, r
         observed = [row for row in reads[reader] if row["value"] in in_window]
         require(observed and len({row["value"] for row in observed}) >= 2,
                 "An actual concurrent reader did not observe multiple measured revisions")
-        results.append({"reader": reader, "device": device, "bodies": len(observed),
-                        "unique_revisions": len({row["revision"] for row in observed}),
-                        "point_clones": sum(row["clones"] for row in observed),
-                        "inline_cloned_bytes": sum(row["copy_bytes"] for row in observed),
-                        "peak_retained_bytes": max(row["retained_bytes"] for row in observed)})
+        stats = {"reader": reader, "device": device, "bodies": len(observed),
+                 "unique_revisions": len({row["revision"] for row in observed})}
+        if role == "candidate":
+            require(all(row["acquisition_allocations"] == 1 and row["acquisition_bytes"] == row["view_bytes"]
+                        for row in observed),
+                    "Steady observation allocated storage beyond its fixed shared view")
+            stats.update(acquisition_allocations=sum(row["acquisition_allocations"] for row in observed),
+                         acquisition_allocated_bytes=sum(row["acquisition_bytes"] for row in observed),
+                         peak_version_header_lease_bytes=max(row["version_header_lease_bytes"] for row in observed),
+                         probe_visits=sum(row["probe_visits"] for row in observed))
+        else:
+            stats.update(point_clones=sum(row["clones"] for row in observed),
+                         inline_cloned_bytes=sum(row["copy_bytes"] for row in observed),
+                         peak_retained_bytes=max(row["retained_bytes"] for row in observed))
+        results.append(stats)
     return {"accepted_points": ingress["accepted"], "window_ns": window, "published_groups": len(measured),
             "readers": results, "retained_reader": retained}

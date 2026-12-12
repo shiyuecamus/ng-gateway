@@ -2,7 +2,7 @@
 
 use ng_gateway_core::{
     collector::{self, preparation_observer},
-    northward::actor::fanout_trace,
+    northward::{actor::fanout_trace, mapped_delivery_observation},
     performance_observer,
     southward::snapshot_observation,
 };
@@ -33,6 +33,7 @@ impl ObservationRun {
             "NG_PHASE01_NATIVE_ABI_TRACE",
             "NG_PHASE01_FANOUT_ACTOR_TRACE",
             "NG_PHASE01_DIRTY_TRACE",
+            "NG_GATEWAY_MAPPING_DELIVERY_TRACE",
             "NG_PHASE01_SNAPSHOT_PUBLICATIONS",
             "NG_PHASE01_SNAPSHOT_READERS",
             "NG_PHASE01_MONITOR_TRACE",
@@ -80,6 +81,7 @@ impl ObservationRun {
             for (stage, result) in [
                 ("ingress", performance_observer::write_samples()),
                 ("collection", collector::write_observations()),
+                ("mapped delivery", mapped_delivery_observation::write()),
                 ("fan-out", fanout_trace::write()),
                 ("snapshot", snapshot_observation::write()),
                 ("snapshot readers", web_snapshot_observation::write()),

@@ -1,6 +1,8 @@
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use ng_gateway_models::{
+    collection::{CollectionPlanCacheKey, SessionCapabilities},
+    generation::{ActivationGeneration, SessionGeneration},
     key::{PointKey, SnapshotScope},
     sample::PointSample,
     value::{binary::BinaryValue, NGValue},
@@ -8,6 +10,7 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{
+        compiled::EmptyProtocolPlan,
         output::CollectionOutput,
         plan::{CollectionPlan, CollectionPointSpec},
         CollectionContext, CollectionIdentity, CollectionPoint, PointCollectionStatus,
@@ -356,6 +359,22 @@ fn device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration(
                     point_key: Arc::from("attribute"),
                     kind: DataPointType::Attribute,
                 },
+                CollectionPoint {
+                    device_id: 10,
+                    point_id: 10,
+                    key: PointKey::new(3, NonZeroU32::MIN),
+                    scope: SnapshotScope::SharedAttribute,
+                    point_key: Arc::from("shared"),
+                    kind: DataPointType::Attribute,
+                },
+                CollectionPoint {
+                    device_id: 10,
+                    point_id: 11,
+                    key: PointKey::new(4, NonZeroU32::MIN),
+                    scope: SnapshotScope::ServerAttribute,
+                    point_key: Arc::from("server"),
+                    kind: DataPointType::Attribute,
+                },
             ])
             .iter()
             .map(CollectionPointSpec::from),
@@ -367,7 +386,7 @@ fn device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration(
     drop(base);
     let mut output =
         CollectionOutput::new(&context, [(20, "second"), (10, "first")].into_iter(), 0)?;
-    for point_id in [8, 9, 7] {
+    for point_id in [8, 11, 9, 7, 10] {
         output.project(point_id, 0, |point| {
             Ok(Some(PointSample::observed(
                 point.point_id,
@@ -384,7 +403,7 @@ fn device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration(
             .iter()
             .map(|point| point.point_id)
             .collect::<Vec<_>>(),
-        [7, 8, 9]
+        [7, 8, 9, 10, 11]
     );
     assert!(outcome.fully_observed());
     let [NorthwardData::Telemetry(first), NorthwardData::Attributes(second), NorthwardData::Attributes(other)] =
@@ -400,6 +419,8 @@ fn device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration(
         ),
         (10, "first", 7)
     );
+    assert_eq!(second.shared_attributes[0].point_id, 10);
+    assert_eq!(second.server_attributes[0].point_id, 11);
     assert_eq!(
         (second.device_id, second.client_attributes[0].point_id),
         (10, 8)
@@ -830,5 +851,38 @@ fn canonical_binary_shrinks_spare_vec_capacity_under_the_original_growth_peak(
         budget.used_bytes(),
         ByteBudget::control_bytes().expect("root layout")
     );
+    Ok(())
+}
+
+#[test]
+fn passive_coverage() -> Result<(), Box<dyn Error>> {
+    let budget = ByteBudget::try_new(64 * 1024)?;
+    let original = budget.used_bytes();
+    let key = CollectionPlanCacheKey {
+        activation_generation: ActivationGeneration::from_raw(55).ok_or("activation")?,
+        session_generation: SessionGeneration::from_raw(2).ok_or("session")?,
+        capabilities: SessionCapabilities::static_default(),
+        concurrency_profile: 1,
+    };
+    let plan = EmptyProtocolPlan::try_new(key, &budget).ok_or("plan reserve")?;
+    let result = plan.finish(context(budget.clone())?)?;
+    assert!(result.data().is_empty());
+    assert_eq!(result.coverage().len(), 1);
+    assert_eq!(result.coverage()[0].point_id, 7);
+    assert_eq!(result.coverage()[0].status, PointCollectionStatus::Missing);
+    let stale = EmptyProtocolPlan::try_new(
+        CollectionPlanCacheKey {
+            session_generation: SessionGeneration::initial(),
+            ..key
+        },
+        &budget,
+    )
+    .ok_or("old plan reserve")?;
+    assert!(matches!(
+        stale.finish(context(budget.clone())?),
+        Err(DriverError::InvalidStateError(_))
+    ));
+    drop((result, plan, stale));
+    assert_eq!(budget.used_bytes(), original);
     Ok(())
 }

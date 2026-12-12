@@ -468,7 +468,7 @@ impl ValidatedBinaryFrame {
             None
         };
         let protocol_time = if ev_mask & EV_HAS_PROTOCOL_TIME != 0 {
-            let kind = protocol_time_kind_from_u8(rec[29]).ok()?;
+            let kind = ProtocolTimeKind::try_from(rec[29]).ok()?;
             let time = read_datetime_at(rec, 48).ok()?;
             Some(ProtocolTimestamp { kind, time })
         } else {
@@ -761,7 +761,8 @@ fn validate_evidence_record(rec: &[u8], blob: &[u8]) -> Result<(), BinaryFrameEr
         }
     }
     if ev_mask & EV_HAS_PROTOCOL_TIME != 0 {
-        protocol_time_kind_from_u8(rec[29])?;
+        ProtocolTimeKind::try_from(rec[29])
+            .map_err(|_| BinaryFrameError::InvalidFormat("unknown protocol time kind"))?;
         read_datetime_at(rec, 48)?;
     }
     if ev_mask & EV_HAS_ORIGIN != 0 && origin_mask & ORIGIN_HAS_SOURCE_ID != 0 {
@@ -1417,7 +1418,7 @@ fn write_sample_and_evidence(
         }
         if let Some(pt) = sample.protocol_time {
             ev_mask |= EV_HAS_PROTOCOL_TIME;
-            ev[29] = protocol_time_kind_to_u8(pt.kind);
+            ev[29] = u8::from(pt.kind);
             write_datetime_at(ev, 48, pt.time);
         }
         if sample.origin.source_id.is_some()
@@ -1779,25 +1780,6 @@ fn opt_bool_from_u8(raw: u8) -> Result<Option<bool>, BinaryFrameError> {
         1 => Ok(Some(false)),
         2 => Ok(Some(true)),
         _ => Err(BinaryFrameError::InvalidFormat("unknown optional bool")),
-    }
-}
-
-fn protocol_time_kind_to_u8(kind: ProtocolTimeKind) -> u8 {
-    match kind {
-        ProtocolTimeKind::UpstreamServer => 0,
-        ProtocolTimeKind::ReportCreated => 1,
-        ProtocolTimeKind::DatasetStateChanged => 2,
-    }
-}
-
-fn protocol_time_kind_from_u8(raw: u8) -> Result<ProtocolTimeKind, BinaryFrameError> {
-    match raw {
-        0 => Ok(ProtocolTimeKind::UpstreamServer),
-        1 => Ok(ProtocolTimeKind::ReportCreated),
-        2 => Ok(ProtocolTimeKind::DatasetStateChanged),
-        _ => Err(BinaryFrameError::InvalidFormat(
-            "unknown protocol time kind",
-        )),
     }
 }
 

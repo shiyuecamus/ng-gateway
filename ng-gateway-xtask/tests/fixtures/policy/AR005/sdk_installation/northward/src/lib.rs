@@ -16,7 +16,11 @@ use rumqttc::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{io::ErrorKind as StdErrorKind, net::SocketAddr, sync::Arc};
+use std::{
+    io::{Cursor, ErrorKind as StdErrorKind},
+    net::SocketAddr,
+    sync::Arc,
+};
 use tokio::{sync::Semaphore, time::timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -209,27 +213,24 @@ impl PublishHandle {
             .one_attempt
             .try_acquire()
             .map_err(|_| DeliveryError::Transient("One MQTT attempt is already active".into()))?;
-        let length = request
-            .validate_json_budget()
-            .map_err(|error| DeliveryError::PayloadRejected(error.to_string()))?;
-        if length > MAX_PAYLOAD_BYTES {
-            return Err(DeliveryError::PayloadRejected(
-                "MQTT fixture limit exceeded".into(),
-            ));
-        }
+        let limit = request.max_payload_bytes.min(MAX_PAYLOAD_BYTES);
         let _admission = self
             .budget
-            .reserve(length)
+            .reserve(limit)
             .ok_or(DeliveryError::ReceivingCapacity {
                 kind: StdErrorKind::OutOfMemory,
             })?;
         let mut body = Vec::new();
-        body.try_reserve_exact(length)
+        body.try_reserve_exact(limit)
             .map_err(|_| DeliveryError::ReceivingCapacity {
                 kind: StdErrorKind::OutOfMemory,
             })?;
-        serde_json::to_writer(&mut body, request.data.as_ref())
+        body.resize(limit, 0);
+        let mut output = Cursor::new(body.as_mut_slice());
+        serde_json::to_writer(&mut output, &request.data.view())
             .map_err(|error| DeliveryError::PayloadRejected(error.to_string()))?;
+        let used = output.position() as usize;
+        body.truncate(used);
         let (client, mut events) = mqtt(
             self.settings.endpoint,
             format!("phase01-{}", request.delivery_id),

@@ -867,10 +867,11 @@ impl NGWebServer {
             settings.web.authentication.clone(),
             Duration::from_millis(settings.general.shutdown_timeout_ms),
         )?;
-        let monitor_body_cache = Arc::new(SharedWsBodyCache::new(
-            api.allocation_budget().clone(),
-            16 * 1024 * 1024,
-        ));
+        let monitor_body_cache = Arc::new(
+            SharedWsBodyCache::new(api.allocation_budget(), 16 * 1024 * 1024).map_err(|error| {
+                NGError::ConfigurationError(format!("Monitor cache admission failed: {error}"))
+            })?,
+        );
         let ui = if settings.web.ui.enabled {
             Some(UiPreparation::new(settings, &startup, &memory)?)
         } else {

@@ -141,6 +141,7 @@ fn invalid(reason: &str) -> DriverError {
 mod tests {
     use super::*;
     use crate::{
+        handle::EthernetIpHandle,
         test_support::{
             fixture::{self as test_support_fixture, ManagedFixture},
             native::{self as test_support_native, read_physical},
@@ -179,7 +180,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     async fn collect_compiled(
-        handle: &crate::handle::EthernetIpHandle,
+        handle: &EthernetIpHandle,
         items: &[CollectItem],
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {

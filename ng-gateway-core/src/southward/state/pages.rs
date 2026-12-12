@@ -120,36 +120,6 @@ impl PartialEq for BudgetedText {
 
 impl Eq for BudgetedText {}
 
-#[cfg(test)]
-#[derive(Debug)]
-struct BudgetedBinaryOwner {
-    /// Exact-capacity binary allocation with zero spare capacity or parent buffer pinning.
-    bytes: Box<[u8]>,
-    /// Last field: releases physical credit only after `bytes` drops.
-    _lease: ByteLease,
-}
-
-#[cfg(test)]
-impl AsRef<[u8]> for BudgetedBinaryOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-#[derive(Debug)]
-struct RetainedBinaryOwner {
-    /// Already-compact binary buffer retained alongside its physical lease.
-    value: BinaryValue,
-    /// Last field: releases physical credit only after `value` drops.
-    _lease: ByteLease,
-}
-
-impl AsRef<[u8]> for RetainedBinaryOwner {
-    fn as_ref(&self) -> &[u8] {
-        self.value.as_ref()
-    }
-}
-
 /// Budgeted handle for retained binary values whose exported [`BinaryValue`] clones carry the physical lease.
 ///
 /// Wrapped in `Arc<BinaryValue>` so `SlotValue` stays compact (`<= 24` bytes) while every
@@ -162,47 +132,17 @@ impl BudgetedBinary {
     ///
     /// The physical [`ByteLease`] lives inside the `Bytes` owner vtable so detached
     /// [`BinaryValue`] clones stay billed until the very last holder drops.
-    #[cfg(test)]
-    pub(crate) fn try_new(budget: &ByteBudget, bytes: &[u8]) -> StdResult<Self> {
-        let payload_bytes =
-            BinaryValue::heap_bytes_for_len(bytes.len()).ok_or(StdErrorKind::OutOfMemory)?;
-        let owner_bytes = arc_sized_bytes::<BudgetedBinaryOwner>()?;
-        let handle_bytes = arc_sized_bytes::<BinaryValue>()?;
-        let total = payload_bytes
-            .checked_add(owner_bytes)
-            .and_then(|n| n.checked_add(handle_bytes))
+    pub(crate) fn try_new(budget: &ByteBudget, bytes: &BinaryValue) -> StdResult<Self> {
+        let owner = BinaryValue::retained_layout::<ByteLease>(bytes.len())
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        let total = arc_sized_bytes::<BinaryValue>()?
+            .checked_add(owner)
             .ok_or(StdErrorKind::OutOfMemory)?;
         let lease = budget.reserve(total).ok_or(StdErrorKind::OutOfMemory)?;
-        let mut compact = Vec::new();
-        compact
-            .try_reserve_exact(bytes.len())
+        let value = bytes
+            .try_with_retention(lease)
             .map_err(|_| StdErrorKind::OutOfMemory)?;
-        compact.extend_from_slice(bytes);
-        let value = BinaryValue::from_owner(BudgetedBinaryOwner {
-            bytes: compact.into_boxed_slice(),
-            _lease: lease,
-        });
         Ok(Self(Arc::new(value)))
-    }
-
-    /// Retain an already compact [`BinaryValue`] charged to `budget` without copying bytes.
-    ///
-    /// The exported [`BinaryValue`] carries the physical [`ByteLease`] until the last clone drops.
-    pub(crate) fn try_from_binary(budget: &ByteBudget, value: &BinaryValue) -> StdResult<Self> {
-        let payload_bytes =
-            BinaryValue::heap_bytes_for_len(value.len()).ok_or(StdErrorKind::OutOfMemory)?;
-        let owner_bytes = arc_sized_bytes::<RetainedBinaryOwner>()?;
-        let handle_bytes = arc_sized_bytes::<BinaryValue>()?;
-        let total = payload_bytes
-            .checked_add(owner_bytes)
-            .and_then(|n| n.checked_add(handle_bytes))
-            .ok_or(StdErrorKind::OutOfMemory)?;
-        let lease = budget.reserve(total).ok_or(StdErrorKind::OutOfMemory)?;
-        let owned = BinaryValue::from_owner(RetainedBinaryOwner {
-            value: value.clone(),
-            _lease: lease,
-        });
-        Ok(Self(Arc::new(owned)))
     }
 
     /// Borrow raw payload bytes without allocating.
@@ -287,7 +227,7 @@ impl SlotValue {
             Some(NGValue::Float64(v)) => Self::Float64(v.to_bits()),
             Some(NGValue::Timestamp(v)) => Self::Timestamp(*v),
             Some(NGValue::String(v)) => Self::String(BudgetedText::try_from_arc_str(budget, v)?),
-            Some(NGValue::Binary(v)) => Self::Binary(BudgetedBinary::try_from_binary(budget, v)?),
+            Some(NGValue::Binary(v)) => Self::Binary(BudgetedBinary::try_new(budget, v)?),
         })
     }
 
@@ -739,6 +679,8 @@ impl SlotState {
 pub(crate) struct StatePage<const P: usize = DEFAULT_PAGE_SIZE> {
     /// Bitmask of populated slots within `0..P`.
     pub(crate) present_mask: u64,
+    pub(crate) populated: [u32; SnapshotScope::COUNT],
+    pub(crate) max_version: u64,
     /// Batch-shared acceptance wall-clock timestamp (Unix nanoseconds).
     pub(crate) last_batch_accepted_ns: i64,
     /// Dense inline slot storage.
@@ -750,6 +692,8 @@ impl<const P: usize> StatePage<P> {
     pub(crate) fn empty() -> Self {
         Self {
             present_mask: 0,
+            populated: [0; SnapshotScope::COUNT],
+            max_version: 0,
             last_batch_accepted_ns: 0,
             slots: array::from_fn(|_| SlotState::empty()),
         }
@@ -772,6 +716,11 @@ impl<const P: usize> StatePage<P> {
     /// Write slot `offset` and mark it present.
     pub(crate) fn set(&mut self, offset: usize, state: SlotState) {
         if let Some(target) = self.slots.get_mut(offset) {
+            if self.present_mask & (1u64 << offset) != 0 {
+                self.populated[target.flags.scope().index()] -= 1;
+            }
+            self.populated[state.flags.scope().index()] += 1;
+            self.max_version = self.max_version.max(state.last_channel_version);
             *target = state;
             self.present_mask |= 1u64 << offset;
         }
@@ -794,7 +743,7 @@ impl<const P: usize> StatePage<P> {
     }
 
     /// Visit every populated slot in `[start_offset, end_offset)` using bit-scanning.
-    pub(crate) fn for_each_present_in_window(
+    pub(crate) fn visit_window(
         &self,
         start_offset: usize,
         end_offset: usize,
@@ -1046,7 +995,8 @@ mod tests {
         drop(large);
         assert!(!dropped.load(Ordering::Acquire));
 
-        let compact = BudgetedBinary::try_new(&budget, tiny_slice.as_ref()).expect("compact copy");
+        let compact = BudgetedBinary::try_new(&budget, &BinaryValue::from(tiny_slice.as_ref()))
+            .expect("compact copy");
         drop(tiny_slice);
         assert!(
             dropped.load(Ordering::Acquire),
@@ -1094,7 +1044,7 @@ mod tests {
         let mut page = StatePage::<64>::empty();
         page.set(5, next);
         let mut seen = Vec::new();
-        page.for_each_present_in_window(0, 64, |off, _| seen.push(off));
+        page.visit_window(0, 64, |off, _| seen.push(off));
         assert_eq!(seen, vec![5]);
     }
 

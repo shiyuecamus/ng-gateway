@@ -8,8 +8,9 @@ use super::{
         NG_NORTHWARD_ENCODING_CANONICAL_BINARY, NG_OBJECT_DELIVERY_TICKET, NG_STATUS_BUSY,
         NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION, NG_STATUS_DELIVERY_CAPACITY_INPUT,
         NG_STATUS_DELIVERY_CAPACITY_OTHER, NG_STATUS_DELIVERY_DISCONNECTED,
-        NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT, NG_STATUS_EXPIRED,
-        NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
+        NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT,
+        NG_STATUS_DELIVERY_UNSENT_TOO_LARGE, NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER,
+        NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
         NG_STATUS_RESOURCE_RETIRED,
     },
     northward_binary::{self, ValidatedBinaryFrame},
@@ -338,6 +339,9 @@ fn capacity_status(kind: StdErrorKind) -> u32 {
 
 fn admission_failure(error: NorthwardError, original: &ByteBudget) -> Reply {
     let status = match error {
+        NorthwardError::UnsentPayloadTooLarge => {
+            return Reply::status(NG_STATUS_DELIVERY_UNSENT_TOO_LARGE)
+        }
         NorthwardError::MemoryAdmission { kind } => return Reply::status(capacity_status(kind)),
         NorthwardError::NotConnected => return Reply::status(NG_STATUS_DELIVERY_DISCONNECTED),
         NorthwardError::Timeout { .. } => return Reply::status(NG_STATUS_EXPIRED),
@@ -355,6 +359,9 @@ fn admission_failure(error: NorthwardError, original: &ByteBudget) -> Reply {
 
 fn completion_failure(error: DeliveryError, original: &ByteBudget) -> Reply {
     let (status, diagnostic) = match error {
+        DeliveryError::UnsentPayloadTooLarge => {
+            return Reply::status(NG_STATUS_DELIVERY_UNSENT_TOO_LARGE)
+        }
         DeliveryError::ReceivingCapacity { kind } => return Reply::status(capacity_status(kind)),
         DeliveryError::Disconnected => return Reply::status(NG_STATUS_DELIVERY_DISCONNECTED),
         DeliveryError::TimedOut => return Reply::status(NG_STATUS_EXPIRED),

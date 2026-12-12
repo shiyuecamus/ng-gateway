@@ -1,12 +1,34 @@
 //! Complete owned binary allocations with no hidden prefix, owner or spare capacity.
 
 use bytes::Bytes;
-use std::{mem, ops::Deref};
+use std::{
+    collections::TryReserveError,
+    hash::{Hash, Hasher},
+    mem,
+    ops::Deref,
+};
 
 /// Immutable binary material whose length describes its entire backing allocation.
 /// Borrowed native views are copied while the caller's original working admission is held.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct BinaryValue(Bytes);
+#[derive(Clone, Debug, Default)]
+pub struct BinaryValue {
+    bytes: Bytes,
+    retention_bytes: usize,
+}
+
+impl PartialEq for BinaryValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for BinaryValue {}
+
+impl Hash for BinaryValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
 
 impl BinaryValue {
     /// Bound complete payload and the constructor's fixed shared control block.
@@ -21,23 +43,50 @@ impl BinaryValue {
 
     /// Credit retained by the complete allocation and its pre-admitted clone metadata.
     pub fn retained_heap_bytes(&self) -> Option<usize> {
-        Self::heap_bytes_for_len(self.len())
+        Self::heap_bytes_for_len(self.len())?.checked_add(self.retention_bytes)
     }
 
-    /// Construct an immutable binary value backed by a custom reference-counted owner.
-    ///
-    /// Any physical budget lease held inside `owner` stays charged until the very last
-    /// clone of this `BinaryValue` (or `Bytes` derived from it) is dropped.
-    pub fn from_owner<T>(owner: T) -> Self
-    where
-        T: AsRef<[u8]> + Send + 'static,
-    {
-        Self(Bytes::from_owner(owner))
+    /// Physical bytes of an exact boxed payload and its reference-counted retention record.
+    pub fn retained_layout<L>(length: usize) -> Option<usize> {
+        // bytes::Bytes stores an AtomicUsize next to the owner supplied to from_owner.
+        Self::heap_bytes_for_len(length)?.checked_add(mem::size_of::<(usize, RetainedBinary<L>)>())
+    }
+
+    /// Bind an independent lease to an exact payload. Plain owned material transfers
+    /// without copying. A previously leased payload is detached to avoid retaining
+    /// an unrelated credit domain or building an unbounded chain of lease owners.
+    pub fn try_with_retention<L: Send + 'static>(&self, lease: L) -> Result<Self, TryReserveError> {
+        let bytes = if self.retention_bytes == 0 {
+            self.bytes.clone()
+        } else {
+            let mut exact = Vec::new();
+            exact.try_reserve_exact(self.len())?;
+            exact.extend_from_slice(self);
+            Self::from(exact).bytes
+        };
+        Ok(Self {
+            bytes: Bytes::from_owner(RetainedBinary {
+                bytes,
+                _lease: lease,
+            }),
+            retention_bytes: mem::size_of::<(usize, RetainedBinary<L>)>(),
+        })
     }
 
     /// Whether two immutable values retain the same complete allocation.
     pub fn shares_backing(&self, other: &Self) -> bool {
         self.as_ptr() == other.as_ptr() && self.len() == other.len()
+    }
+}
+
+struct RetainedBinary<L> {
+    bytes: Bytes,
+    _lease: L,
+}
+
+impl<L> AsRef<[u8]> for RetainedBinary<L> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -54,7 +103,10 @@ impl From<Box<[u8]>> for BinaryValue {
         // Complete first-clone promotion before any reference can leave admission.
         let shared = original.clone();
         drop(original);
-        Self(shared)
+        Self {
+            retention_bytes: 0,
+            bytes: shared,
+        }
     }
 }
 
@@ -72,25 +124,25 @@ impl<const N: usize> From<&[u8; N]> for BinaryValue {
 
 impl From<BinaryValue> for Bytes {
     fn from(value: BinaryValue) -> Self {
-        value.0
+        value.bytes
     }
 }
 
 impl From<&BinaryValue> for Bytes {
     fn from(value: &BinaryValue) -> Self {
-        value.0.clone()
+        value.bytes.clone()
     }
 }
 
 impl From<BinaryValue> for Vec<u8> {
     fn from(value: BinaryValue) -> Self {
-        value.0.into()
+        value.bytes.into()
     }
 }
 
 impl AsRef<[u8]> for BinaryValue {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
+        self.bytes.as_ref()
     }
 }
 
@@ -98,6 +150,6 @@ impl Deref for BinaryValue {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref()
+        self.bytes.as_ref()
     }
 }

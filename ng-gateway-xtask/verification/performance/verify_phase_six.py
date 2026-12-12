@@ -5,7 +5,6 @@ from collections import defaultdict
 import json
 import os
 from pathlib import Path
-import re
 from statistics import median
 import subprocess
 import sys
@@ -15,8 +14,10 @@ sys.path.insert(0, str(DIRECTORY.parent))
 
 from build_receipt import toolchain, workspace_inputs
 from check import ROOT, digest, require
-from execution import run_recorded, run_verifier
-from performance.phase_matrix import DELIVERY_COORDINATES, checkout_identity, validate_trials
+from command_receipt import command_inputs
+from performance.verify import REGISTRY, live_zero_rules, live_mapping, live_delivery, live_monitor, measurement_timeout
+from execution import retain_summary, run_recorded, run_verifier
+from performance.phase_matrix import DELIVERY_COORDINATES, checkout_identity, measure_host, profile_trial, validate_trials
 from rust_cases import WORKER_TIMEOUT, write_report
 
 PLAN = ROOT / "docs/architecture-refactor/phases/phase-06-delivery-and-encoding.md"
@@ -52,10 +53,6 @@ PROFILERS = [
         "expected_records": 9,
     },
 ]
-
-RSS_PATTERN = re.compile(r"^\s*(\d+)\s+maximum resident set size\b", re.MULTILINE)
-TIME_PATTERN = re.compile(r"([0-9.]+)\s+real\s+([0-9.]+)\s+user\s+([0-9.]+)\s+sys")
-
 
 def build_release_profilers(directory):
     """Build all three Release test binaries reusing the single workspace target."""
@@ -101,70 +98,16 @@ def build_release_profilers(directory):
     return found, events
 
 
-def parse_rusage(stderr_text):
-    """Parse macOS `/usr/bin/time -l` user/sys CPU seconds and peak RSS bytes."""
-    rss_match = RSS_PATTERN.search(stderr_text)
-    time_match = TIME_PATTERN.search(stderr_text)
-    peak_rss_bytes = int(rss_match.group(1)) if rss_match else None
-    real_s = float(time_match.group(1)) if time_match else None
-    user_s = float(time_match.group(2)) if time_match else None
-    sys_s = float(time_match.group(3)) if time_match else None
-    return {
-        "real_s": real_s,
-        "user_cpu_s": user_s,
-        "sys_cpu_s": sys_s,
-        "peak_rss_bytes": peak_rss_bytes,
-    }
-
-
 def run_profiler_trials(directory, executables):
-    """Run 5 independent Release trials per profiler, recording JSON metrics and CPU/RSS."""
-    rows = []
-    process_metrics = defaultdict(list)
-    use_time_l = Path("/usr/bin/time").is_file() and sys.platform == "darwin"
-
+    """Collect each independent Release suite and its process resource consumption."""
+    rows, process_metrics = [], defaultdict(list)
     for spec in PROFILERS:
-        pid = spec["id"]
-        exe = executables[pid]
-        prefix = spec["prefix"]
-        expected = spec["expected_records"]
-        for run_idx in range(1, RUNS + 1):
-            env = {**os.environ, "NG_P06_PERF_RUN": str(run_idx)}
-            stdout_path = directory / f"{pid}-run-{run_idx}.stdout"
-            stderr_path = directory / f"{pid}-run-{run_idx}.stderr"
-            cmd = [str(exe), "--exact", spec["case"], "--ignored", "--nocapture"]
-            if use_time_l:
-                cmd = ["/usr/bin/time", "-l", *cmd]
-            with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=ROOT,
-                    env=env,
-                    stdout=out,
-                    stderr=err,
-                    timeout=300,
-                    check=False,
-                )
-            require(
-                proc.returncode == 0,
-                f"Phase-06 {pid} performance run {run_idx} failed (exit {proc.returncode})",
-            )
-            parsed = 0
-            for line in stdout_path.read_text().splitlines():
-                if line.startswith(prefix):
-                    rec = json.loads(line[len(prefix) :])
-                    require(rec.get("run") == run_idx, f"{pid} profiler returned the wrong trial for run {run_idx}")
-                    rec["_suite"] = pid
-                    rows.append(rec)
-                    parsed += 1
-            require(
-                parsed == expected,
-                f"Phase-06 {pid} run {run_idx} emitted {parsed} records, expected {expected}",
-            )
-            rusage = parse_rusage(stderr_path.read_text(errors="replace"))
-            rusage["run"] = run_idx
-            process_metrics[pid].append(rusage)
-
+        suite = spec["id"]
+        for trial in range(1, RUNS + 1):
+            captured, usage = profile_trial(directory, executables[suite], spec["case"], "P06", suite, trial, spec["prefix"])
+            require(len(captured) == spec["expected_records"], f"P06/{suite} trial {trial}: wrong workload count")
+            rows.extend({**row, "_suite": suite} for row in captured)
+            process_metrics[suite].append(usage)
     return rows, process_metrics
 
 
@@ -172,11 +115,46 @@ def aggregate_and_verify(rows, process_metrics):
     """Compute 5-run medians and enforce all hard Phase-06 invariants."""
     validate_trials(rows, DELIVERY_COORDINATES, lambda row: (row.get("_suite"), row.get("workload")), RUNS)
     grouped = defaultdict(list)
-    for row in rows:
-        grouped[(row["_suite"], row["workload"])].append(row)
-
-    summary = []
     failures = []
+    for row in rows:
+        name = row["workload"]
+        grouped[(row["_suite"], name)].append(row)
+        if name.startswith(("sink_fanout_", "slow_sink_isolation_")):
+            require(row["sinks"] == int(name.rsplit("_", 1)[1]), f"{name}: observed wrong sink topology")
+        if name.startswith("sink_fanout_"):
+            require(row["batches_built"] == row["updates"] > 0 and row["shared_arc_ptr_verified"],
+                    f"{name}: batch ownership diverged in trial {row['run']}")
+        if name.startswith("slow_sink_isolation_"):
+            require(row["healthy_deliveries"] == row["healthy_expected"] > 0 and
+                    row["healthy_blocked_events"] == 0 and row["degraded_retry_timers_max"] <= row["degraded_retry_timers_bound"],
+                    f"{name}: isolation failed in trial {row['run']}")
+        if name.startswith("ws_"):
+            subs = int(name.rsplit("_", 1)[1])
+            require(row["subscribers"] == subs, f"{name}: wrong subscription count")
+            rounds = row.get("ticks", row.get("policy_rotations"))
+            expected = row.get("distinct_projections", int(subs != 0))
+            require(rounds > 0 and row["serializations_total"] == rounds * expected,
+                    f"{name}: serialization count diverged in trial {row['run']}")
+        if name.startswith(("compiled_", "d2_")):
+            require(row["samples"] == int(name.rsplit("_", 1)[1]), f"{name}: wrong sample count")
+        if name == "d2_borrowed_vs_owned_1000":
+            require(row["iterations"] > 0 and row["json_byte_identical"] and
+                    row["borrowed_allocations"] == row["iterations"] and
+                    row["borrowed_allocated_bytes"] == row["iterations"] * row["wire_bytes"] and
+                    row["owned_allocations"] > row["borrowed_allocations"],
+                    f"{name}: measured allocations differ from one complete frame per delivery")
+        if name.startswith("compiled_"):
+            require(row["compile_count"] == int("mapped_json" in name), f"{name}: compiler count changed")
+        if name == "group_fair_and_retry_index":
+            require(row["small_devices_before_large_finishes"] == 64 and row["retry_timers_active"] == 512,
+                    f"{name}: missing fairness or retry observations")
+        if name == "observation_multi_version_delta":
+            require(row["delta_emitted_points"] == 2 and row["snapshot_fallback_triggered"],
+                    f"{name}: incomplete observation decision")
+        if name == "route_churn_and_fencing":
+            require(row["obsolete_acks_rejected"] == row["churn_ops"] > 0 and row["concurrent_reads"] > 0,
+                    f"{name}: incomplete churn execution")
+    summary = []
 
     for (suite, workload), samples in sorted(grouped.items()):
         if len(samples) != RUNS:
@@ -279,8 +257,12 @@ def aggregate_and_verify(rows, process_metrics):
 
         summary.append(entry)
 
+    require(set(process_metrics) == {s["id"] for s in PROFILERS}, "Missing process CPU/RSS suites")
     rusage_summary = {}
     for pid, runs in process_metrics.items():
+        require(len(runs) == RUNS and {r["run"] for r in runs} == set(range(1, RUNS + 1)), f"{pid}: missing CPU/RSS trial")
+        require(all(r["peak_rss_bytes"] and all(r[key] is not None for key in ("real_s","user_cpu_s","sys_cpu_s")) for r in runs),
+                f"{pid}: incomplete process measurements")
         rss_vals = [r["peak_rss_bytes"] for r in runs if r["peak_rss_bytes"] is not None]
         user_vals = [r["user_cpu_s"] for r in runs if r["user_cpu_s"] is not None]
         sys_vals = [r["sys_cpu_s"] for r in runs if r["sys_cpu_s"] is not None]
@@ -302,17 +284,23 @@ def git_head():
 
 
 def worker(directory):
-    required = {PLAN, Path(__file__).resolve(), ROOT / "Cargo.lock"}
+    required = command_inputs("performance") | {PLAN, Path(__file__).resolve()}
     for spec in PROFILERS:
         required.add(spec["source"])
     checkout = checkout_identity()
-    workspace_inputs(directory / "source-tree", required)
+    sources = workspace_inputs(directory / "source-tree", required)
 
     executables, events = build_release_profilers(directory)
     executable_digests = {pid: digest(path) for pid, path in executables.items()}
     raw_rows, process_metrics = run_profiler_trials(directory, executables)
     summary, rusage_summary, failures = aggregate_and_verify(raw_rows, process_metrics)
 
+    registry = json.loads(REGISTRY.read_bytes())
+    zero, zero_remaining = measure_host(directory, "zero", lambda d: live_zero_rules(d, registry, sources, phase="P06"))
+    delivery, delivery_remaining = measure_host(directory, "fanout", lambda d: live_delivery(d, registry, sources))
+    monitor, monitor_remaining = measure_host(directory, "streams", lambda d: live_monitor(d, registry, sources))
+    mapping, mapping_remaining = measure_host(directory, "mapping", lambda d: live_mapping(d, registry, sources))
+    remaining = [*failures, *zero_remaining, *monitor_remaining, *mapping_remaining, *delivery_remaining]
     require(checkout == checkout_identity() and executable_digests == {k: digest(v) for k, v in executables.items()},
             "P06 source or executables changed during verification")
     report = {
@@ -333,23 +321,19 @@ def worker(directory):
         "local_p06_workloads_passed": not failures,
         "local_p06_failures": failures,
         "measurements": summary,
-        "coverage": "incomplete" if failures else "complete",
-        "remaining": failures,
+        "host_measurements": {"zero_rules": zero, "delivery": delivery, "websocket": monitor, "mapped_json": mapping},
+        "coverage": "incomplete" if remaining else "complete",
+        "remaining": remaining,
     }
     write_report(directory, report)
 
-    SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
-    current = SUMMARY_DIR / "current-summary.json"
-    previous = SUMMARY_DIR / "previous-summary.json"
-    if current.exists():
-        previous.write_bytes(current.read_bytes())
-    current.write_text(json.dumps(report, indent=2) + "\n")
+    current = retain_summary(SUMMARY_DIR, report)
 
     print(
         f"Phase-06 performance: {len(summary)} coordinates x {RUNS} runs; "
         f"failures={len(failures)}; summary={current}"
     )
-    return int(bool(failures))
+    return 1 if failures else (2 if remaining else 0)
 
 
 def main():
@@ -363,7 +347,7 @@ def main():
         status, _ = run_verifier(
             Path(__file__).resolve(),
             "phase-six-performance",
-            timeout=WORKER_TIMEOUT + 2400,
+            timeout=WORKER_TIMEOUT + 2400 + measurement_timeout(),
         )
         return status
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as cause:

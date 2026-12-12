@@ -15,6 +15,7 @@ mod material_quota;
 pub(crate) mod native_driver;
 pub(crate) mod native_material;
 pub(crate) mod native_models;
+pub mod observations;
 pub mod observer;
 mod queries;
 pub mod snapshot_observation;

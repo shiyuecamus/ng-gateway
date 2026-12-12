@@ -14,7 +14,7 @@ use ng_gateway_runtime::{
     allocation::{Buffer, PreparedShared, Shared},
 };
 use ng_gateway_sdk::northward::runtime_api::ScopeChange;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::{
     cmp::Ordering,
     collections::HashMap,
@@ -102,6 +102,10 @@ impl SubscriptionInfo {
             specific: ids.is_some(),
             original: original.clone(),
         })
+    }
+
+    pub(super) fn permits(&self, device: i32) -> bool {
+        self.all_devices || self.device_ids().binary_search(&device).is_ok()
     }
 
     /// Borrow normalized IDs while the exact original storage owner remains live.
@@ -217,14 +221,9 @@ impl CompiledRouteTable {
 
     /// Check in O(1) whether `app_id` currently permits access to `device_id`.
     pub fn permits(&self, app_id: i32, device_id: i32) -> bool {
-        self.by_app.get(&app_id).is_some_and(|route| {
-            route.subscription.all_devices
-                || route
-                    .subscription
-                    .device_ids()
-                    .binary_search(&device_id)
-                    .is_ok()
-        })
+        self.by_app
+            .get(&app_id)
+            .is_some_and(|route| route.subscription.permits(device_id))
     }
 
     /// Retrieve the admitted subscription storage for `app_id`, if present.
@@ -279,6 +278,7 @@ pub struct SubscriptionRouter {
     original: ByteBudget,
     /// Lock-free compiled route table read on every hot-path fan-out and permission check.
     compiled: Arc<ArcSwap<CompiledRouteTable>>,
+    publication: Arc<RwLock<()>>,
     /// Serializes control-plane route mutations so publications never tear.
     write_state: Arc<Mutex<RouterWriteState>>,
     /// Bounded control-plane hint; lagged plugins rescan their scoped metadata.
@@ -291,10 +291,25 @@ impl SubscriptionRouter {
         let (scope_changes, _) = broadcast::channel(256);
         Self {
             original,
+            publication: Arc::default(),
             compiled: Arc::new(ArcSwap::from_pointee(CompiledRouteTable::empty())),
             write_state: Arc::new(Mutex::new(RouterWriteState::new())),
             scope_changes,
         }
+    }
+
+    /// Fence synchronous admission to a destination selected from a previous route read.
+    pub(super) fn try_admit<T>(
+        &self,
+        app_id: i32,
+        device_id: i32,
+        generation: RouteGeneration,
+        action: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _publication = self.publication.try_read()?;
+        let table = self.compiled.load();
+        (table.app_route_generation(app_id) == generation && table.permits(app_id, device_id))
+            .then(action)
     }
 
     /// Pin the currently published compiled route table without locking or allocating.
@@ -356,6 +371,7 @@ impl SubscriptionRouter {
             }
             state.app_generations.insert(app_id, next_generation);
             let next_table = state.compile_snapshot();
+            let _publish = self.publication.write();
             self.compiled.store(next_table);
         }
         if all_devices {
@@ -377,6 +393,7 @@ impl SubscriptionRouter {
                 state.app_generations.insert(app_id, next_generation);
             }
             let next_table = state.compile_snapshot();
+            let _publish = self.publication.write();
             self.compiled.store(next_table);
             previous
         };
@@ -421,6 +438,7 @@ impl SubscriptionRouter {
                 state.app_generations.clear();
             }
             let next_table = state.compile_snapshot();
+            let _publish = self.publication.write();
             self.compiled.store(next_table);
         }
         let _ = self.scope_changes.send(ScopeChange::All);
@@ -563,6 +581,26 @@ mod tests {
         assert!(g4 > g3);
         assert_eq!(router.app_route_generation(7), g4);
         assert_eq!(router.app_route_generation(8), g4);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_route_cannot_admit_after_withdrawal_or_replacement() -> StdResult<()> {
+        let budget = ByteBudget::try_new(128 * 1024)?;
+        let router = SubscriptionRouter::new(budget.clone());
+        router.update(SubscriptionInfo::new(&budget, 1, false, Some(&[7, 8]), 0)?)?;
+        let old_table = router.load_table();
+        let old = old_table.targets_for_device(7)[0];
+        router.update(SubscriptionInfo::new(&budget, 1, false, Some(&[8]), 0)?)?;
+        assert!(router
+            .try_admit(1, 7, old.route_generation, || ())
+            .is_none());
+        assert!(router
+            .try_admit(1, 8, old.route_generation, || ())
+            .is_none());
+        assert!(router
+            .try_admit(1, 8, router.app_route_generation(1), || ())
+            .is_some());
         Ok(())
     }
 

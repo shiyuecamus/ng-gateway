@@ -122,14 +122,11 @@ impl EncodedDelivery {
             .payload
             .len()
             .checked_add(message.topic.len())
-            .ok_or_else(|| NorthwardError::SerializationError {
-                reason: "encoded ThingsBoard delivery size overflow".into(),
-            })?;
-        let remaining = self.remaining.checked_sub(bytes).ok_or_else(|| {
-            NorthwardError::SerializationError {
-                reason: "encoded ThingsBoard delivery exceeds reserved payload budget".into(),
-            }
-        })?;
+            .ok_or(NorthwardError::UnsentPayloadTooLarge)?;
+        let remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(NorthwardError::UnsentPayloadTooLarge)?;
         self.messages.push_back(message);
         self.remaining = remaining;
         Ok(())
@@ -460,9 +457,7 @@ impl NorthwardHandle for ThingsBoardHandle {
                 .and_then(|n| n.checked_add(message.topic.len()))
         });
         if bytes.is_none_or(|bytes| bytes > request.max_payload_bytes) {
-            return Err(NorthwardError::SerializationError {
-                reason: "encoded ThingsBoard delivery exceeds reserved payload budget".into(),
-            });
+            return Err(NorthwardError::UnsentPayloadTooLarge);
         }
         self.outbound
             .try_send(OutboundDelivery {
@@ -608,7 +603,7 @@ mod tests {
                 SampleSliceView::Slice(&[sample.clone(), sample]),
                 aggregate
             ),
-            Err(NorthwardError::SerializationError { .. })
+            Err(NorthwardError::UnsentPayloadTooLarge)
         ));
         assert_eq!(
             original.used_bytes(),

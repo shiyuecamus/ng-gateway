@@ -12,7 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 
 from check import ROOT, digest, require, unique_object
@@ -25,11 +25,11 @@ DISK_SAMPLE_SECONDS = 2
 MAXIMUM_LOG_BYTES = 64 * 1024 * 1024
 
 
-def run_recorded(argv, log, *, cwd=ROOT, timeout=120):
+def run_recorded(argv, log, *, cwd=ROOT, timeout=120, environment=None):
     """Keep raw child output even when its command fails or times out."""
     stdout, stderr = log.with_suffix(".stdout"), log.with_suffix(".stderr")
     with stdout.open("xb") as out, stderr.open("xb") as err:
-        child = subprocess.run(argv, cwd=cwd, stdout=out, stderr=err, check=False, timeout=timeout)
+        child = subprocess.run(argv, cwd=cwd, stdout=out, stderr=err, check=False, timeout=timeout, env=environment)
     require(all(path.stat().st_size <= MAXIMUM_LOG_BYTES for path in (stdout, stderr)),
             f"Verifier output exceeded its read limit: {log.name}")
     return child.returncode, stdout
@@ -258,6 +258,10 @@ def print_verifier_outcome(directory, result):
         summary.update({key: report[key] for key in ("phase", "scope", "coverage", "passed", "remaining",
                         "missing_source_scenarios", "invariants_outside_registry", "native_abi_layout",
                         "native_abi_remaining", "publication_remaining", "retired_paths_remaining") if key in report})
+        if "external" in report:
+            summary.update(checkout=report["checkout"], component_passed=report["component_passed"],
+                           external=report["external"], cargo_events_sha256=report["cargo_events_sha256"],
+                           cargo_lock_sha256=report["build"]["cargo_lock_sha256"], toolchain=report["build"]["toolchain"])
         if "cases" in report:
             summary["failed_cases"] = {case["id"]: case["state"] for case in report["cases"]
                                        if case["state"] != "PASSED"}
@@ -267,4 +271,45 @@ def print_verifier_outcome(directory, result):
             lines = stream.read().decode(errors="replace").strip().splitlines()
         if lines:
             summary["diagnostic"] = lines[-1].replace(str(directory) + "/", "")
+    if "external" in summary and summary["phase"] in {"P05", "P06"}:
+        phase = summary["phase"]
+        destination = ROOT / "ng-gateway-xtask/verification/results" / (phase.lower() + "-system")
+        tests = {case["id"]: {"state": case["state"], "artifact_sha256": case["artifact_sha256"]}
+                 for case in report["cases"]}
+        retain_summary(destination, {**summary, "component_cases": tests,
+            "command": ["cargo", "xtask", "system", "verify", "--phase", phase],
+            "worker_argv": result["argv"], "started_at": result["at_utc"],
+            "elapsed_seconds": result["elapsed_seconds"]}, stem="results")
     print(json.dumps(summary, ensure_ascii=False))
+
+
+def retain_summary(directory, report, *, stem="summary"):
+    """Atomically publish at most the current and previous bounded result."""
+    data = (json.dumps(report, indent=2) + "\n").encode()
+    require(len(data) <= 20 * 1024 * 1024, "Verification summary includes oversized raw evidence")
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current, previous = (directory / name for name in (f"current-{stem}.json", f"previous-{stem}.json"))
+        with NamedTemporaryFile(dir=directory, delete=False) as output:
+            staging = Path(output.name)
+            try:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+                if current.is_file():
+                    with NamedTemporaryFile(dir=directory, delete=False) as backup:
+                        backup_path = Path(backup.name)
+                        try:
+                            backup.write(current.read_bytes())
+                            backup.flush()
+                            os.replace(backup_path, previous)
+                        finally:
+                            backup_path.unlink(missing_ok=True)
+                os.replace(staging, current)
+            finally:
+                staging.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
+    return current

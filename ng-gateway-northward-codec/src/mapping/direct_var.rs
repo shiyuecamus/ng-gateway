@@ -8,28 +8,30 @@
 use super::{
     control::MappingControl,
     dependency::{MappingDependency, RootFlags, SampleFilter},
+    input::{decode, from_serializable},
     native_error, MappingError, MappingLimits,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use jmespath::{Context, Rcvar, Variable};
-use ng_gateway_models::{
-    sample::{
-        time::{
-            DataTimeFallback, DataTimeOrigin, DataTimestamp, ProtocolTimeKind, SourceTimeStatus,
-        },
-        Freshness, QualityValidity, SampleUpdateKind,
-    },
-    value::data_type::DataType,
-};
 use ng_gateway_sdk::{
-    delivery_view::{
-        BorrowedMetadata, BorrowedPointSample, BorrowedRawQuality, BorrowedSampleOrigin,
-        BorrowedSourceQuality, BorrowedTimeQuality, BorrowedValue, DeliveryView, SampleSliceView,
-    },
+    delivery_view::{BorrowedMetadata, DeliveryView, SampleSliceView},
     sdk,
 };
-use serde_json::{Number, Value};
-use std::{collections::BTreeMap, fmt::Write as FmtWrite, sync::Arc};
+use serde::{
+    ser::{Error as SerializeError, Impossible, SerializeMap, SerializeSeq, SerializeStruct},
+    Serialize, Serializer,
+};
+use serde_json::{
+    ser::{CompactFormatter, Formatter as JsonFormatter},
+    Number, Value,
+};
+use std::{
+    collections::BTreeMap,
+    fmt::{self, Display, Result as FmtResult, Write as FmtWrite},
+    io::Cursor,
+    str::from_utf8,
+    sync::Arc,
+};
 
 /// Application-level metadata header passed to direct `jmespath::Variable` construction.
 pub(crate) struct DirectRenderHeader<'a> {
@@ -153,27 +155,9 @@ impl VarBuilder<'_, '_> {
         }
     }
 
-    fn var_opt_bool(&mut self, depth: usize, value: Option<bool>) -> Result<Rcvar, MappingError> {
-        match value {
-            Some(v) => self.var_bool(depth, v),
-            None => self.var_null(depth),
-        }
-    }
-
     fn var_datetime(&mut self, depth: usize, dt: DateTime<Utc>) -> Result<Rcvar, MappingError> {
         let text = dt.to_rfc3339_opts(SecondsFormat::AutoSi, true);
         self.var_owned_str(depth, text)
-    }
-
-    fn var_opt_datetime(
-        &mut self,
-        depth: usize,
-        dt: Option<DateTime<Utc>>,
-    ) -> Result<Rcvar, MappingError> {
-        match dt {
-            Some(ts) => self.var_datetime(depth, ts),
-            None => self.var_null(depth),
-        }
     }
 
     fn build_root(
@@ -338,17 +322,17 @@ impl VarBuilder<'_, '_> {
                 self.insert_field(&mut outer, "Attributes", Arc::new(Variable::Object(inner)))?;
             }
             DeliveryView::Alarm(a) => {
-                let value = super::input::from_serializable(a, self.limits, self.control)?;
+                let value = from_serializable(a, self.limits, self.control)?;
                 let inner = self.convert_json_value(depth + 1, &value)?;
                 self.insert_field(&mut outer, "Alarm", inner)?;
             }
             DeliveryView::RpcResponse(r) => {
-                let value = super::input::from_serializable(r, self.limits, self.control)?;
+                let value = from_serializable(r, self.limits, self.control)?;
                 let inner = self.convert_json_value(depth + 1, &value)?;
                 self.insert_field(&mut outer, "RpcResponse", inner)?;
             }
             DeliveryView::WritePointResponse(r) => {
-                let value = super::input::from_serializable(r, self.limits, self.control)?;
+                let value = from_serializable(r, self.limits, self.control)?;
                 let inner = self.convert_json_value(depth + 1, &value)?;
                 self.insert_field(&mut outer, "WritePointResponse", inner)?;
             }
@@ -394,7 +378,7 @@ impl VarBuilder<'_, '_> {
                 Ok(Arc::new(Variable::Object(out)))
             }
             BorrowedMetadata::RawJson(raw) => {
-                let decoded = super::input::decode(raw.as_bytes(), self.limits, self.control)?;
+                let decoded = decode(raw.as_bytes(), self.limits, self.control)?;
                 self.convert_json_value(depth, &decoded)
             }
         }
@@ -414,289 +398,12 @@ impl VarBuilder<'_, '_> {
                 continue;
             }
             arr.try_reserve(1).map_err(|_| MappingError::Allocation)?;
-            arr.push(self.build_sample(depth + 1, &sample)?);
+            arr.push(sample.serialize(VariableSerializer {
+                builder: self,
+                depth: depth + 1,
+            })?);
         }
         Ok(Arc::new(Variable::Array(arr)))
-    }
-
-    fn build_sample(
-        &mut self,
-        depth: usize,
-        sample: &BorrowedPointSample<'_>,
-    ) -> Result<Rcvar, MappingError> {
-        sample.validate_time().map_err(|reason| {
-            MappingError::InvalidRule(format!("invalid sample clock evidence: {reason}"))
-        })?;
-        self.check_node(depth, 0)?;
-        let mut map = BTreeMap::new();
-        let pid = self.var_i64_num(depth + 1, i64::from(sample.point_id))?;
-        self.insert_field(&mut map, "pointId", pid)?;
-        let pkey = self.var_str(depth + 1, sample.point_key)?;
-        self.insert_field(&mut map, "pointKey", pkey)?;
-        let val = self.build_sample_value(depth + 1, sample.value)?;
-        self.insert_field(&mut map, "value", val)?;
-        let vtype = match sample.value_type {
-            Some(dt) => self.var_str(depth + 1, data_type_wire_name(dt))?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "valueType", vtype)?;
-        let sq = self.build_source_quality(depth + 1, &sample.source_quality)?;
-        self.insert_field(&mut map, "sourceQuality", sq)?;
-        let fresh = self.var_str(depth + 1, freshness_wire_name(sample.freshness))?;
-        self.insert_field(&mut map, "freshness", fresh)?;
-        let st = self.var_opt_datetime(depth + 1, sample.source_time)?;
-        self.insert_field(&mut map, "sourceTime", st)?;
-        let sts = self.var_str(
-            depth + 1,
-            source_time_status_wire_name(sample.source_time_status),
-        )?;
-        self.insert_field(&mut map, "sourceTimeStatus", sts)?;
-        let tq = match &sample.time_quality {
-            Some(q) => self.build_time_quality(depth + 1, q)?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "timeQuality", tq)?;
-        let pt = match sample.protocol_time {
-            Some(p) => {
-                self.check_node(depth + 1, 0)?;
-                let mut pm = BTreeMap::new();
-                let k = self.var_str(depth + 2, protocol_time_kind_wire_name(p.kind))?;
-                self.insert_field(&mut pm, "kind", k)?;
-                let t = self.var_datetime(depth + 2, p.time)?;
-                self.insert_field(&mut pm, "time", t)?;
-                Arc::new(Variable::Object(pm))
-            }
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "protocolTime", pt)?;
-        let rt = self.var_opt_datetime(depth + 1, sample.received_time)?;
-        self.insert_field(&mut map, "receivedTime", rt)?;
-        let sc = self.var_datetime(depth + 1, sample.state_changed_at)?;
-        self.insert_field(&mut map, "stateChangedAt", sc)?;
-        let dt = match sample.data_time() {
-            Some(data_time) => self.build_data_timestamp(depth + 1, data_time)?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "dataTime", dt)?;
-        let origin = self.build_origin(depth + 1, &sample.origin)?;
-        self.insert_field(&mut map, "origin", origin)?;
-        let uk = self.var_str(depth + 1, update_kind_wire_name(sample.update_kind))?;
-        self.insert_field(&mut map, "updateKind", uk)?;
-        Ok(Arc::new(Variable::Object(map)))
-    }
-
-    fn build_sample_value(
-        &mut self,
-        depth: usize,
-        value: Option<BorrowedValue<'_>>,
-    ) -> Result<Rcvar, MappingError> {
-        let Some(value) = value else {
-            return self.var_null(depth);
-        };
-        match value {
-            BorrowedValue::Boolean(v) => self.var_bool(depth, v),
-            BorrowedValue::Int8(v) => self.var_i64_num(depth, i64::from(v)),
-            BorrowedValue::UInt8(v) => self.var_u64_num(depth, u64::from(v)),
-            BorrowedValue::Int16(v) => self.var_i64_num(depth, i64::from(v)),
-            BorrowedValue::UInt16(v) => self.var_u64_num(depth, u64::from(v)),
-            BorrowedValue::Int32(v) => self.var_i64_num(depth, i64::from(v)),
-            BorrowedValue::UInt32(v) => self.var_u64_num(depth, u64::from(v)),
-            // Canonical exact decimal string encoding for 64/128-bit integers & timestamps!
-            BorrowedValue::Int64(v) => self.var_owned_str(depth, v.to_string()),
-            BorrowedValue::UInt64(v) => self.var_owned_str(depth, v.to_string()),
-            BorrowedValue::Int128(v) => self.var_owned_str(depth, v.to_string()),
-            BorrowedValue::Timestamp(v) => self.var_owned_str(depth, v.to_string()),
-            BorrowedValue::Float32(v) => {
-                if v.is_finite() {
-                    self.var_f64_num(depth, f64::from(v))
-                } else {
-                    self.check_node(depth, 0)?;
-                    let mut obj = BTreeMap::new();
-                    let bits = self.var_owned_str(depth + 1, format!("{:08x}", v.to_bits()))?;
-                    self.insert_field(&mut obj, "ieee754Bits", bits)?;
-                    Ok(Arc::new(Variable::Object(obj)))
-                }
-            }
-            BorrowedValue::Float64(v) => {
-                if v.is_finite() {
-                    self.var_f64_num(depth, v)
-                } else {
-                    self.check_node(depth, 0)?;
-                    let mut obj = BTreeMap::new();
-                    let bits = self.var_owned_str(depth + 1, format!("{:016x}", v.to_bits()))?;
-                    self.insert_field(&mut obj, "ieee754Bits", bits)?;
-                    Ok(Arc::new(Variable::Object(obj)))
-                }
-            }
-            BorrowedValue::String(s) => self.var_str(depth, s),
-            BorrowedValue::Binary(bytes) => {
-                let hex_len = bytes
-                    .len()
-                    .checked_mul(2)
-                    .filter(|n| *n <= self.limits.max_value_bytes)
-                    .ok_or_else(|| MappingError::Resource("mapping binary hex bytes".into()))?;
-                let mut hex = String::new();
-                hex.try_reserve_exact(hex_len)
-                    .map_err(|_| MappingError::Allocation)?;
-                for byte in bytes {
-                    let _ = write!(hex, "{byte:02x}");
-                }
-                self.var_owned_str(depth, hex)
-            }
-        }
-    }
-
-    fn build_raw_quality(
-        &mut self,
-        depth: usize,
-        raw: &BorrowedRawQuality<'_>,
-    ) -> Result<Rcvar, MappingError> {
-        self.check_node(depth, 0)?;
-        let mut map = BTreeMap::new();
-        let proto = self.var_str(depth + 1, raw.protocol)?;
-        self.insert_field(&mut map, "protocol", proto)?;
-        self.check_node(depth + 1, 0)?;
-        let mut arr = Vec::new();
-        arr.try_reserve_exact(raw.bytes.len())
-            .map_err(|_| MappingError::Allocation)?;
-        for &b in raw.bytes {
-            arr.push(self.var_u64_num(depth + 2, u64::from(b))?);
-        }
-        self.insert_field(&mut map, "bytes", Arc::new(Variable::Array(arr)))?;
-        let bl = self.var_u64_num(depth + 1, u64::from(raw.bit_len))?;
-        self.insert_field(&mut map, "bitLen", bl)?;
-        Ok(Arc::new(Variable::Object(map)))
-    }
-
-    fn build_source_quality(
-        &mut self,
-        depth: usize,
-        sq: &BorrowedSourceQuality<'_>,
-    ) -> Result<Rcvar, MappingError> {
-        self.check_node(depth, 0)?;
-        let mut map = BTreeMap::new();
-        let v = self.var_str(depth + 1, validity_wire_name(sq.validity))?;
-        self.insert_field(&mut map, "validity", v)?;
-        let raw = match &sq.raw {
-            Some(r) => self.build_raw_quality(depth + 1, r)?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "raw", raw)?;
-        let test = self.var_opt_bool(depth + 1, sq.test)?;
-        self.insert_field(&mut map, "test", test)?;
-        Ok(Arc::new(Variable::Object(map)))
-    }
-
-    fn build_time_quality(
-        &mut self,
-        depth: usize,
-        tq: &BorrowedTimeQuality<'_>,
-    ) -> Result<Rcvar, MappingError> {
-        self.check_node(depth, 0)?;
-        let mut map = BTreeMap::new();
-        let v = self.var_str(depth + 1, validity_wire_name(tq.validity))?;
-        self.insert_field(&mut map, "validity", v)?;
-        let cf = self.var_opt_bool(depth + 1, tq.clock_failure)?;
-        self.insert_field(&mut map, "clockFailure", cf)?;
-        let cns = self.var_opt_bool(depth + 1, tq.clock_not_synchronized)?;
-        self.insert_field(&mut map, "clockNotSynchronized", cns)?;
-        let lsk = self.var_opt_bool(depth + 1, tq.leap_seconds_known)?;
-        self.insert_field(&mut map, "leapSecondsKnown", lsk)?;
-        let st = self.var_opt_bool(depth + 1, tq.summer_time)?;
-        self.insert_field(&mut map, "summerTime", st)?;
-        let sub = self.var_opt_bool(depth + 1, tq.substituted)?;
-        self.insert_field(&mut map, "substituted", sub)?;
-        let acc = match tq.accuracy {
-            Some(a) => self.var_u64_num(depth + 1, u64::from(a))?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "accuracy", acc)?;
-        let raw = match &tq.raw {
-            Some(r) => self.build_raw_quality(depth + 1, r)?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "raw", raw)?;
-        Ok(Arc::new(Variable::Object(map)))
-    }
-
-    fn build_data_timestamp(
-        &mut self,
-        depth: usize,
-        dt: DataTimestamp,
-    ) -> Result<Rcvar, MappingError> {
-        self.check_node(depth, 0)?;
-        let mut map = BTreeMap::new();
-        let time = self.var_datetime(depth + 1, dt.time)?;
-        self.insert_field(&mut map, "time", time)?;
-        let origin = self.var_str(
-            depth + 1,
-            match dt.origin {
-                DataTimeOrigin::Source => "source",
-                DataTimeOrigin::GatewayReceived => "gatewayReceived",
-                DataTimeOrigin::GatewayStateChanged => "gatewayStateChanged",
-            },
-        )?;
-        self.insert_field(&mut map, "origin", origin)?;
-        let fb = match dt.fallback {
-            None => self.var_null(depth + 1)?,
-            Some(fallback) => {
-                self.check_node(depth + 1, 0)?;
-                let mut fbm = BTreeMap::new();
-                match fallback {
-                    DataTimeFallback::Unavailable { status } => {
-                        let k = self.var_str(depth + 2, "unavailable")?;
-                        self.insert_field(&mut fbm, "kind", k)?;
-                        let st = self.var_str(depth + 2, source_time_status_wire_name(status))?;
-                        self.insert_field(&mut fbm, "status", st)?;
-                    }
-                    DataTimeFallback::Invalid => {
-                        let k = self.var_str(depth + 2, "invalid")?;
-                        self.insert_field(&mut fbm, "kind", k)?;
-                    }
-                    DataTimeFallback::ClockFailure => {
-                        let k = self.var_str(depth + 2, "clockFailure")?;
-                        self.insert_field(&mut fbm, "kind", k)?;
-                    }
-                    DataTimeFallback::Unsynchronized => {
-                        let k = self.var_str(depth + 2, "unsynchronized")?;
-                        self.insert_field(&mut fbm, "kind", k)?;
-                    }
-                }
-                Arc::new(Variable::Object(fbm))
-            }
-        };
-        self.insert_field(&mut map, "fallback", fb)?;
-        Ok(Arc::new(Variable::Object(map)))
-    }
-
-    fn build_origin(
-        &mut self,
-        depth: usize,
-        origin: &BorrowedSampleOrigin<'_>,
-    ) -> Result<Rcvar, MappingError> {
-        self.check_node(depth, 0)?;
-        let mut map = BTreeMap::new();
-        let sid = match origin.source_id {
-            Some(s) => self.var_str(depth + 1, s)?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "sourceId", sid)?;
-        let ce = match origin.config_epoch {
-            Some(v) => self.var_owned_str(depth + 1, v.to_string())?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "configEpoch", ce)?;
-        let se = match origin.session_epoch {
-            Some(v) => self.var_owned_str(depth + 1, v.to_string())?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "sessionEpoch", se)?;
-        let src = match origin.source_epoch {
-            Some(v) => self.var_owned_str(depth + 1, v.to_string())?,
-            None => self.var_null(depth + 1)?,
-        };
-        self.insert_field(&mut map, "sourceEpoch", src)?;
-        Ok(Arc::new(Variable::Object(map)))
     }
 
     fn convert_json_value(&mut self, depth: usize, value: &Value) -> Result<Rcvar, MappingError> {
@@ -748,67 +455,300 @@ fn decimal_u64_len(value: u64) -> usize {
     }
 }
 
-fn data_type_wire_name(dt: DataType) -> &'static str {
-    match dt {
-        DataType::Boolean => "Boolean",
-        DataType::Int8 => "Int8",
-        DataType::UInt8 => "UInt8",
-        DataType::Int16 => "Int16",
-        DataType::UInt16 => "UInt16",
-        DataType::Int32 => "Int32",
-        DataType::UInt32 => "UInt32",
-        DataType::Int64 => "Int64",
-        DataType::UInt64 => "UInt64",
-        DataType::Float32 => "Float32",
-        DataType::Float64 => "Float64",
-        DataType::String => "String",
-        DataType::Binary => "Binary",
-        DataType::Timestamp => "Timestamp",
-        DataType::Int128 => "Int128",
+/// Feed the very same Serde representation used for canonical sample JSON directly
+/// into the bounded interpreter tree. No full sample JSON buffer or second field
+/// catalogue is involved.
+struct VariableSerializer<'b, 'a, 'c> {
+    builder: &'b mut VarBuilder<'a, 'c>,
+    depth: usize,
+}
+
+impl SerializeError for MappingError {
+    fn custom<T: Display>(msg: T) -> Self {
+        Self::InvalidRule(msg.to_string())
     }
 }
 
-fn validity_wire_name(v: QualityValidity) -> &'static str {
-    match v {
-        QualityValidity::Unknown => "unknown",
-        QualityValidity::Good => "good",
-        QualityValidity::Questionable => "questionable",
-        QualityValidity::Invalid => "invalid",
+struct Sequence<'b, 'a, 'c> {
+    at: VariableSerializer<'b, 'a, 'c>,
+    values: Vec<Rcvar>,
+}
+
+impl SerializeSeq for Sequence<'_, '_, '_> {
+    type Ok = Rcvar;
+    type Error = MappingError;
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, item: &T) -> Result<(), MappingError> {
+        let value = item.serialize(self.at.child())?;
+        self.values
+            .try_reserve(1)
+            .map_err(|_| MappingError::Allocation)?;
+        self.values.push(value);
+        Ok(())
+    }
+    fn end(self) -> Result<Rcvar, MappingError> {
+        Ok(Arc::new(Variable::Array(self.values)))
     }
 }
 
-fn freshness_wire_name(f: Freshness) -> &'static str {
-    match f {
-        Freshness::Unknown => "unknown",
-        Freshness::Current => "current",
-        Freshness::Recovering => "recovering",
-        Freshness::Stale => "stale",
+struct Object<'b, 'a, 'c> {
+    at: VariableSerializer<'b, 'a, 'c>,
+    fields: BTreeMap<String, Rcvar>,
+    key: Option<String>,
+}
+
+impl SerializeStruct for Object<'_, '_, '_> {
+    type Ok = Rcvar;
+    type Error = MappingError;
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), MappingError> {
+        let value = value.serialize(self.at.child())?;
+        self.at.builder.insert_field(&mut self.fields, key, value)
+    }
+    fn end(self) -> Result<Rcvar, MappingError> {
+        Ok(Arc::new(Variable::Object(self.fields)))
     }
 }
 
-fn source_time_status_wire_name(s: SourceTimeStatus) -> &'static str {
-    match s {
-        SourceTimeStatus::NotObserved => "notObserved",
-        SourceTimeStatus::NotProvided => "notProvided",
-        SourceTimeStatus::NotBound => "notBound",
-        SourceTimeStatus::Partial => "partial",
-        SourceTimeStatus::Uninterpreted => "uninterpreted",
-        SourceTimeStatus::Invalid => "invalid",
-        SourceTimeStatus::Provided => "provided",
+impl SerializeMap for Object<'_, '_, '_> {
+    type Ok = Rcvar;
+    type Error = MappingError;
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), MappingError> {
+        let Value::String(key) = serde_json::to_value(key).map_err(MappingError::InputJson)? else {
+            return Err(MappingError::InvalidRule(
+                "sample object key must be text".into(),
+            ));
+        };
+        self.key = Some(key);
+        Ok(())
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), MappingError> {
+        let key = self
+            .key
+            .take()
+            .ok_or_else(|| MappingError::InvalidRule("missing sample field key".into()))?;
+        let value = value.serialize(self.at.child())?;
+        self.at.builder.insert_field(&mut self.fields, &key, value)
+    }
+    fn end(self) -> Result<Rcvar, MappingError> {
+        SerializeStruct::end(self)
     }
 }
 
-fn protocol_time_kind_wire_name(k: ProtocolTimeKind) -> &'static str {
-    match k {
-        ProtocolTimeKind::UpstreamServer => "upstreamServer",
-        ProtocolTimeKind::ReportCreated => "reportCreated",
-        ProtocolTimeKind::DatasetStateChanged => "datasetStateChanged",
+impl<'a, 'c> VariableSerializer<'_, 'a, 'c> {
+    fn child(&mut self) -> VariableSerializer<'_, 'a, 'c> {
+        VariableSerializer {
+            builder: self.builder,
+            depth: self.depth + 1,
+        }
     }
 }
 
-fn update_kind_wire_name(k: SampleUpdateKind) -> &'static str {
-    match k {
-        SampleUpdateKind::Observation => "observation",
-        SampleUpdateKind::Freshness => "freshness",
+/// Format wide integers, timestamps and binary hex incrementally under the same
+/// work, cancellation and byte checks as native string fields.
+struct BoundedText<'b, 'a, 'c> {
+    at: &'b mut VarBuilder<'a, 'c>,
+    text: String,
+    failure: Option<MappingError>,
+}
+
+impl FmtWrite for BoundedText<'_, '_, '_> {
+    fn write_str(&mut self, part: &str) -> FmtResult {
+        let result = self.at.control.check().and_then(|()| {
+            self.at.bytes = self
+                .at
+                .bytes
+                .checked_add(part.len())
+                .filter(|n| *n <= self.at.limits.max_value_bytes)
+                .ok_or_else(|| MappingError::Resource("mapping input bytes".into()))?;
+            self.at.context.work(part.len()).map_err(native_error)?;
+            self.text
+                .try_reserve(part.len())
+                .map_err(|_| MappingError::Allocation)?;
+            self.text.push_str(part);
+            Ok(())
+        });
+        result.map_err(|err| {
+            self.failure = Some(err);
+            fmt::Error
+        })
+    }
+}
+
+impl<'b, 'a, 'c> Serializer for VariableSerializer<'b, 'a, 'c> {
+    type Ok = Rcvar;
+    type Error = MappingError;
+    type SerializeSeq = Sequence<'b, 'a, 'c>;
+    type SerializeMap = Object<'b, 'a, 'c>;
+    type SerializeStruct = Object<'b, 'a, 'c>;
+    type SerializeTuple = Impossible<Rcvar, MappingError>;
+    type SerializeTupleStruct = Impossible<Rcvar, MappingError>;
+    type SerializeTupleVariant = Impossible<Rcvar, MappingError>;
+    type SerializeStructVariant = Impossible<Rcvar, MappingError>;
+    fn serialize_bool(self, value: bool) -> Result<Rcvar, MappingError> {
+        self.builder.var_bool(self.depth, value)
+    }
+    fn serialize_i8(self, value: i8) -> Result<Rcvar, MappingError> {
+        self.builder.var_i64_num(self.depth, value.into())
+    }
+    fn serialize_i16(self, value: i16) -> Result<Rcvar, MappingError> {
+        self.builder.var_i64_num(self.depth, value.into())
+    }
+    fn serialize_i32(self, value: i32) -> Result<Rcvar, MappingError> {
+        self.builder.var_i64_num(self.depth, value.into())
+    }
+    fn serialize_i64(self, value: i64) -> Result<Rcvar, MappingError> {
+        self.builder.var_i64_num(self.depth, value)
+    }
+    fn serialize_u8(self, value: u8) -> Result<Rcvar, MappingError> {
+        self.builder.var_u64_num(self.depth, value.into())
+    }
+    fn serialize_u16(self, value: u16) -> Result<Rcvar, MappingError> {
+        self.builder.var_u64_num(self.depth, value.into())
+    }
+    fn serialize_u32(self, value: u32) -> Result<Rcvar, MappingError> {
+        self.builder.var_u64_num(self.depth, value.into())
+    }
+    fn serialize_u64(self, value: u64) -> Result<Rcvar, MappingError> {
+        self.builder.var_u64_num(self.depth, value)
+    }
+    fn serialize_f64(self, value: f64) -> Result<Rcvar, MappingError> {
+        self.builder.var_f64_num(self.depth, value)
+    }
+    fn serialize_str(self, value: &str) -> Result<Rcvar, MappingError> {
+        self.builder.var_str(self.depth, value)
+    }
+    fn serialize_f32(self, value: f32) -> Result<Rcvar, MappingError> {
+        // A JSON f32 uses its shortest round-tripping decimal, not the exact widened binary f64.
+        let mut bytes = [0u8; 32];
+        let mut out = Cursor::new(bytes.as_mut_slice());
+        CompactFormatter
+            .write_f32(&mut out, value)
+            .map_err(|error| MappingError::InvalidRule(error.to_string()))?;
+        let len = out.position() as usize;
+        let decimal = from_utf8(&bytes[..len])
+            .map_err(|error| MappingError::InvalidRule(error.to_string()))?;
+        let number = decimal
+            .parse::<f64>()
+            .map_err(|error| MappingError::InvalidRule(error.to_string()))?;
+        let num = Number::from_f64(number)
+            .ok_or_else(|| MappingError::InvalidRule("non-finite canonical number".into()))?;
+        self.builder.check_node(self.depth, len)?;
+        Ok(Arc::new(Variable::Number(num)))
+    }
+    fn serialize_none(self) -> Result<Rcvar, MappingError> {
+        self.builder.var_null(self.depth)
+    }
+    fn serialize_unit(self) -> Result<Rcvar, MappingError> {
+        self.serialize_none()
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> Result<Rcvar, MappingError> {
+        v.serialize(self)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<Rcvar, MappingError> {
+        self.serialize_none()
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        name: &'static str,
+    ) -> Result<Rcvar, MappingError> {
+        self.serialize_str(name)
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        v: &T,
+    ) -> Result<Rcvar, MappingError> {
+        v.serialize(self)
+    }
+    fn serialize_char(self, v: char) -> Result<Rcvar, MappingError> {
+        self.serialize_str(v.encode_utf8(&mut [0; 4]))
+    }
+    fn serialize_bytes(self, bytes: &[u8]) -> Result<Rcvar, MappingError> {
+        bytes.serialize(self)
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, MappingError> {
+        self.builder.check_node(self.depth, 0)?;
+        Ok(Sequence {
+            at: self,
+            values: Vec::new(),
+        })
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, MappingError> {
+        self.builder.check_node(self.depth, 0)?;
+        Ok(Object {
+            at: self,
+            fields: BTreeMap::new(),
+            key: None,
+        })
+    }
+    fn serialize_struct(
+        self,
+        _: &'static str,
+        n: usize,
+    ) -> Result<Self::SerializeStruct, MappingError> {
+        self.serialize_map(Some(n))
+    }
+    fn collect_str<T: Display + ?Sized>(self, v: &T) -> Result<Rcvar, MappingError> {
+        self.builder.check_node(self.depth, 0)?;
+        let mut out = BoundedText {
+            at: self.builder,
+            text: String::new(),
+            failure: None,
+        };
+        write!(&mut out, "{v}")
+            .map_err(|_| out.failure.take().unwrap_or(MappingError::Allocation))?;
+        Ok(Arc::new(Variable::String(out.text)))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, MappingError> {
+        Err(MappingError::InvalidRule(
+            "unexpected sample wire representation".into(),
+        ))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, MappingError> {
+        Err(MappingError::InvalidRule(
+            "unexpected sample wire representation".into(),
+        ))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, MappingError> {
+        Err(MappingError::InvalidRule(
+            "unexpected sample wire representation".into(),
+        ))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, MappingError> {
+        Err(MappingError::InvalidRule(
+            "unexpected sample wire representation".into(),
+        ))
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<Rcvar, MappingError> {
+        Err(MappingError::InvalidRule(
+            "unexpected sample wire representation".into(),
+        ))
     }
 }

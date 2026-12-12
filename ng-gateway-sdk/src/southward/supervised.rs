@@ -293,6 +293,9 @@ where
             .supervisor
             .load_handle_at_generation(generation)
             .ok_or(DriverError::ServiceUnavailable)?;
+        if h.session_capabilities() != Some(plan.cache_key().capabilities) {
+            return Err(DriverError::ServiceUnavailable);
+        }
         h.execute_compiled_plan(plan, context).await
     }
 

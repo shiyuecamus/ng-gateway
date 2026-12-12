@@ -2,6 +2,7 @@
 """Rebuild the two original roles and observe interleaved zero-rule Modbus comparisons."""
 
 import argparse
+from contextvars import ContextVar
 from fractions import Fraction
 from itertools import chain
 import json
@@ -20,19 +21,22 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import PROTOCOL_TESTS, build_events, input_paths, source_identity, toolchain, workspace_inputs
 from check import ROOT, digest, require
-from execution import MAXIMUM_LOG_BYTES, execute, save
+from execution import MAXIMUM_LOG_BYTES, execute, ordered_measurement_end, save
 from release.frozen_product import verify_frozen_product
 from performance.ingress import ingress_samples
 from performance.paired_receipt import (
     FROZEN_OBSERVATION_FEATURE, check_zero_rule_limits, inside, read_receipt, verified_executable, verified_reference,
 )
-from performance.stage_observer import baseline_sources, stage_baseline, zero_rule_repair_patch
+from performance.stage_observer import baseline_sources, stage_baseline, cancellation_repair_patch
 
 SHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 DOCUMENT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 RELATIONS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CONTENT = "http://schemas.openxmlformats.org/package/2006/content-types"
 BENCHMARK = Path(__file__).resolve().with_name("admit-workbooks.mjs")
+BENCHMARK_INPUTS = {BENCHMARK, *(BENCHMARK.with_name(name) for name in (
+    "fanout-actor.mjs", "mapping-actor.mjs", "modbus-peer-relay.mjs", "modbus-scan-fence.mjs", "monitor-actor.mjs",
+))}
 REGISTRY = BENCHMARK.with_name("workloads.json")
 P03_CANCELLATION_POLICY = BENCHMARK.with_name("p03-zero-rule-cancellation.json")
 SCOPE = "zero_rules"
@@ -44,6 +48,9 @@ PEER_ENV = "NG_GATEWAY_P01_MODBUS_REFERENCE_PEER"
 VALIDATOR_ENV = "NG__GENERAL__ENGINEERING__VALIDATOR_PATH"
 BUILD_TIMEOUT_SECONDS = 1800
 ROUND_TIMEOUT_SECONDS = 180
+REFERENCE_SHUTDOWN_POINTS = 10_000
+REFERENCE_SHUTDOWN_KEY = "original_shutdown_remeasurement"
+REFERENCE_SHUTDOWN_ERROR = 'Error: Owned Gateway failed to join: {"code":null,"signal":"SIGKILL"}'
 COLLECTOR_COUNT = re.compile(r'^ng_gateway_southward_collect_cycle_seconds_count\{([^}]*)\}\s+([0-9]+)$')
 CHANNEL_LABEL = re.compile(r'(?:^|,)channel_id="([0-9]+)"(?=,|$)')
 RESULT_LABEL = re.compile(r'(?:^|,)result="(success|failed|timeout)"(?=,|$)')
@@ -185,10 +192,26 @@ def observed_build_command(images, features):
     ]
 
 
+# Each phase worker owns this scratch until the last qualified workload finishes.
+BASELINE_INTERMEDIATES = ContextVar("baseline_intermediates", default=None)
+
+
+def baseline_intermediates(work):
+    """Resolve the one compiler scratch selected by this measurement owner."""
+    return BASELINE_INTERMEDIATES.get() or work.parent / "baseline-build-cache"
+
+
+def verify_baseline_storage(work, terminal):
+    """Bind a replay to the same selected compiler cache, including the phase-wide cache."""
+    actual = terminal.get("cargo_build_dir")
+    if BASELINE_INTERMEDIATES.get() is not None or actual is not None:
+        require(actual == str(baseline_intermediates(work)), "The comparison used a different baseline intermediate directory")
+
+
 def baseline_build_environment(work, environment):
     """Reuse Cargo intermediates across workloads while each case pins its own outputs."""
     return {**environment, "CARGO_TARGET_DIR": str(work / "baseline-target"),
-            "CARGO_BUILD_BUILD_DIR": str(work.parent / "baseline-build-cache")}
+            "CARGO_BUILD_BUILD_DIR": str(baseline_intermediates(work))}
 
 
 def build(directory, checkout, environment, *, features, additional_images=None):
@@ -234,9 +257,8 @@ def verify_build(directory, checkout, target, features, images, products):
     """Replay the terminal selection without rereading Cargo's mutable top-level aliases."""
     terminal = read_receipt(directory / "terminal.json")
     events = directory / "cargo.jsonl"
-    if checkout != ROOT and (build_cache := terminal.get("cargo_build_dir")):
-        require(Path(build_cache) == target.parent.parent / "baseline-build-cache",
-                "The comparison used a different baseline intermediate directory")
+    if checkout != ROOT:
+        verify_baseline_storage(target.parent, terminal)
     require(terminal["state"] == "PASSED" and type(terminal["exit_code"]) is int and terminal["exit_code"] == 0
             and terminal["argv"] == observed_build_command(images, features)
             and terminal["cwd"] == str(checkout) and terminal["target"] == str(target)
@@ -277,13 +299,18 @@ def collector_counts(path, channels):
     return result
 
 
-def collector_window(output, channels):
-    """Recompute the clean collector progress corroborating an ingress trace."""
+def collector_window(output, channels, *, original_collector_failure=False):
+    """Recompute original collector counters, including an authenticated failed reference window."""
     paths = {side: output / f"{side}.prom" for side in ("start", "end")}
     start, end = (collector_counts(paths[side], channels) for side in paths)
     deltas = {key: value - start[key] for key, value in end.items()}
-    require(all(count > 0 if key[1] == "success" else count == 0 for key, count in deltas.items()),
-            f"The measured collectors failed, timed out, stalled, or reset: {deltas}")
+    if original_collector_failure:
+        require(all(count > 0 if key[1] == "success" else count >= 0 for key, count in deltas.items())
+                and any(count > 0 for key, count in deltas.items() if key[1] != "success"),
+                "The original input did not contain a measured collector failure or timeout")
+    else:
+        require(all(count > 0 if key[1] == "success" else count == 0 for key, count in deltas.items()),
+                f"The measured collectors failed, timed out, stalled, or reset: {deltas}")
     counts = {state: sum(deltas[channel, state] for channel in channels)
               for state in ("success", "failed", "timeout")}
     return {**counts, "scrapes_sha256": {side: digest(path) for side, path in paths.items()}}
@@ -314,8 +341,12 @@ def collect(work, role, coordinates, observation):
     return read_run(work, role, coordinates, observation)
 
 
-def read_run(work, role, coordinates, observation, *, benchmark=BENCHMARK):
+def read_run(work, role, coordinates, observation, *, benchmark=BENCHMARK, original_collector_failure=False):
     """Replay the original terminal and a complete aligned Modbus collection window."""
+    if original_collector_failure:
+        dirty = coordinates.get("dirty", {})
+        require(role == "baseline" and (coordinates["points"], dirty.get("scope"), dirty.get("changed")) ==
+                (1000, "fixed_dirty", 100), "Collector-failure evidence belongs to the original 1,000/100 reference")
     plan, output = work / f"{role}.json", work / role
     observed = read_receipt(work / f"{role}-terminal.json")
     require(observed["state"] == "PASSED" and type(observed["exit_code"]) is int and observed["exit_code"] == 0
@@ -358,7 +389,7 @@ def read_run(work, role, coordinates, observation, *, benchmark=BENCHMARK):
             and all(row["points"] in {item["point_rows"] for item in coordinates["channels"]}
                     and row["devices"] == row["points"] // 1000 for row in actual_topology),
             f"The {role} workload used a different persisted physical topology")
-    collector = collector_window(output, channel_ids)
+    collector = collector_window(output, channel_ids, original_collector_failure=original_collector_failure)
     resources = json.loads((output / "process-resources.json").read_bytes())
     start, end = (resources[key] for key in ("start", "end"))
     require(int(end["monotonic_ns"]) > int(start["monotonic_ns"])
@@ -398,7 +429,8 @@ def read_run(work, role, coordinates, observation, *, benchmark=BENCHMARK):
         require(stopped.get("active") == 0 and stopped.get("reads", 0) > 0 and stopped.get("writes") == 0,
                 "The independent Modbus peer did not retire after real read-only traffic")
         peer_reads.append({"reads": stopped["reads"], "trace_sha256": digest(raw)})
-    return {"state": "OBSERVED", "ingress": frame, "ingress_sha256": state["ingress_sha256"],
+    return {"state": "FAILED" if original_collector_failure else "OBSERVED",
+            "ingress": frame, "ingress_sha256": state["ingress_sha256"],
             "configuration_sha256": state["configuration_sha256"],
             "runner_seconds": observed["elapsed_seconds"], "collectors": collector,
             "process": resources, "resident_owners": resident, "real_modbus_reads": peer_reads}
@@ -431,8 +463,63 @@ def scale_coordinates(work, points, policy, peer, validator, *, replay):
     }
 
 
+def original_shutdown_failure(work, coordinates, benchmark):
+    """Authenticate an original P00 shutdown failure after a real completed measurement window."""
+    terminal_path = work / "baseline-terminal.json"
+    terminal = read_receipt(terminal_path)
+    plan = work / "baseline.json"
+    output = work / "baseline"
+    require(len(coordinates["channels"]) == 1 and coordinates["points"] == REFERENCE_SHUTDOWN_POINTS
+            and "dirty" not in coordinates and coordinates.get("native_abi") is not True,
+            "The reference shutdown decision belongs to the registered zero-rule scale")
+    require(terminal["state"] == "FAILED" and type(terminal["exit_code"]) is int and terminal["exit_code"] == 1
+            and terminal["argv"] == ["node", str(benchmark), str(plan), str(output)]
+            and terminal["cwd"] == str(ROOT) and terminal["target"] == str(ROOT / "target")
+            and not any(terminal[key] for key in ("environment_stop", "external_signal", "runner_error",
+                                                  "unretired_group_members_after_leader_exit"))
+            and verified_reference(terminal["log"]) == work / "baseline.stdout"
+            and read_receipt(plan) == {"role": "baseline", **coordinates},
+            "The failed original role did not run the pinned physical input")
+    stderr = verified_reference(terminal["stderr"])
+    require(stderr == work / "baseline.stderr" and stderr.stat().st_size <= MAXIMUM_LOG_BYTES
+            and REFERENCE_SHUTDOWN_ERROR in stderr.read_text().splitlines(),
+            "The original role lacks the shutdown failure diagnostic")
+    process_path = output / "process-retirement.json"
+    process = read_receipt(process_path)
+    require(process["gateway"] == {"code": None, "signal": "SIGKILL"}
+            and process["peers"] == [{"peer": "channel-1-peer", "code": None, "signal": "SIGTERM", "drain": None}],
+            "The original role was not retired by the controlled teardown")
+    applied_path = output / "channel-1-applied.json"
+    applied = read_receipt(applied_path)
+    current = applied["current"]
+    require(len(applied["actual_devices"]) == 10 and current["state"] == "active"
+            and current["appliedRevision"] == current["desiredRevision"]
+            and applied["workbook_sha256"] == coordinates["channels"][0]["sha256"],
+            "The failed original role did not admit the registered topology")
+    # Check the actual successful active collection window even though shutdown
+    # prevented the original Gateway from flushing the scoreable ingress trace.
+    counters = collector_window(output, {applied["id"]})
+    peer = output / "channel-1-peer.jsonl"
+    require(peer.stat().st_size <= MAXIMUM_LOG_BYTES, "Original field output exceeds the trace bound")
+    with peer.open("rb") as stream:
+        startup = json.loads(stream.readline())
+        reads = 0
+        for line in stream:
+            frame = json.loads(line)
+            if "function" in frame:
+                require(frame["function"] == 3 and frame["reads"] == reads + 1 and frame["writes"] == 0,
+                        "Original reference field data differs from its read-only sequence")
+                reads += 1
+    require(startup["mode"] == "tcp" and startup["library"] == "3.2.0" and reads > 0,
+            "No independent field workload preceded the shutdown failure")
+    return {"state": "FAILED", "exit_code": 1, "detail": REFERENCE_SHUTDOWN_ERROR, "collectors": counters,
+            "real_modbus_reads": reads, "observations_sha256": {
+                path.name: digest(path) for path in (terminal_path, stderr, plan, process_path, applied_path, peer)
+            }}
+
+
 def measure_scale(work, points, pair_count, policy, roles, peer, validator, *, replay=False, resume=False,
-                  benchmark=BENCHMARK):
+                  benchmark=BENCHMARK, rejected_at=None):
     """Measure the two already built roles on one registered input size."""
     if not replay and not resume:
         work.mkdir()
@@ -441,7 +528,11 @@ def measure_scale(work, points, pair_count, policy, roles, peer, validator, *, r
     observation = policy["observation"]
     pairs = []
     trace_digests = set()
-    for number in range(1, pair_count + 1):
+    previous_end = None
+    if rejected_at is not None:
+        require(replay and not resume and type(rejected_at) is int and 1 <= rejected_at <= pair_count,
+                "Invalid rejected zero-rule cohort boundary")
+    for number in range(1, (rejected_at or pair_count) + 1):
         order = list(roles) if number % 2 else list(reversed(roles))
         folder = work / f"pair-{number}"
         if not replay:
@@ -451,6 +542,11 @@ def measure_scale(work, points, pair_count, policy, roles, peer, validator, *, r
             try:
                 original = folder / f"{role}-terminal.json"
                 coordinates = {**common, **roles[role]}
+                if replay and rejected_at is not None:
+                    previous_end = ordered_measurement_end(read_receipt(original), previous_end)
+                if number == rejected_at and role == "baseline":
+                    measured[role] = original_shutdown_failure(folder, coordinates, benchmark)
+                    continue
                 if replay or resume and original.exists():
                     result = read_run(folder, role, coordinates, observation, benchmark=benchmark)
                 else:
@@ -533,10 +629,10 @@ def release_profile(checkout):
 def observer_inputs(policy, *, phase="P01"):
     """Bind the aligned physical observer, compiler and fixture used by all registered scales."""
     return input_paths() | ({P03_CANCELLATION_POLICY} if phase == "P03" else set()) | {
-        Path(__file__).resolve(), BENCHMARK, REGISTRY, BENCHMARK.with_name("ingress.py"),
+        Path(__file__).resolve(), *BENCHMARK_INPUTS, REGISTRY, BENCHMARK.with_name("ingress.py"),
         BENCHMARK.with_name("stage_observer.py"), PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
         ROOT / policy["baseline_reference"]["observer_sources"][SCOPE],
-        zero_rule_repair_patch(policy),
+        cancellation_repair_patch(policy),
     }
 
 
@@ -564,8 +660,8 @@ def selected_scales(policy, points):
 
 def p03_cancellation_policy(policy, phase):
     """Select the separately versioned Phase-03-only 10,000-point exception."""
-    require(phase in {"P01", "P03"}, "Unknown zero-rule performance phase")
-    if phase == "P01":
+    require(phase in {"P01", "P03", "P05", "P06"}, "Unknown zero-rule performance phase")
+    if phase != "P03":
         return None
     recipe = read_receipt(P03_CANCELLATION_POLICY)
     require(isinstance(recipe, dict), "Missing Phase-03-only zero-rule cancellation policy")
@@ -655,8 +751,38 @@ def summary(index, policy, scales):
     }
 
 
+def authenticated_retry_pair(work, scale, policy, baseline, peer, validator, benchmark):
+    """Only a proven failed frozen reference with a valid candidate admits a fresh cohort."""
+    failed = scale["pairs"][-1]
+    if failed["measured"]["baseline"]["state"] != "FAILED" or failed["measured"]["candidate"]["state"] != "OBSERVED":
+        return None
+    common = scale_coordinates(work, scale["points"], policy, peer, validator, replay=True)
+    try:
+        original_shutdown_failure(work / f"pair-{failed['pair']}", {**common, **baseline}, benchmark)
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+    return failed["pair"]
+
+
+def prove_remeasurement_order(original, rejected, fresh, scale):
+    """Require the original failed cohort to have retired before any of the new measurements."""
+    end = None
+    for base, rows in ((original, rejected["pairs"]), (fresh, scale["pairs"])):
+        for pair in rows:
+            for role in pair["order"]:
+                path = base / f"pair-{pair['pair']}" / f"{role}-terminal.json"
+                end = ordered_measurement_end(read_receipt(path), end)
+
+
 def compare_scales(work, policy, index, *, replay, benchmark=BENCHMARK, phase="P01"):
     method = p03_cancellation_policy(policy, phase)
+    retry = index.get(REFERENCE_SHUTDOWN_KEY)
+    original_reference = (index["schema_version"] >= 3 and phase in {"P01", "P05", "P06"}
+                          and index["pairs"] >= policy["comparison"]["minimum_pairs"]
+                          and REFERENCE_SHUTDOWN_POINTS in index["scales"]
+                          and baseline_role(policy, REFERENCE_SHUTDOWN_POINTS, phase=phase) == "baseline")
+    require(retry is None or (replay and original_reference and type(retry) is int and 1 <= retry <= index["pairs"]),
+            "The zero-rule receipt substituted or exceeded the original shutdown remeasurement")
     scales = []
     for points in index["scales"]:
         baseline = baseline_role(policy, points, phase=phase)
@@ -669,13 +795,50 @@ def compare_scales(work, policy, index, *, replay, benchmark=BENCHMARK, phase="P
             }
             for role, name in actual.items()
         }
-        scale = measure_scale(work / f"points-{points}", points, index["pairs"], policy, roles,
-                              index["peer"], index["validator"], replay=replay, benchmark=benchmark)
+        directory = work / f"points-{points}"
+        eligible = original_reference and points == REFERENCE_SHUTDOWN_POINTS
+        rejected_at = retry if eligible else None
+        scale = measure_scale(directory, points, index["pairs"], policy, roles, index["peer"], index["validator"],
+                              replay=replay, benchmark=benchmark, rejected_at=rejected_at)
+        if eligible and not replay:
+            rejected_at = authenticated_retry_pair(directory, scale, policy, roles["baseline"],
+                                                    index["peer"], index["validator"], benchmark)
+        if rejected_at is not None:
+            rejected = (scale if replay else measure_scale(
+                directory, points, index["pairs"], policy, roles, index["peer"], index["validator"],
+                replay=True, benchmark=benchmark, rejected_at=rejected_at))
+            require(rejected["pairs"][-1]["measured"]["baseline"]["state"] == "FAILED"
+                    and rejected["pairs"][-1]["measured"]["candidate"]["state"] == "OBSERVED",
+                    "The original shutdown outcome is missing from the remeasurement receipt")
+            if not replay:
+                index[REFERENCE_SHUTDOWN_KEY] = rejected_at
+            fresh = work / f"points-{points}-remeasurement"
+            scale = measure_scale(fresh, points, index["pairs"], policy, roles, index["peer"], index["validator"],
+                                  replay=replay, benchmark=benchmark)
+            require(scale["workbook_sha256"] == rejected["workbook_sha256"],
+                    "The replacement cohort changed its registered physical workbook")
+            prove_remeasurement_order(directory, rejected, fresh, scale)
+            scale["rejected_reference_shutdown"] = {
+                "failed_pair": rejected_at, "original_observed_pairs": rejected["observed_pairs"],
+                "observed_pair_medians": rejected["pair_medians"],
+                "pairs": [{"pair": pair["pair"], "order": pair["order"], "roles": {
+                    role: ({key: observation[key] for key in ("state", "ingress_sha256")}
+                           if observation["state"] == "OBSERVED" else observation)
+                    for role, observation in pair["measured"].items()
+                }} for pair in rejected["pairs"]],
+            }
         if method and points == method["points"]:
             p03_original_rate_guard(scale, policy, method)
         scales.append({**scale, "baseline_role": baseline, "baseline_observed_source_sha256": roles["baseline"]["source_sha256"]})
     traces = [run["ingress_sha256"] for scope in scales for pair in scope["pairs"]
               for run in pair["measured"].values() if run["state"] == "OBSERVED"]
+    traces.extend(run["ingress_sha256"] for scope in scales
+                  for pair in scope.get("rejected_reference_shutdown", {}).get("pairs", [])
+                  for run in pair["roles"].values() if run["state"] == "OBSERVED")
+    allowed_folders = ({work / f"points-{REFERENCE_SHUTDOWN_POINTS}-remeasurement"}
+                       if REFERENCE_SHUTDOWN_KEY in index else set())
+    require(set(work.glob("points-*-remeasurement")) == allowed_folders,
+            "The zero-rule receipt omitted a remeasurement directory")
     require(len(traces) == len(set(traces)), "Zero-rule comparison reused an original ingress trace")
     return scales
 

@@ -26,7 +26,7 @@ sys.path.insert(0, str(POLICY))
 
 from check import (COMMANDS_BY_GATE, PLAN_INVARIANTS, PLAN_RULES, REQUIRED_P01_WORK, ROOT, check_effective_scope,
                    digest, read_ledger, require_complete)
-from build_receipt import NATIVE_CARGO_EVENTS, complete_native_products
+from build_receipt import NATIVE_CARGO_EVENTS, build_native_products
 from architecture.capture_semantic import bind_query
 from command_receipt import (performance_rows, read_json, verify_architecture, verify_command,
                              verify_configuration, verify_contract_obligations, verify_performance,
@@ -52,7 +52,7 @@ from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy
 from release.public_release import PACKAGES, REVISION_LABEL, TAG, UI_GITLINK_LABEL, VERSION, public_manifests, verify_publication
 from public_sdk_journey import package_checksums
 from release.sdk_staging import VERSION as STAGED_SDK_VERSION, verify_workspace_graph
-from rust_cases import verify_case
+from rust_cases import cargo_binary_bindings, cargo_test_environment, verify_case
 from system.verify_foundation import published_sdk
 
 PERFORMANCE_CONTRACT = read_json(POLICY / "performance/workloads.json")
@@ -460,7 +460,27 @@ class CommandReceipt(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from the current Release build"):
                 selected_images([record], target, images)
 
-    def test_supplemental_native_image_keeps_the_workspace_sdk_cohort(self):
+    def test_replayed_integration_tests_select_the_producers_binary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            manifest = str(ROOT / "ng-gateway-bin/Cargo.toml")
+            selected = {}
+            for cohort in ("first", "second"):
+                target = root / cohort
+                binary = target / "release/ng-gateway-bin"
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(cohort.encode())
+                event = {"reason": "compiler-artifact", "manifest_path": manifest,
+                         "executable": str(binary), "profile": {"test": False},
+                         "target": {"name": "ng-gateway-bin", "kind": ["bin"]}}
+                selected[cohort] = cargo_binary_bindings([event], target)[manifest]
+            key = "CARGO_BIN_EXE_ng-gateway-bin"
+            with patch.dict(os.environ, {key: str(selected["first"]["ng-gateway-bin"])}):
+                self.assertEqual(Path(cargo_test_environment(selected["second"])[key]).read_bytes(), b"second")
+            with self.assertRaisesRegex(ValueError, "escaped its build"):
+                cargo_binary_bindings([event], root / "first")
+
+    def test_native_products_pin_already_emitted_images_with_the_workspace_sdk(self):
         sdk = str(ROOT / "ng-gateway-sdk/Cargo.toml")
         package = f"path+file://{Path(sdk).parent}#0.2.0"
         plugin = str(ROOT / "ng-gateway-northward/thingsboard/Cargo.toml")
@@ -472,25 +492,28 @@ class CommandReceipt(unittest.TestCase):
         missing = {"reason": "compiler-artifact", "manifest_path": plugin, "profile": {"test": True},
                    "target": {"crate_types": ["cdylib"]}}
         built = {**missing, "profile": {"test": False}}
-        tests = [compiled, script, missing]
+        existing = {**built, "manifest_path": str(ROOT / "ng-gateway-southward/modbus/Cargo.toml")}
+        tests = [compiled, script, missing, existing]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             logs = root / NATIVE_CARGO_EVENTS
 
             def record(sdk_script):
-                events = [compiled, sdk_script, built, {"reason": "build-finished", "success": True}]
+                events = [compiled, sdk_script, built, existing, {"reason": "build-finished", "success": True}]
                 logs.write_text("\n".join(map(json.dumps, events)) + "\n")
 
             record(script)
             terminal = {"state": "PASSED", "exit_code": 0}
             with patch("build_receipt.execute", return_value=terminal) as execute_build:
-                selected, _ = complete_native_products(root, root, tests, "2")
-                self.assertEqual(selected, [built])
+                selected, _ = build_native_products(root, root, tests, "2")
+                self.assertEqual(selected, [built, existing])
+                self.assertEqual(execute_build.call_args.args[2], root / "artifacts")
+                self.assertEqual(execute_build.call_args.kwargs["environment"]["CARGO_BUILD_BUILD_DIR"], str(root))
                 argv = execute_build.call_args.args[0]
                 self.assertNotIn("--features", argv)
                 record({**script, "env": [["NG_SDK_BUILD_ID", "e" * 64]]})
-                with self.assertRaisesRegex(ValueError, "Supplemental native images used SDK features"):
-                    complete_native_products(root, root, tests, "2")
+                with self.assertRaisesRegex(ValueError, "Native products used SDK features"):
+                    build_native_products(root, root, tests, "2")
 
     def test_contract_rule_evidence_rejects_another_registered_case(self):
         observed = {rule: list(cases) for rule, cases in CONTRACT_CASE_OBLIGATIONS.items()}
@@ -536,10 +559,12 @@ class CommandReceipt(unittest.TestCase):
             release = target / "release"
             dependencies = release / "deps"
             dependencies.mkdir(parents=True)
-            host = release / PACKAGE
+            products = directory / "artifacts"
+            (products / "release").mkdir(parents=True)
+            host = products / "release" / PACKAGE
             host_test = dependencies / f"{PACKAGE}-unit"
             integration = dependencies / BUILD_TARGET
-            duplicate = release / f"{PACKAGE}-duplicate"
+            duplicate = products / "release" / f"{PACKAGE}-duplicate"
             for path in (host, host_test, integration, duplicate):
                 path.write_text(path.name)
 
@@ -560,6 +585,7 @@ class CommandReceipt(unittest.TestCase):
                 artifact(integration, BUILD_TARGET, "test", True),
             ]
             report = {
+                "build": {"artifact_target": str(products)},
                 "tests": sorted(TESTS),
                 "compose": [{"file": file} for file in COMPOSE],
                 "helm": [{"runtime_overrides": flag} for flag in (False, True)],
@@ -576,7 +602,7 @@ class CommandReceipt(unittest.TestCase):
                 builds.write_text("\n".join(map(json.dumps, recorded)) + "\n")
                 with (patch.dict("os.environ", {"CARGO_TARGET_DIR": str(target)}),
                       patch("contracts.config_check.command", return_value=metadata)):
-                    return configuration_artifacts(directory, object())
+                    return configuration_artifacts(directory, SimpleNamespace(manifest=report["build"]))
 
             with self.subTest(outcome="worker"):
                 self.assertEqual(resolve(events), ({PACKAGE: host, BUILD_TARGET: integration}, root))
@@ -938,7 +964,7 @@ class CommandReceipt(unittest.TestCase):
             for sequence, (route, start, stamp) in enumerate(coordinates):
                 retiring = sequence == 3
                 source = 2 if retiring else sequence
-                sample = {"pointId": 1, "pointKey": "register", "value": 0,
+                sample = {"pointId": 1, "pointKey": "p1-0-0", "value": 0,
                           "receivedTime": f"2026-12-01T00:00:00.{source:06d}Z", "origin": {"configEpoch": 3},
                           "updateKind": "freshness" if retiring else "observation",
                           "freshness": "recovering" if retiring else "current",
@@ -967,7 +993,7 @@ class CommandReceipt(unittest.TestCase):
             newer = mapped_round(codec, allocations, {"a": a, "b": b}, 1, 1, 1, complete_peer_scans=5)
             self.assertEqual(newer["newer_retained_observations"], 1)
             a.write_text("\n".join(rows["a"][1:]) + "\n")
-            with self.assertRaisesRegex(ValueError, "lacks its actual allocation and broker observation"):
+            with self.assertRaisesRegex(ValueError, "A mapped delivery lost its encoder identity"):
                 mapped_round(codec, allocations, {"a": a, "b": b}, 1, 1, 1)
 
     def test_mapped_json_requires_modbus_coverage_of_every_observed_register(self):

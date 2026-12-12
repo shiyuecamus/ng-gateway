@@ -191,7 +191,7 @@ fn fixture_with_policy(
         queue_policy: policy,
         shutdown_token: CancellationToken::new(),
         io,
-        southward_manager: None,
+        manager: None,
     })?;
     Ok((actor, receiver, state))
 }

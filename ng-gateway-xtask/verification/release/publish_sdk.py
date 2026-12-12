@@ -88,7 +88,7 @@ def staged_inputs(args):
     children = staged_manifests(args.oci_archive, index, commit, ui_commit=ui)
     require(staged["image"]["repository"] == REPOSITORY and children == staged["image"]["manifests"],
             "The reference repository or Linux child digests differ from staging")
-    check_consumers(staged["consumers"], index, children)
+    check_consumers(staged["consumers"], index, children, commit=commit, version=VERSION, staged=True)
     return staged, checksums, index, children
 
 

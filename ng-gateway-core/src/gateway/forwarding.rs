@@ -13,13 +13,8 @@ use ng_gateway_runtime::{pulse::OwnerPulse, supervision::TaskTicket};
 use std::{
     io::Result as StdResult,
     sync::{Arc, OnceLock},
-    time::Duration,
 };
-use tokio::{
-    sync::Mutex,
-    task as tokio_task,
-    time::{self, Instant, MissedTickBehavior},
-};
+use tokio::{sync::Mutex, task as tokio_task, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -68,22 +63,16 @@ impl Forwarder {
             StartupStage::GatewayStart,
             move || {
                 async move {
-                let interval = Duration::from_millis(
-                    south.runtime.southward_cfg.ingress_retry_interval_ms(),
-                );
-                let mut retry = time::interval(interval);
-                retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 loop {
-                    let (periodic, final_pass) = tokio::select! {
+                    let final_pass = tokio::select! {
                         biased;
-                        _ = stop.cancelled() => (false, true),
+                        _ = stop.cancelled() => true,
                         requested = pulse.requested() => { pulse.confirm(requested); continue; },
-                        _ = retry.tick() => (true, false),
-                        _ = bus.notified() => (false, false),
+                        _ = bus.notified() => false,
                     };
                     let before = bus.publication_wakes();
-                    if bus.take_lifecycle_dirty() || periodic || final_pass {
-                        north.reconcile_device_lifecycle().await;
+                    if bus.take_lifecycle_dirty() || final_pass {
+                        north.request_device_sync();
                     }
                     let mut offered = 0u64;
                     let mut deferred = 0u64;

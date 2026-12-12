@@ -143,17 +143,30 @@ pub struct Batch {
 #[derive(Debug)]
 pub struct Plan {
     batches: Vec<Batch>,
-    /// Owned plan plus complete original-value buffer reservation for actual queue admission.
-    pub retained_bytes: usize,
+    /// Total capacity of all persistent batch and original-field slice vectors.
+    pub heap_bytes: usize,
+    /// Total length of the original values materialized during execution.
+    pub value_bytes: usize,
 }
 impl Plan {
     /// Plan the whole logical read set; reject any invalid field before returning any batch.
-    pub fn new(inputs: &[Input], limits: Limits) -> Result<Self, Error> {
+    pub fn new(
+        inputs: &[Input],
+        limits: Limits,
+        mut admit: impl FnMut(usize) -> bool,
+    ) -> Result<Self, Error> {
         limits.validate()?;
         if inputs.len() > limits.inputs {
             return Err(Error::Capacity("logical input count"));
         }
         let mut bytes = 0usize;
+        let ordered_bytes = inputs
+            .len()
+            .checked_mul(mem::size_of::<usize>())
+            .ok_or(Error::Capacity("planning indices"))?;
+        if !admit(ordered_bytes) {
+            return Err(Error::Capacity("planning indices"));
+        }
         let mut ordered = Vec::with_capacity(inputs.len());
         for (index, &input) in inputs.iter().enumerate() {
             input.end()?;
@@ -167,7 +180,8 @@ impl Plan {
             .sort_unstable_by_key(|&index| (inputs[index].function, inputs[index].address, index));
         let mut plan = Self {
             batches: Vec::new(),
-            retained_bytes: 0,
+            heap_bytes: 0,
+            value_bytes: bytes,
         };
         let mut cursor = 0;
         let mut references = 0usize;
@@ -190,6 +204,16 @@ impl Plan {
             }
             let range = &ordered[first..cursor];
             let mut entering = 0;
+            let scratch = ordered_bytes
+                .checked_add(mem::size_of_val(range))
+                .ok_or(Error::Capacity("active indices"))?;
+            if !admit(
+                plan.heap_bytes
+                    .checked_add(scratch)
+                    .ok_or(Error::Capacity("active indices"))?,
+            ) {
+                return Err(Error::Capacity("active indices"));
+            }
             let mut active: Vec<usize> = Vec::with_capacity(range.len());
             let mut batch_begin = begin;
             while batch_begin < end {
@@ -204,6 +228,48 @@ impl Plan {
                     active.push(range[entering]);
                     entering += 1;
                 }
+                if active.is_empty() {
+                    batch_begin = batch_end;
+                    continue;
+                }
+                references = references
+                    .checked_add(active.len())
+                    .filter(|n| *n <= limits.references)
+                    .ok_or(Error::Capacity("PDU input references"))?;
+                let slice_bytes = active
+                    .len()
+                    .checked_mul(mem::size_of::<Slice>())
+                    .ok_or(Error::Capacity("PDU slices"))?;
+                let total = plan
+                    .heap_bytes
+                    .checked_add(slice_bytes)
+                    .and_then(|n| n.checked_add(scratch))
+                    .ok_or(Error::Capacity("planning memory"))?;
+                if plan.batches.len() == plan.batches.capacity() {
+                    let old = plan.batches.capacity();
+                    let next = old
+                        .checked_mul(2)
+                        .ok_or(Error::Capacity("PDU batches"))?
+                        .max(1)
+                        .min(limits.references);
+                    let replacement = next
+                        .checked_mul(mem::size_of::<Batch>())
+                        .ok_or(Error::Capacity("PDU batches"))?;
+                    if !admit(
+                        total
+                            .checked_add(replacement)
+                            .ok_or(Error::Capacity("PDU batches"))?,
+                    ) {
+                        return Err(Error::Capacity("PDU batches"));
+                    }
+                    plan.batches
+                        .try_reserve_exact(next - old)
+                        .map_err(|_| Error::Capacity("PDU batches"))?;
+                    plan.heap_bytes += (next - old) * mem::size_of::<Batch>();
+                } else if !admit(total) {
+                    return Err(Error::Capacity("PDU slices"));
+                }
+                plan.heap_bytes += slice_bytes;
                 let mut slices = Vec::with_capacity(active.len());
                 for &index in &active {
                     let field = inputs[index];
@@ -212,10 +278,6 @@ impl Plan {
                     if start >= stop {
                         continue;
                     }
-                    references = references
-                        .checked_add(1)
-                        .filter(|n| *n <= limits.references)
-                        .ok_or(Error::Capacity("PDU input references"))?;
                     slices.push(Slice {
                         input: index,
                         input_offset: (start - u32::from(field.address)) as u16,
@@ -234,25 +296,6 @@ impl Plan {
                 }
                 batch_begin = batch_end;
             }
-        }
-        plan.retained_bytes = bytes
-            .checked_add(plan.batches.capacity() * mem::size_of::<Batch>())
-            .and_then(|size| {
-                size.checked_add(
-                    inputs.len()
-                        * (mem::size_of::<Vec<u16>>()
-                            + mem::size_of::<Input>()
-                            + mem::size_of::<usize>()),
-                )
-            })
-            .ok_or(Error::Capacity(
-                "native result and plan reservation overflow",
-            ))?;
-        for batch in &plan.batches {
-            plan.retained_bytes = plan
-                .retained_bytes
-                .checked_add(batch.slices.capacity() * mem::size_of::<Slice>())
-                .ok_or(Error::Capacity("native slice reservation overflow"))?;
         }
         Ok(plan)
     }
@@ -286,13 +329,34 @@ mod tests {
     #[test]
     fn native_read_admission_cannot_saturate_past_the_last_address() {
         assert!(matches!(
-            Plan::new(&[input(65535, 2)], limits()),
+            Plan::new(&[input(65535, 2)], limits(), |_| true),
             Err(Error::Range { .. })
         ));
     }
     #[test]
+    fn planning_credit() -> Result<(), Error> {
+        let inputs = [input(0, 250), input(125, 1), input(6000, 1)];
+        let mut peak = 0;
+        let plan = Plan::new(&inputs, limits(), |bytes| {
+            peak = peak.max(bytes);
+            true
+        })?;
+        assert!(plan.heap_bytes > 0 && peak > plan.heap_bytes);
+        assert_eq!(plan.value_bytes, 504);
+        assert!(matches!(
+            Plan::new(&inputs, limits(), |bytes| bytes < peak),
+            Err(Error::Capacity(_))
+        ));
+        assert_eq!(
+            Plan::new(&inputs, limits(), |bytes| bytes <= peak)?.heap_bytes,
+            plan.heap_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_single_point_cannot_escape_the_native_register_pdu_limit() -> Result<(), Error> {
-        let plan = Plan::new(&[input(0, 126)], limits())?;
+        let plan = Plan::new(&[input(0, 126)], limits(), |_| true)?;
         assert_eq!(
             plan.batches()
                 .iter()
@@ -306,7 +370,11 @@ mod tests {
     #[test]
     fn adjacent_and_duplicate_points_share_one_native_read_with_zero_unmapped_gap(
     ) -> Result<(), Error> {
-        let plan = Plan::new(&[input(10, 1), input(11, 1), input(10, 1)], limits())?;
+        let plan = Plan::new(
+            &[input(10, 1), input(11, 1), input(10, 1)],
+            limits(),
+            |_| true,
+        )?;
         assert_eq!(plan.batches().len(), 1);
         assert_eq!(plan.batches()[0].quantity, 2);
         assert_eq!(plan.batches()[0].slices.len(), 3);
@@ -316,7 +384,7 @@ mod tests {
     fn nested_aliases_and_last_address_have_complete_coverage_without_duplicate_pdus(
     ) -> Result<(), Error> {
         let fields = [input(65400, 136), input(65490, 46), input(65535, 1)];
-        let plan = Plan::new(&fields, limits())?;
+        let plan = Plan::new(&fields, limits(), |_| true)?;
         assert_eq!(plan.batches().len(), 2);
         let mut covered = [0u32; 3];
         for batch in plan.batches() {
@@ -333,15 +401,15 @@ mod tests {
         let mut budget = limits();
         budget.value_bytes = 1;
         assert!(matches!(
-            Plan::new(&[input(0, 1)], budget),
+            Plan::new(&[input(0, 1)], budget, |_| true),
             Err(Error::Capacity(_))
         ));
         let mut budget = limits();
         budget.references = 1;
         assert!(matches!(
-            Plan::new(&[input(0, 126)], budget),
+            Plan::new(&[input(0, 126)], budget, |_| true),
             Err(Error::Capacity(_))
         ));
-        assert!(Plan::new(&[input(0, 0)], limits()).is_err());
+        assert!(Plan::new(&[input(0, 0)], limits(), |_| true).is_err());
     }
 }

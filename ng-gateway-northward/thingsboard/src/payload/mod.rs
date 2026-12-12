@@ -203,9 +203,7 @@ impl TelemetryChunker {
         let close = TEL_ENTRY_CLOSE.len() + TEL_SUFFIX.len();
         let fresh = self.device_prefix.len() + entry_start + item + close;
         if fresh > self.max_payload_bytes {
-            return Err(NorthwardError::SerializationError {
-                reason: format!("ThingsBoard sample '{key}' requires {fresh} bytes, exceeding max_payload_bytes={}", self.max_payload_bytes),
-            });
+            return Err(NorthwardError::UnsentPayloadTooLarge);
         }
         let framing = match self.current_ts {
             Some(current) if current == ts_ms => 1,
@@ -329,12 +327,7 @@ impl AttributesChunker {
             };
 
             if self.payload.len() + entry_len + ATTRIBUTES_SUFFIX.len() > self.max_payload_bytes {
-                return Err(NorthwardError::SerializationError {
-                    reason: format!(
-                        "ThingsBoard attribute sample '{key}' exceeds max_payload_bytes={}",
-                        self.max_payload_bytes
-                    ),
-                });
+                return Err(NorthwardError::UnsentPayloadTooLarge);
             }
 
             if self.wrote_any {
@@ -453,7 +446,7 @@ mod tests {
             let mut short = TelemetryChunker::new(&original, device, expected.len() - 1)?;
             assert!(matches!(
                 short.push(key, &value, ts),
-                Err(NorthwardError::SerializationError { .. })
+                Err(NorthwardError::UnsentPayloadTooLarge)
             ));
             assert!(short.finish()?.is_none());
         }
@@ -477,7 +470,7 @@ mod tests {
         assert!(chunker.push("a", &"first", 10)?.is_none());
         assert!(matches!(
             chunker.push("b", &"other!", -1),
-            Err(NorthwardError::SerializationError { .. })
+            Err(NorthwardError::UnsentPayloadTooLarge)
         ));
         let pressure = original
             .reserve(original.limit() - original.used_bytes())
@@ -595,14 +588,14 @@ mod tests {
         let baseline = original.used_bytes();
         assert!(matches!(
             TelemetryChunker::new(&original, &"x".repeat(512), 256),
-            Err(NorthwardError::SerializationError { .. })
+            Err(NorthwardError::UnsentPayloadTooLarge)
         ));
         assert_eq!(original.used_bytes(), baseline);
         let mut telemetry = TelemetryChunker::new(&original, "meter", 256)?;
         let held = original.used_bytes();
         assert!(matches!(
             telemetry.push("large", &"x".repeat(4096), 1),
-            Err(NorthwardError::SerializationError { .. })
+            Err(NorthwardError::UnsentPayloadTooLarge)
         ));
         assert_eq!(original.used_bytes(), held);
         drop(telemetry);
@@ -610,7 +603,7 @@ mod tests {
         let mut attributes = AttributesChunker::new(&original, "meter", 256)?;
         assert!(matches!(
             attributes.push("large", &"x".repeat(4096)),
-            Err(NorthwardError::SerializationError { .. })
+            Err(NorthwardError::UnsentPayloadTooLarge)
         ));
         drop(attributes);
         assert_eq!(original.used_bytes(), baseline);

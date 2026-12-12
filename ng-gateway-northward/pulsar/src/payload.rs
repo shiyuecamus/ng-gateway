@@ -122,7 +122,7 @@ mod tests {
                 .write_all(b"too-large")
                 .err()
                 .map(|error| error.kind()),
-            Some(StdErrorKind::InvalidData)
+            Some(StdErrorKind::FileTooLarge)
         );
         assert_eq!(original.used_bytes(), root + 8);
         drop(output);

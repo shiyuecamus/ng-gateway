@@ -20,23 +20,29 @@ use self::{
     slots::ChannelTopologySnapshot,
     snapshot::{DefaultStateVersion, PreparedEmptyVersion, SlotView},
 };
-use super::ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner};
-use arc_swap::{ArcSwap, Guard};
+use super::{
+    ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner},
+    observations::ObservationQueue,
+};
+use crate::northward::mapped_delivery_observation::MappingDeliveryTrace;
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     key::SnapshotScope,
     sample::{Freshness, PointSample},
 };
 use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::ingress::IngressError;
+use ng_gateway_sdk::ingress::{IngressError, IngressGeneration};
 use parking_lot::Mutex;
 use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
-    io::Result as StdResult,
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    mem,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     },
+    time::Instant,
 };
 
 /// Staged validated slot update awaiting atomic publication into [`ChannelStateStore`].
@@ -87,7 +93,8 @@ pub(crate) struct ChannelStateStore {
     channel_id: i32,
     memory: ByteBudget,
     current: ArcSwap<DefaultStateVersion>,
-    write_lock: Mutex<()>,
+    pub(crate) connected_source: ArcSwapOption<IngressGeneration>,
+    write_lock: Mutex<Weak<ObservationQueue>>,
     dirty_queue: Arc<DirtyQueue>,
     logical_bytes: AtomicUsize,
     global_logical_bytes: Arc<AtomicUsize>,
@@ -106,6 +113,9 @@ impl Debug for ChannelStateStore {
 
 impl Drop for ChannelStateStore {
     fn drop(&mut self) {
+        if let Some(queue) = self.write_lock.get_mut().upgrade() {
+            queue.close();
+        }
         let remaining = self.logical_bytes.swap(0, Ordering::AcqRel);
         if remaining != 0 {
             self.global_logical_bytes
@@ -116,6 +126,26 @@ impl Drop for ChannelStateStore {
 }
 
 impl ChannelStateStore {
+    pub(crate) fn retire_observations(&self) {
+        if let Some(queue) = mem::take(&mut *self.write_lock.lock()).upgrade() {
+            queue.close();
+        }
+    }
+
+    pub(super) fn subscribe_observations(
+        &self,
+        count: usize,
+        bytes: usize,
+    ) -> StdResult<Arc<ObservationQueue>> {
+        let mut writer = self.write_lock.lock();
+        if writer.upgrade().is_some() {
+            return Err(StdErrorKind::AlreadyExists.into());
+        }
+        let queue = ObservationQueue::new(&self.memory, count, bytes)?;
+        *writer = Arc::downgrade(&queue);
+        Ok(queue)
+    }
+
     /// Construct an initially empty authoritative state store from pre-reserved backing.
     pub(crate) fn from_prepared(
         prepared: PreparedEmptyVersion,
@@ -131,7 +161,8 @@ impl ChannelStateStore {
             channel_id,
             memory,
             current: ArcSwap::from(initial),
-            write_lock: Mutex::new(()),
+            connected_source: ArcSwapOption::empty(),
+            write_lock: Mutex::new(Weak::new()),
             dirty_queue,
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes,
@@ -154,7 +185,8 @@ impl ChannelStateStore {
             channel_id,
             memory,
             current: ArcSwap::from(initial),
-            write_lock: Mutex::new(()),
+            connected_source: ArcSwapOption::empty(),
+            write_lock: Mutex::new(Weak::new()),
             dirty_queue,
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes,
@@ -292,6 +324,14 @@ impl ChannelStateStore {
         touched_devices.sort_unstable();
         touched_devices.dedup();
 
+        let target = _writer.upgrade();
+        let frame = target.as_ref().map(|queue| {
+            (
+                queue,
+                queue.prepare(&current.topology, &mutations, new_bytes),
+            )
+        });
+
         // Perform all fallible CoW page allocations BEFORE final deadline/cancel admission.
         let next_version = current
             .try_next(&self.memory, mutations, &touched_devices, commit_now)
@@ -302,11 +342,29 @@ impl ChannelStateStore {
 
         // Final authority recheck right before visibility: expiry/cancellation drops
         // `next_version` and `reservation` with zero observable mutation.
+        let trace = MappingDeliveryTrace::active().map(MappingDeliveryTrace::publication);
         admit_check()?;
 
         // Single atomic publication point: readers never observe a partial cross-device update.
+        let handoff = frame.map(|(queue, frame)| (queue, frame, Instant::now()));
         self.current.store(Arc::clone(&next_version));
+        if let Some(mut trace) = trace {
+            trace.published(
+                &current,
+                &next_version,
+                &dirty_pairs,
+                commit_now.timestamp_millis(),
+            );
+        }
         reservation.commit();
+        if let Some((queue, frame, admitted_at)) = handoff {
+            queue.publish(
+                frame,
+                current.topology.activation_generation,
+                next_version.version,
+                admitted_at,
+            );
+        }
 
         if new_bytes >= old_bytes {
             self.logical_bytes
@@ -508,7 +566,7 @@ impl ChannelStateStore {
 
     /// Test helper: override one populated slot's semantic revision via an immutable CoW version.
     #[cfg(test)]
-    pub(crate) fn set_slot_revision_for_test(
+    pub(crate) fn set_slot_revision(
         &self,
         point_id: i32,
         revision: u64,

@@ -213,10 +213,14 @@ pub(crate) fn scheduled_retry(point_id: i32, now: Instant) {
     record(Event::Retry { point_id }, now);
 }
 
-pub(crate) fn submitted(id: Uuid, samples: &[PointSample], now: Instant) {
+pub(crate) fn submitted<'a>(
+    id: Uuid,
+    samples: impl ExactSizeIterator<Item = &'a PointSample>,
+    now: Instant,
+) {
     if capture().is_some() {
+        let points = samples.len();
         let observed = samples
-            .iter()
             .take(MAX_CHANGED_POINTS)
             .map(|sample| SubmittedPoint {
                 point: Point {
@@ -233,7 +237,7 @@ pub(crate) fn submitted(id: Uuid, samples: &[PointSample], now: Instant) {
         record(
             Event::Submit {
                 id,
-                points: samples.len(),
+                points,
                 observed,
             },
             now,

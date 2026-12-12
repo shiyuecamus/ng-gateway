@@ -67,6 +67,11 @@ def entry(root, name):
     return {"sha256": digest(path), "executable": bool(mode & 0o111)}
 
 
+def checkout_digest(root, *, ui):
+    """Hash the file contents and executable bits of a live deliverable tree."""
+    return identity({str(name): entry(root, name) for name in names(root, ui)})
+
+
 def copy_checkout(source, target, ui):
     head = git(source, "rev-parse", "HEAD").decode().strip()
     git(source, "clone", "--quiet", "--shared", "--no-tags", "--no-checkout", str(source), str(target))

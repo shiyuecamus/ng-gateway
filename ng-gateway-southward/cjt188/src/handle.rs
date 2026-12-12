@@ -20,7 +20,9 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::{
-        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        output::CollectionOutput,
+        plan::CollectionPlan,
         CollectionContext, CollectionOutcome,
     },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
@@ -39,8 +41,8 @@ use ng_proto_cjt188::{
     value::State,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
-    mem,
+    collections::HashMap,
+    ops::Range,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -147,7 +149,7 @@ impl Cjt188Handle {
 #[derive(Debug)]
 struct CompiledCjt188Group {
     read: Read,
-    points: Box<[Arc<Cjt188Point>]>,
+    points: Range<usize>,
 }
 
 #[derive(Debug)]
@@ -156,6 +158,7 @@ struct CompiledCjt188Plan {
     device_id: i32,
     device_name: Arc<str>,
     groups: Box<[CompiledCjt188Group]>,
+    points: Box<[Arc<Cjt188Point>]>,
     lease: ByteLease,
 }
 
@@ -202,38 +205,47 @@ impl SouthwardHandle for Cjt188Handle {
         let device = runtime
             .downcast_ref::<Cjt188Device>()
             .ok_or_else(|| invalid("device has another driver type"))?;
-        let mut grouped: BTreeMap<u16, (Read, Vec<Arc<Cjt188Point>>)> = BTreeMap::new();
-        let mut total_points = 0usize;
-        for runtime_point in points.iter() {
+        let count = points.len();
+        let fixed = PlanLayout::shared::<CompiledCjt188Plan>()
+            .shared_slice::<u8>(runtime.device_name().len())
+            .array::<Arc<Cjt188Point>>(count);
+        // Sort by DI and original position so aliases retain their configured order.
+        let scratch = fixed.array::<(usize, Arc<Cjt188Point>, Read)>(count);
+        let mut lease = scratch.reserve(budget)?;
+        let mut ordered = Vec::with_capacity(count);
+        for (ordinal, runtime_point) in points.iter().enumerate() {
             let read = Self::read(&self.channel, device, runtime_point.as_ref())?;
             let point = Arc::clone(runtime_point)
                 .downcast_arc::<Cjt188Point>()
                 .map_err(|_| invalid("point has another driver type"))?;
-            grouped
-                .entry(point.di)
-                .or_insert_with(|| (read, Vec::new()))
-                .1
-                .push(point);
-            total_points += 1;
+            ordered.push((ordinal, point, read));
         }
-        let groups: Vec<CompiledCjt188Group> = grouped
-            .into_values()
-            .map(|(read, pts)| CompiledCjt188Group {
-                read,
-                points: pts.into_boxed_slice(),
-            })
-            .collect();
-        let device_name: Arc<str> = Arc::from(runtime.device_name());
-        let retained = mem::size_of::<CompiledCjt188Plan>()
-            .saturating_add(device_name.len())
-            .saturating_add(groups.len() * mem::size_of::<CompiledCjt188Group>())
-            .saturating_add(total_points * mem::size_of::<Arc<Cjt188Point>>());
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        ordered.sort_unstable_by_key(|(ordinal, point, _)| (point.di, *ordinal));
+        let groups = ordered.chunk_by(|a, b| a.1.di == b.1.di).count();
+        let retained = fixed.array::<CompiledCjt188Group>(groups).bytes()?;
+        if !lease.grow(retained - fixed.bytes()?) {
+            return Err(DriverError::DataAdmission);
+        }
+        let mut ranges = Vec::with_capacity(groups);
+        let mut start = 0;
+        for chunk in ordered.chunk_by(|a, b| a.1.di == b.1.di) {
+            let end = start + chunk.len();
+            ranges.push(CompiledCjt188Group {
+                read: chunk[0].2,
+                points: start..end,
+            });
+            start = end;
+        }
+        let mut points = Vec::with_capacity(count);
+        points.extend(ordered.into_iter().map(|(_, point, _)| point));
+        let device_name = Arc::from(runtime.device_name());
+        lease.shrink_to(retained);
         Ok(Arc::new(CompiledCjt188Plan {
             cache_key: plan_key,
             device_id: device.id,
             device_name,
-            groups: groups.into_boxed_slice(),
+            groups: ranges.into_boxed_slice(),
+            points: points.into_boxed_slice(),
             lease,
         }))
     }
@@ -294,7 +306,7 @@ impl SouthwardHandle for Cjt188Handle {
                         _ => (None, SourceTimeStatus::NotProvided),
                     };
                     let status = observation.record.field("status");
-                    for point in group.points.iter() {
+                    for point in &compiled.points[group.points.clone()] {
                         let field = observation
                             .record
                             .field(&point.field_key)

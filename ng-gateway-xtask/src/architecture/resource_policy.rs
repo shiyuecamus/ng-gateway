@@ -20,13 +20,14 @@ const REPORT_FILE: &str = "resources.json";
 const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/resource-contracts.json";
 const BASELINE_BEHAVIOR: &str = "ng-gateway-xtask/verification/system/system-baseline-cases.json";
 const CURRENT_BEHAVIOR: &str = "ng-gateway-xtask/verification/system/system-current-cases.json";
-const SNAPSHOT_MAILBOX: &str = "southward::snapshot_gc::queue::Mailbox::open";
-const MAILBOX_SOURCE: &str = "ng-gateway-core/src/southward/snapshot_gc/queue.rs";
-const MAILBOX_BACKING: &[&str] = &[
-    MAILBOX_SOURCE,
+const OBSERVATION_QUEUE: &str = "southward::observations::ObservationQueue::new";
+const OBSERVATION_SOURCE: &str = "ng-gateway-core/src/southward/observations.rs";
+const OBSERVATION_BACKING: &[&str] = &[
+    OBSERVATION_SOURCE,
     "ng-gateway-runtime/src/allocation/mod.rs",
-    "ng-gateway-runtime/src/admission/task.rs",
-    "ng-gateway-runtime/src/admission/future.rs",
+    "ng-gateway-runtime/src/allocation/mutable.rs",
+    "ng-gateway-runtime/src/admission/mod.rs",
+    "ng-gateway-core/src/southward/state/slots.rs",
 ];
 
 #[derive(Deserialize)]
@@ -70,22 +71,22 @@ struct CaseBinding {
     current_source: Option<PathBuf>,
 }
 
-struct SnapshotMailbox<'a> {
+struct ObservationQueueSite<'a> {
     manifest: &'a Path,
     library: &'a Path,
 }
 
-impl<'a> SnapshotMailbox<'a> {
+impl<'a> ObservationQueueSite<'a> {
     fn from_workspace(workspace: &'a Workspace) -> AnyhowResult<Self> {
         let mut packages = workspace
             .first_party()
             .filter(|member| member.name == "ng-gateway-core");
         let package = packages
             .next()
-            .context("Snapshot mailbox Cargo owner is missing")?;
+            .context("Observation queue Cargo owner is missing")?;
         ensure!(
             packages.next().is_none(),
-            "Snapshot mailbox Cargo owner is ambiguous"
+            "Observation queue Cargo owner is ambiguous"
         );
         let mut libraries = package
             .targets
@@ -93,10 +94,10 @@ impl<'a> SnapshotMailbox<'a> {
             .filter(|target| target.kind == ["lib"]);
         let library = libraries
             .next()
-            .context("Snapshot mailbox library is missing")?;
+            .context("Observation queue library is missing")?;
         ensure!(
             libraries.next().is_none(),
-            "Snapshot mailbox library is ambiguous"
+            "Observation queue library is ambiguous"
         );
         Ok(Self {
             manifest: &package.manifest_path,
@@ -105,7 +106,7 @@ impl<'a> SnapshotMailbox<'a> {
     }
 
     fn matches(&self, caller: &Path, callee: &Path, definition: &str, call: bool) -> bool {
-        call && caller == self.manifest && callee == self.library && definition == SNAPSHOT_MAILBOX
+        call && caller == self.manifest && callee == self.library && definition == OBSERVATION_QUEUE
     }
 }
 
@@ -172,7 +173,7 @@ impl Report {
             "Invalid resource contract registry"
         );
         let cases = behavior_cases(root)?;
-        let mailbox = SnapshotMailbox::from_workspace(workspace)?;
+        let queue_site = ObservationQueueSite::from_workspace(workspace)?;
         let mut declared = BTreeMap::new();
         for descriptor in registry.sites {
             ensure!(
@@ -237,10 +238,10 @@ impl Report {
                         && seen.insert(span),
                     "Invalid semantic resource site"
                 );
-                let descriptor = declared.get(&(file.file.clone(), span));
-                let (is_mailbox, is_tokio) = match resolved {
+                let descriptor = declared.remove(&(file.file.clone(), span));
+                let (is_observation_queue, is_tokio) = match resolved {
                     Some((crate_root, definition)) => (
-                        mailbox.matches(
+                        queue_site.matches(
                             &package.manifest_path,
                             crate_root,
                             definition,
@@ -255,13 +256,13 @@ impl Report {
                     ),
                     None => (false, false),
                 };
-                let recognized = is_mailbox || is_tokio;
+                let recognized = is_observation_queue || is_tokio;
                 if !recognized && descriptor.is_none() {
                     continue;
                 }
-                if is_mailbox {
-                    semantic.require_source(mailbox.library.strip_prefix(root)?)?;
-                    for input in MAILBOX_BACKING {
+                if is_observation_queue {
+                    semantic.require_source(queue_site.library.strip_prefix(root)?)?;
+                    for input in OBSERVATION_BACKING {
                         semantic.require_source(Path::new(input))?;
                     }
                 }
@@ -272,7 +273,7 @@ impl Report {
                     Some(descriptor)
                         if recognized
                             && descriptor.callee == definition
-                            && (!is_mailbox || descriptor.binds_backing())
+                            && (!is_observation_queue || descriptor.binds_backing())
                             && descriptor.is_current(root)? =>
                     {
                         result.behavior_pending.push(DeclaredSite {
@@ -296,6 +297,10 @@ impl Report {
                 });
             }
         }
+        ensure!(
+            declared.is_empty(),
+            "Registered resource lacks a compiled call site"
+        );
         ensure!(
             result.resource_sites_checked > 0,
             "Compiled resource scope contains zero matching sites"
@@ -372,7 +377,7 @@ impl Descriptor {
     }
 
     fn binds_backing(&self) -> bool {
-        MAILBOX_BACKING
+        OBSERVATION_BACKING
             .iter()
             .all(|path| self.source_sha256.contains_key(Path::new(path)))
     }
@@ -412,28 +417,28 @@ impl Descriptor {
 
 #[cfg(test)]
 mod tests {
-    use super::{SnapshotMailbox, SNAPSHOT_MAILBOX};
+    use super::{ObservationQueueSite, OBSERVATION_QUEUE};
     use std::path::Path;
 
     #[test]
-    fn mailbox_identity_is_exact() {
+    fn queue_identity_is_exact() {
         let manifest = Path::new("core/Cargo.toml");
         let library = Path::new("core/src/lib.rs");
-        let owner = SnapshotMailbox { manifest, library };
-        assert!(owner.matches(manifest, library, SNAPSHOT_MAILBOX, true));
+        let owner = ObservationQueueSite { manifest, library };
+        assert!(owner.matches(manifest, library, OBSERVATION_QUEUE, true));
         assert!(!owner.matches(
             manifest,
             Path::new("foreign/src/lib.rs"),
-            SNAPSHOT_MAILBOX,
+            OBSERVATION_QUEUE,
             true
         ));
         assert!(!owner.matches(
             Path::new("foreign/Cargo.toml"),
             library,
-            SNAPSHOT_MAILBOX,
+            OBSERVATION_QUEUE,
             true
         ));
-        assert!(!owner.matches(manifest, library, "queue::Mailbox::open", true));
-        assert!(!owner.matches(manifest, library, SNAPSHOT_MAILBOX, false));
+        assert!(!owner.matches(manifest, library, "foreign::ObservationQueue::new", true));
+        assert!(!owner.matches(manifest, library, OBSERVATION_QUEUE, false));
     }
 }

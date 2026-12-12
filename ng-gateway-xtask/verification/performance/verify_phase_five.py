@@ -14,10 +14,12 @@ sys.path.insert(0, str(DIRECTORY.parent))
 
 from build_receipt import toolchain, workspace_inputs
 from check import ROOT, digest, require
-from execution import run_recorded, run_verifier
+from command_receipt import command_inputs
+from execution import retain_summary, run_recorded, run_verifier
 from performance.observe_zero_rules import PEER_ENV, VALIDATOR_ENV
-from performance.verify import REGISTRY, live_zero_rules
-from performance.phase_matrix import STATE_COORDINATES, checkout_identity, state_coordinate, validate_trials
+from performance.verify import REGISTRY, live_zero_rules, live_native_abi, live_dirty, live_snapshot, measurement_timeout
+from performance.observe_preparation import paired_preparation
+from performance.phase_matrix import STATE_COORDINATES, checkout_identity, measure_host, profile_trial, state_coordinate, validate_trials
 from rust_cases import WORKER_TIMEOUT, write_report
 
 PLAN = ROOT / "docs/architecture-refactor/phases/phase-05-collection-and-state.md"
@@ -67,32 +69,14 @@ def build_release_profiler(directory):
 
 
 def run_profile_trials(directory, executable):
-    """Execute 5 independent Release trials and validate all Phase-05 scaling and leak bounds."""
-    rows = []
-    for run_idx in range(1, RUNS + 1):
-        env = {**os.environ, "NG_P05_PERF_RUN": str(run_idx)}
-        stdout_path = directory / f"run-{run_idx}.stdout"
-        stderr_path = directory / f"run-{run_idx}.stderr"
-        with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
-            proc = subprocess.run(
-                [str(executable), "--exact", PROFILE_CASE, "--ignored", "--nocapture"],
-                cwd=ROOT,
-                env=env,
-                stdout=out,
-                stderr=err,
-                timeout=300,
-                check=False,
-            )
-        require(proc.returncode == 0, f"Phase-05 performance run {run_idx} failed (exit {proc.returncode})")
-        parsed = 0
-        for line in stdout_path.read_text().splitlines():
-            if line.startswith(RECORD_PREFIX):
-                row = json.loads(line[len(RECORD_PREFIX) :])
-                require(row.get("run") == run_idx, f"Profiler returned the wrong trial for run {run_idx}")
-                rows.append(row)
-                parsed += 1
-        require(parsed == 13, f"Run {run_idx} emitted {parsed} records, expected 13")
-    return rows
+    """Measure all registered state workloads and their actual CPU and peak resident memory."""
+    rows, process_metrics = [], []
+    for trial in range(1, RUNS + 1):
+        captured, usage = profile_trial(directory, executable, PROFILE_CASE, "P05", "state", trial, RECORD_PREFIX)
+        require(len(captured) == len(STATE_COORDINATES), f"P05/state trial {trial}: wrong workload count")
+        rows.extend(captured)
+        process_metrics.append(usage)
+    return rows, process_metrics
 
 
 def aggregate_and_verify(rows):
@@ -181,24 +165,38 @@ def git_head():
 
 
 def worker(directory):
-    required = {PLAN, PROFILE_SOURCE, Path(__file__).resolve(), ROOT / "Cargo.lock"}
+    required = command_inputs("performance") | {PLAN, PROFILE_SOURCE, Path(__file__).resolve()}
     checkout = checkout_identity()
     sources = workspace_inputs(directory / "source-tree", required)
     executable, events = build_release_profiler(directory)
     executable_sha = digest(executable)
-    raw_rows = run_profile_trials(directory, executable)
+    raw_rows, process_metrics = run_profile_trials(directory, executable)
     summary, failures = aggregate_and_verify(raw_rows)
 
     registry = json.loads(REGISTRY.read_bytes())
     paired_zero = None
     paired_remaining = []
     if os.environ.get(PEER_ENV) and os.environ.get(VALIDATOR_ENV):
-        paired_zero, paired_remaining = live_zero_rules(directory, registry, sources, phase="P01")
+        paired_zero, paired_remaining = measure_host(directory, "zero", lambda d: live_zero_rules(d, registry, sources, phase="P05"))
     else:
         missing = [k for k in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(k)]
         paired_remaining = [f"zero_rules paired 5x requires host executables at {', '.join(missing)}"]
 
-    remaining = [*failures, *paired_remaining]
+    native, native_remaining = measure_host(directory, "abi", lambda d: live_native_abi(d, registry, sources))
+    snapshot, snapshot_remaining = measure_host(directory, "snapshot", lambda d: live_snapshot(d, registry, sources))
+    dirty, dirty_remaining = measure_host(directory, "dirty", lambda d: live_dirty(d, registry, sources, phase="P05"))
+    def prepare(d):
+        try:
+            peer, validator = Path(os.environ[PEER_ENV]), Path(os.environ[VALIDATOR_ENV])
+            result, _ = paired_preparation(d / "collection-preparation", registry, peer, validator)
+            failures = [name for name in ("minimum_pairs_met", "meets_minimum_throughput", "zero_failed_phases",
+                                           "allocator_counters_complete") if result[name] is not True]
+            require(result["complete"] == (not failures), "Inconsistent collection preparation verdict")
+            return result, [f"collection_prepare: {name}" for name in failures]
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError) as error:
+            return None, [f"collection_prepare: {error}"]
+    preparation, preparation_remaining = measure_host(directory, "prepare", prepare)
+    remaining = [*failures, *paired_remaining, *native_remaining, *dirty_remaining, *snapshot_remaining, *preparation_remaining]
     require(checkout == checkout_identity() and executable_sha == digest(executable),
             "P05 source or executable changed during verification")
     report = {
@@ -216,26 +214,21 @@ def worker(directory):
         "local_p05_workloads_passed": not failures,
         "local_p05_failures": failures,
         "measurements": summary,
-        "paired_zero_rules": paired_zero,
-        "paired_zero_rules_remaining": paired_remaining,
+        "process_usage": {"state": process_metrics},
+        "host_measurements": {"zero_rules": paired_zero, "native_abi": native, "dirty": dirty, "snapshot": snapshot, "collection_prepare": preparation},
         "coverage": "incomplete" if remaining else "complete",
         "remaining": remaining,
     }
     write_report(directory, report)
 
-    SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
-    current = SUMMARY_DIR / "current-summary.json"
-    previous = SUMMARY_DIR / "previous-summary.json"
-    if current.exists():
-        previous.write_bytes(current.read_bytes())
-    current.write_text(json.dumps(report, indent=2) + "\n")
+    current = retain_summary(SUMMARY_DIR, report)
 
     print(
         f"Phase-05 performance: {len(summary)} coordinates x {RUNS} runs; "
         f"local_failures={len(failures)}; paired_remaining={len(paired_remaining)}; "
         f"summary={current}"
     )
-    return 1 if failures else (2 if paired_remaining else 0)
+    return 1 if failures else (2 if remaining else 0)
 
 
 def main():
@@ -249,7 +242,7 @@ def main():
         status, _ = run_verifier(
             Path(__file__).resolve(),
             "phase-five-performance",
-            timeout=WORKER_TIMEOUT + 2400,
+            timeout=WORKER_TIMEOUT + 2400 + measurement_timeout(),
         )
         return status
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as cause:

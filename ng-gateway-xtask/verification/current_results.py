@@ -26,6 +26,7 @@ from execution import CONTRACT_RULES_ENV, RECEIPT_ENV, WORKER_ROOT_ENV, execute
 import legal_cargo
 from architecture.native_test_cases import CATALOGUE_ENV as NATIVE_TESTS_ENV, capture as capture_native_cases
 from source_policy import OBLIGATIONS
+from performance.snapshot_checkout import checkout_digest
 
 SEMANTIC_ENV = "NG_GATEWAY_SEMANTIC_EVIDENCE"
 TEST_LAYOUT_ENV = "NG_GATEWAY_P01_TEST_LAYOUT_EVIDENCE"
@@ -57,7 +58,8 @@ def ui_checkout():
                                         text=True, timeout=15).strip()
         status = subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=all"],
                                          cwd=directory, timeout=30)
-        return {"gitlink": expected, "head": actual, "clean": not status}
+        return {"gitlink": expected, "head": actual, "clean": not status,
+                "source_sha256": checkout_digest(directory, ui=True)}
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"gitlink": expected, "head": None, "clean": False}
 

@@ -74,6 +74,29 @@ pub enum SampleFilter {
 }
 
 impl SampleFilter {
+    fn equality(field_ast: &Ast, literal_ast: &Ast) -> Option<Self> {
+        let Ast::Field { name, .. } = field_ast else {
+            return None;
+        };
+        let Ast::Literal { value, .. } = literal_ast else {
+            return None;
+        };
+        match (name.as_str(), value.as_ref()) {
+            ("pointKey", Variable::String(key)) => Some(Self::Selected {
+                keys: BTreeSet::from([key.clone()]),
+                ids: BTreeSet::new(),
+            }),
+            ("pointId", Variable::Number(num)) => {
+                let id = num.as_i64().and_then(|v| i32::try_from(v).ok())?;
+                Some(Self::Selected {
+                    keys: BTreeSet::new(),
+                    ids: BTreeSet::from([id]),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `true` when sample `(point_id, point_key)` must be included in the input tree.
     pub fn matches(&self, point_id: i32, point_key: &str) -> bool {
         match self {
@@ -414,7 +437,7 @@ fn extract_predicate_filter(predicate: &Ast) -> Option<SampleFilter> {
             lhs,
             rhs,
             ..
-        } => match_key_or_id_eq(lhs, rhs).or_else(|| match_key_or_id_eq(rhs, lhs)),
+        } => SampleFilter::equality(lhs, rhs).or_else(|| SampleFilter::equality(rhs, lhs)),
         Ast::And { lhs, rhs, .. } => {
             // For `A && B`, any matching element MUST satisfy A and MUST satisfy B, so either
             // side's selective filter is a strictly sound superset of matching elements!
@@ -425,35 +448,6 @@ fn extract_predicate_filter(predicate: &Ast) -> Option<SampleFilter> {
             let right = extract_predicate_filter(rhs)?;
             left.union_with(right);
             Some(left)
-        }
-        _ => None,
-    }
-}
-
-fn match_key_or_id_eq(field_ast: &Ast, literal_ast: &Ast) -> Option<SampleFilter> {
-    let Ast::Field { name, .. } = field_ast else {
-        return None;
-    };
-    let Ast::Literal { value, .. } = literal_ast else {
-        return None;
-    };
-    match (name.as_str(), value.as_ref()) {
-        ("pointKey", Variable::String(key)) => {
-            let mut keys = BTreeSet::new();
-            keys.insert(key.clone());
-            Some(SampleFilter::Selected {
-                keys,
-                ids: BTreeSet::new(),
-            })
-        }
-        ("pointId", Variable::Number(num)) => {
-            let id = num.as_i64().and_then(|v| i32::try_from(v).ok())?;
-            let mut ids = BTreeSet::new();
-            ids.insert(id);
-            Some(SampleFilter::Selected {
-                keys: BTreeSet::new(),
-                ids,
-            })
         }
         _ => None,
     }

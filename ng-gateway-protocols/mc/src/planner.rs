@@ -161,6 +161,32 @@ impl ReadPlan {
         self.mappings.iter().map(|mapping| mapping.frame)
     }
 
+    /// Upper bound while sorting native requests and growing random-address vectors.
+    /// A random vector may replace four slots with eight while its source remains live.
+    pub fn working_heap_bound(count: usize, limits: Limits) -> Option<usize> {
+        let per_input = mem::size_of::<(usize, ReadSpec, Option<Batch>, Projection)>()
+            + mem::size_of::<Mapping>()
+            + 7 * mem::size_of::<Address>();
+        count.checked_mul(per_input)?.checked_add(
+            count
+                .min(limits.frames)
+                .checked_mul(mem::size_of::<ReadFrame>())?,
+        )
+    }
+
+    /// Physical capacities still referenced after all sorting work has retired.
+    pub fn retained_heap_bytes(&self) -> usize {
+        let mut bytes = self.frames.capacity() * mem::size_of::<ReadFrame>()
+            + self.mappings.capacity() * mem::size_of::<Mapping>();
+        for frame in &self.frames {
+            if let ReadFrame::Random(read) = frame {
+                bytes += (read.words.capacity() + read.double_words.capacity())
+                    * mem::size_of::<Address>();
+            }
+        }
+        bytes
+    }
+
     /// Plan validated source items, coalescing only truly adjacent compatible native ranges.
     pub fn new(limits: Limits, specs: &[ReadSpec]) -> Result<Self, Error> {
         limits.validate()?;
@@ -170,7 +196,7 @@ impl ReadPlan {
                 limit: limits.items,
             });
         }
-        let mut frames = Vec::<ReadFrame>::new();
+        let mut frames = Vec::with_capacity(specs.len().min(limits.frames));
         let mut mappings = vec![
             Mapping {
                 frame: 0,
@@ -181,21 +207,18 @@ impl ReadPlan {
             };
             specs.len()
         ];
-        let mut order = specs
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, spec)| {
-                let (batch, projection) = spec.batch(limits)?;
-                Ok((index, spec, batch, projection))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        order.sort_by_key(|(_, spec, batch, _)| {
+        let mut order = Vec::with_capacity(specs.len());
+        for (index, &spec) in specs.iter().enumerate() {
+            let (batch, projection) = spec.batch(limits)?;
+            order.push((index, spec, batch, projection));
+        }
+        order.sort_unstable_by_key(|(index, spec, batch, _)| {
             let address = batch.map_or(spec.address, |batch| batch.address);
             (
                 address.device,
                 address.head,
                 cmp::Reverse(batch.map_or(0, Batch::device_span)),
+                *index,
             )
         });
         let mut retained = 0usize;

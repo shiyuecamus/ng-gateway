@@ -162,28 +162,20 @@ pub fn encode_uplink(
 impl From<EncodeError> for NorthwardError {
     /// Keep controlled output allocation refusal separate from serialization or mapping errors.
     fn from(error: EncodeError) -> Self {
-        if let EncodeError::Mapping(error) = error {
-            return Self::from(error);
-        }
-        if matches!(&error, EncodeError::Json(json) if json.io_error_kind() == Some(StdErrorKind::ConnectionAborted))
-        {
-            return Self::NotConnected;
-        }
-        if matches!(&error, EncodeError::Json(json) if json.io_error_kind() == Some(StdErrorKind::TimedOut))
-        {
-            return Self::Timeout {
-                timeout_ms: 0,
-                operation: "payload encoding".into(),
-            };
-        }
-        if matches!(&error, EncodeError::Mapping(MappingError::Allocation))
-            || matches!(&error, EncodeError::Json(json) if json.io_error_kind() == Some(StdErrorKind::OutOfMemory))
-        {
-            Self::out_of_memory()
-        } else {
-            Self::SerializationError {
-                reason: error.to_string(),
-            }
+        match error {
+            EncodeError::Mapping(cause) => Self::from(cause),
+            EncodeError::Json(cause) => match cause.io_error_kind() {
+                Some(StdErrorKind::ConnectionAborted) => Self::NotConnected,
+                Some(StdErrorKind::TimedOut) => Self::Timeout {
+                    timeout_ms: 0,
+                    operation: "payload encoding".into(),
+                },
+                Some(StdErrorKind::FileTooLarge) => Self::UnsentPayloadTooLarge,
+                Some(StdErrorKind::OutOfMemory) => Self::out_of_memory(),
+                _ => Self::SerializationError {
+                    reason: EncodeError::Json(cause).to_string(),
+                },
+            },
         }
     }
 }

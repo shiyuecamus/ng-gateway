@@ -638,7 +638,6 @@ def verify_serde_flows(binary, workspace, env):
     expected = json.loads((templates / "expected.json").read_bytes())
     materialize(templates, workspace)
     for arguments in (
-        ("generate-lockfile", "--offline"),
         ("clippy", "--locked", "--offline", "--all-targets", "--", "-D", "warnings"),
         ("test", "--locked", "--offline", "--lib", "--", "--exact", "tests::flows_have_distinct_results"),
     ):

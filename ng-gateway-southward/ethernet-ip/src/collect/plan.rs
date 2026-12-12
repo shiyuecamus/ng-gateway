@@ -5,12 +5,12 @@ use crate::types::{EthernetIpDevice, EthernetIpPoint};
 use ng_gateway_models::{collection::CollectionPlanCacheKey, value::data_type::DataType};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
-    collection::compiled::CompiledProtocolPlan,
+    collection::compiled::{CompiledProtocolPlan, PlanLayout},
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
 use rust_ethernet_ip::client::ReadTarget;
-use std::{alloc::Layout, mem, ops::Range, sync::Arc};
+use std::{alloc::Layout, ops::Range, sync::Arc};
 
 /// One physical observation owns a contiguous range of logical aliases.
 #[derive(Debug)]
@@ -52,7 +52,6 @@ impl Plan {
         budget: &ByteBudget,
     ) -> DriverResult<Self> {
         let mut count = 0usize;
-        let mut device_name_bytes = 0usize;
         for (device, points) in items {
             let device = device
                 .downcast_ref::<EthernetIpDevice>()
@@ -60,9 +59,6 @@ impl Plan {
             if device.channel_id != channel {
                 return Err(invalid("foreign device channel"));
             }
-            device_name_bytes = device_name_bytes
-                .checked_add(device.device_name.len())
-                .ok_or_else(|| capacity("CIP planning bytes"))?;
             for point in points.iter() {
                 let point = point
                     .downcast_ref::<EthernetIpPoint>()
@@ -79,13 +75,9 @@ impl Plan {
         if count == 0 {
             return Err(invalid("empty collection"));
         }
-        let device_bytes = array_bytes::<(i32, Arc<str>)>(items.len())?
-            .checked_add(device_name_bytes)
-            .ok_or_else(|| capacity("CIP planning bytes"))?;
-        let bytes = mem::size_of::<Self>()
-            .checked_add(device_bytes)
-            .and_then(|total| total.checked_add(array_bytes::<Arc<EthernetIpPoint>>(count).ok()?))
-            .ok_or_else(|| capacity("CIP planning bytes"))?;
+        let bytes = PlanLayout::devices::<Self>(items)
+            .array::<Arc<EthernetIpPoint>>(count)
+            .bytes()?;
         if bytes > limit {
             return Err(capacity("CIP planning bytes"));
         }

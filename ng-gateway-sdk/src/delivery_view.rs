@@ -33,7 +33,7 @@ use serde::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fmt::{Display, Formatter, Result as FmtResult},
+    fmt::{Debug, Display, Formatter, Result as FmtResult},
     sync::Arc,
 };
 
@@ -169,7 +169,7 @@ impl Serialize for BorrowedAttributes<'_> {
 }
 
 /// Borrowed view over any northward delivery payload (in-process or ABI v3 flat binary frame).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub enum DeliveryView<'a> {
     /// Device connected lifecycle event.
     DeviceConnected(BorrowedDeviceLifecycle<'a>),
@@ -369,11 +369,24 @@ impl Serialize for DeliveryViewUntagged<'_> {
     }
 }
 
+/// An immutable host selection whose point owners remain shared across destination attempts.
+pub trait DeliverySelection: Send + Sync + Debug {
+    /// Borrow this exact group's frozen context and sample range.
+    fn view(&self) -> DeliveryView<'_>;
+    /// Resolve one retained sample by its position in the selection.
+    fn sample(&self, index: usize) -> Option<&PointSample>;
+}
+
 /// Zero-allocation random-access sequence of borrowed point samples.
 #[derive(Clone, Copy, Debug)]
 pub enum SampleSliceView<'a> {
     /// Borrowed directly from an in-process `PointSample` slice.
     Slice(&'a [PointSample]),
+    /// Noncontiguous shared point owners selected by a destination's scheduler.
+    Selected {
+        owner: &'a dyn DeliverySelection,
+        len: usize,
+    },
     /// Borrowed directly from fixed-stride records inside a validated ABI v3 binary frame.
     Frame {
         /// Owning validated flat binary frame.
@@ -390,7 +403,7 @@ impl<'a> SampleSliceView<'a> {
     pub const fn len(&self) -> usize {
         match self {
             Self::Slice(slice) => slice.len(),
-            Self::Frame { len, .. } => *len,
+            Self::Frame { len, .. } | Self::Selected { len, .. } => *len,
         }
     }
 
@@ -403,6 +416,12 @@ impl<'a> SampleSliceView<'a> {
     pub fn get(&self, index: usize) -> Option<BorrowedPointSample<'a>> {
         match self {
             Self::Slice(slice) => slice.get(index).map(BorrowedPointSample::from_sample),
+            Self::Selected { owner, len } => {
+                if index >= *len {
+                    return None;
+                }
+                owner.sample(index).map(BorrowedPointSample::from_sample)
+            }
             Self::Frame { frame, start, len } => {
                 if index >= *len {
                     None

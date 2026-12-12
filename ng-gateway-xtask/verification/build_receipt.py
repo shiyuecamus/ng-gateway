@@ -25,6 +25,7 @@ SCOPED_BUILD_TIMEOUT_SECONDS = 30 * 60
 WORKSPACE_BUILD_TIMEOUT_SECONDS = 90 * 60
 PROTOCOL_TESTS = ROOT / "ng-gateway-xtask" / "tests"
 NATIVE_CARGO_EVENTS = "native-cargo-artifacts.stdout"
+RELEASE_ARTIFACTS = "artifacts"
 
 
 def workspace_inputs(log, required):
@@ -54,6 +55,7 @@ def input_paths():
         ROOT / EXIT_CRITERIA, DIRECTORY / "performance/workloads.json",
         ROOT / "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h",
         ROOT / "ng-gateway-sdk/boot-contract",
+        DIRECTORY / "release/p01-consumers/northward.toml", DIRECTORY / "release/p01-consumers/southward.toml",
         fixtures, *(ROOT / name for case in architecture_cases for name in case["inputs"]),
         DIRECTORY / "architecture/semantic-queries.json", DIRECTORY / "architecture/native-boundary-reviews.json",
         DIRECTORY / "architecture/vendor-provenance.json",
@@ -144,7 +146,8 @@ def workspace_test_readback(directory, manifest, events):
             and record["command_state"] == terminal["state"]
             and record["command_exit_code"] == terminal["exit_code"]
             and terminal["argv"] == manifest["command"]
-            and terminal["cwd"] == manifest["root"] and terminal["target"] == manifest["target"]
+            and terminal["cwd"] == manifest["root"] and terminal["cargo_build_dir"] == manifest["target"]
+            and terminal["target"] == manifest["artifact_target"] == str(directory / RELEASE_ARTIFACTS)
             and terminal["state"] in {"PASSED", "FAILED"}
             and type(terminal["exit_code"]) is int and terminal["exit_code"] >= 0
             and (terminal["exit_code"] == 0) == (terminal["state"] == "PASSED")
@@ -217,31 +220,32 @@ def sdk_cohort(products):
     return features, identity
 
 
-def complete_native_products(directory, target, events, jobs):
-    """Build any production images Cargo test left as unit executables only."""
-    packages, built = project_native_packages(events)
-    missing = packages.keys() - built
-    if not missing:
-        return [], {}
+def build_native_products(directory, target, events, jobs):
+    """Keep immutable final cdylibs for the test cohort while sharing Cargo intermediates."""
+    packages, _ = project_native_packages(events)
+    require(packages, "The workspace Release selected no native product manifests")
+    artifacts = directory / RELEASE_ARTIFACTS
+    artifacts.mkdir(mode=0o700, exist_ok=True)
     features, identity = sdk_cohort(events)
     sdk_features = ",".join(f"ng-gateway-sdk/{feature}" for feature in features)
     command = ["cargo", "build", "--locked", "--release", "--all-features", "-j", jobs,
                "--message-format=json-render-diagnostics",
                *(("--features", sdk_features) if sdk_features else ()),
-               *(part for manifest in sorted(missing) for part in ("-p", packages[manifest]))]
-    terminal = execute(command, directory, target, SCOPED_BUILD_TIMEOUT_SECONDS,
-                       separate_stderr=True, log_name=NATIVE_CARGO_EVENTS)
+               *(part for manifest in sorted(packages) for part in ("-p", packages[manifest]))]
+    terminal = execute(command, directory, artifacts, SCOPED_BUILD_TIMEOUT_SECONDS,
+                       separate_stderr=True, log_name=NATIVE_CARGO_EVENTS,
+                       environment={**os.environ, "CARGO_BUILD_BUILD_DIR": str(target)})
     require(terminal["state"] == "PASSED", f"Production native image build {terminal['state']}: {terminal['exit_code']}")
     logs = directory / NATIVE_CARGO_EVENTS
     products = build_events(logs)
     _, actual = project_native_packages(products)
-    require(missing <= actual, "Cargo did not produce all missing product native images")
+    require(packages.keys() == actual, "Cargo did not build exactly the registered native products")
     actual_features, actual_identity = sdk_cohort(products)
     require((actual_features, actual_identity) == (features, identity),
-            f"Supplemental native images used SDK features {actual_features} and identity {actual_identity}. "
+            f"Native products used SDK features {actual_features} and identity {actual_identity}. "
             f"The shared Release uses {features} and {identity}")
     selected = [row for row in products if row["reason"] == "compiler-artifact"
-                and Path(row["manifest_path"]) in missing and not row["profile"]["test"]]
+                and Path(row["manifest_path"]) in packages and not row["profile"]["test"]]
     return selected, {"native_cargo_events_sha256": digest(logs)}
 
 
@@ -263,7 +267,8 @@ def prepare_portable_budget(directory, target, sources):
     compiler = subprocess.check_output(["rustup", "show", "active-toolchain"], cwd=ROOT, text=True, timeout=15).split()[0]
     with TemporaryDirectory(prefix="phase01-portable-budget-") as temp, registry(packages) as (index, read_back):
         require(sums == read_back, "Staged SDK archive checksums changed before independent compilation")
-        image, build = build_consumer("budget", Path(temp).resolve() / "consumer", index, sums, compiler, target=target)
+        image, build = build_consumer("budget", Path(temp).resolve() / "consumer", index, sums, compiler,
+                                     target=directory / RELEASE_ARTIFACTS, intermediates=target)
     require(sums == check_archived_sources(packages, sources), "Staged SDK archive checksums changed while building")
     return image, {"image": str(image), **build}
 
@@ -282,7 +287,11 @@ def prepare(directory, full_workspace, *, run_tests=False):
     timeout = WORKSPACE_BUILD_TIMEOUT_SECONDS if full_workspace else SCOPED_BUILD_TIMEOUT_SECONDS
     events = directory / "cargo-artifacts.stdout"
     log = "cargo-test.stdout" if run_tests else events.name
-    terminal = execute(command, directory, target, timeout, separate_stderr=True, log_name=log)
+    artifacts = directory / RELEASE_ARTIFACTS
+    artifacts.mkdir(mode=0o700)
+    terminal = execute(command, directory, artifacts, timeout, separate_stderr=True, log_name=log,
+                       environment={**os.environ, "CARGO_BUILD_BUILD_DIR": str(target)})
+    terminal["cargo_build_dir"] = str(target)
     terminal_path = directory / "cargo-terminal.json"
     save(terminal_path, terminal)
     source = source_identity(snapshot)
@@ -307,15 +316,11 @@ def prepare(directory, full_workspace, *, run_tests=False):
         require(Path(terminal["stderr"]["path"]).stat().st_size <= MAXIMUM_LOG_BYTES,
                 "Release Cargo diagnostics exceed their evidence size limit")
     products = build_events(events)
-    supplemental, native_build = complete_native_products(directory, target, products, jobs) if full_workspace else ([], {})
-    paths, images = set(), set()
-    for row in (*products, *supplemental):
-        if row["reason"] != "compiler-artifact":
-            continue
-        if row.get("executable"):
-            paths.add(Path(row["executable"]))
-        if not row["profile"]["test"] and "cdylib" in row["target"]["crate_types"]:
-            images.update(Path(name) for name in row["filenames"] if Path(name).suffix in {".so", ".dylib", ".dll"})
+    native, native_build = build_native_products(directory, target, products, jobs) if full_workspace else (products, {})
+    paths = {Path(row["executable"]) for row in products if row.get("executable")}
+    images = {Path(name) for row in native if row["reason"] == "compiler-artifact" and not row["profile"]["test"]
+              and "cdylib" in row["target"]["crate_types"] for name in row["filenames"]
+              if Path(name).suffix in {".so", ".dylib", ".dll"}}
     if full_workspace:
         try:
             fixture_image, fixture_build = prepare_portable_budget(directory, target, snapshot)
@@ -324,9 +329,18 @@ def prepare(directory, full_workspace, *, run_tests=False):
             fixture_build = {"detail": str(error).replace(str(ROOT) + "/", "")}
         native_build["portable_budget"] = fixture_build
     require(paths, "Release build did not produce executable artifacts")
-    for path in paths | images:
-        require(path.resolve(strict=True) == path and path.is_file() and target / "release" in path.parents,
-                f"Cargo artifact is outside the exact Release target: {path}")
+    for row in products:
+        if not row.get("executable"):
+            continue
+        path = Path(row["executable"])
+        owner = target / "release/deps" if row["profile"]["test"] else artifacts / "release"
+        require(path.resolve(strict=True) == path and path.is_file() and path.parent == owner,
+                f"Cargo executable is outside its selected Release output: {path}")
+    native_release = (directory / RELEASE_ARTIFACTS if full_workspace else target) / "release"
+    for image in images:
+        require(image.resolve(strict=True) == image and image.is_file()
+                and (image.parent == native_release if full_workspace else native_release in image.parents),
+                f"Cargo image is outside the selected native Release: {image}")
     binaries = {str(path): digest(path) for path in sorted(paths)}
     native_images = {str(path): digest(path) for path in sorted(images)}
     require(snapshot == workspace_inputs(directory / "source-after", required)
@@ -335,7 +349,7 @@ def prepare(directory, full_workspace, *, run_tests=False):
             "Phase-01 inputs changed during the Release build")
     manifest = {
         "schema_version": 1, "phase": "P01", "root": str(ROOT), "target": str(target),
-        "source_scope": "workspace_rust_and_cargo", "inputs_sha256": snapshot,
+        "artifact_target": str(artifacts), "source_scope": "workspace_rust_and_cargo", "inputs_sha256": snapshot,
         "source_sha256": source, "cargo_lock_sha256": snapshot["Cargo.lock"],
         "toolchain": compiler, "external_inputs": external, "profile": "release",
         "source_bindings_sha256": bindings,
@@ -359,6 +373,7 @@ class BuildReceipt:
         self.identity = {
             "receipt_sha256": digest(path),
             "scope": "shared_release_build",
+            "artifact_target": manifest["artifact_target"],
             **{key: manifest[key] for key in ("source_sha256", "cargo_lock_sha256", "toolchain",
                                              "profile", "feature_selection", "cargo_events_sha256",
                                              "external_inputs", "source_bindings_sha256")},
@@ -381,6 +396,8 @@ class BuildReceipt:
                 and data["target"] == str(target)
                 and data["profile"] == "release" and data["feature_selection"] == "all-features",
                 "Release receipt belongs to another workspace, target or profile")
+        require(data["artifact_target"] == str(path.with_name(RELEASE_ARTIFACTS)),
+                "Release products escaped their producing receipt")
         require(data["toolchain"] == toolchain() and data["external_inputs"] == external_inputs(),
                 "Release receipt toolchain or external inputs changed")
         require(data["source_bindings_sha256"] == source_bindings_identity(),

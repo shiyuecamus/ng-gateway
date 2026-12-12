@@ -13,6 +13,7 @@ from performance.native_abi import actual_boundaries
 from performance.observe_mapped_json import compare, execution_order, physical_coverage, recipe_for
 from performance.observe_monitor import check_build_profiles
 from performance.observe_zero_rules import (
+    BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, collect, installed_role, read_run, release_profile,
     selection_contract, verify_build, workbook,
 )
@@ -29,7 +30,7 @@ CURRENT_OBSERVER = "ng-gateway-native/src/collection_observation.rs"
 def observer_inputs(registry):
     """Bind each executable input and both original observer placements."""
     return input_paths() | {
-        Path(__file__).resolve(), REGISTRY, BENCHMARK,
+        Path(__file__).resolve(), REGISTRY, *BENCHMARK_INPUTS,
         *(BENCHMARK.with_name(name) for name in ("native_abi.py", "observe_zero_rules.py", "ingress.py",
                                                 "observe_mapped_json.py", "observe_monitor.py", "stage_observer.py")),
         PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",

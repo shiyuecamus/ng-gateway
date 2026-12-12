@@ -122,6 +122,8 @@
 #define NG_STATUS_CONTROL_STATE 33
 
 #define NG_STATUS_CAPABILITY_UNSUPPORTED 34
+/* No message or side effect was submitted. The host may split a point batch. */
+#define NG_STATUS_DELIVERY_UNSENT_TOO_LARGE 35
 
 #define NG_ETHERNET_CAPTURE_LEASE 1
 

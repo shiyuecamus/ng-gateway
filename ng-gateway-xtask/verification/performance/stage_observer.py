@@ -34,7 +34,7 @@ INGRESS_PREIMAGES = {
     "ng-gateway-bin/src/main.rs",
 }
 INGRESS_WORKLOADS = {"zero_rules", "fan_out", "websocket", "snapshot", "native_abi", "sparse_dirty", "fixed_dirty"}
-ZERO_RULE_REPAIR_FILES = {"ng-gateway-core/src/collector.rs", "ng-gateway-sdk/src/collection.rs"}
+CANCELLATION_REPAIR_FILES = {"ng-gateway-core/src/collector.rs", "ng-gateway-sdk/src/collection.rs"}
 
 
 def git(checkout, *args):
@@ -117,11 +117,11 @@ def apply(destination):
     return {"observer_sha256": after[observer], "before_sha256": before, "after_sha256": after}
 
 
-def zero_rule_repair_patch(registry):
-    """Resolve the two-file cancellation repair for the affected zero-rule scale."""
+def cancellation_repair_patch(registry):
+    """Locate the approved two-file P00 cancellation patch by its original registration."""
     repair = registry["baseline_reference"]["zero_rules_cancellation_repair"]
     require(set(repair) == {"points", "patch", "sha256"} and repair["points"] == [100_000],
-            "The P00 cancellation repair may only be used at 100,000 zero-rule points")
+            "The original zero-rule cancellation registration changed")
     patch = inside(repair["patch"])
     require(patch.is_file() and digest(patch) == repair["sha256"],
             "The recorded P00 cancellation repair changed")
@@ -135,16 +135,18 @@ def observer_patches(registry, scope, *, cancellation_repair=False):
             "The historical baseline observer selection changed")
     reference = original["baseline_reference"]
     sources = reference["observer_sources"]
-    if scope == "zero_rules":
-        if not cancellation_repair:
-            return []
+    patches = []
+    if scope != "zero_rules":
+        scopes = ("websocket", "snapshot") if scope == "snapshot" else (scope,)
+        patches = [git(ROOT, "cat-file", "blob", f"{TOOLS_REVISION}:{sources[name]}") for name in scopes]
+    if cancellation_repair:
+        require(scope in {"zero_rules", "fixed_dirty"}, "Cancellation repair is not registered for this workload")
         repair = reference["zero_rules_cancellation_repair"]
         patch = git(ROOT, "cat-file", "blob", f"{TOOLS_REVISION}:{repair['patch']}")
-        require(sha256(patch).hexdigest() == repair["sha256"], "The frozen 100,000-point repair changed")
-        return [patch]
-    require(not cancellation_repair, "Only the affected zero-rule scale qualified the cancellation repair")
-    scopes = ("websocket", "snapshot") if scope == "snapshot" else (scope,)
-    return [git(ROOT, "cat-file", "blob", f"{TOOLS_REVISION}:{sources[name]}") for name in scopes]
+        require(sha256(patch).hexdigest() == digest(cancellation_repair_patch(registry)) == repair["sha256"],
+                "The frozen cancellation repair changed")
+        patches.append(patch)
+    return patches
 
 
 def baseline_sources(registry, scope, *, cancellation_repair=False):
@@ -157,6 +159,7 @@ def baseline_sources(registry, scope, *, cancellation_repair=False):
     with TemporaryDirectory(prefix="p01-observer-input-") as temporary:
         source = Path(temporary)
         paths = set()
+        repair_hash = registry["baseline_reference"]["zero_rules_cancellation_repair"]["sha256"] if cancellation_repair else None
         for patch in patches:
             changes = subprocess.check_output(["git", "apply", "--numstat", "-z", "-"],
                                               input=patch, cwd=source, timeout=15)
@@ -173,8 +176,8 @@ def baseline_sources(registry, scope, *, cancellation_repair=False):
                         and ".." not in path.parts and name not in affected,
                         "Invalid source path in the baseline observer patch")
                 affected.add(name)
-            if cancellation_repair:
-                require(affected == ZERO_RULE_REPAIR_FILES,
+            if repair_hash is not None and sha256(patch).hexdigest() == repair_hash:
+                require(affected == CANCELLATION_REPAIR_FILES,
                         "The P00 cancellation repair must preserve the ingress timing and configuration files")
             paths.update(affected)
         uses_ingress = scope in INGRESS_WORKLOADS

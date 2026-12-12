@@ -24,23 +24,26 @@ from performance.observe_delivery import (
 )
 from performance.observe_mapped_json import compare, execution_order, recipe_for
 from performance.observe_zero_rules import (
-    BENCHMARK, MODBUS_IMAGE, REGISTRY, ROUND_TIMEOUT_SECONDS, artifact, baseline_build_environment, build, collect,
+    BENCHMARK_INPUTS,
+    BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, collect,
     collector_counts, read_run,
     installed_role, release_profile, selection_contract, verify_build, workbook,
 )
 from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
-from performance.stage_observer import baseline_sources, stage_baseline
+from performance.stage_observer import baseline_sources, cancellation_repair_patch, stage_baseline
 
 SCOPES = ("sparse_dirty", "fixed_dirty")
 DIRECTORY = "change-only"
 RECEIPT = "dirty-receipt.json"
 MQTT_CONFIRMATION_TOLERANCE = Path(__file__).with_name("mqtt-confirmation-tolerance.json")
+P05_CANCELLATION_POLICY = Path(__file__).with_name("p05-fixed-dirty-cancellation.json")
 FIXED_REUSE_ENV = "NG_GATEWAY_P01_CURRENT_FIXED_OBSERVATIONS"
 OBSERVER = "ng-gateway-core/src/dirty_observation.rs"
 RELAY_SHAPE = {"destinations": 1, "slow_ack_delay_ms": 0}
 IMAGES = {"image": MODBUS_IMAGE, "thingsboard": THINGSBOARD}
 BASELINE_INPUT_LOSS_SCOPE = ("fixed_dirty", 10_000, 100)
 BASELINE_INPUT_LOSS_RESAMPLES = "baseline_input_loss_resamples"
+BASELINE_COLLECTOR_RESAMPLES = "baseline_collector_failure_resamples"
 HELD_REGISTER_TIMEOUT = "Error: Timed out waiting for an actual held-register response from the original peer"
 
 
@@ -59,9 +62,49 @@ def coordinate(shape):
     return f"{shape['scope']}-{shape['points']}-{shape['changed']}"
 
 
+def baseline_method(registry, requested, phase):
+    """Bind the P05 comparison to its two approved coordinates before either build is selected."""
+    require(phase in {"P01", "P03", "P05"}, "Unknown dirty performance phase")
+    if phase != "P05":
+        return None
+    method = read_receipt(P05_CANCELLATION_POLICY)
+    repaired = [{"scope": "fixed_dirty", "points": 100_000, "changed": count} for count in (1, 100)]
+    require(method == {"id": "p05-fixed-dirty-100000-cancellation",
+                       "baseline_commit": registry["baseline_reference"]["gateway_commit"],
+                       "patch_sha256": digest(cancellation_repair_patch(registry)), "coordinates": repaired}
+            and all(type(row["changed"]) is int and type(row["points"]) is int for row in method["coordinates"]),
+            "The P05 fixed-change cancellation policy differs from its approved source or coordinates")
+    return {**method, "policy_sha256": digest(P05_CANCELLATION_POLICY),
+            "selection": {coordinate(shape): "baseline-repaired" if shape in repaired else "baseline"
+                          for shape in requested}}
+
+
+def dirty_variants(method):
+    """The original build anchors the comparison; add the corrected image only when selected."""
+    if method and "baseline-repaired" in method["selection"].values():
+        return ("baseline", "baseline-repaired")
+    return ("baseline",)
+
+
+def verify_baseline_method(index, registry, requested, phase):
+    expected = baseline_method(registry, requested, phase)
+    if expected is None:
+        matches = "baseline_method" not in index
+    else:
+        actual = index.get("baseline_method")
+        matches = actual == expected and all(type(row["changed"]) is int and type(row["points"]) is int
+                                             for row in actual["coordinates"])
+    require(index.get("phase", "P01") == phase and type(index["schema_version"]) is int
+            and index["schema_version"] == (3 if expected else 2) and matches,
+            "Dirty receipt substituted a baseline method or assigned it to another coordinate")
+    return expected
+
+
 def approved_baseline_limits(registry, *, phase="P01"):
     """Read the three approved original baseline limitations for this acceptance run."""
-    require(phase in ("P01", "P03"), "Unknown fixed-change performance phase")
+    require(phase in ("P01", "P03", "P05"), "Unknown fixed-change performance phase")
+    if phase == "P05":
+        return {}
     approval = registry.get("fixed_dirty_baseline_limits")
     if approval is None:
         return {}
@@ -176,11 +219,14 @@ def relay_shape(shape):
     return {**RELAY_SHAPE, **limit, "max_pending_packets": SCALED_PENDING_PACKETS}
 
 
-def observer_inputs(registry):
-    return delivery_inputs(registry) | {
-        Path(__file__).resolve(), REGISTRY, MQTT_CONFIRMATION_TOLERANCE, BENCHMARK, BENCHMARK.with_name("dirty.py"),
+def observer_inputs(registry, *, phase="P01"):
+    inputs = delivery_inputs(registry) | {
+        Path(__file__).resolve(), REGISTRY, MQTT_CONFIRMATION_TOLERANCE, *BENCHMARK_INPUTS, BENCHMARK.with_name("dirty.py"),
         *(ROOT / registry["baseline_reference"]["observer_sources"][scope] for scope in SCOPES),
     }
+    if phase == "P05":
+        inputs.update((P05_CANCELLATION_POLICY, cancellation_repair_patch(registry)))
+    return inputs
 
 
 def workbooks(work, points, *, prepare):
@@ -196,10 +242,12 @@ def workbooks(work, points, *, prepare):
 
 
 def plan_for(work, index, role, shape, recipe, relay_ready):
-    products, inputs = index["products"][role], index["inputs"]
+    variant = (index["baseline_method"]["selection"][coordinate(shape)]
+               if role == "baseline" and index.get("phase") == "P05" else role)
+    products, inputs = index["products"][variant], index["inputs"]
     return {
-        "source_sha256": index["source_sha256"][role], "host": products["host"], "image": products["image"],
-        **(installed_role(role) if index.get("schema_version") == 2 else selection_contract(index)),
+        "source_sha256": index["source_sha256"][variant], "host": products["host"], "image": products["image"],
+        **(installed_role(role) if index.get("schema_version") in (2, 3) else selection_contract(index)),
         "points": shape["points"], **recipe, "align_peer_start": True, "runtime_storage_bytes": 512 * 1024 * 1024,
         "peer": inputs["peer"], "validator": inputs["validator"], "channels": inputs["workbooks"][str(shape["points"])],
         "dirty": {**shape, "image": products["thingsboard"], "ports": relay_ready["ports"],
@@ -320,25 +368,57 @@ def baseline_input_loss(work, index, shape, recipe):
                                                                 start_path, end_path, trace)}}
 
 
+def original_collector_failure(work, index, shape, recipe):
+    """Corroborate an invalid frozen 1,000/100 window with the admitted input and normal retirement."""
+    require(index.get("phase", "P01") in {"P01", "P05"}
+            and (index.get("phase") != "P05" or index["baseline_method"]["selection"][coordinate(shape)] == "baseline"),
+            "Dirty collector remeasurement requires the original frozen reference")
+    mqtt_file = work / "relay-ready.json"
+    relay_file = work / "relay-terminal.json"
+    mqtt, broker = read_receipt(mqtt_file), read_receipt(relay_file)
+    require(broker == {"argv": relay_command(work / "broker", index["broker_port"], relay_shape(shape)),
+                       "pid": mqtt["pid"], "exit_code": 0}
+            and mqtt["broker_port"] == index["broker_port"] and mqtt["slow_ack_delay_ms"] == 0
+            and len(mqtt["ports"]) == 1, "The rejected original dirty reference lost its independent broker")
+    plan = plan_for(work, index, "baseline", shape, recipe, mqtt)
+    observed = read_run(work, "baseline", plan, recipe["observation"], original_collector_failure=True)
+    require(observed["state"] == "FAILED", "Original collector fault was not reproduced from the live counters")
+    return {"state": "FAILED", "exit_code": 0, "detail": "Original frozen reference had a measured collector failure",
+            "collectors": observed["collectors"], "real_modbus_reads": observed["real_modbus_reads"],
+            "raw_sha256": {path.name: digest(path) for path in
+                           (relay_file, mqtt_file, work / "baseline-terminal.json", work / "baseline.json",
+                            work / "baseline" / "ingress.tsv")}}
+
+
+def reference_fault(shape, phase):
+    if input_loss_shape(shape):
+        return BASELINE_INPUT_LOSS_RESAMPLES, "discarded_baseline_input_loss", baseline_input_loss
+    if phase in {"P01", "P05"} and (shape["scope"], shape["points"], shape["changed"]) == ("fixed_dirty", 1000, 100):
+        return BASELINE_COLLECTOR_RESAMPLES, "discarded_original_collector_failure", original_collector_failure
+    return None
+
+
 def make_observations(work, index, registry, *, replay):
     """Observe registered workloads, retaining invalid baseline input without scoring it."""
     recipe = recipe_for(registry)
     limits = approved_baseline_limits(registry, phase=index.get("phase", "P01"))
     measurements, traces = [], set()
     previous_end = None
-    resamples = index.get(BASELINE_INPUT_LOSS_RESAMPLES, {})
+    phase = index.get("phase", "P01")
+    faults = {coordinate(shape): reference_fault(shape, phase) for shape in index["shapes"]}
+    resamples = {field: index.get(field, {}) for field in (BASELINE_INPUT_LOSS_RESAMPLES, BASELINE_COLLECTOR_RESAMPLES)}
     pair_names = {str(pair) for pair in range(1, index["pairs"] + 1)}
-    require(isinstance(resamples, dict)
-            and all(key in pair_names
-                    and type(count) is int and count > 0 for key, count in resamples.items())
-            and sum(resamples.values()) <= index["pairs"]
-            and (not resamples or (replay and any(map(input_loss_shape, index["shapes"])))),
-            "Invalid baseline input-loss replacement roster")
+    for kind, windows in resamples.items():
+        require(isinstance(windows, dict)
+                and all(key in pair_names and type(count) is int and count > 0 for key, count in windows.items())
+                and (not windows or replay and any(fault and fault[0] == kind for fault in faults.values())),
+                "Invalid baseline input-loss replacement roster")
+    require(sum(sum(windows.values()) for windows in resamples.values()) <= index["pairs"],
+            "Baseline reference replacement windows exceed their fixed cap")
     retry_folders = set()
-    # Limit extra attempts to one original set of paired windows at this coordinate.
     resampling_capacity = index["pairs"]
 
-    def attempt_roles(shape, pair, order, attempt, *, resample_scope, recorded_loss):
+    def attempt_roles(shape, pair, order, attempt, *, fault_reader, recorded_loss):
         nonlocal previous_end
         results = {}
         for role in order:
@@ -351,7 +431,7 @@ def make_observations(work, index, registry, *, replay):
                     folder = inside(folder)
                     terminal = read_receipt(folder / f"{role}-terminal.json")
                     previous_end = ordered_measurement_end(terminal, previous_end)
-                    actual = (baseline_input_loss(folder, index, shape, recipe) if recorded_loss and role == "baseline"
+                    actual = (fault_reader(folder, index, shape, recipe) if recorded_loss and role == "baseline"
                               else read_round(folder, index, role, shape, recipe))
                 else:
                     actual = observe_round(folder, index, role, shape, recipe)
@@ -363,9 +443,9 @@ def make_observations(work, index, registry, *, replay):
                 if replay:
                     raise
                 actual = {"state": "FAILED", "detail": str(error).replace(str(work) + "/", "")}
-                if resample_scope and role == "baseline":
+                if fault_reader is not None and role == "baseline":
                     try:
-                        actual = baseline_input_loss(folder, index, shape, recipe)
+                        actual = fault_reader(folder, index, shape, recipe)
                     except (KeyError, OSError, TypeError, ValueError):
                         # Keep the original failure when it lacks authenticated input-loss evidence.
                         pass
@@ -378,22 +458,25 @@ def make_observations(work, index, registry, *, replay):
 
     for shape in index["shapes"]:
         limit = limits.get((shape["points"], shape["changed"])) if shape["scope"] == "fixed_dirty" else None
-        resample_scope = input_loss_shape(shape)
+        fault = faults[coordinate(shape)]
+        fault_reader = fault[2] if fault else None
+        windows = resamples[fault[0]] if fault else {}
         pairs, discarded = [], []
         for pair in range(1, index["pairs"] + 1):
             order = ["candidate"] if limit else execution_order(pair)
-            recorded_count = resamples.get(str(pair), 0) if resample_scope else 0
+            recorded_count = windows.get(str(pair), 0)
             attempt = 1
             while True:
                 recorded_loss = replay and attempt <= recorded_count
                 results = attempt_roles(shape, pair, order, attempt,
-                                        resample_scope=resample_scope, recorded_loss=recorded_loss)
-                replaceable = (resample_scope and results["baseline"]["state"] == "FAILED"
+                                        fault_reader=fault_reader, recorded_loss=recorded_loss)
+                replaceable = (fault is not None and results["baseline"]["state"] == "FAILED"
                                and "raw_sha256" in results["baseline"]
                                and results["candidate"]["state"] == "PASSED")
                 if recorded_loss:
                     require(replaceable, "Recorded baseline input loss no longer matches the executed pair")
-                if not (recorded_loss or (not replay and replaceable and sum(resamples.values()) < resampling_capacity)):
+                used = sum(sum(history.values()) for history in resamples.values())
+                if not (recorded_loss or (not replay and replaceable and used < resampling_capacity)):
                     break
                 candidate = results["candidate"]
                 discarded.append({"pair": pair, "attempt": attempt, "order": order,
@@ -401,7 +484,7 @@ def make_observations(work, index, registry, *, replay):
                                       name: candidate[name] for name in ("state", "ingress_sha256", "dirty_sha256", "broker_sha256")
                                   }})
                 if not replay:
-                    resamples[str(pair)] = attempt
+                    windows[str(pair)] = attempt
                 attempt += 1
             pairs.append({"round" if limit else "pair": pair, "order": order, "results": results})
             if any(result["state"] != "PASSED" for result in results.values()):
@@ -411,17 +494,17 @@ def make_observations(work, index, registry, *, replay):
             continue
         measured = paired_scope(shape, pairs, registry, require_confirmed_rate=shape["scope"] == "fixed_dirty")
         if discarded:
-            measured["discarded_baseline_input_loss"] = discarded
+            measured[fault[1]] = discarded
         measurements.append(measured)
         if not replay and shape == index["shapes"][0] and len(pairs) == 1 and any(
             side["state"] != "PASSED" for side in pairs[-1]["results"].values()
         ):
             break
     if replay:
-        require(retry_folders == set(work.glob("fixed_dirty-10000-100-*-attempt-*-*")),
+        require(retry_folders == set(work.glob("fixed_dirty-*-attempt-*-*")),
                 "Baseline input-loss replay omitted one or more recorded attempts")
-    elif resamples:
-        index[BASELINE_INPUT_LOSS_RESAMPLES] = resamples
+    else:
+        index.update((kind, windows) for kind, windows in resamples.items() if windows)
     return measurements
 
 
@@ -432,7 +515,7 @@ def complete_observation(row, count):
 
 
 def summary(index, observations, registry):
-    return {
+    report = {
         "phase": index.get("phase", "P01"), "scope": list(SCOPES), "profile": registry["host_profile"],
         "source_sha256": index["source_sha256"]["candidate"], "baseline_commit": index["baseline_commit"],
         "baseline_source_sha256": index["source_sha256"]["baseline"], "compiler": index["compiler"],
@@ -443,6 +526,18 @@ def summary(index, observations, registry):
         "complete": (index["shapes"] == shapes(registry) and len(observations) == len(index["shapes"])
                      and all(complete_observation(row, index["pairs"]) for row in observations)),
     }
+    if method := index.get("baseline_method"):
+        report["baseline_method"] = method
+        report["baseline_variants"] = {
+            name: {"effective_source_sha256": index["baseline_overlay_sha256"] if name == "baseline"
+                   else index["source_sha256"][name], "artifacts": report["products"][name],
+                   "cargo_events_sha256": index["cargo_events_sha256"][name],
+                   "cancellation_patch_sha256": method["patch_sha256"] if name == "baseline-repaired" else None}
+            for name in report["products"] if name != "candidate"
+        }
+        report["observations"] = [{**row, "baseline_variant": method["selection"][coordinate(row)]}
+                                  for row in observations]
+    return report
 
 
 def verify_dirty_pairs(receipt, registry, sources, *, phase="P01"):
@@ -456,21 +551,28 @@ def verify_dirty_pairs(receipt, registry, sources, *, phase="P01"):
         require(phase == "P01", "Phase-03 requires current fixed-change windows")
         verify_frozen_product(registry["fixed_dirty_baseline_limits"]["frozen_candidate_commit"])
     requested = [shape for shape in all_shapes if shape["scope"] == "sparse_dirty"] if retained else all_shapes
-    require(index["schema_version"] == 2 and index["shapes"] == requested and index["broker"] == MOSQUITTO
+    method = verify_baseline_method(index, registry, requested, phase)
+    require(index["shapes"] == requested and all(type(row["points"]) is int and type(row["changed"]) is int
+                                                 for row in index["shapes"]) and index["broker"] == MOSQUITTO
             and type(index["pairs"]) is int and index["pairs"] >= registry["comparison"]["minimum_pairs"]
             and index["machine"] == platform.machine() and index["compiler"] == toolchain()
             and 0 < index["broker_port"] < 65536, "Dirty observations lack the registered matrix or toolchain")
     local = index["inputs_sha256"]
     require(set(local) <= sources.keys() and all(sources[name] == value for name, value in local.items())
-            and {path.relative_to(ROOT).as_posix() for path in observer_inputs(registry)} <= local.keys()
+            and {path.relative_to(ROOT).as_posix() for path in observer_inputs(registry, phase=phase)} <= local.keys()
             and source_identity(local) == index["source_sha256"]["candidate"],
             "Dirty source inputs changed")
-    commit, original, _, overlay = baseline_sources(registry, SCOPES[0])
-    cooked = {**original, **overlay}
-    require(commit == index["baseline_commit"] and source_identity(original) == index["source_sha256"]["baseline"]
-            and source_identity(cooked) == index["baseline_overlay_sha256"]
-            and all(digest(work / "baseline" / path) == value for path, value in cooked.items()),
-            "The dirty workloads used a different Git baseline or observer")
+    variants = dirty_variants(method)
+    for variant in variants:
+        repaired = variant == "baseline-repaired"
+        commit, original, _, overlay = baseline_sources(registry, "fixed_dirty" if repaired else SCOPES[0],
+                                                       cancellation_repair=repaired)
+        cooked = {**original, **overlay}
+        actual_source = index["source_sha256"][variant] if repaired else index["baseline_overlay_sha256"]
+        require(commit == index["baseline_commit"] and source_identity(original) == index["source_sha256"]["baseline"]
+                and source_identity(cooked) == actual_source
+                and all(digest(work / variant / path) == value for path, value in cooked.items()),
+                f"The dirty workload substituted the {variant} Git source, observer or cancellation patch")
     inputs = index["inputs"]
     sizes = {shape["points"] for shape in requested}
     require(inputs.keys() == {"peer", "validator", "workbooks"} and
@@ -479,13 +581,15 @@ def verify_dirty_pairs(receipt, registry, sources, *, phase="P01"):
     for name in ("peer", "validator"):
         verified_executable(inputs[name])
     products = index["products"]
-    require(products.keys() == {"baseline", "candidate"}, "The dirty workload omitted an original build role")
+    require(products.keys() == index["source_sha256"].keys() == {*variants, "candidate"},
+            "The dirty workload omitted or added a build role")
     configurations = {}
     for role, refs in products.items():
-        checkout, target = (work / "baseline", work / "baseline-target") if role == "baseline" else (ROOT, ROOT / "target")
+        checkout, target = (ROOT, ROOT / "target") if role == "candidate" else (work / role, work / "baseline-target")
         features = () if role == "candidate" else (FROZEN_OBSERVATION_FEATURE,)
         configurations[role] = verify_build(work / f"{role}-build", checkout, target, features, IMAGES, refs)
-    compare_builds(configurations, registry)
+    for variant in variants:
+        compare_builds({"baseline": configurations[variant], "candidate": configurations["candidate"]}, registry)
     require(index["cargo_events_sha256"] == {role: digest(work / f"{role}-build" / "cargo.jsonl") for role in products},
             "The actual Cargo dirty-workload build events changed")
     observations = make_observations(work, index, registry, replay=True)
@@ -509,42 +613,56 @@ def paired_dirty(work, registry, peer, validator, *, selected=None, phase="P01")
             "The change-only workloads need the independent Modbus peer and XML validator")
     approved_baseline_limits(registry, phase=phase)
     work.mkdir(exist_ok=True)
-    required = observer_inputs(registry)
+    required = observer_inputs(registry, phase=phase)
     sources = workspace_inputs(work / "source-before", required)
-    checkout = work / "baseline"
-    base, frozen, staged, _, _ = stage_baseline(checkout, registry, SCOPES[0])
-    profile = release_profile(ROOT)
-    require(registry["host_profile"]["cargo_profile"] == "release" and release_profile(checkout) == profile
-            and all(profile.get(key.replace("_", "-")) == value for key, value in registry["host_profile"].items()
-                    if key != "cargo_profile")
-            and frozen["rust-toolchain.toml"] == sources["rust-toolchain.toml"],
-            "The dirty workloads must share the approved Release profile, compiler and observer")
+    approved = shapes(registry)
+    requested = approved if selected is None else selected
+    require(requested and all(shape in approved and type(shape["points"]) is int and type(shape["changed"]) is int
+                              for shape in requested) and len({coordinate(shape) for shape in requested}) == len(requested),
+            "Change-only measurements require the registered shapes")
+    method = baseline_method(registry, requested, phase)
+    variants = dirty_variants(method)
     compiler = subprocess.check_output(["rustup", "show", "active-toolchain"], cwd=ROOT, text=True,
                                        timeout=15).split()[0]
     environment = {**os.environ, "RUSTUP_TOOLCHAIN": compiler, "CARGO_TARGET_DIR": str(ROOT / "target")}
     environment.pop("CARGO_BUILD_BUILD_DIR", None)
     environment.setdefault("CARGO_BUILD_JOBS", "2")
+    profile = release_profile(ROOT)
+    require(registry["host_profile"]["cargo_profile"] == "release" and all(
+        profile.get(key.replace("_", "-")) == value
+        for key, value in registry["host_profile"].items() if key != "cargo_profile"),
+            "The dirty host differs from the registered Release profile")
+    builds, configurations, origins, overlays = {}, {}, {}, {}
     additional = {"thingsboard": THINGSBOARD}
-    baseline, original = build(work / "baseline-build", checkout, baseline_build_environment(work, environment),
-                               features=(FROZEN_OBSERVATION_FEATURE,), additional_images=additional)
-    candidate, current = build(work / "candidate-build", ROOT, environment, features=(), additional_images=additional)
-    compare_builds({"baseline": original, "candidate": current}, registry)
-    approved = shapes(registry)
-    requested = approved if selected is None else selected
-    require(requested and all(shape in approved for shape in requested)
-            and len({coordinate(shape) for shape in requested}) == len(requested),
-            "Change-only measurements require the registered shapes")
+    for variant in variants:
+        checkout = work / variant
+        repaired = variant == "baseline-repaired"
+        _, frozen, staged, _, _ = stage_baseline(checkout, registry, "fixed_dirty" if repaired else SCOPES[0],
+                                                   cancellation_repair=repaired)
+        require(release_profile(checkout) == profile and frozen["rust-toolchain.toml"] == sources["rust-toolchain.toml"],
+                "The dirty workloads must share the Release profile and toolchain")
+        overlays[variant] = source_identity(staged)
+        origins[variant] = overlays[variant] if repaired else source_identity(frozen)
+        builds[variant], configurations[variant] = build(
+            work / f"{variant}-build", checkout, baseline_build_environment(work, environment),
+            features=(FROZEN_OBSERVATION_FEATURE,), additional_images=additional)
+    builds["candidate"], configurations["candidate"] = build(work / "candidate-build", ROOT, environment,
+                                                            features=(), additional_images=additional)
+    origins["candidate"] = source_identity(sources)
+    for variant in variants:
+        compare_builds({"baseline": configurations[variant], "candidate": configurations["candidate"]}, registry)
     sizes = sorted({shape["points"] for shape in requested})
     tables = {str(points): workbooks(work, points, prepare=True) for points in sizes}
-    products = {"baseline": baseline, "candidate": candidate}
     index = {
-        "schema_version": 2, "phase": phase, "shapes": requested, "pairs": registry["comparison"]["minimum_pairs"], **base,
-        "baseline_overlay_sha256": source_identity(staged), "inputs_sha256": sources,
-        "source_sha256": {"baseline": source_identity(frozen), "candidate": source_identity(sources)},
+        "schema_version": 3 if method else 2, "phase": phase, "shapes": requested,
+        "pairs": registry["comparison"]["minimum_pairs"], "baseline_commit": registry["baseline_reference"]["gateway_commit"],
+        "baseline_overlay_sha256": overlays["baseline"], "inputs_sha256": sources, "source_sha256": origins,
         "inputs": {"peer": artifact(peer), "validator": artifact(validator), "workbooks": tables},
-        "machine": platform.machine(), "compiler": toolchain(), "products": products, "broker": MOSQUITTO,
-        "cargo_events_sha256": {role: digest(work / f"{role}-build" / "cargo.jsonl") for role in products},
+        "machine": platform.machine(), "compiler": toolchain(), "products": builds, "broker": MOSQUITTO,
+        "cargo_events_sha256": {role: digest(work / f"{role}-build" / "cargo.jsonl") for role in builds},
     }
+    if method:
+        index["baseline_method"] = method
     with mosquitto(work / "mosquitto") as port:
         index["broker_port"] = port
         observed = make_observations(work, index, registry, replay=False)

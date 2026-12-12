@@ -51,7 +51,7 @@ pub(crate) fn bounded_northward_binary(
 fn map_binary_error(error: BinaryFrameError) -> IoError {
     match error {
         BinaryFrameError::LimitExceeded => {
-            IoError::new(StdErrorKind::InvalidData, error.to_string())
+            IoError::new(StdErrorKind::FileTooLarge, error.to_string())
         }
         BinaryFrameError::Truncated
         | BinaryFrameError::InvalidFormat(_)

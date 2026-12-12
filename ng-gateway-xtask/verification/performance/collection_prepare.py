@@ -9,7 +9,7 @@ from statistics import median
 from build_receipt import source_identity
 from check import ROOT, digest, require
 from execution import MAXIMUM_LOG_BYTES
-from performance.observe_zero_rules import MODBUS_IMAGE, selection_contract, verify_build
+from performance.observe_zero_rules import BENCHMARK, BENCHMARK_INPUTS, MODBUS_IMAGE, selection_contract, verify_build
 from performance.paired_receipt import (ACTIVE_ABI_HEADER, FROZEN_ABI_HEADER, ROUNDS,
                                         inside, read_receipt, source_input, verified_executable, verified_reference)
 from performance.stage_observer import baseline_sources
@@ -101,6 +101,9 @@ def percentile(values, fraction):
 
 
 def summarize(events):
+    if not events:
+        return {"count": len(events), "p50_ns": None, "p95_ns": None, "p99_ns": None, "max_ns": None,
+                "allocation": {"host": None, "image": None}}
     elapsed = [row[5] - row[4] for row in events]
     counters = {}
     for index, scope in ((7, "host"), (8, "image")):
@@ -113,7 +116,7 @@ def summarize(events):
             "p99_ns": percentile(elapsed, 99), "max_ns": max(elapsed), "allocation": counters}
 
 
-def parse_preparation(path, role, *, image_events=None, full=False):
+def parse_preparation(path, role, *, image_events=None, full=False, persistent=False):
     """Join actual synchronous plans to first uses, with explicit role-specific C preparation."""
     require(role in ROUNDS and path.stat().st_size <= MAXIMUM_LOG_BYTES, "Invalid preparation run role or size")
     require((image_events is None or role == "candidate") and (not full or role == "baseline" or image_events),
@@ -168,18 +171,27 @@ def parse_preparation(path, role, *, image_events=None, full=False):
             continue
         present[host[1]].append((host, native, use))
 
-    require(all(present.values()), "Preparation run lacks one of the four actual workload phases")
+    if persistent:
+        actual = {phase: [use[3][:2] for _, _, use in rows] for phase, rows in present.items()}
+        require(role == "candidate" and all(len(generations) == int(phase != "steady")
+                                            for phase, generations in actual.items()),
+                "Persistent Modbus requires one initial, reconnect and reconfiguration build and no steady-state build"
+                f" (observed configuration/session generations: {actual})")
+    else:
+        require(all(present.values()), "Preparation run lacks one of the four actual workload phases")
     phase_ranges = []
     identity = {}
     for name, rows in present.items():
+        if not rows:
+            continue
         generations = {row[2][3][:2] for row in rows}
         require(len(generations) == 1, f"Mixed generations in preparation phase {name}")
         identity[name] = next(iter(generations))
         phase_ranges.append((min(row[0][4] for row in rows), max(row[2][5] for row in rows)))
     require(all(old[1] <= new[0] for old, new in zip(phase_ranges, phase_ranges[1:])),
             "Preparation phases overlap or are out of observation order")
-    initial, steady, reconnect, reconfigured = (identity[name] for name in PHASES)
-    require(initial == steady and reconnect[0] == steady[0] and reconnect[1] > steady[1]
+    initial, reconnect, reconfigured = (identity[name] for name in ("initial", "reconnect", "reconfigured"))
+    require((persistent or identity["steady"] == initial) and reconnect[0] == initial[0] and reconnect[1] > initial[1]
             and reconfigured[0] > reconnect[0],
             "Steady, reconnect and changed-config generation relations are not proven")
     counters_complete = all(host[7] is not None and
@@ -188,7 +200,8 @@ def parse_preparation(path, role, *, image_events=None, full=False):
     if full:
         require(not failures and counters_complete, "Full preparation proof requires actual allocation counters and zero failures")
     return {"role": role, "phases": {
-                name: {"config_epoch": identity[name][0], "session_epoch": identity[name][1],
+                name: {"config_epoch": identity[name][0] if rows else None,
+                       "session_epoch": identity[name][1] if rows else None,
                        "host_coverage": summarize([row[0] for row in rows]),
                        "native_prepare": (summarize([row[1] for row in rows]) if role == "candidate" else None)}
                 for name, rows in present.items()},
@@ -280,7 +293,9 @@ def read_round(row, role, manifest, recipe, used, *, full):
     checksum = row["events"]["sha256"]
     require(checksum not in used, "Repeated raw preparation trace")
     used.add(checksum)
-    result = parse_preparation(files["events"], trace_role, image_events=files.get("image_events"), full=full)
+    persistent = manifest["interface"] == "native_c_v3"
+    result = parse_preparation(files["events"], trace_role, image_events=files.get("image_events"), full=full,
+                               persistent=persistent)
     result["role"] = role
 
     output = files["events"].parent
@@ -301,7 +316,8 @@ def read_round(row, role, manifest, recipe, used, *, full):
         verified_reference(terminal[stream])
     report = read_receipt(files["gateway_report"])
     channels = planned["channels"]
-    observation = {**recipe["observation"], **({"image_allocations": True} if "image_events" in files else {})}
+    observation = {**recipe["observation"], **({"image_allocations": True} if "image_events" in files else {}),
+                   **({"persistent_plan": True} if persistent else {})}
     require(planned["role"] == role and planned["source_sha256"] == manifest["origin_source_sha256"]
             and selection_contract(planned) == contract
             and verified_reference(planned["host"]).samefile(host)
@@ -343,11 +359,13 @@ def read_round(row, role, manifest, recipe, used, *, full):
         ranges.append((start, end))
     require(revisions[0] == revisions[1] == revisions[2] and revisions[3] > revisions[2],
             "Reconnection or reconfiguration lacks its actual Gateway revision readback")
+    retired_peer_read = phases[2]["retired_peer_read"]
+    require(type(retired_peer_read) is int and ranges[1][1] <= retired_peer_read < ranges[2][0],
+            "The old physical connection has no read boundary between steady state and the reconnected session")
 
     require(files["peer"].stat().st_size <= MAXIMUM_LOG_BYTES, "Preparation peer trace exceeds its size limit")
     read_count = 0
-    drained = None
-    resumed = False
+    reconnect_events = []
     with files["peer"].open("rb") as stream:
         first = read_line(stream.readline())
         last = None
@@ -357,11 +375,12 @@ def read_round(row, role, manifest, recipe, used, *, full):
                 require(last["function"] == 3 and type(last["reads"]) is int and last["reads"] == read_count + 1,
                         "Independent Modbus read sequence was incomplete or changed")
                 read_count = last["reads"]
-            elif last.get("active") == 0 and ranges[1][1] <= read_count < ranges[2][0]:
-                drained = read_count
-            elif last.get("active") == 1 and drained == read_count:
-                resumed = True
-    require(first.get("mode") == "tcp" and first.get("library") == "3.2.0" and resumed
+            elif persistent and last.get("active") == 0 and ranges[0][0] <= read_count < ranges[1][1]:
+                raise ValueError("The live steady interval lost its original Modbus session")
+            elif ranges[1][1] <= read_count < ranges[2][0]:
+                reconnect_events.append((read_count, last.get("active")))
+    require(first.get("mode") == "tcp" and first.get("library") == "3.2.0"
+            and reconnect_events == [(retired_peer_read, 0), (retired_peer_read, 1)]
             and last is not None and last["reads"] == read_count >= ranges[-1][1]
             and last["active"] == 0 and last["writes"] == 0,
             "Independent Modbus peer did not actually reconnect and retire after its reads")
@@ -406,7 +425,7 @@ def verify_preparation_pairs(index, registry, *, sources=None, candidate_sha=Non
     """Replay raw preparation evidence through the same verifier in the worker and final receipt."""
     doc = read_receipt(index)
     contract = registry["workloads"][SCOPE]
-    require(doc["schema_version"] == 3 and doc["scope"] == SCOPE and doc["profile"] == "release"
+    require(doc["schema_version"] == 4 and doc["scope"] == SCOPE and doc["profile"] == "release"
             and contract["raw"] == ["generation_and_preparation_ids", "plan_build_count", "plan_build_latency_ns", "allocated_bytes"],
             "Preparation input or approved workload definition differs")
     roles = doc["roles"]
@@ -414,7 +433,7 @@ def verify_preparation_pairs(index, registry, *, sources=None, candidate_sha=Non
     manifests = {role: read_receipt(verified_reference(roles[role])) for role in roles}
     baseline, candidate = manifests["baseline"], manifests["candidate"]
     require(baseline["origin_source_sha256"] != candidate["origin_source_sha256"]
-            and baseline["interface"] == "rust_dynamic" and candidate["interface"] == "native_c_v2",
+            and baseline["interface"] == "rust_dynamic" and candidate["interface"] == "native_c_v3",
             "Preparation pair does not distinguish the frozen P00 and candidate interfaces")
     if candidate_sha is not None:
         require(candidate["origin_source_sha256"] == candidate_sha, "Preparation run belongs to another candidate source")
@@ -425,6 +444,12 @@ def verify_preparation_pairs(index, registry, *, sources=None, candidate_sha=Non
         require(measured_sources == authored, "Preparation run did not build the current authored Rust, Cargo and ABI inputs")
 
     recipe = read_receipt(verified_reference(doc["recipe"]))
+    harness_modules = {path.name: path for path in BENCHMARK_INPUTS}
+    harness = {BENCHMARK.name: recipe["harness"], **recipe["harness_modules"]}
+    require(recipe["harness_modules"].keys() == harness_modules.keys() - {BENCHMARK.name}
+            and all(verified_reference(harness[name]) == path and (
+                sources is None or sources[path.relative_to(ROOT).as_posix()] == harness[name]["sha256"])
+                for name, path in harness_modules.items()), "Preparation fixture modules differ from their current source")
     comparison = registry["comparison"]
     observation = {key: registry["observation"][key] for key in ("warmup_seconds", "measurement_seconds")}
     require(recipe["profile"] == registry["host_profile"] and recipe["observation"] == observation

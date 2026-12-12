@@ -32,6 +32,15 @@ pub struct OpcUaNodeRef {
 }
 
 impl OpcUaNodeRef {
+    /// Variable backing cloned when the session resolves this identifier.
+    pub(crate) fn identifier_bytes(&self) -> usize {
+        match &self.identifier {
+            Identifier::Numeric(_) | Identifier::Guid(_) => 0,
+            Identifier::String(text) => text.as_ref().len(),
+            Identifier::ByteString(bytes) => bytes.value.as_ref().map_or(0, Vec::len),
+        }
+    }
+
     /// Resolve the configured URI using this association's validated namespace map.
     pub(crate) fn resolve(&self, namespaces: &NamespaceMap) -> DriverResult<NodeId> {
         let namespace = namespaces.get_index(&self.namespace_uri).ok_or_else(|| {

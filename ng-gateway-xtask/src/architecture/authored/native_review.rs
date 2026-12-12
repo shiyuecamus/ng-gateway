@@ -491,7 +491,9 @@ impl TestWitness {
                 "Witness allocator trace is outside its native Modbus execution"
             );
         }
-        let build: Build = checked_json(&self.build.verified_path(root)?)?;
+        let build_path = self.build.verified_path(root)?;
+        let native_release = build_path.with_file_name("artifacts").join("release");
+        let build: Build = checked_json(&build_path)?;
         ensure!(
             build.schema_version == 1
                 && build.phase == "P01"
@@ -516,7 +518,7 @@ impl TestWitness {
         for image in terminal.native_images {
             let path = image.verified_path(root)?;
             ensure!(
-                path.starts_with(build.target.join("release"))
+                path.parent() == Some(native_release.as_path())
                     && build.native_images_sha256.get(&path) == Some(&image.sha256)
                     && observed.insert(path),
                 "Witness native image differs from its build manifest"

@@ -2,7 +2,7 @@
 
 use crate::native_operation::ComponentBackend;
 use ng_gateway_domain::error::{NGError, NGResult};
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{key::SnapshotScope, value::data_type::DataType};
 use ng_gateway_native::{
     driver_properties::{DriverProperties, Properties},
     factory::{DriverConfiguration, FactoryError, NativeFactory},
@@ -233,6 +233,9 @@ impl RuntimePoint for NativePoint {
     }
     fn r#type(&self) -> DataPointType {
         self.model.fields.kind
+    }
+    fn snapshot_scope(&self) -> SnapshotScope {
+        self.model.fields.scope
     }
     fn data_type(&self) -> DataType {
         self.model.fields.data_type

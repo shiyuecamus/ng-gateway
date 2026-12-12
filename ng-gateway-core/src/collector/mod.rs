@@ -29,7 +29,7 @@ use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     collection::{CollectionOutcome, CollectionReceipt},
     error::DriverError,
-    ingress::SampleIngress,
+    ingress::{IngressGeneration, SampleIngress},
     retry::{RetryController, RetryDecision, RetryPolicy},
 };
 use preparation_observer::FirstUse;
@@ -46,7 +46,7 @@ use tokio::{
     time::{self, interval, sleep, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, instrument, Instrument};
+use tracing::{debug, error, info, instrument, warn, Instrument};
 
 /// Flush collection preparation and native ABI traces after the owning runtime has retired.
 pub fn write_observations() -> StdResult<()> {
@@ -75,6 +75,19 @@ struct GroupCollectContext {
     metrics_hub: Arc<NGMetricsHub>,
     prom: Option<Arc<SouthwardChannelMetricHandles>>,
     token: CancellationToken,
+}
+
+impl GroupCollectContext {
+    /// Retry only the same ingress incarnation and negotiated protocol plan.
+    fn permits_retry(
+        &self,
+        driver: &RuntimeDriver,
+        source: IngressGeneration,
+        key: CollectionPlanCacheKey,
+    ) -> bool {
+        self.ingress.generation().ok() == Some(source)
+            && driver.session_capabilities(source).ok().flatten() == Some(key.capabilities)
+    }
 }
 
 /// Collection engine with enhanced performance and reliability
@@ -300,8 +313,8 @@ impl NGCollector {
         let started = Instant::now();
         let group = &channel_plan.groups[group_idx];
         let expected = Arc::clone(&group.expected);
-        let mut first_use =
-            FirstUse::new(group.take_first_use_probe(), initial.context().identity());
+        let identity = initial.context().identity();
+        let mut first_use = FirstUse::new(group.take_first_use_probe(), identity);
         let mut attempt = Some(initial);
         let mut retry =
             RetryController::try_from(&ctx.retry_policy).map_err(|error| GroupCollectError {
@@ -309,13 +322,17 @@ impl NGCollector {
                 is_timeout: false,
             })?;
         let sem = Arc::clone(&ctx.semaphore);
-        let mut concurrency = None;
         loop {
             let owner = match attempt.take() {
                 Some(owner) => owner,
                 None => ctx
                     .ingress
-                    .begin_collection(Arc::clone(&expected), ctx.deadline, ctx.token.clone())
+                    .begin_collection(
+                        identity.generation,
+                        Arc::clone(&expected),
+                        ctx.deadline,
+                        ctx.token.clone(),
+                    )
                     .map_err(|error| GroupCollectError {
                         error: NGError::DriverError(error.to_string()),
                         is_timeout: Instant::now() >= ctx.deadline,
@@ -325,9 +342,7 @@ impl NGCollector {
             let mut retryable = true;
             let result = context
                 .run(async {
-                    if concurrency.is_none() {
-                        concurrency = Some(sem.acquire().await?);
-                    }
+                    let _permit = sem.acquire().await?;
                     match (&driver.backend(), &group.backend) {
                         (ComponentBackend::Native(native), CompiledGroupBackend::Native(plan)) => {
                             first_use.observe(context.identity());
@@ -412,7 +427,7 @@ impl NGCollector {
                 )),
                 Err(error) => error,
             };
-            let delay = if retryable && !ctx.token.is_cancelled() && !is_timeout {
+            let delay = if retryable && !ctx.token.is_cancelled() && Instant::now() < ctx.deadline {
                 match retry.on_failure() {
                     RetryDecision::RetryAfter(delay) => Some(delay),
                     RetryDecision::Exhausted => None,
@@ -421,15 +436,25 @@ impl NGCollector {
                 None
             };
             if let Some(delay) = delay {
-                if is_timeout {
-                    ctx.metrics_hub.inc_collector_retries_timeout();
-                } else {
-                    ctx.metrics_hub.inc_collector_retries_error();
-                }
-                tokio::select! {
-                    _ = ctx.token.cancelled() => {},
-                    _ = time::sleep_until(ctx.deadline.into()) => {},
-                    _ = sleep(delay) => continue,
+                let mut lifecycle = driver.subscribe_connection_state();
+                lifecycle.borrow_and_update();
+                if ctx.permits_retry(&driver, identity.generation, channel_plan.cache_key) {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.token.cancelled() => {}
+                        _ = lifecycle.changed() => {}
+                        _ = time::sleep_until(ctx.deadline.into()) => {}
+                        _ = sleep(delay) => {
+                            if ctx.permits_retry(&driver, identity.generation, channel_plan.cache_key) {
+                                if local_timeout {
+                                    ctx.metrics_hub.inc_collector_retries_timeout();
+                                } else {
+                                    ctx.metrics_hub.inc_collector_retries_error();
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
             Self::record_collector_cycle(
@@ -538,7 +563,7 @@ impl NGCollector {
             .checked_add(Duration::from_millis(config.collection_timeout_ms().max(1)))
             .ok_or_else(|| NGError::InvalidStateError("collection deadline overflow".into()))?;
 
-        let compiled = planner.get_or_compile(CollectionPlanRequest {
+        let compiled = match planner.get_or_compile(CollectionPlanRequest {
             channel_id,
             cache_key,
             max_in_flight: profile.get(),
@@ -546,7 +571,23 @@ impl NGCollector {
             driver: &driver,
             ingress: &ingress,
             southward_manager,
-        })?;
+        }) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                let elapsed = start_time.elapsed();
+                Self::record_collector_cycle(
+                    metrics_hub,
+                    false,
+                    Instant::now() >= deadline,
+                    elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
+                    elapsed.as_secs_f64(),
+                );
+                if let Err(disposition) = ingress.fail_collection_plan(generation, &state_version) {
+                    warn!(channel_id, %disposition, "Failed to publish collection compilation disposition");
+                }
+                return Err(error);
+            }
+        };
         if compiled.groups.is_empty() {
             debug!("📭 Channel [{channel_name}] no collectable points; skipping tick");
             return Ok(());
@@ -562,7 +603,7 @@ impl NGCollector {
             .map(|group_idx| {
                 let expected = Arc::clone(&compiled.groups[group_idx].expected);
                 let attempt = ingress
-                    .begin_collection(expected, deadline, cancellation_token.clone())
+                    .begin_collection(generation, expected, deadline, cancellation_token.clone())
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
                 Ok((group_idx, attempt))
             })

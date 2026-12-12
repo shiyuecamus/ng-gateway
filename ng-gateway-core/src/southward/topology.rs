@@ -1266,26 +1266,22 @@ impl NGSouthwardManager {
 
             self.runtime.slot_directory.activate_channels_atomic(
                 inputs,
-                |topologies| -> Result<Vec<Arc<ChannelStateStore>>, AtomicInstallError> {
-                    let mut stores = Vec::with_capacity(topologies.len());
-                    for (idx, topology) in topologies.iter().enumerate() {
-                        let empty_state = empty_states[idx].take().ok_or_else(|| {
-                            AtomicInstallError::Runtime(NGError::InvalidStateError(
-                                "prepared empty channel state missing during atomic install".into(),
-                            ))
-                        })?;
-                        let store = ChannelStateStore::from_prepared(
-                            empty_state,
-                            Arc::clone(topology),
-                            self.runtime.retained_memory.clone(),
-                            Arc::clone(&self.runtime.dirty_queue),
-                            Arc::clone(&self.runtime.ingress_bytes),
-                            Arc::clone(&retained_budgets[idx]),
-                        )
-                        .map_err(|error| AtomicInstallError::Runtime(NGError::from(error)))?;
-                        stores.push(Arc::new(store));
-                    }
-                    Ok(stores)
+                |idx, topology| -> Result<Arc<ChannelStateStore>, AtomicInstallError> {
+                    let empty_state = empty_states[idx].take().ok_or_else(|| {
+                        AtomicInstallError::Runtime(NGError::InvalidStateError(
+                            "prepared empty channel state missing during atomic install".into(),
+                        ))
+                    })?;
+                    let store = ChannelStateStore::from_prepared(
+                        empty_state,
+                        Arc::clone(topology),
+                        self.runtime.retained_memory.clone(),
+                        Arc::clone(&self.runtime.dirty_queue),
+                        Arc::clone(&self.runtime.ingress_bytes),
+                        Arc::clone(&retained_budgets[idx]),
+                    )
+                    .map_err(|error| AtomicInstallError::Runtime(NGError::from(error)))?;
+                    Ok(Arc::new(store))
                 },
             )
         };

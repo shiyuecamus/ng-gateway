@@ -23,6 +23,7 @@ from performance.delivery import METER, REGISTER, actor_attempts, delivery_rows,
 from performance.ingress import ingress_samples
 from performance.observe_mapped_json import compare, execution_order, recipe_for
 from performance.observe_zero_rules import (
+    BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile,
     selection_contract, verify_build, workbook,
 )
@@ -57,8 +58,8 @@ def identity(shape):
 def observer_inputs(registry):
     """Bind test admission, physical peer source, independent broker and original observer placement."""
     return input_paths() | {
-        Path(__file__).resolve(), RELAY, REGISTRY, BENCHMARK,
-        *(BENCHMARK.with_name(name) for name in ("fanout-actor.mjs", "delivery.py", "stage_observer.py",
+        Path(__file__).resolve(), RELAY, REGISTRY, *BENCHMARK_INPUTS,
+        *(BENCHMARK.with_name(name) for name in ("delivery.py", "stage_observer.py",
                                                 "observe_zero_rules.py", "observe_mapped_json.py", "ingress.py")),
         *(PROTOCOL_TESTS / name for name in ("native_protocol_fixtures.py", "mqtt_ack_relay.py",
                                              "fixtures/peers/modbus_tcp.c")),

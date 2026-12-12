@@ -11,7 +11,10 @@ use crate::{
     performance_observer::{self, IngressCounts, IngressStart},
     southward::{
         snapshot_observation,
-        state::{pages::SlotValue, slots::ChannelTopologySnapshot, ChannelStateStore},
+        state::{
+            pages::SlotValue, slots::ChannelTopologySnapshot, snapshot::DefaultStateVersion,
+            ChannelStateStore,
+        },
         SouthwardRuntime,
     },
 };
@@ -267,6 +270,7 @@ impl ChannelSampleIngress {
     /// Register coverage before waiting for global, FFI, or native admission.
     pub(crate) fn begin_collection(
         self: &Arc<Self>,
+        generation: IngressGeneration,
         expected: Arc<CollectionPlan>,
         deadline: Instant,
         cancel: CancellationToken,
@@ -274,16 +278,10 @@ impl ChannelSampleIngress {
         let runtime = self.runtime()?;
         let store = self.require_state_store()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
-        if !session.active || session.revoked {
-            return Err(IngressError::Inactive);
-        }
+        self.check_session_generation(&session, generation)?;
         if !expected.is_admitted_by(runtime.pending_ingress.sdk()) {
             return Err(IngressError::Unavailable);
         }
-        let generation = IngressGeneration {
-            config_epoch: self.config_epoch,
-            session_epoch: session.session_epoch,
-        };
         let attempt = session
             .next_collection
             .checked_add(1)
@@ -499,6 +497,55 @@ impl ChannelSampleIngress {
             accepted_samples: observations,
             failed_points,
         })
+    }
+
+    /// A compile refusal precedes attempt registration. Retire only readable points
+    /// which still belong to the captured incarnation and have not since been refreshed.
+    pub(crate) fn fail_collection_plan(
+        &self,
+        generation: IngressGeneration,
+        before: &DefaultStateVersion,
+    ) -> Result<(), IngressError> {
+        let runtime = self.runtime()?;
+        let store = self.require_state_store()?;
+        let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        self.check_session_generation(&session, generation)?;
+        let current = store.load_full();
+        if current.activation_generation != before.activation_generation {
+            return Err(IngressError::ObsoleteGeneration);
+        }
+        let mut slots = Vec::new();
+        for device in &current.topology.devices {
+            if !runtime
+                .index
+                .devices
+                .get(&device.device_id)
+                .is_some_and(|dev| dev.status == Status::Enabled)
+            {
+                continue;
+            }
+            for point in runtime
+                .index
+                .readable_device_points(device.device_id)
+                .iter()
+            {
+                if let Some(view) = current.slot_by_point_id(point.id()) {
+                    if view.slot.last_channel_version <= before.version
+                        && view.slot.flags.freshness() != Freshness::Stale
+                    {
+                        slots.push(view.meta.local_slot);
+                        session.collections.invalidate(point.id());
+                    }
+                }
+            }
+        }
+        if store.mark_slots_stale(&slots, Utc::now(), |view| {
+            view.slot.last_channel_version <= before.version
+        })? != 0
+        {
+            self.bus.notify();
+        }
+        Ok(())
     }
 
     fn fail_collection(&self, context: &CollectionContext) -> Result<(), IngressError> {

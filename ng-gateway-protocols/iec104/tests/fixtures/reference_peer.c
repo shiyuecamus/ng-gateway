@@ -3,6 +3,7 @@
 #include "hal_thread.h"
 #include <errno.h>
 #include <signal.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,23 @@ static bool confirmation_mode;
 static bool late_mode;
 static bool extension_mode;
 static bool resolved_time_mode;
+static bool delta_mode;
+
+static void publish_bits(CS104_Slave server, int first, int count, bool value)
+{
+    CS101_ASDU data = CS101_ASDU_create(CS104_Slave_getAppLayerParameters(server),
+        false, CS101_COT_SPONTANEOUS, 0, 1, false, false);
+    if (data == NULL) { atomic_store(&failed, 1); return; }
+    for (int i = 0; i < count; ++i) {
+        InformationObject point = (InformationObject)SinglePointInformation_create(
+            NULL, point_address + first + i, value, IEC60870_QUALITY_GOOD);
+        if (point == NULL || !CS101_ASDU_addInformationObject(data, point)) atomic_store(&failed, 1);
+        if (point != NULL) InformationObject_destroy(point);
+    }
+    if (!atomic_load(&failed)) CS104_Slave_enqueueASDU(server, data);
+    CS101_ASDU_destroy(data);
+}
+
 
 /* Process/system vectors come from public independent constructors in a separate test process. */
 static void enqueue_commands(CS104_Slave server, const CP56Time2a time)
@@ -273,6 +291,7 @@ static void connection_event(void* parameter, IMasterConnection connection,
     if (event != CS104_CON_EVENT_ACTIVATED)
         return;
     CS104_Slave server = parameter;
+    if (delta_mode) { publish_bits(server, 0, 8, false); return; }
     CS101_ASDU asdu = CS101_ASDU_create(CS104_Slave_getAppLayerParameters(server),
                                       false, CS101_COT_SPONTANEOUS, 0, 1, false, false);
     InformationObject point = (InformationObject)
@@ -368,6 +387,7 @@ int main(int argc, char** argv)
         else if (strcmp(argv[3], "confirmation") == 0) { operator_mode = true; confirmation_mode = true; }
         else if (strcmp(argv[3], "late") == 0) { operator_mode = true; late_mode = true; }
         else if (strcmp(argv[3], "extension") == 0) extension_mode = true;
+        else if (strcmp(argv[3], "delta") == 0) delta_mode = true;
         else if (strcmp(argv[3], "time") == 0) resolved_time_mode = true;
         else return 2;
     }
@@ -397,7 +417,20 @@ int main(int argc, char** argv)
     }
     puts("ready");
     fflush(stdout);
-    while (running && !atomic_load(&failed)) Thread_sleep(10);
+    if (delta_mode) setvbuf(stdin, NULL, _IONBF, 0);
+    while (running && !atomic_load(&failed)) {
+        if (!delta_mode) { Thread_sleep(10); continue; }
+        struct pollfd input = { .fd = 0, .events = POLLIN };
+        int ready = poll(&input, 1, 50);
+        if (ready < 0 && errno != EINTR) atomic_store(&failed, 1);
+        if (ready <= 0) continue;
+        int key = getchar();
+        if (key == EOF) break;
+        if (key < 'A' || key > 'H') { atomic_store(&failed, 1); break; }
+        publish_bits(server, key - 'A', 1, true);
+        printf("published %c\n", key);
+        fflush(stdout);
+    }
     CS104_Slave_stop(server);
     CS104_Slave_destroy(server);
     return atomic_load(&failed) ? 5 : 0;

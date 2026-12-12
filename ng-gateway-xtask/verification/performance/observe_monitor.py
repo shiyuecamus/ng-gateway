@@ -19,6 +19,7 @@ from performance.ingress import ingress_samples
 from performance.monitor import monitor_window
 from performance.observe_mapped_json import compare, execution_order, recipe_for
 from performance.observe_zero_rules import (
+    BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, check_profiles, installed_role, release_profile,
     selection_contract, verify_build, workbook,
 )
@@ -35,8 +36,8 @@ TRANSPORT_OBSERVER = "ng-gateway-web/src/observation.rs"
 def observer_inputs(registry):
     """Bind the normal HTTP/WS actor, its original peer and the approved source placement."""
     return input_paths() | {
-        REGISTRY, Path(__file__).resolve(), BENCHMARK,
-        *(BENCHMARK.with_name(name) for name in ("monitor-actor.mjs", "monitor.py", "delivery.py",
+        REGISTRY, Path(__file__).resolve(), *BENCHMARK_INPUTS,
+        *(BENCHMARK.with_name(name) for name in ("monitor.py", "delivery.py",
                                                 "stage_observer.py", "observe_zero_rules.py",
                                                 "observe_mapped_json.py", "ingress.py")),
         PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",

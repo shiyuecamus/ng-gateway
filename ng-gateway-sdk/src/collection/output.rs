@@ -43,7 +43,7 @@ struct Group {
     /// Exact owned envelope name.
     name: String,
     /// Capacity admitted for every expected point in this envelope.
-    samples: Vec<PointSample>,
+    samples: [Vec<PointSample>; 3],
 }
 
 /// Every temporary and final collection allocation precedes its byte lease.
@@ -297,8 +297,14 @@ impl CollectionOutput {
             let name = names
                 .binary_search_by_key(&point.device_id, |(id, _)| *id)
                 .map_err(|_| invalid("collection device name disappeared"))?;
-            let mut samples = Vec::new();
-            reserve_exact(&mut samples, end - start)?;
+            let mut counts = [0; 3];
+            for route in &routes[start..end] {
+                counts[context.plan.points[route.expected].scope.envelope_group()] += 1;
+            }
+            let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+            for (group, count) in samples.iter_mut().zip(counts) {
+                reserve_exact(group, count)?;
+            }
             let group = groups.len();
             groups.push(Group {
                 device_id: point.device_id,
@@ -431,7 +437,7 @@ impl CollectionOutput {
             SampleUpdateKind::Observation => PointCollectionStatus::Observed,
             SampleUpdateKind::Freshness => PointCollectionStatus::Unavailable,
         };
-        self.storage.groups[group].samples.push(sample);
+        self.storage.groups[group].samples[expected.scope.envelope_group()].push(sample);
         self.storage.routes[index].stored = true;
         if shared_value {
             if let ProjectionPhase::Sharing { uses, .. } = &mut self.storage.phase {
@@ -584,24 +590,25 @@ impl CollectionOutput {
         }
         self.storage.context.remaining()?;
         for group in self.storage.groups.drain(..) {
-            if group.samples.is_empty() {
+            if group.samples.iter().all(Vec::is_empty) {
                 continue;
             }
+            let [first, shared, server] = group.samples;
             self.storage.data.push(match group.kind {
                 DataPointType::Telemetry => NorthwardData::Telemetry(TelemetryData {
                     device_id: group.device_id,
                     device_name: group.name,
                     timestamp,
-                    values: group.samples,
+                    values: first,
                     metadata: HashMap::new(),
                 }),
                 DataPointType::Attribute => NorthwardData::Attributes(AttributeData {
                     device_id: group.device_id,
                     device_name: group.name,
                     timestamp,
-                    client_attributes: group.samples,
-                    shared_attributes: Vec::new(),
-                    server_attributes: Vec::new(),
+                    client_attributes: first,
+                    shared_attributes: shared,
+                    server_attributes: server,
                 }),
             });
         }
@@ -621,17 +628,28 @@ impl CollectionOutput {
             })
             .ok_or_else(DriverError::collection_output_capacity_exhausted)?;
         for envelope in &self.storage.data {
-            let (name, values) = match envelope {
-                NorthwardData::Telemetry(value) => (&value.device_name, &value.values),
-                NorthwardData::Attributes(value) => (&value.device_name, &value.client_attributes),
+            let (name, capacities) = match envelope {
+                NorthwardData::Telemetry(value) => {
+                    (&value.device_name, [value.values.capacity(), 0, 0])
+                }
+                NorthwardData::Attributes(value) => (
+                    &value.device_name,
+                    [
+                        value.client_attributes.capacity(),
+                        value.shared_attributes.capacity(),
+                        value.server_attributes.capacity(),
+                    ],
+                ),
                 _ => return Err(invalid("collection output has a non-sample envelope")),
             };
             retained = retained
                 .checked_add(name.capacity())
-                .and_then(|bytes| {
-                    bytes.checked_add(array_bytes::<PointSample>(values.capacity()).ok()?)
-                })
                 .ok_or_else(DriverError::collection_output_capacity_exhausted)?;
+            for capacity in capacities {
+                retained = retained
+                    .checked_add(array_bytes::<PointSample>(capacity)?)
+                    .ok_or_else(DriverError::collection_output_capacity_exhausted)?;
+            }
         }
         drop(mem::take(&mut self.storage.groups));
         drop(mem::take(&mut self.storage.routes));

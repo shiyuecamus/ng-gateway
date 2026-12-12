@@ -9,7 +9,7 @@ use super::RoutingError;
 use crate::payload::{RenderContext, UplinkEventKind};
 use std::{
     borrow::Cow,
-    fmt::{self, Write as FmtWrite},
+    fmt::{self, Result as FmtResult, Write as FmtWrite},
 };
 
 /// Stable identity variables permitted by the stream routing grammar.
@@ -263,7 +263,7 @@ struct ExactString {
 }
 
 impl FmtWrite for ExactString {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
+    fn write_str(&mut self, value: &str) -> FmtResult {
         if self
             .value
             .len()

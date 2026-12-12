@@ -284,7 +284,7 @@ fn emit_record(record: JsonValue) {
 
 fn run_fixed_dirty_scale_devices(run_idx: usize) -> Result<(), Box<dyn Error>> {
     let iterations = 64u64;
-    for device_count in [100usize, 1_000, 10_000, 50_000] {
+    for device_count in [100usize, 1_000, 10_000, 50_000, 100_000] {
         let memory = new_profile_budget(256 * 1024 * 1024)?;
         let baseline = memory.used_bytes();
         let dir = SlotDirectory::new();
@@ -300,7 +300,7 @@ fn run_fixed_dirty_scale_devices(run_idx: usize) -> Result<(), Box<dyn Error>> {
         let _ = queue.dequeue_batch(256);
 
         let mut latencies = Vec::with_capacity(iterations as usize);
-        let mut words_total = 0u64;
+        let mut words_max = 0u64;
         let mut cow_delta_max = 0usize;
         let mut peak_retained = memory.used_bytes();
         let started = Instant::now();
@@ -319,7 +319,7 @@ fn run_fixed_dirty_scale_devices(run_idx: usize) -> Result<(), Box<dyn Error>> {
             if drained.len() != 1 || drained[0].dirty_offsets != vec![31] {
                 return Err("fixed-dirty scale-devices lost exact dirty offset".into());
             }
-            words_total += words;
+            words_max = words_max.max(words);
             let delta = after_bytes.saturating_sub(before_bytes);
             cow_delta_max = cow_delta_max.max(delta);
             peak_retained = peak_retained.max(after_bytes);
@@ -339,7 +339,7 @@ fn run_fixed_dirty_scale_devices(run_idx: usize) -> Result<(), Box<dyn Error>> {
             "points_per_device": 64,
             "dirty_points": 1,
             "iterations": iterations,
-            "words_scanned_per_drain": words_total / iterations,
+            "words_scanned_per_drain": words_max,
             "cow_copied_bytes_max": cow_delta_max,
             "retained_bytes_peak": peak_retained.saturating_sub(baseline),
             "retained_bytes_steady": retained_before_drop.saturating_sub(baseline),
@@ -378,7 +378,7 @@ fn run_fixed_dirty_scale_points(run_idx: usize) -> Result<(), Box<dyn Error>> {
         let _ = queue.dequeue_batch(64);
 
         let mut latencies = Vec::with_capacity(iterations as usize);
-        let mut words_total = 0u64;
+        let mut words_max = 0u64;
         let mut cow_delta_max = 0usize;
         let mut peak_retained = memory.used_bytes();
         let started = Instant::now();
@@ -397,7 +397,7 @@ fn run_fixed_dirty_scale_points(run_idx: usize) -> Result<(), Box<dyn Error>> {
             if drained.len() != 1 || drained[0].dirty_offsets != vec![target_slot] {
                 return Err("fixed-dirty scale-points lost exact dirty offset".into());
             }
-            words_total += words;
+            words_max = words_max.max(words);
             cow_delta_max = cow_delta_max.max(after_bytes.saturating_sub(before_bytes));
             peak_retained = peak_retained.max(after_bytes);
             latencies.push(elapsed);
@@ -416,7 +416,7 @@ fn run_fixed_dirty_scale_points(run_idx: usize) -> Result<(), Box<dyn Error>> {
             "points_per_device": points_per_device,
             "dirty_points": 1,
             "iterations": iterations,
-            "words_scanned_per_drain": words_total / iterations,
+            "words_scanned_per_drain": words_max,
             "cow_copied_bytes_max": cow_delta_max,
             "retained_bytes_peak": peak_retained.saturating_sub(baseline),
             "retained_bytes_steady": retained_steady.saturating_sub(baseline),
@@ -451,7 +451,7 @@ fn run_batch_shapes(run_idx: usize) -> Result<(), Box<dyn Error>> {
 
         let mut latencies = Vec::with_capacity(iterations as usize);
         let mut cow_delta_max = 0usize;
-        let mut words_total = 0u64;
+        let mut words_max = 0u64;
         let mut peak_retained = memory.used_bytes();
         let started = Instant::now();
         for tick in 2..(2 + iterations) {
@@ -468,7 +468,7 @@ fn run_batch_shapes(run_idx: usize) -> Result<(), Box<dyn Error>> {
             if drained.len() != 1 || drained[0].dirty_offsets.len() != count as usize {
                 return Err(format!("{name}: unexpected drained offset count").into());
             }
-            words_total += queue.bitmap_words_scanned().saturating_sub(before_words);
+            words_max = words_max.max(queue.bitmap_words_scanned().saturating_sub(before_words));
             cow_delta_max = cow_delta_max.max(after_bytes.saturating_sub(before_bytes));
             peak_retained = peak_retained.max(after_bytes);
             latencies.push(elapsed);
@@ -486,7 +486,7 @@ fn run_batch_shapes(run_idx: usize) -> Result<(), Box<dyn Error>> {
             "points_per_device": 1000,
             "dirty_points": count,
             "iterations": iterations,
-            "words_scanned_per_drain": words_total / iterations,
+            "words_scanned_per_drain": words_max,
             "cow_copied_bytes_max": cow_delta_max,
             "retained_bytes_peak": peak_retained.saturating_sub(baseline),
             "post_drop_leak_bytes": post_drop_bytes.saturating_sub(baseline),

@@ -19,8 +19,10 @@ from build_receipt import input_paths, source_identity, toolchain, workspace_inp
 from check import ROOT, SHA256, digest, require
 from execution import execute, ordered_measurement_end, save
 from performance.kafka_peer import IMAGE, kafka_peer, read_topic, topics
+from performance.mapped_delivery import MappedDelivery
 from performance.mapped_json import ROUTES, mapped_round
 from performance.observe_zero_rules import (
+    BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile,
     selection_contract, verify_build, workbook,
 )
@@ -34,7 +36,7 @@ IMAGE_SPEC = ("ng-plugin-kafka", "ng-gateway-northward/kafka", "ng_plugin_kafka"
 ROUND_TIMEOUT_SECONDS = 220
 FILES = (
     "mapping-codec.tsv", "mapping-allocations.tsv", "mapping-revisions.json",
-    "mapping-drain.json",
+    "mapping-drain.json", "mapping-fences.json",
     "process-resources.json", "resident-owners.json", "report.json", "process-retirement.json",
     "sqlite-readback.json", "gateway.toml", "channel-1-peer.jsonl",
 )
@@ -111,6 +113,42 @@ def physical_coverage(path, points, publications):
     return {"reads": peer_reads, "complete_scans": scans, "physical_observations": publications}
 
 
+def verify_last_scans(path, cuts, points, readings, samples):
+    """Verify both live route cutoffs against the independent physical peer and Kafka bytes."""
+    require(isinstance(cuts, dict) and cuts.keys() == set(ROUTES), "Missing one of the two physical input cutoffs")
+    last_read = 0
+    for route in ROUTES:
+        cut = cuts[route]
+        require(cut.keys() == {"first_read", "last_read", "first_request_ms", "next_scan_ms",
+                               "confirmed_timestamp_ms", "acknowledged_operations"}
+                and all(type(cut[field]) is int and cut[field] > 0 for field in
+                        ("first_read", "last_read", "first_request_ms", "next_scan_ms", "confirmed_timestamp_ms"))
+                and last_read < cut["first_read"] <= cut["last_read"]
+                and cut["first_request_ms"] <= cut["confirmed_timestamp_ms"] <= cut["next_scan_ms"]
+                and isinstance(cut["acknowledged_operations"], str) and cut["acknowledged_operations"].isdigit()
+                and int(cut["acknowledged_operations"]) > 0, f"Invalid physical cutoff on Kafka route {route}")
+        last_read = cut["last_read"]
+        confirmed = [r for r in samples["observed_revisions"][route]
+                     if r["physical_observation"] and r["timestamp_ms"] == cut["confirmed_timestamp_ms"]]
+        require(sum(r["points"] for r in confirmed) == points, f"Kafka route {route} lacks its complete terminal input")
+        if coverage := samples.get("delivery_coverage"):
+            require(coverage["routes"][route]["final_source_timestamp_ms"] == cut["confirmed_timestamp_ms"],
+                    f"Kafka route {route} acknowledged an earlier publication before retiring its source")
+    require(last_read == readings, "The peer served another physical read after the final input fence")
+    next_register = dict.fromkeys(ROUTES, 0)
+    with path.open("rb") as peer:
+        for line in peer:
+            row = json.loads(line)
+            if row.get("function") != 3:
+                continue
+            for route, cut in cuts.items():
+                if cut["first_read"] <= row["reads"] <= cut["last_read"]:
+                    require(row["address"] == next_register[route], f"Independent route {route} final scan has a hole")
+                    next_register[route] += row["quantityOrValue"]
+    require(all(count == points for count in next_register.values()), "Final physical scan is missing registers")
+    return cuts
+
+
 def read_round(directory, role, products, inputs, mapping, broker):
     """Recompute one real round from its terminal, source plan and original output."""
     output = directory / "output"
@@ -157,8 +195,16 @@ def read_round(directory, role, products, inputs, mapping, broker):
             "Mapped JSON raw observations changed after the actor ran")
     peer_trace = output / "channel-1-peer.jsonl"
     physical = physical_coverage(peer_trace, mapping["points"], 0)
+    lineage = None
+    if role == "candidate":
+        path = output / "mapping-delivery.tsv"
+        require(digest(path) == report["delivery_sha256"], "Mapped source or destination witness changed")
+        lineage = MappedDelivery(path, mapping["points"])
     samples = mapped_round(timing, allocation, observed, mapping["points"], revision["pid"], revision["app"],
-                           complete_peer_scans=physical["complete_scans"])
+                           complete_peer_scans=physical["complete_scans"], lineage=lineage)
+    fences = output / "mapping-fences.json"
+    require(digest(fences) == report["field_fences_sha256"], "The original mapped field cutoffs changed")
+    cuts = verify_last_scans(peer_trace, read_receipt(fences), mapping["points"], physical["reads"], samples)
     actual_counts = {route: len(rows) for route, rows in samples["observed_revisions"].items()}
     require(read_receipt(output / "mapping-drain.json") == {"beforeSwitch": actual_counts["a"], "final": actual_counts},
             "Independent Kafka offsets and the final mapped trace disagree after the input drained")
@@ -173,15 +219,18 @@ def read_round(directory, role, products, inputs, mapping, broker):
     require(all(int(row["native"]["images"]["used"]) >= 2 and int(row["native"]["bytes"]["used"]) > 0
                 and int(row["retained"]["retained"]["used"]) >= 0 for row in resident.values()),
             "The measured workload lost a native image owner or retained budget")
-    accepted_physical = sum(samples["physical_records"].values()) + samples["newer_retained_observations"]
+    accepted_physical = (sum(row["physical_publications"] for row in samples["delivery_coverage"]["routes"].values())
+                         if lineage is not None else sum(samples["physical_records"].values()) + samples["newer_retained_observations"])
     require(physical["complete_scans"] >= accepted_physical,
             "Independent Modbus coverage is short of the actual physical and retained observations")
     physical["physical_observations"] = accepted_physical
     observers = {name: digest(output / name) for name in FILES}
     observers.update((path.name, digest(path)) for path in observed.values())
+    if lineage is not None:
+        observers["mapping-delivery.tsv"] = report["delivery_sha256"]
     return {"state": "PASSED", "exit_code": 0, "source_sha256": inputs["source_sha256"],
             "broker_image": image, "resources": resources, "revisions": revision["revisions"],
-            "observations_sha256": observers, "physical_coverage": physical, **samples}
+             "observations_sha256": observers, "physical_coverage": physical, "input_fences": cuts, **samples}
 
 
 def compare(pairs, comparison):
@@ -210,8 +259,8 @@ def compare(pairs, comparison):
 def observer_inputs(registry):
     """Bind the workload scripts and the original observer patch."""
     return input_paths() | {
-        REGISTRY, Path(__file__).resolve(), BENCHMARK,
-        *(BENCHMARK.with_name(name) for name in ("mapping-actor.mjs", "mapped_json.py", "kafka_peer.py",
+        REGISTRY, Path(__file__).resolve(), *BENCHMARK_INPUTS,
+        *(BENCHMARK.with_name(name) for name in ("mapped_json.py", "mapped_delivery.py", "kafka_peer.py",
                                                 "stage_observer.py", "observe_zero_rules.py", "ingress.py")),
         ROOT / registry["baseline_reference"]["observer_sources"][SCOPE],
     }

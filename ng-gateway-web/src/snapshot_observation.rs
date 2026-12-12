@@ -2,13 +2,15 @@
 
 use ng_gateway_domain::ports::observation::ObservedDeviceState;
 use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
+use ng_gateway_sdk::ffi::allocation_observation::{AllocationCounts, HostAllocationScope};
 use std::{
+    alloc::Layout,
     env,
     fs::OpenOptions,
     io::{BufWriter, Error as IoError, Result as StdResult, Write},
     ops::ControlFlow,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -42,66 +44,86 @@ fn capture() -> Option<&'static Capture> {
         .as_ref()
 }
 
-/// Observe a reader only while this image's snapshot sink is enabled.
-pub(crate) fn observe<T>(
-    retained: &mut Option<(i32, T)>,
+/// Hold exactly the observation acquired for this reader and its original acquisition cost.
+pub(crate) struct RetainedReader {
+    device: i32,
+    state: Arc<dyn ObservedDeviceState>,
+    cost: AllocationCounts,
+}
+
+/// Bound allocator measurement to the synchronous acquisition, excluding encoding and the recorder.
+pub(crate) fn measure<T>(acquire: impl FnOnce() -> T) -> (T, Option<AllocationCounts>) {
+    let probe = capture().map(|_| HostAllocationScope::begin());
+    let state = acquire();
+    (state, probe.map(|probe| probe.finish().counts))
+}
+
+pub(crate) fn observe(
+    retained: &mut Option<RetainedReader>,
     label: &str,
     device: i32,
-    snapshot: T,
-    read: impl Fn(i32, &T) -> Option<Reading>,
+    state: Arc<dyn ObservedDeviceState>,
+    cost: Option<AllocationCounts>,
 ) {
-    if capture().is_none() {
-        return;
-    }
-    let Some(current) = read(device, &snapshot) else {
+    let Some(cost) = cost else { return };
+    let reader = RetainedReader {
+        device,
+        state,
+        cost,
+    };
+    let Some(current) = reader.sample() else {
         return;
     };
     current.record(label, "read");
     if label == "phase01-0" {
-        if let Some((held_device, held)) = retained.as_ref() {
-            if let Some(original) = read(*held_device, held) {
+        if let Some(held) = retained.as_ref() {
+            if let Some(original) = held.sample() {
                 original.record(label, "held");
             }
         } else {
             current.record(label, "hold");
-            *retained = Some((device, snapshot));
+            *retained = Some(reader);
         }
     }
 }
 
-/// Record release after the retained alias has actually dropped.
-pub(crate) fn release<T>(
-    retained: &mut Option<(i32, T)>,
-    label: &str,
-    read: impl FnOnce(i32, &T) -> Option<Reading>,
-) {
-    if let Some((device, snapshot)) = retained.take() {
-        let original = read(device, &snapshot);
-        drop(snapshot);
+pub(crate) fn release(retained: &mut Option<RetainedReader>, label: &str) {
+    if let Some(reader) = retained.take() {
+        let original = reader.sample();
+        let witness = Arc::downgrade(&reader.state);
+        drop(reader);
         if let Some(original) = original {
-            original.record(label, "release");
+            original.record(
+                label,
+                if witness.strong_count() == 0 {
+                    "release"
+                } else {
+                    "still_held"
+                },
+            );
         }
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Reading {
+struct Reading {
     device: i32,
     point: i32,
     value: u16,
-    revision_ms: i64,
-    clones: usize,
-    cloned_bytes: usize,
-    retained_bytes: usize,
+    version: u64,
+    cost: AllocationCounts,
+    view_bytes: usize,
+    version_header_bytes: usize,
+    inspected: usize,
 }
 
-impl Reading {
-    /// Project zero-clone residency facts directly from a detached immutable [`ObservedDeviceState`].
-    pub(crate) fn from_observation(device: i32, state: &dyn ObservedDeviceState) -> Option<Self> {
-        let mut found: Option<(i32, u16)> = None;
-        state.visit_scope(
-            SnapshotScope::Telemetry,
-            &mut |key, sample: &PointSample| {
+impl RetainedReader {
+    fn sample(&self) -> Option<Reading> {
+        let mut found = None;
+        let mut inspected = 0;
+        self.state
+            .visit_scope(SnapshotScope::Telemetry, &mut |key, sample| {
+                inspected += 1;
                 if key.as_ref() == "slow-sink-register" {
                     if let Some(NGValue::UInt16(value)) = sample.value.as_ref() {
                         found = Some((sample.point_id, *value));
@@ -109,21 +131,27 @@ impl Reading {
                     }
                 }
                 ControlFlow::Continue(())
-            },
-        );
+            });
         let (point, value) = found?;
-        Some(Self {
-            device,
+        let view = Layout::new::<[usize; 2]>()
+            .extend(Layout::for_value(self.state.as_ref()))
+            .ok()?
+            .0;
+        Some(Reading {
+            device: self.device,
             point,
             value,
-            revision_ms: state.last_update()?.timestamp_millis(),
-            clones: 0,
-            cloned_bytes: 0,
-            retained_bytes: 0,
+            version: self.state.version(),
+            cost: self.cost,
+            view_bytes: view.pad_to_align().size(),
+            version_header_bytes: self.state.version_header_bytes()?,
+            inspected,
         })
     }
+}
 
-    pub(crate) fn record(self, label: &str, stage: &'static str) {
+impl Reading {
+    fn record(self, label: &str, stage: &'static str) {
         let Some(owner) = capture() else { return };
         let Some(reader) = label
             .strip_prefix("phase01-")
@@ -166,17 +194,21 @@ pub fn write() -> StdResult<()> {
         .create_new(true)
         .open(&owner.path)?;
     let mut output = BufWriter::new(file);
+    writeln!(output, "ng-gateway.snapshot-reader.v3")?;
     for (at, reader, stage, row) in &entries.rows {
         writeln!(
             output,
-            "{stage}\t{at}\t{reader}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{stage}\t{at}\t{reader}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             row.device,
             row.point,
             row.value,
-            row.revision_ms,
-            row.clones,
-            row.cloned_bytes,
-            row.retained_bytes
+            row.version,
+            row.cost.requests,
+            row.cost.bytes,
+            row.view_bytes,
+            row.version_header_bytes,
+            size_of::<PointSample>(),
+            row.inspected,
         )?;
     }
     output.flush()

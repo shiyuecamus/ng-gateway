@@ -12,7 +12,7 @@ use super::{
     alarm_monitor::QuotaAlarmMonitor,
     canonical_batch::CanonicalSampleBatch,
     extension::HostExtensionStoreHub,
-    latest_delivery::SnapshotRoster,
+    latest_delivery::LatestDelivery,
     native::{configuration_outcome, configuration_start_error},
     router::{SubscriptionInfo, SubscriptionRouter},
     subscription_sync::{compute_sync_plan, DeviceSyncStatus, SubscriptionSyncTracker, SyncPlan},
@@ -27,7 +27,7 @@ use serde_json::Value;
 use tokio::{runtime::Handle, sync::Mutex as SyncMutex, time::Instant as TimeInstant};
 use uuid::Uuid;
 
-use dashmap::DashMap;
+use dashmap::{try_result::TryResult, DashMap};
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
     core::metrics::{AppActorState, NorthwardAppStatsSnapshot, NorthwardManagerMetricsSnapshot},
@@ -44,7 +44,7 @@ use ng_gateway_domain::{
     settings::ExtensionStoreSettings,
     NorthwardManager,
 };
-use ng_gateway_models::lifecycle::DeliveryDrain;
+use ng_gateway_models::{generation::RouteGeneration, lifecycle::DeliveryDrain};
 use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_repository::app_ext::AppExtensionStore;
 use ng_gateway_runtime::{
@@ -62,16 +62,26 @@ use ng_gateway_sdk::{
     supervision::state::ConnectionState,
 };
 use std::{
-    io::Result as StdResult,
-    sync::{Arc, OnceLock},
+    iter,
+    num::NonZeroU64,
+    sync::{Arc, OnceLock, Weak},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapshotAdmission {
+    Admitted,
+    Deferred,
+    Obsolete,
+    AwaitingAnnouncement,
+}
+
 /// Northward manager for all apps and plugins
 #[derive(Clone)]
 pub struct NGNorthwardManager {
+    pub(super) owner: Weak<Self>,
     /// The same process original already retained by the actual southward manager.
     pub(super) allocation_budget: ByteBudget,
     /// Plugin data and replies retain this account on the same host aggregate.
@@ -198,9 +208,13 @@ impl NGNorthwardManager {
             Arc::clone(&quota_management),
             Arc::clone(&app_actors),
         ));
-        Ok(Arc::new(Self {
+        let plugin_budget = HostBudgetProvider::retained_sdk(&southward_manager.allocation_budget)?;
+        let extension_store_hub =
+            HostExtensionStoreHub::new(store, host_runtime.clone(), extension_store)?;
+        Ok(Arc::new_cyclic(|owner| Self {
+            owner: owner.clone(),
             allocation_budget: southward_manager.allocation_budget.clone(),
-            plugin_budget: HostBudgetProvider::retained_sdk(&southward_manager.allocation_budget)?,
+            plugin_budget,
             host_runtime: host_runtime.clone(),
             plugin_registry,
             app_actors,
@@ -213,7 +227,7 @@ impl NGNorthwardManager {
             subscription_tracker: Arc::new(SubscriptionSyncTracker::default()),
             subscription_sync_locks: Arc::new(DashMap::new()),
             app_lifecycle_locks: Arc::new(DashMap::new()),
-            extension_store_hub: HostExtensionStoreHub::new(store, host_runtime, extension_store)?,
+            extension_store_hub,
             quota_management,
             quota_alarms,
         }))
@@ -228,217 +242,186 @@ impl NGNorthwardManager {
     /// leaving healthy sinks completely isolated from backpressure or network stalls (P06.1–P06.3).
     pub(crate) fn route_canonical_batch(&self, batch: &Arc<CanonicalSampleBatch>) -> bool {
         let device_id = batch.device_id;
-        let ready_generation = self
-            .southward_manager
-            .get_device_channel_id(device_id)
-            .and_then(|channel_id| {
-                self.southward_manager
-                    .get_channel(channel_id)
-                    .filter(|channel| channel.state.phase.is_connected())
-                    .map(|channel| Arc::clone(&channel.ingress))
-            })
-            .and_then(|ingress| ingress.generation().ok());
-        if batch.has_current && ready_generation.is_none() {
-            return false;
-        }
         let table = self.router.load_table();
         let mut all_admitted = true;
         for target in table.targets_for_device(device_id) {
-            let app_id = target.app_id;
-            let announced = self
-                .subscription_tracker
-                .get_state(app_id, device_id)
-                .is_some_and(|state| match ready_generation {
-                    Some(generation) => {
-                        state.status == DeviceSyncStatus::Connected
-                            && state.generation == generation
-                    }
-                    None => state.status == DeviceSyncStatus::Disconnected,
-                });
-            let Some(actor) = self.get_app(app_id) else {
-                all_admitted = false;
-                continue;
-            };
-            if !announced {
-                let _ = actor.mark_repair_device(device_id);
-                all_admitted = false;
-                continue;
-            }
-            match actor.send_snapshot(batch) {
-                Ok(true) => {}
-                Ok(false) => {
-                    let _ = actor.mark_repair_device(device_id);
-                    all_admitted = false;
-                }
-                Err(error) => {
-                    let _ = actor.mark_repair_device(device_id);
-                    all_admitted = false;
-                    warn!(app_id, %error, "Latest-state admission deferred to local sink repair");
-                }
-            }
+            let admitted = self
+                .get_app(target.app_id)
+                .is_some_and(|actor| actor.offer_snapshot(self, target.route_generation, batch));
+            all_admitted &= admitted;
         }
         all_admitted
     }
 
-    /// Derive lifecycle changes from authoritative topology on every wake and
-    /// retry tick. A quick disconnect/reconnect is detected by its generation,
-    /// even when multiple notifications coalesce into a single permit.
-    pub(crate) async fn reconcile_device_lifecycle(&self) {
-        let Ok(mut apps) =
-            Buffer::try_with_capacity(&self.allocation_budget, self.app_actors.len())
-        else {
-            debug!("Lifecycle application roster admission will be retried");
-            return;
-        };
-        for entry in self.app_actors.iter() {
-            if apps
-                .try_push_with(|| (*entry.key(), Arc::clone(entry.value())))
-                .is_err()
-            {
-                return;
-            }
-        }
-        for (app_id, actor) in apps {
-            let admissions = match actor.snapshot_admissions() {
-                Ok(admissions) => admissions,
-                Err(error) => {
-                    warn!(app_id, %error, "Unable to read latest delivery admission fence");
-                    continue;
-                }
-            };
-            let Some(subscription) = self.router.get_subscription_info(app_id) else {
-                continue;
-            };
-            let devices = &self.southward_manager.runtime.index.devices;
-            let allowed = if subscription.all_devices {
-                SyncPlan::ids(
-                    &self.allocation_budget,
-                    devices.len(),
-                    devices.iter().map(|entry| *entry.key()),
-                )
-            } else {
-                SyncPlan::ids(
-                    &self.allocation_budget,
-                    subscription.device_ids().len(),
-                    subscription
-                        .device_ids()
-                        .iter()
-                        .copied()
-                        .filter(|id| devices.contains_key(id)),
-                )
-            };
-            let ids = match allowed {
-                Ok(ids) => ids,
-                Err(error) => {
-                    debug!(app_id, %error, "Lifecycle ID admission will be retried");
-                    continue;
-                }
-            };
-            // The periodic pass retries a refused roster. Keep admitted work when
-            // the roster is unavailable or crossed a newer snapshot admission.
-            match self.snapshot_roster(&ids) {
-                Ok(live) => {
-                    if self
-                        .router
-                        .get_subscription_info(app_id)
-                        .is_some_and(|current| Shared::ptr_eq(&current, &subscription))
-                    {
-                        if let Err(error) = actor.retain_snapshots(&live, admissions) {
-                            warn!(app_id, %error, "Unable to prune latest delivery roster");
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                Err(error) => {
-                    debug!(app_id, %error, "Latest delivery roster admission will be retried")
-                }
-            }
-            let current = match self
-                .southward_manager
-                .list_connected_devices(SubscriptionFilter::DeviceIds(ids))
-            {
-                Ok(current) => current,
-                Err(error) => {
-                    debug!(app_id, %error, "Lifecycle snapshot admission will be retried");
-                    continue;
-                }
-            };
-            let Ok(mut generations) =
-                Buffer::try_with_capacity(&self.allocation_budget, current.len())
-            else {
-                debug!(app_id, "Lifecycle generation admission will be retried");
-                continue;
-            };
-            for device in current.iter() {
-                let ingress = self
-                    .southward_manager
-                    .get_channel(device.channel_id)
-                    .map(|channel| Arc::clone(&channel.ingress));
-                if let Some(generation) = ingress.and_then(|ingress| ingress.generation().ok()) {
-                    if let Err(error) = generations.try_push_with(|| (device.device_id, generation))
-                    {
-                        warn!(app_id, %error, "Lifecycle generation roster was inconsistent");
-                        return;
-                    }
-                }
-            }
-            generations.sort_unstable_by_key(|(id, _)| *id);
-            let disconnect_ids = match self.subscription_tracker.connected_device_ids(
-                &self.allocation_budget,
-                app_id,
-                |id, state| {
-                    let generation = generations.binary_search_by_key(&id, |(id, _)| *id);
-                    generation
-                        .ok()
-                        .is_none_or(|index| generations[index].1 != state.generation)
-                },
-            ) {
-                Ok(ids) => ids,
-                Err(error) => {
-                    debug!(app_id, %error, "Lifecycle disconnection ID admission will be retried");
-                    continue;
-                }
-            };
-            let disconnect = SyncPlan {
-                connect_filter: None,
-                disconnect_ids,
-            };
-            if let Err(error) = self.execute_subscription_sync(app_id, disconnect).await {
-                debug!(app_id, %error, "Lifecycle disconnection admission will be retried");
-                continue;
-            }
-            let ids = match SyncPlan::ids(
-                &self.allocation_budget,
-                generations.len(),
-                generations.iter().map(|(id, _)| *id),
-            ) {
-                Ok(ids) => ids,
-                Err(error) => {
-                    debug!(app_id, %error, "Lifecycle connection ID admission will be retried");
-                    continue;
-                }
-            };
-            let connect = SyncPlan {
-                connect_filter: Some(SubscriptionFilter::DeviceIds(ids)),
-                disconnect_ids: None,
-            };
-            if let Err(error) = self.execute_subscription_sync(app_id, connect).await {
-                debug!(app_id, %error, "Lifecycle connection admission will be retried");
-            }
+    /// Coalesce control-plane changes independently on each destination worker.
+    pub(crate) fn request_device_sync(&self) {
+        for app in self.app_actors.iter() {
+            app.value().request_device_sync();
         }
     }
 
-    fn snapshot_roster(&self, allowed: &[i32]) -> StdResult<SnapshotRoster> {
-        let mut live = SnapshotRoster::try_with_capacity(&self.allocation_budget, allowed.len())?;
-        for &id in allowed {
-            let keys = self
-                .southward_manager
-                .admitted_snapshot_keys(id, &self.allocation_budget)?;
-            live.try_push_with(|| (id, keys))?;
+    pub(super) fn admit_snapshot(
+        &self,
+        app: i32,
+        route: RouteGeneration,
+        batch: &CanonicalSampleBatch,
+        ledger: &mut LatestDelivery,
+    ) -> SnapshotAdmission {
+        if ledger.route_generation() != route {
+            return SnapshotAdmission::Deferred;
         }
-        Ok(live)
+        self.router
+            .try_admit(app, batch.device_id, route, || {
+                self.southward_manager
+                    .runtime
+                    .slot_directory
+                    .try_at_publication(|root| {
+                        let Some(first) = batch.entries.first() else {
+                            return SnapshotAdmission::Obsolete;
+                        };
+                        let Some(device) = root.resolve_device(first.device_key) else {
+                            return SnapshotAdmission::Obsolete;
+                        };
+                        let Some(store) = root.channel_store(device.channel_id) else {
+                            return SnapshotAdmission::Obsolete;
+                        };
+                        let active = store.connected_source.load();
+                        let source = active.as_deref().copied();
+                        if device.device_id != batch.device_id || !batch.source_matches(source) {
+                            return SnapshotAdmission::Obsolete;
+                        }
+                        if !ledger.is_announced(device.device_id, device.key, source) {
+                            return SnapshotAdmission::AwaitingAnnouncement;
+                        }
+                        match ledger.admit(batch, Instant::now()) {
+                            Ok(true) => SnapshotAdmission::Admitted,
+                            Ok(false) => SnapshotAdmission::Deferred,
+                            Err(error) => {
+                                warn!(app_id = app, %error, "Snapshot admission deferred");
+                                SnapshotAdmission::Deferred
+                            }
+                        }
+                    })
+                    .unwrap_or(SnapshotAdmission::Deferred)
+            })
+            .unwrap_or(SnapshotAdmission::Deferred)
+    }
+
+    pub(super) async fn reconcile_sink(&self, app_id: i32) -> NGResult<bool> {
+        let Some(actor) = self.get_app(app_id) else {
+            return Ok(false);
+        };
+        let admissions = match actor.snapshot_admissions() {
+            Ok(admissions) => admissions,
+            Err(error) => {
+                warn!(app_id, %error, "Unable to read latest delivery admission fence");
+                return Ok(true);
+            }
+        };
+        let Some(subscription) = self.router.get_subscription_info(app_id) else {
+            return Ok(false);
+        };
+        let devices = &self.southward_manager.runtime.index.devices;
+        let allowed = if subscription.all_devices {
+            SyncPlan::ids(
+                &self.allocation_budget,
+                devices.len(),
+                devices.iter().map(|entry| *entry.key()),
+            )
+        } else {
+            SyncPlan::ids(
+                &self.allocation_budget,
+                subscription.device_ids().len(),
+                subscription
+                    .device_ids()
+                    .iter()
+                    .copied()
+                    .filter(|id| devices.contains_key(id)),
+            )
+        };
+        let ids = match allowed {
+            Ok(ids) => ids,
+            Err(error) => {
+                debug!(app_id, %error, "Lifecycle ID admission will be retried");
+                return Ok(true);
+            }
+        };
+        {
+            let slots = self.southward_manager.runtime.slot_directory.load();
+            if !self
+                .router
+                .get_subscription_info(app_id)
+                .is_some_and(|current| Shared::ptr_eq(&current, &subscription))
+                || !actor.retain_snapshots(&slots, &subscription, admissions)?
+            {
+                return Ok(true);
+            }
+        }
+        let current = match self
+            .southward_manager
+            .list_connected_devices(SubscriptionFilter::DeviceIds(ids))
+        {
+            Ok(current) => current,
+            Err(error) => {
+                debug!(app_id, %error, "Lifecycle snapshot admission will be retried");
+                return Ok(true);
+            }
+        };
+        let Ok(mut generations) = Buffer::try_with_capacity(&self.allocation_budget, current.len())
+        else {
+            debug!(app_id, "Lifecycle generation admission will be retried");
+            return Ok(true);
+        };
+        for device in current.iter() {
+            let ingress = self
+                .southward_manager
+                .get_channel(device.channel_id)
+                .map(|channel| Arc::clone(&channel.ingress));
+            if let Some(generation) = ingress.and_then(|ingress| ingress.generation().ok()) {
+                if let Err(error) = generations.try_push_with(|| (device.device_id, generation)) {
+                    warn!(app_id, %error, "Lifecycle generation roster was inconsistent");
+                    return Ok(true);
+                }
+            }
+        }
+        generations.sort_unstable_by_key(|(id, _)| *id);
+        let disconnect_ids = match self.subscription_tracker.connected_device_ids(
+            &self.allocation_budget,
+            app_id,
+            |id, state| {
+                let generation = generations.binary_search_by_key(&id, |(id, _)| *id);
+                generation
+                    .ok()
+                    .is_none_or(|index| generations[index].1 != state.generation)
+            },
+        ) {
+            Ok(ids) => ids,
+            Err(error) => {
+                debug!(app_id, %error, "Lifecycle disconnection ID admission will be retried");
+                return Ok(true);
+            }
+        };
+        let disconnect = SyncPlan {
+            connect_filter: None,
+            disconnect_ids,
+        };
+        let retry_disconnect = self.execute_subscription_sync(app_id, disconnect).await?;
+        let ids = match SyncPlan::ids(
+            &self.allocation_budget,
+            generations.len(),
+            generations.iter().map(|(id, _)| *id),
+        ) {
+            Ok(ids) => ids,
+            Err(error) => {
+                debug!(app_id, %error, "Lifecycle connection ID admission will be retried");
+                return Ok(true);
+            }
+        };
+        let connect = SyncPlan {
+            connect_filter: Some(SubscriptionFilter::DeviceIds(ids)),
+            disconnect_ids: None,
+        };
+        Ok(self.execute_subscription_sync(app_id, connect).await? || retry_disconnect)
     }
 
     /// Send data to a specific app (for RPC responses)
@@ -585,7 +568,9 @@ impl NGNorthwardManager {
             self.start_app_event_bridge(app.id, &actor, events).await?;
             self.start_app_with_policy(&actor, policy).await?;
             if let Some(plan) = pending_plan {
-                self.execute_subscription_sync(app.id, plan).await?;
+                if self.execute_subscription_sync(app.id, plan).await? {
+                    actor.request_device_sync();
+                }
             }
             Ok::<(), NGError>(())
         }
@@ -608,13 +593,62 @@ impl NGNorthwardManager {
     }
 
     /// Execute subscription synchronization plan for the specified application.
+    /// Retry just one device against current physical and route authority. Returns
+    /// whether the desired transition has actually reached the destination queue.
+    pub(super) async fn retry_device_announcement(&self, app: i32, id: i32) -> NGResult<bool> {
+        let Some(actor) = self.get_app(app) else {
+            return Ok(true);
+        };
+        let target = {
+            let slots = self.southward_manager.runtime.slot_directory.load();
+            slots.device_key(id).and_then(|key| {
+                let device = slots.resolve_device(key)?;
+                let source = slots
+                    .channel_store(device.channel_id)?
+                    .connected_source
+                    .load_full()?;
+                self.router.permits(app, id).then_some((key, *source))
+            })
+        };
+        let ids = SyncPlan::ids(&self.allocation_budget, 1, iter::once(id))?;
+        match target {
+            Some((key, source)) => {
+                if !actor.has_announcement(id, key, source)? {
+                    self.execute_subscription_sync(
+                        app,
+                        SyncPlan {
+                            connect_filter: Some(SubscriptionFilter::DeviceIds(ids)),
+                            disconnect_ids: None,
+                        },
+                    )
+                    .await?;
+                }
+                actor.has_announcement(id, key, source)
+            }
+            None => {
+                self.execute_subscription_sync(
+                    app,
+                    SyncPlan {
+                        connect_filter: None,
+                        disconnect_ids: Some(ids),
+                    },
+                )
+                .await?;
+                Ok(!self
+                    .subscription_tracker
+                    .get_state(app, id)
+                    .is_some_and(|state| state.status == DeviceSyncStatus::Connected))
+            }
+        }
+    }
+
     pub(super) async fn execute_subscription_sync(
         &self,
         app_id: i32,
         plan: SyncPlan,
-    ) -> NGResult<()> {
+    ) -> NGResult<bool> {
         if plan.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let sync_lock = Arc::clone(
             self.subscription_sync_locks
@@ -629,6 +663,7 @@ impl NGNorthwardManager {
             disconnect_ids,
         } = plan;
 
+        let route = self.router.app_route_generation(app_id);
         let actor = self
             .app_actors
             .get(&app_id)
@@ -642,6 +677,7 @@ impl NGNorthwardManager {
             )));
         }
 
+        let mut retry = false;
         if let Some(filter) = connect_filter {
             let snapshots = self.southward_manager.list_connected_devices(filter)?;
             for snapshot in snapshots.into_iter() {
@@ -652,14 +688,17 @@ impl NGNorthwardManager {
                 let Some(generation) = ingress.and_then(|ingress| ingress.generation().ok()) else {
                     continue;
                 };
-                let already_connected = self
-                    .subscription_tracker
-                    .get_state(app_id, snapshot.device_id)
-                    .map(|state| {
-                        state.status == DeviceSyncStatus::Connected
-                            && state.generation == generation
-                    })
-                    .unwrap_or(false);
+                let Some(key) = self
+                    .southward_manager
+                    .runtime
+                    .slot_directory
+                    .load()
+                    .device_key(snapshot.device_id)
+                else {
+                    continue;
+                };
+                let already_connected =
+                    actor.has_announcement(snapshot.device_id, key, generation)?;
                 if already_connected {
                     continue;
                 }
@@ -671,7 +710,27 @@ impl NGNorthwardManager {
                     device_type: snapshot.device_type.to_string(),
                 }));
 
-                match actor.try_send_data_immediate(payload) {
+                let Some(admission) =
+                    self.router
+                        .try_admit(app_id, snapshot.device_id, route, || {
+                            let accepted = actor.try_send_data_immediate(payload)?;
+                            if accepted {
+                                actor.record_announcement(
+                                    snapshot.device_id,
+                                    key,
+                                    Some(generation),
+                                    route,
+                                )?;
+                                self.subscription_tracker
+                                    .mark_connected(app_id, &snapshot, generation);
+                            }
+                            Ok::<_, NGError>(accepted)
+                        })
+                else {
+                    retry |= actor.defer_announcement(snapshot.device_id)?;
+                    continue;
+                };
+                match admission {
                     Ok(true) => {
                         debug!(
                             app_id,
@@ -681,6 +740,7 @@ impl NGNorthwardManager {
                         );
                     }
                     Ok(false) => {
+                        retry |= actor.defer_announcement(snapshot.device_id)?;
                         warn!(
                             app_id,
                             device_id = snapshot.device_id,
@@ -691,25 +751,6 @@ impl NGNorthwardManager {
                     }
                     Err(e) => return Err(e),
                 }
-
-                // Snapshot evidence is captured once as a shared canonical batch.
-                if let Some(batch) = self
-                    .southward_manager
-                    .snapshot_canonical_batch(snapshot.device_id)
-                {
-                    match actor.send_snapshot(&batch) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ = actor.mark_repair_device(snapshot.device_id);
-                        }
-                        Err(error) => {
-                            let _ = actor.mark_repair_device(snapshot.device_id);
-                            warn!(app_id, device_id = snapshot.device_id, %error, "Initial latest-state admission deferred to local sink repair");
-                        }
-                    }
-                }
-                self.subscription_tracker
-                    .mark_connected(app_id, &snapshot, generation);
             }
         }
 
@@ -735,6 +776,15 @@ impl NGNorthwardManager {
 
             match actor.try_send_data_immediate(payload) {
                 Ok(true) => {
+                    if let Some(key) = self
+                        .southward_manager
+                        .runtime
+                        .slot_directory
+                        .load()
+                        .device_key(device_id)
+                    {
+                        actor.record_announcement(device_id, key, None, route)?;
+                    }
                     self.subscription_tracker
                         .mark_disconnected(app_id, device_id);
                     debug!(
@@ -745,6 +795,7 @@ impl NGNorthwardManager {
                     );
                 }
                 Ok(false) => {
+                    retry |= actor.defer_announcement(device_id)?;
                     warn!(
                         app_id,
                         device_id,
@@ -757,7 +808,7 @@ impl NGNorthwardManager {
         }
 
         drop(sync_guard);
-        Ok(())
+        Ok(retry)
     }
 
     /// Stop one app; failed cleanup keeps its identity quarantined in the registry.
@@ -827,6 +878,26 @@ impl NGNorthwardManager {
     }
 
     /// Observe whether the current runtime owns this application.
+    pub(crate) fn admit_app_observations(
+        &self,
+        apps: &[(i32, NonZeroU64)],
+        commit: &mut dyn FnMut(),
+    ) -> bool {
+        let mut pinned = Vec::with_capacity(apps.len());
+        for &(id, expected) in apps {
+            let TryResult::Present(actor) = self.app_actors.try_get(&id) else {
+                return false;
+            };
+            if actor.app_instance_id() != expected {
+                return false;
+            }
+            pinned.push(actor);
+        }
+        commit();
+        drop(pinned);
+        true
+    }
+
     pub(crate) fn has_app(&self, app_id: i32) -> bool {
         self.app_actors.contains_key(&app_id)
     }
@@ -939,7 +1010,11 @@ impl NGNorthwardManager {
                 previous.as_ref(),
                 &current,
             )? {
-                self.execute_subscription_sync(app_id, plan).await?;
+                if self.execute_subscription_sync(app_id, plan).await? {
+                    if let Some(actor) = self.get_app(app_id) {
+                        actor.request_device_sync();
+                    }
+                }
             }
         }
 

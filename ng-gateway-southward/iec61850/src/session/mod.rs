@@ -1351,7 +1351,6 @@ struct EarlyResponse {
 struct PollWork {
     id: u64,
     job: Job,
-    roots: Arc<[(usize, Box<[usize]>)]>,
     cursor: usize,
     flight: Option<Flight>,
     result_bytes: OwnedSemaphorePermit,
@@ -1359,7 +1358,6 @@ struct PollWork {
 }
 
 struct PollPreparation {
-    roots: Arc<[(usize, Box<[usize]>)]>,
     result_bytes: OwnedSemaphorePermit,
 }
 
@@ -1368,10 +1366,7 @@ impl PollPreparation {
     fn new(job: &Job, quota: &Arc<Semaphore>) -> DriverResult<Self> {
         job.context.remaining()?;
         let result_bytes = reserve_bytes(quota, job.output.admitted_bytes())?;
-        Ok(Self {
-            roots: Arc::clone(&job.roots),
-            result_bytes,
-        })
+        Ok(Self { result_bytes })
     }
 }
 
@@ -1385,7 +1380,6 @@ impl PollWork {
         Self {
             id,
             job,
-            roots: prepared.roots,
             cursor: 0,
             flight: None,
             result_bytes: prepared.result_bytes,
@@ -1394,7 +1388,7 @@ impl PollWork {
     }
 
     fn ready(&self) -> bool {
-        self.flight.is_none() && self.cursor < self.roots.len()
+        self.flight.is_none() && self.cursor < self.job.plan.roots.len()
     }
 
     fn request<'a>(
@@ -1407,8 +1401,8 @@ impl PollWork {
         let mut end = self.cursor;
         let mut request_bytes = 64usize;
         let mut response_bytes = 64usize;
-        while end < self.roots.len() && end - self.cursor < max_variables {
-            let root = self.roots[end].0;
+        while end < self.job.plan.roots.len() && end - self.cursor < max_variables {
+            let root = self.job.plan.roots[end].0;
             let reference = &catalog.roots[root];
             let next_request = request_bytes
                 .checked_add(reference.domain.len() + reference.item.len() + 32)
@@ -1437,7 +1431,7 @@ impl PollWork {
             Request::Read {
                 specification_with_result: false,
                 access: VariableAccess::Explicit(
-                    self.roots[self.cursor..end]
+                    self.job.plan.roots[self.cursor..end]
                         .iter()
                         .map(|(root, _)| object(&catalog.roots[*root]).into())
                         .collect(),
@@ -1459,7 +1453,7 @@ impl PollWork {
         let flight = self.flight.take().ok_or_else(|| {
             PollResponseError::Protocol(error("Read response has no owned flight"))
         })?;
-        let chunk = &self.roots[flight.start..flight.end];
+        let chunk = &self.job.plan.roots[flight.start..flight.end];
         let output = &mut self.job.output;
         let result_bytes = &mut self.result_bytes;
         let mut project = |index: usize,
@@ -1558,7 +1552,6 @@ impl PollWork {
         self.done.cancel();
         let Job { output, reply, .. } = self.job;
         let mut result_bytes = self.result_bytes;
-        drop(self.roots);
         let result = output.finish(Utc::now()).and_then(|outcome| {
             let retained = outcome.retained_bytes();
             let excess = result_bytes
@@ -2364,7 +2357,9 @@ async fn run_owner(
         }
         let mut index = 0;
         while index < works.len() {
-            if works[index].flight.is_none() && works[index].cursor == works[index].roots.len() {
+            if works[index].flight.is_none()
+                && works[index].cursor == works[index].job.plan.roots.len()
+            {
                 works.swap_remove(index).finish();
             } else {
                 index += 1;

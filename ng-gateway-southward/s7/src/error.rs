@@ -10,6 +10,9 @@ pub type Result<T> = GenericResult<T, Error>;
 /// Runtime failures never enter the pure protocol kernel.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Compiling the poll group exceeded its host-provided byte domain.
+    #[error("S7 collection plan memory admission refused")]
+    PlanAdmission,
     /// The original aggregate byte domain rejected a native cancellation owner.
     #[error(transparent)]
     Admission(#[from] CancellationError),

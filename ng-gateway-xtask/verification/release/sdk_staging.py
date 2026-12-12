@@ -169,7 +169,7 @@ def lock_consumer(role, work, index, sums, environment):
     return lock
 
 
-def build_consumer(role, work, index, sums, compiler, *, target=None):
+def build_consumer(role, work, index, sums, compiler, *, target=None, intermediates=None):
     """Build the selected current source from an empty Cargo home and verify its lock."""
     paths = stage_consumer(role, work, index)
     cargo_home = work / "cargo-home"
@@ -182,6 +182,8 @@ def build_consumer(role, work, index, sums, compiler, *, target=None):
     environment.update(RUSTUP_TOOLCHAIN=compiler, CARGO_HOME=str(cargo_home), CARGO_BUILD_JOBS="2")
     if target is not None:
         environment["CARGO_TARGET_DIR"] = str(target)
+    if intermediates is not None:
+        environment["CARGO_BUILD_BUILD_DIR"] = str(intermediates)
     lock = lock_consumer(role, work, index, sums, environment)
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "--quiet"],
@@ -573,6 +575,26 @@ enabled = false
                     11,
                     542,
                 ), observed
+                # Exercise the namespace declaration across both independently compiled images.
+                api("PUT", "/channel/change-status", {"id": channel_id, "status": 1})
+                scopes = ("client", "shared", "server")
+                for index, scope in enumerate(scopes, start=12):
+                    api("POST", "/point", {**point_input, "name": f"SDK {scope}", "key": f"scope-{scope}",
+                        "type": 0, "driver_config": {"address": index, "scope": f"{scope}_attribute"}})
+                api("PUT", "/channel/change-status", {"id": channel_id, "status": 0})
+                received_scopes = {}
+                deadline = time.monotonic() + 45
+                while len(received_scopes) < len(scopes) and time.monotonic() < deadline:
+                    result = subprocess.run(subscriber, capture_output=True, text=True, timeout=22)
+                    for line in result.stdout.splitlines():
+                        attributes = json.loads(line).get("Attributes", {})
+                        for scope in scopes:
+                            for value in attributes.get(f"{scope}_attributes", []):
+                                key = value["pointKey"]
+                                if key.startswith("scope-"):
+                                    assert key == f"scope-{scope}" and value["value"] == 12 + scopes.index(scope)
+                                    received_scopes[scope] = value["value"]
+                assert set(received_scopes) == set(scopes), f"Missing external attribute readbacks: {received_scopes}"
                 broker_log = subprocess.check_output(
                     docker + ["logs", container], stderr=subprocess.STDOUT, text=True, timeout=10
                 )
@@ -594,6 +616,7 @@ enabled = false
                         "initial": first,
                         "after_write": changed,
                         "after_restart": recovered,
+                        "attribute_scopes": received_scopes,
                     },
                     "same_sqlite_file": True,
                     "same_operation_on_replay": True,

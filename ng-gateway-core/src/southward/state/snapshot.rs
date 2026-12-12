@@ -18,8 +18,8 @@ use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
     error::{NGError, NGResult},
     ports::observation::{
-        DeviceObservation, ObservationCursor, ObservedDeviceState, ObservedSampleVisitor,
-        RuntimeObservationPort,
+        DeviceObservation, ObservationBinding, ObservationCursor, ObservedDeviceState,
+        ObservedSampleVisitor, RuntimeObservationPort,
     },
 };
 use ng_gateway_models::{
@@ -34,6 +34,7 @@ use ng_gateway_sdk::southward::types::{DeviceState, ReportType};
 use std::collections::HashMap;
 use std::{
     alloc::Layout,
+    array,
     io::{ErrorKind as StdErrorKind, Result as StdResult},
     sync::Arc,
 };
@@ -142,7 +143,7 @@ struct SummaryBranch {
 impl Default for SummaryBranch {
     fn default() -> Self {
         Self {
-            leaves: std::array::from_fn(|_| None),
+            leaves: array::from_fn(|_| None),
         }
     }
 }
@@ -368,40 +369,6 @@ impl<const F: usize, const P: usize> ChannelStateVersion<F, P> {
             });
     }
 
-    /// Capture sorted `(SnapshotScope, point_id)` pairs admitted into `budget`.
-    pub(crate) fn admitted_device_keys(
-        &self,
-        device_id: i32,
-        budget: &ByteBudget,
-    ) -> StdResult<Buffer<(SnapshotScope, i32)>> {
-        let Some(dev) = self.topology.device_by_id(device_id) else {
-            return Buffer::try_with_capacity(budget, 0);
-        };
-        let mut count = 0usize;
-        self.tree
-            .for_each_in_range(dev.point_range.clone(), |_, _| {
-                count += 1;
-            });
-        let mut keys = Buffer::try_with_capacity(budget, count)?;
-        let mut error = None;
-        self.tree
-            .for_each_in_range(dev.point_range.clone(), |local_slot, slot| {
-                if error.is_some() {
-                    return;
-                }
-                if let Some(meta) = self.topology.point(local_slot) {
-                    if let Err(err) = keys.try_push_with(|| (slot.flags.scope(), meta.point_id)) {
-                        error = Some(err);
-                    }
-                }
-            });
-        if let Some(err) = error {
-            return Err(err);
-        }
-        keys.sort_unstable();
-        Ok(keys)
-    }
-
     /// Borrow the summary record for one channel-local device index.
     pub(crate) fn device_summary(&self, local_device_idx: usize) -> Option<DeviceVersionSummary> {
         self.device_summaries.get(local_device_idx)
@@ -605,55 +572,6 @@ impl DeviceStateSnapshot {
     }
 }
 
-/// Convert a [`SnapshotScope`] into its dense 0..4 array index.
-fn scope_index(scope: SnapshotScope) -> usize {
-    match scope {
-        SnapshotScope::Telemetry => 0,
-        SnapshotScope::ClientAttribute => 1,
-        SnapshotScope::SharedAttribute => 2,
-        SnapshotScope::ServerAttribute => 3,
-    }
-}
-
-/// Immutable empty baseline view emitted when a device is registered before its first activation.
-struct EmptyDeviceState {
-    device_id: i32,
-    channel_id: i32,
-    device_name: Arc<str>,
-}
-
-impl ObservedDeviceState for EmptyDeviceState {
-    fn device_id(&self) -> i32 {
-        self.device_id
-    }
-
-    fn channel_id(&self) -> i32 {
-        self.channel_id
-    }
-
-    fn device_name(&self) -> &str {
-        self.device_name.as_ref()
-    }
-
-    fn activation_generation(&self) -> u64 {
-        0
-    }
-
-    fn version(&self) -> u64 {
-        0
-    }
-
-    fn last_update(&self) -> Option<DateTime<Utc>> {
-        None
-    }
-
-    fn scope_count(&self, _: SnapshotScope) -> usize {
-        0
-    }
-
-    fn visit_scope(&self, _: SnapshotScope, _: &mut ObservedSampleVisitor<'_>) {}
-}
-
 /// Detached immutable snapshot or delta view backed directly by `Arc<DefaultStateVersion>`.
 ///
 /// When `since_version` is `None`, all populated slots in each scope are visited (full snapshot).
@@ -706,28 +624,13 @@ impl VersionedDeviceState {
             cursor.activation_generation == activation_generation && cursor.version < device_version
         });
 
-        let mut total_counts = [0usize; 4];
-        let mut delta_counts = [0usize; 4];
-        let mut populated_total = 0usize;
-        let mut changed_total = 0usize;
-
-        if !dev_meta.point_range.is_empty() {
-            version
-                .tree
-                .for_each_in_range(dev_meta.point_range.clone(), |_local_slot, slot| {
-                    let idx = scope_index(slot.flags.scope());
-                    total_counts[idx] += 1;
-                    populated_total += 1;
-                    if let Some(cursor) = can_delta {
-                        if slot.last_channel_version > cursor.version {
-                            delta_counts[idx] += 1;
-                            changed_total += 1;
-                        }
-                    }
-                });
-        }
-
+        let total_counts = version.tree.counts(dev_meta.point_range.clone(), None);
         if let Some(cursor) = can_delta {
+            let delta_counts = version
+                .tree
+                .counts(dev_meta.point_range.clone(), Some(cursor.version));
+            let populated_total = total_counts.iter().sum::<usize>();
+            let changed_total = delta_counts.iter().sum::<usize>();
             if changed_total == 0 {
                 return Some(DeviceObservation::Unchanged);
             }
@@ -794,8 +697,12 @@ impl ObservedDeviceState for VersionedDeviceState {
         self.last_update
     }
 
+    fn version_header_bytes(&self) -> Option<usize> {
+        Some(self.version._version_lease.bytes())
+    }
+
     fn scope_count(&self, scope: SnapshotScope) -> usize {
-        self.scope_counts[scope_index(scope)]
+        self.scope_counts[scope.index()]
     }
 
     fn visit_scope(&self, scope: SnapshotScope, visit: &mut ObservedSampleVisitor<'_>) {
@@ -814,14 +721,9 @@ impl ObservedDeviceState for VersionedDeviceState {
         let mut stopped = false;
         self.version
             .tree
-            .for_each_in_range(range, |local_slot, slot| {
+            .visit_since(range, since, |local_slot, slot| {
                 if stopped || slot.flags.scope() != scope {
                     return;
-                }
-                if let Some(base) = since {
-                    if slot.last_channel_version <= base {
-                        return;
-                    }
                 }
                 if let Some(meta) = self.version.topology.point(local_slot) {
                     let sample = slot.to_point_sample(meta);
@@ -834,8 +736,39 @@ impl ObservedDeviceState for VersionedDeviceState {
 }
 
 impl RuntimeObservationPort for NGSouthwardManager {
+    fn channel_generation(&self, channel_id: i32) -> Option<u64> {
+        Some(
+            self.runtime
+                .slot_directory
+                .load()
+                .channel_store(channel_id)?
+                .load()
+                .activation_generation
+                .get(),
+        )
+    }
+
+    fn admit_current(&self, bindings: &[ObservationBinding], commit: &mut dyn FnMut()) -> bool {
+        self.runtime.slot_directory.at_publication(|root| {
+            let current = bindings.iter().all(|binding| match *binding {
+                ObservationBinding::Device { id, generation } => root
+                    .device_key(id)
+                    .and_then(|key| root.resolve_device(key))
+                    .is_some_and(|d| d.activation_generation.get() == generation),
+                ObservationBinding::Channel { id, generation } => root
+                    .channel_store(id)
+                    .is_some_and(|store| store.load().activation_generation.get() == generation),
+            });
+            if current {
+                commit();
+            }
+            current
+        })
+    }
+
     fn device_channel_id(&self, device_id: i32) -> Option<i32> {
-        self.get_device_channel_id(device_id)
+        let dir = self.runtime.slot_directory.load();
+        Some(dir.resolve_device(dir.device_key(device_id)?)?.channel_id)
     }
 
     fn observe_device(
@@ -843,32 +776,9 @@ impl RuntimeObservationPort for NGSouthwardManager {
         device_id: i32,
         since: Option<ObservationCursor>,
     ) -> Option<DeviceObservation> {
-        let channel_id = self.get_device_channel_id(device_id)?;
-        if let Some(version) = self.load_device_state(device_id) {
-            if let Some(observed) =
-                VersionedDeviceState::observe(version, device_id, channel_id, since)
-            {
-                return Some(observed);
-            }
-        }
-        // Device is registered in the runtime index before its channel's first state activation.
-        if let Some(cursor) = since {
-            if cursor.activation_generation == 0 && cursor.version == 0 {
-                return Some(DeviceObservation::Unchanged);
-            }
-        }
-        let device_name = self
-            .runtime
-            .index
-            .devices
-            .get(&device_id)
-            .map(|dev| Arc::from(dev.config.device_name()))
-            .unwrap_or_else(|| Arc::from(""));
-        Some(DeviceObservation::Snapshot(Arc::new(EmptyDeviceState {
-            device_id,
-            channel_id,
-            device_name,
-        })))
+        let version = self.load_device_state(device_id)?;
+        let channel_id = version.channel_id;
+        VersionedDeviceState::observe(version, device_id, channel_id, since)
     }
 }
 
@@ -877,11 +787,13 @@ const DIRTY_DRAIN_BATCH_LIMIT: usize = 256;
 impl NGSouthwardManager {
     /// Load the latest immutable state version for `channel_id` without locking.
     pub(crate) fn load_channel_state(&self, channel_id: i32) -> Option<Arc<DefaultStateVersion>> {
-        self.runtime
-            .index
-            .channels
-            .get(&channel_id)
-            .and_then(|channel| channel.ingress.load_state_full())
+        Some(
+            self.runtime
+                .slot_directory
+                .load()
+                .channel_store(channel_id)?
+                .load_full(),
+        )
     }
 
     /// Load the latest immutable state version owning `device_id` via `SlotDirectory`.
@@ -889,19 +801,7 @@ impl NGSouthwardManager {
         let dir = self.runtime.slot_directory.load();
         let dev_key = dir.device_key(device_id)?;
         let entry = dir.resolve_device(dev_key)?;
-        self.load_channel_state(entry.channel_id)
-    }
-
-    /// Capture sorted, budget-admitted `(SnapshotScope, point_id)` keys for `device_id`.
-    pub(crate) fn admitted_snapshot_keys(
-        &self,
-        device_id: i32,
-        budget: &ByteBudget,
-    ) -> StdResult<Buffer<(SnapshotScope, i32)>> {
-        let Some(version) = self.load_device_state(device_id) else {
-            return Buffer::try_with_capacity(budget, 0);
-        };
-        version.admitted_device_keys(device_id, budget)
+        Some(dir.channel_store(entry.channel_id)?.load_full())
     }
 
     /// Drain up to one bounded batch of dirty devices from `DirtyQueue` in O(dirty),
@@ -950,21 +850,26 @@ impl NGSouthwardManager {
         self.runtime.dirty_queue.has_pending()
     }
 
-    /// Capture one full-device [`CanonicalSampleBatch`] for a sink's initial replay or local repair.
-    pub(crate) fn snapshot_canonical_batch(
+    /// Read a bounded part of a device from one immutable version, including
+    /// empty positions in the cursor so sparse devices always make progress.
+    pub(crate) fn snapshot_fragment(
         &self,
         device_id: i32,
-    ) -> Option<Arc<CanonicalSampleBatch>> {
+        offset: u32,
+        limit: u32,
+    ) -> Option<(Option<Arc<CanonicalSampleBatch>>, Option<u32>)> {
         let version = self.load_device_state(device_id)?;
-        let report_type = version.topology.report_type;
-        let canonical =
-            CanonicalSampleBatch::from_state_version(&version, device_id, report_type, None)?;
-        dirty_observation::built(
+        let device = version.topology.device_by_id(device_id)?;
+        let count = device.point_range.end - device.point_range.start;
+        let end = offset.saturating_add(limit).min(count);
+        let offsets: Vec<_> = (offset..end).collect();
+        let batch = CanonicalSampleBatch::from_state_version(
+            &version,
             device_id,
-            || canonical.entries.len(),
-            canonical.envelope_count,
+            version.topology.report_type,
+            Some(&offsets),
         );
-        Some(canonical)
+        Some((batch, (end < count).then_some(end)))
     }
 
     /// Obtain a zero-copy owned view of the latest authoritative state for `device_id`.
@@ -990,19 +895,10 @@ impl NGSouthwardManager {
         if entry.device_id != device_id {
             return Ok(None);
         }
-        let Some(version) = self.load_channel_state(entry.channel_id) else {
+        let Some(store) = dir.channel_store(entry.channel_id) else {
             return Ok(None);
         };
-        if version.activation_generation != entry.activation_generation {
-            let Some(view) = version.slot_by_point_id(point_id) else {
-                return Ok(None);
-            };
-            return if view.meta.device_id == device_id {
-                view.receive_point(receiving).map(Some)
-            } else {
-                Ok(None)
-            };
-        }
+        let version = store.load();
         let Some(view) = version.slot_by_local(entry.local_slot) else {
             return Ok(None);
         };

@@ -88,7 +88,7 @@ def verify(args):
     consumers = exercise(peer, sums, args.index, children, manifests, url, authorization,
                          release_commit=commit, version=VERSION, retained_workspace=workspace,
                          local_archive=local, staged_packages=args.packages.resolve(strict=True) if local else None)
-    check_consumers(consumers, args.index, children)
+    check_consumers(consumers, args.index, children, commit=commit, version=VERSION, staged=local is not None)
     require(frozen_commit() == commit and workspace_inputs(directory / "final-source", inputs) == sources
             and peer_sha == digest(peer)
             and (local is None or digest(local) == archive_sha)

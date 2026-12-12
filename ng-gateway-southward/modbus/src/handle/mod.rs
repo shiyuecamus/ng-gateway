@@ -17,7 +17,7 @@ use crate::{
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
@@ -30,7 +30,9 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::{
-        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        output::CollectionOutput,
+        plan::CollectionPlan,
         CollectionContext, CollectionOutcome,
     },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
@@ -331,10 +333,28 @@ impl ModbusHandle {
             });
         }
 
+        let count = items
+            .iter()
+            .flat_map(|(_, points)| points.iter())
+            .filter(|point| {
+                matches!(
+                    point.access_mode(),
+                    AccessMode::Read | AccessMode::ReadWrite
+                )
+            })
+            .count();
+        if count > self.inner.config.max_planning_inputs {
+            return Err(DriverError::ResourceExhausted {
+                resource: "Modbus logical planning inputs".into(),
+            });
+        }
+        let fixed = PlanLayout::devices::<CompiledModbusPlan>(items)
+            .array::<Arc<ModbusPoint>>(count)
+            .array::<Input>(count);
+        let fixed_bytes = fixed.bytes()?;
+        let mut lease = fixed.reserve(budget)?;
         let mut devices = Vec::with_capacity(items.len());
-        let mut modbus_points = Vec::new();
-        let mut device_name_bytes = 0usize;
-
+        let mut modbus_points = Vec::with_capacity(count);
         for (dev, points_any) in items.iter() {
             let md = dev
                 .downcast_ref::<ModbusDevice>()
@@ -348,7 +368,6 @@ impl ModbusHandle {
                 )));
             }
             let name: Arc<str> = Arc::from(dev.device_name());
-            device_name_bytes = device_name_bytes.saturating_add(name.len());
             devices.push((dev.id(), name));
 
             for p in points_any.iter() {
@@ -373,8 +392,8 @@ impl ModbusHandle {
             }
         }
 
-        let (inputs, plan, plan_bytes) = if modbus_points.is_empty() {
-            (Vec::new(), None, 0usize)
+        let (inputs, plan) = if modbus_points.is_empty() {
+            (Vec::new(), None)
         } else {
             let limits = Limits {
                 registers: self.inner.config.max_batch_registers,
@@ -385,30 +404,32 @@ impl ModbusHandle {
                 references: self.inner.config.max_planning_references,
                 value_bytes: self.inner.config.max_collection_bytes,
             };
-            let inputs = modbus_points
-                .iter()
-                .map(|point| {
-                    let function = Function::try_from(point.function_code)?;
-                    Ok(Input {
-                        function,
-                        address: point.address,
-                        quantity: point.quantity,
-                    })
-                })
-                .collect::<DriverResult<Vec<_>>>()?;
-            let plan = Plan::new(&inputs, limits)
-                .map_err(|error| DriverError::PlannerError(error.to_string()))?;
-            let plan_bytes = plan.retained_bytes;
-            (inputs, Some(plan), plan_bytes)
+            let mut inputs = Vec::with_capacity(count);
+            for point in &modbus_points {
+                inputs.push(Input {
+                    function: Function::try_from(point.function_code)?,
+                    address: point.address,
+                    quantity: point.quantity,
+                });
+            }
+            let mut refused = false;
+            let plan = Plan::new(&inputs, limits, |additional| {
+                let admitted = fixed_bytes.checked_add(additional).is_some_and(|total| {
+                    total <= lease.bytes() || lease.grow(total - lease.bytes())
+                });
+                refused |= !admitted;
+                admitted
+            })
+            .map_err(|error| {
+                if refused {
+                    DriverError::DataAdmission
+                } else {
+                    DriverError::PlannerError(error.to_string())
+                }
+            })?;
+            lease.shrink_to(fixed_bytes + plan.heap_bytes);
+            (inputs, Some(plan))
         };
-
-        let retained = mem::size_of::<CompiledModbusPlan>()
-            .saturating_add(devices.len() * mem::size_of::<(i32, Arc<str>)>())
-            .saturating_add(device_name_bytes)
-            .saturating_add(modbus_points.len() * mem::size_of::<Arc<ModbusPoint>>())
-            .saturating_add(inputs.len() * mem::size_of::<Input>())
-            .saturating_add(plan_bytes);
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
 
         Ok(Arc::new(CompiledModbusPlan {
             cache_key: plan_key,
@@ -444,7 +465,13 @@ impl ModbusHandle {
             .acquire(
                 collection.deadline(),
                 collection.cancellation(),
-                plan.retained_bytes + 260,
+                plan.value_bytes
+                    .checked_add(compiled.inputs.len().saturating_mul(
+                        mem::size_of::<NorthwardReadResult>()
+                            + mem::size_of::<Option<DateTime<Utc>>>(),
+                    ))
+                    .and_then(|n| n.checked_add(260))
+                    .ok_or(DriverError::DataAdmission)?,
             )
             .await?;
         let mut values = compiled

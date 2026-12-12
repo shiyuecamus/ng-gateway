@@ -29,13 +29,16 @@ pub(crate) struct Sample {
     app: i32,
     route: u8,
     timestamp_ms: i64,
+    first_point: i32,
 }
 
 impl Sample {
     /// Start the counter on the original synchronous encoder thread.
-    pub(crate) fn begin<'a>(inputs: impl FnOnce() -> Option<(i32, &'a str, i64)>) -> Option<Self> {
+    pub(crate) fn begin<'a>(
+        inputs: impl FnOnce() -> Option<(i32, &'a str, i64, i32)>,
+    ) -> Option<Self> {
         let destination = TRACE.destination()?;
-        let (app, topic, timestamp_ms) = inputs()?;
+        let (app, topic, timestamp_ms, first_point) = inputs()?;
         if !ImageAllocationScope::allocator_used() {
             TRACE.failed(IoError::other(
                 "the original Kafka image allocator was not observed",
@@ -66,6 +69,7 @@ impl Sample {
             app,
             route,
             timestamp_ms,
+            first_point,
         })
     }
 
@@ -87,7 +91,7 @@ impl Sample {
         let mut writer = Cursor::new(row.as_mut_slice());
         writeln!(
             writer,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             process::id(),
             index,
             self.app,
@@ -97,7 +101,8 @@ impl Sample {
             counts.bytes,
             u8::from(succeeded),
             char::from(self.route),
-            self.timestamp_ms
+            self.timestamp_ms,
+            self.first_point,
         )?;
         let length = writer.position() as usize;
         let mut output = self.destination;

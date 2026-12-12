@@ -20,6 +20,7 @@ use ng_gateway_contracts::management::metrics::{
 use ng_gateway_domain::{
     authentication::Permission,
     enums::common::{EntityType, Operation},
+    ports::observation::ObservationBinding,
     rbac::SYSTEM_ADMIN_ROLE_CODE,
 };
 use std::{
@@ -181,10 +182,34 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                 if subscriptions.is_empty() || !connection.can_send_batch() {
                     continue;
                 }
+                let policy_generation = connection.current_policy_generation()?;
+                let mut sources = Vec::new();
+                let mut apps = Vec::new();
                 let mut batch = connection.batch()?;
                 for ((scope, id), subscription) in &mut subscriptions {
                     if subscription.due > Instant::now() {
                         continue;
+                    }
+                    if let (MetricsScope::Channel | MetricsScope::Device, Some(channel)) =
+                        (*scope, *id)
+                    {
+                        let generation = connection
+                            .state
+                            .runtime_observation
+                            .channel_generation(channel)
+                            .ok_or_else(|| WebError::NotFound("Channel".into()))?;
+                        sources.push(ObservationBinding::Channel {
+                            id: channel,
+                            generation,
+                        });
+                    }
+                    if let (MetricsScope::App, Some(id)) = (*scope, *id) {
+                        let instance = connection
+                            .state
+                            .metrics
+                            .app_incarnation(id)
+                            .ok_or_else(|| WebError::NotFound("Application".into()))?;
+                        apps.push((id, instance));
                     }
                     validate(connection, *scope, *id).await?;
                     append_snapshot(
@@ -198,7 +223,9 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                     subscription.due = Instant::now() + subscription.interval;
                 }
                 if !batch.is_empty() {
-                    connection.send_batch(batch).await?;
+                    connection
+                        .send_batch(batch, policy_generation, &sources, &apps)
+                        .await?;
                 }
             }
         }

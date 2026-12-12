@@ -6,7 +6,9 @@
 //! - Pre-parse output paths to minimize per-message overhead
 //! - Provide a stable input view for mapping expressions (see `build_mapping_input`)
 //!
-use crate::mapping::{control::MappingControl, direct_var::DirectRenderHeader};
+use crate::mapping::{
+    control::MappingControl, dependency::MappingDependency, direct_var::DirectRenderHeader,
+};
 use chrono::Utc;
 use jmespath::{
     Context, Control, ErrorReason, Expression, JmespathError, Limits, RuntimeError, Variable,
@@ -18,7 +20,7 @@ use ng_gateway_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 use thiserror::Error;
 
 /// One mapping rule: write `expr(input)` into `out_path`.
@@ -193,10 +195,12 @@ pub enum MappingError {
 /// A compiled mapping ready for hot-path apply.
 #[derive(Debug, Clone)]
 pub struct CompiledMappedJson {
+    /// Identifies this compiled activation when the isolated encoder observation is enabled.
+    pub(crate) activation_trace: Option<NonZeroU64>,
     rules: Arc<[CompiledRule]>,
     conflict_policy: OutPathConflictPolicy,
     limits: MappingLimits,
-    dependency: dependency::MappingDependency,
+    dependency: MappingDependency,
 }
 
 #[derive(Debug, Clone)]
@@ -353,9 +357,9 @@ impl CompiledMappedJson {
             });
         }
 
-        let dependency =
-            dependency::MappingDependency::analyze(out.iter().map(|rule| &rule.compiled));
+        let dependency = MappingDependency::analyze(out.iter().map(|rule| &rule.compiled));
         Ok(Self {
+            activation_trace: None,
             rules: Arc::from(out.into_boxed_slice()),
             conflict_policy,
             limits: limits.clone(),
@@ -364,7 +368,7 @@ impl CompiledMappedJson {
     }
 
     /// Return the static AST dependency projection computed when this rule set was compiled.
-    pub fn dependency(&self) -> &dependency::MappingDependency {
+    pub fn dependency(&self) -> &MappingDependency {
         &self.dependency
     }
 

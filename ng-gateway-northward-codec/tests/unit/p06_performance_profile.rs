@@ -18,6 +18,7 @@ use ng_gateway_sdk::{
     admission::ByteBudget,
     delivery_view::{BorrowedValue, DeliveryView},
     error::{NorthwardError, NorthwardResult},
+    ffi::allocation_observation::{HostAllocationScope, ObservedAllocator},
     ffi::northward_binary::{
         decode_owned, encode_into, encoded_len, validate_slice, ValidatedBinaryFrame,
     },
@@ -29,12 +30,18 @@ use ng_gateway_sdk::{
 };
 use serde_json::{json, Value as JsonValue};
 use std::{
+    alloc::System,
     collections::{BTreeMap, HashMap},
     env,
     error::Error,
     sync::Arc,
     time::Instant,
 };
+
+// The production codec keeps the allocator of its host. Only this libtest
+// executable enables the SDK's original-thread allocation meter.
+#[global_allocator]
+static ALLOCATOR: ObservedAllocator<System> = ObservedAllocator::host(System);
 
 /// Minimal read-only runtime API used for steady-state encoding without I/O noise.
 struct ProfileRuntimeApi;
@@ -176,6 +183,7 @@ fn profile_d2_borrowed_vs_owned(run_id: usize) -> Result<(), Box<dyn Error>> {
     // Measure owned decode + full scan.
     let mut owned_lat = Vec::with_capacity(iterations);
     let mut owned_sum = 0.0f64;
+    let owned_allocations = HostAllocationScope::begin();
     let owned_start = Instant::now();
     for _ in 0..iterations {
         let t0 = Instant::now();
@@ -189,12 +197,14 @@ fn profile_d2_borrowed_vs_owned(run_id: usize) -> Result<(), Box<dyn Error>> {
         }
         owned_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
     }
+    let owned_counts = owned_allocations.finish().counts;
     let owned_total = u64::try_from(owned_start.elapsed().as_nanos())?;
     let owned_summary = summarize_latencies(owned_lat, owned_total);
 
     // Measure D2 single-copy validate + borrowed view scan (0 PointSample / 0 Arc<str> allocations).
     let mut borrowed_lat = Vec::with_capacity(iterations);
     let mut borrowed_sum = 0.0f64;
+    let borrowed_allocations = HostAllocationScope::begin();
     let borrowed_start = Instant::now();
     for _ in 0..iterations {
         let t0 = Instant::now();
@@ -209,6 +219,7 @@ fn profile_d2_borrowed_vs_owned(run_id: usize) -> Result<(), Box<dyn Error>> {
         }
         borrowed_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
     }
+    let borrowed_counts = borrowed_allocations.finish().counts;
     let borrowed_total = u64::try_from(borrowed_start.elapsed().as_nanos())?;
     let borrowed_summary = summarize_latencies(borrowed_lat, borrowed_total);
 
@@ -225,6 +236,9 @@ fn profile_d2_borrowed_vs_owned(run_id: usize) -> Result<(), Box<dyn Error>> {
         "borrowed_p50_ns": borrowed_summary.p50_ns,
         "borrowed_p99_ns": borrowed_summary.p99_ns,
         "speedup": (speedup * 100.0).round() / 100.0,
+        "iterations": iterations,
+        "owned_allocations": owned_counts.requests, "owned_allocated_bytes": owned_counts.bytes,
+        "borrowed_allocations": borrowed_counts.requests, "borrowed_allocated_bytes": borrowed_counts.bytes,
         "json_byte_identical": json_byte_identical
     }));
     Ok(())

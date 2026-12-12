@@ -524,7 +524,7 @@ async fn exercise_enabled_queue(reopen: bool) -> TestResult {
         .open(proof_dir.join(proof_file))?;
     let mut proof = json!({
             "gateway_pid":pid,
-            "gateway_binary":env!("CARGO_BIN_EXE_ng-gateway-bin"),
+            "gateway_binary":&gateway.binary,
             "gateway_exit":0,
             "sqlite": {"device":db.dev(),"inode":db.ino(),"process_restart_performed":false},
             "plugin": {"id":plugin_id,"kind":PLUGIN,"uploaded_sha256":env::var(IMAGE_SHA)?},

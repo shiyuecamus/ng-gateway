@@ -7,6 +7,7 @@ pub(crate) mod extension;
 mod latest_delivery;
 pub mod loader;
 pub mod manager;
+pub mod mapped_delivery_observation;
 mod native;
 pub(crate) mod observer;
 pub mod router;

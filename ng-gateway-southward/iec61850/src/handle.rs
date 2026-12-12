@@ -17,7 +17,9 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::{
-        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        output::CollectionOutput,
+        plan::CollectionPlan,
         CollectionContext, CollectionOutcome,
     },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
@@ -536,9 +538,12 @@ impl MmsCatalog {
             metadata_bytes,
         })
     }
-    fn indices(&self, items: &[CollectItem]) -> DriverResult<Vec<usize>> {
-        let mut result = Vec::new();
-        let mut seen = HashSet::new();
+    fn poll_bindings(
+        &self,
+        items: &[CollectItem],
+        count: usize,
+    ) -> DriverResult<Vec<(usize, usize)>> {
+        let mut result = Vec::with_capacity(count);
         for (device, points) in items {
             let actual = self
                 .devices
@@ -567,21 +572,22 @@ impl MmsCatalog {
                         "Collect point does not match immutable engineering",
                     ));
                 }
-                if !seen.insert(index) {
-                    return Err(config_error("Duplicate point in one poll attempt"));
-                }
-                result.push(index);
+                result.push((self.point_roots[index], index));
             }
+        }
+        result.sort_unstable();
+        if result.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(config_error("Duplicate point in one poll attempt"));
         }
         Ok(result)
     }
 }
 /// Precompiled immutable MMS polling plan holding pre-grouped root projections.
 #[derive(Debug)]
-struct CompiledMmsPlan {
+pub(crate) struct CompiledMmsPlan {
     cache_key: CollectionPlanCacheKey,
     devices: Box<[(i32, Arc<str>)]>,
-    roots: Arc<[(usize, Box<[usize]>)]>,
+    pub(crate) roots: Box<[(usize, Box<[usize]>)]>,
     point_count: u32,
     lease: ByteLease,
 }
@@ -599,7 +605,7 @@ impl CompiledProtocolPlan for CompiledMmsPlan {
 pub(crate) struct Job {
     /// Actual SDK projection storage stays in the queued/running owner.
     pub output: CollectionOutput,
-    pub roots: Arc<[(usize, Box<[usize]>)]>,
+    pub plan: Arc<CompiledMmsPlan>,
     pub context: CollectionContext,
     pub deadline: Instant,
     pub reply: Sender<DriverResult<CollectionOutcome>>,
@@ -813,38 +819,34 @@ impl SouthwardHandle for MmsHandle {
                 "report channels cannot start a polling collection",
             ));
         }
-        let indices = self.catalog.indices(items)?;
+        let count = items
+            .iter()
+            .try_fold(0usize, |sum, (_, p)| sum.checked_add(p.len()))
+            .ok_or(DriverError::DataAdmission)?;
         let point_count =
-            u32::try_from(indices.len()).map_err(|_| config_error("Poll point quota overflow"))?;
-        let mut devices = Vec::with_capacity(items.len());
-        let mut retained = mem::size_of::<CompiledMmsPlan>();
-        for (device, _) in items {
-            let name: Arc<str> = Arc::from(device.device_name());
-            retained = retained
-                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
-                .saturating_add(name.len());
-            devices.push((device.id(), name));
+            u32::try_from(count).map_err(|_| config_error("Poll point quota overflow"))?;
+        let fixed = PlanLayout::devices::<CompiledMmsPlan>(items).array::<usize>(count);
+        let mut lease = fixed.array::<(usize, usize)>(count).reserve(budget)?;
+        let pairs = self.catalog.poll_bindings(items, count)?;
+        let root_count = pairs.chunk_by(|a, b| a.0 == b.0).count();
+        let retained = fixed.array::<(usize, Box<[usize]>)>(root_count).bytes()?;
+        if !lease.grow(retained - fixed.bytes()?) {
+            return Err(DriverError::DataAdmission);
         }
-
-        let mut pairs = Vec::with_capacity(indices.len());
-        for index in indices {
-            pairs.push((self.catalog.point_roots[index], index));
+        let devices = items
+            .iter()
+            .map(|(device, _)| (device.id(), Arc::from(device.device_name())))
+            .collect();
+        let mut roots = Vec::with_capacity(root_count);
+        for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+            roots.push((group[0].0, group.iter().map(|(_, index)| *index).collect()));
         }
-        pairs.sort_unstable();
-        let mut roots = Vec::new();
-        for group in pairs.chunk_by(|left, right| left.0 == right.0) {
-            let root_points: Box<[usize]> = group.iter().map(|(_, index)| *index).collect();
-            retained = retained
-                .saturating_add(mem::size_of::<(usize, Box<[usize]>)>())
-                .saturating_add(root_points.len().saturating_mul(mem::size_of::<usize>()));
-            roots.push((group[0].0, root_points));
-        }
-
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        drop(pairs);
+        lease.shrink_to(retained);
         Ok(Arc::new(CompiledMmsPlan {
             cache_key: plan_key,
-            devices: devices.into_boxed_slice(),
-            roots: Arc::from(roots.into_boxed_slice()),
+            devices,
+            roots: roots.into_boxed_slice(),
             point_count,
             lease,
         }))
@@ -860,9 +862,9 @@ impl SouthwardHandle for MmsHandle {
                 "report channels cannot start a polling collection",
             ));
         }
-        let compiled = plan
-            .downcast_ref::<CompiledMmsPlan>()
-            .ok_or_else(|| config_error("Unexpected compiled IEC 61850 MMS collection plan"))?;
+        let compiled = Arc::clone(plan)
+            .downcast_arc::<CompiledMmsPlan>()
+            .map_err(|_| config_error("Unexpected compiled IEC 61850 MMS collection plan"))?;
         let live = self
             .live
             .load_full()
@@ -898,7 +900,7 @@ impl SouthwardHandle for MmsHandle {
                 live.tx
                     .send(Job {
                         output: output.with_permit(permit)?,
-                        roots: Arc::clone(&compiled.roots),
+                        plan: compiled,
                         context: context.clone(),
                         deadline,
                         reply,

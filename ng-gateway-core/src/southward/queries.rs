@@ -188,15 +188,6 @@ impl NGSouthwardManager {
         Some(out)
     }
 
-    /// Get the channel id for a specific device, if present in the index.
-    pub(crate) fn get_device_channel_id(&self, device_id: i32) -> Option<i32> {
-        self.runtime
-            .index
-            .devices
-            .get(&device_id)
-            .map(|entry| entry.config.channel_id())
-    }
-
     /// Get point metadata by `point_id`.
     ///
     /// # Performance
@@ -246,26 +237,6 @@ impl NGSouthwardManager {
             .device_name_index
             .get(device_name)
             .map(|entry| *entry.value())
-    }
-
-    /// Get collectable device IDs for a specific channel (enabled devices only).
-    pub fn get_collectable_device_ids(&self, channel_id: i32) -> Vec<i32> {
-        self.runtime
-            .index
-            .channel_devices
-            .get(&channel_id)
-            .map(|entry| entry.value().iter().copied().collect::<Vec<i32>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|device_id| {
-                self.runtime
-                    .index
-                    .devices
-                    .get(device_id)
-                    .map(|dev| dev.status == Status::Enabled)
-                    .unwrap_or(false)
-            })
-            .collect()
     }
 
     /// Collect connected devices for all channels that are currently online.

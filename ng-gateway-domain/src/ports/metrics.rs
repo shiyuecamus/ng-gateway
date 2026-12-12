@@ -8,6 +8,7 @@ use crate::{
     web::PrometheusTextPayload,
 };
 use async_trait::async_trait;
+use std::num::NonZeroU64;
 
 /// Runtime metrics for gateway, channel, device and application subscriptions.
 #[async_trait]
@@ -25,6 +26,12 @@ pub trait MetricsSource: Send + Sync + 'static {
 
     /// Check whether an application is installed in the current runtime.
     fn has_app(&self, app_id: i32) -> bool;
+
+    /// Capture the actor incarnation that supplies the application measurement.
+    fn app_incarnation(&self, app_id: i32) -> Option<NonZeroU64>;
+
+    /// Commit a ready transport write while all sampled application registrations are pinned.
+    fn admit_apps(&self, apps: &[(i32, NonZeroU64)], commit: &mut dyn FnMut()) -> bool;
 
     /// Sample one installed channel.
     fn channel_snapshot(&self, channel_id: i32) -> Option<ChannelStatsSnapshot>;

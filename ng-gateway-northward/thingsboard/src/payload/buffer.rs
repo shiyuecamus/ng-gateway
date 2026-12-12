@@ -44,7 +44,7 @@ impl Buffer {
     pub(super) fn reserve_to(&mut self, length: usize) -> NorthwardResult<()> {
         if length > self.limit {
             return Err(serialization_io(IoError::new(
-                StdErrorKind::InvalidData,
+                StdErrorKind::FileTooLarge,
                 "ThingsBoard JSON exceeds configured payload ceiling",
             )));
         }
@@ -85,7 +85,7 @@ impl Write for Buffer {
             .is_none_or(|length| length > self.limit)
         {
             return Err(IoError::new(
-                StdErrorKind::InvalidData,
+                StdErrorKind::FileTooLarge,
                 "ThingsBoard JSON exceeds configured payload ceiling",
             ));
         }
@@ -99,7 +99,9 @@ impl Write for Buffer {
 
 /// Preserve typed allocation refusal separately from a protocol serialization failure.
 pub(super) fn serialization_io(error: IoError) -> NorthwardError {
-    if error.kind() == StdErrorKind::OutOfMemory {
+    if error.kind() == StdErrorKind::FileTooLarge {
+        NorthwardError::UnsentPayloadTooLarge
+    } else if error.kind() == StdErrorKind::OutOfMemory {
         NorthwardError::MemoryAdmission { kind: error.kind() }
     } else {
         NorthwardError::SerializationError {
@@ -110,7 +112,9 @@ pub(super) fn serialization_io(error: IoError) -> NorthwardError {
 
 /// Retain the original serde error unless an admitted writer explicitly refused memory.
 pub(super) fn serialization(error: JsonError) -> NorthwardError {
-    if error.io_error_kind() == Some(StdErrorKind::OutOfMemory) {
+    if error.io_error_kind() == Some(StdErrorKind::FileTooLarge) {
+        NorthwardError::UnsentPayloadTooLarge
+    } else if error.io_error_kind() == Some(StdErrorKind::OutOfMemory) {
         NorthwardError::MemoryAdmission {
             kind: StdErrorKind::OutOfMemory,
         }

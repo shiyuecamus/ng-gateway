@@ -124,7 +124,10 @@ impl PolicySnapshot {
         cache_projection_key.copy_from_slice(&digest);
         Ok(EffectivePermissionProjection {
             allowed,
-            policy_generation: self.revision,
+            policy_generation: self
+                .revision
+                .try_into()
+                .map_err(|_| AuthError::InvalidSession)?,
             cache_projection_key,
         })
     }
@@ -470,7 +473,7 @@ mod tests {
         let admin_p1 = rev1.effective_projection(1, 1, &monitor_dev7)?;
         let viewer_p1 = rev1.effective_projection(2, 1, &monitor_dev7)?;
         assert!(admin_p1.allowed && viewer_p1.allowed);
-        assert_eq!(admin_p1.policy_generation, 1);
+        assert_eq!(admin_p1.policy_generation.get(), 1);
         assert_eq!(
             admin_p1.cache_projection_key, viewer_p1.cache_projection_key,
             "different role names with identical effective visibility must share projection key"

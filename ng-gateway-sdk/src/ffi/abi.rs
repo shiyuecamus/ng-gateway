@@ -67,6 +67,8 @@ pub const NG_STATUS_ETHERNET_STATE: u32 = 31;
 pub const NG_STATUS_CONTROL_AUTHORITY_REVOKED: u32 = 32;
 pub const NG_STATUS_CONTROL_STATE: u32 = 33;
 pub const NG_STATUS_CAPABILITY_UNSUPPORTED: u32 = 34;
+/// The delivery was too large and the receiver performed no external operation.
+pub const NG_STATUS_DELIVERY_UNSENT_TOO_LARGE: u32 = 35;
 pub const NG_ETHERNET_CAPTURE_LEASE: u32 = 1;
 pub const NG_ETHERNET_RUNTIME_LEASE: u32 = 2;
 pub const NG_REVOCATION_ADMIT: u32 = 1;

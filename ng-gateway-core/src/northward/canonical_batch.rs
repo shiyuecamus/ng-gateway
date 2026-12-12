@@ -9,6 +9,11 @@ use ng_gateway_models::{
     sample::{Freshness, PointSample, SampleOrigin},
 };
 use ng_gateway_sdk::{
+    delivery_view::{
+        BorrowedAttributes, BorrowedMetadata, BorrowedTelemetry, DeliverySelection, DeliveryView,
+        SampleSliceView,
+    },
+    ingress::IngressGeneration,
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
@@ -18,7 +23,7 @@ use ng_gateway_sdk::{
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(test)]
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroU32};
 use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
@@ -70,10 +75,10 @@ impl RevisionToken {
 pub(crate) struct CanonicalPointEntry {
     /// Owning device database identifier.
     pub(crate) device_id: i32,
-    /// Authoritative generational device handle (`None` for synthetic unit fixtures).
-    pub(crate) device_key: Option<DeviceKey>,
-    /// Authoritative generational point handle (`None` for synthetic unit fixtures).
-    pub(crate) point_key: Option<PointKey>,
+    /// Authoritative generational device handle.
+    pub(crate) device_key: DeviceKey,
+    /// Authoritative generational point handle.
+    pub(crate) point_key: PointKey,
     /// Fixed point scope bound at configuration activation.
     pub(crate) scope: SnapshotScope,
     /// Point database identifier.
@@ -104,6 +109,7 @@ impl CanonicalPointEntry {
     }
 
     /// Build a `NorthwardData` envelope containing `samples` using this entry's frozen context.
+    #[cfg(test)]
     pub(crate) fn build_envelope(&self, samples: Vec<PointSample>) -> NorthwardData {
         envelope_for_scope(
             self.device_id,
@@ -116,6 +122,78 @@ impl CanonicalPointEntry {
     }
 }
 
+/// Frozen destination selection. Only the index of shared entries is per attempt.
+#[derive(Debug)]
+pub(super) struct SelectedPoints {
+    pub context: Arc<CanonicalPointEntry>,
+    pub entries: Vec<Arc<CanonicalPointEntry>>,
+}
+
+impl DeliverySelection for SelectedPoints {
+    fn sample(&self, index: usize) -> Option<&PointSample> {
+        self.entries.get(index).map(|entry| &entry.sample)
+    }
+
+    fn view(&self) -> DeliveryView<'_> {
+        let head = &self.context;
+        let values = SampleSliceView::Selected {
+            owner: self,
+            len: self.entries.len(),
+        };
+        if head.scope == SnapshotScope::Telemetry {
+            return DeliveryView::Telemetry(BorrowedTelemetry {
+                device_id: head.device_id,
+                device_name: &head.device_name,
+                timestamp: head.timestamp,
+                values,
+                metadata: BorrowedMetadata::Map(&head.metadata),
+            });
+        }
+        let mut groups = [SampleSliceView::Slice(&[]); 3];
+        groups[head.scope.envelope_group()] = values;
+        let [client_attributes, shared_attributes, server_attributes] = groups;
+        DeliveryView::Attributes(BorrowedAttributes {
+            device_id: head.device_id,
+            device_name: &head.device_name,
+            timestamp: head.timestamp,
+            client_attributes,
+            shared_attributes,
+            server_attributes,
+        })
+    }
+}
+
+/// Source proof computed once when the shared batch is built.
+#[derive(Debug, Default, Clone, Copy)]
+enum CurrentSource {
+    #[default]
+    NoCurrent,
+    Current(IngressGeneration),
+    Mixed,
+}
+
+impl CurrentSource {
+    fn observe(&mut self, sample: &PointSample) {
+        if sample.freshness != Freshness::Current {
+            return;
+        }
+        *self = match (sample.origin.config_epoch, sample.origin.session_epoch) {
+            (Some(config_epoch), Some(session_epoch)) => {
+                let next = IngressGeneration {
+                    config_epoch,
+                    session_epoch,
+                };
+                match *self {
+                    Self::NoCurrent => Self::Current(next),
+                    Self::Current(previous) if previous == next => Self::Current(next),
+                    _ => Self::Mixed,
+                }
+            }
+            _ => Self::Mixed,
+        };
+    }
+}
+
 /// Single immutable canonical sample batch constructed once from southward state
 /// and shared across all subscribed northward sinks (P06.2).
 #[derive(Debug)]
@@ -123,7 +201,7 @@ pub(crate) struct CanonicalSampleBatch {
     /// Owning device database identifier.
     pub(crate) device_id: i32,
     /// Whether any sample in this batch carries `Freshness::Current`.
-    pub(crate) has_current: bool,
+    current_source: CurrentSource,
     /// Shared per-point canonical entries with pre-computed exact sizes.
     pub(crate) entries: Box<[Arc<CanonicalPointEntry>]>,
     /// Pre-computed whole-batch serialized byte estimate across all scopes.
@@ -133,6 +211,14 @@ pub(crate) struct CanonicalSampleBatch {
 }
 
 impl CanonicalSampleBatch {
+    pub(super) fn source_matches(&self, active: Option<IngressGeneration>) -> bool {
+        match self.current_source {
+            CurrentSource::NoCurrent => true,
+            CurrentSource::Current(epoch) => Some(epoch) == active,
+            CurrentSource::Mixed => false,
+        }
+    }
+
     /// Build a canonical batch directly from one immutable [`DefaultStateVersion`]
     /// for either a dirty offset slice (`Some`) or a full-device replay (`None`).
     pub(crate) fn from_state_version(
@@ -151,7 +237,7 @@ impl CanonicalSampleBatch {
         let context_fingerprint = compute_context_fingerprint(&dev.device_name, &empty_metadata);
         let mut scope_overhead: [Option<usize>; 4] = [None; 4];
         let mut entries: Vec<Arc<CanonicalPointEntry>> = Vec::new();
-        let mut has_current = false;
+        let mut current_source = CurrentSource::default();
         let mut has_telemetry = false;
         let mut has_attributes = false;
         let mut total_sample_bytes = 0usize;
@@ -163,9 +249,7 @@ impl CanonicalSampleBatch {
                 return;
             }
             let sample = view.to_point_sample();
-            if sample.freshness == Freshness::Current {
-                has_current = true;
-            }
+            current_source.observe(&sample);
             match scope {
                 SnapshotScope::Telemetry => has_telemetry = true,
                 SnapshotScope::ClientAttribute
@@ -195,8 +279,8 @@ impl CanonicalSampleBatch {
             total_sample_bytes = total_sample_bytes.saturating_add(sample_bytes);
             entries.push(Arc::new(CanonicalPointEntry {
                 device_id: dev.device_id,
-                device_key: Some(dev.key),
-                point_key: Some(view.meta.key),
+                device_key: dev.key,
+                point_key: view.meta.key,
                 scope,
                 point_id: view.meta.point_id,
                 token: RevisionToken {
@@ -250,7 +334,7 @@ impl CanonicalSampleBatch {
 
         Some(Arc::new(Self {
             device_id: dev.device_id,
-            has_current,
+            current_source,
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
             envelope_count,
@@ -281,23 +365,32 @@ impl CanonicalSampleBatch {
         let overhead = measure_json_bytes(&empty_env, MAX_CANONICAL_MEASURE_BYTES)
             .map_err(|_| "failed to measure envelope")?;
         let mut entries = Vec::with_capacity(samples.len());
-        let mut has_current = false;
+        let mut current_source = CurrentSource::default();
         let mut total_sample_bytes = 0usize;
         let mut seen = HashSet::with_capacity(samples.len());
         for (sample, semantic, observation) in samples {
             if semantic == 0 || !seen.insert((scope, sample.point_id)) {
                 return Err("snapshot has invalid or repeated revision identities");
             }
-            if sample.freshness == Freshness::Current {
-                has_current = true;
-            }
+            current_source.observe(&sample);
             let sample_bytes = measure_json_bytes(&sample, MAX_CANONICAL_MEASURE_BYTES)
                 .map_err(|_| "failed to measure sample")?;
             total_sample_bytes = total_sample_bytes.saturating_add(sample_bytes);
             entries.push(Arc::new(CanonicalPointEntry {
                 device_id,
-                device_key: None,
-                point_key: None,
+                device_key: DeviceKey::new(
+                    u32::try_from(device_id).map_err(|_| "invalid device")?,
+                    NonZeroU32::MIN,
+                ),
+                point_key: PointKey::new(
+                    u32::try_from(sample.point_id).map_err(|_| "invalid point")?,
+                    u32::try_from(device_id)
+                        .ok()
+                        .and_then(|id| id.checked_mul(4))
+                        .and_then(|id| id.checked_add(scope as u32 + 1))
+                        .and_then(NonZeroU32::new)
+                        .ok_or("invalid fixture incarnation")?,
+                ),
                 scope,
                 point_id: sample.point_id,
                 token: RevisionToken {
@@ -321,7 +414,7 @@ impl CanonicalSampleBatch {
         let envelope_count = usize::from(!entries.is_empty());
         Ok(Arc::new(Self {
             device_id,
-            has_current,
+            current_source,
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
             envelope_count,

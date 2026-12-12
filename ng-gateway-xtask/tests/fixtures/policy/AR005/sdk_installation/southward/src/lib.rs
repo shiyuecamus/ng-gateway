@@ -7,6 +7,7 @@ use ng_gateway_models::{
         binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
         phase::ControlSendPhase,
     },
+    key::SnapshotScope,
     sample::PointSample,
     value::{data_type::DataType, NGValue},
 };
@@ -114,7 +115,7 @@ impl RuntimeDevice for Device {
 }
 
 #[derive(Debug)]
-struct Point(PointModel, u16);
+struct Point(PointModel, u16, SnapshotScope);
 
 impl RuntimePoint for Point {
     fn id(&self) -> i32 {
@@ -131,6 +132,9 @@ impl RuntimePoint for Point {
     }
     fn r#type(&self) -> DataPointType {
         self.0.r#type
+    }
+    fn snapshot_scope(&self) -> SnapshotScope {
+        self.2
     }
     fn data_type(&self) -> DataType {
         self.0.data_type
@@ -162,6 +166,7 @@ struct Unit {
 #[serde(deny_unknown_fields)]
 struct Register {
     address: u16,
+    scope: Option<SnapshotScope>,
 }
 
 #[derive(Default)]
@@ -207,7 +212,14 @@ impl SouthwardModelConverter for Configuration {
                 "The reference register uses an untransformed UInt16",
             ));
         }
-        Ok(Arc::new(Point(model, register.address)))
+        let scope = register.scope.unwrap_or(match model.r#type {
+            DataPointType::Telemetry => SnapshotScope::Telemetry,
+            DataPointType::Attribute => SnapshotScope::ClientAttribute,
+        });
+        if (scope == SnapshotScope::Telemetry) != (model.r#type == DataPointType::Telemetry) {
+            return Err(invalid("register scope and category disagree"));
+        }
+        Ok(Arc::new(Point(model, register.address, scope)))
     }
 
     fn convert_runtime_action(&self, _: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
@@ -395,7 +407,11 @@ impl SouthwardHandle for RegisterHandle {
     }
 
     fn session_capabilities(&self) -> Option<SessionCapabilities> {
-        Some(SessionCapabilities::static_protocol(1, 1))
+        Some(SessionCapabilities {
+            max_items_per_request: 1,
+            max_in_flight_requests: 1,
+            ..SessionCapabilities::static_default()
+        })
     }
 
     fn compile_collection_plan(
@@ -405,12 +421,26 @@ impl SouthwardHandle for RegisterHandle {
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let count: usize = items
+            .iter()
+            .map(|(_, points)| points.iter().filter(|p| p.readable()).count())
+            .sum();
+        let mut retained = mem::size_of::<CompiledRegisterPlan>() + 2 * mem::size_of::<usize>();
+        for (device, _) in items {
+            retained = retained
+                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
+                .saturating_add(
+                    (device.device_name().len() + 2 * mem::size_of::<usize>())
+                        .next_multiple_of(mem::align_of::<usize>()),
+                );
+        }
+        retained =
+            retained.saturating_add(count.saturating_mul(mem::size_of::<CompiledRegisterItem>()));
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
         let mut devices = Vec::with_capacity(items.len());
-        let mut reads = Vec::new();
-        let mut retained = mem::size_of::<CompiledRegisterPlan>();
+        let mut reads = Vec::with_capacity(count);
         for (device, points) in items {
             let name: Arc<str> = Arc::from(device.device_name());
-            retained = retained.saturating_add(mem::size_of::<(i32, Arc<str>)>() + name.len());
             devices.push((device.id(), name));
             for point in points.iter().filter(|point| point.readable()) {
                 let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
@@ -422,9 +452,7 @@ impl SouthwardHandle for RegisterHandle {
             }
         }
         retained = retained.saturating_add(reads.len() * mem::size_of::<CompiledRegisterItem>());
-        let lease = budget
-            .reserve(retained)
-            .ok_or(DriverError::DataAdmission)?;
+        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
         Ok(Arc::new(CompiledRegisterPlan {
             cache_key: plan_key,
             devices: devices.into_boxed_slice(),

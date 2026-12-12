@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "phase": "P01",
-  "updated_at_utc": "2026-12-02T09:06:45Z",
+  "updated_at_utc": "2026-12-09T19:33:35Z",
   "authority": {
     "plan": "Phase-01 V2",
     "approved": true,
@@ -3012,7 +3012,7 @@
           ],
           "kind": "free_function",
           "item": "batch_pruning_visits_each_slot_once_and_retains_exact_namespaces",
-          "source_sha256": "76d0864b29cb971681c01c46e098a87f874741e3a4fc6cbfcfa9e1046f318e66",
+          "source_sha256": "395db8c9fba17f3703ad60433682c4a0ef02df1e986dc20719fab1fa85603d7f",
           "reason": "用多设备与多作用域队列核对剩余 ready 项、占用以及实际保留后的扫描。"
         },
         {
@@ -3023,7 +3023,7 @@
           ],
           "kind": "free_function",
           "item": "expired_pruning_roster_preserves_new_unissued_delivery",
-          "source_sha256": "bf24a58ce863853d437af2fe99512f07f168858421073be8be5b41dacb471246",
+          "source_sha256": "9826d7249a96ff65b6a4d1d4842c6dfd65d86f6b8d244847348b15ccee83071f",
           "reason": "旧空快照清单与新接纳交错，拒绝旧清单后仍能签发新值。"
         },
         {
@@ -3291,7 +3291,7 @@
           "module": [],
           "kind": "free_function",
           "item": "tcp_mismatches_and_partial_adu_retire_owner_but_matched_exception_can_recover",
-          "source_sha256": "14a2ec3b401ff5e3659ab50417e712f1d5e601f8fa01d50f10c9ee5be06d37a0",
+          "source_sha256": "bccba464330392809eb34f9572a823e95bf9e300dd3910969220b4ffecd4a019",
           "reason": "分别验证 transaction、unit、function 不匹配或不完整 ADU 关闭实际 TCP owner，以及身份正确的 Modbus exception 保留同一连接并成功重读。两类拒绝路径具有不同连接结局。"
         },
         {
@@ -3300,7 +3300,7 @@
           "module": [],
           "kind": "free_function",
           "item": "complete_large_fields_aliases_last_address_and_all_orders_use_each_pdu_once",
-          "source_sha256": "ab58ac2c3619b4b9bdd7ab91a95f0d3596a2396afc22919fa552c7c920fda4c7",
+          "source_sha256": "0e16720f0db9267c0efac8dd8340ac345cd6e448d8e7999d62de84162994e990",
           "reason": "136 寄存器字段精确分两个 PDU。别名共享完整值和接收时间，最后地址 65535 可读，四组字节序及字序分别断言，额外请求会失败。"
         },
         {
@@ -3309,7 +3309,7 @@
           "module": [],
           "kind": "free_function",
           "item": "a_failed_later_pdu_never_publishes_zero_filled_or_partial_original_fields",
-          "source_sha256": "c9e9dfd014c236fa018a5171b3e3ca90652061c6d7629018e7149c17317b059e",
+          "source_sha256": "e2daf979c1e1dc6db0c0dd1a4c3dbeba50f1685d9eef1394ff33deba0b707a4e",
           "reason": "首段成功后，末段空载荷、规范 exception、错 transaction 或非法长度均拒绝返回完整 CollectionOutcome，禁止把已读前缀补零或当完整字段。规范 exception 单独保留连接。"
         },
         {
@@ -3318,7 +3318,7 @@
           "module": [],
           "kind": "free_function",
           "item": "invalid_field_shape_or_address_is_denied_before_any_wire_byte",
-          "source_sha256": "9f857e9eb7a7fafca0ba60f5c40a140911dd0076777b7832b0393f0cb2f001b2",
+          "source_sha256": "7ccba2c31479987a186840737cc800e9d16108534c728e88aa1e8ccc3eb93d54",
           "reason": "分别覆盖地址溢出、零量、数据类型数量不符和不合法功能码组合。拒绝发生在发送前，原连接仍可用。字段形状与地址范围是两类不同预检。"
         },
         {
@@ -3676,7 +3676,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_partial_gateway_activation_retires_before_failed_ui_start_returns",
-          "source_sha256": "6b91bcbb06c127623a6b5f28f0bb9c6aaf9adcd15d36daed45215adb395ae8b8",
+          "source_sha256": "b8acc309a5c63b43fa60173ff2c7bd1ce61cf7ae9badf74be3d720ea6abb2028",
           "reason": "以实际宿主走到 UI 准备失败。读取生命周期诊断与未就绪状态，确认原安装标记保留并重新验证恢复路径的正常就绪。"
         },
         {
@@ -3685,7 +3685,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_original_startup_deadline_never_publishes_ready",
-          "source_sha256": "f0714adc90b47c2375074a3523a3ba77f02e71912d35323934f485a31d9f2736",
+          "source_sha256": "65099b48a0d89ad84ab069b0109e4d435a7d09da4f0c533123197e0f9bc57c19",
           "reason": "独立宿主实际启动，退出码或日志保留原 Startup 期限。入口未布置全部已激活所有者，且 readiness 保持未成功。"
         },
         {
@@ -3730,7 +3730,7 @@
           "module": [],
           "kind": "free_function",
           "item": "rejects_missing_malformed_and_unknown_configuration",
-          "source_sha256": "1b3da554beece448453e45ae9c0ad981116deffecaacf7393571821d82664a4f",
+          "source_sha256": "b8ffd69e65d677cc4e852344fb3a44219dd6d78b1fd8070035090e477556b5ce",
           "reason": "真实 CLI 分别拒绝缺文件、畸形 TOML 和无效配置键。具体受管执行池边界及诊断随用例记录。"
         },
         {
@@ -3748,7 +3748,7 @@
           "module": [],
           "kind": "free_function",
           "item": "anonymous_none_client_writes_control_only_iec_point",
-          "source_sha256": "ef5df2eb6cc01486196f915c0af522836097d31b7b14ec61b4f46c2ecf3e9555",
+          "source_sha256": "c058cb2cff8e6f28de3e619bd37c8ed5411768e922bd7cc2d5b17011fc544b99",
           "reason": "独立 OPC UA 客户端用 None 安全模式和 anonymous token 查命名空间，正例要求 IEC enhanced control 写 Good，撤销/重订阅时读 BadNodeIdUnknown 或恢复，并实际等待 session owner。保留跨协议和身份限定。"
         },
         {
@@ -5912,7 +5912,7 @@
           ],
           "kind": "free_function",
           "item": "disabled_offline_buffer_cannot_reserve_ordinary_events",
-          "source_sha256": "e7c8a84bb8b227871830fd7ad1f17070d720fcfb02991df71c8839c3eb765d3a",
+          "source_sha256": "0e1ecd8ada702b25b3807c2fbcb82038d445f9ec6a684b02cf710a782bb44f3c",
           "reason": "Off-line buffer 禁用只阻止 ordinary events quota，不影响已需要的受控原事件。"
         },
         {
@@ -5923,7 +5923,7 @@
           ],
           "kind": "free_function",
           "item": "quota_progress_counts_only_exact_current_native_completions",
-          "source_sha256": "62aa5c61791cf0c3334114ca2b96d338f6f13048a37165841ad294a042b7ffb0",
+          "source_sha256": "f2f54abe4aa700c32f7ceac6227a0b47a4104b04223c6595b001f92231941b8b",
           "reason": "未完成和错误匹配回执不推进当前水位。真实传输 flush、broker ACK 和本地 apply 分开保存计数与完成时间。"
         },
         {
@@ -5934,7 +5934,7 @@
           ],
           "kind": "free_function",
           "item": "pending_delivery_age_uses_admission_and_exact_progress_across_revisions",
-          "source_sha256": "271dd68e65d3ba895dfec62f7cdff8e183ed24219814b739b4081ad4a571653a",
+          "source_sha256": "4139b6b55700298846710fbe2397de53b503952611f2ea53fd7f9707e3d6d16d",
           "reason": "以最早仍待处理的接纳时间和实际进度计算年龄。跨后续 revision、暂时无进度和最终清空均检查原时间基准。"
         },
         {
@@ -5945,7 +5945,7 @@
           ],
           "kind": "free_function",
           "item": "lifecycle_replay_is_work_only_until_its_event_retires",
-          "source_sha256": "24eb472ad652e7d4342cad009f51960ad491d63720f711246e84df467197008a",
+          "source_sha256": "32ea7aac031a522a8e596e06c20e2daf292821bb130f449b6f6482573ad7de00",
           "reason": "生命周期 replay 只计 pending work，到实际 event release 退后不再识别 work。"
         },
         {
@@ -5956,7 +5956,7 @@
           ],
           "kind": "free_function",
           "item": "old_ack_cannot_clear_new_latest_and_one_point_has_one_attempt",
-          "source_sha256": "054a6241658c7bcb9fe4624ff06e010c2d59f951e7355e412b0e4410459fcf6f",
+          "source_sha256": "0e6c0aad75f85b4276785c2bbacb36064e67c7245bc6f743b23c1d9db24293ec",
           "reason": "同一点第二次更新进入 latest 后，旧回执只结束原 attempt，每个点仍只允许一个在途且新值仍可派发。"
         },
         {
@@ -5967,7 +5967,7 @@
           ],
           "kind": "free_function",
           "item": "failed_unchanged_value_retries_without_another_observation",
-          "source_sha256": "2c897028c9f79b808aafa18a4e83dd20a9557e2aee3f76e0dcf3722590b22646",
+          "source_sha256": "d71d565bd9256e2494ba64a641310777bc252f5f75886d1d8715055e64b62ca5",
           "reason": "暂时拒绝后使用原 retry 时钟重新派发同一值，具有独立票据，不依赖外部产生下一次 Observation。"
         },
         {
@@ -5978,7 +5978,7 @@
           ],
           "kind": "free_function",
           "item": "reconnect_replays_full_latest_and_discards_old_receipts",
-          "source_sha256": "7c82477ff095140da59cae02b43f6a8d44cdac6cc512f7041da26c671fee241b",
+          "source_sha256": "051592fc26dbfd9a4bddf5fb2a9a3808a30452c82c16a8dcfca67a06700437d6",
           "reason": "换会话要重新发送两个点的全量现值；过期会话 ACK 无权影响重放的现值或其终态。"
         },
         {
@@ -5989,7 +5989,7 @@
           ],
           "kind": "free_function",
           "item": "bounds_reject_entire_snapshot_without_partial_admission",
-          "source_sha256": "ec694f3d1ffe8b307804f917250e455b5ca15b8a50574a979f295ce41ccdf593",
+          "source_sha256": "6585aa3782348f7d3a36e196005ea511c60af5a0f5a79e3031cbb4f246e74f0b",
           "reason": "容量不足和畸形快照均整批拒绝，原点位与额度无部分变化。再核对已接准入后的使用、峰值、拒绝计数及退回。"
         },
         {
@@ -6000,7 +6000,7 @@
           ],
           "kind": "free_function",
           "item": "lifecycle_confirmation_is_a_barrier_for_snapshot_submission",
-          "source_sha256": "5ff8f39243c307fda071129006c4dcaadbec8327922ba2256d7e1766c13d79d1",
+          "source_sha256": "415cd13af6ac11211bd6c0e00ba64272bc002e6d453b71c4964e6153156b5ec7",
           "reason": "原生 DeviceConnected 事件未确认时同一路径快照无法派发；确认回执通过后才取得快照 attempt。"
         },
         {
@@ -6011,7 +6011,7 @@
           ],
           "kind": "free_function",
           "item": "batch_pruning_then_readding_point_keeps_old_attempt_fenced",
-          "source_sha256": "906adebec59c5e27bb47adb648a9b711513aae84fc7a98d902ff607a250a862b",
+          "source_sha256": "20078c53caab4c76bd2aba5336eee4ef1e9377f42fc2aa492e5ed3d08145b7d8",
           "reason": "删除并重加点改变了可确认 scope，去掉的原 attempt 不能提前确认新点或清除原修订的屏障。"
         },
         {
@@ -6022,7 +6022,7 @@
           ],
           "kind": "free_function",
           "item": "not_applicable_is_preserved_as_its_own_confirmation_kind",
-          "source_sha256": "5d4f4904631b91ce45c6dbab6bebd66fe0a0fbf663812cf3ea59a9b351279206",
+          "source_sha256": "cfc0966cd2fab5f7320fd8c5d3a3fb1ef47becd1b6d196bce0e768d2c3ac0a91",
           "reason": "明确的 NotApplicable 回执有独立分类。它结束原 attempt，但不误计真实传输或触发无意义 retry。"
         },
         {
@@ -6033,8 +6033,8 @@
           ],
           "kind": "free_function",
           "item": "payload_budget_and_scope_identity_are_independent",
-          "source_sha256": "e0f2029cab47c64999a27410bbcb1b916a2aa3b282b843575595da986c6ac90a",
-          "reason": "同样值的不同 scope 获得不同票据，过小 payload 限额独立拒绝并留下空 ledger。"
+          "source_sha256": "638cdb1966a9476842fd0593022e4b5f5ae42b9431a761835860c5988b1c804d",
+          "reason": "分别验证命名空间隔离，以及单点超出真实 ABI 帧上限时仅阻断该未发送的修订。"
         },
         {
           "package": "ng-gateway-core",
@@ -6044,7 +6044,7 @@
           ],
           "kind": "free_function",
           "item": "obsolete_large_value_encoding_failure_does_not_block_new_small_value",
-          "source_sha256": "6a6371c6ea3c1f7bca85a1cc995f48893ed675ae8fb95424f18ae1144bfb18f2",
+          "source_sha256": "a5498909719240d667e90a573c46c6461c24a3ef4f205fe564e21eacbe2da384",
           "reason": "旧大值的编码失败按其原票据重试策略处理，小的新修订按真实当前可用额度继续形成下一次发送。"
         },
         {
@@ -6055,7 +6055,7 @@
           ],
           "kind": "free_function",
           "item": "observation_cadence_does_not_retry_permanently_failed_semantic_revision",
-          "source_sha256": "ddeb06ed8bd376af11a4e3a310f78e25aec1fbf9f30784397effde048cfa477a",
+          "source_sha256": "c59c90702877dcdd0a99eb08fe2abe9677863b50ac7034d5a32525e3601aafd6",
           "reason": "周期性观察中相同语义版本的永久失败保持终结。确实变化后的新状态仍能派发。"
         },
         {
@@ -6185,7 +6185,7 @@
           ],
           "kind": "free_function",
           "item": "actual_prepared_binary_owner_retires_before_pending_credit_on_rollback",
-          "source_sha256": "3d6c2d09b65d1d1fed9027bcc2145a9edc493c046623495faa299dcf63dc795c",
+          "source_sha256": "26b50a3cf46dedea991b7b9c4e2436321d604e5db2e925457e44bcc892199570",
           "reason": "Rollback 中真实 prepared binary owner 先退，后释放 pending credit，保物理顺序。"
         },
         {
@@ -6196,61 +6196,6 @@
           "item": "visit_channel_runtime_driver_type",
           "source_sha256": "79d55cb6aeac26a5e9970cc30b566c4979f59e9109f0458f782c3568d2b59208",
           "reason": "只在原 runtime channel guard 持有时同步借出正在运行的驱动类型。名称明确区别持久化渠道配置和 quota 域里的实际 driver_type。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/src/southward/snapshot_cache/mod.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
-          "item": "steady_value_refreshes_receipt_without_creating_change",
-          "source_sha256": "8fffbec8e79337cb95ebe719d7f7ff88f51256f4c1de739ea2a62455378274d1",
-          "reason": "Steady 值已观察时间更新到1010，却不新增 change，区分 freshness witness 和变化。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/src/southward/snapshot_cache/mod.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
-          "item": "invalid_quality_and_freshness_are_visible_without_changing_value",
-          "source_sha256": "5b8e46294c8ef9762c73ecd8d1c6e9ba6665fb7090dfb09ac59bbe867293a55e",
-          "reason": "数值本身未变也要观察到 invalid quality 和 stale freshness，两类真实变化可投影。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/src/southward/snapshot_cache/mod.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
-          "item": "old_sessions_and_competing_sources_do_not_replace_state",
-          "source_sha256": "e14e2e98a48d555e83a303fb66e29f99c7cf400fac46515a92ac27d21cd14f76",
-          "reason": "旧 session 和竞争来源各返回 ObsoleteGeneration/ConflictingSource，已送状态不改。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/src/southward/snapshot_cache/mod.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
-          "item": "snapshot_revision_is_captured_with_its_value",
-          "source_sha256": "f6475773efccc3dc411a21522e88e302f12f3f2a5652a89bd5aa90146a80bcf9",
-          "reason": "Snapshot 的 value 与 revision=1/observation_revision=0 同次捕获，不能混不同时刻。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
-          "item": "steady_registered_values_survive_and_removed_points_are_pruned",
-          "source_sha256": "b43bd488f14ce10efc7bf545127bfe6dd8f6cd000383b1cf5ac8185fcb31291b",
-          "reason": "已注册 steady sample 仍留，点被移除后真实 retain_registered 删除该 telemetry。"
         },
         {
           "package": "ng-gateway-core",
@@ -7023,7 +6968,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_receipt_requires_a_committed_control_operation",
-          "source_sha256": "3d36d2878589eff6736a30c339c7ba9d61c43b963bc2ac8f8ccd757c8b26e253",
+          "source_sha256": "473a55bbf2ef0f238b799e5ff87f11316dab0be9d8a41fa5559e9136d5717ac4",
           "reason": "真实 native receipt 等 durable operation commit 才成立，transport 已存在但 future 仍 Pending。"
         },
         {
@@ -8760,7 +8705,7 @@
           "module": [],
           "kind": "free_function",
           "item": "snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other",
-          "source_sha256": "53a2e6f9e95ce06a4b314db0201ea426e744fe8be101061a606e4ba8b8f7480f",
+          "source_sha256": "b968bc32226d5042c2e417952673d720a598fe7900f838237c7800bf3d6f8982",
           "reason": "同时推进快照、通知、生命周期和 RPC，保持每类数据实际投递。单独阻塞其中一条时原其他队列仍有响应。"
         },
         {
@@ -8769,7 +8714,7 @@
           "module": [],
           "kind": "free_function",
           "item": "session_repair_replays_latest_and_stop_joins_pending_receipts",
-          "source_sha256": "36850fe9bc7269687f6958b0a80208fc2f9a36e25fc18f96417f1d52970cbb0d",
+          "source_sha256": "d7ca8d2b9333d09013d7484c13f0e822a3ce1d38f586ee5eb5b1b177f2049f87",
           "reason": "原配置被拒绝后不盲重试。新会话重放 latest 的第二值，停机阻塞至真实回执完成并回收任务。"
         },
         {
@@ -8778,7 +8723,7 @@
           "module": [],
           "kind": "free_function",
           "item": "northward_reconnect_reannounces_device_before_full_snapshot",
-          "source_sha256": "967a0178ba13a40db0cf9f1c21242e1eb1e020f649d5994fdfcef35c94d9ea4e",
+          "source_sha256": "f18e32625dbd55eb0ee93349903cd9935e18d0a53482de326b3e08fdb0f24b6d",
           "reason": "会话恢复后先重申原设备，必须确认后才全量重放快照。两步各有真实 attempt 和 ACK。"
         },
         {
@@ -8814,7 +8759,7 @@
           "module": [],
           "kind": "free_function",
           "item": "saturated_gateway_returns_rejections_to_the_exact_source_without_execution",
-          "source_sha256": "ac17843c49259e793625a07661086679111a10c5bad93208445b100190627df3",
+          "source_sha256": "c9f9e17822053da446615d8a9239e4e76313f8896ede286ad741245231ae9167",
           "reason": "宿主饱和时返回原 correlation \"rejected-write\" 与 Rejected，只送原 source，不进执行。"
         },
         {
@@ -8841,7 +8786,7 @@
           "module": [],
           "kind": "free_function",
           "item": "replies_use_additional_tickets_without_crossing_ordinary_lifecycle_order",
-          "source_sha256": "ae7d927ee5952a121446335d37fe87d003fd3b6474662260a59c586c982ec537",
+          "source_sha256": "91e5273a798ca8baf7c7a49859c1699d6a3091a6c23c38da5b2dbc36a9b2f0a0",
           "reason": "用普通快照和 RPC 响应交错确认。回复扩展出票资格，普通设备事件和快照仍依其原序交付。"
         },
         {
@@ -8859,7 +8804,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reply_ledger_count_and_bytes_recover_independently_of_ordinary_saturation",
-          "source_sha256": "80e26f5042ff4c41739ca46f14e1bfa864c3ae9718891b3718bdedf1ea13ca72",
+          "source_sha256": "db701df1ea734b94077bf8b3e70f55711b339eeaabeb39857141a80d5820054f",
           "reason": "Reply ledger 的 count/bytes 可各自恢复，普通类拥塞中的两个 reserve 不被清掉。"
         },
         {
@@ -9246,7 +9191,7 @@
           "module": [],
           "kind": "free_function",
           "item": "actual_native_thingsboard_delivery_waits_for_original_puback",
-          "source_sha256": "1cd227d2844fbb60d4637d230391aba7517a165defbd94d2f21e452c6a889d22",
+          "source_sha256": "d3592dc684a29c93217a32e072314defdb9afb380de85e28f5d18acafe01da08",
           "reason": "真实 ThingsBoard 动态镜像通过原 MQTT 对端核对最终发布仍等待对应 PUBACK。同项的新增前置还核对同镜像的两个原配置可验证转换，并拒绝把运行实例误作配置。"
         },
         {
@@ -9255,7 +9200,7 @@
           "module": [],
           "kind": "free_function",
           "item": "actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown",
-          "source_sha256": "e3d5938c7cd1ec6600aaeac3c040430bc88404d30c5450963f4bbb42e6a002de",
+          "source_sha256": "5e14a4d9fec84e0bf63ab82d0169e30e1e0513af0bc1c2dcef4191980727af5b",
           "reason": "原生验收按此名加载 ThingsBoard 制品，对端放行 PUBACK 前后分别核状态，再等待停机退出。完整路径区分插件确认与主机发送。"
         },
         {
@@ -9264,7 +9209,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_reports_preserve_app_state_and_metrics",
-          "source_sha256": "84d9f6e0d08e0f2aecd895c9f18f7a2eca0c1e66366621c6d50b4ef97f316f6e",
+          "source_sha256": "6a9c4c0575af0610659ad74b66276e8991a7075dad936858716788e1f67cb3bb",
           "reason": "Native report 的 AppActor state Connected、attempt 与实际 metrics 成对更新，版本不混。"
         },
         {
@@ -9372,7 +9317,7 @@
           "module": [],
           "kind": "free_function",
           "item": "compiled_wire_into_real_receiver",
-          "source_sha256": "228ffff76b35ebe824357fd368358f95ae17d7c2c1adbfc8bc75db668feeb9ef",
+          "source_sha256": "d2e36e5c18e6d2a76b8ce1cb306611a45c5ae2592c90948c456af0dab4c8f7ad",
           "reason": "主动把编译后的 wire frame 喂给生产 receiver，assert freshness Current 及样本状态；区分编译与真实入口，留具名回证函数。"
         },
         {
@@ -9381,7 +9326,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_owns_local_catalog_until_its_retired_source_is_destroyed",
-          "source_sha256": "3c3d78bf3ebe641c1186a40cb4f231a7be636d047aa7177fe5445648f3ebf0b1",
+          "source_sha256": "3c9bb9b9f1236d224015ea860c4f0842e693da09564e58c0603f2707afa50a21",
           "reason": "真实 source 退休但 retained receiver/catalog graph identity Arc 仍活直到 owner drop。"
         },
         {
@@ -9417,7 +9362,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_source_group_expires_an_independent_source_during_continuous_healthy_input",
-          "source_sha256": "2ce2dcbf0f7093984f4b1826a1c2c82c2899ca725b40b96ce60e027ad0775cc8",
+          "source_sha256": "3d132cd69ce1061a9290d41e2364af94f7af30e625e0ef9fb51004e06cd84fdc",
           "reason": "连续其他源有数据时仍按各源时钟推进，独立源可以真实过期且 scheduled上界2。"
         },
         {
@@ -9426,7 +9371,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_source_group_preserves_healthy_peers_after_one_host_projection_is_rejected",
-          "source_sha256": "a5fe079634f4c644dae045606f7cc8db2f739b3b6b68a8e11cade728572d96a1",
+          "source_sha256": "68015bc711e804606c6077f722187e2731d8348eb35d06eea7064340a7d639e4",
           "reason": "一个 actual projection 被 host 拒回 Recovering/counter=1，不污染同 group 健康其他源。"
         },
         {
@@ -9444,7 +9389,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_preserves_full_quality_member_time_and_owned_bytes_through_tal",
-          "source_sha256": "e5cd276bb2f3f5ff3b5cbd739cf51161dea37eb0202c665206349abb67c89231",
+          "source_sha256": "6f18660db1bca05c660b30b1ac4329dddd4deec5a3fb550edb56657ce3433afd",
           "reason": "真实 GOOSE frame 正常 Current，完整 member quality/time/实际 bytes owner 越过 TAL 再退休。"
         },
         {
@@ -9453,7 +9398,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_capture_retirement_preserves_evidence_and_retries_refused_withdrawal",
-          "source_sha256": "8f707fe71afa0715ad93ed271628d28b36dbf5ee6c5d0e8565e3aafab694ce8b",
+          "source_sha256": "9486a375d4452ca190d040230f6a69ac328c06926cd9b2dc6472cac19e0a17eb",
           "reason": "Capture 退役保原 evidence，withdraw 首次拒后保 Recovering 以便下一复验，不假清状态。"
         },
         {
@@ -9462,7 +9407,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_generation_retirement_withdraws_all_points_without_replaying_a_rejected_batch",
-          "source_sha256": "3bb93a64a7065fd1462f9f6fd8bfc5c4d9cfc0c3111fe1de88b1d7205a6efe39",
+          "source_sha256": "ea05c0cf1df7a4db3c0122538495000a382e4dc478709d3ce7b982d43432cc56",
           "reason": "原 generation retire 需撤回所有点，拒绝 batch 不能重播已完成物理内容。"
         },
         {
@@ -9471,7 +9416,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_generation_retirement_preserves_a_newer_connection_and_rejects_a_foreign_scope",
-          "source_sha256": "c1825ec7473f3e112caf302f16efba663b24c4dc57d606ff1befce557b909fdc",
+          "source_sha256": "27ae44b7d7292d6bebdf651ffbad201d71e39181e9e67e7a4d65789333c67558",
           "reason": "旧 retirement 不能更改较新连接采样，外来 scope 请求另得实际拒绝。"
         },
         {
@@ -9480,7 +9425,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_cannot_publish_partial_current_when_one_projected_point_is_absent",
-          "source_sha256": "cc26f5c5a1ffd54ed5e228dfb6acf9116169fae5e397d3acf871359aecbbad3f",
+          "source_sha256": "1c7b2d55cd3c691161ea37b6e329664d3e392b8cf5d74bf5c54a5a7bdb077831",
           "reason": "整 batch 缺一个真实 projected point 时不能发布其它点 Current，Receiver 保 Recovering。"
         },
         {
@@ -9489,7 +9434,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_rejects_an_old_capture_generation_without_rebinding_its_source",
-          "source_sha256": "3401af6ed7fa059aba082c0e45d50726b267e8fbbd937619e050b6eb8f31141e",
+          "source_sha256": "05e54039dc765732870990785817a89c1d5dfb91ebcbbf7d77331eb6d06ee1fe",
           "reason": "旧 capture generation 的 frame 被拒，原 source 仍处恢复，不自动移绑新来源。"
         },
         {
@@ -9507,7 +9452,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_reuses_unchanged_samples_under_an_exact_live_output_reservation",
-          "source_sha256": "66aed0a830c313a6c9debf464ee6312952836dbe94389d2bc1ab66afe50e316f",
+          "source_sha256": "5e747645ec12fa3db8f1b76adf4b6660307d02a7d1887a3c8ad3a317b7cac7f8",
           "reason": "同样本可在实际 output reservation 中复用，不增加 pool.wire_charge。"
         },
         {
@@ -9516,7 +9461,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_finishes_late_host_receipts_with_stale_values_and_original_member_evidence",
-          "source_sha256": "b1b4cce78ab1da50c614f403cba7150637f45d087b8c518cc8b673d16908742d",
+          "source_sha256": "6c64ab47f1d163a8a2c014b0f40c9c52ccefcc8196cb11427eaf399815a575e0",
           "reason": "Host receipt 晚完成得 Delivered Expired，原值/真实 member evidence 保留而标 stale。"
         },
         {
@@ -9525,7 +9470,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_receiver_projects_nested_arrays_and_distinct_companion_members_across_devices",
-          "source_sha256": "91d9be78fe6273ce3f9c0801dfcd481953ab66cfb6afc8eb4a285cf74f538705",
+          "source_sha256": "1f55c033c2fbc37a5cb13f2d10f5ef50af069920208bbe1c52caef17f00195b2",
           "reason": "Nested arrays 的 projection 在两设备保值不同，companion members 依各实际点关系。"
         },
         {
@@ -9534,7 +9479,7 @@
           "module": [],
           "kind": "free_function",
           "item": "real_core_receipt_seals_all_projected_points_with_the_exact_source_generation",
-          "source_sha256": "8db4ae1814a658ac35f833e3966676b2e9134373cc6f2936c88b832505bfe757",
+          "source_sha256": "8bae71198a0212f1f2f6203f9bbb94bba4c80a102845da5b2bff3796b7e0f755",
           "reason": "Core 真实 receipt accepted_samples=2 绑定精确 source generation 才可封成 Active。"
         },
         {
@@ -9543,7 +9488,7 @@
           "module": [],
           "kind": "free_function",
           "item": "actual_early_host_receipt_processed_after_tal_requires_stale_with_values_preserved",
-          "source_sha256": "79a5575d8f2d055784b00ec8b83cf2a5b2fe6af1927233ba8e8a9a522e7a10cd",
+          "source_sha256": "218339a1504ff7db923bcd2894ff19675638c2cbf99bbe5b6d9d2de3679a4bb2",
           "reason": "早接原 receipt 2样本但处理晚于 TAL，保原 evidence/值且最终 Stale。"
         },
         {
@@ -9561,7 +9506,7 @@
           "module": [],
           "kind": "free_function",
           "item": "a_lost_waiter_retains_the_candidate_until_the_real_original_host_receipt_is_reclaimed",
-          "source_sha256": "1beda03a64a242b988e138992cabf7b158dd4c753e6a152bb0282da84226fbbb",
+          "source_sha256": "6719719ab45ccd35058a22d4541a3d695afc13a6547f72e2ead1b2f6d1134ae8",
           "reason": "Lost waiter 不放 pending source backing，必须真的找回原 host receipt 才收束 epoch。"
         },
         {
@@ -9570,7 +9515,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_owned",
-          "source_sha256": "ad3cd18afd9f21241e1a7cc663f7342af1c82f6b4f17fdacbb360e028e9172da",
+          "source_sha256": "235d30ddb3aae939cba6e271b7154b35539e5861dab1c9ef47c4debb3f61a936",
           "reason": "真实 IEC native report GI/change/disconnect 流通过宿主，样本 dispatch 与 stale 都可重读。"
         },
         {
@@ -9579,7 +9524,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi",
-          "source_sha256": "d512f3c06b551a5dd5bdf9a86ecba23d5497b7b0d8cc5277837a93f3e92a6b44",
+          "source_sha256": "49ffc445ba70cabf1ff71336298cbe3b922e9ec7cdac52a0e3fb2af1ddb310f8",
           "reason": "Native IEC buffer overflow 先使旧实样本 stale，随后必须实际新 GI 才恢复 Current。"
         },
         {
@@ -9606,7 +9551,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_source_retirement_keeps_the_next_generation_current",
-          "source_sha256": "26686e4c262d82be0b9e71315fdad68863bf51f358f522b10817ea4c8bc972dd",
+          "source_sha256": "6613a5a26f579b8ec351d7126e4d21cbab67e72406782b70d4e829cf60822dfb",
           "reason": "Native retire 只接受当前精确 generation，不因 future token 误破坏下一连接。"
         },
         {
@@ -9615,7 +9560,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_point_batches_commit_only_through_the_original_channel",
-          "source_sha256": "81930f2736b0fd0ee491bdf5365580b8713e000efd5c56c69c03f52c8f20113f",
+          "source_sha256": "2a913f36fa4842f82a522368fe7f5f32ab91b2038bc446cd727e5483c62e1342",
           "reason": "Native point batch 仅可经原 Channel 输入，实际 receipt=2，原 pending baseline 回归。"
         },
         {
@@ -9624,7 +9569,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule",
-          "source_sha256": "bee02a157a16c188c98803866fde1e53fb46f55f2339d125439a2070ae40fc22",
+          "source_sha256": "73f118bd25eea64680686c6c3666b8e42f73465da2d12c374766594f0f90d7cf",
           "reason": "Native patch 只对正确 baseline 做原子 merge，任一非法 update 不清原 quota。"
         },
         {
@@ -9633,7 +9578,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt",
-          "source_sha256": "d9e91ace7b8b3c6a848bfa071046ca44cab1fd0afa0bb452a6193cb0db235e7e",
+          "source_sha256": "1cf97f9570f40f1f33f4c5654817b3acbfc486eaa3844317046f15e568dbb62e",
           "reason": "原 native 样本期限涵盖实际接纳门。已经按时接纳的晚回执仍可报告原成功，而到期前未接纳的批次无快照。"
         },
         {
@@ -9651,7 +9596,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_sample_ingress_reuses_only_the_installed_sources_working_credit",
-          "source_sha256": "3caa5c24dc699d2f2f945ad685eafe258c6aa2d7b9f92ea092f3b00023b76c01",
+          "source_sha256": "d1066c336956adef94087c7ac04f3efe0d265476b9f785aa77117514433efc3e",
           "reason": "只有这次已安装 source 能使用自己的 work credit，foreign pending/domain 或另一 source 拒。"
         },
         {
@@ -9660,7 +9605,7 @@
           "module": [],
           "kind": "free_function",
           "item": "partial_reports_merge_only_into_matching_current_host_baselines",
-          "source_sha256": "b34a750d425a786e81bd5355b3d1ce364b7bc5749bcb7f4c58c74f5a72a4963f",
+          "source_sha256": "b6d5ca6f0d56aff614c9470072e40b36ba2d6a23bd8c249ea3dff7d9d191de1b",
           "reason": "Partial report 只合并同 source/generation 的 Current baseline；actual admission timestamp 明确。"
         },
         {
@@ -9669,7 +9614,7 @@
           "module": [],
           "kind": "free_function",
           "item": "partial_report_batch_is_atomic_and_stale_or_wrong_source_cannot_restore_current",
-          "source_sha256": "0a370c16d1fccd0499fdcb66cd0bed79ad8898a4397bf6a80b381dec4d81baef",
+          "source_sha256": "bb7a1b23660d4fd96ead2a7c8ea242015a3efc675996071b19ef9dda13b22a46",
           "reason": "Any patch 无效则整 atomic batch 不改，stale 或 wrong source 不能恢复 Current。"
         },
         {
@@ -9678,7 +9623,7 @@
           "module": [],
           "kind": "free_function",
           "item": "oversized_partial_report_preserves_value_and_invalidates_matching_freshness",
-          "source_sha256": "0ae31c7e46d010a1a60269334698ab61e1e8576f52c991b859a667fe40a897e9",
+          "source_sha256": "d6c440a0fd8452cb1634a438e0c56100bad5aed3e16df670d2b3924c7574b2c1",
           "reason": "超大的 partial report 拒绝但原 Binary 值留，正确匹配的 freshness 才被无效化。"
         },
         {
@@ -9687,7 +9632,7 @@
           "module": [],
           "kind": "free_function",
           "item": "retained_ingress_work_and_report_patches_share_one_gateway_byte_limit",
-          "source_sha256": "c31b0d23539ad010b89af52f8372a2d1f0ad3116da6b16863ae9a3c0bf3b9c92",
+          "source_sha256": "f83f6d7d8dbe11e8dc392160054f32cee63aefe373a75fb1db48d67fe99a9992",
           "reason": "Retained native ingress work 与 report patches 共用一个 ByteBudget，重叠超额实际拒。"
         },
         {
@@ -9696,7 +9641,7 @@
           "module": [],
           "kind": "free_function",
           "item": "full_envelope_staging_shares_pending_budget_and_recovers_without_partial_commit",
-          "source_sha256": "cc02118c43521fdc1d105577aa6a30bb5bf3cf2654d25c61e5b317ce44522f7b",
+          "source_sha256": "3bd63f611f1275d1477d75850519ff226323883684789523c6e8463c36d4867b",
           "reason": "完整 envelope staging 消耗原 pending 域，低 quota 不提交部分，释放后可同域恢复。"
         },
         {
@@ -9705,7 +9650,7 @@
           "module": [],
           "kind": "free_function",
           "item": "admitted_collection_binary_backing_transfers_without_a_second_payload_copy",
-          "source_sha256": "8302afce284891157ac2839d7a59a6082edae819ac51a6eac5ac811f122440c7",
+          "source_sha256": "8c5a9b7f8c0446946b975a6495425f1a3aeeae93899837beff6edc4328617f1c",
           "reason": "Collection 原 Binary owner 直接移交接收侧，quota 确认没有第二份 copy。"
         },
         {
@@ -9714,7 +9659,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_partial_coverage_stales_only_missing_points_after_acceptance",
-          "source_sha256": "c2669577ef01b4260711b12821f61f933ce9ab49c44772f079b22551a0415be1",
+          "source_sha256": "6223940577cd5b513bbefc31b1d97bec1358b0e910bca570473e9705e033f89a",
           "reason": "Partial coverage 完成时按真实缺失项，仅 missing stale，别把 accepted 1项一起错误失效。"
         },
         {
@@ -9723,7 +9668,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_old_success_and_failure_cannot_replace_newer_attempt_or_push",
-          "source_sha256": "d49e539c6ac6aaaa51e4537e5f29dab9ece2edcad041c7e381f5de00884df393",
+          "source_sha256": "d1c5de131f1acc810afb94d00a3543b5e6ad62b0e586b43eeb332ae1a28b07ea",
           "reason": "旧 collection 成功/失败都不能改 newer attempt/push，原快照点7仍实际4。"
         },
         {
@@ -9732,7 +9677,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_valid_prefix_is_not_committed_when_later_sample_is_invalid",
-          "source_sha256": "42d959138ba7a27408e7bde68e22a9cf7dca499e1e7bfaeac33ff8b4d0f397d5",
+          "source_sha256": "100c58f292c8b5842f8d48e033d705f0ca17dbf3c718a22753100851d1854d2b",
           "reason": "同 collection 的第2条 sample 类型不符，前一个有效数值也不得更新，原1留。"
         },
         {
@@ -9750,7 +9695,7 @@
           "module": [],
           "kind": "free_function",
           "item": "expired_baseline_cannot_publish_current",
-          "source_sha256": "9885efefc6908a4c1477adf2bf05108d66353132596036c228e6740a26ae6ff5",
+          "source_sha256": "7763998ea3a404509f5b99cdf7d810d3b6d9c2ba3950842dcc35a9c6194b0558",
           "reason": "已经越期的 baseline 即便类型对也不选择 Current，宿主暂无 device snapshot。"
         },
         {
@@ -9759,7 +9704,7 @@
           "module": [],
           "kind": "free_function",
           "item": "baseline_waiting_for_publication_gate_expires_without_a_partial_commit",
-          "source_sha256": "f4c72d48bba0eb70ee64462d3053d6411ef87dc00271c9534264112eaeab6783",
+          "source_sha256": "20a3ea28a0418a6a45c05524331e472fe0ef0e0b2d3e502e24beb1e796f2aac5",
           "reason": "等待原 publication gate 的 batch 能在阻塞期间过期，无任何 partial commit。"
         },
         {
@@ -9768,7 +9713,7 @@
           "module": [],
           "kind": "free_function",
           "item": "one_gi_batch_across_two_devices_rejects_all_before_any_current_state",
-          "source_sha256": "324c219ce7d2d413e4a89566165b937712ded8355980a8123ca4bd6bb9abcb74",
+          "source_sha256": "147cff673de6202013dfe749f2bcccf54c3e6880d4d34de9a08231e3d9766131",
           "reason": "跨两设备单一 GI 的拒绝必须在任一 Current 出现前，真实快照两边均不更新。"
         },
         {
@@ -9777,7 +9722,7 @@
           "module": [],
           "kind": "free_function",
           "item": "snapshot_readers_cannot_observe_a_batch_between_device_envelopes",
-          "source_sha256": "51e52ed941c7f01ed2819aacb9c3346574af5b539087c04efc69ae345135855b",
+          "source_sha256": "c5006f175dfa45d607242c0ed4521bbdbe2e4cc57b5d3bc88e57af2c22237c2a",
           "reason": "两设备的原采集内容分段进入，使用真实并发查询证明快照不会只出现一个设备的新值。"
         },
         {
@@ -9786,7 +9731,7 @@
           "module": [],
           "kind": "free_function",
           "item": "baseline_receipt_records_admission_before_a_slow_publication_returns",
-          "source_sha256": "51822b23ca914ec33f19f2dce3bba2973186344b92a0d34a495442854af3b622",
+          "source_sha256": "749b7f82602513adf7868a10b660280365b39934ed4c86964c7b8080b5ff5698",
           "reason": "阻塞真实 publication 直到限时后，回执仍显示两个样本在原 deadline 前已进入提交门。"
         },
         {
@@ -9795,7 +9740,7 @@
           "module": [],
           "kind": "free_function",
           "item": "acceptance_precedes_notifications_and_congestion_coalesces_only_wakes",
-          "source_sha256": "b110692aeb502f81879044e1191613cd54cba8b92a587927405f7cb9f5aeaa4d",
+          "source_sha256": "623bc000d2cb2da7a2dd64fb71e5fca0616957b6f4cf94e635ca10e77ff5a940",
           "reason": "先 commit 后通知；拥塞 coalesces wakes 而真实最后 snapshot 值99已落。"
         },
         {
@@ -9804,7 +9749,7 @@
           "module": [],
           "kind": "free_function",
           "item": "disconnect_preserves_source_evidence_and_fences_the_old_session",
-          "source_sha256": "b0740c70b1b8181c8f4a4afa83f4963648559e3e23a269a85d0245aae72ee3eb",
+          "source_sha256": "162c6219086efc163bce76b79000e740942736bc3a6656e7f0dbf03193669081",
           "reason": "Disconnect 保原 source time/quality 后标 Stale，fence old session 不消耗新数据。"
         },
         {
@@ -9813,7 +9758,7 @@
           "module": [],
           "kind": "free_function",
           "item": "unknown_points_reject_the_entire_batch_before_replacing_any_state",
-          "source_sha256": "f42b81780bda7dde37fb9c0814f091320ed48fb5a0dc657f6a6eb1d4f161882d",
+          "source_sha256": "fefd247ca30665f0883bd7d4a90dae4720bf7bb3356417b0e838c2b467696b7f",
           "reason": "夹杂未知点9的真实整批须在替换任何状态前拒，原 telemetry.length=1。"
         },
         {
@@ -9822,7 +9767,7 @@
           "module": [],
           "kind": "free_function",
           "item": "byte_reservations_use_replacement_deltas_and_release_on_store_removal",
-          "source_sha256": "68b501a1cfddf687ddf44c524fdffcd31b41383100bf735bdeb067152a617ef8",
+          "source_sha256": "d83b6c0f3f99c3b60d165146b21cd0b5b9fd86f5db59d67f42a45f10da8ebda1",
           "reason": "Replacement quota 只扣真实旧新差额，store remove 后才清相应 backing。"
         },
         {
@@ -9831,7 +9776,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reported_state_survives_live_reduction_and_uses_the_new_limit_after_retirement",
-          "source_sha256": "90cad8552274fedb793f607fcea81af57dc4212c35b073505e7d97c358c08f84",
+          "source_sha256": "bd1d283de3c593e95b05f85404bc0c729e3646ba2f4fd7ee2f4727931617d9c6",
           "reason": "在线降额度保已 reported 原 bytes，大于新界也可读；真实 retirement 后才受新版限。"
         },
         {
@@ -9849,7 +9794,7 @@
           "module": [],
           "kind": "free_function",
           "item": "stored_binary_does_not_retain_a_large_backing_frame",
-          "source_sha256": "04c0b4ac4f09eff9ac37e3be9b32c30e4adb189eeaafb7eb9e69f9c619de99e4",
+          "source_sha256": "56902f3e38680f37e3d5e43cf258444b4320b8a893eea5b64996a94f710b82eb",
           "reason": "实际存入最小 Binary[9] 时指针脱离大源 slice，不能意外让大 backing 存活。"
         },
         {
@@ -9858,7 +9803,7 @@
           "module": [],
           "kind": "free_function",
           "item": "freshness_cannot_undercharge_the_value_retained_in_the_store",
-          "source_sha256": "8a096a695f6abca5ae5bb0d53c5f0a1974f05a72ff36ca1ae8cc3a7e60a6a821",
+          "source_sha256": "5ab42c14f9b26e59f6c265c472ea93c08b74680e2b725c59763f0586f82e8409",
           "reason": "Freshness 的新边沿不能降低已保 value 的实际 bytes quota，原 charge 不变。"
         },
         {
@@ -9867,7 +9812,7 @@
           "module": [],
           "kind": "free_function",
           "item": "configuration_replacement_reuses_retained_channel_budget_and_revokes_old_binding",
-          "source_sha256": "bc31a41d9ba698bd7b7586aa5479d05c36bedac3d7bbadc66c8eb576f937f483",
+          "source_sha256": "317cec35825bb6ea2a12734910f2db0e9ce2aba69e0ff06586355858ac4efae5",
           "reason": "替换配置仍复用原存储 channel budget 的 Arc，同时旧 generation token 真拒。"
         },
         {
@@ -9876,7 +9821,7 @@
           "module": [],
           "kind": "free_function",
           "item": "validation_does_not_initialize_drivers_or_hide_an_invalid_action",
-          "source_sha256": "c41ea94999b268fd4493f4985446a530f20c9212e5271c7a877e293156460068",
+          "source_sha256": "d4117ef850591d735b985c576b330beee872c7ba0afe08aa26294e341ff68138",
           "reason": "只校配置时查出非法 Action，实际 driver factory 调用计数仍0。"
         },
         {
@@ -9885,7 +9830,7 @@
           "module": [],
           "kind": "free_function",
           "item": "changing_only_the_address_revokes_old_frames_and_installs_a_new_generation",
-          "source_sha256": "1919f933080a39401283ae0eee4bbe8630fede10b348803082621b4d296ad6dc",
+          "source_sha256": "765df94ca7d209f1233ebd325003bfcadec2601a2471a29cbe05b24fd6a822ad",
           "reason": "只改实际地址也更换 generation，旧 frame/on_state callback 按原 fence 拒。"
         },
         {
@@ -9894,7 +9839,7 @@
           "module": [],
           "kind": "free_function",
           "item": "failed_activation_is_fenced_against_a_late_connected_callback",
-          "source_sha256": "cb53e49938de29476f4304f5bc2999d95ea1c13b010d94dfc83bc677f18c01e5",
+          "source_sha256": "ad92f71af2be744dc52b1fc30b61109e3cdd6c63f2552ed1eb6cd7e742488e89",
           "reason": "激活失败后，原 ingress 收到迟到 Connected 时必须拒绝，并让宿主读回渠道的 Failed phase。"
         },
         {
@@ -9930,7 +9875,7 @@
           "module": [],
           "kind": "free_function",
           "item": "uninstalled_batch_drop_preserves_driver_and_old_stop_failure_retains_index",
-          "source_sha256": "f79674ece980f1c70dec2bf07b9d42ebd4b06e3862cff31a9b44a45ef231ad2b",
+          "source_sha256": "75a9d92c0b7eefe42daa877cc9982e96267f2e0a0872baf1cd2f2384fbedc57f",
           "reason": "未 install 的整个批 drop 不拆 candidate ownership，old stop失败不立即逐出 index。"
         },
         {
@@ -9948,7 +9893,7 @@
           "module": [],
           "kind": "free_function",
           "item": "rejected_type_stales_only_the_known_planned_source_and_preserves_evidence",
-          "source_sha256": "08dacab6193ea01fcceb0f5340ceb79b39a909becf7914182c7ec105f0cc3640",
+          "source_sha256": "566198031e2cd2ad995e17e4275ee56c12e85839a461d87b2cbe7736a304216a",
           "reason": "坏类型仅将匹配的 known source stale，值/quality/time 原证据仍留。"
         },
         {
@@ -9957,7 +9902,7 @@
           "module": [],
           "kind": "free_function",
           "item": "budget_rejection_marks_stale_even_when_no_state_bytes_remain",
-          "source_sha256": "1ee9700fd11013774de4845abc97e9699f91c85f5b12a27822655051c6a16c51",
+          "source_sha256": "7f686b2d1e0b8026b040efbbd79318303ca2a0403105390bed3cc2713abe310c",
           "reason": "真实预算不得因需要额外状态字节而拒 stale 标记，沿用原值直到 proper next update。"
         },
         {
@@ -9966,7 +9911,7 @@
           "module": [],
           "kind": "free_function",
           "item": "obsolete_unknown_and_conflicting_sources_cannot_invalidate_current_state",
-          "source_sha256": "1a26ba56f834835e6bee5ea4077b4c8d33e25447bff2bab8aef423d4fa04dc57",
+          "source_sha256": "ab5a1ce2666cb32ec55d7ca8c33f4249920e6a7b01fa0dd25bf444ee2d358243",
           "reason": "Old generation、Unknown point 或 conflicting origin 均无权 invalid 现有 Current。"
         },
         {
@@ -9975,7 +9920,7 @@
           "module": [],
           "kind": "free_function",
           "item": "whole_batch_rejection_marks_matching_planned_points_without_committing_values",
-          "source_sha256": "3e05cf90c65c3d3883b986bf6958b9ee95b4d6cc519bce09399c395a0c00e33e",
+          "source_sha256": "f7f22f7fa88ce0ae1f90cd581937520f4a9ba28ed13ecd2c58f2c53d65a8b484",
           "reason": "整 batch 拒绝后对 matching source 原样值作失效，不 commit任何新 sample。"
         },
         {
@@ -10011,7 +9956,7 @@
           "module": [],
           "kind": "free_function",
           "item": "current_session_can_mark_the_same_sources_previous_observation_stale_without_restamping_it",
-          "source_sha256": "a86c1667db18bd43e2e98bac1ff64b2b632b94c4de78bb234e8ba66d6d4e77d3",
+          "source_sha256": "e5823f1dac530189498463d81af47b7b7d2f88fe67476558ffe5082b929473f0",
           "reason": "当前 session 可把同源旧 observation 标 Stale，但其旧 value/时钟不被新 receive 重盖。"
         },
         {
@@ -10020,7 +9965,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reconnect_freshness_cannot_cross_a_source_binding_or_model_epoch",
-          "source_sha256": "3fc594b59f98becb4a0d93120aa59385cfc207d926a35697d7a9c43c773f8185",
+          "source_sha256": "f0b33ed4a730848cb40d779cf8f4b4e3e694ba7f6b673db5126377d83cd91672",
           "reason": "Reconnect 的 freshness 标记不能跨 source binding/model epoch，原 sample 值9保。"
         },
         {
@@ -10029,7 +9974,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_expired_before_admission_still_has_a_host_failure_owner",
-          "source_sha256": "11410ae4d9e825d1da4136763883b05aa9e9cb27ffa8e5a7a597b0d7e8022ecc",
+          "source_sha256": "30b65532d042a9058f8e29359336790e12e9e6a7cc040d0cfea9f04b9b9c0546",
           "reason": "在 admission 前已经过期仍能记录有主的失败，并保持原 sample=1。"
         },
         {
@@ -10038,7 +9983,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_metadata_denial_stales_coverage_fences_old_results_and_recovers",
-          "source_sha256": "66b546e18ff3501e36aa985172b6ec80b71dd47bfbc7971e1390fc241adc119f",
+          "source_sha256": "ba501a30b13bc94dcf502eb8b77decf7c642a4099f66be15dc201c0294c4d502",
           "reason": "Metadata 配额拒绝使对应 coverage stale 并 fence 旧采集，补额度后原域恢复。"
         },
         {
@@ -10047,7 +9992,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_plan_from_another_gateway_budget_cannot_register_an_attempt",
-          "source_sha256": "1b783f41ef9b6eb2c136f76ebba3f965263cd65c12152506afb11475a2620491",
+          "source_sha256": "367ef7b920b83923c86c335f43b9a4e55df93ab86f6bc7ee9acdaa9b75cd8c95",
           "reason": "来自另 gateway budget 的 collection plan 不可注册本次 attempt，foreign bytes 还原 root。"
         },
         {
@@ -10056,7 +10001,7 @@
           "module": [],
           "kind": "free_function",
           "item": "repeated_collection_retains_state_clock_and_refreshes_observation_clock",
-          "source_sha256": "f6ae305734838f75243b1285a0f2df6a7f65b828edbf035d4de93a10b166ef36",
+          "source_sha256": "8ac7a257b1367c47585ce79994d750eccc0e4077637fd5f8420f7690ec792fbe",
           "reason": "重复采集更新 observation clock，不改 state clock，未提供 source_time 仍 None。"
         },
         {
@@ -10065,7 +10010,7 @@
           "module": [],
           "kind": "free_function",
           "item": "partial_source_time_unavailability_is_explicit_and_invalid_evidence_is_rejected",
-          "source_sha256": "3299c805fb34fdb528fda113dd0006971f1b758065816b91011e32f44925b8f0",
+          "source_sha256": "9fb7323605c2cc426cb34b531eb717babc0ddd392881bb7950590a2d94a1e321",
           "reason": "Partial patch 可保 Uninterpreted/Unavailable 的源时间事实，矛盾组合显式拒。"
         },
         {
@@ -10074,7 +10019,7 @@
           "module": [],
           "kind": "free_function",
           "item": "host_publication_owns_state_change_time_without_replacing_reception",
-          "source_sha256": "8d1c5c046011481a8ac05d321bc3d2bac91f59cf9fc82107cbbe61b7dea9cca8",
+          "source_sha256": "a2c9fc8a8ab2ce4b9b7ac7ddb930bb58300d595e879731db43d5e70a320dd545",
           "reason": "真实 host publication 选择 state_changed_at 的本地范围，仍保原 received_time。"
         },
         {
@@ -10083,7 +10028,7 @@
           "module": [],
           "kind": "free_function",
           "item": "source_work_reuses_its_binary_working_bound_after_the_first_baseline",
-          "source_sha256": "a1f8c47752bde6b43f81b8cbd3c1c5cce95faa15721aae242322ce712ba6c021",
+          "source_sha256": "4523363f917db0ec99317e32d256388dc7b37c67a1bb39e1d544b23e6b06f688",
           "reason": "首 baseline 获取 Binary work 上限后同源重用，不因再次 accept 增加实际 byte charge。"
         },
         {
@@ -10092,7 +10037,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_fence_registration_requires_its_own_admission",
-          "source_sha256": "700b32e7890c2eb108d5526327bfdaec0d3f6811d8bb086135b76daeecc96dc2",
+          "source_sha256": "317da7f98ffcc7e634beaa5d2ecc9f132b7cf1432a1086aac0779ab6703cb90e",
           "reason": "注册 collection fences 需要独立 backing，满域时正确返回 collection fences 拒绝。"
         },
         {
@@ -10101,7 +10046,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_fence_capacity_stays_owned_until_session_reset",
-          "source_sha256": "01211e9ffa29208c47cf2e3ed8fdc8f5808ff54e9be6bea207dcd73bee7412e1",
+          "source_sha256": "fa8b0308e106f612c755118512537c45c0dfc2e266d0f5a694020efc539f9109",
           "reason": "Collection fence backing 由 live session registry 独立保留到 reset，metadata 退不能提前归还。"
         },
         {
@@ -10110,7 +10055,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_cancellation_requires_admission_after_fences_are_prepared",
-          "source_sha256": "e4091a038d7e615e416ae092d83efa0b3a369336cec7b119da25845b258a86c0",
+          "source_sha256": "13e81ad0069dbb05f2e8aefb5e83268917b653214580bddf371b5cbd9e3e2bcb",
           "reason": "已准备 fences 后实际 cancellation owner 尚须准入，额度拒绝不影响现有 sample=1。"
         },
         {
@@ -10119,7 +10064,7 @@
           "module": [],
           "kind": "free_function",
           "item": "collection_cancellation_credit_survives_the_last_native_signal",
-          "source_sha256": "4c10fc19d7f85d67230dd8c44f48f1506a9d6ad775625c4246ca473b16c6cc37",
+          "source_sha256": "5e1844cc14103dd93fbe1f2df993c9ba98bc8ffb30b130e05b5f126c62c97aea",
           "reason": "最后 native cancellation signal 存续时，它对应的实际 credit 仍被保，即使上层退。"
         },
         {
@@ -10137,7 +10082,7 @@
           "module": [],
           "kind": "free_function",
           "item": "partial_quota_rejection_stales_only_the_matching_source",
-          "source_sha256": "a3c6a797865b1a81deb070f03310768b372047b0307cf8a0e1b775af5c9031a6",
+          "source_sha256": "fd44be3fdecce3a871193545ab033bd1cf09dcc19ae535f0b75a5bad29da6242",
           "reason": "Partial report quota 失效只作用匹配 source，原 value7 和真实证据留存。"
         },
         {
@@ -10146,7 +10091,7 @@
           "module": [],
           "kind": "free_function",
           "item": "partial_quota_rejection_never_invalidates_a_foreign_source_epoch",
-          "source_sha256": "2521193b87f665cf3d2ab3a72fccd3e1cbd16c93087a9fe82d8c34eb3a4fd8fa",
+          "source_sha256": "585b1a46f8df6b984ba9c891f42fd35e7380bba29f9507ab39aaa59bc2e841d9",
           "reason": "外来 source epoch 不拥有原 snapshot，拒 quota 后原 Freshness::Current 仍在。"
         },
         {
@@ -10155,7 +10100,7 @@
           "module": [],
           "kind": "free_function",
           "item": "partial_projection_preserves_each_existing_attribute_namespace",
-          "source_sha256": "382b877cc43cc077ba5946673a1403ec038d031159c894854d4ce8e125d8ba7c",
+          "source_sha256": "0886097b85d74202edee2662220788f95eb972f80d80747427f58bdc942d45b2",
           "reason": "Partial projection 对每个原 Attribute namespace 做合并，不能在不同分类插入重复 point7。"
         },
         {
@@ -10164,7 +10109,7 @@
           "module": [],
           "kind": "free_function",
           "item": "actual_core_modbus_control_records_its_grant_before_the_write",
-          "source_sha256": "bf6ca27c5e420c099aa801018bcea6a4fea71ea4195b6c89784cda8c2ecd4e79",
+          "source_sha256": "0ef1c8db09c787b1965d83a29227996a403f9428fb6d0ba6bad0205dc05ac995",
           "reason": "原生验收按此名加载 Modbus 制品，对端回写前已存在 ParameterWrite 的耐久授权事件，精确回显后才进入 ServiceAccepted。"
         },
         {
@@ -10182,7 +10127,7 @@
           "module": [],
           "kind": "free_function",
           "item": "actual_core_southward_collector_owns_native_channel_and_transported_value",
-          "source_sha256": "030bc3adf88874f2edfc6ab0aa328f1e1f50df6e8ff2828e6e77eaa36d2e33f6",
+          "source_sha256": "d2a7e68df5858c12d29b389934b16fa9e4a9ef94e26376f1729a5c0ca152520f",
           "reason": "真正 Core collector 持有实际 native Channel，独立 peer 的物理值经过入站发布。"
         },
         {
@@ -10220,24 +10165,6 @@
           "item": "native_transport_reports_actual_bytes_to_its_original_channel",
           "source_sha256": "989de9ace6490d2d558b8337fd2278ae7e425bf070d36e48036c5de40f67ab14",
           "reason": "真实 native transport 统计属于原 Channel，非法 owner id 回 INVALID_BUFFER 而非误计。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/tests/unit/southward/snapshot_cache/history_receiving.rs",
-          "module": [],
-          "kind": "free_function",
-          "item": "selected_history_sample_keeps_namespace_priority_without_copying_other_maps",
-          "source_sha256": "f44899c1bf5f1f618141f42404d301861c69ad43fe196b94c362c7ef7cc79bef",
-          "reason": "读取 history 保留选中 Attribute namespace 的原 UInt32 值与 \"selected\" key，不复制其它 maps。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/tests/unit/southward/snapshot_cache/history_receiving.rs",
-          "module": [],
-          "kind": "free_function",
-          "item": "every_variable_sample_backing_refuses_recovers_and_survives_source_retirement",
-          "source_sha256": "a4c0915ea02862e5e76b47f638c50ec76dcf39e0ac80379bfa6f605241280c2a",
-          "reason": "各种 variable backing 在原额度拒绝后都能恢复，实际结果在源退休之后仍可读、最后退回。"
         },
         {
           "package": "ng-gateway-repository",
@@ -11529,7 +11456,7 @@
           "module": [],
           "kind": "free_function",
           "item": "disabled_uplink_excludes_events_before_queue_and_native_admission",
-          "source_sha256": "c0f10485b61c1e43e530f3e91d7ce1cc9bdf74972f256a2a94f2aee73e3c96f9",
+          "source_sha256": "4d7cde673690fa8ac55729c0483283772fa1cd5567e2cf0816ccbdd4ab8c1476",
           "reason": "关掉 uplink 在 queue/FFI 前结束并给 NotApplicable receipt，保持 ID、预算和终点。"
         },
         {
@@ -11538,7 +11465,7 @@
           "module": [],
           "kind": "free_function",
           "item": "full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_failure",
-          "source_sha256": "ff04a78a2e1a90c43d0341b984100e2d92ad48b1870cf6b0f12713d8e43058ea",
+          "source_sha256": "c3be9c02eb9b7c4cbc813931c61d60be4c66e02505ed164d627a151e2bf05845",
           "reason": "已满 mailbox 先拒、真正映射失败释放 slot，两个原因和顺序应同时命名。"
         },
         {
@@ -11547,7 +11474,7 @@
           "module": [],
           "kind": "free_function",
           "item": "original_attempt_revocation_refuses_before_cpu_encoding",
-          "source_sha256": "427af8e3b248c52fa181f753098b8a19a4ab15437c8a8cadebac973b1a60bdf3",
+          "source_sha256": "fa09884da5a7d7eb6195013d21a44640ba4605a6f20acc506b67458b4267c170",
           "reason": "原 Kafka attempt revoke 后，在 CPU 编码前变 NotConnected，mailbox capacity 不动。"
         },
         {
@@ -11556,7 +11483,7 @@
           "module": [],
           "kind": "free_function",
           "item": "original_domain_reserves_both_backings_before_mailbox_admission",
-          "source_sha256": "cadf6b151b3bc66dcf57793f61d2db32e20fb7f6351431f4afb4ee1848fb01a7",
+          "source_sha256": "2123578a7ddf18fc40c806fb9b4dde728ab47a77139641d6790ecdcc2a331999",
           "reason": "真实提交同时 charge queued/native 两个 backing 给同一 domain 并包含 headers/payload。"
         },
         {
@@ -11657,7 +11584,7 @@
           ],
           "kind": "free_function",
           "item": "invalid_timestamp_values_fail_closed_without_fabricating_now",
-          "source_sha256": "7d5bb39c215d1ef4b70f813bab6c70911419a65dcf3ce1280684a4b7a215444f",
+          "source_sha256": "9d6ca18ed2e069a5c1aeaf957f0e68fac2aca814f791924c4ae3f9c1de061a87",
           "reason": "OPC UA Timestamp 出界给 BadOutOfRange/Variant::Empty，不用系统 now 编造时间。"
         },
         {
@@ -11668,7 +11595,7 @@
           ],
           "kind": "free_function",
           "item": "unchanged_observation_uses_reception_time_for_server_timestamp",
-          "source_sha256": "dea71273446d4ce6c820f6abcbe051cbfb350cf8cb70f5ca77e2220c4f597578",
+          "source_sha256": "79dadc3e19d8e7b8ab6f480bab09af251ea208cffe131a1650026be7a2c0118d",
           "reason": "Unchanged value 仍以真实 received timestamp 填 server_timestamp，未知 source仍 None。"
         },
         {
@@ -11679,7 +11606,7 @@
           ],
           "kind": "free_function",
           "item": "quality_and_staleness_reach_the_address_space_value",
-          "source_sha256": "e4affa0842a59120fec762aaa6c0fdfe1ba8ee92afec4d42fa989f7af28baf94",
+          "source_sha256": "12d848174089652a3002a000a1386784125d10745ae623b9606ee062b22a1621",
           "reason": "实际质量/stale 状态两类映射进入正确 AddressSpace StatusCode，不遮盖原材料。"
         },
         {
@@ -11690,7 +11617,7 @@
           ],
           "kind": "free_function",
           "item": "native_sample_quota_refusal_is_not_relabelled_as_bad_sensor_quality",
-          "source_sha256": "c3d51744f249d9608956342757fa1d4af676734fb3cd01c0f97cf335f6e46ecf",
+          "source_sha256": "05b8d0ddb6264ad39f42827d7576d972d9d8081eaff743ffbb2e759c2f884d40",
           "reason": "Native sample quota 拒绝是资源错误，不伪装成 BadSensorQuality，原用量回根。"
         },
         {
@@ -12064,7 +11991,7 @@
           ],
           "kind": "free_function",
           "item": "property_round_trip_preserves_raw_bit_length_clock_quality_and_times",
-          "source_sha256": "4bb8d6ee8a010d46c403222a0dc5cbb35740fd72266feeb623dd33e39fd42697",
+          "source_sha256": "39e66b547e56d7811ab8c6759d16bdb0c3d3eba562a7bac1d12caaa3e9f4c242",
           "reason": "UA metadata property 往返保原 raw bit length、clock quality和全部 local/source timestamps。"
         },
         {
@@ -12075,7 +12002,7 @@
           ],
           "kind": "free_function",
           "item": "missing_metadata_rejects_application_before_value_mutation",
-          "source_sha256": "98314b057c7abb2b131a2f78795d13053f427b3d63b0033546c1886f189b8cc1",
+          "source_sha256": "29a735d5817379f9b403084b3bd13b814e3c3fb4ff9ef0a0beeb6fc8e11d201e",
           "reason": "缺对应 metadata Node 在修改 value 前拒，旧值和完整 native storage 保护。"
         },
         {
@@ -12086,7 +12013,7 @@
           ],
           "kind": "free_function",
           "item": "projection_refusal_and_second_target_failure_leave_both_old_fields_and_cleanup_needs_no_quota",
-          "source_sha256": "0e8249cb51fd81424f965ac4d94545dc98d6fe5c9e8617bdfe9b5e7a59e7c59f",
+          "source_sha256": "53a98813c6c151c8627088ac70fc11fe085349ffc0e92a3becdba1bcbecfcbc6",
           "reason": "Projection quota 与第二目标实际失败都不改任一旧字段，rollback 无须新额度。"
         },
         {
@@ -12314,19 +12241,8 @@
             "tests"
           ],
           "kind": "free_function",
-          "item": "encoded_capacity_stays_in_original_domain_until_last_opaque_owner",
-          "source_sha256": "956244427444adc27d7d510d5f30d133cd16e2a212c19d6522d418804471096e",
-          "reason": "Encoded backing 的实际1024B只能计原域，最后 opaque owner drop时真实释放。"
-        },
-        {
-          "package": "ng-plugin-pulsar",
-          "file": "ng-gateway-northward/pulsar/src/payload.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
           "item": "original_capacity_refuses_recovers_and_size_error_keeps_backing_owned",
-          "source_sha256": "4db888af52422341adb3b4e664337261a0bbeaf6ad1bc6dd312fcaf210f3a80c",
+          "source_sha256": "c9472e9e9aa7ff07c55fdb333a170e70cd94ea3df5ad74144fc346f4492e8c66",
           "reason": "Payload quota 可从原域拒后恢复，writer 尺寸超界不退原正在持的 backing。"
         },
         {
@@ -12532,7 +12448,7 @@
           "module": [],
           "kind": "free_function",
           "item": "disabled_routes_complete_as_not_applicable_with_closed_native_queue",
-          "source_sha256": "97eebca74db15470ca3a9646d658ce779a60969ee9099641a4f30bf2536f6e65",
+          "source_sha256": "dc92ea356e6b4213a6df83ad8a1459cdc1c68d0d88895a9b921a17f63709f0ad",
           "reason": "Downlink/uplink 关闭即便 native 队列已 closed 仍返回 NotApplicable，原预算不动。"
         },
         {
@@ -12541,7 +12457,7 @@
           "module": [],
           "kind": "free_function",
           "item": "enabled_route_keeps_disconnection_and_cancelled_attempt_errors",
-          "source_sha256": "9062da3b6d78fddb73d9e282732cf62abcff874759a649c5bdf1883a3b7ccb9c",
+          "source_sha256": "b6cf38713c730dd13a439b4e8d53b888efd0e6706f1b4884311f013f60e9bdef",
           "reason": "启用路由真正 disconnected/cancelled attempt 错误可见，不推广禁用的 NotApplicable。"
         },
         {
@@ -12712,7 +12628,7 @@
           "module": [],
           "kind": "free_function",
           "item": "pending_native_data_retains_original_capacity_after_receipt_observer_drop",
-          "source_sha256": "9a8312762908f28a3ad95a502decb895d024569739a7b77d380d785eee744b20",
+          "source_sha256": "a8c86b2b7ac7e05544267b87311b6423d155e95997f8a6efb32b73773e4751ea",
           "reason": "Receipt observer drop 后实际 pending data claim 仍留原容量，到最后 native owner才退。"
         },
         {
@@ -12901,7 +12817,7 @@
           "module": [],
           "kind": "free_function",
           "item": "connector_stop_preserves_original_association_after_session_exit",
-          "source_sha256": "ff6760383bdb6bc7d64d1522f1a85f08f267e4d0691b94dc304c9b0be4bb7eb6",
+          "source_sha256": "a0dd2d908684554d0143695db4c6f30e0e55b1db53662b211136ccb034d91687",
           "reason": "收掉 Pulsar session 后 Connector 仍持未确认原 association，stop/shutdown 均报失败。"
         },
         {
@@ -12928,7 +12844,7 @@
           "module": [],
           "kind": "free_function",
           "item": "full_mailbox_refuses_before_mapping_evaluation",
-          "source_sha256": "bca240888f1bc614b03995e63bac52160ad5d9a57f32055bb73527abefba009e",
+          "source_sha256": "4a3669e0a653c7fb44a9b194c23511b8a12c481b395fe33c9327dce947bf1ae3",
           "reason": "Mailbox 满先 QueueFull；释放 slot 后才见真实映射的 SerializationError。"
         },
         {
@@ -12937,7 +12853,7 @@
           "module": [],
           "kind": "free_function",
           "item": "cancelled_attempt_rejects_cpu_submission_before_native_work",
-          "source_sha256": "3a28fb124055585d7560f66c38d8b5889cd9f070d217085a0e354f524928f98e",
+          "source_sha256": "33534cb7b4b854d0a58a3306f4886d0ccecaceb67b168d8a897d89278739c9bc",
           "reason": "原 attempt revoke 在任何 CPU 编码和 native producer创建前返回 NotConnected。"
         },
         {
@@ -12946,7 +12862,7 @@
           "module": [],
           "kind": "free_function",
           "item": "original_domain_refuses_encoded_backing_before_queue_and_recovers",
-          "source_sha256": "a7c9b7048265ec51647af47bf9af5b0a119a9e55e299786d9eb881abef0ce960",
+          "source_sha256": "f5706e1fed2ed2a0ab479b7d18b5f560456536a115c08e8b047178fe8dbfb849",
           "reason": "Encoded backing 准入拒不能进 queue/native work，补同原 domain 后可提交。"
         },
         {
@@ -13133,7 +13049,7 @@
           ],
           "kind": "free_function",
           "item": "telemetry_selects_source_receipt_and_freshness_clocks_without_retimestamping",
-          "source_sha256": "fd59773560b3e6caa031e0fa98966035fc74952441df6b44e7afd022719bfd57",
+          "source_sha256": "7f619760e930684b53e003c26a8a639bd0742a30b95c77d671ef2ef37e84467a",
           "reason": "Telemetry 三种 sample 各自选 source/receipt/freshness clock，原时间不统一改写。"
         },
         {
@@ -13144,7 +13060,7 @@
           ],
           "kind": "free_function",
           "item": "telemetry_aggregate_limit_stops_the_next_chunk_and_releases_rejected_backing",
-          "source_sha256": "a113f79257770cff1578c68b50b895f71358db62d35a149105d2df94e216bc68",
+          "source_sha256": "d74b0ea4edb54a96c1b03f24bffeb980575b759166ce1643f2890c98caa8e8cf",
           "reason": "Aggregate limit 拒下一 telemetry part 时，旧已入 chunk 继续可发送，新 backing 不滞。"
         },
         {
@@ -13221,7 +13137,7 @@
           ],
           "kind": "free_function",
           "item": "rejection_reply_retains_original_numeric_correlation",
-          "source_sha256": "8bb1fa410eeabe03daf80d655a5a5b6d7a7795abdeb3c9e790182d8f4ac96c82",
+          "source_sha256": "7a3417ef300065b1d9bb68ad6fcf44d12465375c1856b3a1debe267569475bce",
           "reason": "拒绝回复关联原 numeric correlation 和 delivery id，不能把没有的 idempotency 伪造。"
         },
         {
@@ -13265,7 +13181,7 @@
           ],
           "kind": "free_function",
           "item": "telemetry_accepts_exact_json_limits_and_refuses_one_byte_short",
-          "source_sha256": "58a838483f0769ef721bbaf11440b1ea6c75e6c3eb39ddf08d93e8158e9bbe07",
+          "source_sha256": "ba4727deb7f5a7a73b41625991f9e0577147a543688a857561ea08d6608b02c6",
           "reason": "Telemetry 编码恰好大小成功并精确原 JSON，少1B的 same sample不能偷偷追加。"
         },
         {
@@ -13276,7 +13192,7 @@
           ],
           "kind": "free_function",
           "item": "telemetry_preserves_the_current_chunk_on_oversize_and_rollover_pressure",
-          "source_sha256": "169b0b53b69bb921e37278d248a507cab177aed28d173271b742151d219aa9ad",
+          "source_sha256": "f13f3461495d32ff98077965d7d3a04364b7f8f9a859ad89bf311e801e0f6233",
           "reason": "Oversize和 rollover 新 chunk quota拒后保已有合法 current chunk 明确可交付。"
         },
         {
@@ -13309,7 +13225,7 @@
           ],
           "kind": "free_function",
           "item": "oversized_prefix_and_sample_fail_without_expanding_past_the_payload_ceiling",
-          "source_sha256": "88dda8b9544411994cdbd754f8ae3fafe32c8c73094b97c8815363f130143ab8",
+          "source_sha256": "16f70c2ccc634c1c77af1dd0e5654d7065d11e102ace712a7ce0615ded94142c",
           "reason": "Prefix 或单个超大 sample 都在 payload ceiling 前拒，原 backing 回 baseline。"
         },
         {
@@ -13430,7 +13346,7 @@
           ],
           "kind": "free_function",
           "item": "mqtt_waits_for_every_puback_while_incoming_handler_is_blocked",
-          "source_sha256": "77a7d7fe20e3ea1c019e7b3478f6e79caf649f658b60debfcf6b48df41c2205e",
+          "source_sha256": "be10dc513feff19ee02a5f6aab8aac26d4e3ed925205ece49145f9f8f876be46",
           "reason": "独立实际 MQTT peer 多个 PUBACK 还要等全部；Incoming handler 挂起不使发送提前确认。"
         },
         {
@@ -13441,7 +13357,7 @@
           ],
           "kind": "free_function",
           "item": "mqtt_deadline_destroys_the_attempt_socket_and_pending_native_queue",
-          "source_sha256": "fe88644c797bb92e05d11137a39653efac7aa837af127cd5cf371b8a27dc0aee",
+          "source_sha256": "d955574b704f8ceb658d1a56ba7997ee4526e011b9ce8dcbe6743e7e7d7fa34c",
           "reason": "Deadline 实际关闭本尝试 socket 并退休 native pending queue，不拿迟 ACK 确认后续。"
         },
         {
@@ -13452,7 +13368,7 @@
           ],
           "kind": "free_function",
           "item": "mqtt_qos0_flush_and_qos2_pubcomp_complete_actual_deliveries",
-          "source_sha256": "bcda206396d93c0afca9eeddb759e418b4578be997abec1213c833b6eb0f8b11",
+          "source_sha256": "c40a486743c6c5f79df8dab4fc17e93aa5196809dd721a13831214711c2fbae9",
           "reason": "MQTT QoS0 实际 flush 与 QoS2 原 PUBCOMP 都有 exact 独立当前 delivery confirmation。"
         },
         {
@@ -13474,7 +13390,7 @@
           ],
           "kind": "free_function",
           "item": "mqtt_encoder_original_charge_follows_native_work_after_waiter_drop",
-          "source_sha256": "a7cad5929fa6d178b3a59a9e4e4b622b27d71c93a8cea1021e2b0a04b7a6eb94",
+          "source_sha256": "5a920adc5b4e4333bdb855385c7ebb694c0fba851d3b7bf6530f0114b67a432d",
           "reason": "丢业务 waiter 后原 native MQTT Encoder 仍持实际 backing 和 credit 到 transport retire。"
         },
         {
@@ -13485,7 +13401,7 @@
           ],
           "kind": "free_function",
           "item": "mqtt_reply_capacity_progresses_while_telemetry_ack_and_waiter_are_absent",
-          "source_sha256": "db2fb7969818645189b2b5b167271afad1b5a76e79025caff3daa96635cf13b0",
+          "source_sha256": "634d65a3fddaa5b4da1e1dacfcc4a35cd259df7f9495b38052bd8004491ddf87",
           "reason": "没有 telemetry ACK 或 waiter 时独立 reply quota 仍推进合法 publish，未阻塞其它 owner。"
         },
         {
@@ -13584,7 +13500,7 @@
           ],
           "kind": "free_function",
           "item": "old_socket_puback_or_pubcomp_cannot_finish_a_new_attempt_ticket",
-          "source_sha256": "d6ddebcccf2c1c795171b599074c94620830e4c3bd3de459812c514fa3f2fb4f",
+          "source_sha256": "12369dbbd74f9c10b3438407d4549132f393646ec804966641ef5debbc229791",
           "reason": "旧 socket 的 PUBACK 或 PUBCOMP 都不能结束新 generation 的 delivery ticket。"
         },
         {
@@ -13628,7 +13544,7 @@
           ],
           "kind": "free_function",
           "item": "expired_persistent_checkpoint_refuses_before_socket_and_explicit_clean_reset_recovers",
-          "source_sha256": "c9cce8cb70477a517d6eb4c9e7b3354ab392f067bb807f76abbbdde970ed1286",
+          "source_sha256": "2671dba0da216ae77441b46c44d674406970745add370377db0bfee641053f57",
           "reason": "Checkpoint 越期在任何 socket 前拒，只有明确 clean reset 才可重新 CONNECT。"
         },
         {
@@ -13650,7 +13566,7 @@
           ],
           "kind": "free_function",
           "item": "qos0_checkpoint_completion_cannot_write_after_the_original_deadline",
-          "source_sha256": "83dda3d41d7a02338a8f35848bd9e426bd94f61f0832d585191b662bd6818301",
+          "source_sha256": "e488bb64f1197d3a030be8fc7d3810541703fe663d4b49cac290426a76328290",
           "reason": "QoS0 checkpoint 结算检查原 absolute deadline，不允许真正迟写回 SQLite。"
         },
         {
@@ -13870,19 +13786,8 @@
           ],
           "kind": "free_function",
           "item": "boot_command_carries_distinct_reply_and_business_identity",
-          "source_sha256": "8cc342f138318e9291676e51d871b499bfbfad1e0ea6a23bc0ef46b59b9d0692",
+          "source_sha256": "e7032cff083d5262426cc3207da24c3932bb91ac7b7e21d69e9797c3f962b4a4",
           "reason": "Command correlation \"1\" 和 business idempotencyKey 独立，两个原字段不会互作。"
-        },
-        {
-          "package": "ng-gateway-northward-codec",
-          "file": "ng-gateway-northward-codec/src/codec/mod.rs",
-          "module": [
-            "control_schema_tests"
-          ],
-          "kind": "free_function",
-          "item": "write_point_response_uses_one_camel_case_contract_without_success_booleans",
-          "source_sha256": "847e03ee06cc11ef77e4e21d40c3e9bf8047fe26dd7fea6c37302a5ebd7fc519",
-          "reason": "WritePointResponse 实际 camelCase requestId/pointId 收据，无额外 success boolean 的旧契约。"
         },
         {
           "package": "ng-gateway-northward-codec",
@@ -14013,7 +13918,7 @@
           ],
           "kind": "free_function",
           "item": "custom_mapping_cannot_replace_canonical_attribute_scope_or_quality",
-          "source_sha256": "d78508f04914c9e286c87b3cdc291dfc7e84bbddf8eb365678fbb19322513dc7",
+          "source_sha256": "f15a429b362070d42207d1861f9c9974660060321c7882066b617ad1f076c745",
           "reason": "自定义 mapped.samples 只能留在用户命名空间，不能替换 canonical attribute 样本作用域或质量。"
         },
         {
@@ -14024,7 +13929,7 @@
           ],
           "kind": "free_function",
           "item": "mapped_json_preserves_wide_integer_type_and_exact_value_in_canonical_samples",
-          "source_sha256": "8b923d64b904c264b28c8d814b8f2e7e0cf2c9df2b6d1e29041b853de897e561",
+          "source_sha256": "d12abad30e697111edff924186e85441883ee5608863b5a8c591c6aca3570bf1",
           "reason": "多个宽整数原类型经 canonical samples 无损 roundtrip，并确认线上按 string 编码。"
         },
         {
@@ -14075,7 +13980,7 @@
           "module": [],
           "kind": "free_function",
           "item": "kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock",
-          "source_sha256": "3229d67f2f3bd83a1494b1741263530218de5d3dd8d7398a16d49a4beccc064f",
+          "source_sha256": "998e04bb1d16abaa26032aef8879d753c75d2f6413b07c3b7ee9372e89334556",
           "reason": "Kafka 与 Pulsar 实际编码各保留每点 source time，并区分 batch clock label。"
         },
         {
@@ -14093,7 +13998,7 @@
           "module": [],
           "kind": "free_function",
           "item": "all_four_formats_obey_exact_and_one_byte_short_output_ceilings",
-          "source_sha256": "ba4ec2e4998e0612b47b628f3bbd58d6e4177b612af49808addc1e7d3658cd45",
+          "source_sha256": "ec3932f51cfbcbe98c45338b49ad972c16d1500aa0465c18033afe208323aaa2",
           "reason": "四种实际输出格式都能恰好容纳，少一个字节的写失败不能变成部分成功。"
         },
         {
@@ -14102,7 +14007,7 @@
           "module": [],
           "kind": "free_function",
           "item": "refused_row_receiver_stops_before_any_sample_enrichment",
-          "source_sha256": "77d1531cbfedb63ac9487bc6d428b297994e1a8626c02d5829a85fd44c2cec92",
+          "source_sha256": "aec525e6d468b53c133ff744cd58450db324be10e5608355f1da8fe0338eb7fa",
           "reason": "行 receiver 拒绝后 sample enrich 次数必须为零，保留 SDK 映射域错误。"
         },
         {
@@ -14111,7 +14016,7 @@
           "module": [],
           "kind": "free_function",
           "item": "kv_and_rows_keep_samples_borrowed_through_the_receiving_writer",
-          "source_sha256": "1c18b200fc2fd09b1e151249ef838dac17c9ec50ae7ced7cf783e0639b720a47",
+          "source_sha256": "36b6bc009601743bab64d6dbf9c8104fb2dff962c78ca7fb8ebe01c36b1a87c1",
           "reason": "KV 和 rows 的实际 receiving writer 持续借用原 sample，而非提前复制 DTO。"
         },
         {
@@ -14120,7 +14025,7 @@
           "module": [],
           "kind": "free_function",
           "item": "duplicate_kv_keys_keep_the_last_complete_sample",
-          "source_sha256": "b5ed058c03377b326bb9f7a3e3d5d61b173b7452260a858771625351295cee7e",
+          "source_sha256": "1208f4ffe714bf515fd92a6afaec24132820c1614ea8059d14f0a2144b692ae1",
           "reason": "相同 key 的多个输入只保留最后一份完整 sample，检查条数与真实 point ID。"
         },
         {
@@ -21665,7 +21570,7 @@
           ],
           "kind": "free_function",
           "item": "received_delivery_credit_retires_with_the_last_payload_owner",
-          "source_sha256": "aba67cfcbc07a50dab3ce43b8bc2322beb017ded218766a67014919d3eae8068",
+          "source_sha256": "e6b42f8df00318da7f5c41757b19c16763ee6a2e66ed60f1219fa70410e73404",
           "reason": "接收 delivery 的 1024 字节实际 owner 在额度 publish 后存续，到最后引用才退。"
         },
         {
@@ -22386,7 +22291,7 @@
           "module": [],
           "kind": "free_function",
           "item": "device_kind_routing_preserves_canonical_coverage_from_unsorted_configuration",
-          "source_sha256": "b3223f31cdeac49816ba38aca019a89148d9c5a8d8f4d455ea50fae75a9c2772",
+          "source_sha256": "26055d4726a03bbc9f47f96b6a3e62800c3eea6cbad73af513c16bec9c44130f",
           "reason": "配置原先乱序时按不同 device kind 路由，实际输出 coverage 排序与 fully_observed 正确。"
         },
         {
@@ -22953,7 +22858,7 @@
           "module": [],
           "kind": "free_function",
           "item": "bounded_actor_rejects_expired_queued_controls_before_dispatch",
-          "source_sha256": "4aac4b5955441e8cc5389ef49f86ec0bf1994bb758547aa564914fc272ee36d6",
+          "source_sha256": "f68fe20fdad3cca8c4ad421d9f2e2e990fbf5f0b6a3709e83abe1f6ce4ef44f8",
           "reason": "有 collect 占据槽的 actor 按原 deadline 拒 queued control，不能因预排队执行物理命令。"
         },
         {
@@ -22962,7 +22867,7 @@
           "module": [],
           "kind": "free_function",
           "item": "cancelled_queued_controls_never_reach_the_driver_or_journal",
-          "source_sha256": "f00b0fd7b59b42a051ef6b9fdd218bb51a5fd6bb18fede54c7b4de2792ff849e",
+          "source_sha256": "3598079232aeb9c88e7a375b5f7d9b74baf8b710e0912985f725ebe72527da9a",
           "reason": "Queued control 被原取消后既不进 driver 也不进 journal，返回既有 InvalidStateError。"
         },
         {
@@ -22998,7 +22903,7 @@
           "module": [],
           "kind": "free_function",
           "item": "queued_poll_expiration_never_invokes_the_native_collector",
-          "source_sha256": "5f978a2417bf51b3dd7b20407de755714fcfedf91434be0d6d0005982d25cf78",
+          "source_sha256": "a325793d3a2df02320e8e2daf98ae033b9fa7d3accc2e05acf277d8cbfa5b499",
           "reason": "排队等待的 poll 超时后只返 DriverError::Timeout，真实 collector 回调数不多一次。"
         },
         {
@@ -23016,7 +22921,7 @@
           "module": [],
           "kind": "free_function",
           "item": "delivery_and_shutdown_use_plugin_timers_when_the_host_has_none",
-          "source_sha256": "bc103ce314505eb9fc78c6dfdd2e37f635f94c62cc98256d4bb621b20ceb7dae",
+          "source_sha256": "1abbeac22eb9bc9b138825e983b6864c09d5a771e11fb3517c366c99786c5b57",
           "reason": "Delivery 和 shutdown 都用实际 plugin timers，宿主无计时器也能原 typed NotConnected。"
         },
         {
@@ -23422,7 +23327,7 @@
           "module": [],
           "kind": "free_function",
           "item": "profiles_collect_aliases_or_fail_complete_record_without_false_quality_and_stop_joins_tcp",
-          "source_sha256": "50973c62ed1fcb8f033d8cb1cbbefc8910bc0d977bf2aa22f355a7fc9f705e7f",
+          "source_sha256": "0b60710f15a24dd771a85692046a4dfb840aed31f76aa689b66b420afa1f13e1",
           "reason": "独立 peer 按不同 profile 采相同 alias 或拒完整记录，不假造质量，真实 TCP stop join。"
         },
         {
@@ -23560,7 +23465,7 @@
           "module": [],
           "kind": "free_function",
           "item": "both_native_editions_keep_alias_collection_writes_actions_and_stop_on_real_tcp",
-          "source_sha256": "5d0f91873e2f374f36817edd925a1f0ecb80a70dedb528aacd67f11b511263a4",
+          "source_sha256": "22c92385db304f3acc5941e95707fa5c386a28b4c111cc6b70bf2a3162348505",
           "reason": "两版实际 TCP 原样采集 aliases、写/Action 与停机，实际Float64 12.34 对照源。"
         },
         {
@@ -24002,7 +23907,7 @@
           ],
           "kind": "free_function",
           "item": "numeric_wire_mismatch_cannot_exceed_real_collection_text_credit",
-          "source_sha256": "79eb265a43837e2cd9f61b70e9812a2d22a89f05df78c45352ac24a502dae186",
+          "source_sha256": "f8e9be72f0e8307735635ccf7a9f904e182b791384edd3ecc71fff7214260f05",
           "reason": "实际 collection Text 的 wire mismatch 不能超过原 credit，只有真正相符 String fully_observed。"
         },
         {
@@ -24013,7 +23918,7 @@
           ],
           "kind": "free_function",
           "item": "large_fragmented_text_aliases_keep_original_credit_final_time_and_release",
-          "source_sha256": "23c788e67fd7d3bce468f16f6419e6ae9c0e617d7edff1bfee3883ea93dcca29",
+          "source_sha256": "9d5ba6808379ca4b4e92974118fc5ca014975387839cd365388430eef69f9484",
           "reason": "多个大型 fragmented Text aliases 跨最后已知 msg 持原 quota 和 receive time，实际结束才 release。"
         },
         {
@@ -24024,7 +23929,7 @@
           ],
           "kind": "free_function",
           "item": "independent_pycomm3_text_vectors_keep_native_bytes_through_actual_collection",
-          "source_sha256": "15f4e08f9fcb7c15b558af3688a4633b65865e1566684daee1996256fa988fe4",
+          "source_sha256": "c5325f48a95ed19b8f60be9e866c4ad16aa6ee0d7eb11294a4eb4990648fcb71",
           "reason": "独立 pycomm3 原 text vectors 经真实 read service0x4C，逐 payload保 native bytes。"
         },
         {
@@ -24035,7 +23940,7 @@
           ],
           "kind": "free_function",
           "item": "published_struct_b_template_rejects_text_without_losing_actual_binary_collection",
-          "source_sha256": "29d17323d640c0ee640693696e805ddf94f23eeaf456f377a8ec2049b98cc5ff",
+          "source_sha256": "d83e33fea4ea545f808d256e05168f9ea46846d95599a780e64add5ddb91f5e7",
           "reason": "已出版的 STRUCT_B template 不可当普通文本，但用 Binary 真留 native collection/value。"
         },
         {
@@ -24046,7 +23951,7 @@
           ],
           "kind": "free_function",
           "item": "cached_structured_collection_uses_fresh_operation_and_retires_work_credit",
-          "source_sha256": "9c50e9f8b543bb2b1c2674530029b97643e0c1051a0916086236743180f9af55",
+          "source_sha256": "e4f9905302afad439cc6015e7d138cd099b97a05da13bc587f863dc115036900",
           "reason": "Cached struct 下一读取换新的 actual operation ticket，request0x4C/0x52实收后退工作额度。"
         },
         {
@@ -24124,7 +24029,7 @@
           "module": [],
           "kind": "free_function",
           "item": "actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_and_closes",
-          "source_sha256": "bc4f2bc72ce0199fe376d5a95c6bcfcaf8b988394c959b316d730ac0d0c38e61",
+          "source_sha256": "091eeb7d2484eab901eb5484680e7ea869225f192b1773e777a5403def991569",
           "reason": "Supervisor 在收不到 Read 后实际 reconnect、拒旧 generation，并独立 peer 确认连接最终关。"
         },
         {
@@ -24160,7 +24065,7 @@
           "module": [],
           "kind": "free_function",
           "item": "dropped_native_request_retires_epoch",
-          "source_sha256": "0b04df1d9600dc228d4b947b6814363dbc609544bd0df8dbcdf9eac49f0ac809",
+          "source_sha256": "88e8ab3738e1ee46d6dcf0ada10b345633b548b360b621ce69a15264a11c91a2",
           "reason": "由读和控制写两种真实 EtherNet/IP 路径共享。对端先看到请求，再丢弃等待者，验证原池代际已退役且对端得到 EOF。"
         },
         {
@@ -24223,7 +24128,7 @@
           "module": [],
           "kind": "free_function",
           "item": "local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collection",
-          "source_sha256": "22aa7c87f00831b29ae706b1137360151319552052e3fc4aa8a3119566ebb6e2",
+          "source_sha256": "a0e1212a80d8266b4a414b9c345cace4948fb1182ec32b2f7306ed8a6edd58f9",
           "reason": "本地 STRING 超限只拒该 leaf，仍保 numeric collection；实际0x4C请求证实同批可读其它。"
         },
         {
@@ -24241,7 +24146,7 @@
           "module": [],
           "kind": "free_function",
           "item": "more_poll_batches_than_pool_slots_start_native_io_without_admission_deadlock",
-          "source_sha256": "aa4401134ef30b9a008e224bc7957e61e52585e2eb122e5c6473b74e20d55d11",
+          "source_sha256": "1ed4083a889f7574facc87e17605abffcf65441925a01515b55d5d3794d49b7d",
           "reason": "轮询 batch 多于 pool slot 时必须开始实际编码 I/O，防止批量预准入死锁。"
         },
         {
@@ -24340,7 +24245,7 @@
           "module": [],
           "kind": "free_function",
           "item": "bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning",
-          "source_sha256": "14031c62da74ba9a528f9e4622a631f95ff2c272bed72389a67c33f8f8bc60e6",
+          "source_sha256": "79945cde1a56f42e16bb09b995dfb1f9b61210aa2af60dcdae3144f5a1580bdb",
           "reason": "bit aliases 经 batch/连接池分区仍只读一次物理 word，所有逻辑观察均成功。"
         },
         {
@@ -24349,7 +24254,7 @@
           "module": [],
           "kind": "free_function",
           "item": "device_metadata_is_charged_before_plan_allocation_or_native_io",
-          "source_sha256": "0debe7e1ab680eb5a274d7293393df85d09117e7e0d35dfc6996db50ef194dfe",
+          "source_sha256": "082e1b4fa87e384b7ed0cb145686e9ab12b94712e6aab73a580c6de82ba90cf2",
           "reason": "device 元数据额度在 plan 分配或 native I/O 前失败，余量只留根控制记账。"
         },
         {
@@ -24367,7 +24272,7 @@
           "module": [],
           "kind": "free_function",
           "item": "packed_bool_collection_31_and_32_share_words_and_preserve_type_identity",
-          "source_sha256": "618bdd8d0ba02d1fd0730bc5a5c9bdd3811a8523ad96a1892ca53041bf7caca6",
+          "source_sha256": "fdec4347c54db8f91ab0c9893f85487f32aee2c9bb886386bc7ae785fc623660",
           "reason": "31、32 的相邻 packed bool 跨两个 word 后仍保证 slot 及物理 storage type，不是简单拆帧。"
         },
         {
@@ -24376,7 +24281,7 @@
           "module": [],
           "kind": "free_function",
           "item": "numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_target",
-          "source_sha256": "af491c4a57dbb810442adbfff1087e00764847c76700ff95a0c6222be35d9d08",
+          "source_sha256": "b62d398e5a8f0022d2a91f989d037eab4998c41d2ccaa0264ca953087a884995",
           "reason": "第一个 numeric alias 不能遮蔽实际共享 target 的 text storage，读请求类别和结果都核对。"
         },
         {
@@ -24385,7 +24290,7 @@
           "module": [],
           "kind": "free_function",
           "item": "physical_aliases_fit_a_bounded_native_work_scope",
-          "source_sha256": "f7dbac03dcff542370ce19c9b00b501b92744f571f9ad3d3e42128ecf2473017",
+          "source_sha256": "3a0676edda3f8318f19c233013f143df695029b1c12e90f4d857f44d19dc9942",
           "reason": "64 aliases 的一个物理 scalar 只能触发一次原生 read，仍要满足 64 KiB 工作预算。"
         },
         {
@@ -24394,7 +24299,7 @@
           "module": [],
           "kind": "free_function",
           "item": "structured_text_and_binary_aliases_use_one_physical_collection_value",
-          "source_sha256": "570e93d4eac9139ed162366a68966e2cecb41b42e319edda965312b69b2bda8c",
+          "source_sha256": "e6cb9e21d3fa795a0f55b1001ba9b60e46475c89072f236ab786716ca79e9181",
           "reason": "结构化 text、binary aliases 按一个原物理采集值投影；两个 transport 模式实读 opcode。"
         },
         {
@@ -24403,7 +24308,7 @@
           "module": [],
           "kind": "free_function",
           "item": "local_native_metadata_quota_returns_quiescent_slot_without_retiring_pool",
-          "source_sha256": "7177c17a4a450b77e73910d479e907c353d9b3e574e2058a5dc1e1aef0b27032",
+          "source_sha256": "ce55e3a5281758b3eaa84cbea866e7300646549f94b9108d8f69212d3edac081",
           "reason": "metadata quota 只拒当前 operation，slot 静止后同一个 pool 和连接能为下一次请求服务。"
         },
         {
@@ -24412,7 +24317,7 @@
           "module": [],
           "kind": "free_function",
           "item": "queued_collection_cancel_or_deadline_preserves_active_slot_and_releases_work",
-          "source_sha256": "06c27f72785d8a1a7d68c14c15827313ee7d6984aed124a28be9b68b7deb71fd",
+          "source_sha256": "cefd3a53dd2c15badc7bbd2f630e96bee9c744e02ffd85c2a1a25e26c737b978",
           "reason": "队列取消或超时不影响正在运行的 slot，释放前者工作预算并让原采集产出值。"
         },
         {
@@ -24430,7 +24335,7 @@
           "module": [],
           "kind": "free_function",
           "item": "original_count_and_request_partitioning_keep_actual_collection_point_identity",
-          "source_sha256": "7c92333daadd902bbed33c688e36a7dfce0720dcd91171ce254325b128d3f4f9",
+          "source_sha256": "36f9686eab9c6bba4292a4e5f49bad42a21a97a4d5cbfdd37e70cb3a22f3d3d7",
           "reason": "原始 count 和实际请求分片后的 point identity 保持一致，核对线上 read opcode 与原地址。"
         },
         {
@@ -25582,7 +25487,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_product_control_catalog_verifies_each_online_model",
-          "source_sha256": "87402f98fc58fb9e6a0d9c611fb566d4d25db1e0ce8545bd6319f70a372bfafb",
+          "source_sha256": "ee191c48e681d375f21cad267896d99a097c57cc75c725a161c51fbabf8e74ff",
           "reason": "参考端实际在线校验四个 control 模型并区别要求终止报告的后两种。"
         },
         {
@@ -25825,7 +25730,7 @@
           "module": [],
           "kind": "free_function",
           "item": "parameter_queue_byte_budget_rejects_before_durable_dispatch",
-          "source_sha256": "6dcf723e6f88121ebd162a061a1f2b8f5484412bff24066fcfece24afde0d531",
+          "source_sha256": "f9922a22e1fc9f25d285e62a834c9b5d7c2aa8afce1d4558a51aff0092ae7bf1",
           "reason": "参数队列字节不足应先返回失败，持久 dispatch 栅栏从未授权。"
         },
         {
@@ -25834,7 +25739,7 @@
           "module": [],
           "kind": "free_function",
           "item": "control_count_budget_remains_charged_until_a_caller_ended_job_is_drained",
-          "source_sha256": "3e5f6cdd57a8f7d1e53fb9ce1f3a54d86b78909bd138e0d078745238df6cee95",
+          "source_sha256": "18c7d0680b44e2aed889bda612018c3180083bbb31a85aa7ef101babc7f590fd",
           "reason": "caller 已结束但任务尚未 drain 时 count permit 仍耗尽，下一次实际写控制被拒绝。"
         },
         {
@@ -25924,7 +25829,7 @@
           "module": [],
           "kind": "free_function",
           "item": "full_admission_quota_returns_failure_without_bypassing_host_admission",
-          "source_sha256": "546ecb19e0572f9b6c527f14b878acb756e872e24b93a58d0cef9909867f6b64",
+          "source_sha256": "6e084fa57d77c12c359fb2389ed1541d939d5824f07c402faa3f310748878188",
           "reason": "耗尽完整准入额度时 collect_data 失败，主机队列确实没有收到请求。"
         },
         {
@@ -25960,7 +25865,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses",
-          "source_sha256": "722d32246d6c0db5a3a18506c115e0990fed7288977d6d6ae2f7d76da36f7a3d",
+          "source_sha256": "75d680e22efb0c7295c0c4e4b9e3ec374782728921e2ac3383e7f6793e2351ed",
           "reason": "两个真实 poll job 有重叠，并正确承接参考端倒序回应的 sample。"
         },
         {
@@ -25969,7 +25874,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt",
-          "source_sha256": "f66bdc47167dcb4810b9c534c220a57fb03246ad1628c356ea4ebb715c265695",
+          "source_sha256": "90a641d29af5b8d9ce9e54d9f3d902b99d03bb1ac6e2c69cf832982a07e30731",
           "reason": "一个 poll 的多个 chunk 仍属于一次 host attempt，两个 observation 一起返回。"
         },
         {
@@ -25978,7 +25883,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket",
-          "source_sha256": "6021e585cf409f910a9391d4efdc1c764b7bbafaf3cb44ea91bed0f58c1f642d",
+          "source_sha256": "04b05fce06685dd95810fa5ccc53cfbf11cd20f715c0f0005707ebc74b7e2cf0",
           "reason": "取消第一个 poll 不会冒充第二个 ticket 的完成，也不约束它的正常读样本。"
         },
         {
@@ -25987,7 +25892,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_window_one_expires_queued_poll_without_transmitting_it",
-          "source_sha256": "b18a0ec5e4da96b973c1e7984b738268de1152fd0c8a8ce4e2b982389d88ce23",
+          "source_sha256": "f2019fba70fd684f9059e9b82babff4033747160bce388d0956956f5d86406b2",
           "reason": "已协商单槽时排队 poll 因自己的 deadline 到期且实际未传输。"
         },
         {
@@ -26221,7 +26126,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_association_discovery_types_poll_aliases_and_join",
-          "source_sha256": "41ab7dd51e6ef983d9c5291d266a6116e03248d4cd8df5632d8f48fb816afc6f",
+          "source_sha256": "9a34c5591f96e1a0b3d70c0368ad6825ddb30db4a78848c9264fb55b4b13871d",
           "reason": "参考端真实 association 从发现、类型、poll aliases 走到 join，验证协商四并行和最终回收。"
         },
         {
@@ -26230,7 +26135,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_parameter_write_uses_durable_grant_and_same_poll_association",
-          "source_sha256": "058f655832f04528546f10e75742c2c96796501d9ae5185aa67427d68002ca1a",
+          "source_sha256": "cb05144241314a364cf958b8e6e423b815e3d164e463ed04eab63eca661400fa",
           "reason": "参数写走同一个现有轮询 association，实际 durable grant 精确一次且请求被服务接受。"
         },
         {
@@ -26257,7 +26162,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_dropped_poll_closes_exact_tcp_owner_without_bypassing_host",
-          "source_sha256": "f8245acff2cd33cc91ee8fbe0d49946c9220e4071ea54b1cc44cd3919350962d",
+          "source_sha256": "fff6f9c2eacc54ce9c91be1fc18fbfe02551d3e6cc1c4562ed1821acf5036f29",
           "reason": "丢弃 poll 会关其精确 TCP owner，host accepted 列表为空且不得旁路 attempt owner。"
         },
         {
@@ -26266,7 +26171,7 @@
           "module": [],
           "kind": "free_function",
           "item": "queued_deadline_revokes_native_job_before_it_is_dequeued",
-          "source_sha256": "25ca05646f75554558d41165ccdfc27d5e73ec190d9d481cc69a173dc078b1f1",
+          "source_sha256": "0fe345501d50e88ba58ae813241c3ddb45199195b043216791910973ce10c0bd",
           "reason": "排队中的原 deadline 在 job 出队前撤销 native admission，host 没有接到交付。"
         },
         {
@@ -26275,7 +26180,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_per_variable_denial_preserves_other_observations",
-          "source_sha256": "de64d749d35eb09a27f26b05f86fae8c61828d84cc8510cb53bc371e2f527ee3",
+          "source_sha256": "62efeced2e6439b9d5259638351771cce319cd3d475015b5c119daaf7640fe87",
           "reason": "参考端在一个 variable 拒绝时，其他变量仍各有 Observation 和实际值。"
         },
         {
@@ -26302,7 +26207,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_output_budget_stays_owned_until_host_disposition",
-          "source_sha256": "40f8cb564b5e7b7ab67e0f0af8559bc2d7c8db42da3de63b4a77deb879b4fcdd",
+          "source_sha256": "07053cd032e9e959873bd657b865652fcb5e10272018d8625ad94e0dcdde6d1d",
           "reason": "参考端输出不足以准入时仍持有配额直到 host disposition，失败且没有试探性 accepted。"
         },
         {
@@ -26320,7 +26225,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_hidden_directory_does_not_override_exact_attribute_evidence",
-          "source_sha256": "d7c6f1dc9bd9ba616937185b482db74afb12d7c3c639aeb62cd02c87d81c54c5",
+          "source_sha256": "dafdc86593a6940239688be88cbde94e370452515d9d61a14d24ee80bfea9ae7",
           "reason": "参考端隐藏 directory 不能覆盖精确属性查询的直接证据，仍可产出 observation。"
         },
         {
@@ -26347,7 +26252,7 @@
           "module": [],
           "kind": "free_function",
           "item": "reference_peer_output_budget_includes_device_envelope_strings",
-          "source_sha256": "50fb8031d8e44b61e01e5f8f0fa7595b7064fc2e4de74de846113ab81b7b5c64",
+          "source_sha256": "04859c1d0b81992684aa21d6e746f0231b04c605d80e72c4666cf12f732a64c6",
           "reason": "用于参考端输出的额度包括 device envelope 字符串，拒绝结果不产生 host ingress。"
         },
         {
@@ -26500,7 +26405,7 @@
           "module": [],
           "kind": "free_function",
           "item": "queued_query_deadline_cannot_be_renewed_or_transmitted",
-          "source_sha256": "a14eb80b371f599058ae41bfe8ee6c9a96d7925d5d9096fd7c5978209d10c8cb",
+          "source_sha256": "b3333c3908b27a24abc47c687307a814c01816a9287414fb3bba0eb7042c8406",
           "reason": "排队 query 不续 deadline，超时仍保留未收取任务的原 admission，阻止迟发。"
         },
         {
@@ -26995,7 +26900,7 @@
           "module": [],
           "kind": "free_function",
           "item": "aliased_points_share_one_native_frame_across_the_connection_pool",
-          "source_sha256": "0fc0a38f4e322b52efa4a5a669afc1a89680d313b6ab33c51c8f89a35e9a5030",
+          "source_sha256": "fdb07b4bd1228453568a2dc6a9f00957a05d04147c38d0eb74373cc97fd8636d",
           "reason": "两个 alias 点经连接池应合并为一次实际 native 读帧，区分点级和传输级归属。"
         },
         {
@@ -27116,7 +27021,7 @@
           ],
           "kind": "free_function",
           "item": "native_read_admission_cannot_saturate_past_the_last_address",
-          "source_sha256": "0389479c82fe22090209a5f6ea1d792d32d68dd6e0fc1304666a846d548f17d3",
+          "source_sha256": "0ff4b2d8fbfa52027f82b3c84a59aab209c0c805332d698d771aa259a4bde969",
           "reason": "最后寄存器地址 65535 请求两个位置，必须返回 Range 错而不能饱和到同一个地址。"
         },
         {
@@ -27127,7 +27032,7 @@
           ],
           "kind": "free_function",
           "item": "a_single_point_cannot_escape_the_native_register_pdu_limit",
-          "source_sha256": "cb7d4326d3d3bc5e8234fd354bef5fe21fb6a3489d115ea6d77e6587fce055cd",
+          "source_sha256": "df8721f606dd43bbfe2d1ddf5fa27897512d001228ca8bcab968097e16db6a15",
           "reason": "单个输入也必须拆成原生 125+1 PDU，第二片的 input_offset 必须相应为 125。"
         },
         {
@@ -27138,7 +27043,7 @@
           ],
           "kind": "free_function",
           "item": "adjacent_and_duplicate_points_share_one_native_read_with_zero_unmapped_gap",
-          "source_sha256": "f408da3dce9e728c5ba01dabf4518494f3fe565b7a3d7c47d43d24aea337ac16",
+          "source_sha256": "9a87dcc7a675fa9df8a898d37d08cb47e89d845616accaefc8b48343643b3339",
           "reason": "相邻与重复 input 的 plan 共享单次 native fetch，量为两个连续地址无额外 gap。"
         },
         {
@@ -27149,7 +27054,7 @@
           ],
           "kind": "free_function",
           "item": "nested_aliases_and_last_address_have_complete_coverage_without_duplicate_pdus",
-          "source_sha256": "c5ebdd41b1111a58807fcb36faa7f6502d8a5ad3cb887bb22c0b35e1a5e3b56e",
+          "source_sha256": "984a20e5e6ec7ce33e7ceb471e6ec7ebb811f8b994d74ff69ace8456e5380800",
           "reason": "嵌套 alias 与最后地址均覆盖精确量，不重复同一 native PDU。"
         },
         {
@@ -27160,7 +27065,7 @@
           ],
           "kind": "free_function",
           "item": "work_and_complete_value_memory_are_admitted_before_any_plan_is_returned",
-          "source_sha256": "7cdac61967ad49479d0e66a2b02d99e416c80ea38c1a59a09fa2d103fab0dd2a",
+          "source_sha256": "f7f18cda9187ae8233d86391e477f3de57bdc3820703dd4d849830a70b827b38",
           "reason": "规划器在返回任何 output 前先准入工作量和完整值内存，两种预算单独测。"
         },
         {
@@ -27191,7 +27096,7 @@
           "module": [],
           "kind": "free_function",
           "item": "native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_and_stop",
-          "source_sha256": "b9e1dde669f21032ba1884ca5622a9b05572e6c0a05d50bff57d29e029550694",
+          "source_sha256": "46aa4ea73ae180000c6fade4088f8b3d7b8eb7ab34d145dbb9cc2c668c0a2949",
           "reason": "独立 peer 真正走 TCP/RTU 各 read/write 服务、编解码 order、alias 和完整字段，最后查停机。"
         },
         {
@@ -27574,7 +27479,7 @@
           "module": [],
           "kind": "free_function",
           "item": "polling_alias_result_retains_credit_through_host_disposition_and_recovers",
-          "source_sha256": "5cd33a25ca313ffe04e56b3a8c97abcb6b09639e2ef5d463b85e69a1066c6ff2",
+          "source_sha256": "9ffe7900c8b5a3cefcbcb6d5fee69b1dd70d468631de3507219bc8b85f47c74e",
           "reason": "poll alias 仅多发一次真实 read，完整结果持有 credit 到 host disposition 才允许恢复。"
         },
         {
@@ -31687,7 +31592,7 @@
           "module": [],
           "kind": "free_function",
           "item": "launch_directory_and_missing_installation_suffix_resolve_independently",
-          "source_sha256": "820e530955ee0dec7a4454c22b1a24f8879d8368ccf3f1823e6b8f2643ec84ee",
+          "source_sha256": "3570308c54d9c2ca9afa8d8a65bcc708b2bf516b9053b556c0d990afa5f880f6",
           "reason": "真实 CLI 从 launcher 读取相对配置，在 symlink 已有前缀后解析未存在后缀。只检查时不建目录，实际初始化把数据库写进对应的原路径。"
         },
         {
@@ -31732,7 +31637,7 @@
           "module": [],
           "kind": "free_function",
           "item": "late_old_session_ack_does_not_confirm_a_replayed_snapshot",
-          "source_sha256": "647c114c7e3dfec04ed9ebb31598fd2da66888fd8eb474906915ad0218144cd7",
+          "source_sha256": "390e0ee5c15d4c9cce70dd057ee2ac1bb36a0cac32f817c36045d90b3f737e51",
           "reason": "两代会话派发不同票据。原票据成功只计自身确认，重放保持 pending，原停机等待直到后一票据确认才返回。"
         },
         {
@@ -32165,7 +32070,7 @@
           "module": [],
           "kind": "free_function",
           "item": "dense_and_sparse_point_lookups_preserve_original_order",
-          "source_sha256": "b357b0348b7fac42ae7ba61d9efaabb82748cf15551e88ea5e91274338282275",
+          "source_sha256": "4054c2fb6555de73db092d5f606e9b1ec7e377e1c34322112d7609be31962d4b",
           "reason": "连续和稀疏配置使用不同 lookup 表示，按原位置核对每个 point 的实际返回顺序。"
         },
         {
@@ -32245,7 +32150,7 @@
           ],
           "kind": "free_function",
           "item": "permanent_failure_blocks_new_values_until_session_replay",
-          "source_sha256": "c694830f864def0bb6041ea66f13e0b107f796f0f17bea2ce9a062703a1689d1",
+          "source_sha256": "8958905a4468cd760fc34df6612824c6cc43acdca7920d08a7743bb95d3acae7",
           "reason": "原目的端永久失败使后来更新仍留在 latest，不能递交普通发送。持有新版会话后才能实际重放。"
         },
         {
@@ -32256,19 +32161,8 @@
           ],
           "kind": "free_function",
           "item": "retired_session_ack_and_permanent_failure_leave_the_replayed_revision_in_flight",
-          "source_sha256": "84d9628b7367679488efe32439503dc6671d9b6a5838e0f51cabc6a969f5822e",
+          "source_sha256": "cc0966b91f25feeec5602673a68ec0a0a3767f2a94f6462fcdee700527b556ee",
           "reason": "旧会话的成功及配置永久失败都只能产生 Obsolete。后来重放的精确票据仍活着，直到其自身确认。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
-          "module": [
-            "tests"
-          ],
-          "kind": "free_function",
-          "item": "single_point_admission_counts_the_exact_encoded_envelope",
-          "source_sha256": "1ccf456e1e2e435f6d3c572d01ffe7afd871783c03d15c57e4fe67a761b368b9",
-          "reason": "以实际序列化的编码长度核对单点 envelope，而不是估算字段。恰好满足限额可提交，少一字节拒绝。"
         },
         {
           "package": "ng-gateway-core",
@@ -32348,8 +32242,8 @@
           "module": [],
           "kind": "free_function",
           "item": "measurement_is_lazy_and_preserves_the_encoder_result",
-          "source_sha256": "87687cc35473078b3fb5d7a253f671e825c5f154ba0da218352314c3574a04a3",
-          "reason": "五个独立进程分别走关闭、打开文件失败、实际写文件失败、正常和编码失败。核对取样闭包求值、有效回执与原编码结果各自独立。"
+          "source_sha256": "f5962b968fbb269c056c69ee607db7ecb6b23baf23f67d506899c8862056c9d9",
+          "reason": "在独立进程上验证实际编译的计划身份、编码到原 writer 的结果及观测失败时的失效证据。"
         },
         {
           "package": "ng-gateway-core",
@@ -32523,7 +32417,7 @@
           "module": [],
           "kind": "free_function",
           "item": "retired_architecture_commands_are_rejected",
-          "source_sha256": "d847744a31abfad6a24a2bfd6209df390bfa94b41206a8059e4b9f24d2984ef1",
+          "source_sha256": "1d62b5e0593b9a75a73b69851cc7420d2892b095ca7044283b8f6ffb16c7b7d9",
           "reason": "System 通过真实 CLI 验证三个旧子命令退出码为 2，同时核对七个正式入口仍能显示帮助。名称保留所检测的架构命令范围。"
         },
         {
@@ -32559,7 +32453,7 @@
           "module": [],
           "kind": "free_function",
           "item": "queued_polling_publication_rechecks_its_deadline_and_cancellation",
-          "source_sha256": "17041a28cb0283e76dd4e13902014dbaed327e95a21b9e186ee55ec52f700c7f",
+          "source_sha256": "2a8a9bfbc062e28c1bfd1addc168ed1ac543e34d5d1cf01e58aaaa5a7ceb3131",
           "reason": "双设备结果排队进入发布门后分别遇到到期和取消，两个设备都保持无快照。"
         },
         {
@@ -32567,17 +32461,8 @@
           "file": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
           "module": [],
           "kind": "free_function",
-          "item": "one_device_poll_publishes_on_its_shard_without_waiting_for_the_group",
-          "source_sha256": "2a938bc0be8f836f4ed19651b67c771263769917db73286abfb195a10f007da7",
-          "reason": "持有组读门时，从独立线程提交单设备结果，经原分片返回一个实际接纳样本。"
-        },
-        {
-          "package": "ng-gateway-core",
-          "file": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
-          "module": [],
-          "kind": "free_function",
           "item": "abandoned_attempt_publishes_one_group_of_stale_points",
-          "source_sha256": "5cf7529b69709b4d6494bd798d71b3453b292b357756451fcfd915bb87f8071c",
+          "source_sha256": "b97e051f73e0a36aa7e84669c6b8fbd822a21b8bca478ff4478ec6060e01c151",
           "reason": "放弃双设备采集后保留两路原值并整组置 stale，两个真实 forwarder waiter 中只有一个被完整组唤醒。"
         },
         {
@@ -32586,7 +32471,7 @@
           "module": [],
           "kind": "free_function",
           "item": "exhausted_revision_retires_authority_without_publishing_a_stale_prefix",
-          "source_sha256": "261106ed82df710bc14ded9c3653d7ace74b268b3f858ca1ffec39a182e253a3",
+          "source_sha256": "27a85db937d033307837d96f7e4a20e2412159890fc464383c6dd74b8194590f",
           "reason": "第二设备的点版本已耗尽时，两条原采集授权一并退役，成员 freshness 和唤醒数量保持原值。"
         },
         {
@@ -32595,7 +32480,7 @@
           "module": [],
           "kind": "free_function",
           "item": "retired_session_completion_cannot_stale_new_session_snapshots",
-          "source_sha256": "faf66f265cb22a3201178c7ec8c0bbcbd9e4eb14d47db019fe32d60b80f6ef84",
+          "source_sha256": "dd42f5b6c8cc49c365a919b3d024a5778861b433e8b2c0b93b8a5e1c487cb979",
           "reason": "旧会话结果在新会话已有数据后才返回，具名场景核对 obsolete 结果、新会话两个值和现行 freshness。"
         },
         {
@@ -32604,8 +32489,861 @@
           "module": [],
           "kind": "free_function",
           "item": "admitted_pair_can_finish_after_its_deadline_and_cancellation",
-          "source_sha256": "dd5b34769d5f91bd3b03af6562df4fc3773a820595859ee384ff096acd40c1d8",
+          "source_sha256": "4307d98af505cda41591ec1d08342b50a6b514c543c188230d3470397e3206b7",
           "reason": "同批两点已进入最终提交时暂停实际发布，期间原请求取消并到期，随后按已接纳的提交释放并读取两个当前值。"
+        }
+      ]
+    },
+    {
+      "name": "Phase-05/06 采集、所有权、出站与持有期用例",
+      "rule": "FD001",
+      "items": [
+        {
+          "package": "ng-gateway-bench",
+          "file": "ng-gateway-bench/src/protocol/mod.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "bench_plan_cache_matches_production_capability_and_session_invalidation",
+          "source_sha256": "0c32989d7330476566b9197a55e4975db8603de231a17c23621318df7ac9e2c5",
+          "reason": "Bench 经真实缓存入口交错改变能力和会话，核对实际编译和执行次数。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/auth/policy.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "effective_projection_shares_across_roles_and_isolates_policy_generation_or_revocation",
+          "source_sha256": "c9928dbaedda114e6a1019f402239d38742cc54f260b96d2c7146d10d35c7e3e",
+          "reason": "等效角色复用同一投影，策略换代或撤权后原摘要失效。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "delivery_fencing_tracks_authoritative_generations_and_rejects_stale_completions",
+          "source_sha256": "904d807e9108dc42878258fa188fbc12f6136d2cef7b94a2dbe423d7e6bb9257",
+          "reason": "用不同路由、设备和插件会话的签发与完成验证旧回执不能确认新值。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "group_fair_scheduling_prevents_large_device_from_starving_small_device",
+          "source_sha256": "b703734d31922a7e495095f287e81732fd140cc0bf8b585d9a71e756f6dbce66",
+          "reason": "大设备持续有可发送点时，小设备仍获得独立轮次。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "retry_timer_index_replaces_existing_entry_and_visits_only_due_points",
+          "source_sha256": "c554b547d99844b361a6b0f71547f8c7389024fd5c241cb8000a5e68e4e1bbe6",
+          "reason": "同一在途点的重试只占一个时钟项，未到期的点不参与取件。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "device_repair_survives_backpressure_incremental_admission_and_overflow",
+          "source_sha256": "a46ddf0cd288abedb0006b4d3aa77797b4f8aca1e8ede05768745bf007b28d2a",
+          "reason": "同时保留首设备背压、另一个点的正常处理，以及标记满后的续扫责任。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "confirmed_source_backed_points_make_room_and_reconnect_reconciles_the_source",
+          "source_sha256": "ede618a37e9f2573a4471e535e2d46581d5ac80b35b5668966f9c3ccb649a66c",
+          "reason": "已确认且有权威来源的点可让出容量，重连通过权威来源发起补发。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "scope_revocation_prunes_pending_retry_and_repair_and_fences_in_flight_acks",
+          "source_sha256": "c12ac337f42516962f7179ff700a8a97ad1906412f605c5bcb9f3a91b2f25bd4",
+          "reason": "撤订同时清退重试与修复，已发旧回执不能消去保留范围的新工作。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/latest_delivery.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "canonical_batch_shares_point_entries_across_multiple_sinks_without_cloning",
+          "source_sha256": "ce14bd18890c22d0a83b67f7c8d7ca5f4838f75e6b584d7ea484e0a1ae3b8a30",
+          "reason": "多个账本引用同个不可变点分配，以指针身份核对共享。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/router.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "route_generations_advance_monotonically_across_update_remove_and_clear",
+          "source_sha256": "01e3cf531cdb78079ff496337c5e83ffb0e97233790b232586fd1a671e1b1743",
+          "reason": "更新、删除及清空路由后再次发布，比较各步代际保证单调。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/router.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "captured_route_cannot_admit_after_withdrawal_or_replacement",
+          "source_sha256": "6a6375973fdccfe5312dd2660aece3d151f4d4a21fdf9f70cdd51a756211fa93",
+          "reason": "捕获的目标表跨撤订与重配后均无法在最终入口登记。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/northward/router.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "compiled_table_pre_merges_priorities_and_exposes_borrowed_target_slices",
+          "source_sha256": "5e1082641704a1f6f552d3d3c18a71796d57097de0458a447357bae5becab3ce",
+          "reason": "预编译通道与设备的优先目标，直接借用去重后的目标切片。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/directory.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "sparse_delta_inspects_only_the_modified_leaf_in_a_populated_large_device",
+          "source_sha256": "2154fbf899722e15749ef2e5c14787e8241d0ea853fb8596ced0c46956f26e98",
+          "reason": "十万点设备更新一个叶页，核查实际访问槽数和输出计数。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/directory.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "sparse_update_shares_untouched_pages_and_old_reader_accounts_physical_bytes",
+          "source_sha256": "c0392285772ef6e45e16e32b1e11d6fc66b53cdbd32fb0cfdb32c06cc726d01f",
+          "reason": "更新一页后比较未变页身份与旧读者的物理占用直至释放。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/directory.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "exhausted_budget_fails_closed_without_partial_commit",
+          "source_sha256": "f76f9e6ca0058d67b3a1aab31a5c4650e3f64f5fd711540a0719fb9673b9429b",
+          "reason": "存储预算用尽时整批返回失败，旧版本缺省槽仍为空。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/dirty.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "coalesces_duplicate_marks_and_discards_retired_aba_tokens",
+          "source_sha256": "daebe33c4f42ad8ccad6436b2936bcfec8cdfa890460ef460ff15948f9954fcc",
+          "reason": "合并重复标记，同时核查同一全局槽复用后的旧 token 被丢弃。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/dirty.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "interleaving_1_consumer_with_old_table_delivers_new_generation_first_token_without_sentinel",
+          "source_sha256": "646fde2a1b30a80bf8ed920c8af82777c520b0d2a9f0ff2e95cdb44481172134",
+          "reason": "受控交错使消费者持有旧槽表，验证新代际首 token 及旧表释放。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/dirty.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "interleaving_2_recovery_between_overflow_count_and_state_publish_never_loses_wake",
+          "source_sha256": "644b13af9e64e431d442abf50f6febc3e629b69fcd6979169c0dba71dae32b26",
+          "reason": "在溢出计数与状态发布之间启动恢复，核查没有遗失唤醒。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/dirty.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "bounded_ring_overflow_recovers_all_devices_via_cursor_without_dropping_dirty_bits",
+          "source_sha256": "e7ba77e9e40831bd365d27902ecd90a5083b4fa592ec9529b0a1568c26aa9211",
+          "reason": "有界环溢出后驱动游标直到覆盖每台设备的真实脏位。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/dirty.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "fsm_draining_rearmed_retire_capacity_reclamation_and_sparse_100k_bitmap",
+          "source_sha256": "0ec540b40583ea0f7fa0ed723e08c22393b9d49256bc981b72c775ed77bc044b",
+          "reason": "覆盖 draining 重入、退役槽回收及十万点稀疏位图三个状态转换。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/dirty.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "concurrent_producer_consumer_never_loses_final_write_without_sentinel",
+          "source_sha256": "b553c726c43dc449a2cc8eacfde7582eae2bb131a43cd924618f653b309375a4",
+          "reason": "并发生产和消费结束后核查最终写入，无需额外哨兵。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/pages.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "wide_integers_non_finite_floats_and_cold_evidence_round_trip_losslessly",
+          "source_sha256": "dc173176e3e14f5ca948851259432131918e88f1d676abb2bfc4cd590c3e3f35",
+          "reason": "宽整数和非有限浮点逐位往返，并保留随观测携带的时间证据。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/pages.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "small_binary_slice_does_not_pin_large_parent_buffer",
+          "source_sha256": "e094fb66ddb57ee37ac150828cef760cf3986307a3297d60db4e51dc2cafd300",
+          "reason": "小二进制视图经状态边界后释放原父缓冲，最终配额归还。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/pages.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "negative_and_positive_zero_are_distinct_and_obsolete_origin_is_rejected",
+          "source_sha256": "4940701e9678bdeba7b118406cb80a59e95e16fa08c4fd21b81d12252d946026",
+          "reason": "有符号零变化构成更新，旧来源不改变已有状态与稀疏掩码。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/pages.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "detached_long_text_and_binary_samples_keep_physical_billing_until_last_holder_drops",
+          "source_sha256": "1763f35e33cf2759eeeb28d1294eae0d75e5f878ded1129392033bda88d0dd01",
+          "reason": "从页面抽出的长字符串与二进制样本持续计费直到最后引用释放。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/slots.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "activation_lays_out_scopes_contiguously_and_prevents_aba_on_reincarnation",
+          "source_sha256": "cb5632b89922c91d59ec4d93c0f73cdb4f35e525a02ba7eda1722ed5d2bbf008",
+          "reason": "验证四个连续作用域范围，并核查重建前的点身份无法解析。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/slots.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "slot_seals_permanently_when_generation_reaches_max",
+          "source_sha256": "f4e4b4a0ffe3ad05c7d90eb0b9db329b77a7a2abd85374dd87274693f859a206",
+          "reason": "槽代际达到上界时永久封存，替代槽由初始代际开始。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/slots.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "atomic_batch_activation_rolls_back_completely_on_store_failure",
+          "source_sha256": "f9871af55c2f43ce60e218a5773a8a6ef75aa57abfeff57332f2494a26e4d756",
+          "reason": "故障注入使批量激活失败，检验先前发布的整套索引。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/snapshot.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "sparse_device_summary_tree_single_update_stays_o1_up_to_100k_devices",
+          "source_sha256": "76fd92b93424ef600955ae24cdd91e8286bb7bc95aafad877adacab64f245804",
+          "reason": "按设备数扩展到十万并统计局部设备摘要的更新工作。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/src/southward/state/snapshot.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "multi_version_delta_v10_v11a_v12b_and_snapshot_fallback",
+          "source_sha256": "283b309e08a3e27cf92a830d1d0929b3272918074ec0f1ad8a5993c59ebf12bc",
+          "reason": "从旧游标跨两次独立点修改读取差异，并覆盖密集修改与换代回退。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/collection_planner.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "steady_state_ticks_compile_once_and_reuse_cached_plan",
+          "source_sha256": "9905f7c832133930125620a24278780522b31b671329b8b6df48fc62bf2052bb",
+          "reason": "连续 tick 对同一已知能力复用计划，编译计数保持一次。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/collection_planner.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "unknown_capabilities_invalidate_cached_plan_and_release_budget",
+          "source_sha256": "3cb3a95f1215bd3c9ee2fa638a6de197cf7173c6f7c6029ab6d6f039b0f6369a",
+          "reason": "未知会话能力摘除原缓存并归还额度，能力恢复后重新编译。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/collection_planner.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "changed_key_can_replace_a_plan_when_only_one_fits",
+          "source_sha256": "bdb1cc5671e4594141441072c38462d54782d7bf9ebff9062a27b80b2577d158",
+          "reason": "用单份计划配额分别覆盖无在途换代与最后读者退出后的重试。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/collection_planner.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "invalidation_axes_recompile_while_inflight_retains_old_plan_and_lease",
+          "source_sha256": "195f2a12680d7c62f49bb3a56b067025fbf90dcb93e6810f3a97ba8bed1ba0dd",
+          "reason": "配置、会话、协议能力和并发度分别失效，在途引用独立持有原租约。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/collection_planner.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "real_collector_compiles_once_in_steady_state_and_recompiles_on_capability_change",
+          "source_sha256": "f6a07b33a8e87b797839061da9d75cb7c9c719244467e9f8e1daca4a4664f385",
+          "reason": "驱动实际 Collector 调度连续八次，核对稳态复用及能力变化。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/actor/tests/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actor_stamps_real_fencing_generations_and_rejects_late_old_session_ack",
+          "source_sha256": "3e983b4ad3c82450ad83b530275b5227804178da9fb788240b56b5e4b0cb43e9",
+          "reason": "从真实 actor 的签发与完成路径检查会话切换前后的确认计数。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/actor/tests/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "healthy_sink_continues_unblocked_while_degraded_sink_retries_and_revokes_independently",
+          "source_sha256": "1becf32f32162f1c10e80510e91d4f7ef7595649a3fc6020fe81fe82d736fb82",
+          "reason": "阻塞其中一个 sink 后独立推进健康 sink 及慢端重试、撤订。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session_fencing",
+          "source_sha256": "8d6cc2612349145e53013ba1be362da336d4d925e20c297219225db1a0fe5c76",
+          "reason": "ABI v3 插件依次收到生命周期与遥测，过期会话确认无法推进游标。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actual_step3_generation_switch_ingress_forwarder_native_peer_readback",
+          "source_sha256": "eba351c02b56522e3064d7f0717984bcde3e11713ce2f62ba4aed39a0d966368",
+          "reason": "经真实入口、Forwarder 和原生插件换代，使用 MQTT 对端读取实际批次。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actual_v3_thingsboard_qos2_waits_for_pubcomp",
+          "source_sha256": "d44958e0cc580a00adbd1569ca8fc328ec1a7a9a33854ba2d4fea14ad0513625",
+          "reason": "QoS 2 对端完成 PUBREC 后仍有在途工作，等待指定 PUBCOMP。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actual_v3_kafka_real_broker_delivery_and_mapped_json",
+          "source_sha256": "865ae5d827c428268e552857e4fcc089262a69b23c60e21f60befdfe095e4694",
+          "reason": "原生 Kafka 通过真实 broker 路由带宽整数及转义字段的映射消息。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actual_v3_pulsar_real_broker_delivery",
+          "source_sha256": "79dad021c950ce5931d71e7972ad0993098c0045bed151ab50083fa29b8788c0",
+          "reason": "独立 Pulsar broker 的真实发送工作使用原生插件及宿主确认路径。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "actual_v3_opcua_server_real_client_readback",
+          "source_sha256": "17e1ab6bbd602bdd73e5d63735af6fbb03ed9f6f92ad04543ea87b9bdc723465",
+          "reason": "原生 OPC UA Server 发布的值通过真实客户端读取。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "profile_group_fair_and_retry_index",
+          "source_sha256": "8022a358b8717b718664e002d85888bbd6c7fcafcea21081c75a73b9fd017bff",
+          "reason": "分别统计大小设备调度次序和重试索引到期探测耗时。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "profile_route_churn_and_fencing",
+          "source_sha256": "14dd80e85df5a592e87978f4f4ad31326c53c54d11288a36f229b553c1f58733",
+          "reason": "并发读取发布路由并检查在途旧确认和销毁后占用。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "profile_observation_multi_version_delta",
+          "source_sha256": "07cb187830d35af3c6ffe08cd8dd11e4b521b8da1d5e0c797fe251328e5c79a9",
+          "reason": "固定已确认游标测量不变、跨版本稀疏和大幅变化三种观测开销。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/northward/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "p06_northward_fanout_and_isolation_matrix",
+          "source_sha256": "af96739e14bc5ea6cf22b88b39e11ba983fa2f83bbcd53e720c86fb1ffddd1d3",
+          "reason": "Release 入口驱动同批 fan-out、慢 sink、重试和版本化观测测量。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "reader_holding_prior_version_never_blocks_concurrent_publication",
+          "source_sha256": "363a943b30ee78966855bcb6cdc21e2f03f0ed5f31e0109108f07479069fc732",
+          "reason": "读者保存旧版本期间写者完成下一次发布，读者继续读取原值。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/ingress/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "activation_replacement_pins_the_old_view_and_fences_its_pending_send",
+          "source_sha256": "94e1e60dc40b6c37dd8cf9ed22d3c1ee5a9b1fe34e637cbf05bcd947cd9f3d9e",
+          "reason": "切换激活后旧已固定视图可读，但不能以旧来源进入出站队列。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/ingress/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "observation_gap_follows_its_accepted_prefix_and_held_frames_consume_capacity",
+          "source_sha256": "dac0458367c073082a0a59cebb921475cf86054f4e57a8cece58fc8924013e1b",
+          "reason": "有界交接按顺序返回成功前缀和间隙，消费端持有的帧仍占容量。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/ingress/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "origin_epochs_distinguish_none_from_some_zero_through_ingress_and_state",
+          "source_sha256": "ecf47bdabc2e669a0ded0c919eb35bac6d7bc4573e1093a6934a5fe3602bbb3c",
+          "reason": "区分缺省来源与明确的零代际，经过入口和状态读回后分别核对。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/ingress/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "empty_batch_enforces_deadline_and_cancellation",
+          "source_sha256": "1387bf80d2979972ae82a883fd3bdea4ba33184d2c887a15d7c1461c1d246743",
+          "reason": "即使没有样本也核对原截止时间和取消令牌，确认没有状态变化。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/p05_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "run_fixed_dirty_scale_devices",
+          "source_sha256": "5bcc6c0bb8134423478e0f5c01e65d468bd06d01a574f934cd580bb606419de0",
+          "reason": "固定一个脏点扩设备规模，逐轮采集出队、访问位图和物理占用。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/p05_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "run_fixed_dirty_scale_points",
+          "source_sha256": "4e5601f9e0cc80bcb3ab35cf004dd1a7452c640be69ba0dbf7b011eaad8bf3b0",
+          "reason": "固定一台设备扩点位数，逐轮记录稀疏出队访问量。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/p05_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "run_config_churn_concurrent_readers",
+          "source_sha256": "12c6819fdddb01316b9d2d4ea6797cc4c486597dcc20938d4fe321a2c59946a4",
+          "reason": "控制面重配同时保留并发读者，统计发布耗时与混合读数。"
+        },
+        {
+          "package": "ng-gateway-core",
+          "file": "ng-gateway-core/tests/unit/southward/p05_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "p05_state_and_dirty_performance_matrix",
+          "source_sha256": "77f6d75fd93cda7d3b52fc4a5e6e17fe843fd9b31504e0b2dd63d4ae7d9e2ff8",
+          "reason": "正式 Release 入口产生全部状态及 dirty 队列坐标。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/collection.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "capability_change_alters_cache_key",
+          "source_sha256": "0a7dce3630dbf64f78ea22619650af7e8253b8714eb2ca96c729c99893bcbdba",
+          "reason": "用变化的协议能力构造两个不相等的缓存键。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/generation.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "checked_advance_fails_closed_at_max",
+          "source_sha256": "50bd53d292144871371cb18d2e347a211d72743f9ff7264b0fc2b0e1f7488435",
+          "reason": "非零代际达到上界后 checked_next 不能回绕到旧代际。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/generation.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "decimal_wire_round_trip_rejects_zero_and_leading_zero",
+          "source_sha256": "0c3596eabc4467bfbe0f3437824584d2d7c8863dad5ea2827c8c33a96ee6bb06",
+          "reason": "十进制 wire 代际往返，拒绝保留的零与不规范前导零。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/key.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "keys_have_compact_eight_byte_layout",
+          "source_sha256": "04898e1038ea8c1eb4fb1bc61a095340dce3dd52ffabd90288445f55b468180e",
+          "reason": "检查点与设备句柄均由两个固定宽度字段组成。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/key.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "scope_round_trips_all_discriminants",
+          "source_sha256": "f47bfedb67334371581399f44c65b9195d6591a9ca32147590b500576b771e7f",
+          "reason": "逐项回读所有合法 scope 并拒绝范围外的 ABI 标签。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/snapshot.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "slot_flags_preserve_all_variants_losslessly",
+          "source_sha256": "5aeec29bb392ca90bd3c113ca5344d16ae5833c75aa20aa0df99f2c27b32a269",
+          "reason": "对位域组合逐一核对作用域、状态与证据标记。"
+        },
+        {
+          "package": "ng-gateway-models",
+          "file": "ng-gateway-models/src/snapshot.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "semantic_bits_ignore_update_kind_only",
+          "source_sha256": "6fa650036e9fb4d85c9d39d411c699b409a506257b04817e3a3d164f84c52103",
+          "reason": "语义位比较忽略更新原因，保留来源代际等实际语义。"
+        },
+        {
+          "package": "ng-plugin-opcua-server",
+          "file": "ng-gateway-northward/opcua-server/src/connector.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "implementation_method",
+          "item": "get_point_meta_by_path",
+          "source_sha256": "20cf6b89d0afef553697cbabbccc96d262695149176bd473e11cb307c8219c16",
+          "reason": "实现 NorthwardRuntimeApi 规定的方法；测试替身通过同一接口提供可选的点元数据。"
+        },
+        {
+          "package": "ng-plugin-opcua-server",
+          "file": "ng-gateway-northward/opcua-server/src/connector.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "from_init_delegates_allocation_budget_to_original_host_domain",
+          "source_sha256": "cd9fdb92cd3bf009f7ef994cd59b71b5614728a0aeeb6b8bf1a0de24b014943f",
+          "reason": "OPC UA 插件创建的子配额真实计入原始宿主域并能归还。"
+        },
+        {
+          "package": "ng-plugin-pulsar",
+          "file": "ng-gateway-northward/pulsar/src/payload.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "encoded_capacity_shrinks_to_actual_backing_and_retires_with_last_owner",
+          "source_sha256": "bb374e2c8a51411b76cde88d2a397f761b70c8580b1b8a4dac9ccce4a9f822db",
+          "reason": "编码缓冲缩至实际占用，异步最后一个持有者归还原域信用。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/src/codec/mod.rs",
+          "module": [
+            "control_schema_tests"
+          ],
+          "kind": "free_function",
+          "item": "write_point_response_envelope_carries_exact_contract",
+          "source_sha256": "35a47f79d84cacc36a97bbef401f23fc26a58048fc9e4cf37c95db1c2cce7a90",
+          "reason": "点写响应以规范事件和字段名编码，核对请求关联标识。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/src/codec/mod.rs",
+          "module": [
+            "control_schema_tests"
+          ],
+          "kind": "implementation_method",
+          "item": "get_point_meta_by_path",
+          "source_sha256": "20cf6b89d0afef553697cbabbccc96d262695149176bd473e11cb307c8219c16",
+          "reason": "实现 NorthwardRuntimeApi 规定的方法；测试替身通过同一接口提供可选的点元数据。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/src/payload/mod.rs",
+          "module": [
+            "sample_mapping_tests"
+          ],
+          "kind": "free_function",
+          "item": "mapped_sample_fields_match_canonical_json_types_and_float_precision",
+          "source_sha256": "45b35a465c9f9cdce1d5166fb2d3176f927be80064e11f275f84a955d6d1e5d5",
+          "reason": "相同规则和样本经规范 JSON 与直接变量投影，逐字段验证数值和精度。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/src/payload/mod.rs",
+          "module": [
+            "sample_mapping_tests"
+          ],
+          "kind": "free_function",
+          "item": "ast_dependency_pruning_and_conservative_fallback_match_full_evaluation_exactly",
+          "source_sha256": "9a19ab61d715e3dd9a8c48fc3ef6e21dfecee1f1c00de49d919324a1374e0206",
+          "reason": "对静态过滤和动态保守分支分别与完整解释求值比较。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/tests/unit/p06_performance_profile.rs",
+          "module": [],
+          "kind": "implementation_method",
+          "item": "get_point_meta_by_path",
+          "source_sha256": "561b357ec1891d4068e883fe559fb28713da5dea693b271d529210d060a1accf",
+          "reason": "实现 NorthwardRuntimeApi 规定的方法；测试替身通过同一接口提供可选的点元数据。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/tests/unit/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "profile_d2_borrowed_vs_owned",
+          "source_sha256": "e5b8560186357e41944e60e564226b962257d460f686f87fd97f9733f246d696",
+          "reason": "用相同原生帧实测借用与拥有投影的分配、字节和输出。"
+        },
+        {
+          "package": "ng-gateway-northward-codec",
+          "file": "ng-gateway-northward-codec/tests/unit/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "p06_codec_and_d2_performance_matrix",
+          "source_sha256": "e7e7af2c5e32a105225b0684b597e496e95f16b9b0814f0a6176e80b4b49a86c",
+          "reason": "正式 Release 入口产生编码计划、JMESPath 和 D2 配对坐标。"
+        },
+        {
+          "package": "ng-gateway-sdk",
+          "file": "ng-gateway-sdk/src/ffi/northward_binary.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "borrowed_view_and_owned_serialize_byte_for_byte_identically",
+          "source_sha256": "c525658b9c0cb15ba1fc53af8b1bdc235835caa8957e11b68c0a5d20b893fc48",
+          "reason": "借用 ABI 记录经序列化与拥有模型逐字节比较，保留来源代际。"
+        },
+        {
+          "package": "ng-gateway-sdk",
+          "file": "ng-gateway-sdk/src/ffi/northward_binary.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "d2_borrowed_view_vs_owned_materialization_1000_samples_evidence",
+          "source_sha256": "44f14f4630db15599a3c436c457235e9a43dfb2f2d1763503a8686c23aca0455",
+          "reason": "千点帧实测两种物化途径并对比消费结果。"
+        },
+        {
+          "package": "ng-driver-modbus",
+          "file": "ng-gateway-southward/modbus/tests/unit/handle/collection.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "modbus_config_max_batch_registers_change_changes_capabilities_and_rebatches_plan",
+          "source_sha256": "e4a9a933b55923bc90ed7802428c39ceee5c1c872bee6c7b1c2f745b744a747a",
+          "reason": "同一采集输入分别指定两个寄存器块上限，对端核对实际请求数量。"
+        },
+        {
+          "package": "ng-driver-opcua",
+          "file": "ng-gateway-southward/opcua/tests/unit/handle/control/mod.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "session_capabilities_track_attach_chunk_reduction_and_detach",
+          "source_sha256": "b61290de36eee3033703c842989ed05eac4791035dc745e761d19f8b98a0f3b9",
+          "reason": "实际装配、缩减读块、断开会话分别改变或清空 OPC UA 能力。"
+        },
+        {
+          "package": "ng-driver-s7",
+          "file": "ng-gateway-southward/s7/tests/unit/connection/control.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "session_capabilities_publish_negotiated_setup_and_clear_on_disconnect",
+          "source_sha256": "5f3bca079dd5c0903072bcb6ff260eed4251722774b4830cf3bf3487e6eaf924",
+          "reason": "S7 发布已协商的能力，原会话断开后撤回该能力。"
+        },
+        {
+          "package": "ng-gateway-web",
+          "file": "ng-gateway-web/src/api/boot/ws/common.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "pending_transport_drops_revoked_frame_before_enqueue",
+          "source_sha256": "73523ee146cd0fa6d399a60bee0d3e2f7d1a7faa3985b719b32d94b4d36617f7",
+          "reason": "发送端等待容量期间变更策略，确认旧帧未执行首次入队。"
+        },
+        {
+          "package": "ng-gateway-web",
+          "file": "ng-gateway-web/src/api/boot/ws/monitor.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "shared_monitor_body_matches_contract_and_encodes_detached_immutable_state",
+          "source_sha256": "62b87d66a6ef009a5dee07a33543a8bedac59c4df3953ea98035c69afe03a90d",
+          "reason": "监控编码从脱离写者的不可变状态生成契约消息，并核对空闲释放。"
+        },
+        {
+          "package": "ng-gateway-web",
+          "file": "ng-gateway-web/src/api/boot/ws/shared_cache.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "concurrent_cold_readers_encode_once_and_quota_failure_can_retry",
+          "source_sha256": "74c93bf99a27222c734f2f2bc7a2fe26b739bfc8bbab5b4e4bae589fcb29519e",
+          "reason": "并发冷读共享一次构建，失败的帧上限不会妨碍后续合法请求。"
+        },
+        {
+          "package": "ng-gateway-web",
+          "file": "ng-gateway-web/src/api/boot/ws/shared_cache.rs",
+          "module": [
+            "tests"
+          ],
+          "kind": "free_function",
+          "item": "shared_body_cache_shares_across_128_subscribers_and_reclaims_on_policy_or_idle",
+          "source_sha256": "49104d0d49d4a8cd8281707e028a3fb470a3fe84b758e7a8dcc62fb9277b6b3f",
+          "reason": "128 个订阅者复用序列化结果，策略变化与最后订阅者离开均释放缓存。"
+        },
+        {
+          "package": "ng-gateway-web",
+          "file": "ng-gateway-web/tests/unit/api/boot/ws/p06_performance_profile.rs",
+          "module": [],
+          "kind": "free_function",
+          "item": "profile_policy_churn_and_projection_isolation",
+          "source_sha256": "021f0a68fa8d3a158ecf6795a52b382aff847d816eae53949070e52f570252a4",
+          "reason": "轮换多个有效投影和策略代际，衡量跨订阅共享与隔离。"
         }
       ]
     }

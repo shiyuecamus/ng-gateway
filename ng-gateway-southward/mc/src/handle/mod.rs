@@ -22,7 +22,9 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::{
-        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        output::CollectionOutput,
+        plan::CollectionPlan,
         CollectionContext, CollectionOutcome,
     },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
@@ -187,10 +189,21 @@ impl SouthwardHandle for McHandle {
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
         let limits = self.inner.config.limits()?;
+        let count = items
+            .iter()
+            .flat_map(|(_, points)| points.iter())
+            .filter(|point| point.readable())
+            .count();
+        if count > limits.items {
+            return Err(DriverError::ValidationError(
+                "MC collection exceeds the operation item budget".into(),
+            ));
+        }
+        let fixed = PlanLayout::devices::<CompiledMcPlan>(items).array::<Arc<McPoint>>(count);
+        let mut lease = fixed.array::<ReadSpec>(count).reserve(budget)?;
         let mut devices = Vec::with_capacity(items.len());
-        let mut points = Vec::new();
-        let mut specs = Vec::new();
-        let mut retained = mem::size_of::<CompiledMcPlan>();
+        let mut points = Vec::with_capacity(count);
+        let mut specs = Vec::with_capacity(count);
 
         for (device, device_points) in items {
             let device = device.downcast_ref::<McDevice>().ok_or_else(|| {
@@ -202,9 +215,6 @@ impl SouthwardHandle for McHandle {
                 ));
             }
             let dev_name: Arc<str> = Arc::from(device.device_name.as_str());
-            retained = retained
-                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
-                .saturating_add(dev_name.len());
             devices.push((device.id, dev_name));
 
             for point in device_points.iter() {
@@ -235,7 +245,6 @@ impl SouthwardHandle for McHandle {
                         point.string_len_bytes,
                     )?,
                 });
-                retained = retained.saturating_add(mem::size_of::<Arc<McPoint>>());
                 points.push(point);
             }
         }
@@ -244,26 +253,57 @@ impl SouthwardHandle for McHandle {
             (None, Vec::new())
         } else {
             // Native frame ownership remains global: aliases and coupled fields read once.
+            let working =
+                ReadPlan::working_heap_bound(count, limits).ok_or(DriverError::DataAdmission)?;
+            if !lease.grow(working) {
+                return Err(DriverError::DataAdmission);
+            }
             let plan = ReadPlan::new(limits, &specs)
                 .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+            drop(specs);
+            let native = plan.retained_heap_bytes();
+            let limit = fixed
+                .array::<u8>(native)
+                .array::<PreparedRead>(plan.frames().len());
+            let mut backing = 0usize;
+            let mut largest = 0usize;
+            for frame in plan.frames() {
+                // Four-E uses the largest header (15); the longest batch body is 12.
+                // Random reads add up to six address bytes per transferred WORD/DWORD.
+                let bound = match frame {
+                    ReadFrame::Batch(_) => 27,
+                    ReadFrame::Random(read) => {
+                        21 + 6 * (read.words.len() + read.double_words.len())
+                    }
+                };
+                backing = backing
+                    .checked_add(bound + 4 * mem::size_of::<usize>())
+                    .ok_or(DriverError::DataAdmission)?;
+                largest = largest.max(bound);
+            }
+            // The command encoder's geometric payload vector may move while the final wire
+            // frame is being prepared. Its capacity is bounded by twice the longest body.
+            let peak = limit
+                .array::<u8>(backing)
+                .array::<[u8; 3]>(largest)
+                .bytes()?;
+            if peak > lease.bytes() && !lease.grow(peak - lease.bytes()) {
+                return Err(DriverError::DataAdmission);
+            }
             let pool = self.load_pool()?;
             let requests = pool.sessions[0].prepare_reads(plan.frames())?;
-            retained = retained
-                .saturating_add(
-                    plan.frames()
-                        .len()
-                        .saturating_mul(mem::size_of::<ReadFrame>()),
-                )
-                .saturating_add(points.len().saturating_mul(mem::size_of::<usize>()));
-            for req in &requests {
-                retained = retained
-                    .saturating_add(mem::size_of::<PreparedRead>())
-                    .saturating_add(req.wire_len());
+            let wire = requests
+                .iter()
+                .try_fold(0usize, |sum, request| {
+                    sum.checked_add(request.wire_len() + 4 * mem::size_of::<usize>())
+                })
+                .ok_or(DriverError::DataAdmission)?;
+            if !lease.shrink_to(limit.array::<u8>(wire).bytes()?) {
+                return Err(DriverError::DataAdmission);
             }
             (Some(plan), requests)
         };
 
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
         Ok(Arc::new(CompiledMcPlan {
             cache_key: plan_key,
             devices: devices.into_boxed_slice(),

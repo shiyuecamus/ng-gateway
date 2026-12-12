@@ -3,7 +3,7 @@
 use crate::{
     admission::DataLease,
     allocation::{BackingOwner, Shared},
-    delivery_view::DeliveryView,
+    delivery_view::{DeliverySelection, DeliveryView},
     ffi::northward_binary::ValidatedBinaryFrame,
     northward::NorthwardData,
 };
@@ -23,6 +23,7 @@ pub struct DeliveryPayload(PayloadOwner);
 enum PayloadOwner {
     /// In-process host/test payload borrowing directly from `Arc<NorthwardData>`.
     Original(Arc<NorthwardData>),
+    Selection(Arc<dyn DeliverySelection>),
     /// Cross-FFI zero-materialization validated binary frame (`Telemetry`/`Attributes`/`Device*`).
     CanonicalFrame(Shared<BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>>),
     /// Cross-FFI owned control/alarm payload (`WritePointResponse`/`RpcResponse`/`Alarm`).
@@ -46,10 +47,17 @@ impl DeliveryPayload {
     /// originated in-process or crossed the ABI v3 native boundary.
     pub fn view(&self) -> DeliveryView<'_> {
         match &self.0 {
+            PayloadOwner::Selection(selection) => selection.view(),
             PayloadOwner::Original(data) => DeliveryView::from_data(data),
             PayloadOwner::CanonicalFrame(frame) => frame.view(),
             PayloadOwner::ReceivedOwned(data) => DeliveryView::from_data(data),
         }
+    }
+}
+
+impl From<Arc<dyn DeliverySelection>> for DeliveryPayload {
+    fn from(selection: Arc<dyn DeliverySelection>) -> Self {
+        Self(PayloadOwner::Selection(selection))
     }
 }
 
@@ -136,6 +144,9 @@ pub enum DeliveryError {
     /// A retryable native transport or applier failure.
     #[error("transient delivery failure: {0}")]
     Transient(String),
+    /// No transport submission or local application occurred. A smaller point batch may fit.
+    #[error("unsubmitted delivery exceeds its encoded byte limit")]
+    UnsentPayloadTooLarge,
     /// A different payload revision can repair this rejection without a configuration change.
     #[error("delivery payload rejected: {0}")]
     PayloadRejected(String),
@@ -152,7 +163,7 @@ impl DeliveryError {
     pub fn is_rejected(&self) -> bool {
         matches!(
             self,
-            Self::PayloadRejected(_) | Self::ConfigurationRejected(_)
+            Self::UnsentPayloadTooLarge | Self::PayloadRejected(_) | Self::ConfigurationRejected(_)
         )
     }
 }

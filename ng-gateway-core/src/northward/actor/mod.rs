@@ -10,14 +10,16 @@ use super::{
     canonical_batch::CanonicalSampleBatch,
     latest_delivery::{
         is_lifecycle, CompletionOutcome, DeliveryFailure, EventQueueRefusal, LatestDelivery,
-        SnapshotRoster,
     },
     native::AppInstance,
     observer::{ConnectionStateCell, ObservedSession},
+    router::SubscriptionInfo,
 };
 use crate::{
-    capability::InstalledDefinitions, native_operation::ComponentBackend,
-    southward::NGSouthwardManager,
+    capability::InstalledDefinitions,
+    native_operation::ComponentBackend,
+    northward::manager::{NGNorthwardManager, SnapshotAdmission},
+    southward::state::slots::SlotDirectorySnapshot,
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_common::metrics::{
@@ -38,6 +40,7 @@ use ng_gateway_domain::{
 };
 use ng_gateway_models::{
     generation::{RouteGeneration, SessionGeneration},
+    key::DeviceKey,
     lifecycle::DeliveryDrain,
 };
 use ng_gateway_runtime::{
@@ -52,6 +55,7 @@ use ng_gateway_sdk::{
         DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryReceipt, DeliveryRequest,
     },
     error::{NorthwardError, NorthwardResult},
+    ingress::IngressGeneration,
     northward::{
         model::{
             ClientRpcResponse, QueuePolicy, WritePointError, WritePointResponse,
@@ -68,8 +72,8 @@ use std::{
     future,
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -96,6 +100,8 @@ pub(crate) type BufferQueue = Arc<BufferedEvents>;
 pub(crate) struct BufferedEvents {
     queue: Mutex<VecDeque<(Arc<NorthwardData>, Instant)>>,
     ledger: Arc<Mutex<LatestDelivery>>,
+    sync_requested: AtomicBool,
+    sweep_requested: AtomicBool,
     notify: Arc<Notify>,
 }
 
@@ -202,6 +208,8 @@ impl AppIo {
             buffer_observer,
             buffer_queue: Arc::new(BufferedEvents {
                 queue: Mutex::new(VecDeque::new()),
+                sync_requested: AtomicBool::new(true),
+                sweep_requested: AtomicBool::new(false),
                 ledger: Arc::new(Mutex::new(LatestDelivery::new(
                     queue_policy,
                     app_instance_id,
@@ -248,7 +256,7 @@ pub struct AppActor {
     prom: Arc<NorthwardAppMetricHandles>,
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
-    southward_manager: Option<Arc<NGSouthwardManager>>,
+    manager: Option<Weak<NGNorthwardManager>>,
     tasks: AsyncMutex<JoinSet<()>>,
     lifecycle: AsyncMutex<()>,
     created_at: DateTime<Utc>,
@@ -275,7 +283,7 @@ pub(super) struct AppActorParams {
     pub io: AppIo,
     /// Optional southward handle used exclusively by this actor's worker to repair its
     /// own deferred devices without coupling back into the global southward dirty queue.
-    pub southward_manager: Option<Arc<NGSouthwardManager>>,
+    pub manager: Option<Weak<NGNorthwardManager>>,
 }
 
 impl AppActor {
@@ -328,7 +336,7 @@ impl AppActor {
             prom: params.io.prom,
             buffer_queue: params.io.buffer_queue,
             buffer_observer: params.io.buffer_observer,
-            southward_manager: params.southward_manager,
+            manager: params.manager,
             tasks: AsyncMutex::new(JoinSet::new()),
             lifecycle: AsyncMutex::new(()),
             created_at: Utc::now(),
@@ -443,10 +451,87 @@ impl AppActor {
         Ok(())
     }
 
-    /// Mark one device for independent local snapshot repair on this sink's own worker.
-    pub(crate) fn mark_repair_device(&self, device_id: i32) -> NGResult<()> {
+    pub(super) fn request_device_sync(&self) {
+        self.buffer_queue
+            .sync_requested
+            .store(true, Ordering::Release);
+        self.buffer_queue.notify.notify_one();
+    }
+
+    /// The shared forwarder never queues behind a destination ledger. Contention
+    /// coalesces into a bounded per-sink sweep of authorized devices.
+    pub(super) fn offer_snapshot(
+        &self,
+        manager: &NGNorthwardManager,
+        route: RouteGeneration,
+        batch: &CanonicalSampleBatch,
+    ) -> bool {
+        if self.ensure_running().is_err() {
+            return false;
+        }
+        let Ok(mut ledger) = self.buffer_queue.ledger.try_lock() else {
+            self.buffer_queue
+                .sweep_requested
+                .store(true, Ordering::Release);
+            self.buffer_queue.notify.notify_one();
+            return false;
+        };
+        if self.ensure_running().is_err() {
+            return false;
+        }
+        let accepted = manager.admit_snapshot(self.app_id, route, batch, &mut ledger);
+        match accepted {
+            SnapshotAdmission::Deferred => ledger.mark_repair_device(batch.device_id),
+            SnapshotAdmission::AwaitingAnnouncement => {
+                if !ledger.defer_announcement(batch.device_id) {
+                    self.buffer_queue
+                        .sync_requested
+                        .store(true, Ordering::Release);
+                }
+            }
+            SnapshotAdmission::Admitted | SnapshotAdmission::Obsolete => {}
+        }
+        drop(ledger);
+        self.buffer_queue.notify.notify_one();
+        accepted == SnapshotAdmission::Admitted
+    }
+
+    pub(super) fn has_announcement(
+        &self,
+        id: i32,
+        key: DeviceKey,
+        generation: IngressGeneration,
+    ) -> NGResult<bool> {
+        Ok(self
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .is_announced(id, key, Some(generation)))
+    }
+    /// Return true when a refused lifecycle transition requires a roster rescan.
+    pub(super) fn defer_announcement(&self, id: i32) -> NGResult<bool> {
+        let indexed = self
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .defer_announcement(id);
+        self.buffer_queue.notify.notify_one();
+        Ok(!indexed)
+    }
+
+    pub(super) fn record_announcement(
+        &self,
+        device_id: i32,
+        key: DeviceKey,
+        source: Option<IngressGeneration>,
+        route: RouteGeneration,
+    ) -> NGResult<()> {
         let mut ledger = self.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
-        ledger.mark_repair_device(device_id);
+        if ledger.route_generation() == route {
+            ledger.set_announcement(device_id, key, source);
+        }
         drop(ledger);
         self.buffer_queue.notify.notify_one();
         Ok(())
@@ -539,6 +624,7 @@ impl AppActor {
     }
 
     /// Atomic latest replacement from a shared canonical batch; never awaits or blocks fan-out.
+    #[cfg(test)]
     pub(crate) fn send_snapshot(&self, batch: &CanonicalSampleBatch) -> NGResult<bool> {
         self.ensure_running()?;
         let accepted = {
@@ -648,7 +734,8 @@ impl AppActor {
     /// Prune against one captured roster, without acquiring southward locks inside the ledger.
     pub(super) fn retain_snapshots(
         &self,
-        live: &SnapshotRoster,
+        directory: &SlotDirectorySnapshot,
+        route: &SubscriptionInfo,
         admissions: u64,
     ) -> NGResult<bool> {
         let applied = self
@@ -656,7 +743,16 @@ impl AppActor {
             .ledger
             .lock()
             .map_err(|_| poisoned())?
-            .retain_snapshots(live, admissions);
+            .retain_snapshots(
+                admissions,
+                |id| route.permits(id) && directory.device_key(id).is_some(),
+                |entry| {
+                    route.permits(entry.device_id)
+                        && directory.resolve_point(entry.point_key).is_some_and(|p| {
+                            p.device_key == entry.device_key && p.fixed_scope == entry.scope
+                        })
+                },
+            );
         if applied {
             self.buffer_queue.notify.notify_one();
         }
@@ -993,7 +1089,7 @@ impl AppActor {
             reply_tx: self.reply_tx.clone(),
             buffer: Arc::clone(&self.buffer_queue),
             buffer_observer: self.buffer_observer.clone(),
-            southward_manager: self.southward_manager.clone(),
+            manager: self.manager.clone(),
             sessions: self.conn_state.subscribe_session(),
             token: self.shutdown_token.clone(),
         };
@@ -1247,7 +1343,7 @@ struct Worker {
     reply_tx: InstrumentedSender<Arc<NorthwardData>>,
     buffer: BufferQueue,
     buffer_observer: QueueObserver,
-    southward_manager: Option<Arc<NGSouthwardManager>>,
+    manager: Option<Weak<NGNorthwardManager>>,
     sessions: WatchReceiver<ObservedSession>,
     token: CancellationToken,
 }
@@ -1256,45 +1352,89 @@ struct Worker {
 const REPAIR_CURSOR_BATCH_LIMIT: usize = 16;
 
 impl Worker {
-    fn repair_deferred_devices(&self) -> bool {
-        let Some(south) = &self.southward_manager else {
+    async fn repair_deferred_devices(&self) -> bool {
+        let Some(manager) = self.manager.as_ref().and_then(Weak::upgrade) else {
             return false;
         };
-        let device_ids = match self.buffer.ledger.lock() {
-            Ok(mut ledger) => {
-                if !ledger.has_repair_devices() {
-                    return false;
-                }
-                ledger.take_repair_devices(REPAIR_CURSOR_BATCH_LIMIT)
-            }
-            Err(_) => return false,
-        };
-        let mut deferred_again = false;
-        for device_id in device_ids {
-            let Some(batch) = south.snapshot_canonical_batch(device_id) else {
-                continue;
+        let count = {
+            let slots = manager.southward_manager.runtime.slot_directory.load();
+            let routes = manager.router.load_table();
+            let Ok(mut ledger) = self.buffer.ledger.lock() else {
+                return false;
             };
-            match self.buffer.ledger.lock() {
-                Ok(mut ledger) => match ledger.admit(&batch, Instant::now()) {
+            if self.buffer.sweep_requested.swap(false, Ordering::AcqRel) {
+                ledger.request_sweep();
+            }
+            ledger.refill_repairs(slots.device_slot_count(), |index| {
+                let id = slots.device_at(index)?.device_id;
+                routes.permits(self.app_id, id).then_some(id)
+            });
+            ledger.repair_count().min(REPAIR_CURSOR_BATCH_LIMIT)
+        };
+        let mut backpressured = false;
+        for _ in 0..count {
+            let position = {
+                let Ok(mut ledger) = self.buffer.ledger.lock() else {
+                    break;
+                };
+                let Some(position) = ledger.next_repair() else {
+                    break;
+                };
+                position
+            };
+            if position.lifecycle {
+                match manager
+                    .retry_device_announcement(self.app_id, position.device_id)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => {
-                        ledger.mark_repair_device(device_id);
-                        deferred_again = true;
-                        break;
+                        backpressured = true;
+                        continue;
                     }
                     Err(error) => {
-                        warn!(
-                            app_id = self.app_id,
-                            device_id,
-                            %error,
-                            "Local sink repair snapshot exceeded delivery limits"
-                        );
+                        warn!(app_id = self.app_id, %error, "Device announcement deferred");
+                        backpressured = true;
+                        continue;
                     }
-                },
-                Err(_) => break,
+                }
             }
+            let fragment = manager.southward_manager.snapshot_fragment(
+                position.device_id,
+                position.offset,
+                position.limit,
+            );
+            let Ok(mut ledger) = self.buffer.ledger.lock() else {
+                break;
+            };
+            if ledger.route_generation() != position.route {
+                continue;
+            }
+            let (mut next, outcome) = if !manager.router.permits(self.app_id, position.device_id) {
+                (None, SnapshotAdmission::Obsolete)
+            } else if let Some((batch, next)) = fragment {
+                (
+                    next,
+                    batch.as_ref().map_or(SnapshotAdmission::Admitted, |batch| {
+                        manager.admit_snapshot(self.app_id, position.route, batch, &mut ledger)
+                    }),
+                )
+            } else {
+                (None, SnapshotAdmission::Obsolete)
+            };
+            // An unannounced incarnation will schedule full repair when its lifecycle
+            // event is admitted. It cannot occupy a bounded marker indefinitely.
+            if matches!(
+                outcome,
+                SnapshotAdmission::AwaitingAnnouncement | SnapshotAdmission::Obsolete
+            ) {
+                next = None;
+            }
+            let accepted = outcome != SnapshotAdmission::Deferred;
+            ledger.finish_repair(position, next, accepted);
+            backpressured |= !accepted;
         }
-        deferred_again
+        backpressured
     }
 
     async fn run(mut self) {
@@ -1302,6 +1442,7 @@ impl Worker {
         let mut owners: HashMap<Id, AttemptOwner> = HashMap::new();
         let mut events: VecDeque<PendingEvent> = VecDeque::new();
         let mut applied_session: Option<Option<SessionGeneration>> = None;
+        let mut sync_due: Option<Instant> = None;
         while !self.token.is_cancelled() {
             let current_session = self.sessions.borrow_and_update().active;
             if Some(current_session) != applied_session {
@@ -1326,6 +1467,25 @@ impl Worker {
                     }
                 }
                 applied_session = Some(current_session);
+            }
+            if self.buffer.sync_requested.swap(false, Ordering::AcqRel)
+                || sync_due.is_some_and(|due| due <= Instant::now())
+            {
+                sync_due = None;
+                if let Some(manager) = self.manager.as_ref().and_then(Weak::upgrade) {
+                    match manager.reconcile_sink(self.app_id).await {
+                        Ok(false) => {}
+                        outcome => {
+                            if let Err(error) = outcome {
+                                warn!(app_id = self.app_id, %error, "Device synchronization deferred");
+                            }
+                            sync_due = Some(
+                                Instant::now()
+                                    + Duration::from_millis(self.policy.delivery_retry_ms),
+                            );
+                        }
+                    }
+                }
             }
             let mut repair_backpressured = false;
             if current_session.is_some() {
@@ -1354,7 +1514,7 @@ impl Worker {
                         }
                     }
                 }
-                repair_backpressured = self.repair_deferred_devices();
+                repair_backpressured = self.repair_deferred_devices().await;
                 self.schedule_events(&mut events, &mut tickets, &mut owners);
                 // Always reserve one completion slot for independent events.
                 let latest_limit = self.policy.delivery_max_in_flight.saturating_sub(1) as usize;
@@ -1425,7 +1585,7 @@ impl Worker {
                 None
             };
             let timer = async {
-                match next_deadline {
+                match next_deadline.into_iter().chain(sync_due).min() {
                     Some(deadline) => sleep_until(TimeInstant::from_std(deadline)).await,
                     None => future::pending::<()>().await,
                 }
@@ -1721,6 +1881,9 @@ impl Worker {
                     elapsed.as_secs_f64(),
                 );
             }
+            CompletionOutcome::Split => {
+                debug!(app_id = self.app_id, delivery_id = %owner.id, "Rescheduled unsent points in smaller batches");
+            }
             CompletionOutcome::Retry | CompletionOutcome::Blocked => {
                 self.prom.record_uplink_fail(
                     completed_at
@@ -1795,6 +1958,7 @@ async fn await_delivery(
 
 fn classify_admission(error: NorthwardError) -> DeliveryFailure {
     match error {
+        NorthwardError::UnsentPayloadTooLarge => DeliveryError::UnsentPayloadTooLarge.into(),
         NorthwardError::MemoryAdmission { kind } => {
             DeliveryError::ReceivingCapacity { kind }.into()
         }

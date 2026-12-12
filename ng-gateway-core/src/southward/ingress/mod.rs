@@ -272,12 +272,26 @@ impl ChannelSampleIngress {
 
     /// Bind the authoritative [`ChannelStateStore`] when this activation is installed.
     pub(crate) fn bind_state_store(&self, store: Arc<ChannelStateStore>) {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if session.active && !session.revoked && session.phase.is_connected() {
+            store
+                .connected_source
+                .store(Some(Arc::new(IngressGeneration {
+                    config_epoch: self.config_epoch,
+                    session_epoch: session.session_epoch,
+                })));
+        }
         self.state_store.store(Some(store));
     }
 
     /// Drop the bound [`ChannelStateStore`] immediately upon channel removal or replacement.
     pub(crate) fn retire_state_store(&self) {
-        let _ = self.state_store.swap(None);
+        if let Some(store) = self.state_store.swap(None) {
+            store.connected_source.store(None);
+        }
     }
 
     /// Load the latest committed immutable state version without locking.
@@ -355,6 +369,18 @@ impl ChannelSampleIngress {
             session.active = false;
         }
         session.phase = phase;
+        if changed {
+            if let Some(store) = self.state_store.load().as_ref() {
+                store
+                    .connected_source
+                    .store((phase.is_connected() && session.active).then(|| {
+                        Arc::new(IngressGeneration {
+                            config_epoch: self.config_epoch,
+                            session_epoch: session.session_epoch,
+                        })
+                    }));
+            }
+        }
         {
             let mut channel = runtime
                 .index
@@ -402,6 +428,9 @@ impl ChannelSampleIngress {
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         session.revoked = true;
         session.active = false;
+        if let Some(store) = self.state_store.load().as_ref() {
+            store.connected_source.store(None);
+        }
         session.phase = Phase::Reconnecting;
         let was_connected = {
             let mut channel = runtime
@@ -906,6 +935,9 @@ impl SampleIngress for ChannelSampleIngress {
         }
         if generation.session_epoch == session.session_epoch {
             session.active = false;
+            if let Some(store) = self.state_store.load().as_ref() {
+                store.connected_source.store(None);
+            }
             session.collections.clear();
         }
         if let Some(store) = self.state_store.load_full() {

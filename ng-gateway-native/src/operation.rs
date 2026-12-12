@@ -62,8 +62,9 @@ use ng_gateway_sdk::{
             NG_SOUTHWARD_COLLECT, NG_SOUTHWARD_EXECUTE_CONTROL, NG_SOUTHWARD_START,
             NG_SOUTHWARD_STOP, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
             NG_STATUS_CONTROL_AUTHORITY_REVOKED, NG_STATUS_CONTROL_STATE,
-            NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK,
-            NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
+            NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_UNSENT_TOO_LARGE, NG_STATUS_EXPIRED,
+            NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
+            NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
         },
         capability_invoke::capability_status,
     },
@@ -1105,6 +1106,9 @@ impl NativeOperation {
         let bytes =
             wire::bounded_northward_binary(&lifecycle.original, request.max_payload_bytes, view)
                 .map_err(|error| match error.kind() {
+                    StdErrorKind::FileTooLarge => {
+                        FactoryError::Status(NG_STATUS_DELIVERY_UNSENT_TOO_LARGE)
+                    }
                     StdErrorKind::InvalidData => FactoryError::Status(NG_STATUS_DELIVERY_PAYLOAD),
                     StdErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
                     _ => FactoryError::Io(error),

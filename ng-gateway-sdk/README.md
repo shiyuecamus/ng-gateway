@@ -45,6 +45,12 @@ Nonempty invalid scalar text now remains visible to field validation, including 
 
 Union selectors reuse their existing typed field and normalize before branch fields are read, independently of worksheet order. Only active branches own data properties; inactive aliases cannot overwrite or remove an active value. Nested selectors retain their complete parent scope, and missing/unknown active tags reject the row. `FlattenColumn::union_condition` replaces the former single `union_discriminator`/`union_case_value` pair; `DriverEntityTemplate::discriminators` replaces `discriminator_keys`. Migrate consumers and rebuild the matching cohort. The HTTP producer reserves additional schema-copy capacity for this shared selector/ancestry metadata in its existing original domain.
 
+## SDK 0.4 collection and delivery
+
+Declare each attribute's fixed namespace through `RuntimePoint::snapshot_scope()`. Read incoming northward samples through `DeliveryRequest.data.view()`. Snapshots and delta batches can share immutable sample storage across destinations until an encoder writes the transport representation.
+
+Signal `UnsentPayloadTooLarge` only when encoding exceeded the delivery limit and every transport or local action is still unsubmitted. The ABI v3 status is `NG_STATUS_DELIVERY_UNSENT_TOO_LARGE`. The host can then issue smaller point batches under the original destination and source fences. A single irreducible point waits for a repaired revision. Confirmations and failures after external submission retain their original delivery outcome.
+
 ## Native runtime resource ownership
 
 Both factory macros export `ng_gateway_plugin_v2`. The host reads the descriptor and verifies the

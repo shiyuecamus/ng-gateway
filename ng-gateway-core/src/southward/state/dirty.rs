@@ -638,16 +638,6 @@ impl DirtyQueue {
             }
         }
 
-        if self.ring.lock().len() == 0 {
-            let live_slots = self
-                .slots
-                .load()
-                .iter()
-                .filter(|entry| entry.is_some())
-                .count();
-            self.ring.lock().shrink_if_idle(live_slots);
-        }
-
         drained
     }
 

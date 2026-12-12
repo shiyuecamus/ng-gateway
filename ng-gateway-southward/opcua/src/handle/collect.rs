@@ -84,12 +84,45 @@ impl OpcUaHandle {
         }
 
         let session = self.load_session()?;
+        let count = items
+            .iter()
+            .try_fold(0usize, |total, (_, points)| total.checked_add(points.len()))
+            .ok_or(DriverError::DataAdmission)?;
+        // Preallocate the group index. At 7/8 maximum load, twice the next power
+        // of two covers every bucket including one control byte and the SIMD tail.
+        let buckets = count
+            .max(4)
+            .checked_next_power_of_two()
+            .and_then(|v| v.checked_mul(2))
+            .ok_or(DriverError::DataAdmission)?;
+        let table_bytes = buckets
+            .saturating_mul(mem::size_of::<(NodeId, usize)>() + 1)
+            .saturating_add(32);
+        let device_bytes = items
+            .len()
+            .saturating_mul(mem::size_of::<(i32, Arc<str>)>());
+        let plan_bytes = mem::size_of::<CompiledOpcUaPlan>() + 2 * mem::size_of::<usize>();
+        let mut retained = plan_bytes.saturating_add(device_bytes);
+        // Includes old and new storage while compacting vectors. Alias vectors
+        // can temporarily own both the old and the doubled allocation on growth.
+        let working_per_point = 2
+            * (mem::size_of::<ReadGroup>()
+                + mem::size_of::<ReadValueId>()
+                + mem::size_of::<Range<usize>>())
+            + mem::size_of::<(Arc<OpcUaPoint>, Vec<Arc<OpcUaPoint>>)>()
+            + 6 * mem::size_of::<Arc<OpcUaPoint>>();
+        let mut lease = budget
+            .reserve(
+                retained
+                    .saturating_add(table_bytes)
+                    .saturating_add(count.saturating_mul(working_per_point)),
+            )
+            .ok_or(DriverError::DataAdmission)?;
         let mut devices = Vec::with_capacity(items.len());
-        let mut raw_groups: Vec<(Arc<OpcUaPoint>, Vec<Arc<OpcUaPoint>>)> = Vec::new();
-        let mut nodes_to_read = Vec::new();
-        let mut node_slots: HashMap<NodeId, usize> = HashMap::new();
-        let mut retained = mem::size_of::<CompiledOpcUaPlan>();
-
+        let mut raw_groups: Vec<(Arc<OpcUaPoint>, Vec<Arc<OpcUaPoint>>)> =
+            Vec::with_capacity(count);
+        let mut nodes_to_read = Vec::with_capacity(count);
+        let mut node_slots = HashMap::<NodeId, usize>::with_capacity(count);
         {
             let context = session.encoding_context().read();
             let namespaces = context.namespaces();
@@ -107,10 +140,13 @@ impl OpcUaHandle {
                     ));
                 }
 
+                let name_bytes = (dev.device_name.len() + 2 * mem::size_of::<usize>())
+                    .next_multiple_of(mem::align_of::<usize>());
+                if !lease.grow(name_bytes) {
+                    return Err(DriverError::DataAdmission);
+                }
+                retained += name_bytes;
                 let dev_name: Arc<str> = Arc::from(dev.device_name.as_str());
-                retained = retained
-                    .saturating_add(mem::size_of::<(i32, Arc<str>)>())
-                    .saturating_add(dev_name.len());
                 devices.push((dev.id, dev_name));
 
                 for p_any in points_any.iter() {
@@ -127,15 +163,25 @@ impl OpcUaHandle {
                             "OPC UA collection point belongs to another device".into(),
                         ));
                     }
+                    let before = lease.bytes();
+                    let id_bytes = p.node_id.identifier_bytes();
+                    if !lease.grow(id_bytes) {
+                        return Err(DriverError::DataAdmission);
+                    }
                     let id = p.node_id.resolve(namespaces)?;
                     if let Some(&slot) = node_slots.get(&id) {
                         retained = retained.saturating_add(mem::size_of::<Arc<OpcUaPoint>>());
                         raw_groups[slot].1.push(p);
+                        drop(id);
+                        lease.shrink_to(before);
                     } else {
                         retained = retained
                             .saturating_add(mem::size_of::<ReadGroup>())
                             .saturating_add(mem::size_of::<ReadValueId>())
                             .saturating_add(node_id_heap_bytes(&id));
+                        if !lease.grow(id_bytes) {
+                            return Err(DriverError::DataAdmission);
+                        }
                         node_slots.insert(id.clone(), raw_groups.len());
                         raw_groups.push((p, Vec::new()));
                         nodes_to_read.push(ReadValueId::new_value(id));
@@ -144,6 +190,7 @@ impl OpcUaHandle {
             }
         }
 
+        drop(node_slots);
         let max_read_nodes_per_call = match self.read_chunk_size.load(Ordering::Acquire) {
             0 => MAX_ARRAY_LENGTH.max(1),
             n => (n as usize).max(1),
@@ -168,14 +215,20 @@ impl OpcUaHandle {
             })
             .collect::<Vec<_>>();
 
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
+        let devices = devices.into_boxed_slice();
+        let groups = groups.into_boxed_slice();
+        let nodes_to_read = nodes_to_read.into_boxed_slice();
+        let chunks = chunks.into_boxed_slice();
+        if !lease.shrink_to(retained) {
+            return Err(DriverError::DataAdmission);
+        }
 
         Ok(Arc::new(CompiledOpcUaPlan {
             cache_key: plan_key,
-            devices: devices.into_boxed_slice(),
-            groups: groups.into_boxed_slice(),
-            nodes_to_read: nodes_to_read.into_boxed_slice(),
-            chunks: chunks.into_boxed_slice(),
+            devices,
+            groups,
+            nodes_to_read,
+            chunks,
             lease,
         }))
     }

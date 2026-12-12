@@ -506,7 +506,8 @@ mod tests {
             retired: Arc::clone(&retired),
         });
         assert!(!retired.load(Ordering::Acquire));
-        let compact = BudgetedBinary::try_new(&budget, value.as_ref()).expect("compact binary");
+        let compact =
+            BudgetedBinary::try_new(&budget, &value.as_ref().into()).expect("compact binary");
         drop(value);
         assert!(retired.load(Ordering::Acquire));
         let mut slot = SlotState::empty();

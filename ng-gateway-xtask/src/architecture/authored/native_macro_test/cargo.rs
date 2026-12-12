@@ -17,6 +17,7 @@ pub(super) struct Build {
     pub(super) phase: String,
     pub(super) root: PathBuf,
     pub(super) target: PathBuf,
+    pub(super) artifact_target: PathBuf,
     pub(super) profile: String,
     pub(super) toolchain: String,
     pub(super) feature_selection: String,
@@ -45,6 +46,7 @@ pub(super) struct Terminal {
     pub(super) exit_code: i32,
     pub(super) cwd: PathBuf,
     pub(super) target: PathBuf,
+    pub(super) cargo_build_dir: Option<PathBuf>,
     pub(super) argv: Vec<String>,
     pub(super) log: Artifact,
     pub(super) unretired_group_members_after_leader_exit: Vec<Value>,
@@ -118,7 +120,13 @@ pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> AnyhowRe
     let events = envelope.cargo_events.verified_path(root)?;
     ensure!(
         terminal.cwd == root
-            && terminal.target == build.target
+            && terminal.target == build.artifact_target
+            && terminal.cargo_build_dir.as_deref() == Some(build.target.as_path())
+            && build.artifact_target
+                == envelope
+                    .build
+                    .verified_path(root)?
+                    .with_file_name("artifacts")
             && terminal.argv == build.command
             && terminal
                 .unretired_group_members_after_leader_exit

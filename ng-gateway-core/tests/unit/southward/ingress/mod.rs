@@ -1,4 +1,4 @@
-use super::{sample_bytes, ChannelSampleIngress, CommitPause, SnapshotScope};
+use super::{sample_bytes, ChannelSampleIngress, CommitPause};
 use crate::{
     capability::InstalledDefinitions,
     collection::plan::ChannelCollectionPlanner,
@@ -8,6 +8,7 @@ use crate::{
         loader::SouthwardRegistration,
         native_driver::RuntimeDriver,
         native_models::RuntimeChannelView,
+        observations::ObservationEvent,
         observer::SouthwardChannelObserverFactory,
         state::{
             slots::{ChannelActivationInput, DeviceActivationInput},
@@ -21,6 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
+use futures::executor::block_on;
 use ng_gateway_common::metrics::{southward::devices::PreparedDeviceMetrics, NGMetricsHub};
 use ng_gateway_domain::{
     domain::{
@@ -28,12 +30,16 @@ use ng_gateway_domain::{
     },
     enums::common::{OsArch, OsType},
     error::NGError,
-    ports::topology::{ChannelInput, ChannelTopologyInput},
+    ports::{
+        observation::{DeviceObservation, ObservationBinding, RuntimeObservationPort},
+        topology::{ChannelInput, ChannelTopologyInput},
+    },
     settings::{Southward, SouthwardRetainedStateLimits},
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, PhysicalAuthorityId},
+    key::SnapshotScope,
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
         Freshness, PointSample, QualityValidity, SampleOrigin, SourceQuality,
@@ -790,28 +796,32 @@ impl Fixture {
                 points: points.as_slice(),
             })
             .collect();
-        let outcome = runtime
-            .slot_directory
-            .activate_channel(ChannelActivationInput {
+        let mut outcome = runtime.slot_directory.activate_channels_atomic(
+            vec![ChannelActivationInput {
                 channel_id: 1,
                 channel_name: "channel",
                 report_type: ReportType::Change,
                 devices: activation_devices,
-            })
-            .map_err(|error| format!("slot directory activation failed: {error:?}"))?;
+            }],
+            |_, topology| {
+                ChannelStateStore::try_new(
+                    Arc::clone(topology),
+                    runtime.retained_memory.clone(),
+                    Arc::clone(&runtime.dirty_queue),
+                    Arc::clone(&runtime.ingress_bytes),
+                    Arc::clone(self.ingress.retained_budget()),
+                )
+                .map(Arc::new)
+                .map_err(Box::<dyn Error>::from)
+            },
+        )?;
+        let (topology, store) = outcome.outcomes.pop().ok_or("missing channel activation")?;
         runtime.dirty_queue.activate_channel(
-            &outcome.topology,
+            &topology,
             &outcome.retired_devices,
             outcome.device_slot_capacity,
         );
-        let store = ChannelStateStore::try_new(
-            outcome.topology,
-            runtime.retained_memory.clone(),
-            Arc::clone(&runtime.dirty_queue),
-            Arc::clone(&runtime.ingress_bytes),
-            Arc::clone(self.ingress.retained_budget()),
-        )?;
-        self.ingress.bind_state_store(Arc::new(store));
+        self.ingress.bind_state_store(store);
         Ok(())
     }
 
@@ -1788,6 +1798,7 @@ fn admitted_collection_binary_backing_transfers_without_a_second_payload_copy(
     let fixture = Fixture::new(DataType::Binary, Southward::default())?;
     let budget = fixture.manager.runtime.pending_ingress.host().clone();
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -1847,6 +1858,7 @@ fn collection_partial_coverage_stales_only_missing_points_after_acceptance(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -1896,6 +1908,7 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let old = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -1911,6 +1924,7 @@ fn collection_old_success_and_failure_cannot_replace_newer_attempt_or_push(
     })?;
     let old_result = output.finish(Utc::now())?;
     let newer = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -1956,6 +1970,7 @@ fn collection_valid_prefix_is_not_committed_when_later_sample_is_invalid(
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -2388,7 +2403,8 @@ async fn acceptance_precedes_notifications_and_congestion_coalesces_only_wakes(
     assert!(fixture.manager.take_pending_canonical_batches().is_empty());
     let replay = fixture
         .manager
-        .snapshot_canonical_batch(10)
+        .snapshot_fragment(10, 0, 64)
+        .and_then(|(batch, _)| batch)
         .ok_or("missing replay canonical batch")?;
     assert_eq!(replay.entries[0].token.semantic, 100);
     Ok(())
@@ -3731,6 +3747,7 @@ fn collection_expired_before_admission_still_has_a_host_failure_owner() -> Resul
         sample(8, NGValue::UInt16(2)),
     ])?;
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now(),
         CancellationToken::new(),
@@ -3780,6 +3797,7 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
         .ok_or("missing configured points")?;
     let items = [(device, points)];
     let old = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.ingress.collection_plan(&items, None)?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
@@ -3851,6 +3869,7 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
         );
     }
     let recovered = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.ingress.collection_plan(&items, None)?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
@@ -3909,6 +3928,7 @@ fn collection_plan_from_another_gateway_budget_cannot_register_an_attempt(
     let plan = fixture.coverage(foreign.clone())?;
     assert!(matches!(
         fixture.ingress.begin_collection(
+            fixture.ingress.generation()?,
             plan,
             Instant::now() + Duration::from_secs(1),
             CancellationToken::new(),
@@ -3932,6 +3952,7 @@ mod iec61850_native_tests;
 fn repeated_collection_retains_state_clock_and_refreshes_observation_clock(
 ) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let mut feed = fixture.manager.subscribe_observations(1, 2, 64 * 1024)?;
     let first = sample(7, NGValue::Int32(51));
     fixture.accept(vec![first.clone()])?;
     let before = fixture
@@ -3947,6 +3968,18 @@ fn repeated_collection_retains_state_clock_and_refreshes_observation_clock(
         .manager
         .get_device_snapshot(10)
         .ok_or("missing repeated observation")?;
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        let Some(ObservationEvent::Batch(frame)) = block_on(feed.recv()) else {
+            return Err("accepted observation missing".into());
+        };
+        versions.push(frame.version);
+        assert_eq!(
+            frame.samples().next().map(|(_, _, sample)| sample.value),
+            Some(Some(NGValue::Int32(51)))
+        );
+    }
+    assert!(versions[0] < versions[1]);
     let old = before.telemetry_entries()[&7].clone();
     let new = after.telemetry_entries()[&7].clone();
     assert_eq!(new.sample.value, old.sample.value);
@@ -3959,6 +3992,67 @@ fn repeated_collection_retains_state_clock_and_refreshes_observation_clock(
     assert_eq!(wire["dataTime"]["origin"], "gatewayReceived");
     assert_eq!(wire["dataTime"]["time"], serde_json::to_value(received)?);
     assert_eq!(wire["sourceTimeStatus"], "notProvided");
+    Ok(())
+}
+
+#[test]
+fn activation_replacement_pins_the_old_view_and_fences_its_pending_send(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    fixture.accept(vec![sample(7, NGValue::Int32(19))])?;
+    let manager = &fixture.manager;
+    let Some(DeviceObservation::Snapshot(before)) = manager.observe_device(10, None) else {
+        return Err("missing activated snapshot".into());
+    };
+    let old = ObservationBinding::Device {
+        id: 10,
+        generation: before.activation_generation(),
+    };
+    let mut sends = 0;
+    assert!(manager.admit_current(&[old], &mut || sends += 1));
+    fixture.sync_state_store()?;
+    let Some(DeviceObservation::Snapshot(after)) = manager.observe_device(10, None) else {
+        return Err("missing replacement generation".into());
+    };
+    assert!(after.activation_generation() > before.activation_generation());
+    assert_eq!(before.scope_count(SnapshotScope::Telemetry), 1);
+    assert!(!manager.admit_current(&[old], &mut || sends += 1));
+    assert!(manager.admit_current(
+        &[ObservationBinding::Device {
+            id: 10,
+            generation: after.activation_generation()
+        }],
+        &mut || sends += 1
+    ));
+    assert_eq!(sends, 2);
+    Ok(())
+}
+
+#[test]
+fn observation_gap_follows_its_accepted_prefix_and_held_frames_consume_capacity(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let mut feed = fixture.manager.subscribe_observations(1, 1, 64 * 1024)?;
+    fixture.accept(vec![sample(7, NGValue::Int32(1))])?;
+    fixture.accept(vec![sample(7, NGValue::Int32(2))])?;
+    let Some(ObservationEvent::Batch(held)) = block_on(feed.recv()) else {
+        return Err("missing prefix".into());
+    };
+    assert!(matches!(
+        block_on(feed.recv()),
+        Some(ObservationEvent::CoverageGap(1))
+    ));
+    fixture.accept(vec![sample(7, NGValue::Int32(3))])?;
+    assert!(matches!(
+        block_on(feed.recv()),
+        Some(ObservationEvent::CoverageGap(2))
+    ));
+    drop(held);
+    fixture.accept(vec![sample(7, NGValue::Int32(4))])?;
+    assert!(matches!(
+        block_on(feed.recv()),
+        Some(ObservationEvent::Batch(_))
+    ));
     Ok(())
 }
 
@@ -4100,6 +4194,7 @@ fn collection_fence_registration_requires_its_own_admission() -> Result<(), Box<
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining fence capacity denied")?;
     let result = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         plan,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -4147,6 +4242,7 @@ fn collection_fence_capacity_stays_owned_until_session_reset() -> Result<(), Box
     let plan = fixture.coverage(budget.clone())?;
     let metadata = plan.retained_bytes();
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         plan,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -4178,6 +4274,7 @@ fn collection_cancellation_requires_admission_after_fences_are_prepared(
     let budget = fixture.manager.runtime.pending_ingress.sdk().clone();
     let plan = fixture.coverage(budget.clone())?;
     let first = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         Arc::clone(&plan),
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -4187,6 +4284,7 @@ fn collection_cancellation_requires_admission_after_fences_are_prepared(
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining cancellation capacity denied")?;
     let result = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         Arc::clone(&plan),
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -4215,6 +4313,7 @@ fn collection_cancellation_requires_admission_after_fences_are_prepared(
     );
     drop(state);
     let recovered = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         plan,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -4256,6 +4355,7 @@ fn collection_cancellation_credit_survives_the_last_native_signal() -> Result<()
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     let budget = fixture.manager.runtime.pending_ingress.host().clone();
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(1),
         CancellationToken::new(),
@@ -4692,6 +4792,7 @@ fn empty_batch_enforces_deadline_and_cancellation() -> Result<(), Box<dyn Error>
     let plan = fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?;
     let cancel = CancellationToken::new();
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         plan,
         Instant::now() + Duration::from_secs(5),
         cancel.clone(),

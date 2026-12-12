@@ -13,13 +13,13 @@
           "file": "ng-gateway-northward/kafka/src/handle/mod.rs",
           "queries": [
             {
-              "kind": "resolve_call",
+              "kind": "resolve_method",
               "site": {
-                "text": "encode_uplink_payload(\n            &mapping.payload,\n            &ctx,\n            data.as_ref(),\n            &self.runtime,\n            &mut payload,\n        )"
+                "text": "route\n            .payload\n            .encode(&ctx, view, self.runtime.as_ref(), &mut payload)"
               },
               "expect_callee": {
                 "crate_root": "ng-gateway-northward-codec/src/lib.rs",
-                "definition": "payload::encode_uplink_payload"
+                "definition": "payload::compiled::CompiledUplinkPayload::encode"
               }
             }
           ]
@@ -28,24 +28,24 @@
           "file": "ng-gateway-northward/pulsar/src/handle/mod.rs",
           "queries": [
             {
-              "kind": "resolve_call",
+              "kind": "resolve_method",
               "site": {
-                "text": "encode_uplink_payload(\n            &mapping.payload,\n            &ctx,\n            data.as_ref(),\n            &self.runtime,\n            &mut payload,\n        )"
+                "text": "route\n            .payload\n            .encode(&ctx, view, self.runtime.as_ref(), &mut payload)"
               },
               "expect_callee": {
                 "crate_root": "ng-gateway-northward-codec/src/lib.rs",
-                "definition": "payload::encode_uplink_payload"
+                "definition": "payload::compiled::CompiledUplinkPayload::encode"
               }
             }
           ]
         },
         {
-          "file": "ng-gateway-northward-codec/src/payload/mod.rs",
+          "file": "ng-gateway-northward-codec/src/payload/compiled.rs",
           "queries": [
             {
               "kind": "resolve_call",
               "site": {
-                "text": "encode_uplink(\n            NorthwardUplinkFormat::Kv {\n                include_meta: *include_meta,\n            },\n            &ctx.plugin_type,\n            ctx.app_id,\n            &ctx.app_name,\n            data,\n            runtime.as_ref(),\n            output,\n        )"
+                "text": "encode_uplink(\n                NorthwardUplinkFormat::Kv {\n                    include_meta: *include_meta,\n                },\n                ctx.plugin_type.as_ref(),\n                ctx.app_id,\n                ctx.app_name.as_ref(),\n                view,\n                runtime,\n                output,\n            )"
               },
               "expect_callee": {
                 "crate_root": "ng-gateway-northward-codec/src/lib.rs",
@@ -58,13 +58,13 @@
           "file": "ng-gateway-northward-codec/src/codec/mod.rs",
           "queries": [
             {
-              "kind": "resolve_call",
+              "kind": "resolve_method",
               "site": {
-                "text": "KvEnvelope::new(data, runtime, include_meta)"
+                "text": "runtime.get_point_meta(point_id)"
               },
               "expect_callee": {
-                "crate_root": "ng-gateway-northward-codec/src/lib.rs",
-                "definition": "codec::KvEnvelope::new"
+                "crate_root": "ng-gateway-sdk/src/lib.rs",
+                "definition": "northward::runtime_api::NorthwardRuntimeApi::get_point_meta"
               }
             }
           ]
@@ -191,7 +191,7 @@
         "ng-gateway-domain/src/ports/control_binding.rs",
         "ng-gateway-domain/src/ports/control_history.rs",
         "ng-gateway-domain/src/ports/engineering_publication.rs",
-        "ng-gateway-domain/src/ports/monitor.rs",
+        "ng-gateway-domain/src/ports/observation.rs",
         "ng-gateway-domain/src/ports/quota_alarm.rs",
         "ng-gateway-domain/src/ports/quota_journal.rs",
         "ng-gateway-domain/src/ports/role.rs",
@@ -294,7 +294,7 @@
               "kind": "public_surface",
               "module_prefix": [
                 "ports",
-                "monitor"
+                "observation"
               ]
             },
             {
@@ -779,7 +779,11 @@
         "ng-gateway-core/src/lib.rs",
         "ng-gateway-runtime/src/allocation/mod.rs",
         "ng-gateway-runtime/src/admission/task.rs",
-        "ng-gateway-runtime/src/admission/future.rs"
+        "ng-gateway-runtime/src/admission/future.rs",
+        "ng-gateway-core/src/southward/observations.rs",
+        "ng-gateway-core/src/southward/state/slots.rs",
+        "ng-gateway-runtime/src/allocation/mutable.rs",
+        "ng-gateway-runtime/src/admission/mod.rs"
       ],
       "files": [
         {
@@ -789,6 +793,17 @@
               "kind": "resolve_call",
               "site": {
                 "text": "mpsc::channel(ExtensionStoreSettings::MAX_PERMITS)"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-core/src/southward/state/mod.rs",
+          "queries": [
+            {
+              "kind": "resolve_call",
+              "site": {
+                "text": "ObservationQueue::new(&self.memory, count, bytes)"
               }
             }
           ]
@@ -3005,6 +3020,18 @@
       ],
       "files": [
         {
+          "file": "ng-gateway-sdk/src/collection/compiled.rs",
+          "queries": [
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "impl_downcast",
+                "after": "!(sync CompiledProtocolPlan);"
+              }
+            }
+          ]
+        },
+        {
           "file": "ng-gateway-sdk/src/engineering/mod.rs",
           "queries": [
             {
@@ -4379,6 +4406,22 @@
         },
         {
           "file": "ng-gateway-web/src/ingress/mod.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-models/src/generation.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-sdk/src/collection/compiled.rs",
           "queries": [
             {
               "kind": "module_contexts"
@@ -5804,6 +5847,59 @@
           ]
         },
         {
+          "file": "ng-gateway-models/src/generation.rs",
+          "queries": [
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "define_generation",
+                "after": "!(\n    /// Monotonic configuration activation generation spanning topology, slots, plans, and routes.\n    ActivationGeneration\n)"
+              },
+              "nested_derives": true
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "define_generation",
+                "after": "!(\n    /// Monotonic transport session generation within one channel or sink runtime instance.\n    SessionGeneration\n)"
+              },
+              "nested_derives": true
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "define_generation",
+                "after": "!(\n    /// Monotonic capability revision emitted whenever negotiated protocol limits change.\n    CapabilityVersion\n)"
+              },
+              "nested_derives": true
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "define_generation",
+                "after": "!(\n    /// Monotonic compiled northward routing generation.\n    RouteGeneration\n)"
+              },
+              "nested_derives": true
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "define_generation",
+                "after": "!(\n    /// Monotonic authorization policy generation used to fence streams and shared caches.\n    PolicyGeneration\n)"
+              },
+              "nested_derives": true
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "define_generation",
+                "after": "!(\n    /// Monotonic per-sink or per-connection repair generation.\n    RepairGeneration\n)"
+              },
+              "nested_derives": true
+            }
+          ]
+        },
+        {
           "file": "ng-gateway-repository/src/persistence/integer_enum.rs",
           "queries": [
             {
@@ -5914,6 +6010,18 @@
               "kind": "expand_macro",
               "site": {
                 "text": "tokio::task_local"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-sdk/src/ffi/allocation_observation.rs",
+          "queries": [
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {\n    static HOST_DEPTH"
               }
             }
           ]
@@ -6037,18 +6145,6 @@
                 "text": "pin_project",
                 "before": "}\n\n",
                 "after": "! {\n    pub(crate) struct EngineeringRead<T>\n"
-              }
-            }
-          ]
-        },
-        {
-          "file": "ng-gateway-sdk/src/ffi/allocation_observation.rs",
-          "queries": [
-            {
-              "kind": "expand_macro",
-              "site": {
-                "text": "thread_local",
-                "after": "! {\n    static HOST_DEPTH"
               }
             }
           ]

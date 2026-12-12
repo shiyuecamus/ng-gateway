@@ -33,7 +33,9 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::{
-        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        output::CollectionOutput,
+        plan::CollectionPlan,
         CollectionContext, CollectionOutcome,
     },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
@@ -51,7 +53,7 @@ use ng_proto_dlt645::{
     request::{Request, Security},
 };
 use std::{
-    mem,
+    ops::Range,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -250,7 +252,7 @@ impl Dl645Handle {
 #[derive(Debug)]
 struct CompiledDl645Group {
     di: u32,
-    points: Box<[Arc<Dl645Point>]>,
+    points: Range<usize>,
 }
 
 #[derive(Debug)]
@@ -260,6 +262,7 @@ struct CompiledDl645Plan {
     device_name: Arc<str>,
     address: Address,
     groups: Box<[CompiledDl645Group]>,
+    points: Box<[Arc<Dl645Point>]>,
     lease: ByteLease,
 }
 
@@ -311,37 +314,49 @@ impl SouthwardHandle for Dl645Handle {
             .ok_or(DriverError::InvalidEntity(
                 "Device is not a DL/T 645 device in this driver".to_string(),
             ))?;
-        let mut concrete_points = data_points
-            .iter()
-            .map(|point| {
-                Arc::clone(point).downcast_arc::<Dl645Point>().map_err(|_| {
+        let count = data_points.len();
+        let fixed = PlanLayout::shared::<CompiledDl645Plan>()
+            .shared_slice::<u8>(device.device_name().len())
+            .array::<Arc<Dl645Point>>(count);
+        // Sort by DI and original position so aliases retain their configured order.
+        let scratch = fixed.array::<(usize, Arc<Dl645Point>)>(count);
+        let mut lease = scratch.reserve(budget)?;
+        let mut ordered = Vec::with_capacity(count);
+        for (ordinal, runtime_point) in data_points.iter().enumerate() {
+            let point = Arc::clone(runtime_point)
+                .downcast_arc::<Dl645Point>()
+                .map_err(|_| {
                     DriverError::InvalidEntity("Collection contains a non-DL/T645 point".into())
-                })
-            })
-            .collect::<DriverResult<Vec<_>>>()?;
-        concrete_points.sort_by_key(|point| point.di);
-
-        let mut groups = Vec::new();
-        for chunk in concrete_points.chunk_by(|left, right| left.di == right.di) {
-            groups.push(CompiledDl645Group {
-                di: chunk[0].di,
-                points: chunk.to_vec().into_boxed_slice(),
-            });
+                })?;
+            ordered.push((ordinal, point));
         }
-
-        let device_name: Arc<str> = Arc::from(device.device_name());
-        let retained = mem::size_of::<CompiledDl645Plan>()
-            .saturating_add(device_name.len())
-            .saturating_add(groups.len() * mem::size_of::<CompiledDl645Group>())
-            .saturating_add(concrete_points.len() * mem::size_of::<Arc<Dl645Point>>());
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
-
+        ordered.sort_unstable_by_key(|(ordinal, point)| (point.di, *ordinal));
+        let groups = ordered.chunk_by(|a, b| a.1.di == b.1.di).count();
+        let retained = fixed.array::<CompiledDl645Group>(groups).bytes()?;
+        if !lease.grow(retained - fixed.bytes()?) {
+            return Err(DriverError::DataAdmission);
+        }
+        let mut ranges = Vec::with_capacity(groups);
+        let mut start = 0;
+        for chunk in ordered.chunk_by(|a, b| a.1.di == b.1.di) {
+            let end = start + chunk.len();
+            ranges.push(CompiledDl645Group {
+                di: chunk[0].1.di,
+                points: start..end,
+            });
+            start = end;
+        }
+        let mut points = Vec::with_capacity(count);
+        points.extend(ordered.into_iter().map(|(_, point)| point));
+        let device_name = Arc::from(device.device_name());
+        lease.shrink_to(retained);
         Ok(Arc::new(CompiledDl645Plan {
             cache_key: plan_key,
             device_id: d.id,
             device_name,
             address: d.address,
-            groups: groups.into_boxed_slice(),
+            groups: ranges.into_boxed_slice(),
+            points: points.into_boxed_slice(),
             lease,
         }))
     }
@@ -380,7 +395,7 @@ impl SouthwardHandle for Dl645Handle {
 
                     match op_res {
                         Ok(resp) => {
-                            for point in group.points.iter() {
+                            for point in &compiled.points[group.points.clone()] {
                                 let heap_bytes =
                                     Dl645ValueCodec::projection_heap_bytes(point, resp.data.len())?;
                                 output.project(point.id, heap_bytes, |expected| {

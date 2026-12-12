@@ -1,12 +1,62 @@
 //! A polling attempt publishes its whole cross-device disposition atomically via `ArcSwap`.
 
 use super::*;
+use crate::southward::observations::ObservationEvent;
 use futures::FutureExt;
 use ng_gateway_sdk::collection::CollectionOutcome;
 use std::{
+    io::ErrorKind as StdErrorKind,
     iter, pin,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+#[test]
+fn handoff_byte_limit() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let budget = &fixture.manager.runtime.retained_memory;
+    let before = budget.used_bytes();
+    assert!(
+        matches!(fixture.manager.subscribe_observations(1, usize::MAX, 1),
+        Err(error) if error.kind() == StdErrorKind::OutOfMemory)
+    );
+    assert_eq!(budget.used_bytes(), before);
+    let mut feed = fixture.manager.subscribe_observations(1, 4, 1)?;
+    fixture.accept(vec![sample(7, NGValue::Int32(19))])?;
+    assert!(matches!(
+        feed.recv().now_or_never(),
+        Some(Some(ObservationEvent::CoverageGap(1)))
+    ));
+    assert!(fixture.manager.get_device_snapshot(10).is_some());
+    Ok(())
+}
+
+#[test]
+fn handoff_retirement() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let previous = fixture.ingress.require_state_store()?;
+    let mut old = fixture.manager.subscribe_observations(1, 2, 64 * 1024)?;
+    assert!(old.recv().now_or_never().is_none());
+    fixture.accept(vec![sample(7, NGValue::Int32(19))])?;
+    fixture.sync_state_store()?;
+    let Some(Some(ObservationEvent::Batch(held))) = old.recv().now_or_never() else {
+        return Err("retirement lost the accepted observation".into());
+    };
+    assert!(matches!(old.recv().now_or_never(), Some(None)));
+    let mut current = fixture.manager.subscribe_observations(1, 2, 64 * 1024)?;
+    fixture.accept(vec![sample(7, NGValue::Int32(21))])?;
+    let Some(Some(ObservationEvent::Batch(new))) = current.recv().now_or_never() else {
+        return Err("replacement subscription received no observation".into());
+    };
+    assert_ne!(held.activation, new.activation);
+    assert_eq!(
+        held.samples()
+            .next()
+            .and_then(|(_, _, sample)| sample.value),
+        Some(NGValue::Int32(19))
+    );
+    drop(previous);
+    Ok(())
+}
 
 fn two_device_plan(fixture: &Fixture) -> DriverResult<Arc<CollectionPlan>> {
     let store = fixture
@@ -95,6 +145,7 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
         let deadline = Instant::now() + budget;
         let cancellation = CancellationToken::new();
         let attempt = fixture.ingress.begin_collection(
+            fixture.ingress.generation()?,
             two_device_plan(&fixture)?,
             deadline,
             cancellation.clone(),
@@ -141,6 +192,7 @@ fn reader_holding_prior_version_never_blocks_concurrent_publication() -> Result<
     let baseline_mem = fixture.manager.runtime.retained_memory.used_bytes();
 
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
@@ -198,6 +250,7 @@ fn abandoned_attempt_publishes_one_group_of_stale_points() -> Result<(), Box<dyn
     fixture.register_second_device()?;
     seed_pair(&fixture)?;
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         two_device_plan(&fixture)?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
@@ -275,6 +328,7 @@ fn exhausted_revision_retires_authority_without_publishing_a_stale_prefix(
     seed_pair(&fixture)?;
     let plan = two_device_plan(&fixture)?;
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         plan,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
@@ -283,7 +337,7 @@ fn exhausted_revision_retires_authority_without_publishing_a_stale_prefix(
     fixture
         .ingress
         .require_state_store()?
-        .set_slot_revision_for_test(9, u64::MAX)?;
+        .set_slot_revision(9, u64::MAX)?;
     assert!(fixture.ingress.bus.notified().now_or_never().is_some());
     drop(attempt);
     assert!(fixture.ingress.bus.notified().now_or_never().is_none());
@@ -311,6 +365,7 @@ fn retired_session_completion_cannot_stale_new_session_snapshots() -> Result<(),
     let fixture = Fixture::new(DataType::Int32, Southward::default())?;
     fixture.register_second_device()?;
     let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
         two_device_plan(&fixture)?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
@@ -354,10 +409,12 @@ fn admitted_pair_can_finish_after_its_deadline_and_cancellation() -> Result<(), 
     fixture.register_second_device()?;
     let deadline = Instant::now() + Duration::from_secs(1);
     let cancel = CancellationToken::new();
-    let attempt =
-        fixture
-            .ingress
-            .begin_collection(two_device_plan(&fixture)?, deadline, cancel.clone())?;
+    let attempt = fixture.ingress.begin_collection(
+        fixture.ingress.generation()?,
+        two_device_plan(&fixture)?,
+        deadline,
+        cancel.clone(),
+    )?;
     let outcome = observed_pair(attempt.context())?;
     let pause = Arc::new(CommitPause::new());
     fixture

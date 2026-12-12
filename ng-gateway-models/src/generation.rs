@@ -7,7 +7,7 @@
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fmt::{Display, Formatter, Result as FmtResult},
-    num::NonZeroU64,
+    num::{NonZeroU64, TryFromIntError},
 };
 
 macro_rules! define_generation {
@@ -100,6 +100,14 @@ define_generation!(
     /// Monotonic per-sink or per-connection repair generation.
     RepairGeneration
 );
+
+impl TryFrom<i64> for PolicyGeneration {
+    type Error = TryFromIntError;
+
+    fn try_from(revision: i64) -> Result<Self, Self::Error> {
+        Ok(Self(NonZeroU64::try_from(u64::try_from(revision)?)?))
+    }
+}
 
 #[cfg(test)]
 mod tests {

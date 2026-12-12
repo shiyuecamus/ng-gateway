@@ -3,7 +3,7 @@
 //! String point keys and database identifiers are resolved at configuration and
 //! protocol ingress boundaries into fixed-size `PointKey` and `DeviceKey` values.
 
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
 use std::num::NonZeroU32;
 
 #[derive(Deserialize)]
@@ -29,7 +29,7 @@ impl<'de> Deserialize<'de> for PointKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawKey::deserialize(deserializer)?;
         Self::from_raw(raw.slot, raw.generation)
-            .ok_or_else(|| de::Error::custom("point key generation must be nonzero"))
+            .ok_or_else(|| DeserializeError::custom("point key generation must be nonzero"))
     }
 }
 
@@ -75,7 +75,7 @@ impl<'de> Deserialize<'de> for DeviceKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawKey::deserialize(deserializer)?;
         Self::from_raw(raw.slot, raw.generation)
-            .ok_or_else(|| de::Error::custom("device key generation must be nonzero"))
+            .ok_or_else(|| DeserializeError::custom("device key generation must be nonzero"))
     }
 }
 
@@ -140,6 +140,15 @@ impl SnapshotScope {
     /// Return the zero-based array index of this scope (`0..4`).
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Position in the telemetry (one group) or attribute (client, shared, server) envelope.
+    pub const fn envelope_group(self) -> usize {
+        match self {
+            Self::Telemetry | Self::ClientAttribute => 0,
+            Self::SharedAttribute => 1,
+            Self::ServerAttribute => 2,
+        }
     }
 
     /// Decode a fixed ABI discriminant into a scope.

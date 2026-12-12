@@ -14,7 +14,9 @@ use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use ng_gateway_sdk::cancellation::Cancellation;
+#[cfg(test)]
+use ng_gateway_sdk::admission::ByteBudget;
+use ng_gateway_sdk::{admission::ByteLease, cancellation::Cancellation};
 use ng_proto_s7::{
     address::Address,
     error::Error as NativeError,
@@ -470,6 +472,7 @@ impl Connection {
     pub(crate) fn compile_read_plan(
         &self,
         addresses: &[&Address],
+        lease: &mut ByteLease,
     ) -> Result<(ReadPlan, Vec<Bytes>)> {
         let config = self
             .planner_config
@@ -477,15 +480,54 @@ impl Connection {
             .as_ref()
             .map(|config| **config)
             .ok_or(Error::ErrNotActive)?;
+        let before = lease.bytes();
+        let refused = || Error::PlanAdmission;
+        if !lease.grow(
+            addresses
+                .len()
+                .checked_mul(size_of::<Variable>())
+                .ok_or_else(refused)?,
+        ) {
+            return Err(refused());
+        }
         let specs: Vec<Variable> = addresses
             .iter()
             .map(|address| Variable::try_from(*address))
             .collect::<GenericResult<_, _>>()?;
+        if !lease.grow(ReadPlan::working_heap_bound(&config, &specs)?) {
+            return Err(refused());
+        }
         let plan = ReadPlan::new(&config, &specs)?;
+        drop(specs);
+        if !lease.shrink_to(
+            before
+                .checked_add(plan.retained_heap_bytes())
+                .ok_or_else(refused)?,
+        ) {
+            return Err(refused());
+        }
+        let frame_bytes = plan
+            .batches
+            .iter()
+            .try_fold(0usize, |sum, batch| {
+                sum.checked_add(12 + batch.len() * 12 + size_of::<Bytes>() + 3 * size_of::<usize>())
+            })
+            .ok_or_else(refused)?;
+        // The encoder briefly holds the parameter block alongside its completed PDU.
+        let scratch = plan
+            .batches
+            .iter()
+            .map(|batch| 2 + batch.len() * 12)
+            .max()
+            .unwrap_or(0);
+        if !lease.grow(frame_bytes.checked_add(scratch).ok_or_else(refused)?) {
+            return Err(refused());
+        }
         let mut frames = Vec::with_capacity(plan.batches.len());
         for batch in &plan.batches {
             frames.push(read_request(batch)?);
         }
+        lease.shrink_to(lease.bytes() - scratch);
         Ok((plan, frames))
     }
 
@@ -711,7 +753,9 @@ impl Connection {
         if addresses.is_empty() {
             return Ok(ReadResults::default());
         }
-        let (plan, frames) = self.compile_read_plan(addresses)?;
+        let budget = ByteBudget::try_new(16 * 1024 * 1024).map_err(|_| Error::PlanAdmission)?;
+        let mut lease = ByteLease::new(budget);
+        let (plan, frames) = self.compile_read_plan(addresses, &mut lease)?;
         self.execute_compiled_reads(&plan, &frames, deadline, cancel)
             .await
     }

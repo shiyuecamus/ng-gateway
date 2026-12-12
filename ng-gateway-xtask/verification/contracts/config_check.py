@@ -47,7 +47,7 @@ def command(argv, *, cwd=ROOT, env=None, input_bytes=None, timeout=60, log=None)
     return result.stdout
 
 
-def configuration_executables(messages, manifest, target):
+def configuration_executables(messages, manifest, target, products):
     """Select the product binary and the configuration test harness from Cargo events."""
     executables = {}
     for name, kind, test_profile in ((PACKAGE, "bin", False), (BUILD_TARGET, "test", True)):
@@ -58,7 +58,8 @@ def configuration_executables(messages, manifest, target):
         require(len(paths) == 1, f"Cargo omitted or repeated executable {name}")
         raw_path, = paths
         path = Path(raw_path).resolve(strict=True)
-        require(str(path) == raw_path and target in path.parents and path.is_file(),
+        owner = target / "release/deps" if test_profile else products / "release"
+        require(str(path) == raw_path and path.parent == owner and path.is_file(),
                 f"Executable escaped the Cargo target: {name}")
         executables[name] = path
     return executables
@@ -81,12 +82,14 @@ def configuration_artifacts(output, receipt):
         event_path.write_bytes(events)
     messages = [item for item in build_events(event_path) if item.get("package_id") == package["id"]]
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
-    return configuration_executables(messages, root / "Cargo.toml", target), root
+    products = Path(receipt.manifest["artifact_target"]) if receipt else target
+    return configuration_executables(messages, root / "Cargo.toml", target, products), root
 
 
-def configuration_tests(output, executable, root):
+def configuration_tests(output, executables, root):
     """Verify the exact expected terminal outcomes for the registered product fixtures."""
-    raw = command([str(executable), "--test-threads=1"], cwd=root, log=output / "config-tests")
+    raw = command([str(executables[BUILD_TARGET]), "--test-threads=1"], cwd=root, log=output / "config-tests",
+                  env={**os.environ, f"CARGO_BIN_EXE_{PACKAGE}": str(executables[PACKAGE])})
     (output / "config-tests.log").write_bytes(raw)
     ordinary = raw.decode("utf-8")
     passed = re.findall(r"^test (\S+) \.\.\. ok$", ordinary, re.MULTILINE)
@@ -177,6 +180,7 @@ def worker(output):
     before = {name: digest(path) for name, path in executables.items()}
     if receipt is None:
         identity = {
+            "artifact_target": str(Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)),
             "scope": "gate_release_build", "source_sha256": source_identity(inputs),
             "cargo_lock_sha256": inputs["Cargo.lock"], "toolchain": toolchain(),
             "profile": "release", "feature_selection": "default",
@@ -187,7 +191,7 @@ def worker(output):
     else:
         identity = receipt.identity
         receipt.verify_executables({path: before[name] for name, path in executables.items()})
-    tests = configuration_tests(output, executables[BUILD_TARGET], package_root)
+    tests = configuration_tests(output, executables, package_root)
     binary = executables[PACKAGE]
     template = ROOT / DOCKER_CONFIG
     compose = docker_compose(binary, output, template)

@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from check import ROOT, require, unique_object
 from execution import run_verifier
+from performance.phase_matrix import checkout_identity
+from system.phase_peers import qualify
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
 CASES = DIRECTORY / "phase-six-cases.json"
@@ -27,6 +29,7 @@ REQUIRED = {
 
 
 def system(directory):
+    checkout = checkout_identity()
     registry = json.loads(CASES.read_bytes(), object_pairs_hook=unique_object)
     require(
         set(registry) == REQUIRED,
@@ -64,6 +67,14 @@ def system(directory):
     )
     remaining = [name for name, entries in registry.items() if not entries]
     remaining.extend(row["id"] for row in report["cases"] if row["state"] != "PASSED")
+    try:
+        targets, external = qualify(directory, "P06", report)
+        remaining.extend(external)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        targets = {}
+        remaining.append(f"host and independent peer qualification: {error}")
+    require(checkout == checkout_identity(), "Source inputs changed during P06 qualification")
+    report.update(checkout=checkout, component_passed=report["passed"], external=targets)
     report.update(coverage="incomplete" if remaining else "complete", remaining=remaining)
     write_report(directory, report)
     print(
@@ -84,7 +95,7 @@ def main():
         status, _ = run_verifier(
             Path(__file__).resolve(),
             "phase-six-system",
-            timeout=WORKER_TIMEOUT,
+            timeout=WORKER_TIMEOUT + 9600,
         )
         return status
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as cause:

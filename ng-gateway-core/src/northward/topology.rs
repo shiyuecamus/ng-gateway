@@ -346,7 +346,7 @@ impl NGNorthwardManager {
             queue_policy: policies.queue,
             shutdown_token,
             io,
-            southward_manager: Some(Arc::clone(&self.southward_manager)),
+            manager: Some(self.owner.clone()),
         })?))
     }
 

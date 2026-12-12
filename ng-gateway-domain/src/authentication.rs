@@ -12,6 +12,7 @@ use crate::{
     web::input::RequestInput,
 };
 use async_trait::async_trait;
+use ng_gateway_models::generation::PolicyGeneration;
 use ng_gateway_sdk::cancellation::Authority;
 use std::{fmt::Debug, sync::Arc};
 use tokio::sync::watch;
@@ -58,7 +59,7 @@ pub struct EffectivePermissionProjection {
     /// Whether all requested permissions are currently authorized.
     pub allowed: bool,
     /// Active transactional authorization policy generation (`PolicyGeneration`).
-    pub policy_generation: i64,
+    pub policy_generation: PolicyGeneration,
     /// Canonical SHA-256 effective permission projection key for `SharedWsBodyCache`.
     pub cache_projection_key: [u8; 32],
 }

@@ -1,18 +1,66 @@
 """Validate the live phase profilers against their registered workloads before aggregation."""
+import json
+import os
+import re
+import subprocess
+import sys
 from math import isfinite
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from check import ROOT, require
-from performance.snapshot_checkout import entry, git, identity, names
+from check import ROOT, require, unique_object
+from command_receipt import compact_performance
+from performance.observe_zero_rules import BASELINE_INTERMEDIATES
+from performance.snapshot_checkout import checkout_digest, git
 
 
 def checkout_identity():
     """Bind both dirty working trees, including untracked source, to the measurements."""
     bindings = {}
     for label, root in (("host", ROOT), ("ui", ROOT / "ng-gateway-ui")):
-        contents = {str(name): entry(root, name) for name in names(root, label == "ui")}
         bindings[label] = {"head": git(root, "rev-parse", "HEAD").decode().strip(),
-                           "source_sha256": identity(contents)}
+                           "source_sha256": checkout_digest(root, ui=label == "ui")}
     return bindings
+
+
+def profile_trial(directory, executable, case, phase, suite, trial, prefix):
+    """Measure one libtest process; CPU and peak RSS belong to this exact child."""
+    timer = Path("/usr/bin/time")
+    if sys.platform == "darwin":
+        flags = ["-l"]
+    elif sys.platform.startswith("linux"):
+        flags = ["-f", "NG_PROFILE_USAGE %e %U %S %M"]
+    else:
+        raise ValueError("The performance host needs a supported process CPU/RSS sampler")
+    name = f"{suite}-run-{trial}"
+    stdout, stderr = (directory / (name + suffix) for suffix in (".stdout", ".stderr"))
+    usage_file = directory / (name + ".usage")
+    command = [timer, *flags, "-o", usage_file, executable, "--exact", case, "--ignored", "--nocapture", "--test-threads=1"]
+    with stdout.open("xb") as out, stderr.open("xb") as err:
+        result = subprocess.run(command, cwd=ROOT, env={**os.environ, f"NG_{phase}_PERF_RUN": str(trial), "LC_ALL": "C"},
+                                stdout=out, stderr=err, timeout=300)
+    require(result.returncode == 0, f"{phase}/{suite} trial {trial} exited {result.returncode}")
+    usage = usage_file.read_text()
+    if sys.platform == "darwin":
+        clock = re.search(r"([0-9.]+)\s+real\s+([0-9.]+)\s+user\s+([0-9.]+)\s+sys", usage)
+        memory = re.search(r"^\s*(\d+)\s+maximum resident set size\b", usage, re.MULTILINE)
+        require(clock and memory, f"{name}: missing Darwin CPU/RSS observations")
+        rss = int(memory[1])
+    else:
+        clock = re.search(r"^NG_PROFILE_USAGE ([0-9.]+) ([0-9.]+) ([0-9.]+) ([0-9]+)$", usage, re.MULTILINE)
+        require(clock, f"{name}: missing Linux CPU/RSS observations")
+        rss = int(clock[4]) * 1024
+    require(rss > 0, f"{name}: invalid maximum resident set size")
+    metrics = {"run": trial, "real_s": float(clock[1]), "user_cpu_s": float(clock[2]),
+               "sys_cpu_s": float(clock[3]), "peak_rss_bytes": rss}
+    rows = []
+    for line in stdout.read_text().splitlines():
+        line = line.removeprefix(f"test {case} ... ")
+        if line.startswith(prefix):
+            row = json.loads(line[len(prefix):], object_pairs_hook=unique_object)
+            require(type(row.get("run")) is int and row["run"] == trial, f"{name}: invalid measured trial")
+            rows.append(row)
+    return rows, metrics
 
 
 def validate_trials(rows, coordinates, coordinate, runs):
@@ -29,8 +77,10 @@ def validate_trials(rows, coordinates, coordinate, runs):
             value = row.get(field)
             if field in {"shared_arc_ptr_verified", "json_byte_identical", "snapshot_fallback_triggered"}:
                 valid = type(value) is bool
+            elif field in {"ops_per_sec", "throughput_mb_per_sec", "speedup", "serializations_per_tick"}:
+                valid = ((type(value) is int or (type(value) is float and isfinite(value))) and value >= 0)
             else:
-                valid = type(value) in (int, float) and isfinite(value) and value >= 0
+                valid = type(value) is int and value >= 0
             require(valid, f"{key} trial {trial}: missing or invalid measurement {field}")
     missing = [(key, trial) for key in coordinates for trial in range(1, runs + 1)
                if (key, trial) not in seen]
@@ -41,7 +91,7 @@ STATE = "p50_ns p95_ns p99_ns max_ns ops_per_sec retained_bytes_peak post_drop_l
 DIRTY = STATE + " iterations cow_copied_bytes_max words_scanned_per_drain"
 STATE_COORDINATES = {
     **{("fixed_1_dirty_scale_devices", n, 64, 1, None): DIRTY + " retained_bytes_steady"
-       for n in (100, 1000, 10000, 50000)},
+       for n in (100, 1000, 10000, 50000, 100000)},
     **{("fixed_1_dirty_scale_points", 1, n, 1, None): DIRTY + " retained_bytes_steady"
        for n in (64, 1024, 16384, 100000)},
     **{(name, 1, 1000, n, None): DIRTY for name, n in
@@ -53,8 +103,10 @@ STATE_COORDINATES = {
 
 
 def state_coordinate(row):
-    return tuple(row.get(field) for field in
-                 ("workload", "devices", "points_per_device", "dirty_points", "payload_bytes"))
+    axes = tuple(row.get(field) for field in ("devices", "points_per_device", "dirty_points", "payload_bytes"))
+    require(type(row.get("workload")) is str and all(value is None or type(value) is int for value in axes),
+            "Invalid state workload coordinate types")
+    return (row["workload"], *axes)
 
 
 FANOUT = ("sinks updates batches_built total_deliveries shared_arc_ptr_verified route_lookup_p50_ns "
@@ -77,10 +129,46 @@ DELIVERY_COORDINATES = {
         "unchanged_p50_ns unchanged_p99_ns delta_2pt_p50_ns delta_2pt_p99_ns delta_emitted_points "
         "snapshot_fallback_triggered post_drop_leak_bytes",
     ("codec", "d2_borrowed_vs_owned_1000"):
-        "samples wire_bytes owned_p50_ns owned_p99_ns borrowed_p50_ns borrowed_p99_ns speedup json_byte_identical",
+        "samples wire_bytes owned_p50_ns owned_p99_ns borrowed_p50_ns borrowed_p99_ns speedup json_byte_identical "
+        "iterations owned_allocations owned_allocated_bytes borrowed_allocations borrowed_allocated_bytes",
     **{("codec", f"compiled_{name}"): ENCODE for name in
        ("envelope_json_64", "kv_64", "timeseries_rows_64", "mapped_json_64", "mapped_json_256")},
     **{("ws", f"ws_{shape}_{n}"): WS + " points ticks cache_hits_total body_bytes peak_retained_bytes"
        for shape in ("sparse_delta", "full_snapshot") for n in (0, 1, 32, 128)},
     ("ws", "ws_policy_churn_128"): WS + " distinct_projections policy_rotations",
 }
+
+
+def measured_round(outcome):
+    """Retain measured costs and source digests with the original terminal; discard raw sample ID streams."""
+    def scalars(fields):
+        return {key: value for key, value in fields.items()
+                if value is None or type(value) in (bool, int, float) or isinstance(value, str) and len(value) <= 4096}
+
+    def metrics(fields):
+        return {**scalars(fields), **{key: metrics(value) for key, value in fields.items() if isinstance(value, dict)}}
+
+    summary = scalars(outcome)
+    for field in ("ingress", "resources", "process", "resident", "phases", "throughput", "entry", "visitor",
+                  "retained_reader", "activations", "compile_latency_ns", "encode_latency_ns", "physical_coverage",
+                  "byte_costs", "observations_sha256", "delivery_coverage", "input_fences"):
+        if isinstance(outcome.get(field), dict):
+            summary[field] = metrics(outcome[field])
+    for field in ("clients", "readers", "destinations"):
+        if isinstance(outcome.get(field), list):
+            require(len(outcome[field]) <= 128, "Unexpected performance reader or destination count")
+            summary[field] = [metrics(row) for row in outcome[field]]
+    return summary
+
+
+def measure_host(directory, scope, collect):
+    """Retire an isolated comparator and its raw captures after independent replay."""
+    token = BASELINE_INTERMEDIATES.set(directory / "baseline-build-cache")
+    try:
+        with TemporaryDirectory(prefix=scope + "-", dir=directory) as temporary:
+            observation, remaining = collect(Path(temporary))
+            if isinstance(remaining, dict):
+                remaining = [error for errors in remaining.values() for error in errors]
+            return compact_performance(observation, round_projection=measured_round), remaining
+    finally:
+        BASELINE_INTERMEDIATES.reset(token)

@@ -334,7 +334,8 @@ def verify_configuration(report, output, events, target):
     exact_keys((row["file"] for row in report["compose"]), set(COMPOSE), "Compose templates")
     exact_keys((row["runtime_overrides"] for row in report["helm"]), {True, False}, "Helm modes")
     executables = report["executables_sha256"]
-    for name, path in configuration_executables(events, ROOT / PACKAGE / "Cargo.toml", target).items():
+    products = Path(report["build"]["artifact_target"])
+    for name, path in configuration_executables(events, ROOT / PACKAGE / "Cargo.toml", target, products).items():
         require(executables.get(str(path)) == digest(path),
                 f"Configuration executable differs from its current Release build: {name}")
     raw = output("config-tests.stdout").read_text().splitlines()
@@ -357,14 +358,14 @@ def performance_rows(report, output, source_sha256, baseline_sha256, contract):
     return rows
 
 
-def compact_performance(report):
+def compact_performance(report, *, round_projection=None):
     """Keep comparisons and terminal states while verifying the raw data in the current run."""
     if report is None:
         return None
     compact = dict(report)
     for name in ("scales", "observations"):
         if name in report:
-            compact[name] = [compact_performance(row) for row in report[name]]
+            compact[name] = [compact_performance(row, round_projection=round_projection) for row in report[name]]
     for field in ("pairs", "candidate_rounds"):
         if field not in report:
             continue
@@ -373,8 +374,9 @@ def compact_performance(report):
             row = dict(sample)
             for name in ("results", "measured"):
                 if name in row:
-                    row[name] = {role: {key: outcome[key] for key in ("state", "exit_code", "detail")
-                                        if key in outcome} for role, outcome in row[name].items()}
+                    row[name] = {role: round_projection(outcome) if round_projection else
+                                 {key: outcome[key] for key in ("state", "exit_code", "detail") if key in outcome}
+                                 for role, outcome in row[name].items()}
             compact[field].append(row)
     return compact
 

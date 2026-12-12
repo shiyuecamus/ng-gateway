@@ -59,8 +59,11 @@ impl CompiledUplinkPayload {
                 include_meta: *include_meta,
             }),
             UplinkPayloadConfig::MappedJson { config, limits } => {
-                limits.validate_config(config)?;
-                let compiled = CompiledMappedJson::compile_config(config, limits, control)?;
+                let (mut compiled, trace) = MappingObservation::compile(|| {
+                    limits.validate_config(config)?;
+                    CompiledMappedJson::compile_config(config, limits, control)
+                })?;
+                compiled.activation_trace = trace;
                 Ok(Self::MappedJson {
                     compiled: Arc::new(compiled),
                 })
@@ -120,7 +123,8 @@ impl CompiledUplinkPayload {
                 output,
             ),
             Self::MappedJson { compiled } => {
-                let observation = MappingObservation::begin(|| (ctx.app_id, view));
+                let observation =
+                    MappingObservation::begin(|| (ctx.app_id, view, compiled.activation_trace));
                 let mapped = compiled
                     .apply_delivery_view(
                         ctx.plugin_type.as_ref(),

@@ -37,6 +37,9 @@ pub trait ObservedDeviceState: Send + Sync {
     fn version(&self) -> u64;
     /// Last gateway update timestamp for this device, absent for an empty baseline.
     fn last_update(&self) -> Option<DateTime<Utc>>;
+    /// Physical byte charge of the immutable version header pinned by this view.
+    /// Shared pages and variable payloads have separate leases. Unmetered sources return None.
+    fn version_header_bytes(&self) -> Option<usize>;
     /// Number of entries emitted in `scope` for this observation (full snapshot or delta).
     fn scope_count(&self, scope: SnapshotScope) -> usize;
     /// Visit entries in `scope` in deterministic slot order, stopping immediately on `Break`.
@@ -60,8 +63,21 @@ pub enum DeviceObservation {
     },
 }
 
+/// Topology binding captured before assembling one resource's data.
+#[derive(Clone, Copy)]
+pub enum ObservationBinding {
+    Device { id: i32, generation: u64 },
+    Channel { id: i32, generation: u64 },
+}
+
 /// Read-only observation port returning detached immutable device state and delta views.
 pub trait RuntimeObservationPort: Send + Sync {
+    /// Capture the current installed channel generation for metrics admission.
+    fn channel_generation(&self, channel_id: i32) -> Option<u64>;
+
+    /// Run an enqueue synchronously while these source generations are still published.
+    fn admit_current(&self, bindings: &[ObservationBinding], commit: &mut dyn FnMut()) -> bool;
+
     /// Resolve the installed runtime's current device-to-channel identity.
     fn device_channel_id(&self, device_id: i32) -> Option<i32>;
 

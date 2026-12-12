@@ -2,13 +2,20 @@
 
 #[cfg(unix)]
 use std::os::unix::fs as unix_fs;
-use std::{error::Error, fs, path::Path, process::Command};
+use std::{env, error::Error, fs, path::Path, process::Command};
 use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+fn gateway_command() -> Command {
+    Command::new(
+        env::var_os("CARGO_BIN_EXE_ng-gateway-bin")
+            .expect("test runner must select its Gateway binary"),
+    )
+}
+
 fn checker(path: &Path, directory: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"));
+    let mut command = gateway_command();
     command
         .current_dir(directory)
         .env_clear()
@@ -108,7 +115,7 @@ fn rejects_missing_malformed_and_unknown_configuration() -> TestResult {
     let missing = checker(&path, runtime.path()).output()?;
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot open configuration file"));
-    let launch = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"))
+    let launch = gateway_command()
         .current_dir(runtime.path())
         .env_clear()
         .env("NG_CONFIG", &path)
@@ -219,7 +226,7 @@ fn launch_directory_and_missing_installation_suffix_resolve_independently() -> T
         String::from_utf8_lossy(&checked.stderr)
     );
     assert!(!selected.join("new").exists());
-    let initialized = Command::new(env!("CARGO_BIN_EXE_ng-gateway-bin"))
+    let initialized = gateway_command()
         .current_dir(&launcher)
         .env_clear()
         .args(["--init-empty", "--config", "gateway.toml"])

@@ -6,17 +6,24 @@
 //! - Dropping the final active subscriber immediately purges the cache and returns every byte.
 //! - Advancing `policy_generation` immediately evicts all entries from previous policy revisions.
 
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use super::common::LimitedBuffer;
+use ng_gateway_models::generation::PolicyGeneration;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::Shared,
+};
 use std::{
+    alloc::Layout,
     collections::{HashMap, VecDeque},
-    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     mem::size_of,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
     },
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 /// Default maximum serialized body entries retained simultaneously in [`SharedWsBodyCache`].
 const DEFAULT_MAX_ENTRIES: usize = 1024;
@@ -31,7 +38,7 @@ pub(crate) struct SharedWsBodyKey {
     /// SHA-256 canonical digest of effective permission projection (never role name or user ID).
     pub cache_projection_key: [u8; 32],
     /// Authorization policy generation active at admission time.
-    pub policy_generation: i64,
+    pub policy_generation: PolicyGeneration,
     /// Monotonic channel activation generation owning the device topology.
     pub activation_generation: u64,
     /// Target device identifier.
@@ -49,14 +56,42 @@ pub(crate) struct SharedWsBodyKey {
 /// Field drop order releases `json` before `_lease` returns credit to [`ByteBudget`].
 #[derive(Debug)]
 pub(crate) struct CachedWsBody {
-    json: Arc<str>,
+    json: String,
     _lease: ByteLease,
 }
 
 impl CachedWsBody {
+    fn for_frame(self: &Arc<Self>, limit: usize) -> StdResult<Arc<Self>> {
+        if self.json.len() > limit {
+            return Err(StdErrorKind::FileTooLarge.into());
+        }
+        Ok(Arc::clone(self))
+    }
+
     /// Borrow the serialized JSON object body (starting with `{` and ending with `}`).
     pub(crate) fn as_str(&self) -> &str {
         self.json.as_ref()
+    }
+}
+
+struct CacheWriter<'a> {
+    cache: &'a SharedWsBodyCache,
+    buffer: LimitedBuffer,
+}
+
+impl Write for CacheWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
+        match self.buffer.write(bytes) {
+            Err(error) if error.kind() == StdErrorKind::OutOfMemory => self
+                .cache
+                .lock_state()
+                .admit(&self.cache.evictions, |_| self.buffer.write(bytes)),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> StdResult<()> {
+        self.buffer.flush()
     }
 }
 
@@ -82,20 +117,72 @@ struct CacheEntry {
     bytes: usize,
 }
 
+type EncodingResult = Result<Arc<CachedWsBody>, StdErrorKind>;
+
+struct BodyBuild {
+    ready: Notify,
+    result: OnceLock<EncodingResult>,
+}
+
+impl BodyBuild {
+    async fn wait(&self, limit: usize) -> StdResult<Arc<CachedWsBody>> {
+        let notified = self.ready.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.result.get().is_none() {
+            notified.await;
+        }
+        self.result
+            .get()
+            .ok_or(StdErrorKind::Interrupted)?
+            .clone()?
+            .for_frame(limit)
+    }
+
+    fn finish(&self, outcome: EncodingResult) {
+        if self.result.set(outcome).is_ok() {
+            self.ready.notify_waiters();
+        }
+    }
+}
+
+struct EncodingOwner<'a> {
+    cache: &'a SharedWsBodyCache,
+    key: SharedWsBodyKey,
+}
+
+impl Drop for EncodingOwner<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.lock_state();
+        if let Some(build) = state.building.remove(&self.key) {
+            build.finish(Err(StdErrorKind::Interrupted));
+        }
+        if state.building.is_empty() && state.entries.is_empty() {
+            state.release_storage();
+        }
+    }
+}
+
 struct CacheState {
+    building: HashMap<SharedWsBodyKey, Shared<BodyBuild>>,
     entries: HashMap<SharedWsBodyKey, CacheEntry>,
     order: VecDeque<SharedWsBodyKey>,
     retained_bytes: usize,
-    highest_policy_generation: i64,
+    index_capacity: usize,
+    index_lease: Option<ByteLease>,
+    highest_policy_generation: Option<PolicyGeneration>,
 }
 
 impl CacheState {
     fn new() -> Self {
         Self {
+            building: HashMap::new(),
             entries: HashMap::new(),
             order: VecDeque::new(),
             retained_bytes: 0,
-            highest_policy_generation: i64::MIN,
+            index_capacity: 0,
+            index_lease: None,
+            highest_policy_generation: None,
         }
     }
 
@@ -105,6 +192,71 @@ impl CacheState {
         self.order.clear();
         self.retained_bytes = 0;
         count
+    }
+
+    fn release_storage(&mut self) {
+        self.entries = HashMap::new();
+        self.order = VecDeque::new();
+        self.building = HashMap::new();
+        self.index_capacity = 0;
+        self.index_lease = None;
+    }
+
+    /// Grow the two hash indexes and FIFO only after admitting their replacement
+    /// alongside the old allocations. Two power-of-two buckets per requested
+    /// slot cover the hash table load factor, with aligned control bytes.
+    fn reserve_slot(
+        &mut self,
+        budget: &ByteBudget,
+        limit: usize,
+        max_bytes: usize,
+    ) -> StdResult<()> {
+        let needed = (self.entries.len() + self.building.len() + 1).min(limit);
+        if needed <= self.index_capacity {
+            return Ok(());
+        }
+        let cap = needed
+            .checked_next_power_of_two()
+            .ok_or(StdErrorKind::OutOfMemory)?
+            .min(limit);
+        let buckets = cap
+            .max(4)
+            .checked_next_power_of_two()
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        let paths = size_of::<(SharedWsBodyKey, CacheEntry)>()
+            + size_of::<(SharedWsBodyKey, Shared<BodyBuild>)>()
+            + 2;
+        let bytes = buckets
+            .checked_mul(paths)
+            .and_then(|n| n.checked_add(64))
+            .and_then(|n| n.checked_add(cap.checked_mul(size_of::<SharedWsBodyKey>())?))
+            .ok_or(StdErrorKind::OutOfMemory)?;
+        if bytes > max_bytes {
+            return Err(StdErrorKind::OutOfMemory.into());
+        }
+        let credit = budget.reserve(bytes).ok_or(StdErrorKind::OutOfMemory)?;
+        let mut entries = HashMap::new();
+        let mut building = HashMap::new();
+        let mut order = VecDeque::new();
+        entries
+            .try_reserve(cap)
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
+        building
+            .try_reserve(cap)
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
+        order
+            .try_reserve_exact(cap)
+            .map_err(|_| StdErrorKind::OutOfMemory)?;
+        entries.extend(self.entries.drain());
+        building.extend(self.building.drain());
+        order.append(&mut self.order);
+        self.entries = entries;
+        self.building = building;
+        self.order = order;
+        self.index_capacity = cap;
+        self.index_lease = Some(credit);
+        Ok(())
     }
 
     fn remove_key(&mut self, key: &SharedWsBodyKey) -> bool {
@@ -135,6 +287,23 @@ impl CacheState {
             }
         }
         evicted
+    }
+
+    /// Refuse only after every reclaimable ready entry has had a chance to release credit.
+    /// The operation must return an allocation error before publishing any new entry.
+    fn admit<T>(
+        &mut self,
+        evictions: &AtomicU64,
+        mut attempt: impl FnMut(&mut Self) -> StdResult<T>,
+    ) -> StdResult<T> {
+        loop {
+            match attempt(self) {
+                Err(error) if error.kind() == StdErrorKind::OutOfMemory && self.evict_oldest() => {
+                    evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                result => return result,
+            }
+        }
     }
 
     fn evict_oldest(&mut self) -> bool {
@@ -168,19 +337,25 @@ pub(crate) struct SubscriberGuard {
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
+        let mut state = self.cache.lock_state();
         let previous = self.cache.active_subscribers.fetch_sub(1, Ordering::AcqRel);
         if previous == 1 {
             // Last subscriber left: purge all retained bodies immediately so idle fan-out holds 0 bytes (P06.18, P06.20).
-            self.cache.clear();
+            self.cache
+                .evictions
+                .fetch_add(state.clear(), Ordering::Relaxed);
+            if state.building.is_empty() {
+                state.release_storage();
+            }
         }
     }
 }
 
 impl SharedWsBodyCache {
     /// Construct a bounded cache charging physical retained JSON bytes to `budget`.
-    pub(crate) fn new(budget: ByteBudget, max_bytes: usize) -> Self {
+    pub(crate) fn new(parent: &ByteBudget, max_bytes: usize) -> StdResult<Self> {
         Self::with_limits(
-            budget,
+            parent,
             DEFAULT_MAX_ENTRIES,
             max_bytes,
             DEFAULT_MAX_ENTRY_BYTES.min(max_bytes),
@@ -190,14 +365,14 @@ impl SharedWsBodyCache {
 
     /// Construct a cache with explicit entry-count, byte, per-entry, and TTL bounds.
     pub(crate) fn with_limits(
-        budget: ByteBudget,
+        parent: &ByteBudget,
         max_entries: usize,
         max_bytes: usize,
         max_entry_bytes: usize,
         ttl: Duration,
-    ) -> Self {
-        Self {
-            budget,
+    ) -> StdResult<Self> {
+        Ok(Self {
+            budget: parent.category(max_bytes)?,
             max_entries: max_entries.max(1),
             max_bytes,
             max_entry_bytes,
@@ -207,11 +382,12 @@ impl SharedWsBodyCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Register one active monitor subscriber and return its RAII retirement guard.
     pub(crate) fn register_subscriber(self: &Arc<Self>) -> SubscriberGuard {
+        let _registration = self.lock_state();
         self.active_subscribers.fetch_add(1, Ordering::AcqRel);
         SubscriberGuard {
             cache: Arc::clone(self),
@@ -225,22 +401,20 @@ impl SharedWsBodyCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Purge every cached entry immediately and return all physical leases to [`ByteBudget`].
-    pub(crate) fn clear(&self) {
-        let evicted = self.lock_state().clear();
-        if evicted > 0 {
-            self.evictions.fetch_add(evicted, Ordering::Relaxed);
-        }
-    }
-
     /// Evict all cached entries whose `policy_generation` differs from `current_policy_generation`.
-    pub(crate) fn invalidate_for_policy_generation(&self, current_policy_generation: i64) {
+    pub(crate) fn invalidate_for_policy_generation(
+        &self,
+        current_policy_generation: PolicyGeneration,
+    ) {
         let mut guard = self.lock_state();
         let state = &mut *guard;
+        if state.highest_policy_generation > Some(current_policy_generation) {
+            return;
+        }
         if state.entries.is_empty() {
             state.highest_policy_generation = state
                 .highest_policy_generation
-                .max(current_policy_generation);
+                .max(Some(current_policy_generation));
             return;
         }
         let mut evicted = 0u64;
@@ -255,9 +429,12 @@ impl SharedWsBodyCache {
         });
         let entries = &state.entries;
         state.order.retain(|key| entries.contains_key(key));
+        if state.entries.is_empty() && state.building.is_empty() {
+            state.release_storage();
+        }
         state.highest_policy_generation = state
             .highest_policy_generation
-            .max(current_policy_generation);
+            .max(Some(current_policy_generation));
         if evicted > 0 {
             self.evictions.fetch_add(evicted, Ordering::Relaxed);
         }
@@ -267,107 +444,129 @@ impl SharedWsBodyCache {
     ///
     /// Never caches while `active_subscribers == 0` (P06.18). Fails closed with `OutOfMemory` if
     /// the host [`ByteBudget`] cannot admit the encoded body.
-    pub(crate) fn get_or_encode<E>(
+    pub(crate) async fn get_or_encode(
         &self,
         key: SharedWsBodyKey,
-        encode: impl FnOnce() -> Result<String, E>,
-    ) -> Result<StdResult<Arc<CachedWsBody>>, E> {
-        let now = Instant::now();
-        if self.active_subscribers.load(Ordering::Acquire) > 0 {
+        limit: usize,
+        encode: impl FnOnce(&mut dyn Write) -> StdResult<()>,
+    ) -> StdResult<Arc<CachedWsBody>> {
+        let waiter = {
             let mut state = self.lock_state();
-            if key.policy_generation > state.highest_policy_generation {
-                let evicted = state.clear();
-                if evicted > 0 {
-                    self.evictions.fetch_add(evicted, Ordering::Relaxed);
-                }
-                state.highest_policy_generation = key.policy_generation;
+            if Some(key.policy_generation) > state.highest_policy_generation {
+                self.evictions.fetch_add(state.clear(), Ordering::Relaxed);
+                state.highest_policy_generation = Some(key.policy_generation);
             }
-            let expired = state.evict_expired(now, self.ttl);
-            if expired > 0 {
-                self.evictions.fetch_add(expired, Ordering::Relaxed);
+            if Some(key.policy_generation) < state.highest_policy_generation {
+                return Err(StdErrorKind::PermissionDenied.into());
             }
-            if let Some(entry) = state.entries.get(&key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Ok(Arc::clone(&entry.body)));
-            }
-        }
-
-        // Encode outside the cache lock so slow serialization never blocks other subscribers.
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let raw = encode()?;
-        let charge = match entry_charge_bytes(raw.len()) {
-            Some(bytes) => bytes,
-            None => return Ok(Err(StdErrorKind::OutOfMemory.into())),
-        };
-        let Some(lease) = self.budget.reserve(charge) else {
-            // Reclaim cache headroom once before rejecting admission.
-            self.clear();
-            let Some(retry_lease) = self.budget.reserve(charge) else {
-                return Ok(Err(StdErrorKind::OutOfMemory.into()));
-            };
-            let body = Arc::new(CachedWsBody {
-                json: Arc::from(raw),
-                _lease: retry_lease,
-            });
-            return Ok(Ok(body));
-        };
-        let body = Arc::new(CachedWsBody {
-            json: Arc::from(raw),
-            _lease: lease,
-        });
-
-        // Do not retain entries when no subscribers are active or when the entry exceeds cache cap.
-        if self.active_subscribers.load(Ordering::Acquire) == 0
-            || charge > self.max_entry_bytes
-            || charge > self.max_bytes
-        {
-            return Ok(Ok(body));
-        }
-
-        let mut state = self.lock_state();
-        if key.policy_generation < state.highest_policy_generation {
-            return Ok(Ok(body));
-        }
-        if key.policy_generation > state.highest_policy_generation {
-            let evicted = state.clear();
-            if evicted > 0 {
-                self.evictions.fetch_add(evicted, Ordering::Relaxed);
-            }
-            state.highest_policy_generation = key.policy_generation;
-        }
-        let expired = state.evict_expired(now, self.ttl);
-        if expired > 0 {
-            self.evictions.fetch_add(expired, Ordering::Relaxed);
-        }
-        if let Some(existing) = state.entries.get(&key) {
-            // Concurrent writer won the race; share the already-admitted body and drop duplicate.
-            return Ok(Ok(Arc::clone(&existing.body)));
-        }
-        let mut evicted = 0u64;
-        while (state.entries.len() >= self.max_entries
-            || state.retained_bytes.saturating_add(charge) > self.max_bytes)
-            && state.evict_oldest()
-        {
-            evicted += 1;
-        }
-        if evicted > 0 {
-            self.evictions.fetch_add(evicted, Ordering::Relaxed);
-        }
-        if state.entries.len() < self.max_entries
-            && state.retained_bytes.saturating_add(charge) <= self.max_bytes
-        {
-            state.retained_bytes = state.retained_bytes.saturating_add(charge);
-            state.entries.insert(
-                key,
-                CacheEntry {
-                    body: Arc::clone(&body),
-                    inserted_at: now,
-                    bytes: charge,
-                },
+            self.evictions.fetch_add(
+                state.evict_expired(Instant::now(), self.ttl),
+                Ordering::Relaxed,
             );
-            state.order.push_back(key);
+            if let Some(hit) = state.entries.get(&key) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return hit.body.for_frame(limit);
+            }
+            if let Some(flight) = state.building.get(&key) {
+                Some(flight.clone())
+            } else {
+                if state.building.len() >= self.max_entries {
+                    return Err(StdErrorKind::WouldBlock.into());
+                }
+                state.admit(&self.evictions, |state| {
+                    state.reserve_slot(&self.budget, self.max_entries, self.max_bytes)
+                })?;
+                let available = self
+                    .max_bytes
+                    .saturating_sub(state.index_lease.as_ref().map_or(0, ByteLease::bytes));
+                while state.retained_bytes > available && state.evict_oldest() {
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+                let build = state.admit(&self.evictions, |_| {
+                    Shared::try_new(&self.budget, || BodyBuild {
+                        ready: Notify::new(),
+                        result: OnceLock::new(),
+                    })
+                })?;
+                state.building.insert(key, build);
+                None
+            }
+        };
+        if let Some(waiter) = waiter {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return waiter.wait(limit).await;
         }
-        Ok(Ok(body))
+
+        let _owner = EncodingOwner { cache: self, key };
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let result = self.build_body(limit, encode);
+        let mut state = self.lock_state();
+        let result = if Some(key.policy_generation) < state.highest_policy_generation {
+            Err(StdErrorKind::PermissionDenied.into())
+        } else {
+            result
+        };
+        if let Ok(body) = &result {
+            let available = self
+                .max_bytes
+                .saturating_sub(state.index_lease.as_ref().map_or(0, ByteLease::bytes));
+            let charge = body._lease.bytes();
+            if self.active_subscribers.load(Ordering::Acquire) != 0
+                && charge <= self.max_entry_bytes.min(available)
+            {
+                let mut evicted = 0;
+                while (state.entries.len() >= self.max_entries
+                    || state.retained_bytes.saturating_add(charge) > available)
+                    && state.evict_oldest()
+                {
+                    evicted += 1;
+                }
+                self.evictions.fetch_add(evicted, Ordering::Relaxed);
+                state.retained_bytes += charge;
+                state.entries.insert(
+                    key,
+                    CacheEntry {
+                        body: Arc::clone(body),
+                        inserted_at: Instant::now(),
+                        bytes: charge,
+                    },
+                );
+                state.order.push_back(key);
+            }
+        }
+        if let Some(flight) = state.building.get(&key) {
+            flight.finish(result.as_ref().map(Arc::clone).map_err(IoError::kind));
+        }
+        drop(state);
+        result
+    }
+
+    fn build_body(
+        &self,
+        limit: usize,
+        encode: impl FnOnce(&mut dyn Write) -> StdResult<()>,
+    ) -> StdResult<Arc<CachedWsBody>> {
+        let overhead = Layout::new::<[usize; 2]>()
+            .extend(Layout::new::<CachedWsBody>())
+            .map_err(|_| StdErrorKind::OutOfMemory)?
+            .0
+            .pad_to_align()
+            .size();
+        let credit = self.lock_state().admit(&self.evictions, |_| {
+            self.budget
+                .reserve(overhead)
+                .ok_or_else(|| StdErrorKind::OutOfMemory.into())
+        })?;
+        let mut writer = CacheWriter {
+            cache: self,
+            buffer: LimitedBuffer::admitted(limit, credit),
+        };
+        encode(&mut writer)?;
+        let (json, lease) = writer.buffer.into_admitted_text()?;
+        Ok(Arc::new(CachedWsBody {
+            json,
+            _lease: lease,
+        }))
     }
 
     /// Snapshot current cache statistics for diagnostics and verification.
@@ -384,24 +583,21 @@ impl SharedWsBodyCache {
     }
 }
 
-/// Exact physical heap charge for one `Arc<CachedWsBody>` + `Arc<str>` + map bookkeeping.
-fn entry_charge_bytes(json_len: usize) -> Option<usize> {
-    json_len
-        .checked_add(size_of::<CachedWsBody>())?
-        .checked_add(size_of::<SharedWsBodyKey>())?
-        .checked_add(size_of::<CacheEntry>())?
-        .checked_add(64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error;
+    use std::{error::Error, sync::mpsc};
+    use tokio::{
+        runtime::Handle,
+        sync::oneshot,
+        task::{spawn_blocking, yield_now, JoinSet},
+        time::timeout,
+    };
 
     fn sample_key(proj: u8, policy_gen: i64, version: u64) -> SharedWsBodyKey {
         SharedWsBodyKey {
             cache_projection_key: [proj; 32],
-            policy_generation: policy_gen,
+            policy_generation: policy_gen.try_into().expect("positive test revision"),
             activation_generation: 1,
             device_id: 7,
             base_version: None,
@@ -410,19 +606,124 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_cold_readers_encode_once_and_quota_failure_can_retry(
+    ) -> Result<(), Box<dyn Error>> {
+        const CLIENTS: usize = 128;
+        let budget = ByteBudget::try_new(128 * 1024)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 64 * 1024)?);
+        let baseline = budget.used_bytes();
+        let guard = cache.register_subscriber();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = sample_key(1, 1, 1);
+        let (entered, started) = oneshot::channel();
+        let (release, proceed) = mpsc::channel();
+        let runtime = Handle::current();
+        let first = Arc::clone(&cache);
+        let first_calls = Arc::clone(&calls);
+        let leader = spawn_blocking(move || {
+            runtime.block_on(first.get_or_encode(key, 1024, |out| {
+                first_calls.fetch_add(1, Ordering::Relaxed);
+                entered.send(()).map_err(|_| StdErrorKind::Interrupted)?;
+                proceed
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| StdErrorKind::TimedOut)?;
+                out.write_all(b"{}")
+            }))
+        });
+        started.await?;
+        let mut tasks = JoinSet::new();
+        for _ in 1..CLIENTS {
+            let cache = Arc::clone(&cache);
+            let calls = Arc::clone(&calls);
+            tasks.spawn(async move {
+                cache
+                    .get_or_encode(key, 1024, |out| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        out.write_all(b"{}")
+                    })
+                    .await
+            });
+        }
+        timeout(Duration::from_secs(5), async {
+            while cache.hits.load(Ordering::Relaxed) != (CLIENTS - 1) as u64 {
+                yield_now().await;
+            }
+        })
+        .await?;
+        release.send(())?;
+        assert_eq!(leader.await??.as_str(), "{}");
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result??.as_str(), "{}");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let new_key = sample_key(1, 1, 2);
+        let error = cache
+            .get_or_encode(new_key, 1, |out| out.write_all(b"{}"))
+            .await
+            .expect_err("frame exceeds limit");
+        assert_eq!(error.kind(), StdErrorKind::FileTooLarge);
+        assert_eq!(
+            cache
+                .get_or_encode(new_key, 2, |out| out.write_all(b"{}"))
+                .await?
+                .as_str(),
+            "{}"
+        );
+        drop(guard);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_quota_reclaims() -> Result<(), Box<dyn Error>> {
+        let parent = ByteBudget::try_new(128 * 1024)?;
+        let original = parent.used_bytes();
+        let cache = Arc::new(SharedWsBodyCache::new(&parent, 16 * 1024)?);
+        let guard = cache.register_subscriber();
+        let contents = [b'x'; 8000];
+        let first = cache
+            .get_or_encode(sample_key(1, 1, 1), contents.len(), |out| {
+                out.write_all(&contents)
+            })
+            .await?;
+        let second = sample_key(1, 1, 2);
+        let encode = |out: &mut dyn Write| out.write_all(&contents);
+        assert_eq!(
+            cache
+                .get_or_encode(second, contents.len(), encode)
+                .await
+                .expect_err("external reader retains quota")
+                .kind(),
+            StdErrorKind::OutOfMemory
+        );
+        drop(first);
+        drop(cache.get_or_encode(second, contents.len(), encode).await?);
+        let third = cache
+            .get_or_encode(sample_key(1, 1, 3), contents.len(), encode)
+            .await?;
+        assert_eq!(third.as_str().len(), contents.len());
+        assert!(cache.stats().evictions >= 2);
+        drop((guard, cache, third));
+        assert_eq!(parent.used_bytes(), original);
+        Ok(())
+    }
+
     /// 128 subscribers with identical effective permission projection serialize once and reuse 127 times;
     /// policy change and zero-subscriber retirement immediately release every physical byte.
-    #[test]
-    fn shared_body_cache_shares_across_128_subscribers_and_reclaims_on_policy_or_idle(
+    #[tokio::test]
+    async fn shared_body_cache_shares_across_128_subscribers_and_reclaims_on_policy_or_idle(
     ) -> Result<(), Box<dyn Error>> {
         let budget = ByteBudget::try_new(1024 * 1024)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 256 * 1024)?);
         let baseline = budget.used_bytes();
-        let cache = Arc::new(SharedWsBodyCache::new(budget.clone(), 256 * 1024));
 
         // 0 subscribers: must never retain cached entries after caller drops the body.
         let uncached = cache
-            .get_or_encode::<()>(sample_key(1, 1, 10), || Ok("{\"v\":10}".into()))
-            .map_err(|_| "encode")??;
+            .get_or_encode(sample_key(1, 1, 10), 4096, |out| {
+                out.write_all(b"{\"v\":10}")
+            })
+            .await?;
         assert_eq!(cache.stats().entries, 0);
         drop(uncached);
         assert_eq!(budget.used_bytes(), baseline);
@@ -436,11 +737,11 @@ mod tests {
         let key = sample_key(1, 1, 10);
         for _ in 0..128 {
             let body = cache
-                .get_or_encode::<()>(key, || {
+                .get_or_encode(key, 4096, |out| {
                     encode_calls += 1;
-                    Ok("{\"activation_generation\":\"1\",\"version\":\"10\"}".into())
+                    out.write_all(b"{\"activation_generation\":\"1\",\"version\":\"10\"}")
                 })
-                .map_err(|_| "encode")??;
+                .await?;
             assert_eq!(
                 body.as_str(),
                 "{\"activation_generation\":\"1\",\"version\":\"10\"}"
@@ -452,25 +753,27 @@ mod tests {
 
         // Distinct permission projection never aliases cached body.
         let other = cache
-            .get_or_encode::<()>(sample_key(2, 1, 10), || {
+            .get_or_encode(sample_key(2, 1, 10), 4096, |out| {
                 encode_calls += 1;
-                Ok("{\"restricted\":true}".into())
+                out.write_all(b"{\"restricted\":true}")
             })
-            .map_err(|_| "encode")??;
+            .await?;
         assert_eq!(other.as_str(), "{\"restricted\":true}");
         assert_eq!(encode_calls, 2);
         assert_eq!(cache.stats().entries, 2);
         drop(other);
 
         // Policy generation advance immediately invalidates all old-generation entries.
-        cache.invalidate_for_policy_generation(2);
+        cache.invalidate_for_policy_generation(2_i64.try_into()?);
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(budget.used_bytes(), baseline);
 
         // Re-populate under policy_gen=2, then drop all 128 subscribers -> immediate full reclaim.
         let body = cache
-            .get_or_encode::<()>(sample_key(1, 2, 11), || Ok("{\"v\":11}".into()))
-            .map_err(|_| "encode")??;
+            .get_or_encode(sample_key(1, 2, 11), 4096, |out| {
+                out.write_all(b"{\"v\":11}")
+            })
+            .await?;
         drop(body);
         assert_eq!(cache.stats().entries, 1);
         assert!(budget.used_bytes() > baseline);

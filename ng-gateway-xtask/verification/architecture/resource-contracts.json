@@ -27,12 +27,46 @@
         "ng-gateway-repository/src/writer/mod.rs": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b",
         "ng-gateway-repository/src/writer/queue.rs": "a8ca9b4bcda64a664987d7ea4d2774b22cb9ab315f39f680e8f456b61e4abb58",
         "ng-gateway-repository/tests/unit/writer.rs": "6bc0ab8340e35db4cd90681f1bbdfd857a009e8440de7ab7231c099ac5f90fb6",
-        "ng-gateway-xtask/verification/system/system-current-cases.json": "e79bc194b381afda58dd3977705e30fe866ae5ffb282b27b3d778b0bf63ab6cb"
+        "ng-gateway-xtask/verification/system/system-current-cases.json": "4b46b9f55d77a4e39a3fff8e27c456103dcb866017ed4b87a94a0a90f5af8693"
       },
       "behavior_cases": [
         "queued-and-started-sql-retirement",
         "extension-writer-original-deadline"
       ]
+    },
+    {
+      "file": "ng-gateway-core/src/southward/state/mod.rs",
+      "span": {
+        "start": 5153,
+        "end": 5202
+      },
+      "callee": "southward::observations::ObservationQueue::new",
+      "owner": "southward::state::ChannelStateStore",
+      "count_limit": "One consumer per published channel activation. Held and queued batches share its configured limit.",
+      "byte_limit": "Checked batch-ring layout and live batch backing are admitted by the channel memory budget. Accepted and consumer-held observations share the subscriber byte limit.",
+      "reserve": "Reserve the ring before allocating it. Admit a complete frame under the channel writer before publishing the next state version.",
+      "release": "The last accepted frame returns its byte and batch credit on drop. The last queue owner releases the ring.",
+      "cancellation": "A cancelled recv leaves all queued items and accumulated coverage gaps available to the next receive.",
+      "drain": "Replacing or removing the published activation closes its queue. The receiver drains the accepted prefix and final gap before EOF, even if an old state reader is still pinned.",
+      "behavior_cases": [
+        "observation-queue-held-credit",
+        "observation-queue-byte-limit",
+        "observation-queue-retirement"
+      ],
+      "source_sha256": {
+        "Cargo.lock": "f81af25a05b77070912942db7b40acc5d72a39fcb125fa78cf5a06263b9ca225",
+        "ng-gateway-core/Cargo.toml": "b66035969698bbe0b2bd563623ca520c75ab6e437180237482a18395c08b9369",
+        "ng-gateway-core/src/lib.rs": "7a6948275b5fa33e750f744e14f86f9ba21fccb5b9a5eb1f95dbdc295dc39d4a",
+        "ng-gateway-core/src/southward/observations.rs": "45a04d1caa68ff22334daf2fd1b25a24f95bd4ce2b2f77fb97e93cbfc7975f36",
+        "ng-gateway-core/src/southward/state/mod.rs": "cb334a08ce54fdc0789ca6a83e3283d6696aa590c2888adf91f37eb67d2421ad",
+        "ng-gateway-core/src/southward/state/slots.rs": "7dce1c954efff452524a12938843c74ac6d1f9ff28d8b8972b3b35d84c331363",
+        "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs": "9edeed4a3332bf2c6c4ebb8586dc22796e6932d3c9bcf5955e1ea4b5c67b03ff",
+        "ng-gateway-core/tests/unit/southward/ingress/mod.rs": "71248926b0dc62d446155150637e9ded1a0ad803a70aeb145d48b3c167ae6c1d",
+        "ng-gateway-runtime/src/admission/mod.rs": "7b0bfcb8ede24b06c45242392493291d08b20a5c1005152a66da362c4f9fc5c0",
+        "ng-gateway-runtime/src/allocation/mod.rs": "7ce6f9f672cdeb670eb0756abe8e9504350c357e1b3c18fbd74de8f7726193a2",
+        "ng-gateway-runtime/src/allocation/mutable.rs": "162e18e1e713c023be653013cebbd943e7c3c9d524b5afd72c28780d616bf93c",
+        "ng-gateway-xtask/verification/system/system-current-cases.json": "4b46b9f55d77a4e39a3fff8e27c456103dcb866017ed4b87a94a0a90f5af8693"
+      }
     }
   ]
 }

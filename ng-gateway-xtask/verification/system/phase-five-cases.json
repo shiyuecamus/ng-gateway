@@ -41,6 +41,24 @@
       "target": "lib",
       "name": "handle::control_tests::session_capabilities_track_attach_chunk_reduction_and_detach",
       "source": "ng-gateway-southward/opcua/tests/unit/handle/control/mod.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "collection::tests::changed_key_can_replace_a_plan_when_only_one_fits",
+      "source": "ng-gateway-core/tests/unit/collection_planner.rs"
+    },
+    {
+      "package": "ng-gateway-sdk",
+      "target": "collection_output",
+      "name": "passive_coverage",
+      "source": "ng-gateway-sdk/tests/collection_output.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "collection::tests::retry_respects_plan_identity",
+      "source": "ng-gateway-core/tests/unit/collection_planner.rs"
     }
   ],
   "dense-state-and-cow": [
@@ -115,6 +133,12 @@
       "target": "lib",
       "name": "southward::state::snapshot::tests::sparse_device_summary_tree_single_update_stays_o1_up_to_100k_devices",
       "source": "ng-gateway-core/src/southward/state/snapshot.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::state::directory::tests::sparse_delta_inspects_only_the_modified_leaf_in_a_populated_large_device",
+      "source": "ng-gateway-core/src/southward/state/directory.rs"
     }
   ],
   "atomic-publication-and-authority": [
@@ -177,6 +201,36 @@
       "target": "lib",
       "name": "southward::ingress::tests::changing_only_the_address_revokes_old_frames_and_installs_a_new_generation",
       "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::activation_replacement_pins_the_old_view_and_fences_its_pending_send",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::observation_gap_follows_its_accepted_prefix_and_held_frames_consume_capacity",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::repeated_collection_retains_state_clock_and_refreshes_observation_clock",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::collection_publication::handoff_byte_limit",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs"
+    },
+    {
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::collection_publication::handoff_retirement",
+      "source": "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs"
     }
   ],
   "dirty-queue-and-reconciliation": [
@@ -277,6 +331,12 @@
       "target": "lib",
       "name": "control::tests::invalid_native_targets_and_lossy_scalar_encoding_fail_before_io",
       "source": "ng-gateway-southward/ethernet-ip/src/control.rs"
+    },
+    {
+      "package": "ng-driver-modbus",
+      "target": "lib",
+      "name": "planner::tests::planning_credit",
+      "source": "ng-gateway-southward/modbus/src/planner.rs"
     }
   ],
   "v3-northward-fencing": [

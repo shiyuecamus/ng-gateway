@@ -104,8 +104,12 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
         let mut bounded = PayloadBuffer::new(limit);
         let error = compiled.encode(&ctx, view, runtime.as_ref(), &mut bounded);
         assert!(
-            matches!(error, Err(EncodeError::Json(ref json)) if json.io_error_kind() == Some(StdErrorKind::InvalidData))
+            matches!(error, Err(EncodeError::Json(ref json)) if json.io_error_kind() == Some(StdErrorKind::FileTooLarge))
         );
+        assert!(matches!(
+            error.map_err(NorthwardError::from),
+            Err(NorthwardError::UnsentPayloadTooLarge)
+        ));
         assert!(bounded.as_ref().len() <= limit);
         let mut recovered = PayloadBuffer::new(expected.len());
         compiled.encode(&ctx, view, runtime.as_ref(), &mut recovered)?;
